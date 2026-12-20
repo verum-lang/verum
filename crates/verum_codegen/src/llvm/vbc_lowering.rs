@@ -1289,6 +1289,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     ))
                 })?;
             super::runtime_archive::copy_decls_between(self.context, &decls_mod, &self.module);
+            super::runtime::emit_hot_inline_text_helpers(self.context, &self.module)?;
             super::syscall_registry::predeclare_all(&self.module, self.context)?;
             self.declare_posix_functions();
 

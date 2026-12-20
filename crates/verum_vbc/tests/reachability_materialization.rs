@@ -585,3 +585,87 @@ fn t5582_escape_analyzer_analyze_module_matches_analyze_and_scopes_to_reachable(
         "unreachable function must not be analyzed"
     );
 }
+
+#[test]
+fn t5635_dyn_protocol_callm_narrows_to_declared_protocol_implementors_only() {
+    use verum_fast_parser::Parser;
+    use verum_vbc::codegen::VbcCodegen;
+
+    let source = r#"
+        type Speaker is protocol {
+            fn speak(&self) -> Int;
+        };
+        type Dog is { id: Int };
+        type Cat is { id: Int };
+        type Unrelated is { id: Int };
+        implement Speaker for Dog {
+            fn speak(&self) -> Int { self.id + 1 }
+        }
+        implement Speaker for Cat {
+            fn speak(&self) -> Int { self.id + 2 }
+        }
+        implement Unrelated {
+            fn speak(&self) -> Int { self.id + 99 }
+        }
+        fn call_dyn(s: &dyn Speaker) -> Int {
+            s.speak()
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let image = VbcCodegen::new().compile_module(&ast).unwrap();
+    let caller = image.find_function_by_name("call_dyn").unwrap();
+    let dog = image.find_function_by_name("Dog.speak").unwrap();
+    let cat = image.find_function_by_name("Cat.speak").unwrap();
+    let unrelated = image.find_function_by_name("Unrelated.speak").unwrap();
+
+    // 1. Witnessed `&dyn Speaker` dispatch narrows to declared Speaker implementors.
+    let witnessed = reachability::analyze_with_roots(&image, &[caller.0]).unwrap();
+    assert!(witnessed.reachable_ids.contains(&dog.0), "Dog.speak must be reachable");
+    assert!(witnessed.reachable_ids.contains(&cat.0), "Cat.speak must be reachable");
+    assert!(
+        !witnessed.reachable_ids.contains(&unrelated.0),
+        "Unrelated.speak (non-Speaker) must be excluded from witnessed dyn:Speaker dispatch"
+    );
+
+    // 2. Unwitnessed `dyn:Speaker.speak` (without BindMethodReceiver) also narrows
+    //    via nominal_protocol_receiver + object_method_candidates while keeping
+    //    `called_method_names` recording `"speak"`.
+    let mut unwitnessed = image.clone();
+    let dyn_speaker_speak = unwitnessed.intern_string("dyn:Speaker.speak");
+    unwitnessed.get_function_mut(caller).unwrap().instructions = Some(vec![
+        Instruction::CallM {
+            dst: Reg(1),
+            receiver: Reg(0),
+            method_id: dyn_speaker_speak.0,
+            args: RegRange { start: Reg(0), count: 0 },
+        },
+        Instruction::Ret { value: Reg(1) },
+    ]);
+    let nominal = reachability::analyze_with_roots(&unwitnessed, &[caller.0]).unwrap();
+    assert!(nominal.reachable_ids.contains(&dog.0), "Dog.speak must be reachable");
+    assert!(nominal.reachable_ids.contains(&cat.0), "Cat.speak must be reachable");
+    assert!(
+        !nominal.reachable_ids.contains(&unrelated.0),
+        "Unrelated.speak (non-Speaker) must be excluded from nominal dyn:Speaker dispatch"
+    );
+    assert!(nominal.called_method_names.contains("speak"));
+
+    // 3. Negative control: `dyn:Dog.speak` names a Record, not a Protocol, so
+    //    narrowing must NOT fire and conservative bare-name closure retains Unrelated.speak.
+    let mut non_proto = image.clone();
+    let dyn_dog_speak = non_proto.intern_string("dyn:Dog.speak");
+    non_proto.get_function_mut(caller).unwrap().instructions = Some(vec![
+        Instruction::CallM {
+            dst: Reg(1),
+            receiver: Reg(0),
+            method_id: dyn_dog_speak.0,
+            args: RegRange { start: Reg(0), count: 0 },
+        },
+        Instruction::Ret { value: Reg(1) },
+    ]);
+    let conservative = reachability::analyze_with_roots(&non_proto, &[caller.0]).unwrap();
+    assert!(
+        conservative.reachable_ids.contains(&unrelated.0),
+        "non-protocol dyn:Dog.speak must remain conservative"
+    );
+}

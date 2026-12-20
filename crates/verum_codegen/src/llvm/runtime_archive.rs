@@ -46,7 +46,7 @@ use super::tensor_ir::TensorIR;
 use super::vbc_lowering::{PanicStrategy, declare_posix_functions_on, sweep_module_orphan_blocks_on};
 
 /// Bump whenever the cached runtime artifact layout or export contract changes.
-const RUNTIME_ARCHIVE_FORMAT_VERSION: u32 = 3;
+const RUNTIME_ARCHIVE_FORMAT_VERSION: u32 = 4;
 
 /// Paths to a validated set of pre-compiled modular runtime artifacts.
 #[derive(Debug, Clone)]
@@ -290,13 +290,19 @@ fn promote_runtime_exports(module: &Module<'_>, is_core: bool) {
             if matches!(
                 name.as_str(),
                 // Module-private atomic ownership helpers emitted locally by
-                // `RetainedCounters` in both `rt_tensor.o` and user objects.
+                // `RetainedCounters` in both `rt_tensor.o` and user objects,
+                // plus tiny `alwaysinline` hot text helpers emitted locally in
+                // every user module (`emit_hot_inline_text_helpers`) so LLVM
+                // inlines and constant-folds `__rodata` Text literals across
+                // the prebuilt-runtime boundary (T5635 / M3B).
                 // Must stay `Internal` and never enter `decls.bc`.
                 "verum_retain_u32_checked"
                     | "verum_release_local_retain_u32"
                     | "verum_release_owner_u32"
                     | "verum_retain_units_u32_checked"
                     | "verum_release_local_units_u32"
+                    | "verum_text_get_ptr"
+                    | "verum_is_text_object"
             ) {
                 // Keep Linkage::Internal.
             } else if is_core

@@ -396,15 +396,64 @@ fn analyze_body_roots_with_sites<'a>(
                         // method segment.
                         let bare = name.rsplit(['.', ':']).next().unwrap_or(name);
                         out.called_method_names.insert(bare.to_string());
-                        if called_arities.insert((bare.to_string(), args.count)) {
-                            pending_methods.push_back((bare.to_string(), args.count));
-                        }
                         // `emit_collect_drain` invokes `<Iter>.next(&mut self)`
                         // implicitly when lowering `collect` / `from_iter`.
                         if (bare == "collect" || bare == "from_iter")
                             && called_arities.insert(("next".to_string(), 0))
                         {
                             pending_methods.push_back(("next".to_string(), 0));
+                        }
+                        // T5635 / M3B: When an unwitnessed `dyn:Proto.method` names a
+                        // unique, declared `TypeKind::Protocol`, native lowering
+                        // (`instruction.rs` `nominal_protocol_receiver` +
+                        // `object_method_candidates`) can ONLY dispatch to types that
+                        // declare an implementation of `Proto`. Narrow to that proved
+                        // protocol candidate set whenever every candidate resolves
+                        // cleanly, avoiding bare-name closure over unrelated types.
+                        let has_witness_prefix = index
+                            .checked_sub(1)
+                            .and_then(|i| instrs.get(i))
+                            .is_some_and(|prev| {
+                                matches!(
+                                    prev,
+                                    Instruction::BindMethodReceiver { .. }
+                                        | Instruction::BindProtocolReceiver { .. }
+                                        | Instruction::SetCallWitness { .. }
+                                )
+                            });
+                        let narrowed_dyn_targets = if !has_witness_prefix
+                            && name.starts_with("dyn:")
+                        {
+                            module
+                                .nominal_protocol_receiver(method)
+                                .ok()
+                                .flatten()
+                                .and_then(|object| {
+                                    module
+                                        .object_method_candidates(
+                                            &object, method, args.count, None, &[],
+                                        )
+                                        .ok()
+                                })
+                                .filter(|candidates| !candidates.is_empty())
+                                .and_then(|candidates| {
+                                    let mut ids = Vec::with_capacity(candidates.len());
+                                    for (_owner, body, arguments) in candidates {
+                                        let id = module.specialized_function_id(body, &arguments)?;
+                                        module.get_function(id)?;
+                                        ids.push(id.0);
+                                    }
+                                    Some(ids)
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(ids) = narrowed_dyn_targets {
+                            for id in ids {
+                                push(id, out, queue);
+                            }
+                        } else if called_arities.insert((bare.to_string(), args.count)) {
+                            pending_methods.push_back((bare.to_string(), args.count));
                         }
                     }
                 }

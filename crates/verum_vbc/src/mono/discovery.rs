@@ -513,8 +513,52 @@ pub(crate) fn closed_method_bodies_with_defer(
     };
     let witness = prefix?;
 
-    if receiver.and_then(|ty| module.object_method_receiver(ty, method)).is_some() {
-        return None;
+    if let Some(object) = receiver.and_then(|ty| module.object_method_receiver(ty, method)) {
+        let application = match witness {
+            Instruction::BindProtocolReceiver { application, .. } => Some(application),
+            _ => None,
+        };
+        let previous = index.checked_sub(2).and_then(|i| instructions.get(i));
+        let method_arguments = match previous {
+            Some(Instruction::SetCallWitness { type_args }) => type_args.as_slice(),
+            _ => &[],
+        };
+        if !receiver.is_some_and(concrete)
+            || !application.is_none_or(concrete)
+            || !method_arguments.iter().all(concrete)
+        {
+            return None;
+        }
+        let candidates = module
+            .object_method_candidates(object, method, args.count, application, method_arguments)
+            .ok()?;
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut resolved = smallvec::SmallVec::new();
+        for (_owner, generic, arguments) in candidates {
+            if let Some(id) = module.specialized_function_id(generic, &arguments) {
+                if module.get_function(id).is_none() {
+                    return None;
+                }
+                if !resolved.contains(&id) {
+                    resolved.push(id);
+                }
+            } else {
+                let can_defer_generic = !arguments.is_empty()
+                    && module
+                        .get_function(generic)
+                        .is_some_and(|f| f.has_definition())
+                    && !module.specializations.iter().any(|entry| {
+                        entry.generic_fn == generic && entry.type_args == arguments
+                    });
+                if defer_concrete && can_defer_generic {
+                    continue;
+                }
+                return None;
+            }
+        }
+        return Some(resolved);
     }
     let previous = index.checked_sub(2).and_then(|i| instructions.get(i));
     let targets = bound_method_call(module, previous, witness, Some(call)).ok()?;

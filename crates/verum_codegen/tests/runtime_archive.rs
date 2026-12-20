@@ -144,6 +144,41 @@ fn prebuilt_runtime_builds_caches_and_lowers_user_module_without_inline_runtime(
     counters
         .get()
         .expect("user module seeded by decls.bc must emit local RetainedCounters without collision");
+    // T5635 / M3B: hot pure text helpers stay module-private `Internal` +
+    // `alwaysinline` (never exported in `decls.bc`, defined locally in the user
+    // module so LLVM folds `__rodata` Text literals across the runtime boundary).
+    let decls_only_mod =
+        verum_llvm::module::Module::parse_bitcode_from_path(&first.decls_bc, &ctx)
+            .expect("decls.bc must parse");
+    let alwaysinline_kind =
+        verum_llvm::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
+    for hot_helper in ["verum_text_get_ptr", "verum_is_text_object"] {
+        assert!(
+            decls_only_mod.get_function(hot_helper).is_none(),
+            "hot inline helper {hot_helper} must stay Internal and not enter decls.bc"
+        );
+        let local_fn = module
+            .get_function(hot_helper)
+            .unwrap_or_else(|| panic!("user module must define hot inline helper {hot_helper}"));
+        assert!(
+            local_fn.count_basic_blocks() > 0,
+            "{hot_helper} must carry an inlineable body in external-runtime mode"
+        );
+        assert_eq!(
+            local_fn.get_linkage(),
+            verum_llvm::module::Linkage::Internal,
+            "{hot_helper} must have Internal linkage in user modules"
+        );
+        assert!(
+            local_fn
+                .get_enum_attribute(
+                    verum_llvm::attributes::AttributeLoc::Function,
+                    alwaysinline_kind,
+                )
+                .is_some(),
+            "{hot_helper} must carry the LLVM alwaysinline attribute"
+        );
+    }
     for expected in [
         "verum_runtime_init",
         "verum_alloc",

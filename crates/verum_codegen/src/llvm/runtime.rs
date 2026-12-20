@@ -4515,165 +4515,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
     }
 
     fn emit_verum_is_text_object(&self, module: &Module<'ctx>) -> Result<FunctionValue<'ctx>> {
-        if let Some(f) = module.get_function("verum_is_text_object") {
-            if f.count_basic_blocks() > 0 {
-                return Ok(f);
-            }
-        }
-
-        let ctx = self.context;
-        let i64_type = ctx.i64_type();
-        let i1_type = ctx.bool_type();
-        let ptr_type = ctx.ptr_type(AddressSpace::default());
-
-        let fn_type = i1_type.fn_type(&[i64_type.into()], false);
-        let func = super::error::get_or_declare_function(module, "verum_is_text_object", fn_type);
-        // Mark as always-inline for zero overhead
-        func.add_attribute(
-            verum_llvm::attributes::AttributeLoc::Function,
-            ctx.create_enum_attribute(
-                verum_llvm::attributes::Attribute::get_named_enum_kind_id("alwaysinline"),
-                0,
-            ),
-        );
-
-        let entry = ctx.append_basic_block(func, "entry");
-        let check_ptr = ctx.append_basic_block(func, "check_ptr");
-        let check_first = ctx.append_basic_block(func, "check_first");
-        let check_len = ctx.append_basic_block(func, "check_len");
-        let ret_false = ctx.append_basic_block(func, "ret_false");
-        let ret_true = ctx.append_basic_block(func, "ret_true");
-
-        let builder = ctx.create_builder();
-
-        // Entry: reject values that can't be valid heap pointers.
-        // On 64-bit systems, heap addresses (from malloc) are:
-        //  - Above 256MB (ASLR puts heap well above program text on all platforms)
-        //  - 16-byte aligned (guaranteed by malloc on macOS/Linux/Windows)
-        //  - Below 0x7FFFFFFFFFFF (user-space canonical address)
-        builder.position_at_end(entry);
-        let val = func
-            .get_nth_param(0)
-            .or_internal("missing param 0")?
-            .into_int_value();
-        let min_ptr = i64_type.const_int(0x10000000, false); // 256MB — well below any heap start
-        let max_ptr = i64_type.const_int(0x7FFFFFFFFFFF, false);
-        let align_mask = i64_type.const_int(0xF, false);
-        let too_small = builder
-            .build_int_compare(verum_llvm::IntPredicate::ULT, val, min_ptr, "too_small")
-            .or_llvm_err()?;
-        let too_big = builder
-            .build_int_compare(verum_llvm::IntPredicate::UGT, val, max_ptr, "too_big")
-            .or_llvm_err()?;
-        let misaligned = builder
-            .build_and(val, align_mask, "align_bits")
-            .or_llvm_err()?;
-        let not_aligned = builder
-            .build_int_compare(
-                verum_llvm::IntPredicate::NE,
-                misaligned,
-                i64_type.const_zero(),
-                "not_aligned",
-            )
-            .or_llvm_err()?;
-        let bad_range = builder
-            .build_or(too_small, too_big, "bad_range")
-            .or_llvm_err()?;
-        let bad_val = builder
-            .build_or(bad_range, not_aligned, "bad_val")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(bad_val, ret_false, check_ptr)
-            .or_llvm_err()?;
-
-        // check_ptr: read obj[0] (ptr field)
-        builder.position_at_end(check_ptr);
-        let obj_ptr = builder
-            .build_int_to_ptr(val, ptr_type, "obj_ptr")
-            .or_llvm_err()?;
-        let first = builder
-            .build_load(i64_type, obj_ptr, "first")
-            .or_llvm_err()?
-            .into_int_value();
-        // If first == 0, it's an empty string Text object → true
-        let first_null = builder
-            .build_int_compare(
-                verum_llvm::IntPredicate::EQ,
-                first,
-                i64_type.const_zero(),
-                "first_null",
-            )
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(first_null, ret_true, check_first)
-            .or_llvm_err()?;
-
-        // check_first: first field should look like a valid pointer
-        builder.position_at_end(check_first);
-        let first_too_small = builder
-            .build_int_compare(verum_llvm::IntPredicate::ULT, first, min_ptr, "f_small")
-            .or_llvm_err()?;
-        let first_too_big = builder
-            .build_int_compare(verum_llvm::IntPredicate::UGT, first, max_ptr, "f_big")
-            .or_llvm_err()?;
-        let first_bad = builder
-            .build_or(first_too_small, first_too_big, "f_bad")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(first_bad, ret_false, check_len)
-            .or_llvm_err()?;
-
-        // check_len: obj[1] (len) should be 0..1000000
-        builder.position_at_end(check_len);
-        // SAFETY: GEP into object header to access the length field; the object uses the standard NewG layout (24-byte header)
-        let len_gep = unsafe {
-            builder
-                .build_in_bounds_gep(
-                    i64_type,
-                    obj_ptr,
-                    &[i64_type.const_int(1, false)],
-                    "len_gep",
-                )
-                .or_llvm_err()?
-        };
-        let len = builder
-            .build_load(i64_type, len_gep, "len")
-            .or_llvm_err()?
-            .into_int_value();
-        let len_neg = builder
-            .build_int_compare(
-                verum_llvm::IntPredicate::SLT,
-                len,
-                i64_type.const_zero(),
-                "len_neg",
-            )
-            .or_llvm_err()?;
-        let len_huge = builder
-            .build_int_compare(
-                verum_llvm::IntPredicate::SGT,
-                len,
-                i64_type.const_int(1000000, false),
-                "len_huge",
-            )
-            .or_llvm_err()?;
-        let len_bad = builder
-            .build_or(len_neg, len_huge, "len_bad")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(len_bad, ret_false, ret_true)
-            .or_llvm_err()?;
-
-        builder.position_at_end(ret_false);
-        builder
-            .build_return(Some(&i1_type.const_zero()))
-            .or_llvm_err()?;
-
-        builder.position_at_end(ret_true);
-        builder
-            .build_return(Some(&i1_type.const_all_ones()))
-            .or_llvm_err()?;
-
-        Ok(func)
+        emit_verum_is_text_object_on(self.context, module)
     }
 
     /// verum_generic_eq(a: i64, b: i64) -> i64
@@ -11797,6 +11639,274 @@ pub(super) fn define_text_extent<'ctx>(
 /// Emit LLVM IR function definitions for text helper functions.
 /// These replace the C runtime functions in verum_runtime.c.
 /// Call this once per module before lowering VBC instructions.
+/// Emit tiny pure `Linkage::Internal` + `alwaysinline` text helpers directly
+/// into a module so LLVM inlines and constant-folds `__rodata` Text literals
+/// even when the full runtime is linked from prebuilt `rt_core.o` (T5635 / M3B).
+pub(super) fn emit_hot_inline_text_helpers<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+) -> Result<()> {
+    emit_verum_text_get_ptr_on(context, module)?;
+    emit_verum_is_text_object_on(context, module)?;
+    Ok(())
+}
+
+/// Emit `verum_is_text_object(val: i64) -> i1` as `Internal` + `alwaysinline`.
+pub(super) fn emit_verum_is_text_object_on<'ctx>(
+    ctx: &'ctx Context,
+    module: &Module<'ctx>,
+) -> Result<FunctionValue<'ctx>> {
+    if let Some(f) = module.get_function("verum_is_text_object") {
+        if f.count_basic_blocks() > 0 {
+            return Ok(f);
+        }
+    }
+
+    let i64_type = ctx.i64_type();
+    let i1_type = ctx.bool_type();
+    let ptr_type = ctx.ptr_type(AddressSpace::default());
+
+    let fn_type = i1_type.fn_type(&[i64_type.into()], false);
+    let func = super::error::get_or_declare_function(module, "verum_is_text_object", fn_type);
+    func.set_linkage(verum_llvm::module::Linkage::Internal);
+    func.add_attribute(
+        verum_llvm::attributes::AttributeLoc::Function,
+        ctx.create_enum_attribute(
+            verum_llvm::attributes::Attribute::get_named_enum_kind_id("alwaysinline"),
+            0,
+        ),
+    );
+
+    let entry = ctx.append_basic_block(func, "entry");
+    let check_ptr = ctx.append_basic_block(func, "check_ptr");
+    let check_first = ctx.append_basic_block(func, "check_first");
+    let check_len = ctx.append_basic_block(func, "check_len");
+    let ret_false = ctx.append_basic_block(func, "ret_false");
+    let ret_true = ctx.append_basic_block(func, "ret_true");
+
+    let builder = ctx.create_builder();
+
+    builder.position_at_end(entry);
+    let val = func
+        .get_nth_param(0)
+        .or_internal("missing param 0")?
+        .into_int_value();
+    let min_ptr = i64_type.const_int(0x10000000, false);
+    let max_ptr = i64_type.const_int(0x7FFFFFFFFFFF, false);
+    let align_mask = i64_type.const_int(0xF, false);
+    let too_small = builder
+        .build_int_compare(verum_llvm::IntPredicate::ULT, val, min_ptr, "too_small")
+        .or_llvm_err()?;
+    let too_big = builder
+        .build_int_compare(verum_llvm::IntPredicate::UGT, val, max_ptr, "too_big")
+        .or_llvm_err()?;
+    let misaligned = builder
+        .build_and(val, align_mask, "align_bits")
+        .or_llvm_err()?;
+    let not_aligned = builder
+        .build_int_compare(
+            verum_llvm::IntPredicate::NE,
+            misaligned,
+            i64_type.const_zero(),
+            "not_aligned",
+        )
+        .or_llvm_err()?;
+    let bad_range = builder
+        .build_or(too_small, too_big, "bad_range")
+        .or_llvm_err()?;
+    let bad_val = builder
+        .build_or(bad_range, not_aligned, "bad_val")
+        .or_llvm_err()?;
+    builder
+        .build_conditional_branch(bad_val, ret_false, check_ptr)
+        .or_llvm_err()?;
+
+    builder.position_at_end(check_ptr);
+    let obj_ptr = builder
+        .build_int_to_ptr(val, ptr_type, "obj_ptr")
+        .or_llvm_err()?;
+    let first = builder
+        .build_load(i64_type, obj_ptr, "first")
+        .or_llvm_err()?
+        .into_int_value();
+    let first_null = builder
+        .build_int_compare(
+            verum_llvm::IntPredicate::EQ,
+            first,
+            i64_type.const_zero(),
+            "first_null",
+        )
+        .or_llvm_err()?;
+    builder
+        .build_conditional_branch(first_null, ret_true, check_first)
+        .or_llvm_err()?;
+
+    builder.position_at_end(check_first);
+    let first_too_small = builder
+        .build_int_compare(verum_llvm::IntPredicate::ULT, first, min_ptr, "f_small")
+        .or_llvm_err()?;
+    let first_too_big = builder
+        .build_int_compare(verum_llvm::IntPredicate::UGT, first, max_ptr, "f_big")
+        .or_llvm_err()?;
+    let first_bad = builder
+        .build_or(first_too_small, first_too_big, "f_bad")
+        .or_llvm_err()?;
+    builder
+        .build_conditional_branch(first_bad, ret_false, check_len)
+        .or_llvm_err()?;
+
+    builder.position_at_end(check_len);
+    // SAFETY: GEP into object header to access the length field; the object uses the standard NewG layout (24-byte header)
+    let len_gep = unsafe {
+        builder
+            .build_in_bounds_gep(
+                i64_type,
+                obj_ptr,
+                &[i64_type.const_int(1, false)],
+                "len_gep",
+            )
+            .or_llvm_err()?
+    };
+    let len = builder
+        .build_load(i64_type, len_gep, "len")
+        .or_llvm_err()?
+        .into_int_value();
+    let len_neg = builder
+        .build_int_compare(
+            verum_llvm::IntPredicate::SLT,
+            len,
+            i64_type.const_zero(),
+            "len_neg",
+        )
+        .or_llvm_err()?;
+    let len_huge = builder
+        .build_int_compare(
+            verum_llvm::IntPredicate::SGT,
+            len,
+            i64_type.const_int(1000000, false),
+            "len_huge",
+        )
+        .or_llvm_err()?;
+    let len_bad = builder
+        .build_or(len_neg, len_huge, "len_bad")
+        .or_llvm_err()?;
+    builder
+        .build_conditional_branch(len_bad, ret_false, ret_true)
+        .or_llvm_err()?;
+
+    builder.position_at_end(ret_false);
+    builder
+        .build_return(Some(&i1_type.const_zero()))
+        .or_llvm_err()?;
+
+    builder.position_at_end(ret_true);
+    builder
+        .build_return(Some(&i1_type.const_all_ones()))
+        .or_llvm_err()?;
+
+    Ok(func)
+}
+
+/// Emit `verum_text_get_ptr(text_obj: i64) -> ptr` as `Internal` + `alwaysinline`.
+///
+/// Body is 6 basic blocks of trivial integer + load ops; for `__rodata` Text
+/// constants (#92) LLVM's `alwaysinline` + SROA + GVN collapses it to a single
+/// `adrp + add` pair.
+pub(super) fn emit_verum_text_get_ptr_on<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+) -> Result<FunctionValue<'ctx>> {
+    if let Some(f) = module.get_function("verum_text_get_ptr") {
+        if f.count_basic_blocks() > 0 {
+            return Ok(f);
+        }
+    }
+    let i64_type = context.i64_type();
+    let ptr_type = context.ptr_type(AddressSpace::default());
+    let fn_type = ptr_type.fn_type(&[i64_type.into()], false);
+    let func = super::error::get_or_declare_function(module, "verum_text_get_ptr", fn_type);
+    func.set_linkage(verum_llvm::module::Linkage::Internal);
+    func.add_attribute(
+        verum_llvm::attributes::AttributeLoc::Function,
+        context.create_enum_attribute(
+            verum_llvm::attributes::Attribute::get_named_enum_kind_id("alwaysinline"),
+            0,
+        ),
+    );
+    let entry = context.append_basic_block(func, "entry");
+    let null_bb = context.append_basic_block(func, "null_obj");
+    let load_bb = context.append_basic_block(func, "load_ptr");
+    let check_ptr_bb = context.append_basic_block(func, "check_ptr");
+    let null_ptr_bb = context.append_basic_block(func, "null_ptr");
+    let done_bb = context.append_basic_block(func, "done");
+    let builder = context.create_builder();
+    builder.position_at_end(entry);
+
+    let empty_str = builder
+        .build_global_string_ptr("", "empty_str")
+        .or_llvm_err()?;
+
+    let text_obj = func
+        .get_nth_param(0)
+        .or_internal("missing param 0")?
+        .into_int_value();
+    let is_null = builder
+        .build_int_compare(
+            verum_llvm::IntPredicate::EQ,
+            text_obj,
+            i64_type.const_zero(),
+            "is_null",
+        )
+        .or_llvm_err()?;
+    builder
+        .build_conditional_branch(is_null, null_bb, load_bb)
+        .or_llvm_err()?;
+
+    builder.position_at_end(null_bb);
+    builder.build_unconditional_branch(done_bb).or_llvm_err()?;
+
+    builder.position_at_end(load_bb);
+    let obj_ptr = builder
+        .build_int_to_ptr(text_obj, ptr_type, "obj_ptr")
+        .or_llvm_err()?;
+    let raw_ptr_i64 = builder
+        .build_load(i64_type, obj_ptr, "raw_ptr_i64")
+        .or_llvm_err()?
+        .into_int_value();
+    let ptr_is_null = builder
+        .build_int_compare(
+            verum_llvm::IntPredicate::EQ,
+            raw_ptr_i64,
+            i64_type.const_zero(),
+            "ptr_is_null",
+        )
+        .or_llvm_err()?;
+    builder
+        .build_conditional_branch(ptr_is_null, null_ptr_bb, check_ptr_bb)
+        .or_llvm_err()?;
+
+    builder.position_at_end(check_ptr_bb);
+    let loaded_ptr = builder
+        .build_int_to_ptr(raw_ptr_i64, ptr_type, "loaded_ptr")
+        .or_llvm_err()?;
+    builder.build_unconditional_branch(done_bb).or_llvm_err()?;
+
+    builder.position_at_end(null_ptr_bb);
+    builder.build_unconditional_branch(done_bb).or_llvm_err()?;
+
+    builder.position_at_end(done_bb);
+    let phi = builder.build_phi(ptr_type, "result").or_llvm_err()?;
+    phi.add_incoming(&[
+        (&empty_str.as_pointer_value(), null_bb),
+        (&loaded_ptr, check_ptr_bb),
+        (&empty_str.as_pointer_value(), null_ptr_bb),
+    ]);
+    builder
+        .build_return(Some(&phi.as_basic_value()))
+        .or_llvm_err()?;
+    Ok(func)
+}
+
 pub fn define_text_ir_helpers<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Result<()> {
     let i64_type = context.i64_type();
     let i8_type = context.i8_type();
@@ -12023,102 +12133,7 @@ pub fn define_text_ir_helpers<'ctx>(context: &'ctx Context, module: &Module<'ctx
         builder.build_return(Some(&text)).or_llvm_err()?;
     }
 
-    // --- verum_text_get_ptr(text_obj: i64) -> ptr ---
-    // Extracts char* from Text object. Returns "" for null.
-    //
-    // **Hot inline gate** (#91 perf roadmap, parallels
-    // `RuntimeLowering::emit_verum_text_get_ptr`).  Body is 6 basic
-    // blocks of trivial integer + load ops; for `__rodata` Text
-    // constants (#92) the optimiser folds through every branch.
-    // Without `alwaysinline`, LLVM's `default<O2>` inliner cost
-    // model often keeps the call alive when there are many
-    // callers (96+ in stdlib build) — defeating the constant-
-    // folding chain.  Mark `alwaysinline` so the inliner fires
-    // unconditionally; SROA + GVN + instcombine then collapse the
-    // result to a single `adrp + add` pair on aarch64.
-    if module.get_function("verum_text_get_ptr").is_none() {
-        let fn_type = ptr_type.fn_type(&[i64_type.into()], false);
-        let func = super::error::get_or_declare_function(module, "verum_text_get_ptr", fn_type);
-        func.set_linkage(verum_llvm::module::Linkage::Internal);
-        func.add_attribute(
-            verum_llvm::attributes::AttributeLoc::Function,
-            context.create_enum_attribute(
-                verum_llvm::attributes::Attribute::get_named_enum_kind_id("alwaysinline"),
-                0,
-            ),
-        );
-        let entry = context.append_basic_block(func, "entry");
-        let null_bb = context.append_basic_block(func, "null_obj");
-        let load_bb = context.append_basic_block(func, "load_ptr");
-        let check_ptr_bb = context.append_basic_block(func, "check_ptr");
-        let null_ptr_bb = context.append_basic_block(func, "null_ptr");
-        let done_bb = context.append_basic_block(func, "done");
-        let builder = context.create_builder();
-        builder.position_at_end(entry);
-
-        let empty_str = builder
-            .build_global_string_ptr("", "empty_str")
-            .or_llvm_err()?;
-
-        let text_obj = func
-            .get_nth_param(0)
-            .or_internal("missing param 0")?
-            .into_int_value();
-        let is_null = builder
-            .build_int_compare(
-                verum_llvm::IntPredicate::EQ,
-                text_obj,
-                i64_type.const_zero(),
-                "is_null",
-            )
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(is_null, null_bb, load_bb)
-            .or_llvm_err()?;
-
-        builder.position_at_end(null_bb);
-        builder.build_unconditional_branch(done_bb).or_llvm_err()?;
-
-        builder.position_at_end(load_bb);
-        let obj_ptr = builder
-            .build_int_to_ptr(text_obj, ptr_type, "obj_ptr")
-            .or_llvm_err()?;
-        let raw_ptr_i64 = builder
-            .build_load(i64_type, obj_ptr, "raw_ptr_i64")
-            .or_llvm_err()?
-            .into_int_value();
-        let ptr_is_null = builder
-            .build_int_compare(
-                verum_llvm::IntPredicate::EQ,
-                raw_ptr_i64,
-                i64_type.const_zero(),
-                "ptr_is_null",
-            )
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(ptr_is_null, null_ptr_bb, check_ptr_bb)
-            .or_llvm_err()?;
-
-        builder.position_at_end(check_ptr_bb);
-        let loaded_ptr = builder
-            .build_int_to_ptr(raw_ptr_i64, ptr_type, "loaded_ptr")
-            .or_llvm_err()?;
-        builder.build_unconditional_branch(done_bb).or_llvm_err()?;
-
-        builder.position_at_end(null_ptr_bb);
-        builder.build_unconditional_branch(done_bb).or_llvm_err()?;
-
-        builder.position_at_end(done_bb);
-        let phi = builder.build_phi(ptr_type, "result").or_llvm_err()?;
-        phi.add_incoming(&[
-            (&empty_str.as_pointer_value(), null_bb),
-            (&loaded_ptr, check_ptr_bb),
-            (&empty_str.as_pointer_value(), null_ptr_bb),
-        ]);
-        builder
-            .build_return(Some(&phi.as_basic_value()))
-            .or_llvm_err()?;
-    }
+    emit_verum_text_get_ptr_on(context, module)?;
 
     // --- verum_text_from_cstr(s: ptr) -> i64 ---
     // Create Text object from null-terminated C string
