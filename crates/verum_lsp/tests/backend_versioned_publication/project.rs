@@ -1098,3 +1098,168 @@ async fn arity_diagnostics_keep_distinct_source_ranges_and_independent_bodies() 
         );
     }
 }
+
+#[tokio::test]
+async fn t5636_body_only_dependency_edit_skips_consumer_recheck_and_guards_properties_and_const() {
+    // 1. Body-only edit in dependency that preserves callable interface, properties,
+    //    and cleanup/sync summary must NOT re-typecheck importing consumer, must refresh
+    //    Go-to-Definition line ranges when newlines shift a symbol, and must match a cold
+    //    check bit-for-bit.
+    let project = Project::new();
+    let dep_v1 = "public const LIMIT: Int = 10;\n\
+                  public fn helper() -> Int {\n\
+                      let tmp = 1;\n\
+                      tmp\n\
+                  }\n\
+                  public fn answer() -> Int { 40 + 2 }\n";
+    let main_src = "mount dependency.{LIMIT, helper, answer};\n\
+                    fn call_helper() -> Int { helper() }\n\
+                    fn use_all() -> Int { LIMIT + answer() + call_helper() }\n";
+    let dependency = project.open("dependency.vr", dep_v1);
+    let main = project.open("main.vr", main_src);
+
+    let initial = project.snapshot(&main).await;
+    assert!(errors(&initial).is_empty(), "{initial:#}");
+    let backend = project.service.inner();
+    let checks = |uri: &Url| {
+        backend
+            .documents
+            .with_document(uri, |doc| doc.project_check_count)
+            .unwrap()
+    };
+    assert_eq!(checks(&main), 1);
+    assert_eq!(checks(&dependency), 1);
+
+    // Body-only edit inside `helper` + extra lines shifting `answer` from line 5 -> line 7!
+    let dep_v2 = "public const LIMIT: Int = 10;\n\
+                  public fn helper() -> Int {\n\
+                      let tmp = 2;\n\
+                      let extra = 1;\n\
+                      // comment shifting answer down\n\
+                      tmp - extra\n\
+                  }\n\
+                  public fn answer() -> Int { 100 - 58 }\n";
+    backend
+        .documents
+        .try_update(&dependency, dep_v2.into(), 2)
+        .unwrap();
+    let warm = project.snapshot(&main).await;
+    assert!(errors(&warm).is_empty(), "{warm:#}");
+    assert_ne!(warm["project_revision"], initial["project_revision"]);
+    assert_eq!(
+        checks(&dependency),
+        2,
+        "edited dependency itself must re-check"
+    );
+    assert_eq!(
+        checks(&main),
+        1,
+        "body-only edit in dependency must NOT re-typecheck consumer"
+    );
+    // Definition location of `answer` must reflect its shifted line (line 7, 0-based)!
+    let answer_binding = warm["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == "answer")
+        .unwrap();
+    assert_eq!(
+        answer_binding["definition"]["range"]["start"]["line"], 7,
+        "refreshed definition must track shifted line after body-only edit: {answer_binding:#}"
+    );
+
+    // Cold-vs-warm parity check against a fresh workspace containing dep_v2.
+    let cold_project = Project::new();
+    cold_project.file("dependency.vr", dep_v2);
+    let cold_main = cold_project.open("main.vr", main_src);
+    let cold = cold_project.snapshot(&cold_main).await;
+    assert_eq!(errors(&warm), errors(&cold));
+    assert_eq!(
+        warm["bindings"].as_array().unwrap().len(),
+        cold["bindings"].as_array().unwrap().len()
+    );
+    for (w, c) in warm["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(cold["bindings"].as_array().unwrap().iter())
+    {
+        assert_eq!(w["name"], c["name"]);
+        assert_eq!(w["type_display"], c["type_display"]);
+        assert_eq!(w["definition"]["range"], c["definition"]["range"]);
+    }
+
+    // 2. Negative control: cleanup-transition soundness guard! Introducing a `let`
+    //    local inside `answer` changes `source_callable_requirement` (`fn() -> Int`
+    //    to `async fn() -> Int`), so it MUST invalidate consumer and match cold.
+    let dep_v2b_cleanup = dep_v2.replace(
+        "public fn answer() -> Int { 100 - 58 }",
+        "public fn answer() -> Int {\n    let v = 42;\n    v\n}",
+    );
+    backend
+        .documents
+        .try_update(&dependency, dep_v2b_cleanup.clone(), 3)
+        .unwrap();
+    let warm_cleanup = project.snapshot(&main).await;
+    assert_eq!(
+        checks(&main),
+        2,
+        "body edit changing source_callable_requirement MUST invalidate consumer"
+    );
+    let cold_cleanup_project = Project::new();
+    cold_cleanup_project.file("dependency.vr", &dep_v2b_cleanup);
+    let cold_cleanup_main = cold_cleanup_project.open("main.vr", main_src);
+    let cold_cleanup = cold_cleanup_project.snapshot(&cold_cleanup_main).await;
+    for (w, c) in warm_cleanup["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(cold_cleanup["bindings"].as_array().unwrap().iter())
+    {
+        assert_eq!(w["name"], c["name"]);
+        assert_eq!(w["type_display"], c["type_display"]);
+        assert_eq!(w["definition"]["range"], c["definition"]["range"]);
+    }
+
+    // 3. Negative control: properties_hash pure-fn guard! Adding IO inside `helper()`
+    //    leaves its syntactic signature identical, yet MUST invalidate consumer.
+    let dep_v3_impure = "public const LIMIT: Int = 10;\n\
+                         public fn helper() -> Int {\n\
+                             print(\"side-effect\");\n\
+                             1\n\
+                         }\n\
+                         public fn answer() -> Int { 100 - 58 }\n";
+    backend
+        .documents
+        .try_update(&dependency, dep_v3_impure.into(), 4)
+        .unwrap();
+    let _impure = project.snapshot(&main).await;
+    assert_eq!(
+        checks(&main),
+        3,
+        "changing inferred computational properties of dependency body MUST invalidate consumer"
+    );
+
+    // 4. Negative control: changing a `const` initializer value MUST invalidate consumer.
+    let dep_v4_const = dep_v3_impure.replace("LIMIT: Int = 10", "LIMIT: Int = 20");
+    backend
+        .documents
+        .try_update(&dependency, dep_v4_const.clone(), 5)
+        .unwrap();
+    let _const_changed = project.snapshot(&main).await;
+    assert_eq!(
+        checks(&main),
+        4,
+        "changing a const initializer value MUST invalidate consumer"
+    );
+
+    // 5. Negative control: signature return-type change MUST invalidate and report error.
+    let dep_v5_sig = dep_v4_const.replace("fn answer() -> Int { 100 - 58 }", "fn answer() -> Bool { true }");
+    backend
+        .documents
+        .try_update(&dependency, dep_v5_sig.into(), 6)
+        .unwrap();
+    let sig_changed = project.snapshot(&main).await;
+    assert_eq!(checks(&main), 5, "signature change MUST invalidate consumer");
+    assert!(!errors(&sig_changed).is_empty(), "{sig_changed:#}");
+}

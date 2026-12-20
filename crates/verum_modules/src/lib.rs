@@ -122,6 +122,8 @@ pub use observations::{ModuleDependencies, ModuleObservations};
 pub mod error;
 pub mod exports;
 pub mod imports;
+pub mod interface_fingerprint;
+pub use interface_fingerprint::{hash_span_insensitive, module_interface_fingerprint};
 pub use verum_ast::mount_paths;
 pub mod loader;
 // File-relative mount resolution (#5 / P1.5) — plugs

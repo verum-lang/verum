@@ -107,6 +107,52 @@ impl ModuleObservations {
         reads.check(self.before.layered(), current.layered()).is_ok()
     }
 
+    /// Rebase onto `current` when every recorded read still resolves to either an
+    /// identical `ModuleInfo` or a module whose exported interface is unchanged
+    /// according to `same_interface` (T5636 / M4B).
+    ///
+    /// Structural registry metadata (`id`, `path`, `file_id`, `profile`, `exports`,
+    /// `imports`, `children`, `parent`, `cog_name`, `alias_table`, module count)
+    /// MUST still match exactly; only body-only changes inside a dependency module
+    /// whose interface + inferred properties are unchanged qualify for reuse.
+    pub fn rebase_if_interface_unchanged(
+        &mut self,
+        current: Arc<ModuleRegistry>,
+        same_interface: impl Fn(ModuleId, &ModuleInfo, &ModuleInfo) -> bool,
+    ) -> bool {
+        let unchanged = match &self.recorder {
+            None => self.before.layered().same_backing(current.layered()),
+            Some(recorder) => {
+                let reads = recorder.reads.lock();
+                reads
+                    .check_with(self.before.layered(), current.layered(), |before, after| {
+                        match (before, after) {
+                            (Some(a), Some(b)) => {
+                                same_module(Some(a), Some(b))
+                                    || (a.id == b.id
+                                        && a.path == b.path
+                                        && a.file_id == b.file_id
+                                        && a.profile == b.profile
+                                        && same_exports_span_insensitive(&a.exports, &b.exports)
+                                        && same_span_insensitive(&a.imports, &b.imports)
+                                        && a.children == b.children
+                                        && a.parent == b.parent
+                                        && same_interface(a.id, a, b))
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        }
+                    })
+                    .is_ok()
+            }
+        };
+        if !unchanged {
+            return false;
+        }
+        self.before = current;
+        true
+    }
+
     /// Seal this operation's reads. Subsequent uses of retained registry
     /// clones cannot widen the dependencies of an already completed operation.
     pub fn finish(self) -> ModuleDependencies {
@@ -194,6 +240,15 @@ impl Reads {
     }
 
     fn check(&self, before: LayeredData<'_>, current: LayeredData<'_>) -> Result<(), Text> {
+        self.check_with(before, current, same_module)
+    }
+
+    fn check_with(
+        &self,
+        before: LayeredData<'_>,
+        current: LayeredData<'_>,
+        same_entry: impl Fn(Option<&Shared<ModuleInfo>>, Option<&Shared<ModuleInfo>>) -> bool,
+    ) -> Result<(), Text> {
         if self.mutated {
             return Err("the observed module registry was modified during registration".into());
         }
@@ -210,14 +265,10 @@ impl Reads {
             return Err("the module alias table changed".into());
         }
         if self.all {
-            let same_catalog = if before.parent.is_none() && current.parent.is_none() {
-                before.local.modules == current.local.modules
-            } else {
-                before.module_count() == current.module_count()
-                    && before
-                        .iter_modules()
-                        .all(|(id, info)| same_module(Some(info), current.get_by_id_ref(*id)))
-            };
+            let same_catalog = before.module_count() == current.module_count()
+                && before
+                    .iter_modules()
+                    .all(|(id, info)| same_entry(Some(info), current.get_by_id_ref(*id)));
             if !same_catalog {
                 return Err("the observed module catalog changed".into());
             }
@@ -232,7 +283,7 @@ impl Reads {
         if let Some(id) = self
             .ids
             .iter()
-            .filter(|id| !same_module(before.get_by_id_ref(**id), current.get_by_id_ref(**id)))
+            .filter(|id| !same_entry(before.get_by_id_ref(**id), current.get_by_id_ref(**id)))
             .min()
         {
             let module = before
@@ -245,7 +296,7 @@ impl Reads {
             .paths
             .iter()
             .filter(|path| {
-                !same_module(
+                !same_entry(
                     before.lookup_by_path(path).as_ref(),
                     current.lookup_by_path(path).as_ref(),
                 )
@@ -258,7 +309,7 @@ impl Reads {
             .aliases
             .iter()
             .filter(|path| {
-                !same_module(
+                !same_entry(
                     before.lookup_by_path_aliased(path).as_ref(),
                     current.lookup_by_path_aliased(path).as_ref(),
                 )
@@ -277,4 +328,25 @@ fn same_module(before: Option<&Shared<ModuleInfo>>, current: Option<&Shared<Modu
         (None, None) => true,
         _ => false,
     }
+}
+
+fn same_span_insensitive<T: serde::Serialize + ?Sized>(a: &T, b: &T) -> bool {
+    let mut ha = blake3::Hasher::new();
+    crate::interface_fingerprint::hash_span_insensitive(&mut ha, a);
+    let mut hb = blake3::Hasher::new();
+    crate::interface_fingerprint::hash_span_insensitive(&mut hb, b);
+    ha.finalize() == hb.finalize()
+}
+
+fn same_exports_span_insensitive(a: &crate::ExportTable, b: &crate::ExportTable) -> bool {
+    let mut ea: Vec<(&str, &crate::ExportedItem)> =
+        a.all_exports().map(|(k, v)| (k.as_str(), v)).collect();
+    let mut eb: Vec<(&str, &crate::ExportedItem)> =
+        b.all_exports().map(|(k, v)| (k.as_str(), v)).collect();
+    if ea.len() != eb.len() {
+        return false;
+    }
+    ea.sort_unstable_by_key(|(k, _)| *k);
+    eb.sort_unstable_by_key(|(k, _)| *k);
+    same_span_insensitive(&ea, &eb)
 }

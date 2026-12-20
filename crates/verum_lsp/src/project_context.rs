@@ -93,6 +93,9 @@ struct Source {
     version: Option<i32>,
     owner: ModulePath,
     module_id: Option<ModuleId>,
+    /// Cached span-insensitive interface + inferred-properties fingerprint for
+    /// this module's dependency AST under the current `@cfg` configuration (T5636 / M4B).
+    interface_hash: Option<[u8; 32]>,
 }
 impl Source {
     fn dependency_ast(&self) -> Option<&Module> {
@@ -102,8 +105,15 @@ impl Source {
 }
 struct AnalysisReceipt {
     file_id: FileId,
+    self_sha256: [u8; 32],
     revision: Text,
     reads: verum_modules::ModuleObservations,
+    /// Snapshot of every project module's interface+properties fingerprint at the
+    /// generation this document was last verified (T5636 / M4B).
+    dep_interfaces: Map<ModuleId, [u8; 32]>,
+    /// Original `(source_module, original_name)` for each `ProjectBinding`, allowing
+    /// O(imports) definition-location refresh when a dependency has a body-only edit.
+    binding_targets: List<(ModuleId, Text)>,
 }
 #[derive(Default, Serialize)]
 pub struct ImportTopology {
@@ -173,6 +183,7 @@ pub struct ProjectContext {
     sources: Map<PathBuf, Source>,
     disk_cache: Map<PathBuf, CachedDiskFile>,
     disk_read_count: u64,
+    interface_reuse_count: u64,
     pub identities: List<SourceIdentity>,
     registry: Option<std::sync::Arc<ModuleRegistry>>,
     cfg: verum_ast::cfg::CfgEvaluator,
@@ -190,6 +201,9 @@ impl ProjectContext {
     }
     pub fn disk_read_count(&self) -> u64 {
         self.disk_read_count
+    }
+    pub fn interface_reuse_count(&self) -> u64 {
+        self.interface_reuse_count
     }
     pub fn invalidate_disk_path(&mut self, path: &Path) {
         self.disk_cache.remove(&path.to_path_buf());
@@ -557,6 +571,15 @@ impl ProjectContext {
                     .map(|old| old.dependency_ast().cloned())
                     .unwrap_or_else(|| crate::source_parsing::parse(&text, file_id).ok())
             } else { None };
+            let cached_interface = self
+                .sources
+                .get(&path)
+                .filter(|old| {
+                    old.text == text
+                        && old.source_mode == source_mode
+                        && configuration == self.configuration
+                })
+                .and_then(|old| old.interface_hash);
             sources.insert(
                 path.clone(),
                 Source {
@@ -570,6 +593,7 @@ impl ProjectContext {
                     version,
                     owner: owners.remove(&path).unwrap(),
                     module_id: self.sources.get(&path).and_then(|old| old.module_id),
+                    interface_hash: cached_interface,
                 },
             );
         }
@@ -612,12 +636,14 @@ impl ProjectContext {
             source.module_id.get_or_insert_with(|| registry.allocate_id());
         }
         let mut module_sources = Map::new();
+        let mut interface_hashes: Map<ModuleId, [u8; 32]> = Map::new();
         let mut issues = List::new();
-        let mut ordered: List<_> = sources.values().collect();
-        ordered.sort_by(|a, b| a.path.cmp(&b.path));
-        for source in ordered {
+        let mut ordered_paths: List<PathBuf> = sources.keys().cloned().collect();
+        ordered_paths.sort();
+        for path in ordered_paths {
             control.check()?;
-            let Some(ast) = source.dependency_ast() else {
+            let source = sources.get_mut(&path).unwrap();
+            let Some(dep_ast) = source.dependency_ast().cloned() else {
                 issues.push(format!("Cannot parse {}", source.path.display()).into());
                 continue;
             };
@@ -634,7 +660,7 @@ impl ProjectContext {
                 "Source module {} conflicts with an installed library module",
                 source.owner
             );
-            let mut ast = ast.clone();
+            let mut ast = dep_ast;
             ast.items = loader.cfg_evaluator().filter_items(&ast.items);
             // Match the compiler pipeline's implicit prelude on every project
             // module so imported sibling function signatures using prelude types
@@ -645,6 +671,11 @@ impl ProjectContext {
             {
                 verum_ast::prelude::inject_implicit_prelude_mount(&mut ast);
             }
+            let iface_hash = source
+                .interface_hash
+                .unwrap_or_else(|| compute_source_interface_hash(&ast, source.source_mode));
+            source.interface_hash = Some(iface_hash);
+            interface_hashes.insert(id, iface_hash);
             let mut info = ModuleInfo::new(
                 id,
                 source.owner.clone(),
@@ -687,15 +718,67 @@ impl ProjectContext {
                 continue;
             }
             if let Some(receipt) = self.analyses.get_mut(path) {
-                let reusable = documents.with_document(&uri, |doc| {
-                    doc.file_id == receipt.file_id
-                        && doc.analysis_revision.as_deref() == Some(receipt.revision.as_str())
-                }).unwrap_or(false) && receipt.reads.rebase_if_unchanged(base.clone());
-                if reusable {
+                let doc_matches = documents
+                    .with_document(&uri, |doc| {
+                        doc.file_id == receipt.file_id
+                            && doc.analysis_revision.as_deref() == Some(receipt.revision.as_str())
+                    })
+                    .unwrap_or(false);
+                if doc_matches && receipt.reads.rebase_if_unchanged(base.clone()) {
                     documents.with_document_mut(&uri, |doc| {
+                        doc.diagnostic_sources = diagnostic_sources.clone();
                         doc.analysis_revision = Some(revision.clone());
                     });
                     receipt.revision = revision.clone();
+                    receipt.dep_interfaces = interface_hashes.clone();
+                    continue;
+                }
+                // T5636 / M4B: If this document's own source did not change and
+                // every cross-module dependency it read kept an identical
+                // interface + inferred-properties fingerprint (body-only edit in
+                // a dependency), skip re-running TypeChecker and only refresh
+                // binding definition locations against the updated source spans.
+                let no_foreign_diags = documents
+                    .with_document(&uri, |doc| {
+                        doc.diagnostics.iter().all(|diag| {
+                            diag.primary_span()
+                                .is_none_or(|span| span.file.as_str() == uri.as_str() || span.file.is_empty())
+                        })
+                    })
+                    .unwrap_or(false);
+                if doc_matches
+                    && receipt.self_sha256 == source.sha256
+                    && no_foreign_diags
+                    && receipt.reads.rebase_if_interface_unchanged(
+                        base.clone(),
+                        |mod_id, _, _| {
+                            Some(mod_id) != source.module_id
+                                && receipt.dep_interfaces.get(&mod_id).is_some()
+                                && receipt.dep_interfaces.get(&mod_id)
+                                    == interface_hashes.get(&mod_id)
+                        },
+                    )
+                {
+                    let refresh_registry = SharedModuleRegistry::from_registry((*base).clone());
+                    let targets = receipt.binding_targets.clone();
+                    documents.with_document_mut(&uri, |doc| {
+                        doc.diagnostic_sources = diagnostic_sources.clone();
+                        doc.analysis_revision = Some(revision.clone());
+                        for (binding, (dep_mod, orig_name)) in
+                            doc.project_bindings.iter_mut().zip(targets.iter())
+                        {
+                            binding.definition = definition_location(
+                                &refresh_registry,
+                                &module_sources,
+                                &base,
+                                *dep_mod,
+                                orig_name.clone(),
+                            );
+                        }
+                    });
+                    receipt.revision = revision.clone();
+                    receipt.dep_interfaces = interface_hashes.clone();
+                    self.interface_reuse_count += 1;
                     continue;
                 }
             }
@@ -776,6 +859,7 @@ impl ProjectContext {
             checker.set_current_module(info.id);
             checker.set_current_module_path(info.path.to_string());
             control.check()?;
+            let mut binding_targets: List<(ModuleId, Text)> = List::new();
             documents.with_document_mut(&uri, |doc| -> verum_types::Result<()> {
                 doc.diagnostic_sources = diagnostic_sources.clone();
                 doc.check_project(&mut checker, &checked_module, revision.clone())?;
@@ -803,6 +887,7 @@ impl ProjectContext {
                             for binding in import.items {
                                 // Navigation and type displays share the same dependency receipt.
                                 registry.read().get(binding.source_module);
+                                let orig_name = binding.original_name.clone();
                                 let definition = definition_location(
                                     &registry,
                                     &module_sources,
@@ -822,6 +907,7 @@ impl ProjectContext {
                                 });
                                 let type_display =
                                     ty.map(|ty| ty.to_string()).unwrap_or_default().into();
+                                binding_targets.push((binding.source_module, orig_name));
                                 doc.project_bindings.push(ProjectBinding {
                                     name: binding.name,
                                     type_display,
@@ -841,7 +927,12 @@ impl ProjectContext {
                 Ok(())
             }).transpose()?;
             self.analyses.insert(path.clone(), AnalysisReceipt {
-                file_id: *document_file_id, revision: revision.clone(), reads,
+                file_id: *document_file_id,
+                self_sha256: source.sha256,
+                revision: revision.clone(),
+                reads,
+                dep_interfaces: interface_hashes.clone(),
+                binding_targets,
             });
         }
         control.check()?;
@@ -868,6 +959,200 @@ impl ProjectContext {
         Ok(true)
     }
 }
+fn compute_source_interface_hash(ast: &Module, source_mode: SourceMode) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"verum-lsp-iface-v2\0");
+    hasher.update(source_mode.as_str().as_bytes());
+    hasher.update([0]);
+    hasher.update(verum_modules::module_interface_fingerprint(ast));
+
+    // Soundness guards (T5636 / M4B):
+    // 1. Fold inferred computational properties for every declared function/method so
+    //    changing a body from pure to IO/Mutates invalidates downstream `pure fn` callers.
+    // 2. Fold each body's scope-cleanup presence and called-symbol set so changes that
+    //    flip `TypeChecker::source_callable_requirement` (e.g. adding a `let` local or a
+    //    new call edge that changes `fn() -> T` vs `async fn() -> T` or intrinsic
+    //    forwarding evidence) always invalidate downstream consumers.
+    let mut inferrer = verum_types::computational_properties::PropertyInferrer::new();
+    inferrer.seed_from_items(&ast.items);
+    let mut props_table: std::collections::BTreeMap<String, BodyInterfaceSummary> =
+        std::collections::BTreeMap::new();
+    collect_inferred_properties(&ast.items, "", &mut inferrer, &mut props_table);
+    hasher.update(b"\0props:");
+    for (name, summary) in &props_table {
+        hasher.update(name.as_bytes());
+        hasher.update(b"=");
+        for prop in &summary.properties {
+            hasher.update(prop.as_bytes());
+            hasher.update(b",");
+        }
+        hasher.update(if summary.has_scope_cleanup { b"|C1|" } else { b"|C0|" });
+        for callee in &summary.callees {
+            hasher.update(callee.as_bytes());
+            hasher.update(b",");
+        }
+        hasher.update(b";");
+    }
+    hasher.finalize().into()
+}
+
+#[derive(Default)]
+struct BodyInterfaceSummary {
+    properties: std::collections::BTreeSet<String>,
+    has_scope_cleanup: bool,
+    callees: std::collections::BTreeSet<String>,
+}
+
+struct BodySummaryCollector {
+    has_scope_cleanup: bool,
+    callees: std::collections::BTreeSet<String>,
+}
+
+impl verum_ast::visitor::Visitor for BodySummaryCollector {
+    fn visit_stmt(&mut self, stmt: &verum_ast::Stmt) {
+        use verum_ast::StmtKind;
+        match &stmt.kind {
+            StmtKind::Let { value: Some(_), .. }
+            | StmtKind::LetElse { .. }
+            | StmtKind::Expr { .. } => {
+                self.has_scope_cleanup = true;
+            }
+            _ => {}
+        }
+        verum_ast::visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &verum_ast::Expr) {
+        use verum_ast::expr::{ExprKind, UnOp};
+        match &expr.kind {
+            ExprKind::Closure { .. } => {
+                self.callees.insert("<closure>".to_string());
+                return;
+            }
+            ExprKind::Call { func, .. } => {
+                if let ExprKind::Path(path) = &func.kind {
+                    self.callees.insert(format!("call:{path}"));
+                } else {
+                    self.callees.insert("call:<indirect>".to_string());
+                }
+            }
+            ExprKind::MethodCall { method, .. } => {
+                self.has_scope_cleanup = true;
+                self.callees.insert(format!("method:{}", method.name));
+            }
+            ExprKind::Await(_) => {
+                self.callees.insert("<await>".to_string());
+            }
+            ExprKind::Yield(_) => {
+                self.callees.insert("<yield>".to_string());
+            }
+            ExprKind::Spawn { .. } => {
+                self.callees.insert("<spawn>".to_string());
+            }
+            ExprKind::Select { .. } => {
+                self.callees.insert("<select>".to_string());
+            }
+            ExprKind::For { .. } | ExprKind::Match { .. } => {
+                self.has_scope_cleanup = true;
+            }
+            ExprKind::Field { .. }
+            | ExprKind::TupleIndex { .. }
+            | ExprKind::OptionalChain { .. }
+            | ExprKind::Index { .. } => {
+                self.has_scope_cleanup = true;
+            }
+            ExprKind::Unary {
+                op: UnOp::Ref | UnOp::RefMut,
+                ..
+            } => {
+                self.has_scope_cleanup = true;
+            }
+            ExprKind::Binary { op, .. } if op.is_assignment() => {
+                self.has_scope_cleanup = true;
+            }
+            _ => {}
+        }
+        verum_ast::visitor::walk_expr(self, expr);
+    }
+
+    fn visit_item(&mut self, _: &verum_ast::Item) {
+        // Nested item declarations disable lexical source_body_calls in verum_types.
+        self.callees.insert("<nested-item>".to_string());
+    }
+}
+
+fn summarize_function_body(func: &verum_ast::decl::FunctionDecl) -> (bool, std::collections::BTreeSet<String>) {
+    use verum_ast::visitor::Visitor;
+    let mut collector = BodySummaryCollector {
+        has_scope_cleanup: false,
+        callees: std::collections::BTreeSet::new(),
+    };
+    if let verum_common::Maybe::Some(body) = &func.body {
+        match body {
+            verum_ast::FunctionBody::Block(block) => collector.visit_block(block),
+            verum_ast::FunctionBody::Expr(expr) => collector.visit_expr(expr),
+        }
+    }
+    (collector.has_scope_cleanup, collector.callees)
+}
+
+fn collect_inferred_properties(
+    items: &[verum_ast::Item],
+    prefix: &str,
+    inferrer: &mut verum_types::computational_properties::PropertyInferrer,
+    out: &mut std::collections::BTreeMap<String, BodyInterfaceSummary>,
+) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Function(func) => {
+                let key = if prefix.is_empty() {
+                    func.name.name.to_string()
+                } else {
+                    format!("{prefix}.{}", func.name.name)
+                };
+                let props = inferrer
+                    .context()
+                    .get_function_properties(&func.name.name)
+                    .cloned()
+                    .unwrap_or_else(|| inferrer.infer_function_decl(func));
+                let (has_cleanup, callees) = summarize_function_body(func);
+                let entry = out.entry(key).or_default();
+                for p in props.iter() {
+                    entry.properties.insert(format!("{p:?}"));
+                }
+                entry.has_scope_cleanup |= has_cleanup;
+                entry.callees.extend(callees);
+            }
+            ItemKind::Impl(imp) => {
+                for (idx, impl_item) in imp.items.iter().enumerate() {
+                    if let verum_ast::decl::ImplItemKind::Function(func) = &impl_item.kind {
+                        let key = format!("{prefix}#impl{idx}.{}", func.name.name);
+                        let props = inferrer.infer_function_decl(func);
+                        let (has_cleanup, callees) = summarize_function_body(func);
+                        let entry = out.entry(key).or_default();
+                        for p in props.iter() {
+                            entry.properties.insert(format!("{p:?}"));
+                        }
+                        entry.has_scope_cleanup |= has_cleanup;
+                        entry.callees.extend(callees);
+                    }
+                }
+            }
+            ItemKind::Module(m) => {
+                if let verum_common::Maybe::Some(inner) = &m.items {
+                    let sub_prefix = if prefix.is_empty() {
+                        m.name.name.to_string()
+                    } else {
+                        format!("{prefix}.{}", m.name.name)
+                    };
+                    collect_inferred_properties(inner, &sub_prefix, inferrer, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn module_path(root: &Path, path: &Path, prefix: &str) -> Result<ModulePath> {
     let relative = path.strip_prefix(root)?;
     let mut parts: List<Text> = relative
