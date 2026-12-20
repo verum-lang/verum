@@ -39,41 +39,140 @@ RINGS_TOML = CORE / "rings.toml"
 MOUNT_RE = re.compile(r"\bmount\s+([^;]+);", re.S)
 
 
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
 def strip_comments(src: str) -> str:
-    """Remove // line comments and /* */ blocks, preserving string bodies."""
-    out = []
+    """Mask comments and string/char literals per grammar/verum.ebnf.
+
+    Preserves all newline characters so downstream line-number reporting stays
+    exact across multiline block comments and raw multiline strings.
+    """
+    out: list[str] = []
     i, n = 0, len(src)
-    in_str = in_chr = False
     while i < n:
         c = src[i]
         nxt = src[i + 1] if i + 1 < n else ""
-        if in_str:
-            if c == "\\":
-                out.append("  "); i += 2; continue
-            if c == '"':
-                in_str = False
-            out.append(c); i += 1; continue
-        if in_chr:
-            if c == "\\":
-                out.append("  "); i += 2; continue
-            if c == "'":
-                in_chr = False
-            out.append(c); i += 1; continue
-        if c == '"':
-            in_str = True; out.append(c); i += 1; continue
-        if c == "'":
-            in_chr = True; out.append(c); i += 1; continue
+
+        # Line comment: // ... up to (not including) newline.
         if c == "/" and nxt == "/":
             while i < n and src[i] != "\n":
+                out.append(" ")
                 i += 1
             continue
+
+        # Nested block comment: /* ... */ preserving all newlines.
         if c == "/" and nxt == "*":
+            depth = 1
+            out.append("  ")
             i += 2
-            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
-                i += 1
-            i += 2
+            while i < n and depth > 0:
+                if i + 1 < n and src[i] == "/" and src[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif i + 1 < n and src[i] == "*" and src[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
             continue
-        out.append(c); i += 1
+
+        # Raw string: r#{1,4}"..."#{1,4} (excluding r#""" which is a triple-quoted
+        # multiline tagged literal handled by the """ branch below).
+        if c == "r" and nxt == "#" and (i == 0 or not _is_ident_char(src[i - 1])):
+            hashes = 0
+            while i + 1 + hashes < n and src[i + 1 + hashes] == "#" and hashes < 5:
+                hashes += 1
+            quote_pos = i + 1 + hashes
+            if 1 <= hashes <= 4 and quote_pos < n and src[quote_pos] == '"':
+                is_single_hash_triple = (
+                    hashes == 1
+                    and quote_pos + 2 < n
+                    and src[quote_pos + 1] == '"'
+                    and src[quote_pos + 2] == '"'
+                )
+                if not is_single_hash_triple:
+                    closer = '"' + ("#" * hashes)
+                    opener_len = quote_pos + 1 - i
+                    out.append(" " * opener_len)
+                    i = quote_pos + 1
+                    while i < n:
+                        if src.startswith(closer, i):
+                            out.append(" " * len(closer))
+                            i += len(closer)
+                            break
+                        out.append("\n" if src[i] == "\n" else " ")
+                        i += 1
+                    continue
+
+        # Raw multiline string: """...""" (including f"""...""" and tag#"""...""").
+        # Matches Verum's quote-doubling rule: any run of N >= 3 consecutive quotes
+        # closes the literal (N - 3 literal quotes + 3 closing quotes).
+        if c == '"' and i + 2 < n and src[i + 1] == '"' and src[i + 2] == '"':
+            out.append("   ")
+            i += 3
+            while i < n:
+                if src[i] == '"':
+                    run_start = i
+                    while i < n and src[i] == '"':
+                        i += 1
+                    run_len = i - run_start
+                    out.append(" " * run_len)
+                    if run_len >= 3:
+                        break
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+
+        # Plain/interpolated/byte/tagged string: "..."
+        if c == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                ch = src[i]
+                if ch == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if src[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if ch == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+
+        # Character / byte-character literal: '...'
+        if c == "'":
+            out.append(" ")
+            i += 1
+            while i < n:
+                ch = src[i]
+                if ch == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if src[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if ch == "'":
+                    out.append(" ")
+                    i += 1
+                    break
+                if ch == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                out.append(" ")
+                i += 1
+            continue
+
+        out.append(c)
+        i += 1
     return "".join(out)
 
 
