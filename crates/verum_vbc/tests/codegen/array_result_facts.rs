@@ -312,14 +312,6 @@ fn unknown_flow_before_a_later_allocation_cannot_establish_a_body_summary() {
             expected_type: 1,
             deopt_offset: 4,
         },
-        Instruction::Call {
-            dst: Reg(0),
-            func_id: 42,
-            args: crate::instruction::RegRange {
-                start: Reg(0),
-                count: 0,
-            },
-        },
     ] {
         assert_eq!(
             straight_line_array_return(&[
@@ -332,6 +324,41 @@ fn unknown_flow_before_a_later_allocation_cannot_establish_a_body_summary() {
                 Instruction::Ret { value: Reg(270) },
             ]),
             None
+        );
+    }
+}
+
+#[test]
+fn opaque_calls_clear_prior_storage_and_lengths_but_allow_fresh_packed_results() {
+    use super::straight_line_array_return;
+    use crate::instruction::RegRange;
+    use crate::types::{TypeId, TypeRef};
+
+    let args = RegRange { start: Reg(0), count: 0 };
+    for call in [
+        Instruction::Call { dst: Reg(0), func_id: 42, args },
+        Instruction::CallG {
+            dst: Reg(0),
+            func_id: 42,
+            type_args: vec![TypeRef::Concrete(TypeId::U8)],
+            args,
+        },
+        Instruction::CallM { dst: Reg(0), receiver: Reg(1), method_id: 42, args },
+    ] {
+        let length = Instruction::LoadI { dst: Reg(128), value: 2 };
+        let create = allocation(Reg(270), Reg(128), Reg(257), None);
+        let ret = Instruction::Ret { value: Reg(270) };
+        assert_eq!(
+            straight_line_array_return(&[length.clone(), create.clone(), call.clone(), ret.clone()]),
+            None,
+        );
+        assert_eq!(
+            straight_line_array_return(&[length.clone(), call.clone(), create.clone(), ret.clone()]),
+            None,
+        );
+        assert_eq!(
+            straight_line_array_return(&[call, length, create, ret]),
+            Some(ArrayResultFact::Packed { width: 1, float: false, count: 2 }),
         );
     }
 }
