@@ -27,7 +27,14 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: crates/verum_workbench/ui/package-lock.json
-      - run: npm ci
+      # The hosted job also runs for forks. Studio uses public packages only.
+      # Fetch their locked tarballs from npm with the original integrity hashes.
+      # Keep the developer registry and the checked-in lockfile unchanged.
+      - name: Install locked Studio dependencies without registry credentials
+        run: >-
+          npm ci --registry=https://registry.npmjs.org/
+          --replace-registry-host=registry.omnitron.dev
+          --ignore-scripts --no-audit --no-fund
         working-directory: crates/verum_workbench/ui
       - run: npm run check && npm test && npm run build
         working-directory: crates/verum_workbench/ui
