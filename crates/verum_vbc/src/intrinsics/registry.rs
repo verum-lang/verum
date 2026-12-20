@@ -4454,7 +4454,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     Intrinsic {
         name: "io_wait_readable",
         category: IntrinsicCategory::Syscall,
-        hints: &[IntrinsicHint::IoEffect],
+        hints: &[IntrinsicHint::IoEffect, IntrinsicHint::RequiresPermission],
         param_count: 2,
         return_count: 1,
         strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::IoWaitReadable),
@@ -4464,7 +4464,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     Intrinsic {
         name: "io_wait_writable",
         category: IntrinsicCategory::Syscall,
-        hints: &[IntrinsicHint::IoEffect],
+        hints: &[IntrinsicHint::IoEffect, IntrinsicHint::RequiresPermission],
         param_count: 2,
         return_count: 1,
         strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::IoWaitWritable),
