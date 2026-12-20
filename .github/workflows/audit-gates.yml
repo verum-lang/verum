@@ -63,14 +63,20 @@ jobs:
       - name: Check compiler-derived arithmetic and record updates with Lean
         run: |
           curl --fail --location --silent --show-error https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
-          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain leanprover/lean4:v4.35.0
+          lean_toolchain=$(cat verification/external/lean/lean-toolchain)
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain "$lean_toolchain"
           export PATH="$HOME/.elan/bin:$PATH"
-          export VERUM_REPLAY_RUSTC="$(rustup which --toolchain nightly-2026-08-21 rustc)"
-          export VERUM_REPLAY_LEAN="$(elan which lean)"
+          # elan which only resolves an installed toolchain on a fresh runner.
+          elan toolchain install "$lean_toolchain"
+          VERUM_REPLAY_RUSTC=$(rustup which --toolchain nightly-2026-08-21 rustc)
+          VERUM_REPLAY_LEAN=$(ELAN_TOOLCHAIN="$lean_toolchain" elan which lean)
+          "$VERUM_REPLAY_RUSTC" --version
+          "$VERUM_REPLAY_LEAN" --version
+          export VERUM_REPLAY_RUSTC VERUM_REPLAY_LEAN
           python3 -m unittest discover -s verification/external/rust_mir
           python3 verification/external/rust_mir/check_shift.py \
-            --rustc "$(rustup which --toolchain nightly-2026-08-21 rustc)" \
-            --lean "$(elan which lean)" \
+            --rustc "$VERUM_REPLAY_RUSTC" \
+            --lean "$VERUM_REPLAY_LEAN" \
             --output "$RUNNER_TEMP/native-shift-replay"
           python3 verification/external/rust_mir/check_constructor_merge.py \
             --rustc "$VERUM_REPLAY_RUSTC" \
@@ -184,7 +190,7 @@ jobs:
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
             | sh -s -- -y --default-toolchain "$(cat verification/external/lean/lean-toolchain)"
-          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -747,7 +753,7 @@ jobs:
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
             | sh -s -- -y --default-toolchain "$(cat verification/external/lean/lean-toolchain)"
-          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Install Coq / Rocq
         run: |
@@ -789,7 +795,7 @@ jobs:
 
       - name: Add Isabelle to PATH
         if: steps.cache-isabelle.outputs.cache-hit == 'true' || steps.install-isabelle.outputs.available == 'true'
-        run: echo "/opt/Isabelle2025-2/bin" >> $GITHUB_PATH
+        run: echo "/opt/Isabelle2025-2/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo
         uses: actions/cache@v4
