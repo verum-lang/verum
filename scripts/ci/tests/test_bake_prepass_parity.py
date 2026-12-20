@@ -11,7 +11,11 @@ GATE = Path("scripts/ci/check_bake_prepass_parity.py")
 CODEGEN = Path("crates/verum_vbc/src/codegen/mod.rs")
 INTERFACE = CODEGEN.with_name("declaration_interface.rs")
 BOOTSTRAP = Path("crates/verum_compiler/src/pipeline/stdlib_bootstrap.rs")
-BAKE_CALL = ".collect_owned_unit_declarations(ast_modules)"
+PRECOMPILE = Path("crates/verum_compiler/src/precompile.rs")
+PRECOMPILER = Path("crates/verum_stdlib_precompiler/src/main.rs")
+BAKE_CALL = ".collect_owned_unit_declarations(ast_modules.as_slice())"
+GRAPH_CALL = ".collect_owned_declaration_interface_with_blankets(&sources, true)"
+WORKER_CALL = "let outcome = compile_core_module_from_snapshot("
 
 
 class BakePrepassBoundaryTests(unittest.TestCase):
@@ -19,7 +23,7 @@ class BakePrepassBoundaryTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="verum-prepass-gate-")
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name)
-        for relative in (GATE, CODEGEN, INTERFACE, BOOTSTRAP):
+        for relative in (GATE, CODEGEN, INTERFACE, BOOTSTRAP, PRECOMPILE, PRECOMPILER):
             destination = self.repo / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes((ROOT / relative).read_bytes())
@@ -54,7 +58,7 @@ class BakePrepassBoundaryTests(unittest.TestCase):
         self.replace_once(
             BOOTSTRAP, BAKE_CALL,
             ".collect_owned_unit_declarations(\n"
-            "                /* codegen.collect_ignored() */ ast_modules,\n"
+            "                /* codegen.collect_ignored() */ ast_modules.as_slice(),\n"
             "            )",
         )
         result = self.run_gate()
@@ -126,7 +130,15 @@ class BakePrepassBoundaryTests(unittest.TestCase):
             '.skip(ast_modules); // codegen' + BAKE_CALL + '\n'
             '        let message = r#"codegen' + BAKE_CALL + '"#;\n        Ok(())',
         )
-        self.assert_refused("expected exactly one `codegen.collect_owned_unit_declarations(ast_modules)`")
+        self.assert_refused("expected exactly one `codegen.collect_owned_unit_declarations(ast_modules.as_slice())`")
+
+    def test_nested_comment_cannot_supply_a_missing_bake_call(self):
+        self.replace_once(BOOTSTRAP, BAKE_CALL, ".skip() /* /* previous call */ codegen" + BAKE_CALL + " */")
+        self.assert_refused("expected exactly one `codegen.collect_owned_unit_declarations(ast_modules.as_slice())`")
+
+    def test_arguments_cannot_come_from_a_different_receiver(self):
+        self.replace_once(BOOTSTRAP, BAKE_CALL, ".collect_owned_unit_declarations(&[])?; other_codegen" + BAKE_CALL)
+        self.assert_refused("expected exactly one `codegen.collect_owned_unit_declarations(ast_modules.as_slice())`")
 
     def test_bootstrap_cannot_drop_file_owners(self):
         self.replace_once(BOOTSTRAP, BAKE_CALL, ".collect_unit_declarations(ast_modules)")
@@ -138,9 +150,90 @@ class BakePrepassBoundaryTests(unittest.TestCase):
         )
         self.assert_refused("the declaration interface calls `self.collect_unit_declarations(...)` directly")
 
-    def test_bootstrap_must_run_the_executable_collector(self):
-        self.replace_once(BOOTSTRAP, "self.compile_core_module_from_ast(", "self.other_compiler(")
+    def test_precompiler_must_enter_the_checked_pipeline(self):
+        self.replace_once(PRECOMPILE, ".compile_core_with_origin(Some(&origin))", ".compile_core()")
+        self.assert_refused("expected exactly one `pipeline.compile_core_with_origin(Some(&origin))`")
+
+    def test_precompiler_cannot_skip_the_archive_producer(self):
+        self.replace_once(PRECOMPILER, "precompile::precompile_stdlib(&cfg)", "precompile::other(&cfg)")
+        self.assert_refused("The stdlib precompiler must invoke precompile_stdlib once")
+
+    def test_unused_precompiler_worker_does_not_count(self):
+        self.replace_once(PRECOMPILER, ".spawn(run)", ".spawn(other)")
+        self.assert_refused("The stdlib precompiler must run its worker")
+
+    def test_bootstrap_must_build_the_graph_before_workers(self):
+        self.replace_once(BOOTSTRAP, "self.collect_core_declaration_interfaces(", "self.other_graph(")
         self.assert_refused("Expected ordered stdlib phases")
+
+    def change_bootstrap(self, anchor, before, replacement):
+        path = self.repo / BOOTSTRAP
+        source = path.read_text(encoding="utf-8")
+        self.assertEqual(source.count(anchor), 1, f"fixture anchor: {anchor}")
+        offset = source.index(anchor) + len(anchor)
+        self.assertIn(before, source[offset:])
+        path.write_text(source[:offset] + source[offset:].replace(before, replacement, 1), encoding="utf-8")
+
+    def test_bootstrap_must_run_the_executable_collector(self):
+        self.change_bootstrap("if workers <= 1 {", WORKER_CALL, "let outcome = other_compiler(")
+        self.assert_refused("The serial branch must pass the matching files")
+
+    def test_serial_calls_cannot_replace_a_parallel_worker(self):
+        self.change_bootstrap(".into_par_iter()", WORKER_CALL, "let outcome = other_compiler(")
+        self.replace_once(BOOTSTRAP, WORKER_CALL, WORKER_CALL + "&snapshot); " + WORKER_CALL)
+        self.assert_refused("The parallel branch must pass the matching files")
+
+    def test_worker_must_receive_the_source_files_for_its_module(self):
+        self.change_bootstrap("if workers <= 1 {", "files.as_slice(),", "&[],")
+        self.assert_refused("The serial branch must pass the matching files")
+
+    def test_worker_must_preserve_source_ownership(self):
+        self.change_bootstrap("fn compile_core_module_from_snapshot(",
+                              "file.owner.as_str(), &file.ast", "module.name.as_str(), &file.ast")
+        self.assert_refused("The snapshot worker must collect every file with its source owner")
+
+    def test_graph_must_preserve_source_ownership(self):
+        self.change_bootstrap("fn collect_core_declaration_interfaces(",
+                              "file.owner.as_str(), &file.ast", "module.name.as_str(), &file.ast")
+        self.assert_refused("The declaration graph must collect every file with its source owner")
+
+    def test_interface_cannot_drop_graph_owners(self):
+        self.replace_once(BOOTSTRAP, GRAPH_CALL, GRAPH_CALL.replace("&sources", "&[]"))
+        self.assert_refused("expected exactly one `declarations.collect_owned_declaration_interface_with_blankets")
+
+    def test_stdlib_interface_must_include_blankets(self):
+        self.replace_once(BOOTSTRAP, GRAPH_CALL, GRAPH_CALL.replace("true", "false"))
+        self.assert_refused("expected exactly one `declarations.collect_owned_declaration_interface_with_blankets")
+
+    def test_interface_must_forward_blanket_policy(self):
+        self.replace_once(INTERFACE, "self.register_pending_default_methods(include_blankets)",
+                          "self.register_pending_default_methods(false)")
+        self.assert_refused("expected exactly one `self.register_pending_default_methods(include_blankets)`")
+
+    def test_regular_interface_must_use_the_same_collector(self):
+        self.replace_once(INTERFACE, ".collect_owned_declaration_interface_with_blankets(sources, false)",
+                          ".other_declarations(sources)")
+        self.assert_refused("expected exactly one `self.collect_owned_declaration_interface_with_blankets")
+
+    def test_workers_must_import_frozen_blankets(self):
+        self.replace_once(BOOTSTRAP, "codegen.import_blanket_impls(&snapshot.blanket_impls);", "")
+        self.assert_refused("expected exactly one `codegen.import_blanket_impls(&snapshot.blanket_impls)`")
+
+    def test_snapshot_must_carry_the_blankets(self):
+        self.replace_once(BOOTSTRAP, "blanket_impls: std::mem::take(&mut self.global_blanket_impl_registry)",
+                          "blanket_impls: Vec::new()")
+        self.assert_refused("The snapshot must carry the graph's blanket implementations")
+
+    def test_executable_collector_cannot_run_twice(self):
+        self.replace_once(BOOTSTRAP, BAKE_CALL, BAKE_CALL + "?; codegen" + BAKE_CALL)
+        self.assert_refused("expected exactly one `codegen.collect_owned_unit_declarations(ast_modules.as_slice())`")
+
+    def test_snapshot_collection_cannot_follow_body_compilation(self):
+        compile_call = ".compile_owned_unit_items(ast_modules.as_slice(), ItemFailurePolicy::Strict)"
+        self.replace_once(BOOTSTRAP, BAKE_CALL, ".temporary()")
+        self.replace_once(BOOTSTRAP, compile_call, BAKE_CALL)
+        self.replace_once(BOOTSTRAP, ".temporary()", compile_call)
+        self.assert_refused("Changed stdlib pass order")
 
 
 if __name__ == "__main__":
