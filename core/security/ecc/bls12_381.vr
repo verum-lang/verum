@@ -1,116 +1,26 @@
 // =============================================================================
 // security/ecc/bls12_381.vr — BLS12-381 pairing-friendly curve + signatures
 // =============================================================================
-// Layer: 2 (core primitive)
-// Dependencies: core, core.hash.crypto.{sha256, blake3}
+// Layer: 1.5 (byte-primitive cryptography)
+// Dependencies: core, core.collections.list, core.hash.crypto.sha256,
+//               core.subtle.constant_time, core.security.ecc
 // References:
 //  - draft-irtf-cfrg-bls-signature-05 (IETF, BLS Signatures)
 //  - draft-irtf-cfrg-pairing-friendly-curves-11 (IETF, BLS12-381 pinning)
 //  - Sean Bowe, "BLS12-381: New zk-SNARK Elliptic Curve Construction" (2017)
-//  - hash-to-curve: RFC 9380 §8.8.1 (BLS12381G1_XMD:SHA-256_SSWU_RO_)
-//  - hash-to-curve: RFC 9380 §8.8.2 (BLS12381G2_XMD:SHA-256_SSWU_RO_)
+//  - RFC 9380 §8.8.1 (BLS12381G1_XMD:SHA-256_SSWU_RO_)
+//  - RFC 9380 §8.8.2 (BLS12381G2_XMD:SHA-256_SSWU_RO_)
+//  - Renes-Costello-Batina ePrint 2015/1060 (Complete Projective Addition)
+//  - Hayashida-Hayasaka-Teruya ePrint 2020/875 (Optimal Final Exponentiation)
+//  - Bowe 2019 & Scott 2021 (Fast G1 / G2 Subgroup Checks)
 // =============================================================================
 //
-
-// BLS12-381 is the pairing-friendly elliptic curve adopted by every
-// modern protocol that needs short signatures + threshold aggregation:
-//
-
-//  * Ethereum 2.0 / Eth-PoS (BLS validator signatures)
-//  * Filecoin (verifier proofs, deal signatures)
-//  * Zcash Sapling (Groth16 + Halo2 over BLS12-381)
-//  * Algorand (compact certificates)
-//  * Drand (threshold randomness beacon)
-//  * Chia (BLS aggregation in PoSpace+PoT)
-//
-
-// # Curve summary
-//
-
-//  * Prime field 𝔽_p with p ≈ 2^381 (381-bit modulus, ~128-bit
-//    classical security).
-//  * G1: prime-order subgroup of E(𝔽_p) of order r ≈ 2^255.
-//    Compressed point: 48 B.
-//  * G2: prime-order subgroup of E'(𝔽_p^2) of same order r.
-//    Compressed point: 96 B.
-//  * GT: r-th roots of unity in 𝔽_p^12. Pairing target.
-//    Compressed: 576 B (12 × 48 B).
-//  * Pairing e: G1 × G2 → GT (optimal Ate pairing, Miller loop
-//    over 64 bits).
-//
-
-// # Signature variants (draft-irtf-cfrg-bls-signature §3)
-//
-
-// The IETF draft fixes two ciphersuite layouts:
-//
-
-//  * **BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_** — short
-//    signatures (G1 = 48 B), longer public keys (G2 = 96 B).
-//  * **BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_** — longer
-//    signatures (G2 = 96 B), shorter public keys (G1 = 48 B).
-//
-
-// The G2-signature variant is canonical for *threshold-aggregation*
-// validator BFT (Eth2, Drand). The G1-signature variant is canonical
-// for *individual-signature* heavy paths (Filecoin StorageMarket).
-//
-
-// This module surfaces both via `BlsCipherSuite`. Default at v0.1:
-// G2-signature (BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_) — matches
-// IETF "minimal-pubkey-size" draft default and Eth2 production.
-//
-
-// # Aggregation
-//
-
-// Two distinct primitives often confused:
-//
-
-//  * **Plain aggregation** — Σ σ_i over distinct (pk_i, m_i). Each
-//    signer signs *their own* message; the aggregate signature
-//    verifies all of (pk_i, m_i) at once. **Susceptible to
-//    rogue-key attacks** without proof-of-possession.
-//  * **Multi-sig** (= "aggregation with same message") — Σ σ_i where
-//    every signer signed the *same* m. Used for Eth2 attestations,
-//    Drand round signatures. **Requires PoP** to be safe (or the
-//    BLS Anti-Rogue-Key trick from Boneh–Drijvers–Neven 2018).
-//
-
-// The module exposes both with explicit naming; the safer
-// `verify_with_pop` form is the recommended default.
-//
-
-// # Threshold signing
-//
-
-// `t-of-n` Shamir-style threshold over G2 (BDN18 §3): the secret-key
-// shares are scalars in 𝔽_r distributed via Shamir; each share
-// produces a partial signature; combining ≥ t partial sigs reconstructs
-// the BLS signature under the group public key. Operationally:
-// validator-set BFT vote aggregation, Drand round assembly.
-//
-
-// # Architecture — intrinsic-backed
-//
-
-// Hot loops route through `@intrinsic("verum.crypto.bls12_381_*")`:
-//
-
-//  * `verum.crypto.bls12_381_g1_*`   — G1 group ops
-//  * `verum.crypto.bls12_381_g2_*`   — G2 group ops
-//  * `verum.crypto.bls12_381_pairing` — optimal Ate pairing
-//  * `verum.crypto.bls12_381_sign`   — sk-side signing
-//  * `verum.crypto.bls12_381_verify` — pairing equation check
-//  * `verum.crypto.bls12_381_aggregate_sigs` — sigma-add
-//  * `verum.crypto.bls12_381_aggregate_pks`  — pubkey-add
-//  * `verum.crypto.bls12_381_threshold_combine` — Lagrange-combine
-//
-
-// Backend is supplied by `blst` (Supranational, audited) — same
-// implementation lineage that powers Eth2 consensus clients.
-//
-
+// 100% Pure-Verum implementation using 32-bit-limb CIOS Montgomery arithmetic
+// over UInt64 (12 limbs for F_p, 8 limbs for F_r), tower F_{p^2} -> F_{p^6}
+// -> F_{p^12}, complete projective E_1 / E_2 group laws, RFC 9380 SSWU +
+// 11-isogeny / 3-isogeny + cofactor clearing, optimal Ate multi-pairing,
+// and full IETF draft-05 BLS signatures, PoP, aggregation, and threshold
+// Shamir reconstruction. Zero FFI, zero C shims, zero unregistered intrinsics.
 // =============================================================================
 
 @arch_module(
@@ -119,32 +29,35 @@
     lifecycle: Lifecycle.Definition
 )
 module core.security.ecc.bls12_381;
+
+mount core.collections.list.{List};
+mount core.hash.crypto.sha256.{H_INIT, K};
+mount core.subtle.constant_time.{constant_time_eq};
 mount core.security.ecc.{scalar_below_order_le, sample_scalar_le};
 
 // =============================================================================
 // Sizes (draft-irtf-cfrg-bls-signature §3 + draft-pairing-friendly-curves §4.2.1)
 // =============================================================================
 
-/// Prime field 𝔽_p modulus byte length (381 bits, padded to 48 B).
+/// Prime field F_p modulus byte length (381 bits, padded to 48 B).
 public const FP_SIZE: Int = 48;
 
-/// G1 compressed point — 48 B (1 sign-bit packed into the high bit).
+/// G1 compressed point — 48 B (3 flag bits packed into the top of byte 0).
 public const G1_COMPRESSED_SIZE: Int = 48;
 
 /// G1 uncompressed point — 96 B (X || Y).
 public const G1_UNCOMPRESSED_SIZE: Int = 96;
 
-/// G2 compressed point — 96 B.
+/// G2 compressed point — 96 B (X_1 || X_0).
 public const G2_COMPRESSED_SIZE: Int = 96;
 
 /// G2 uncompressed point — 192 B.
 public const G2_UNCOMPRESSED_SIZE: Int = 192;
 
-/// GT element — 576 B (12 × FP_SIZE).
+/// GT element — 576 B (12 * FP_SIZE).
 public const GT_SIZE: Int = 576;
 
-/// Scalar field 𝔽_r (curve subgroup order). 32 B little-endian
-/// canonical encoding; values ≥ r are rejected.
+/// Scalar field F_r (curve subgroup order). 32 B little-endian canonical encoding.
 public const SCALAR_SIZE: Int = 32;
 
 /// Encoded BLS secret keys occupy 32 bytes.
@@ -154,27 +67,48 @@ public const SECRET_KEY_SIZE: Int = 32;
 // Ciphersuite — variant (which group hosts the signature)
 // =============================================================================
 
-/// BLS signature ciphersuite — chooses which group hosts signatures
-/// vs public keys. Wire-incompatible across variants; both pin
-/// SHA-256 as the hash + SSWU as the hash-to-curve method per RFC 9380.
 public type BlsCipherSuite is
     /// G1 hosts public keys (48 B), G2 hosts signatures (96 B).
-    /// **Recommended for threshold + multi-sig** — every modern
-    /// validator-set BFT chain uses this variant. IETF "minimal-pubkey-
-    /// size" default.
     | MinPk
     /// G2 hosts public keys (96 B), G1 hosts signatures (48 B).
-    /// Used where individual signatures dominate (Filecoin
-    /// StorageMarket, BLS-anchored content addressing).
     | MinSig;
 
+implement Clone for BlsCipherSuite {
+    fn clone(&self) -> BlsCipherSuite {
+        match self {
+            BlsCipherSuite.MinPk => BlsCipherSuite.MinPk,
+            BlsCipherSuite.MinSig => BlsCipherSuite.MinSig,
+        }
+    }
+}
+
+implement Copy for BlsCipherSuite {}
+
+implement PartialEq for BlsCipherSuite {
+    fn eq(&self, other: &BlsCipherSuite) -> Bool {
+        match (self, other) {
+            (BlsCipherSuite.MinPk, BlsCipherSuite.MinPk) => true,
+            (BlsCipherSuite.MinSig, BlsCipherSuite.MinSig) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for BlsCipherSuite {}
+
 implement BlsCipherSuite {
-    /// Domain-separation tag from RFC 9380 §8.8 — pinned by IETF
-    /// draft-irtf-cfrg-bls-signature §4.2.3 ("ciphersuite ID").
+    /// Domain-separation tag from RFC 9380 §8.8 / IETF draft §4.2.3.
     public fn dst(&self) -> Text {
         match self {
             MinPk => "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_",
             MinSig => "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_",
+        }
+    }
+
+    fn pop_dst(&self) -> Text {
+        match self {
+            MinPk => "BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_",
+            MinSig => "BLS_POP_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_",
         }
     }
 
@@ -194,29 +128,29 @@ implement BlsCipherSuite {
 }
 
 // =============================================================================
-// Group elements — opaque carriers backed by intrinsic state
+// Group elements — canonical compressed / target representations
 // =============================================================================
 
-/// G1 point. Compressed-form bytes for wire; the runtime memoises
-/// the uncompressed Jacobian form in a side handle for hot ops.
+/// G1 point in canonical 48-byte Zcash compressed form.
+@derive(Clone, Copy)
 public type G1Point is {
     bytes: [Byte; 48],
 };
 
-/// G2 point.
+/// G2 point in canonical 96-byte Zcash compressed form.
+@derive(Clone, Copy)
 public type G2Point is {
     bytes: [Byte; 96],
 };
 
-/// GT (target group) element. Constructed by `pairing` only; never
-/// transmitted on wire — equality of GT elements is the only operation
-/// callers need (the BLS verify equation reduces to one GT equality).
+/// GT (target group) element in canonical 576-byte form (12 x 48B BE).
+@derive(Clone, Copy)
 public type GTElement is {
     bytes: [Byte; 576],
 };
 
-/// 32-byte canonical scalar 𝔽_r little-endian. Out-of-range scalars
-/// are rejected at decode time.
+/// 32-byte canonical scalar F_r little-endian.
+@derive(Clone, Copy)
 public type Scalar is {
     bytes: [Byte; 32],
 };
@@ -226,36 +160,26 @@ public type Scalar is {
 // =============================================================================
 
 public type BlsError is
-    /// Wire bytes do not decode to a curve point (sub-group check
-    /// failed, infinity flag inconsistent, off-curve).
     | InvalidPoint(Text)
-    /// Scalar is out of [0, r) range.
     | InvalidScalar
-    /// Public key was small-order or rejected by sub-group membership.
     | InvalidPublicKey
-    /// Signature wire-form malformed (length, infinity, off-curve).
     | InvalidSignature(Text)
-    /// Pairing equation rejected — signature does not authenticate.
     | VerificationFailed
-    /// Number of (pk_i, m_i) inputs to aggregate-verify mismatch.
     | AggregateMismatch(Text)
-    /// Threshold reconstruction failed: too few shares, duplicate
-    /// indices, or shares from inconsistent committees.
     | ThresholdRebuildFailed(Text)
-    /// Backend intrinsic absent.
     | BackendNotReady;
 
 implement Display for BlsError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            InvalidPoint(why)         => f.write_str(f"BLS12-381: invalid point ({why})".as_str()),
-            InvalidScalar             => f.write_str("BLS12-381: scalar out of [0, r)"),
-            BlsError.InvalidPublicKey          => f.write_str("BLS12-381: invalid public key"),
-            InvalidSignature(why)     => f.write_str(f"BLS12-381: invalid signature ({why})".as_str()),
-            BlsError.VerificationFailed        => f.write_str("BLS12-381: signature verification failed"),
-            AggregateMismatch(why)    => f.write_str(f"BLS12-381: aggregate mismatch ({why})".as_str()),
+            InvalidPoint(why)           => f.write_str(f"BLS12-381: invalid point ({why})".as_str()),
+            InvalidScalar               => f.write_str("BLS12-381: scalar out of [0, r)"),
+            BlsError.InvalidPublicKey   => f.write_str("BLS12-381: invalid public key"),
+            InvalidSignature(why)       => f.write_str(f"BLS12-381: invalid signature ({why})".as_str()),
+            BlsError.VerificationFailed => f.write_str("BLS12-381: signature verification failed"),
+            AggregateMismatch(why)      => f.write_str(f"BLS12-381: aggregate mismatch ({why})".as_str()),
             ThresholdRebuildFailed(why) => f.write_str(f"BLS12-381: threshold rebuild ({why})".as_str()),
-            BackendNotReady           => f.write_str("BLS12-381: backend intrinsic not ready"),
+            BackendNotReady             => f.write_str("BLS12-381: backend intrinsic not ready"),
         }
     }
 }
@@ -263,48 +187,2697 @@ implement Display for BlsError {
 implement Debug for BlsError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            InvalidPoint(why)            => f.write_str(f"InvalidPoint({why})".as_str()),
-            InvalidScalar                => f.write_str("InvalidScalar"),
-            BlsError.InvalidPublicKey             => f.write_str("InvalidPublicKey"),
-            InvalidSignature(why)        => f.write_str(f"InvalidSignature({why})".as_str()),
-            BlsError.VerificationFailed           => f.write_str("VerificationFailed"),
-            AggregateMismatch(why)       => f.write_str(f"AggregateMismatch({why})".as_str()),
-            ThresholdRebuildFailed(why)  => f.write_str(f"ThresholdRebuildFailed({why})".as_str()),
-            BackendNotReady              => f.write_str("BackendNotReady"),
+            InvalidPoint(why)           => f.write_str(f"InvalidPoint({why})".as_str()),
+            InvalidScalar               => f.write_str("InvalidScalar"),
+            BlsError.InvalidPublicKey   => f.write_str("InvalidPublicKey"),
+            InvalidSignature(why)       => f.write_str(f"InvalidSignature({why})".as_str()),
+            BlsError.VerificationFailed => f.write_str("VerificationFailed"),
+            AggregateMismatch(why)      => f.write_str(f"AggregateMismatch({why})".as_str()),
+            ThresholdRebuildFailed(why) => f.write_str(f"ThresholdRebuildFailed({why})".as_str()),
+            BackendNotReady             => f.write_str("BackendNotReady"),
         }
     }
 }
 
 // =============================================================================
-// Group operations — G1
+// Internal AOT-safe buffers, field elements, curve representations
+// =============================================================================
+
+type BlsB32 is { b: [Int; 32] };
+type BlsB48 is { b: [Int; 48] };
+type BlsB64 is { b: [Int; 64] };
+type BlsB96 is { b: [Int; 96] };
+
+type BlsShaH8 is { h: [UInt32; 8] };
+type BlsShaW64 is { w: [UInt32; 64] };
+
+/// Base field element F_p in 12 x 32-bit limbs (Montgomery form a * 2^384 mod p).
+@derive(Clone, Copy)
+type BlsFp is { w: [UInt64; 12] };
+type BlsWork14 is { w: [UInt64; 14] };
+
+/// Scalar field element F_r in 8 x 32-bit limbs (Montgomery form a * 2^256 mod r).
+/// Shared inside `core.security` for Halo2/KZG10 reuse.
+@derive(Clone, Copy)
+public(in core.security) type BlsFr is { w: [UInt64; 8] };
+type BlsWork10 is { w: [UInt64; 10] };
+
+@derive(Clone, Copy)
+type BlsFp2 is { c0: BlsFp, c1: BlsFp };
+@derive(Clone, Copy)
+type BlsFp6 is { c0: BlsFp2, c1: BlsFp2, c2: BlsFp2 };
+@derive(Clone, Copy)
+type BlsFp12 is { c0: BlsFp6, c1: BlsFp6 };
+
+@derive(Clone, Copy)
+type BlsG1Proj is { x: BlsFp, y: BlsFp, z: BlsFp };
+@derive(Clone, Copy)
+type BlsG1Affine is { x: BlsFp, y: BlsFp, infinity: Bool };
+@derive(Clone, Copy)
+type BlsG2Proj is { x: BlsFp2, y: BlsFp2, z: BlsFp2 };
+@derive(Clone, Copy)
+type BlsG2Affine is { x: BlsFp2, y: BlsFp2, infinity: Bool };
+
+type BlsLineEval is { c00: BlsFp2, c01: BlsFp2, c11: BlsFp2 };
+
+const FP_M0_INV_NEG: UInt64 = 0xFFFCFFFD_u64;
+const FR_M0_INV_NEG: UInt64 = 0xFFFFFFFF_u64;
+const BLS_X_ABS: UInt64 = 0xD201000000010000_u64;
+const MASK32: UInt64 = 0xFFFFFFFF_u64;
+
+fn bls_b32_zero() -> BlsB32 { BlsB32 { b: [0; 32] } }
+fn bls_b48_zero() -> BlsB48 { BlsB48 { b: [0; 48] } }
+fn bls_b64_zero() -> BlsB64 { BlsB64 { b: [0; 64] } }
+fn bls_b96_zero() -> BlsB96 { BlsB96 { b: [0; 96] } }
+
+// =============================================================================
+// AOT-safe SHA-256, HMAC-SHA-256, HKDF-SHA-256, expand_message_xmd
+// =============================================================================
+
+fn bls_sha256_compress(st: &mut BlsShaH8, blk: &BlsB64) {
+    let mut w = BlsShaW64 { w: [0_u32; 64] };
+    let mut i = 0;
+    while i < 16 {
+        let j = i * 4;
+        w.w[i] = ((blk.b[j] as UInt32) << 24_u32)
+            | ((blk.b[j + 1] as UInt32) << 16_u32)
+            | ((blk.b[j + 2] as UInt32) << 8_u32)
+            | (blk.b[j + 3] as UInt32);
+        i = i + 1;
+    }
+    i = 16;
+    while i < 64 {
+        let s0 = w.w[i - 15].rotate_right(7_u32)
+            ^ w.w[i - 15].rotate_right(18_u32)
+            ^ (w.w[i - 15] >> 3_u32);
+        let s1 = w.w[i - 2].rotate_right(17_u32)
+            ^ w.w[i - 2].rotate_right(19_u32)
+            ^ (w.w[i - 2] >> 10_u32);
+        w.w[i] = w.w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w.w[i - 7])
+            .wrapping_add(s1);
+        i = i + 1;
+    }
+
+    let mut a = st.h[0];
+    let mut b = st.h[1];
+    let mut c = st.h[2];
+    let mut d = st.h[3];
+    let mut e = st.h[4];
+    let mut f = st.h[5];
+    let mut g = st.h[6];
+    let mut h = st.h[7];
+
+    let mut r = 0;
+    while r < 64 {
+        let s1 = e.rotate_right(6_u32) ^ e.rotate_right(11_u32) ^ e.rotate_right(25_u32);
+        let ch = (e & f) ^ ((e ^ 0xFFFFFFFF_u32) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[r])
+            .wrapping_add(w.w[r]);
+        let s0 = a.rotate_right(2_u32) ^ a.rotate_right(13_u32) ^ a.rotate_right(22_u32);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+        r = r + 1;
+    }
+
+    st.h[0] = st.h[0].wrapping_add(a);
+    st.h[1] = st.h[1].wrapping_add(b);
+    st.h[2] = st.h[2].wrapping_add(c);
+    st.h[3] = st.h[3].wrapping_add(d);
+    st.h[4] = st.h[4].wrapping_add(e);
+    st.h[5] = st.h[5].wrapping_add(f);
+    st.h[6] = st.h[6].wrapping_add(g);
+    st.h[7] = st.h[7].wrapping_add(h);
+}
+
+fn bls_sha256_slice(data: &[Byte]) -> BlsB32 {
+    let mut st = BlsShaH8 {
+        h: [
+            H_INIT[0], H_INIT[1], H_INIT[2], H_INIT[3],
+            H_INIT[4], H_INIT[5], H_INIT[6], H_INIT[7],
+        ],
+    };
+    let n = data.len();
+    let mut blk = bls_b64_zero();
+    let mut pos = 0;
+    while pos + 64 <= n {
+        let mut i = 0;
+        while i < 64 {
+            blk.b[i] = data[pos + i] as Int;
+            i = i + 1;
+        }
+        bls_sha256_compress(&mut st, &blk);
+        pos = pos + 64;
+    }
+    let mut rem = 0;
+    while pos < n {
+        blk.b[rem] = data[pos] as Int;
+        rem = rem + 1;
+        pos = pos + 1;
+    }
+    blk.b[rem] = 0x80;
+    rem = rem + 1;
+    if rem > 56 {
+        while rem < 64 {
+            blk.b[rem] = 0;
+            rem = rem + 1;
+        }
+        bls_sha256_compress(&mut st, &blk);
+        rem = 0;
+    }
+    while rem < 56 {
+        blk.b[rem] = 0;
+        rem = rem + 1;
+    }
+    let total_bits: UInt64 = (n as UInt64) * 8_u64;
+    blk.b[56] = ((total_bits >> 56_u64) & 0xFF_u64) as Int;
+    blk.b[57] = ((total_bits >> 48_u64) & 0xFF_u64) as Int;
+    blk.b[58] = ((total_bits >> 40_u64) & 0xFF_u64) as Int;
+    blk.b[59] = ((total_bits >> 32_u64) & 0xFF_u64) as Int;
+    blk.b[60] = ((total_bits >> 24_u64) & 0xFF_u64) as Int;
+    blk.b[61] = ((total_bits >> 16_u64) & 0xFF_u64) as Int;
+    blk.b[62] = ((total_bits >> 8_u64) & 0xFF_u64) as Int;
+    blk.b[63] = (total_bits & 0xFF_u64) as Int;
+    bls_sha256_compress(&mut st, &blk);
+
+    let mut out = bls_b32_zero();
+    let mut i = 0;
+    while i < 8 {
+        let v = st.h[i];
+        out.b[i * 4 + 0] = ((v >> 24_u32) & 0xFF_u32) as Int;
+        out.b[i * 4 + 1] = ((v >> 16_u32) & 0xFF_u32) as Int;
+        out.b[i * 4 + 2] = ((v >> 8_u32) & 0xFF_u32) as Int;
+        out.b[i * 4 + 3] = (v & 0xFF_u32) as Int;
+        i = i + 1;
+    }
+    out
+}
+
+fn bls_hmac_sha256(key: &BlsB32, msg: &[Byte]) -> BlsB32 {
+    let mut inner: List<Byte> = List.with_capacity(64 + msg.len());
+    let mut i = 0;
+    while i < 32 {
+        inner.push((key.b[i] ^ 0x36) as Byte);
+        i = i + 1;
+    }
+    while i < 64 {
+        inner.push(0x36 as Byte);
+        i = i + 1;
+    }
+    let mut j = 0;
+    while j < msg.len() {
+        inner.push(msg[j]);
+        j = j + 1;
+    }
+    let ih = bls_sha256_slice(inner.as_slice());
+
+    let mut outer: List<Byte> = List.with_capacity(96);
+    i = 0;
+    while i < 32 {
+        outer.push((key.b[i] ^ 0x5C) as Byte);
+        i = i + 1;
+    }
+    while i < 64 {
+        outer.push(0x5C as Byte);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 32 {
+        outer.push(ih.b[i] as Byte);
+        i = i + 1;
+    }
+    bls_sha256_slice(outer.as_slice())
+}
+
+/// RFC 9380 §5.3.1 expand_message_xmd with SHA-256 (b_in_bytes = 32, s_in_bytes = 64).
+fn expand_message_xmd_sha256(msg: &[Byte], dst: &[Byte], len_in_bytes: Int) -> List<Byte> {
+    let mut dst_prime: List<Byte> = List.new();
+    if dst.len() > 255 {
+        let prefix_txt: Text = "H2C-OVERSIZE-DST-".to_text();
+        let prefix = prefix_txt.as_bytes();
+        let mut buf: List<Byte> = List.with_capacity(prefix.len() + dst.len());
+        let mut i = 0;
+        while i < prefix.len() { buf.push(prefix[i]); i = i + 1; }
+        i = 0;
+        while i < dst.len() { buf.push(dst[i]); i = i + 1; }
+        let h = bls_sha256_slice(buf.as_slice());
+        i = 0;
+        while i < 32 { dst_prime.push(h.b[i] as Byte); i = i + 1; }
+        dst_prime.push(32 as Byte);
+    } else {
+        let mut i = 0;
+        while i < dst.len() { dst_prime.push(dst[i]); i = i + 1; }
+        dst_prime.push(dst.len() as Byte);
+    }
+
+    let ell = (len_in_bytes + 31) / 32;
+    let mut msg_prime: List<Byte> = List.with_capacity(64 + msg.len() + 3 + dst_prime.len());
+    let mut i = 0;
+    while i < 64 { msg_prime.push(0 as Byte); i = i + 1; }
+    i = 0;
+    while i < msg.len() { msg_prime.push(msg[i]); i = i + 1; }
+    msg_prime.push(((len_in_bytes >> 8) & 0xFF) as Byte);
+    msg_prime.push((len_in_bytes & 0xFF) as Byte);
+    msg_prime.push(0 as Byte);
+    i = 0;
+    while i < dst_prime.len() { msg_prime.push(dst_prime[i]); i = i + 1; }
+
+    let b0 = bls_sha256_slice(msg_prime.as_slice());
+
+    let mut b1_in: List<Byte> = List.with_capacity(33 + dst_prime.len());
+    i = 0;
+    while i < 32 { b1_in.push(b0.b[i] as Byte); i = i + 1; }
+    b1_in.push(1 as Byte);
+    i = 0;
+    while i < dst_prime.len() { b1_in.push(dst_prime[i]); i = i + 1; }
+    let mut prev = bls_sha256_slice(b1_in.as_slice());
+
+    let mut uniform: List<Byte> = List.with_capacity(ell * 32);
+    i = 0;
+    while i < 32 { uniform.push(prev.b[i] as Byte); i = i + 1; }
+
+    let mut ctr = 2;
+    while ctr <= ell {
+        let mut bi_in: List<Byte> = List.with_capacity(33 + dst_prime.len());
+        i = 0;
+        while i < 32 {
+            bi_in.push((b0.b[i] ^ prev.b[i]) as Byte);
+            i = i + 1;
+        }
+        bi_in.push(ctr as Byte);
+        i = 0;
+        while i < dst_prime.len() { bi_in.push(dst_prime[i]); i = i + 1; }
+        prev = bls_sha256_slice(bi_in.as_slice());
+        i = 0;
+        while i < 32 { uniform.push(prev.b[i] as Byte); i = i + 1; }
+        ctr = ctr + 1;
+    }
+
+    let mut out: List<Byte> = List.with_capacity(len_in_bytes);
+    i = 0;
+    while i < len_in_bytes {
+        out.push(uniform[i]);
+        i = i + 1;
+    }
+    out
+}
+
+// =============================================================================
+// Base Field F_p (381-bit prime, 12 x 32-bit CIOS Montgomery arithmetic)
+// =============================================================================
+
+fn fp_zero() -> BlsFp { BlsFp { w: [0_u64; 12] } }
+
+fn fp_one_raw() -> BlsFp {
+    BlsFp { w: [1_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64] }
+}
+
+fn fp_one() -> BlsFp { fp_r_mont() }
+
+fn fp_is_zero(a: &BlsFp) -> Bool {
+    let mut acc: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 12 { acc = acc | a.w[i]; i = i + 1; }
+    acc == 0_u64
+}
+
+fn fp_eq(a: &BlsFp, b: &BlsFp) -> Bool {
+    let mut diff: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 12 { diff = diff | (a.w[i] ^ b.w[i]); i = i + 1; }
+    diff == 0_u64
+}
+
+/// Compare unsigned 384-bit values: -1 if a < b, 0 if a == b, 1 if a > b.
+fn fp_cmp_raw(a: &BlsFp, b: &BlsFp) -> Int {
+    let mut i = 11;
+    while i >= 0 {
+        if a.w[i] < b.w[i] { return -1; }
+        if a.w[i] > b.w[i] { return 1; }
+        i = i - 1;
+    }
+    0
+}
+
+fn fp_select(cond: Bool, a: &BlsFp, b: &BlsFp) -> BlsFp {
+    let mask: UInt64 = if cond { 0xFFFFFFFFFFFFFFFF_u64 } else { 0_u64 };
+    let nmask: UInt64 = mask ^ 0xFFFFFFFFFFFFFFFF_u64;
+    let mut out = fp_zero();
+    let mut i = 0;
+    while i < 12 {
+        out.w[i] = (a.w[i] & mask) | (b.w[i] & nmask);
+        i = i + 1;
+    }
+    out
+}
+
+fn fp_sub_raw_borrow(a: &BlsFp, b: &BlsFp) -> (BlsFp, UInt64) {
+    let mut out = fp_zero();
+    let mut borrow: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 12 {
+        let sub = b.w[i] + borrow;
+        if a.w[i] >= sub {
+            out.w[i] = a.w[i] - sub;
+            borrow = 0_u64;
+        } else {
+            out.w[i] = (0x100000000_u64 + a.w[i]) - sub;
+            borrow = 1_u64;
+        }
+        i = i + 1;
+    }
+    (out, borrow)
+}
+
+fn fp_add(a: &BlsFp, b: &BlsFp) -> BlsFp {
+    let mut sum = fp_zero();
+    let mut carry: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 12 {
+        let t = a.w[i] + b.w[i] + carry;
+        sum.w[i] = t & MASK32;
+        carry = t >> 32_u64;
+        i = i + 1;
+    }
+    let m = fp_mod_p();
+    let (reduced, borrow) = fp_sub_raw_borrow(&sum, &m);
+    let use_reduced = (carry != 0_u64) || (borrow == 0_u64);
+    fp_select(use_reduced, &reduced, &sum)
+}
+
+fn fp_sub(a: &BlsFp, b: &BlsFp) -> BlsFp {
+    let (diff, borrow) = fp_sub_raw_borrow(a, b);
+    if borrow == 0_u64 {
+        return diff;
+    }
+    let m = fp_mod_p();
+    let mut out = fp_zero();
+    let mut carry: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 12 {
+        let t = diff.w[i] + m.w[i] + carry;
+        out.w[i] = t & MASK32;
+        carry = t >> 32_u64;
+        i = i + 1;
+    }
+    out
+}
+
+fn fp_neg(a: &BlsFp) -> BlsFp {
+    if fp_is_zero(a) {
+        return fp_zero();
+    }
+    let m = fp_mod_p();
+    let (res, _) = fp_sub_raw_borrow(&m, a);
+    res
+}
+
+fn fp_double(a: &BlsFp) -> BlsFp { fp_add(a, a) }
+
+fn fp_mul(a: &BlsFp, b: &BlsFp) -> BlsFp {
+    let m = fp_mod_p();
+    let mut t = BlsWork14 { w: [0_u64; 14] };
+    let mut i = 0;
+    while i < 12 {
+        let ai = a.w[i];
+        let mut carry: UInt64 = 0_u64;
+        let mut j = 0;
+        while j < 12 {
+            let prod = t.w[j] + ai * b.w[j] + carry;
+            t.w[j] = prod & MASK32;
+            carry = prod >> 32_u64;
+            j = j + 1;
+        }
+        let s1 = t.w[12] + carry;
+        t.w[12] = s1 & MASK32;
+        t.w[13] = s1 >> 32_u64;
+
+        let u = (t.w[0].wrapping_mul(FP_M0_INV_NEG)) & MASK32;
+        let c0 = t.w[0] + u * m.w[0];
+        carry = c0 >> 32_u64;
+        j = 1;
+        while j < 12 {
+            let prod = t.w[j] + u * m.w[j] + carry;
+            t.w[j - 1] = prod & MASK32;
+            carry = prod >> 32_u64;
+            j = j + 1;
+        }
+        let s2 = t.w[12] + carry;
+        t.w[11] = s2 & MASK32;
+        t.w[12] = t.w[13] + (s2 >> 32_u64);
+        t.w[13] = 0_u64;
+
+        i = i + 1;
+    }
+
+    let mut res = fp_zero();
+    i = 0;
+    while i < 12 {
+        res.w[i] = t.w[i];
+        i = i + 1;
+    }
+    let (reduced, borrow) = fp_sub_raw_borrow(&res, &m);
+    let use_reduced = (t.w[12] != 0_u64) || (borrow == 0_u64);
+    fp_select(use_reduced, &reduced, &res)
+}
+
+fn fp_sq(a: &BlsFp) -> BlsFp { fp_mul(a, a) }
+
+fn fp_to_mont(a_raw: &BlsFp) -> BlsFp {
+    let r2 = fp_r2_mont();
+    fp_mul(a_raw, &r2)
+}
+
+fn fp_from_mont(a_mont: &BlsFp) -> BlsFp {
+    let one = fp_one_raw();
+    fp_mul(a_mont, &one)
+}
+
+fn fp_pow_raw_exp(base: &BlsFp, exp: &BlsFp) -> BlsFp {
+    let mut acc = fp_one();
+    let mut started = false;
+    let mut limb = 11;
+    while limb >= 0 {
+        let w = exp.w[limb];
+        let mut bit = 31;
+        while bit >= 0 {
+            if started {
+                acc = fp_sq(&acc);
+            }
+            if ((w >> (bit as UInt64)) & 1_u64) != 0_u64 {
+                if started {
+                    acc = fp_mul(&acc, base);
+                } else {
+                    acc = *base;
+                    started = true;
+                }
+            }
+            bit = bit - 1;
+        }
+        limb = limb - 1;
+    }
+    acc
+}
+
+fn fp_inv(a: &BlsFp) -> BlsFp {
+    if fp_is_zero(a) {
+        return fp_zero();
+    }
+    let exp = fp_p_minus_2_raw();
+    fp_pow_raw_exp(a, &exp)
+}
+
+fn fp_sqrt(a: &BlsFp) -> Maybe<BlsFp> {
+    if fp_is_zero(a) {
+        return Maybe.Some(fp_zero());
+    }
+    let exp = fp_p_plus_1_div_4_raw();
+    let y = fp_pow_raw_exp(a, &exp);
+    let check = fp_sq(&y);
+    if fp_eq(&check, a) {
+        Maybe.Some(y)
+    } else {
+        Maybe.None
+    }
+}
+
+fn fp_is_lex_largest(a_mont: &BlsFp) -> Bool {
+    let raw = fp_from_mont(a_mont);
+    let half = fp_p_minus_1_div_2_raw();
+    fp_cmp_raw(&raw, &half) > 0
+}
+
+fn fp_sgn0(a_mont: &BlsFp) -> Int {
+    let raw = fp_from_mont(a_mont);
+    (raw.w[0] & 1_u64) as Int
+}
+
+fn fp_from_be48_strict(bytes: &BlsB48) -> Maybe<BlsFp> {
+    let mut raw = fp_zero();
+    let mut limb = 0;
+    while limb < 12 {
+        let off = 44 - limb * 4;
+        raw.w[limb] = ((bytes.b[off] as UInt64) << 24_u64)
+            | ((bytes.b[off + 1] as UInt64) << 16_u64)
+            | ((bytes.b[off + 2] as UInt64) << 8_u64)
+            | (bytes.b[off + 3] as UInt64);
+        limb = limb + 1;
+    }
+    let m = fp_mod_p();
+    if fp_cmp_raw(&raw, &m) >= 0 {
+        return Maybe.None;
+    }
+    Maybe.Some(fp_to_mont(&raw))
+}
+
+fn fp_to_be48(a_mont: &BlsFp) -> BlsB48 {
+    let raw = fp_from_mont(a_mont);
+    let mut out = bls_b48_zero();
+    let mut limb = 0;
+    while limb < 12 {
+        let off = 44 - limb * 4;
+        let w = raw.w[limb];
+        out.b[off]     = ((w >> 24_u64) & 0xFF_u64) as Int;
+        out.b[off + 1] = ((w >> 16_u64) & 0xFF_u64) as Int;
+        out.b[off + 2] = ((w >> 8_u64) & 0xFF_u64) as Int;
+        out.b[off + 3] = (w & 0xFF_u64) as Int;
+        limb = limb + 1;
+    }
+    out
+}
+
+/// Convert 64 big-endian bytes starting at `off` into F_p (exact mod p).
+fn fp_from_be64_mod_p(bytes: &[Byte], off: Int) -> BlsFp {
+    let mut hi = fp_zero();
+    let mut lo = fp_zero();
+    let mut limb = 0;
+    while limb < 8 {
+        let ho = off + (28 - limb * 4);
+        hi.w[limb] = ((bytes[ho] as UInt64) << 24_u64)
+            | ((bytes[ho + 1] as UInt64) << 16_u64)
+            | ((bytes[ho + 2] as UInt64) << 8_u64)
+            | (bytes[ho + 3] as UInt64);
+        let lo_off = off + 32 + (28 - limb * 4);
+        lo.w[limb] = ((bytes[lo_off] as UInt64) << 24_u64)
+            | ((bytes[lo_off + 1] as UInt64) << 16_u64)
+            | ((bytes[lo_off + 2] as UInt64) << 8_u64)
+            | (bytes[lo_off + 3] as UInt64);
+        limb = limb + 1;
+    }
+    // Both hi and lo are < 2^256 < p, so direct fp_to_mont is exact.
+    let hi_m = fp_to_mont(&hi);
+    let lo_m = fp_to_mont(&lo);
+    let s256 = fp_2_256_mont();
+    let hi_shifted = fp_mul(&hi_m, &s256);
+    fp_add(&hi_shifted, &lo_m)
+}
+
+// =============================================================================
+// Scalar Field F_r (255-bit prime, 8 x 32-bit CIOS Montgomery arithmetic)
+// =============================================================================
+
+fn fr_mod_r() -> BlsFr {
+    BlsFr {
+        w: [
+            0x00000001_u64, 0xFFFFFFFF_u64, 0xFFFE5BFE_u64, 0x53BDA402_u64,
+            0x09A1D805_u64, 0x3339D808_u64, 0x299D7D48_u64, 0x73EDA753_u64,
+        ],
+    }
+}
+
+fn fr_r_mont() -> BlsFr {
+    BlsFr {
+        w: [
+            0xFFFFFFFE_u64, 0x00000001_u64, 0x00034802_u64, 0x5884B7FA_u64,
+            0xECBC4FF5_u64, 0x998C4FEF_u64, 0xACC5056F_u64, 0x1824B159_u64,
+        ],
+    }
+}
+
+fn fr_r2_mont() -> BlsFr {
+    BlsFr {
+        w: [
+            0xF3F29C6D_u64, 0xC999E990_u64, 0x87925C23_u64, 0x2B6CEDCB_u64,
+            0x7254398F_u64, 0x05D31496_u64, 0x9F59FF11_u64, 0x0748D9D9_u64,
+        ],
+    }
+}
+
+fn fr_r_minus_2_raw() -> BlsFr {
+    BlsFr {
+        w: [
+            0xFFFFFFFF_u64, 0xFFFFFFFE_u64, 0xFFFE5BFE_u64, 0x53BDA402_u64,
+            0x09A1D805_u64, 0x3339D808_u64, 0x299D7D48_u64, 0x73EDA753_u64,
+        ],
+    }
+}
+
+fn fr_one_raw() -> BlsFr {
+    BlsFr { w: [1_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64] }
+}
+
+public(in core.security) fn fr_zero() -> BlsFr { BlsFr { w: [0_u64; 8] } }
+
+public(in core.security) fn fr_one() -> BlsFr { fr_r_mont() }
+
+public(in core.security) fn fr_is_zero(a: &BlsFr) -> Bool {
+    let mut acc: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 8 { acc = acc | a.w[i]; i = i + 1; }
+    acc == 0_u64
+}
+
+public(in core.security) fn fr_eq(a: &BlsFr, b: &BlsFr) -> Bool {
+    let mut diff: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 8 { diff = diff | (a.w[i] ^ b.w[i]); i = i + 1; }
+    diff == 0_u64
+}
+
+fn fr_cmp_raw(a: &BlsFr, b: &BlsFr) -> Int {
+    let mut i = 7;
+    while i >= 0 {
+        if a.w[i] < b.w[i] { return -1; }
+        if a.w[i] > b.w[i] { return 1; }
+        i = i - 1;
+    }
+    0
+}
+
+fn fr_select(cond: Bool, a: &BlsFr, b: &BlsFr) -> BlsFr {
+    let mask: UInt64 = if cond { 0xFFFFFFFFFFFFFFFF_u64 } else { 0_u64 };
+    let nmask: UInt64 = mask ^ 0xFFFFFFFFFFFFFFFF_u64;
+    let mut out = fr_zero();
+    let mut i = 0;
+    while i < 8 {
+        out.w[i] = (a.w[i] & mask) | (b.w[i] & nmask);
+        i = i + 1;
+    }
+    out
+}
+
+fn fr_sub_raw_borrow(a: &BlsFr, b: &BlsFr) -> (BlsFr, UInt64) {
+    let mut out = fr_zero();
+    let mut borrow: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 8 {
+        let sub = b.w[i] + borrow;
+        if a.w[i] >= sub {
+            out.w[i] = a.w[i] - sub;
+            borrow = 0_u64;
+        } else {
+            out.w[i] = (0x100000000_u64 + a.w[i]) - sub;
+            borrow = 1_u64;
+        }
+        i = i + 1;
+    }
+    (out, borrow)
+}
+
+public(in core.security) fn fr_add(a: &BlsFr, b: &BlsFr) -> BlsFr {
+    let mut sum = fr_zero();
+    let mut carry: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 8 {
+        let t = a.w[i] + b.w[i] + carry;
+        sum.w[i] = t & MASK32;
+        carry = t >> 32_u64;
+        i = i + 1;
+    }
+    let m = fr_mod_r();
+    let (reduced, borrow) = fr_sub_raw_borrow(&sum, &m);
+    let use_reduced = (carry != 0_u64) || (borrow == 0_u64);
+    fr_select(use_reduced, &reduced, &sum)
+}
+
+public(in core.security) fn fr_sub(a: &BlsFr, b: &BlsFr) -> BlsFr {
+    let (diff, borrow) = fr_sub_raw_borrow(a, b);
+    if borrow == 0_u64 {
+        return diff;
+    }
+    let m = fr_mod_r();
+    let mut out = fr_zero();
+    let mut carry: UInt64 = 0_u64;
+    let mut i = 0;
+    while i < 8 {
+        let t = diff.w[i] + m.w[i] + carry;
+        out.w[i] = t & MASK32;
+        carry = t >> 32_u64;
+        i = i + 1;
+    }
+    out
+}
+
+public(in core.security) fn fr_neg(a: &BlsFr) -> BlsFr {
+    if fr_is_zero(a) {
+        return fr_zero();
+    }
+    let m = fr_mod_r();
+    let (res, _) = fr_sub_raw_borrow(&m, a);
+    res
+}
+
+public(in core.security) fn fr_mul(a: &BlsFr, b: &BlsFr) -> BlsFr {
+    let m = fr_mod_r();
+    let mut t = BlsWork10 { w: [0_u64; 10] };
+    let mut i = 0;
+    while i < 8 {
+        let ai = a.w[i];
+        let mut carry: UInt64 = 0_u64;
+        let mut j = 0;
+        while j < 8 {
+            let prod = t.w[j] + ai * b.w[j] + carry;
+            t.w[j] = prod & MASK32;
+            carry = prod >> 32_u64;
+            j = j + 1;
+        }
+        let s1 = t.w[8] + carry;
+        t.w[8] = s1 & MASK32;
+        t.w[9] = s1 >> 32_u64;
+
+        let u = (t.w[0].wrapping_mul(FR_M0_INV_NEG)) & MASK32;
+        let c0 = t.w[0] + u * m.w[0];
+        carry = c0 >> 32_u64;
+        j = 1;
+        while j < 8 {
+            let prod = t.w[j] + u * m.w[j] + carry;
+            t.w[j - 1] = prod & MASK32;
+            carry = prod >> 32_u64;
+            j = j + 1;
+        }
+        let s2 = t.w[8] + carry;
+        t.w[7] = s2 & MASK32;
+        t.w[8] = t.w[9] + (s2 >> 32_u64);
+        t.w[9] = 0_u64;
+
+        i = i + 1;
+    }
+
+    let mut res = fr_zero();
+    i = 0;
+    while i < 8 {
+        res.w[i] = t.w[i];
+        i = i + 1;
+    }
+    let (reduced, borrow) = fr_sub_raw_borrow(&res, &m);
+    let use_reduced = (t.w[8] != 0_u64) || (borrow == 0_u64);
+    fr_select(use_reduced, &reduced, &res)
+}
+
+public(in core.security) fn fr_sq(a: &BlsFr) -> BlsFr { fr_mul(a, a) }
+
+fn fr_to_mont(a_raw: &BlsFr) -> BlsFr {
+    let r2 = fr_r2_mont();
+    fr_mul(a_raw, &r2)
+}
+
+fn fr_from_mont(a_mont: &BlsFr) -> BlsFr {
+    let one = fr_one_raw();
+    fr_mul(a_mont, &one)
+}
+
+public(in core.security) fn fr_from_u64(v: UInt64) -> BlsFr {
+    let raw = BlsFr {
+        w: [v & MASK32, v >> 32_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64],
+    };
+    fr_to_mont(&raw)
+}
+
+fn fr_pow_raw_exp(base: &BlsFr, exp: &BlsFr) -> BlsFr {
+    let mut acc = fr_one();
+    let mut started = false;
+    let mut limb = 7;
+    while limb >= 0 {
+        let w = exp.w[limb];
+        let mut bit = 31;
+        while bit >= 0 {
+            if started {
+                acc = fr_sq(&acc);
+            }
+            if ((w >> (bit as UInt64)) & 1_u64) != 0_u64 {
+                if started {
+                    acc = fr_mul(&acc, base);
+                } else {
+                    acc = *base;
+                    started = true;
+                }
+            }
+            bit = bit - 1;
+        }
+        limb = limb - 1;
+    }
+    acc
+}
+
+public(in core.security) fn fr_pow(base: &BlsFr, exp_u64: UInt64) -> BlsFr {
+    let exp = BlsFr {
+        w: [exp_u64 & MASK32, exp_u64 >> 32_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64],
+    };
+    fr_pow_raw_exp(base, &exp)
+}
+
+public(in core.security) fn fr_inv(a: &BlsFr) -> BlsFr {
+    if fr_is_zero(a) {
+        return fr_zero();
+    }
+    let exp = fr_r_minus_2_raw();
+    fr_pow_raw_exp(a, &exp)
+}
+
+public(in core.security) fn fr_from_le_bytes(bytes: &[Byte; 32]) -> Maybe<BlsFr> {
+    let mut raw = fr_zero();
+    let mut limb = 0;
+    while limb < 8 {
+        let off = limb * 4;
+        raw.w[limb] = (bytes[off] as UInt64)
+            | ((bytes[off + 1] as UInt64) << 8_u64)
+            | ((bytes[off + 2] as UInt64) << 16_u64)
+            | ((bytes[off + 3] as UInt64) << 24_u64);
+        limb = limb + 1;
+    }
+    let m = fr_mod_r();
+    if fr_cmp_raw(&raw, &m) >= 0 {
+        return Maybe.None;
+    }
+    Maybe.Some(fr_to_mont(&raw))
+}
+
+public(in core.security) fn fr_to_le_bytes(a: &BlsFr) -> [Byte; 32] {
+    let raw = fr_from_mont(a);
+    let mut b = bls_b32_zero();
+    let mut limb = 0;
+    while limb < 8 {
+        let off = limb * 4;
+        let w = raw.w[limb];
+        b.b[off]     = (w & 0xFF_u64) as Int;
+        b.b[off + 1] = ((w >> 8_u64) & 0xFF_u64) as Int;
+        b.b[off + 2] = ((w >> 16_u64) & 0xFF_u64) as Int;
+        b.b[off + 3] = ((w >> 24_u64) & 0xFF_u64) as Int;
+        limb = limb + 1;
+    }
+    let mut out: [Byte; 32] = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = b.b[i] as Byte;
+        i = i + 1;
+    }
+    out
+}
+
+fn fr_reduce_256_raw(val: BlsFr) -> BlsFr {
+    let m = fr_mod_r();
+    let mut cur = val;
+    while fr_cmp_raw(&cur, &m) >= 0 {
+        let (next, _) = fr_sub_raw_borrow(&cur, &m);
+        cur = next;
+    }
+    cur
+}
+
+fn fr_from_be48_mod_r(okm: &BlsB48) -> BlsFr {
+    let mut hi = fr_zero();
+    let mut limb = 0;
+    while limb < 4 {
+        let off = 12 - limb * 4;
+        hi.w[limb] = ((okm.b[off] as UInt64) << 24_u64)
+            | ((okm.b[off + 1] as UInt64) << 16_u64)
+            | ((okm.b[off + 2] as UInt64) << 8_u64)
+            | (okm.b[off + 3] as UInt64);
+        limb = limb + 1;
+    }
+    let mut lo = fr_zero();
+    limb = 0;
+    while limb < 8 {
+        let off = 16 + (28 - limb * 4);
+        lo.w[limb] = ((okm.b[off] as UInt64) << 24_u64)
+            | ((okm.b[off + 1] as UInt64) << 16_u64)
+            | ((okm.b[off + 2] as UInt64) << 8_u64)
+            | (okm.b[off + 3] as UInt64);
+        limb = limb + 1;
+    }
+    let lo_red = fr_reduce_256_raw(lo);
+    let hi_m = fr_to_mont(&hi);
+    let lo_m = fr_to_mont(&lo_red);
+    // 2^256 in Montgomery form is R * R mod r = fr_r2_mont()!
+    let s256_m = fr_r2_mont();
+    let shifted = fr_mul(&hi_m, &s256_m);
+    fr_add(&shifted, &lo_m)
+}
+
+public(in core.security) fn fr_from_be_64_mod_r(bytes: &[Byte]) -> BlsFr {
+    let mut hi = fr_zero();
+    let mut lo = fr_zero();
+    let mut limb = 0;
+    while limb < 8 {
+        let ho = 28 - limb * 4;
+        hi.w[limb] = ((bytes[ho] as UInt64) << 24_u64)
+            | ((bytes[ho + 1] as UInt64) << 16_u64)
+            | ((bytes[ho + 2] as UInt64) << 8_u64)
+            | (bytes[ho + 3] as UInt64);
+        let lo_off = 32 + (28 - limb * 4);
+        lo.w[limb] = ((bytes[lo_off] as UInt64) << 24_u64)
+            | ((bytes[lo_off + 1] as UInt64) << 16_u64)
+            | ((bytes[lo_off + 2] as UInt64) << 8_u64)
+            | (bytes[lo_off + 3] as UInt64);
+        limb = limb + 1;
+    }
+    let hi_m = fr_to_mont(&fr_reduce_256_raw(hi));
+    let lo_m = fr_to_mont(&fr_reduce_256_raw(lo));
+    let s256_m = fr_r2_mont();
+    let shifted = fr_mul(&hi_m, &s256_m);
+    fr_add(&shifted, &lo_m)
+}
+
+// =============================================================================
+// Extension Tower: F_{p^2} -> F_{p^6} -> F_{p^12}
+// =============================================================================
+
+fn fp2_zero() -> BlsFp2 { BlsFp2 { c0: fp_zero(), c1: fp_zero() } }
+fn fp2_one() -> BlsFp2 { BlsFp2 { c0: fp_one(), c1: fp_zero() } }
+
+fn fp2_is_zero(a: &BlsFp2) -> Bool { fp_is_zero(&a.c0) && fp_is_zero(&a.c1) }
+fn fp2_eq(a: &BlsFp2, b: &BlsFp2) -> Bool { fp_eq(&a.c0, &b.c0) && fp_eq(&a.c1, &b.c1) }
+
+fn fp2_select(cond: Bool, a: &BlsFp2, b: &BlsFp2) -> BlsFp2 {
+    BlsFp2 {
+        c0: fp_select(cond, &a.c0, &b.c0),
+        c1: fp_select(cond, &a.c1, &b.c1),
+    }
+}
+
+fn fp2_add(a: &BlsFp2, b: &BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: fp_add(&a.c0, &b.c0), c1: fp_add(&a.c1, &b.c1) }
+}
+
+fn fp2_sub(a: &BlsFp2, b: &BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: fp_sub(&a.c0, &b.c0), c1: fp_sub(&a.c1, &b.c1) }
+}
+
+fn fp2_neg(a: &BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: fp_neg(&a.c0), c1: fp_neg(&a.c1) }
+}
+
+fn fp2_double(a: &BlsFp2) -> BlsFp2 { fp2_add(a, a) }
+
+fn fp2_conj(a: &BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: a.c0, c1: fp_neg(&a.c1) }
+}
+
+fn fp2_mul(a: &BlsFp2, b: &BlsFp2) -> BlsFp2 {
+    let a0b0 = fp_mul(&a.c0, &b.c0);
+    let a1b1 = fp_mul(&a.c1, &b.c1);
+    let s0 = fp_add(&a.c0, &a.c1);
+    let s1 = fp_add(&b.c0, &b.c1);
+    let c0 = fp_sub(&a0b0, &a1b1);
+    let c1 = fp_sub(&fp_sub(&fp_mul(&s0, &s1), &a0b0), &a1b1);
+    BlsFp2 { c0: c0, c1: c1 }
+}
+
+fn fp2_sq(a: &BlsFp2) -> BlsFp2 {
+    let s = fp_add(&a.c0, &a.c1);
+    let d = fp_sub(&a.c0, &a.c1);
+    let ab = fp_mul(&a.c0, &a.c1);
+    BlsFp2 { c0: fp_mul(&s, &d), c1: fp_double(&ab) }
+}
+
+fn fp2_mul_fp(a: &BlsFp2, s: &BlsFp) -> BlsFp2 {
+    BlsFp2 { c0: fp_mul(&a.c0, s), c1: fp_mul(&a.c1, s) }
+}
+
+/// Multiply by xi = 1 + u: (a0 + a1*u)*(1 + u) = (a0 - a1) + (a0 + a1)*u.
+fn fp2_mul_xi(a: &BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: fp_sub(&a.c0, &a.c1), c1: fp_add(&a.c0, &a.c1) }
+}
+
+fn fp2_inv(a: &BlsFp2) -> BlsFp2 {
+    if fp2_is_zero(a) {
+        return fp2_zero();
+    }
+    let norm = fp_add(&fp_sq(&a.c0), &fp_sq(&a.c1));
+    let inv_norm = fp_inv(&norm);
+    BlsFp2 {
+        c0: fp_mul(&a.c0, &inv_norm),
+        c1: fp_neg(&fp_mul(&a.c1, &inv_norm)),
+    }
+}
+
+fn fp2_sqrt(a: &BlsFp2) -> Maybe<BlsFp2> {
+    if fp2_is_zero(a) {
+        return Maybe.Some(fp2_zero());
+    }
+    if fp_is_zero(&a.c1) {
+        match fp_sqrt(&a.c0) {
+            Maybe.Some(r0) => return Maybe.Some(BlsFp2 { c0: r0, c1: fp_zero() }),
+            Maybe.None => {
+                let neg_a0 = fp_neg(&a.c0);
+                match fp_sqrt(&neg_a0) {
+                    Maybe.Some(r1) => return Maybe.Some(BlsFp2 { c0: fp_zero(), c1: r1 }),
+                    Maybe.None => return Maybe.None,
+                }
+            },
+        }
+    }
+    let alpha = fp_add(&fp_sq(&a.c0), &fp_sq(&a.c1));
+    let gamma = match fp_sqrt(&alpha) {
+        Maybe.Some(g) => g,
+        Maybe.None => return Maybe.None,
+    };
+    let inv2 = fp_inv2_mont();
+    let delta1 = fp_mul(&fp_add(&a.c0, &gamma), &inv2);
+    let x0 = match fp_sqrt(&delta1) {
+        Maybe.Some(r) => r,
+        Maybe.None => {
+            let delta2 = fp_mul(&fp_sub(&a.c0, &gamma), &inv2);
+            match fp_sqrt(&delta2) {
+                Maybe.Some(r2) => r2,
+                Maybe.None => return Maybe.None,
+            }
+        },
+    };
+    if fp_is_zero(&x0) {
+        return Maybe.None;
+    }
+    let two_x0_inv = fp_inv(&fp_double(&x0));
+    let x1 = fp_mul(&a.c1, &two_x0_inv);
+    let res = BlsFp2 { c0: x0, c1: x1 };
+    let chk = fp2_sq(&res);
+    if fp2_eq(&chk, a) {
+        Maybe.Some(res)
+    } else {
+        Maybe.None
+    }
+}
+
+fn fp2_sgn0(a: &BlsFp2) -> Int {
+    if fp_is_zero(&a.c0) { fp_sgn0(&a.c1) } else { fp_sgn0(&a.c0) }
+}
+
+fn fp2_is_lex_largest(a: &BlsFp2) -> Bool {
+    if fp_is_zero(&a.c1) { fp_is_lex_largest(&a.c0) } else { fp_is_lex_largest(&a.c1) }
+}
+
+fn fp6_zero() -> BlsFp6 { BlsFp6 { c0: fp2_zero(), c1: fp2_zero(), c2: fp2_zero() } }
+fn fp6_one() -> BlsFp6 { BlsFp6 { c0: fp2_one(), c1: fp2_zero(), c2: fp2_zero() } }
+
+fn fp6_add(a: &BlsFp6, b: &BlsFp6) -> BlsFp6 {
+    BlsFp6 { c0: fp2_add(&a.c0, &b.c0), c1: fp2_add(&a.c1, &b.c1), c2: fp2_add(&a.c2, &b.c2) }
+}
+
+fn fp6_sub(a: &BlsFp6, b: &BlsFp6) -> BlsFp6 {
+    BlsFp6 { c0: fp2_sub(&a.c0, &b.c0), c1: fp2_sub(&a.c1, &b.c1), c2: fp2_sub(&a.c2, &b.c2) }
+}
+
+fn fp6_neg(a: &BlsFp6) -> BlsFp6 {
+    BlsFp6 { c0: fp2_neg(&a.c0), c1: fp2_neg(&a.c1), c2: fp2_neg(&a.c2) }
+}
+
+fn fp6_mul_v(a: &BlsFp6) -> BlsFp6 {
+    BlsFp6 { c0: fp2_mul_xi(&a.c2), c1: a.c0, c2: a.c1 }
+}
+
+fn fp6_mul(a: &BlsFp6, b: &BlsFp6) -> BlsFp6 {
+    let a0b0 = fp2_mul(&a.c0, &b.c0);
+    let a1b1 = fp2_mul(&a.c1, &b.c1);
+    let a2b2 = fp2_mul(&a.c2, &b.c2);
+
+    let t1 = fp2_mul(&fp2_add(&a.c1, &a.c2), &fp2_add(&b.c1, &b.c2));
+    let c0 = fp2_add(&a0b0, &fp2_mul_xi(&fp2_sub(&fp2_sub(&t1, &a1b1), &a2b2)));
+
+    let t2 = fp2_mul(&fp2_add(&a.c0, &a.c1), &fp2_add(&b.c0, &b.c1));
+    let c1 = fp2_add(&fp2_sub(&fp2_sub(&t2, &a0b0), &a1b1), &fp2_mul_xi(&a2b2));
+
+    let t3 = fp2_mul(&fp2_add(&a.c0, &a.c2), &fp2_add(&b.c0, &b.c2));
+    let c2 = fp2_add(&fp2_sub(&fp2_sub(&t3, &a0b0), &a2b2), &a1b1);
+
+    BlsFp6 { c0: c0, c1: c1, c2: c2 }
+}
+
+fn fp6_inv(a: &BlsFp6) -> BlsFp6 {
+    let t0 = fp2_sub(&fp2_sq(&a.c0), &fp2_mul_xi(&fp2_mul(&a.c1, &a.c2)));
+    let t1 = fp2_sub(&fp2_mul_xi(&fp2_sq(&a.c2)), &fp2_mul(&a.c0, &a.c1));
+    let t2 = fp2_sub(&fp2_sq(&a.c1), &fp2_mul(&a.c0, &a.c2));
+    let d1 = fp2_mul(&a.c0, &t0);
+    let d2 = fp2_mul_xi(&fp2_add(&fp2_mul(&a.c2, &t1), &fp2_mul(&a.c1, &t2)));
+    let inv = fp2_inv(&fp2_add(&d1, &d2));
+    BlsFp6 {
+        c0: fp2_mul(&t0, &inv),
+        c1: fp2_mul(&t1, &inv),
+        c2: fp2_mul(&t2, &inv),
+    }
+}
+
+fn fp12_one() -> BlsFp12 { BlsFp12 { c0: fp6_one(), c1: fp6_zero() } }
+
+fn fp12_conj(a: &BlsFp12) -> BlsFp12 {
+    BlsFp12 { c0: a.c0, c1: fp6_neg(&a.c1) }
+}
+
+fn fp12_mul(a: &BlsFp12, b: &BlsFp12) -> BlsFp12 {
+    let aa = fp6_mul(&a.c0, &b.c0);
+    let bb = fp6_mul(&a.c1, &b.c1);
+    let c0 = fp6_add(&aa, &fp6_mul_v(&bb));
+    let ab = fp6_mul(&fp6_add(&a.c0, &a.c1), &fp6_add(&b.c0, &b.c1));
+    let c1 = fp6_sub(&fp6_sub(&ab, &aa), &bb);
+    BlsFp12 { c0: c0, c1: c1 }
+}
+
+fn fp12_sq(a: &BlsFp12) -> BlsFp12 {
+    let ab = fp6_mul(&a.c0, &a.c1);
+    let c0 = fp6_sub(
+        &fp6_mul(&fp6_add(&a.c0, &a.c1), &fp6_add(&a.c0, &fp6_mul_v(&a.c1))),
+        &fp6_add(&ab, &fp6_mul_v(&ab)),
+    );
+    let c1 = fp6_add(&ab, &ab);
+    BlsFp12 { c0: c0, c1: c1 }
+}
+
+fn fp12_inv(a: &BlsFp12) -> BlsFp12 {
+    let t = fp6_inv(&fp6_sub(&fp6_mul(&a.c0, &a.c0), &fp6_mul_v(&fp6_mul(&a.c1, &a.c1))));
+    BlsFp12 { c0: fp6_mul(&a.c0, &t), c1: fp6_neg(&fp6_mul(&a.c1, &t)) }
+}
+
+/// Multiply by sparse M-type line evaluation ((c00, c01, 0), (0, c11, 0)).
+fn fp12_mul_sparse_014(a: &BlsFp12, line: &BlsLineEval) -> BlsFp12 {
+    // a.c0 * (c00, c01, 0)
+    let aa0 = fp2_add(&fp2_mul(&a.c0.c0, &line.c00), &fp2_mul_xi(&fp2_mul(&a.c0.c2, &line.c01)));
+    let aa1 = fp2_add(&fp2_mul(&a.c0.c1, &line.c00), &fp2_mul(&a.c0.c0, &line.c01));
+    let aa2 = fp2_add(&fp2_mul(&a.c0.c2, &line.c00), &fp2_mul(&a.c0.c1, &line.c01));
+    let aa = BlsFp6 { c0: aa0, c1: aa1, c2: aa2 };
+
+    // a.c1 * (0, c11, 0) = (xi*a1.c2*c11, a1.c0*c11, a1.c1*c11)
+    let bb = BlsFp6 {
+        c0: fp2_mul_xi(&fp2_mul(&a.c1.c2, &line.c11)),
+        c1: fp2_mul(&a.c1.c0, &line.c11),
+        c2: fp2_mul(&a.c1.c1, &line.c11),
+    };
+
+    let c0 = fp6_add(&aa, &fp6_mul_v(&bb));
+
+    // (a.c0 + a.c1) * (c00, c01 + c11, 0) - aa - bb
+    let s = fp6_add(&a.c0, &a.c1);
+    let b1 = fp2_add(&line.c01, &line.c11);
+    let ab0 = fp2_add(&fp2_mul(&s.c0, &line.c00), &fp2_mul_xi(&fp2_mul(&s.c2, &b1)));
+    let ab1 = fp2_add(&fp2_mul(&s.c1, &line.c00), &fp2_mul(&s.c0, &b1));
+    let ab2 = fp2_add(&fp2_mul(&s.c2, &line.c00), &fp2_mul(&s.c1, &b1));
+    let ab = BlsFp6 { c0: ab0, c1: ab1, c2: ab2 };
+    let c1 = fp6_sub(&fp6_sub(&ab, &aa), &bb);
+
+    BlsFp12 { c0: c0, c1: c1 }
+}
+
+fn fp12_frob1(a: &BlsFp12) -> BlsFp12 {
+    let g1 = fp2_frob1_g1_mont();
+    let g2 = fp2_frob1_g2_mont();
+    let g3 = fp2_frob1_g3_mont();
+    let g4 = fp2_frob1_g4_mont();
+    let g5 = fp2_frob1_g5_mont();
+    BlsFp12 {
+        c0: BlsFp6 {
+            c0: fp2_conj(&a.c0.c0),
+            c1: fp2_mul(&fp2_conj(&a.c0.c1), &g2),
+            c2: fp2_mul(&fp2_conj(&a.c0.c2), &g4),
+        },
+        c1: BlsFp6 {
+            c0: fp2_mul(&fp2_conj(&a.c1.c0), &g1),
+            c1: fp2_mul(&fp2_conj(&a.c1.c1), &g3),
+            c2: fp2_mul(&fp2_conj(&a.c1.c2), &g5),
+        },
+    }
+}
+
+fn fp12_frob2(a: &BlsFp12) -> BlsFp12 {
+    let g1 = fp_frob2_g1_mont();
+    let g2 = fp_frob2_g2_mont();
+    let g3 = fp_frob2_g3_mont();
+    let g4 = fp_frob2_g4_mont();
+    let g5 = fp_frob2_g5_mont();
+    BlsFp12 {
+        c0: BlsFp6 {
+            c0: a.c0.c0,
+            c1: fp2_mul_fp(&a.c0.c1, &g2),
+            c2: fp2_mul_fp(&a.c0.c2, &g4),
+        },
+        c1: BlsFp6 {
+            c0: fp2_mul_fp(&a.c1.c0, &g1),
+            c1: fp2_mul_fp(&a.c1.c1, &g3),
+            c2: fp2_mul_fp(&a.c1.c2, &g5),
+        },
+    }
+}
+
+fn fp4_sq(a: &BlsFp2, b: &BlsFp2) -> (BlsFp2, BlsFp2) {
+    let t0 = fp2_sq(a);
+    let t1 = fp2_sq(b);
+    let c0 = fp2_add(&t0, &fp2_mul_xi(&t1));
+    let c1 = fp2_sub(&fp2_sub(&fp2_sq(&fp2_add(a, b)), &t0), &t1);
+    (c0, c1)
+}
+
+/// Granger-Scott cyclotomic squaring for unitary elements in G_phi6(Fp2).
+/// Costs 18 Fp muls instead of 36 Fp muls and is bit-exact on cyclotomic subgroup elements.
+fn fp12_cyc_sq(a: &BlsFp12) -> BlsFp12 {
+    let g0 = &a.c0.c0;
+    let g2 = &a.c0.c1;
+    let g4 = &a.c0.c2;
+    let g1 = &a.c1.c0;
+    let g3 = &a.c1.c1;
+    let g5 = &a.c1.c2;
+    let (t0, t1) = fp4_sq(g0, g3);
+    let (t2, t3) = fp4_sq(g1, g4);
+    let (t4, t5) = fp4_sq(g2, g5);
+    let h0 = fp2_sub(&fp2_add(&fp2_double(&t0), &t0), &fp2_double(g0));
+    let h3 = fp2_add(&fp2_add(&fp2_double(&t1), &t1), &fp2_double(g3));
+    let h2 = fp2_sub(&fp2_add(&fp2_double(&t2), &t2), &fp2_double(g2));
+    let h5 = fp2_add(&fp2_add(&fp2_double(&t3), &t3), &fp2_double(g5));
+    let h4 = fp2_sub(&fp2_add(&fp2_double(&t4), &t4), &fp2_double(g4));
+    let xit5 = fp2_mul_xi(&t5);
+    let h1 = fp2_add(&fp2_add(&fp2_double(&xit5), &xit5), &fp2_double(g1));
+    BlsFp12 {
+        c0: BlsFp6 { c0: h0, c1: h2, c2: h4 },
+        c1: BlsFp6 { c0: h1, c1: h3, c2: h5 },
+    }
+}
+
+fn fp12_pow_u_abs(a: &BlsFp12) -> BlsFp12 {
+    let mut acc = *a;
+    let mut bit = 62;
+    while bit >= 0 {
+        acc = fp12_cyc_sq(&acc);
+        if ((BLS_X_ABS >> (bit as UInt64)) & 1_u64) != 0_u64 {
+            acc = fp12_mul(&acc, a);
+        }
+        bit = bit - 1;
+    }
+    acc
+}
+
+fn fp12_pow_x(a: &BlsFp12) -> BlsFp12 {
+    fp12_conj(&fp12_pow_u_abs(a))
+}
+
+fn fp12_write_fp_be48(out: &mut List<Byte>, v: &BlsFp) {
+    let b48 = fp_to_be48(v);
+    let mut j = 0;
+    while j < 48 {
+        out.push(b48.b[j] as Byte);
+        j = j + 1;
+    }
+}
+
+fn fp12_to_gt(a: &BlsFp12) -> GTElement {
+    let mut buf: List<Byte> = List.with_capacity(576);
+    fp12_write_fp_be48(&mut buf, &a.c0.c0.c0);
+    fp12_write_fp_be48(&mut buf, &a.c0.c0.c1);
+    fp12_write_fp_be48(&mut buf, &a.c0.c1.c0);
+    fp12_write_fp_be48(&mut buf, &a.c0.c1.c1);
+    fp12_write_fp_be48(&mut buf, &a.c0.c2.c0);
+    fp12_write_fp_be48(&mut buf, &a.c0.c2.c1);
+    fp12_write_fp_be48(&mut buf, &a.c1.c0.c0);
+    fp12_write_fp_be48(&mut buf, &a.c1.c0.c1);
+    fp12_write_fp_be48(&mut buf, &a.c1.c1.c0);
+    fp12_write_fp_be48(&mut buf, &a.c1.c1.c1);
+    fp12_write_fp_be48(&mut buf, &a.c1.c2.c0);
+    fp12_write_fp_be48(&mut buf, &a.c1.c2.c1);
+    let mut out: [Byte; 576] = [0; 576];
+    let mut i = 0;
+    while i < 576 {
+        out[i] = buf[i];
+        i = i + 1;
+    }
+    GTElement { bytes: out }
+}
+fn fp_mod_p() -> BlsFp {
+    BlsFp { w: [
+        0xFFFFAAAB_u64, 0xB9FEFFFF_u64, 0xB153FFFF_u64, 0x1EABFFFE_u64,
+        0xF6B0F624_u64, 0x6730D2A0_u64, 0xF38512BF_u64, 0x64774B84_u64,
+        0x434BACD7_u64, 0x4B1BA7B6_u64, 0x397FE69A_u64, 0x1A0111EA_u64,
+    ] }
+}
+
+fn fp_r_mont() -> BlsFp {
+    BlsFp { w: [
+        0x0002FFFD_u64, 0x76090000_u64, 0xC40C0002_u64, 0xEBF4000B_u64,
+        0x53C758BA_u64, 0x5F489857_u64, 0x70525745_u64, 0x77CE5853_u64,
+        0xA256EC6D_u64, 0x5C071A97_u64, 0xFA80E493_u64, 0x15F65EC3_u64,
+    ] }
+}
+
+fn fp_r2_mont() -> BlsFp {
+    BlsFp { w: [
+        0x1C341746_u64, 0xF4DF1F34_u64, 0x09D104F1_u64, 0x0A76E6A6_u64,
+        0x4C95B6D5_u64, 0x8DE5476C_u64, 0x939D83C0_u64, 0x67EB88A9_u64,
+        0xB519952D_u64, 0x9A793E85_u64, 0x92CAE3AA_u64, 0x11988FE5_u64,
+    ] }
+}
+
+fn fp_p_minus_2_raw() -> BlsFp {
+    BlsFp { w: [
+        0xFFFFAAA9_u64, 0xB9FEFFFF_u64, 0xB153FFFF_u64, 0x1EABFFFE_u64,
+        0xF6B0F624_u64, 0x6730D2A0_u64, 0xF38512BF_u64, 0x64774B84_u64,
+        0x434BACD7_u64, 0x4B1BA7B6_u64, 0x397FE69A_u64, 0x1A0111EA_u64,
+    ] }
+}
+
+fn fp_p_plus_1_div_4_raw() -> BlsFp {
+    BlsFp { w: [
+        0xFFFFEAAB_u64, 0xEE7FBFFF_u64, 0xAC54FFFF_u64, 0x07AAFFFF_u64,
+        0x3DAC3D89_u64, 0xD9CC34A8_u64, 0x3CE144AF_u64, 0xD91DD2E1_u64,
+        0x90D2EB35_u64, 0x92C6E9ED_u64, 0x8E5FF9A6_u64, 0x0680447A_u64,
+    ] }
+}
+
+fn fp_p_minus_1_div_2_raw() -> BlsFp {
+    BlsFp { w: [
+        0xFFFFD555_u64, 0xDCFF7FFF_u64, 0x58A9FFFF_u64, 0x0F55FFFF_u64,
+        0x7B587B12_u64, 0xB3986950_u64, 0x79C2895F_u64, 0xB23BA5C2_u64,
+        0x21A5D66B_u64, 0x258DD3DB_u64, 0x1CBFF34D_u64, 0x0D0088F5_u64,
+    ] }
+}
+
+fn fp_2_256_mont() -> BlsFp {
+    BlsFp { w: [
+        0xC5CE820F_u64, 0x075B3CD7_u64, 0x1C3EDB0B_u64, 0x3EC6BA62_u64,
+        0x2BFF6BCE_u64, 0x168A13D8_u64, 0xF8C449D2_u64, 0x87663C4B_u64,
+        0xDDC8D830_u64, 0x15F34C83_u64, 0x9CAA2E85_u64, 0x0F9628B4_u64,
+    ] }
+}
+
+fn fp_inv2_mont() -> BlsFp {
+    BlsFp { w: [
+        0x00015554_u64, 0x18040000_u64, 0x3AB00001_u64, 0x85500005_u64,
+        0x253C276F_u64, 0x633CB57C_u64, 0x31EBB502_u64, 0x6E22D1EC_u64,
+        0xF2D14CA2_u64, 0xD3916126_u64, 0x1A006596_u64, 0x17FBB857_u64,
+    ] }
+}
+
+fn fp_4_mont() -> BlsFp {
+    BlsFp { w: [
+        0x000CFFF3_u64, 0xAA270000_u64, 0xFC34000A_u64, 0x53CC0032_u64,
+        0x6B0A807F_u64, 0x478FE97A_u64, 0xE6BA24D7_u64, 0xB1D37EBE_u64,
+        0xBF78AB2F_u64, 0x8EC9733B_u64, 0x3D83DE7E_u64, 0x09D64551_u64,
+    ] }
+}
+
+fn fp_12_mont() -> BlsFp {
+    BlsFp { w: [
+        0x0027552E_u64, 0x44760000_u64, 0x43480020_u64, 0xDCB8009A_u64,
+        0x4A6E8B59_u64, 0x6F7EE9CE_u64, 0xC0A95BC6_u64, 0xB10330B7_u64,
+        0xFB1E54B7_u64, 0x6140B1FC_u64, 0x7F0BB4E1_u64, 0x0381BE09_u64,
+    ] }
+}
+
+fn fp_11_mont() -> BlsFp {
+    BlsFp { w: [
+        0x0023FFDC_u64, 0x886C0000_u64, 0x3090001D_u64, 0x0F70008D_u64,
+        0xED5828C3_u64, 0x77672417_u64, 0x43DC1740_u64, 0x9DAC23E9_u64,
+        0x9C131521_u64, 0x50553F1B_u64, 0xBE0AB6E8_u64, 0x078C712F_u64,
+    ] }
+}
+
+fn fp_beta_mont() -> BlsFp {
+    BlsFp { w: [
+        0x8671F071_u64, 0xCD03C9E4_u64, 0x1FCDA5D2_u64, 0x5DAB2246_u64,
+        0xD3851B95_u64, 0x587042AF_u64, 0x01BACB9E_u64, 0x8EB60EBE_u64,
+        0x83D050D2_u64, 0x03F97D6E_u64, 0x54638741_u64, 0x18F02065_u64,
+    ] }
+}
+
+fn fp_g1_x_mont() -> BlsFp {
+    BlsFp { w: [
+        0xFD530C16_u64, 0x5CB38790_u64, 0x9976FFF5_u64, 0x7817FC67_u64,
+        0x143BA1C1_u64, 0x154F95C7_u64, 0xF3D0E747_u64, 0xF0AE6ACD_u64,
+        0x21DBF440_u64, 0xEDCE6ECC_u64, 0x9E0BFB75_u64, 0x12017741_u64,
+    ] }
+}
+
+fn fp_g1_y_mont() -> BlsFp {
+    BlsFp { w: [
+        0x0CE72271_u64, 0xBAAC93D5_u64, 0x7918FD8E_u64, 0x8C22631A_u64,
+        0x570725CE_u64, 0xDD595F13_u64, 0x50405194_u64, 0x51AC5829_u64,
+        0xAD0059C0_u64, 0x0E1C8C3F_u64, 0x5008A26A_u64, 0x0BBC3EFC_u64,
+    ] }
+}
+
+fn fp2_g2_x_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x02940A10_u64, 0xF5F28FA2_u64, 0x87B4961A_u64, 0xB3F5FB26_u64,
+            0x3E2AE580_u64, 0xA1A893B5_u64, 0x1A3CAEE9_u64, 0x9894999D_u64,
+            0x1863366B_u64, 0x6F67B763_u64, 0x4350BCD7_u64, 0x05819192_u64,
+        ] },
+        c1: BlsFp { w: [
+            0x9E23F606_u64, 0xA5A9C075_u64, 0xBCCD60C3_u64, 0xAAA0C59D_u64,
+            0xE2867806_u64, 0x3BB17E18_u64, 0x8541B367_u64, 0x1B1AB6CC_u64,
+            0xF2158547_u64, 0xC2B6ED0E_u64, 0x7360EDF3_u64, 0x11922A09_u64,
+        ] },
+    }
+}
+
+fn fp2_g2_y_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x60494C4A_u64, 0x4C730AF8_u64, 0x5E369C5A_u64, 0x597CFA1F_u64,
+            0xAA0A635A_u64, 0xE7E6856C_u64, 0x6E0D495F_u64, 0xBBEFB5E9_u64,
+            0xF0EF25A2_u64, 0x07D3A975_u64, 0x7E80DAE5_u64, 0x0083FD8E_u64,
+        ] },
+        c1: BlsFp { w: [
+            0xDF64B05D_u64, 0xADC0FC92_u64, 0x2B1461DC_u64, 0x18AA270A_u64,
+            0x3BE4EBA0_u64, 0x86ADAC6A_u64, 0xC93DA33A_u64, 0x79495C4E_u64,
+            0xA43CCAED_u64, 0xE7175850_u64, 0x63DE1BF2_u64, 0x0B2BC2A1_u64,
+        ] },
+    }
+}
+
+fn fp2_psi_x_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+        ] },
+        c1: BlsFp { w: [
+            0x867545C3_u64, 0x890DC9E4_u64, 0x3285A5D5_u64, 0x2AF32253_u64,
+            0x309B7E2C_u64, 0x50880866_u64, 0x7E881024_u64, 0xA20D1B8C_u64,
+            0xE2DB9068_u64, 0x14E4F04F_u64, 0x1564853A_u64, 0x14E56D3F_u64,
+        ] },
+    }
+}
+
+fn fp2_psi_y_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0xA55C9AD1_u64, 0x3E2F585D_u64, 0x86C18183_u64, 0x4294213D_u64,
+            0x8B623732_u64, 0x382844C8_u64, 0x19103E18_u64, 0x92AD2AFD_u64,
+            0xAC7CF0B9_u64, 0x1D794E4F_u64, 0x7D825EC8_u64, 0x0BD592FC_u64,
+        ] },
+        c1: BlsFp { w: [
+            0x5AA30FDA_u64, 0x7BCFA7A2_u64, 0x2A927E7C_u64, 0xDC17DEC1_u64,
+            0x6B4EBEF1_u64, 0x2F088DD8_u64, 0xDA74D4A7_u64, 0xD1CA2087_u64,
+            0x96CEBC1D_u64, 0x2DA25966_u64, 0xBBFD87D2_u64, 0x0E2B7EED_u64,
+        ] },
+    }
+}
+
+fn fp2_frob1_g1_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0xB319D465_u64, 0x07089552_u64, 0xB50A8313_u64, 0xC6695F92_u64,
+            0xD117228F_u64, 0x97E83CCC_u64, 0xB2DC29EE_u64, 0xA35BAECA_u64,
+            0x5DAACE4D_u64, 0x1CE393EA_u64, 0xB0FB66EB_u64, 0x08F2220F_u64,
+        ] },
+        c1: BlsFp { w: [
+            0x4CE5D646_u64, 0xB2F66AAD_u64, 0xFC497CEC_u64, 0x5842A06B_u64,
+            0x2599D394_u64, 0xCF4895D4_u64, 0x40A8E8D0_u64, 0xC11B9CBA_u64,
+            0xE5A0DE89_u64, 0x2E3813CB_u64, 0x88847FAF_u64, 0x110EEFDA_u64,
+        ] },
+    }
+}
+
+fn fp2_frob1_g2_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+        ] },
+        c1: BlsFp { w: [
+            0x8671F071_u64, 0xCD03C9E4_u64, 0x1FCDA5D2_u64, 0x5DAB2246_u64,
+            0xD3851B95_u64, 0x587042AF_u64, 0x01BACB9E_u64, 0x8EB60EBE_u64,
+            0x83D050D2_u64, 0x03F97D6E_u64, 0x54638741_u64, 0x18F02065_u64,
+        ] },
+    }
+}
+
+fn fp2_frob1_g3_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x5AA30FDA_u64, 0x7BCFA7A2_u64, 0x2A927E7C_u64, 0xDC17DEC1_u64,
+            0x6B4EBEF1_u64, 0x2F088DD8_u64, 0xDA74D4A7_u64, 0xD1CA2087_u64,
+            0x96CEBC1D_u64, 0x2DA25966_u64, 0xBBFD87D2_u64, 0x0E2B7EED_u64,
+        ] },
+        c1: BlsFp { w: [
+            0x5AA30FDA_u64, 0x7BCFA7A2_u64, 0x2A927E7C_u64, 0xDC17DEC1_u64,
+            0x6B4EBEF1_u64, 0x2F088DD8_u64, 0xDA74D4A7_u64, 0xD1CA2087_u64,
+            0x96CEBC1D_u64, 0x2DA25966_u64, 0xBBFD87D2_u64, 0x0E2B7EED_u64,
+        ] },
+    }
+}
+
+fn fp2_frob1_g4_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x867545C3_u64, 0x890DC9E4_u64, 0x3285A5D5_u64, 0x2AF32253_u64,
+            0x309B7E2C_u64, 0x50880866_u64, 0x7E881024_u64, 0xA20D1B8C_u64,
+            0xE2DB9068_u64, 0x14E4F04F_u64, 0x1564853A_u64, 0x14E56D3F_u64,
+        ] },
+        c1: BlsFp { w: [
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+        ] },
+    }
+}
+
+fn fp2_frob1_g5_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x0DBCE43F_u64, 0x82D83CF5_u64, 0xDF9D018F_u64, 0xA2813E53_u64,
+            0x3C65E181_u64, 0xC6F0CAA5_u64, 0x8D50FE95_u64, 0x7525CF52_u64,
+            0xF4798A6B_u64, 0x4A85ED50_u64, 0x6CF8EEBD_u64, 0x171DA0FD_u64,
+        ] },
+        c1: BlsFp { w: [
+            0xF242C66C_u64, 0x3726C30A_u64, 0xD1B6FE70_u64, 0x7C2AC1AA_u64,
+            0xBA4B14A2_u64, 0xA04007FB_u64, 0x66341429_u64, 0xEF517C32_u64,
+            0x4ED2226B_u64, 0x0095BA65_u64, 0xCC86F7DD_u64, 0x02E370EC_u64,
+        ] },
+    }
+}
+
+fn fp_frob2_g1_mont() -> BlsFp {
+    BlsFp { w: [
+        0x798DBA3A_u64, 0xECFB361B_u64, 0x91865A2C_u64, 0xC100DDB8_u64,
+        0x232BDA8E_u64, 0x0EC08FF1_u64, 0xF1CA4721_u64, 0xD5C13CC6_u64,
+        0xBF7B5C04_u64, 0x47222A47_u64, 0xE51C5F59_u64, 0x0110F184_u64,
+    ] }
+}
+
+fn fp_frob2_g2_mont() -> BlsFp {
+    BlsFp { w: [
+        0x798A64E8_u64, 0x30F1361B_u64, 0x7ECE5A2A_u64, 0xF3B8DDAB_u64,
+        0xC61577F7_u64, 0x16A8CA3A_u64, 0x74FD029B_u64, 0xC26A2FF8_u64,
+        0x60701C6E_u64, 0x3636B766_u64, 0x241B6160_u64, 0x051BA4AB_u64,
+    ] }
+}
+
+fn fp_frob2_g3_mont() -> BlsFp {
+    BlsFp { w: [
+        0xFFFCAAAE_u64, 0x43F5FFFF_u64, 0xED47FFFD_u64, 0x32B7FFF2_u64,
+        0xA2E99D69_u64, 0x07E83A49_u64, 0x8332BB7A_u64, 0xECA8F331_u64,
+        0xA0F4C069_u64, 0xEF148D1E_u64, 0x3EFF0206_u64, 0x040AB326_u64,
+    ] }
+}
+
+fn fp_frob2_g4_mont() -> BlsFp {
+    BlsFp { w: [
+        0x8671F071_u64, 0xCD03C9E4_u64, 0x1FCDA5D2_u64, 0x5DAB2246_u64,
+        0xD3851B95_u64, 0x587042AF_u64, 0x01BACB9E_u64, 0x8EB60EBE_u64,
+        0x83D050D2_u64, 0x03F97D6E_u64, 0x54638741_u64, 0x18F02065_u64,
+    ] }
+}
+
+fn fp_frob2_g5_mont() -> BlsFp {
+    BlsFp { w: [
+        0x867545C3_u64, 0x890DC9E4_u64, 0x3285A5D5_u64, 0x2AF32253_u64,
+        0x309B7E2C_u64, 0x50880866_u64, 0x7E881024_u64, 0xA20D1B8C_u64,
+        0xE2DB9068_u64, 0x14E4F04F_u64, 0x1564853A_u64, 0x14E56D3F_u64,
+    ] }
+}
+
+fn fp_g1_a_prime_mont() -> BlsFp {
+    BlsFp { w: [
+        0x9AF5AA51_u64, 0x2F65AA0E_u64, 0x1E8416C3_u64, 0x86464C2D_u64,
+        0xB7BD31E2_u64, 0xB85CE591_u64, 0xB5F24E7C_u64, 0x27E11C91_u64,
+        0x6BFC1835_u64, 0x28376EDA_u64, 0xE5071D85_u64, 0x155455C3_u64,
+    ] }
+}
+
+fn fp_g1_b_prime_mont() -> BlsFp {
+    BlsFp { w: [
+        0xFE22A1E0_u64, 0xFB996971_u64, 0x5B742D6F_u64, 0x9AA93EB3_u64,
+        0xDE99C5C4_u64, 0x8C476013_u64, 0xA221E571_u64, 0x873E27C3_u64,
+        0x5A52D888_u64, 0xCA72B5E4_u64, 0x418A386B_u64, 0x06824061_u64,
+    ] }
+}
+
+fn fp_g1_c1_mont() -> BlsFp {
+    BlsFp { w: [
+        0x3555A7FE_u64, 0x052583C9_u64, 0x30F93C82_u64, 0x3B40D724_u64,
+        0x105EC983_u64, 0x1B75FAA0_u64, 0x63851767_u64, 0x2527E7DC_u64,
+        0x34FC181D_u64, 0x99FFFD1F_u64, 0x770CA0D3_u64, 0x097CAB54_u64,
+    ] }
+}
+
+fn fp_g1_c2_mont() -> BlsFp {
+    BlsFp { w: [
+        0xA2E83E10_u64, 0x0E8A2E8B_u64, 0xA4D745D1_u64, 0x5B28BA2C_u64,
+        0x3847377A_u64, 0x678CD547_u64, 0xA8076116_u64, 0x4C506DD8_u64,
+        0x79284139_u64, 0x9BCB227D_u64, 0xB0BA099A_u64, 0x0E8D3154_u64,
+    ] }
+}
+
+fn g1_iso11_xnum(idx: Int) -> BlsFp {
+    match idx {
+        0 => BlsFp { w: [0xAF00131C_u64, 0x4D18B6F3_u64, 0x93FEE28C_u64, 0x19FA2197_u64, 0x467F19AE_u64, 0x3F2885F1_u64, 0xF2FFB304_u64, 0x23DCEA34_u64, 0xFFC00054_u64, 0xD15B58D2_u64, 0x0A20BEF4_u64, 0x0913BE20_u64] },
+        1 => BlsFp { w: [0x5CDBBD8B_u64, 0x89898538_u64, 0xC7D966AA_u64, 0x3C79E43C_u64, 0xF4CD233A_u64, 0x1597E193_u64, 0x4D6623AD_u64, 0x8637EF1E_u64, 0xD20D827B_u64, 0x11B22DEE_u64, 0x998784AD_u64, 0x07097BC5_u64] },
+        2 => BlsFp { w: [0x480B664B_u64, 0xA542583A_u64, 0x26E568C6_u64, 0xFC7169C0_u64, 0x4ED8B5A6_u64, 0x5BA2EF31_u64, 0x5102F0E7_u64, 0x5B5491C0_u64, 0x7D2A0079_u64, 0xDF6E9970_u64, 0xD7605524_u64, 0x0784151E_u64] },
+        3 => BlsFp { w: [0x70F72741_u64, 0x494E2128_u64, 0xBDA43021_u64, 0xAB9BE52F_u64, 0x94E34C3D_u64, 0x26F55779_u64, 0x2AEFBD60_u64, 0x049DFEE8_u64, 0x28505289_u64, 0x65DADD78_u64, 0xEA011AEB_u64, 0x0E93D431_u64] },
+        4 => BlsFp { w: [0xD6A74D45_u64, 0x90EE774B_u64, 0x41BFB185_u64, 0x7ADA1C8A_u64, 0xB325F464_u64, 0x0F1A8953_u64, 0x1BE4805C_u64, 0x104C2421_u64, 0x19EA7A8F_u64, 0x169139D3_u64, 0x8E532BF6_u64, 0x09F20EAD_u64] },
+        5 => BlsFp { w: [0xF43626B7_u64, 0x6DDD93E2_u64, 0xA1CCD7BD_u64, 0xA5482C9A_u64, 0x1883F4BD_u64, 0x14324563_u64, 0xF77EC0DB_u64, 0x2E0A94CC_u64, 0x0E56489F_u64, 0xB0282D48_u64, 0xB4368929_u64, 0x18F4BFCB_u64] },
+        6 => BlsFp { w: [0x53402DFD_u64, 0x23C5F0C9_u64, 0x58CE4FE9_u64, 0x7A43FF69_u64, 0x2DA5DF63_u64, 0x2C390D3D_u64, 0xE1F9D70F_u64, 0xD0DF5C98_u64, 0xA572B297_u64, 0xFFD89869_u64, 0x2F25E8FE_u64, 0x1277FFC7_u64] },
+        7 => BlsFp { w: [0x0F06A8A6_u64, 0x79F4F049_u64, 0x8030FD81_u64, 0x85F894A8_u64, 0xB18B6410_u64, 0x12DA3054_u64, 0x05880D65_u64, 0xE2A57F65_u64, 0x60E400F1_u64, 0xBBA074F2_u64, 0xF621D028_u64, 0x08B76279_u64] },
+        8 => BlsFp { w: [0x78D5B00B_u64, 0xE67245BA_u64, 0x1F186475_u64, 0x8456BA9A_u64, 0xE6B33BB4_u64, 0x7888BFF6_u64, 0xA30F86CB_u64, 0xE21585B9_u64, 0xEF55FEEE_u64, 0x05A69CDC_u64, 0x9ADFA5AC_u64, 0x09E699DD_u64] },
+        9 => BlsFp { w: [0xBFF57107_u64, 0x0DE5C357_u64, 0x6B1A10B2_u64, 0x0A0DB4AE_u64, 0xB3B3CD8D_u64, 0xE256BB67_u64, 0x4E9DB24F_u64, 0x8AD45657_u64, 0x50FD4179_u64, 0x0443915F_u64, 0xDE8B6375_u64, 0x098C4BF7_u64] },
+        10 => BlsFp { w: [0x7DD929C7_u64, 0xE6B0617E_u64, 0x42537375_u64, 0xFE6E37D4_u64, 0x137A489E_u64, 0x1DAFDEDA_u64, 0x3F767CEB_u64, 0xE4EFD1AD_u64, 0x7F0FE1CF_u64, 0x4A51D866_u64, 0xBF1D821C_u64, 0x054FDF4B_u64] },
+        11 => BlsFp { w: [0x658D767B_u64, 0x72DB2A50_u64, 0xA257B3D5_u64, 0x8ABF91FA_u64, 0x3764AB47_u64, 0xE969D683_u64, 0x2A1009EB_u64, 0x46417014_u64, 0xDB30BE2F_u64, 0xB14F01AA_u64, 0x6F40715D_u64, 0x18AE6A85_u64] },
+        _ => fp_zero(),
+    }
+}
+
+fn g1_iso11_xden(idx: Int) -> BlsFp {
+    match idx {
+        0 => BlsFp { w: [0xFDB0F945_u64, 0xB962A077_u64, 0xEFDA13A0_u64, 0xA6A9740F_u64, 0x3ED6C544_u64, 0xC14D568C_u64, 0x908B133E_u64, 0xB43FC37B_u64, 0x29599016_u64, 0x9C0B3AC9_u64, 0x93AD115F_u64, 0x0165AA6C_u64] },
+        1 => BlsFp { w: [0xA506C1D9_u64, 0x23279A3B_u64, 0x9465176A_u64, 0x92CFCA0A_u64, 0x3755F0FF_u64, 0x3B294AB1_u64, 0x5070AE93_u64, 0x116DDA1C_u64, 0x4CEC2045_u64, 0xED453092_u64, 0xED81F1CE_u64, 0x083383D6_u64] },
+        2 => BlsFp { w: [0x449FECFC_u64, 0x9885C2A6_u64, 0xD37733F0_u64, 0x4A2B54CC_u64, 0x8738C142_u64, 0x17DA9FFD_u64, 0x32B3FAFD_u64, 0xA0FBA727_u64, 0xE54B6812_u64, 0xFF364F36_u64, 0x660523E2_u64, 0x0F29C13C_u64] },
+        3 => BlsFp { w: [0x8278F041_u64, 0xE349CC11_u64, 0x2F3204FB_u64, 0xD487228F_u64, 0x9ADE5150_u64, 0xC9D32584_u64, 0x9C15C2DF_u64, 0x43A92BD6_u64, 0xBC417BE4_u64, 0x1C2C7844_u64, 0xF407440C_u64, 0x12025184_u64] },
+        4 => BlsFp { w: [0x6ACB057B_u64, 0x587F65AE_u64, 0x5140201F_u64, 0x1444EF32_u64, 0x1270DA49_u64, 0xFBF995E7_u64, 0x72436A42_u64, 0xCCDA0660_u64, 0x0F186BB2_u64, 0x7408904F_u64, 0xEDF6C015_u64, 0x13B93C63_u64] },
+        5 => BlsFp { w: [0xCD141920_u64, 0xFB918622_u64, 0x3ECADDB4_u64, 0x4A4C6442_u64, 0x27F7FB26_u64, 0x0BEB2329_u64, 0xF83A3DC2_u64, 0x30F94DF6_u64, 0xD780F388_u64, 0xAEEDD424_u64, 0xD594BBEB_u64, 0x06CC402D_u64] },
+        6 => BlsFp { w: [0x51B23F8F_u64, 0xD41F7611_u64, 0x435719B3_u64, 0x32A92465_u64, 0x88C62CB9_u64, 0x64F436E8_u64, 0xF757C6E4_u64, 0xDF70A9A1_u64, 0x5B594C81_u64, 0x6933A38D_u64, 0x37B46606_u64, 0x0C6F7F72_u64] },
+        7 => BlsFp { w: [0x7876C8F7_u64, 0x693C0874_u64, 0xF9CF80F0_u64, 0x22C9850B_u64, 0xB950C124_u64, 0x8E9071DA_u64, 0x1C7BAF23_u64, 0x89BC62D6_u64, 0xDAD57C23_u64, 0xBC6BE2D8_u64, 0xAA14A122_u64, 0x17916987_u64] },
+        8 => BlsFp { w: [0x9C1316FD_u64, 0x1BE3FF43_u64, 0x7571DFA7_u64, 0x9965243A_u64, 0x62F5CD81_u64, 0xC7F7F629_u64, 0xF394361C_u64, 0x32C6AA9A_u64, 0xE1C227F4_u64, 0xBBC2EE18_u64, 0xC531BB34_u64, 0x0C102CBA_u64] },
+        9 => BlsFp { w: [0x7BACBF07_u64, 0x997614C9_u64, 0xB99192C0_u64, 0x61F86372_u64, 0x14353FC3_u64, 0x5B8C95FC_u64, 0x2A87492F_u64, 0xCA2B066C_u64, 0xBF698711_u64, 0x16178F5B_u64, 0xF0F4E0E8_u64, 0x12A6DCD7_u64] },
+        10 => BlsFp { w: [0x0002FFFD_u64, 0x76090000_u64, 0xC40C0002_u64, 0xEBF4000B_u64, 0x53C758BA_u64, 0x5F489857_u64, 0x70525745_u64, 0x77CE5853_u64, 0xA256EC6D_u64, 0x5C071A97_u64, 0xFA80E493_u64, 0x15F65EC3_u64] },
+        _ => fp_zero(),
+    }
+}
+
+fn g1_iso11_ynum(idx: Int) -> BlsFp {
+    match idx {
+        0 => BlsFp { w: [0xE2837267_u64, 0x2B567FF3_u64, 0xB958A767_u64, 0x1D4D9E57_u64, 0x04BD7373_u64, 0xCE028FEA_u64, 0x0B6CD3DF_u64, 0xCC31A30A_u64, 0x82692693_u64, 0x7D7B18A6_u64, 0xD42A0310_u64, 0x0D300744_u64] },
+        1 => BlsFp { w: [0xA542493F_u64, 0x99C2555F_u64, 0x4874F878_u64, 0xFE7F53CC_u64, 0x8F97608A_u64, 0x5DF0608B_u64, 0x052B49C8_u64, 0x14E03832_u64, 0x957DD5A4_u64, 0x706326A6_u64, 0xC2414555_u64, 0x0A8DADD9_u64] },
+        2 => BlsFp { w: [0x2A5CF63A_u64, 0x13D94292_u64, 0x6E261E7D_u64, 0x357E33E3_u64, 0x8456088D_u64, 0xCF05A27C_u64, 0xE7BA50F0_u64, 0x0000BD1D_u64, 0x2F8C1FDE_u64, 0x83D0C753_u64, 0x8BBF2905_u64, 0x13F70BF3_u64] },
+        3 => BlsFp { w: [0xBFAFBDBB_u64, 0x5C57FD95_u64, 0x5E541707_u64, 0x28A359A6_u64, 0xF6360B6D_u64, 0x3983CEB4_u64, 0xF97E6D53_u64, 0xAFE19FF6_u64, 0x50192BF7_u64, 0xB3468F45_u64, 0x9D8BA257_u64, 0x0BB6CDE4_u64] },
+        4 => BlsFp { w: [0xFF8A513F_u64, 0x590B62C7_u64, 0x72CACEFD_u64, 0x314B4CE3_u64, 0x94B8A800_u64, 0x6BEF32CE_u64, 0x95713D5F_u64, 0x6DDF84A0_u64, 0xB0982191_u64, 0x64EACE4C_u64, 0x651B888D_u64, 0x0386213C_u64] },
+        5 => BlsFp { w: [0x111BBCDD_u64, 0xA5310A31_u64, 0xDA148982_u64, 0xA14AC0F5_u64, 0x5423D2E9_u64, 0xF9AD9CC9_u64, 0x283EE4A7_u64, 0xAA6EC095_u64, 0x2E1C9107_u64, 0xCF5B1F02_u64, 0xED881793_u64, 0x01FDDF5A_u64] },
+        6 => BlsFp { w: [0xD7A7D950_u64, 0x65A572B0_u64, 0x83473A19_u64, 0xE25C2D81_u64, 0xCB877DBD_u64, 0xC2FCEBE7_u64, 0x769A89B0_u64, 0x05B2D36C_u64, 0xE86E9EFB_u64, 0xBA12961B_u64, 0xC1DFDE1F_u64, 0x07EB1B29_u64] },
+        7 => BlsFp { w: [0xF7C4CD24_u64, 0x93E09572_u64, 0x76795091_u64, 0x364E9290_u64, 0x68AF51B5_u64, 0x8569467E_u64, 0x39F5340F_u64, 0xA47DA894_u64, 0x82E44D64_u64, 0xF4FA9180_u64, 0xE6695A79_u64, 0x0AD52BA3_u64] },
+        8 => BlsFp { w: [0x4E0D5F54_u64, 0x91142984_u64, 0x516BB233_u64, 0xD03F51A3_u64, 0x40536E66_u64, 0x3D587E56_u64, 0xA9A73482_u64, 0xFA86D2A3_u64, 0xF1ED5537_u64, 0xA90ED5AD_u64, 0x6A5E7393_u64, 0x149C9C32_u64] },
+        9 => BlsFp { w: [0x3C12921A_u64, 0x462BBEB0_u64, 0x0A274A17_u64, 0xDC9AF5FA_u64, 0xE836EBED_u64, 0x9A558EBD_u64, 0x1A4FAE46_u64, 0x649EF8F1_u64, 0x2B3CDC62_u64, 0x8100E165_u64, 0xC291DACB_u64, 0x1862BD62_u64] },
+        10 => BlsFp { w: [0x89F12C26_u64, 0x05C9B8CA_u64, 0xA9B9AC4F_u64, 0x0194160F_u64, 0x6879FA2C_u64, 0x6A643D5A_u64, 0x8846E19D_u64, 0x14665BDD_u64, 0xAF3FF6BF_u64, 0xBB1D0D53_u64, 0xB28962E5_u64, 0x12C7E1C3_u64] },
+        11 => BlsFp { w: [0x0B8A3E17_u64, 0xB55EBF90_u64, 0x1A9201C4_u64, 0xFEDC77EC_u64, 0xEA1A4DF4_u64, 0x1F07DB10_u64, 0xC41A594D_u64, 0x0DFBD15D_u64, 0x334A5391_u64, 0x389547F2_u64, 0x165871A4_u64, 0x02419F98_u64] },
+        12 => BlsFp { w: [0x0745FC20_u64, 0xB416AF00_u64, 0x1EA6D0F5_u64, 0x8E563E9D_u64, 0x763A0652_u64, 0x7C763E17_u64, 0x159EBBEF_u64, 0x01458EF0_u64, 0x1F96BB13_u64, 0x8346FE42_u64, 0x9CE324D2_u64, 0x0D2D7B82_u64] },
+        13 => BlsFp { w: [0x38D64615_u64, 0x93096BB5_u64, 0x951D823A_u64, 0x6F2A2619_u64, 0x59514FA4_u64, 0x8F66B3EA_u64, 0x04F7092F_u64, 0xF563E637_u64, 0x4CF2D9FA_u64, 0x724B136C_u64, 0xCFD0BF49_u64, 0x046959CF_u64] },
+        14 => BlsFp { w: [0x6E405346_u64, 0xEA748D4B_u64, 0x2C02D58F_u64, 0x91E9079C_u64, 0x946D9B59_u64, 0x41064965_u64, 0xD2BBE1EE_u64, 0xA06731F1_u64, 0x67A33F1B_u64, 0x07F897E2_u64, 0x19210E5F_u64, 0x10172909_u64] },
+        15 => BlsFp { w: [0x7D985097_u64, 0x872AA6C1_u64, 0x1264562A_u64, 0xEECC5316_u64, 0xFFF55002_u64, 0x07AFE37A_u64, 0xE5BE6838_u64, 0x54759078_u64, 0xDB8ACCA8_u64, 0xC4B92D15_u64, 0xB51D13B9_u64, 0x106D87D1_u64] },
+        _ => fp_zero(),
+    }
+}
+
+fn g1_iso11_yden(idx: Int) -> BlsFp {
+    match idx {
+        0 => BlsFp { w: [0x47E52B1C_u64, 0xEB6C359D_u64, 0x10634D60_u64, 0x18EF5F8A_u64, 0x889D5B7E_u64, 0xDDFA71A0_u64, 0xC5FC1323_u64, 0x723E71DC_u64, 0xB70D5C69_u64, 0x52F45700_u64, 0xE47691F1_u64, 0x0A8B981E_u64] },
+        1 => BlsFp { w: [0x5535B9FB_u64, 0x616A3C4F_u64, 0x95DBD911_u64, 0x6F5F0373_u64, 0xE35C65DA_u64, 0xF25F4CC5_u64, 0xA3C62658_u64, 0x3E50DFFE_u64, 0x23560776_u64, 0x6A33DCA5_u64, 0x7B6BFE3E_u64, 0x0FADEFF7_u64] },
+        2 => BlsFp { w: [0xF470059C_u64, 0x2BE9B66D_u64, 0xA3D36742_u64, 0x24A2C159_u64, 0xD10C2A37_u64, 0x115DBE7A_u64, 0x2EE5884D_u64, 0xB6634A65_u64, 0xB8D81AF4_u64, 0x04FE8BB2_u64, 0x56FE9C41_u64, 0x01C2A7A2_u64] },
+        3 => BlsFp { w: [0x3B75A386_u64, 0xF27BF8EF_u64, 0x76C9073F_u64, 0x898B3674_u64, 0x8C2F4E5F_u64, 0x24482E6B_u64, 0xFE110806_u64, 0xC8E0BBD6_u64, 0x7631448A_u64, 0x59B0C17F_u64, 0x8B3DBFBD_u64, 0x11037CD5_u64] },
+        4 => BlsFp { w: [0xA267EEC6_u64, 0x31C7912E_u64, 0x5FCDB700_u64, 0x1DBF6F1C_u64, 0xBA86FDB1_u64, 0xD30D4FE3_u64, 0xBEE9A2A4_u64, 0x3CAE528F_u64, 0x6AA9AD9A_u64, 0xB1CCE69B_u64, 0x632D94FB_u64, 0x044393BB_u64] },
+        5 => BlsFp { w: [0xEEB5C7E8_u64, 0xC66EF6EF_u64, 0xDD72BB55_u64, 0x9824C289_u64, 0xF119981D_u64, 0x71B1A4D2_u64, 0xFB0919CC_u64, 0x104FC1AA_u64, 0xD942A628_u64, 0x0E49DF01_u64, 0x773272D4_u64, 0x096C3A09_u64] },
+        6 => BlsFp { w: [0x5FADEFF4_u64, 0x9ABC11EB_u64, 0x885728F0_u64, 0x32DCA50A_u64, 0x1569734C_u64, 0xFB1FA372_u64, 0xEA6506B3_u64, 0xC4B76271_u64, 0x99CE728E_u64, 0xD466A755_u64, 0x5F4CB6ED_u64, 0x0C81D464_u64] },
+        7 => BlsFp { w: [0x5B8BE45B_u64, 0x4199F10E_u64, 0xB1E87930_u64, 0xDA64E495_u64, 0x9B33E4FF_u64, 0xCB353EFE_u64, 0xAA6424C6_u64, 0x9E9EFB24_u64, 0x0A237465_u64, 0xF08D3368_u64, 0x3E4C7406_u64, 0x0D337802_u64] },
+        8 => BlsFp { w: [0xEC74D3A5_u64, 0x7EB4AE92_u64, 0x9FAC3497_u64, 0xC341B4AA_u64, 0x9E907687_u64, 0x5BE60389_u64, 0xA75CBDEB_u64, 0x03BFD9CC_u64, 0xA96BFA93_u64, 0x564C2935_u64, 0x71E2FDB5_u64, 0x0EF3C333_u64] },
+        9 => BlsFp { w: [0x49F6AC2E_u64, 0x7EE91FD4_u64, 0xB9357A30_u64, 0xE5D5BD5C_u64, 0x196B1380_u64, 0x773A8CA5_u64, 0x174ED023_u64, 0xD0FDA172_u64, 0xA776AEAD_u64, 0x6CB95E0F_u64, 0x0CEC7CFF_u64, 0x0D22D5A4_u64] },
+        10 => BlsFp { w: [0x85FD8519_u64, 0xF727E092_u64, 0x3017897B_u64, 0xDC9D55A8_u64, 0x057894AE_u64, 0x7549D8BD_u64, 0x3D90D8F8_u64, 0x17841961_u64, 0xEB5B490A_u64, 0xFCE95EBD_u64, 0xF23FC49E_u64, 0x0467FFAE_u64] },
+        11 => BlsFp { w: [0x7C385F1B_u64, 0xC1769E6A_u64, 0xEAC01C03_u64, 0x79BC930D_u64, 0x23EDE3B5_u64, 0x5461C75A_u64, 0x5C230C45_u64, 0x6E20829E_u64, 0x772A53CD_u64, 0x828E0F1E_u64, 0x49127BFF_u64, 0x116AEFA7_u64] },
+        12 => BlsFp { w: [0x2744C10A_u64, 0x101C10BF_u64, 0x3A6A3154_u64, 0xBBF18D05_u64, 0xF026F602_u64, 0xA0ECF39E_u64, 0x96DC5153_u64, 0xFC009D49_u64, 0xD5BD08D3_u64, 0xB9000209_u64, 0x470CD73C_u64, 0x189E5FE4_u64] },
+        13 => BlsFp { w: [0xA1575ED2_u64, 0x7EBD546C_u64, 0x1D081B55_u64, 0xE47D5A98_u64, 0xB6D4CA21_u64, 0x57B2B625_u64, 0x228520CC_u64, 0xB0A1BA04_u64, 0xC2107FF3_u64, 0x98738983_u64, 0x799D81D6_u64, 0x13DDDBC4_u64] },
+        14 => BlsFp { w: [0x39834935_u64, 0x09319F2E_u64, 0xBDB05C21_u64, 0x039E952C_u64, 0xA2F76493_u64, 0x55BA77A9_u64, 0xC6086467_u64, 0xFD04E3DF_u64, 0x7D78742E_u64, 0xFB95832E_u64, 0xCCAF5E0E_u64, 0x0EF9C24E_u64] },
+        15 => BlsFp { w: [0x0002FFFD_u64, 0x76090000_u64, 0xC40C0002_u64, 0xEBF4000B_u64, 0x53C758BA_u64, 0x5F489857_u64, 0x70525745_u64, 0x77CE5853_u64, 0xA256EC6D_u64, 0x5C071A97_u64, 0xFA80E493_u64, 0x15F65EC3_u64] },
+        _ => fp_zero(),
+    }
+}
+
+fn fp2_g2_a_prime_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+            0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64,
+        ] },
+        c1: BlsFp { w: [
+            0x03135242_u64, 0xE53A0000_u64, 0xDEF80285_u64, 0x01080C0F_u64,
+            0xE340F6BD_u64, 0xE7889EDB_u64, 0x26310601_u64, 0x0B513751_u64,
+            0x17C744AB_u64, 0x02D69857_u64, 0x79EA5467_u64, 0x1220B4E9_u64,
+        ] },
+    }
+}
+
+fn fp2_g2_b_prime_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x0CF89DB2_u64, 0x22EA0000_u64, 0x71380AA4_u64, 0x6EC832DF_u64,
+            0x3DB5A66E_u64, 0x6E1B9440_u64, 0xA79473BA_u64, 0x75BF3C53_u64,
+            0x412C0A34_u64, 0x3DD3A569_u64, 0x74DC4FD1_u64, 0x125CDB5E_u64,
+        ] },
+        c1: BlsFp { w: [
+            0x0CF89DB2_u64, 0x22EA0000_u64, 0x71380AA4_u64, 0x6EC832DF_u64,
+            0x3DB5A66E_u64, 0x6E1B9440_u64, 0xA79473BA_u64, 0x75BF3C53_u64,
+            0x412C0A34_u64, 0x3DD3A569_u64, 0x74DC4FD1_u64, 0x125CDB5E_u64,
+        ] },
+    }
+}
+
+fn fp2_g2_z_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0xFFF9555C_u64, 0x87EBFFFF_u64, 0xDA8FFFFA_u64, 0x656FFFE5_u64,
+            0x45D33AD2_u64, 0x0FD07493_u64, 0x066576F4_u64, 0xD951E663_u64,
+            0x41E980D3_u64, 0xDE291A3D_u64, 0x7DFE040D_u64, 0x0815664C_u64,
+        ] },
+        c1: BlsFp { w: [
+            0xFFFCAAAE_u64, 0x43F5FFFF_u64, 0xED47FFFD_u64, 0x32B7FFF2_u64,
+            0xA2E99D69_u64, 0x07E83A49_u64, 0x8332BB7A_u64, 0xECA8F331_u64,
+            0xA0F4C069_u64, 0xEF148D1E_u64, 0x3EFF0206_u64, 0x040AB326_u64,
+        ] },
+    }
+}
+
+fn fp2_g2_c1_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x55474FB3_u64, 0x903C5555_u64, 0xCE451105_u64, 0x5F98CC95_u64,
+            0xEFE0FADE_u64, 0x9F8E582E_u64, 0xAEBBD062_u64, 0xC68946B6_u64,
+            0x0EE6DE53_u64, 0x467A4AD1_u64, 0x83E23A05_u64, 0x0E7146F4_u64,
+        ] },
+        c1: BlsFp { w: [
+            0xAAB85AF8_u64, 0x29C2AAAA_u64, 0xE30EEEFA_u64, 0xBF133368_u64,
+            0x06CFFB45_u64, 0xC7A27A72_u64, 0x44C9425C_u64, 0x9DEE04CE_u64,
+            0x3464CE83_u64, 0x04A15CE5_u64, 0xB59DAC95_u64, 0x0B8FCAF5_u64,
+        ] },
+    }
+}
+
+fn fp2_g2_c2_mont() -> BlsFp2 {
+    BlsFp2 {
+        c0: BlsFp { w: [
+            0x00011110_u64, 0xACD00000_u64, 0xC88CCCCD_u64, 0x9DD9999D_u64,
+            0xB76352BF_u64, 0xB5CA2AC9_u64, 0xF4BC90CE_u64, 0xF1B574BC_u64,
+            0x28A77081_u64, 0x42DAB41F_u64, 0x14CD1E12_u64, 0x132FC6AC_u64,
+        ] },
+        c1: BlsFp { w: [
+            0xFFFF2223_u64, 0xE396FFFF_u64, 0xCD0D9998_u64, 0x4FBF332F_u64,
+            0x1AFF4CC4_u64, 0x0C4BBD3C_u64, 0x7926CA58_u64, 0x6B9C9126_u64,
+            0xAEF7F496_u64, 0x29AE4DA6_u64, 0x2F195791_u64, 0x10692E94_u64,
+        ] },
+    }
+}
+
+fn g2_iso3_xnum(idx: Int) -> BlsFp2 {
+    match idx {
+        0 => BlsFp2 { c0: BlsFp { w: [0x1CE05E62_u64, 0x47F671C7_u64, 0x1206393E_u64, 0x06DD5707_u64, 0xF3FD71A2_u64, 0x7C80CD2A_u64, 0x9E6CD062_u64, 0x048103EA_u64, 0xC8D037F6_u64, 0xC54516AC_u64, 0x0920EA41_u64, 0x13808F55_u64] }, c1: BlsFp { w: [0x1CE05E62_u64, 0x47F671C7_u64, 0x1206393E_u64, 0x06DD5707_u64, 0xF3FD71A2_u64, 0x7C80CD2A_u64, 0x9E6CD062_u64, 0x048103EA_u64, 0xC8D037F6_u64, 0xC54516AC_u64, 0x0920EA41_u64, 0x13808F55_u64] } },
+        1 => BlsFp2 { c0: BlsFp { w: [0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64] }, c1: BlsFp { w: [0x554C71D0_u64, 0x5FE55555_u64, 0x236AAAA3_u64, 0x873FFFDD_u64, 0xB26EF918_u64, 0x6A6B4619_u64, 0x08874945_u64, 0x21C28884_u64, 0x028CABC5_u64, 0x2836CDA7_u64, 0xA7FD5ABD_u64, 0x0AC73310_u64] } },
+        2 => BlsFp2 { c0: BlsFp { w: [0x555971C3_u64, 0x0A0C5555_u64, 0x1F9EAAAE_u64, 0xDB0C0010_u64, 0x1D797997_u64, 0xB1FB2F94_u64, 0xEF416E1C_u64, 0xD3960742_u64, 0xC20556F4_u64, 0xB70040E2_u64, 0xE581393B_u64, 0x149D7861_u64] }, c1: BlsFp { w: [0xAAA638E8_u64, 0xAFF2AAAA_u64, 0x91B55551_u64, 0x439FFFEE_u64, 0xD9377C8C_u64, 0xB535A30C_u64, 0x0443A4A2_u64, 0x90E14442_u64, 0x814655E2_u64, 0x941B66D3_u64, 0x53FEAD5E_u64, 0x05639988_u64] } },
+        3 => BlsFp2 { c0: BlsFp { w: [0x71C725ED_u64, 0x40AAC71C_u64, 0x7A84E38E_u64, 0x19095555_u64, 0x8F41ABC3_u64, 0xD817050A_u64, 0xC87F6FB1_u64, 0xD86485D4_u64, 0xF885D059_u64, 0x696EB479_u64, 0x328002D2_u64, 0x198E1A74_u64] }, c1: BlsFp { w: [0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64] } },
+        _ => fp2_zero(),
+    }
+}
+
+fn g2_iso3_xden(idx: Int) -> BlsFp2 {
+    match idx {
+        0 => BlsFp2 { c0: BlsFp { w: [0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64] }, c1: BlsFp { w: [0xFF13AB97_u64, 0x1F3AFFFF_u64, 0x1DA3FF3E_u64, 0xF25BFC61_u64, 0x3819B208_u64, 0xCA3757CB_u64, 0x6F8CEC18_u64, 0x3E642736_u64, 0x6095B089_u64, 0x03977BC8_u64, 0x3F39A952_u64, 0x04F69DB1_u64] } },
+        1 => BlsFp2 { c0: BlsFp { w: [0x0027552E_u64, 0x44760000_u64, 0x43480020_u64, 0xDCB8009A_u64, 0x4A6E8B59_u64, 0x6F7EE9CE_u64, 0xC0A95BC6_u64, 0xB10330B7_u64, 0xFB1E54B7_u64, 0x6140B1FC_u64, 0x7F0BB4E1_u64, 0x0381BE09_u64] }, c1: BlsFp { w: [0xFFD8557D_u64, 0x7588FFFF_u64, 0x6E0BFFDF_u64, 0x41F3FF64_u64, 0xAC426ACA_u64, 0xF7B1E8D2_u64, 0x32DBB6F8_u64, 0xB3741ACD_u64, 0x482D581F_u64, 0xE9DAF5B9_u64, 0xBA7431B8_u64, 0x167F53E0_u64] } },
+        2 => BlsFp2 { c0: BlsFp { w: [0x0002FFFD_u64, 0x76090000_u64, 0xC40C0002_u64, 0xEBF4000B_u64, 0x53C758BA_u64, 0x5F489857_u64, 0x70525745_u64, 0x77CE5853_u64, 0xA256EC6D_u64, 0x5C071A97_u64, 0xFA80E493_u64, 0x15F65EC3_u64] }, c1: BlsFp { w: [0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64] } },
+        _ => fp2_zero(),
+    }
+}
+
+fn g2_iso3_ynum(idx: Int) -> BlsFp2 {
+    match idx {
+        0 => BlsFp2 { c0: BlsFp { w: [0xBDFC77BE_u64, 0x96D8F684_u64, 0x3B66D0E2_u64, 0xB530E4F4_u64, 0x379652FD_u64, 0x184A88FF_u64, 0xFAE804E1_u64, 0x57CB23EC_u64, 0xADA3EBA9_u64, 0x0FD2E39E_u64, 0x31C5D5C3_u64, 0x08C8055E_u64] }, c1: BlsFp { w: [0xBDFC77BE_u64, 0x96D8F684_u64, 0x3B66D0E2_u64, 0xB530E4F4_u64, 0x379652FD_u64, 0x184A88FF_u64, 0xFAE804E1_u64, 0x57CB23EC_u64, 0xADA3EBA9_u64, 0x0FD2E39E_u64, 0x31C5D5C3_u64, 0x08C8055E_u64] } },
+        1 => BlsFp2 { c0: BlsFp { w: [0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64] }, c1: BlsFp { w: [0x1C91B406_u64, 0xBF0A71C7_u64, 0x8B7638FD_u64, 0x4D6D55D2_u64, 0x5F205AEE_u64, 0x9D82F98E_u64, 0x1D1A18D5_u64, 0xA27AA27B_u64, 0xD2938E86_u64, 0x02C3B2B2_u64, 0x0B09807F_u64, 0x0C7D1342_u64] } },
+        2 => BlsFp2 { c0: BlsFp { w: [0x55531C74_u64, 0xD7F95555_u64, 0x48DAAAA8_u64, 0x21CFFFF7_u64, 0x6C9BBE46_u64, 0x5A9AD186_u64, 0x0221D251_u64, 0x4870A221_u64, 0xC0A32AF1_u64, 0x4A0DB369_u64, 0x29FF56AF_u64, 0x02B1CCC4_u64] }, c1: BlsFp { w: [0xAAAC8E37_u64, 0xE205AAAA_u64, 0x68795556_u64, 0xFCDC0007_u64, 0x8A1537DD_u64, 0x0C96011A_u64, 0xF163406E_u64, 0x1C06A963_u64, 0x82A881E6_u64, 0x010DF44C_u64, 0x0F808FEB_u64, 0x174F4526_u64] } },
+        3 => BlsFp2 { c0: BlsFp { w: [0x2F67F35C_u64, 0xA470BDA1_u64, 0x3327B425_u64, 0xC0FE38E2_u64, 0xC6F0678D_u64, 0xC9D3D0F2_u64, 0x5B5A982E_u64, 0x1C55C993_u64, 0xF0746764_u64, 0x27F6C0E2_u64, 0x28AA9054_u64, 0x117C5E6E_u64] }, c1: BlsFp { w: [0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64] } },
+        _ => fp2_zero(),
+    }
+}
+
+fn g2_iso3_yden(idx: Int) -> BlsFp2 {
+    match idx {
+        0 => BlsFp2 { c0: BlsFp { w: [0xFA765ADF_u64, 0x0162FFFF_u64, 0x0083FB75_u64, 0x8F7BEA48_u64, 0x59E93611_u64, 0x561B3C22_u64, 0xA9C875D5_u64, 0x11E19FC1_u64, 0x00367660_u64, 0xCA713EFC_u64, 0x41DA1151_u64, 0x03C6A03D_u64] }, c1: BlsFp { w: [0xFA765ADF_u64, 0x0162FFFF_u64, 0x0083FB75_u64, 0x8F7BEA48_u64, 0x59E93611_u64, 0x561B3C22_u64, 0xA9C875D5_u64, 0x11E19FC1_u64, 0x00367660_u64, 0xCA713EFC_u64, 0x41DA1151_u64, 0x03C6A03D_u64] } },
+        1 => BlsFp2 { c0: BlsFp { w: [0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64] }, c1: BlsFp { w: [0xFD3B02C5_u64, 0x5DB0FFFF_u64, 0x58EBFDBA_u64, 0xD713F523_u64, 0xA84D161A_u64, 0x5EA60761_u64, 0x4EA6C44A_u64, 0xBB2C75A3_u64, 0x21C1119B_u64, 0x0AC67359_u64, 0xBDACFBF6_u64, 0x0EE3D913_u64] } },
+        2 => BlsFp2 { c0: BlsFp { w: [0x003AFFC5_u64, 0x66B10000_u64, 0x64EC0030_u64, 0xCB1400E7_u64, 0x6FA5D106_u64, 0xA73E5EB5_u64, 0xA0FE09A9_u64, 0x8984C913_u64, 0x78AD7F13_u64, 0x11E10AFB_u64, 0x3E918F52_u64, 0x05429D0E_u64] }, c1: BlsFp { w: [0xFFC4AAE6_u64, 0x534DFFFF_u64, 0x4C67FFCF_u64, 0x5397FF17_u64, 0x870B251D_u64, 0xBFF273EB_u64, 0x52870915_u64, 0xDAF28271_u64, 0xCA9E2DC3_u64, 0x393A9CBA_u64, 0xFAEE5748_u64, 0x14BE74DB_u64] } },
+        3 => BlsFp2 { c0: BlsFp { w: [0x0002FFFD_u64, 0x76090000_u64, 0xC40C0002_u64, 0xEBF4000B_u64, 0x53C758BA_u64, 0x5F489857_u64, 0x70525745_u64, 0x77CE5853_u64, 0xA256EC6D_u64, 0x5C071A97_u64, 0xFA80E493_u64, 0x15F65EC3_u64] }, c1: BlsFp { w: [0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64, 0x00000000_u64] } },
+        _ => fp2_zero(),
+    }
+}
+// =============================================================================
+// Elliptic Curves E_1(F_p): y^2 = x^3 + 4  and  E_2(F_{p^2}): y^2 = x^3 + 4(1+u)
+// Complete Projective Formulas (Renes-Costello-Batina ePrint 2015/1060 Alg. 7/9)
+// =============================================================================
+
+fn g1_proj_identity() -> BlsG1Proj {
+    BlsG1Proj { x: fp_zero(), y: fp_one(), z: fp_zero() }
+}
+
+fn g1_proj_generator() -> BlsG1Proj {
+    BlsG1Proj { x: fp_g1_x_mont(), y: fp_g1_y_mont(), z: fp_one() }
+}
+
+fn g1_proj_from_affine(p: &BlsG1Affine) -> BlsG1Proj {
+    if p.infinity {
+        g1_proj_identity()
+    } else {
+        BlsG1Proj { x: p.x, y: p.y, z: fp_one() }
+    }
+}
+
+fn g1_proj_to_affine(p: &BlsG1Proj) -> BlsG1Affine {
+    if fp_is_zero(&p.z) {
+        return BlsG1Affine { x: fp_zero(), y: fp_zero(), infinity: true };
+    }
+    let zi = fp_inv(&p.z);
+    BlsG1Affine {
+        x: fp_mul(&p.x, &zi),
+        y: fp_mul(&p.y, &zi),
+        infinity: false,
+    }
+}
+
+fn g1_proj_neg(p: &BlsG1Proj) -> BlsG1Proj {
+    BlsG1Proj { x: p.x, y: fp_neg(&p.y), z: p.z }
+}
+
+fn g1_proj_select(cond: Bool, a: &BlsG1Proj, b: &BlsG1Proj) -> BlsG1Proj {
+    BlsG1Proj {
+        x: fp_select(cond, &a.x, &b.x),
+        y: fp_select(cond, &a.y, &b.y),
+        z: fp_select(cond, &a.z, &b.z),
+    }
+}
+
+fn g1_proj_eq(a: &BlsG1Proj, b: &BlsG1Proj) -> Bool {
+    let a_inf = fp_is_zero(&a.z);
+    let b_inf = fp_is_zero(&b.z);
+    if a_inf || b_inf {
+        return a_inf && b_inf;
+    }
+    let ax_bz = fp_mul(&a.x, &b.z);
+    let bx_az = fp_mul(&b.x, &a.z);
+    if !fp_eq(&ax_bz, &bx_az) {
+        return false;
+    }
+    let ay_bz = fp_mul(&a.y, &b.z);
+    let by_az = fp_mul(&b.y, &a.z);
+    fp_eq(&ay_bz, &by_az)
+}
+
+/// Complete projective addition on y^2 = x^3 + 4 (Renes-Costello-Batina Alg. 7, b3 = 12).
+fn g1_proj_add(p: &BlsG1Proj, q: &BlsG1Proj) -> BlsG1Proj {
+    let b3 = fp_12_mont();
+    let t0 = fp_mul(&p.x, &q.x);
+    let t1 = fp_mul(&p.y, &q.y);
+    let t2 = fp_mul(&p.z, &q.z);
+    let t3 = fp_add(&p.x, &p.y);
+    let t4 = fp_add(&q.x, &q.y);
+    let t3 = fp_mul(&t3, &t4);
+    let t4 = fp_add(&t0, &t1);
+    let t3 = fp_sub(&t3, &t4);
+    let t4 = fp_add(&p.y, &p.z);
+    let x3 = fp_add(&q.y, &q.z);
+    let t4 = fp_mul(&t4, &x3);
+    let x3 = fp_add(&t1, &t2);
+    let t4 = fp_sub(&t4, &x3);
+    let x3 = fp_add(&p.x, &p.z);
+    let y3 = fp_add(&q.x, &q.z);
+    let x3 = fp_mul(&x3, &y3);
+    let y3 = fp_add(&t0, &t2);
+    let y3 = fp_sub(&x3, &y3);
+    let x3 = fp_add(&t0, &t0);
+    let t0 = fp_add(&x3, &t0);
+    let t2 = fp_mul(&b3, &t2);
+    let rz = fp_add(&t1, &t2);
+    let t1 = fp_sub(&t1, &t2);
+    let y3 = fp_mul(&b3, &y3);
+    let x3 = fp_mul(&t4, &y3);
+    let t2 = fp_mul(&t3, &t1);
+    let x3 = fp_sub(&t2, &x3);
+    let y3 = fp_mul(&y3, &t0);
+    let t1 = fp_mul(&t1, &rz);
+    let y3 = fp_add(&t1, &y3);
+    let t0 = fp_mul(&t0, &t3);
+    let rz = fp_mul(&rz, &t4);
+    let rz = fp_add(&rz, &t0);
+    BlsG1Proj { x: x3, y: y3, z: rz }
+}
+
+/// Complete projective doubling on y^2 = x^3 + 4 (Renes-Costello-Batina Alg. 9, b3 = 12).
+fn g1_proj_double(p: &BlsG1Proj) -> BlsG1Proj {
+    let b3 = fp_12_mont();
+    let t0 = fp_sq(&p.y);
+    let rz = fp_add(&t0, &t0);
+    let rz = fp_add(&rz, &rz);
+    let rz = fp_add(&rz, &rz);
+    let t1 = fp_mul(&p.y, &p.z);
+    let t2 = fp_sq(&p.z);
+    let t2 = fp_mul(&b3, &t2);
+    let x3 = fp_mul(&t2, &rz);
+    let y3 = fp_add(&t0, &t2);
+    let rz = fp_mul(&t1, &rz);
+    let t1 = fp_add(&t2, &t2);
+    let t2 = fp_add(&t1, &t2);
+    let t0 = fp_sub(&t0, &t2);
+    let y3 = fp_mul(&t0, &y3);
+    let y3 = fp_add(&x3, &y3);
+    let t1 = fp_mul(&p.x, &p.y);
+    let x3 = fp_mul(&t0, &t1);
+    let x3 = fp_add(&x3, &x3);
+    BlsG1Proj { x: x3, y: y3, z: rz }
+}
+
+/// Constant-time scalar multiplication k * P where k is 32-byte little-endian.
+fn g1_proj_mul_le32(p: &BlsG1Proj, k: &[Byte; 32]) -> BlsG1Proj {
+    let mut acc = g1_proj_identity();
+    let mut byte_idx = 31;
+    while byte_idx >= 0 {
+        let bv = k[byte_idx] as Int;
+        let mut bit = 7;
+        while bit >= 0 {
+            acc = g1_proj_double(&acc);
+            let added = g1_proj_add(&acc, p);
+            let set = ((bv >> bit) & 1) != 0;
+            acc = g1_proj_select(set, &added, &acc);
+            bit = bit - 1;
+        }
+        byte_idx = byte_idx - 1;
+    }
+    acc
+}
+
+/// Multiply G1 point by |x| = 0xd201000000010000.
+fn g1_proj_mul_x_abs(p: &BlsG1Proj) -> BlsG1Proj {
+    let mut acc = *p;
+    let mut bit = 62;
+    while bit >= 0 {
+        acc = g1_proj_double(&acc);
+        if ((BLS_X_ABS >> (bit as UInt64)) & 1_u64) != 0_u64 {
+            acc = g1_proj_add(&acc, p);
+        }
+        bit = bit - 1;
+    }
+    acc
+}
+
+/// Bowe 2019 fast G1 subgroup check: [|x|]([|x|](phi(P))) == -P.
+fn g1_proj_in_subgroup(p: &BlsG1Proj) -> Bool {
+    if fp_is_zero(&p.z) {
+        return true;
+    }
+    let beta = fp_beta_mont();
+    let phi_p = BlsG1Proj { x: fp_mul(&p.x, &beta), y: p.y, z: p.z };
+    let t1 = g1_proj_mul_x_abs(&phi_p);
+    let t2 = g1_proj_mul_x_abs(&t1);
+    let neg_p = g1_proj_neg(p);
+    g1_proj_eq(&t2, &neg_p)
+}
+
+fn g1_affine_to_compressed(p: &BlsG1Affine) -> G1Point {
+    let mut out: [Byte; 48] = [0; 48];
+    if p.infinity {
+        out[0] = 0xC0 as Byte;
+        return G1Point { bytes: out };
+    }
+    let xb = fp_to_be48(&p.x);
+    let mut i = 0;
+    while i < 48 {
+        out[i] = xb.b[i] as Byte;
+        i = i + 1;
+    }
+    let mut flags = 0x80;
+    if fp_is_lex_largest(&p.y) {
+        flags = flags | 0x20;
+    }
+    out[0] = ((out[0] as Int) | flags) as Byte;
+    G1Point { bytes: out }
+}
+
+fn g1_proj_to_compressed(p: &BlsG1Proj) -> G1Point {
+    let aff = g1_proj_to_affine(p);
+    g1_affine_to_compressed(&aff)
+}
+
+fn g1_decompress_internal(bytes: &[Byte; 48], check_subgroup: Bool) -> Result<BlsG1Affine, BlsError> {
+    let b0 = bytes[0] as Int;
+    if (b0 & 0x80) == 0 {
+        return Result.Err(BlsError.InvalidPoint("missing compression flag"));
+    }
+    if (b0 & 0x40) != 0 {
+        if (b0 & 0x3F) != 0 {
+            return Result.Err(BlsError.InvalidPoint("non-zero flags on infinity point"));
+        }
+        let mut i = 1;
+        while i < 48 {
+            if bytes[i] != (0 as Byte) {
+                return Result.Err(BlsError.InvalidPoint("non-zero payload on infinity point"));
+            }
+            i = i + 1;
+        }
+        return Result.Ok(BlsG1Affine { x: fp_zero(), y: fp_zero(), infinity: true });
+    }
+    let s_flag = (b0 & 0x20) != 0;
+    let mut xb = bls_b48_zero();
+    xb.b[0] = b0 & 0x1F;
+    let mut i = 1;
+    while i < 48 {
+        xb.b[i] = bytes[i] as Int;
+        i = i + 1;
+    }
+    let x = match fp_from_be48_strict(&xb) {
+        Maybe.Some(v) => v,
+        Maybe.None => return Result.Err(BlsError.InvalidPoint("x coordinate >= p")),
+    };
+    let b4 = fp_4_mont();
+    let rhs = fp_add(&fp_mul(&fp_sq(&x), &x), &b4);
+    let mut y = match fp_sqrt(&rhs) {
+        Maybe.Some(v) => v,
+        Maybe.None => return Result.Err(BlsError.InvalidPoint("point not on E1")),
+    };
+    if fp_is_zero(&y) {
+        if s_flag {
+            return Result.Err(BlsError.InvalidPoint("invalid sign bit for y == 0"));
+        }
+    } else if fp_is_lex_largest(&y) != s_flag {
+        y = fp_neg(&y);
+    }
+    let aff = BlsG1Affine { x: x, y: y, infinity: false };
+    if check_subgroup {
+        let proj = g1_proj_from_affine(&aff);
+        if !g1_proj_in_subgroup(&proj) {
+            return Result.Err(BlsError.InvalidPoint("point not in G1 prime-order subgroup"));
+        }
+    }
+    Result.Ok(aff)
+}
+
+// -----------------------------------------------------------------------------
+// G2 Complete Projective Arithmetic on y^2 = x^3 + 4(1 + u)
+// -----------------------------------------------------------------------------
+
+fn g2_b_mont() -> BlsFp2 { BlsFp2 { c0: fp_4_mont(), c1: fp_4_mont() } }
+fn g2_b3_mont() -> BlsFp2 { BlsFp2 { c0: fp_12_mont(), c1: fp_12_mont() } }
+
+fn g2_proj_identity() -> BlsG2Proj {
+    BlsG2Proj { x: fp2_zero(), y: fp2_one(), z: fp2_zero() }
+}
+
+fn g2_proj_generator() -> BlsG2Proj {
+    BlsG2Proj { x: fp2_g2_x_mont(), y: fp2_g2_y_mont(), z: fp2_one() }
+}
+
+fn g2_proj_from_affine(p: &BlsG2Affine) -> BlsG2Proj {
+    if p.infinity {
+        g2_proj_identity()
+    } else {
+        BlsG2Proj { x: p.x, y: p.y, z: fp2_one() }
+    }
+}
+
+fn g2_proj_to_affine(p: &BlsG2Proj) -> BlsG2Affine {
+    if fp2_is_zero(&p.z) {
+        return BlsG2Affine { x: fp2_zero(), y: fp2_zero(), infinity: true };
+    }
+    let zi = fp2_inv(&p.z);
+    BlsG2Affine {
+        x: fp2_mul(&p.x, &zi),
+        y: fp2_mul(&p.y, &zi),
+        infinity: false,
+    }
+}
+
+fn g2_proj_neg(p: &BlsG2Proj) -> BlsG2Proj {
+    BlsG2Proj { x: p.x, y: fp2_neg(&p.y), z: p.z }
+}
+
+fn g2_proj_select(cond: Bool, a: &BlsG2Proj, b: &BlsG2Proj) -> BlsG2Proj {
+    BlsG2Proj {
+        x: fp2_select(cond, &a.x, &b.x),
+        y: fp2_select(cond, &a.y, &b.y),
+        z: fp2_select(cond, &a.z, &b.z),
+    }
+}
+
+fn g2_proj_eq(a: &BlsG2Proj, b: &BlsG2Proj) -> Bool {
+    let a_inf = fp2_is_zero(&a.z);
+    let b_inf = fp2_is_zero(&b.z);
+    if a_inf || b_inf {
+        return a_inf && b_inf;
+    }
+    let ax_bz = fp2_mul(&a.x, &b.z);
+    let bx_az = fp2_mul(&b.x, &a.z);
+    if !fp2_eq(&ax_bz, &bx_az) {
+        return false;
+    }
+    let ay_bz = fp2_mul(&a.y, &b.z);
+    let by_az = fp2_mul(&b.y, &a.z);
+    fp2_eq(&ay_bz, &by_az)
+}
+
+fn g2_proj_add(p: &BlsG2Proj, q: &BlsG2Proj) -> BlsG2Proj {
+    let b3 = g2_b3_mont();
+    let t0 = fp2_mul(&p.x, &q.x);
+    let t1 = fp2_mul(&p.y, &q.y);
+    let t2 = fp2_mul(&p.z, &q.z);
+    let t3 = fp2_add(&p.x, &p.y);
+    let t4 = fp2_add(&q.x, &q.y);
+    let t3 = fp2_mul(&t3, &t4);
+    let t4 = fp2_add(&t0, &t1);
+    let t3 = fp2_sub(&t3, &t4);
+    let t4 = fp2_add(&p.y, &p.z);
+    let x3 = fp2_add(&q.y, &q.z);
+    let t4 = fp2_mul(&t4, &x3);
+    let x3 = fp2_add(&t1, &t2);
+    let t4 = fp2_sub(&t4, &x3);
+    let x3 = fp2_add(&p.x, &p.z);
+    let y3 = fp2_add(&q.x, &q.z);
+    let x3 = fp2_mul(&x3, &y3);
+    let y3 = fp2_add(&t0, &t2);
+    let y3 = fp2_sub(&x3, &y3);
+    let x3 = fp2_add(&t0, &t0);
+    let t0 = fp2_add(&x3, &t0);
+    let t2 = fp2_mul(&b3, &t2);
+    let rz = fp2_add(&t1, &t2);
+    let t1 = fp2_sub(&t1, &t2);
+    let y3 = fp2_mul(&b3, &y3);
+    let x3 = fp2_mul(&t4, &y3);
+    let t2 = fp2_mul(&t3, &t1);
+    let x3 = fp2_sub(&t2, &x3);
+    let y3 = fp2_mul(&y3, &t0);
+    let t1 = fp2_mul(&t1, &rz);
+    let y3 = fp2_add(&t1, &y3);
+    let t0 = fp2_mul(&t0, &t3);
+    let rz = fp2_mul(&rz, &t4);
+    let rz = fp2_add(&rz, &t0);
+    BlsG2Proj { x: x3, y: y3, z: rz }
+}
+
+fn g2_proj_double(p: &BlsG2Proj) -> BlsG2Proj {
+    let b3 = g2_b3_mont();
+    let t0 = fp2_sq(&p.y);
+    let rz = fp2_add(&t0, &t0);
+    let rz = fp2_add(&rz, &rz);
+    let rz = fp2_add(&rz, &rz);
+    let t1 = fp2_mul(&p.y, &p.z);
+    let t2 = fp2_sq(&p.z);
+    let t2 = fp2_mul(&b3, &t2);
+    let x3 = fp2_mul(&t2, &rz);
+    let y3 = fp2_add(&t0, &t2);
+    let rz = fp2_mul(&t1, &rz);
+    let t1 = fp2_add(&t2, &t2);
+    let t2 = fp2_add(&t1, &t2);
+    let t0 = fp2_sub(&t0, &t2);
+    let y3 = fp2_mul(&t0, &y3);
+    let y3 = fp2_add(&x3, &y3);
+    let t1 = fp2_mul(&p.x, &p.y);
+    let x3 = fp2_mul(&t0, &t1);
+    let x3 = fp2_add(&x3, &x3);
+    BlsG2Proj { x: x3, y: y3, z: rz }
+}
+
+fn g2_proj_mul_le32(p: &BlsG2Proj, k: &[Byte; 32]) -> BlsG2Proj {
+    let mut acc = g2_proj_identity();
+    let mut byte_idx = 31;
+    while byte_idx >= 0 {
+        let bv = k[byte_idx] as Int;
+        let mut bit = 7;
+        while bit >= 0 {
+            acc = g2_proj_double(&acc);
+            let added = g2_proj_add(&acc, p);
+            let set = ((bv >> bit) & 1) != 0;
+            acc = g2_proj_select(set, &added, &acc);
+            bit = bit - 1;
+        }
+        byte_idx = byte_idx - 1;
+    }
+    acc
+}
+
+fn g2_proj_mul_x_abs(p: &BlsG2Proj) -> BlsG2Proj {
+    let mut acc = *p;
+    let mut bit = 62;
+    while bit >= 0 {
+        acc = g2_proj_double(&acc);
+        if ((BLS_X_ABS >> (bit as UInt64)) & 1_u64) != 0_u64 {
+            acc = g2_proj_add(&acc, p);
+        }
+        bit = bit - 1;
+    }
+    acc
+}
+
+fn g2_proj_psi(p: &BlsG2Proj) -> BlsG2Proj {
+    let px = fp2_psi_x_mont();
+    let py = fp2_psi_y_mont();
+    BlsG2Proj {
+        x: fp2_mul(&fp2_conj(&p.x), &px),
+        y: fp2_mul(&fp2_conj(&p.y), &py),
+        z: fp2_conj(&p.z),
+    }
+}
+
+/// Scott 2021 fast G2 subgroup check: -([|x|] Q) == psi(Q).
+fn g2_proj_in_subgroup(q: &BlsG2Proj) -> Bool {
+    if fp2_is_zero(&q.z) {
+        return true;
+    }
+    let lhs = g2_proj_neg(&g2_proj_mul_x_abs(q));
+    let rhs = g2_proj_psi(q);
+    g2_proj_eq(&lhs, &rhs)
+}
+
+fn g2_affine_to_compressed(p: &BlsG2Affine) -> G2Point {
+    let mut out: [Byte; 96] = [0; 96];
+    if p.infinity {
+        out[0] = 0xC0 as Byte;
+        return G2Point { bytes: out };
+    }
+    let x1b = fp_to_be48(&p.x.c1);
+    let x0b = fp_to_be48(&p.x.c0);
+    let mut i = 0;
+    while i < 48 {
+        out[i] = x1b.b[i] as Byte;
+        out[48 + i] = x0b.b[i] as Byte;
+        i = i + 1;
+    }
+    let mut flags = 0x80;
+    if fp2_is_lex_largest(&p.y) {
+        flags = flags | 0x20;
+    }
+    out[0] = ((out[0] as Int) | flags) as Byte;
+    G2Point { bytes: out }
+}
+
+fn g2_proj_to_compressed(p: &BlsG2Proj) -> G2Point {
+    let aff = g2_proj_to_affine(p);
+    g2_affine_to_compressed(&aff)
+}
+
+fn g2_decompress_internal(bytes: &[Byte; 96], check_subgroup: Bool) -> Result<BlsG2Affine, BlsError> {
+    let b0 = bytes[0] as Int;
+    if (b0 & 0x80) == 0 {
+        return Result.Err(BlsError.InvalidPoint("missing compression flag"));
+    }
+    if (b0 & 0x40) != 0 {
+        if (b0 & 0x3F) != 0 {
+            return Result.Err(BlsError.InvalidPoint("non-zero flags on infinity point"));
+        }
+        let mut i = 1;
+        while i < 96 {
+            if bytes[i] != (0 as Byte) {
+                return Result.Err(BlsError.InvalidPoint("non-zero payload on infinity point"));
+            }
+            i = i + 1;
+        }
+        return Result.Ok(BlsG2Affine { x: fp2_zero(), y: fp2_zero(), infinity: true });
+    }
+    let s_flag = (b0 & 0x20) != 0;
+    let mut x1b = bls_b48_zero();
+    let mut x0b = bls_b48_zero();
+    x1b.b[0] = b0 & 0x1F;
+    let mut i = 1;
+    while i < 48 {
+        x1b.b[i] = bytes[i] as Int;
+        i = i + 1;
+    }
+    i = 0;
+    while i < 48 {
+        x0b.b[i] = bytes[48 + i] as Int;
+        i = i + 1;
+    }
+    let x1 = match fp_from_be48_strict(&x1b) {
+        Maybe.Some(v) => v,
+        Maybe.None => return Result.Err(BlsError.InvalidPoint("x1 coordinate >= p")),
+    };
+    let x0 = match fp_from_be48_strict(&x0b) {
+        Maybe.Some(v) => v,
+        Maybe.None => return Result.Err(BlsError.InvalidPoint("x0 coordinate >= p")),
+    };
+    let x = BlsFp2 { c0: x0, c1: x1 };
+    let b2 = g2_b_mont();
+    let rhs = fp2_add(&fp2_mul(&fp2_sq(&x), &x), &b2);
+    let mut y = match fp2_sqrt(&rhs) {
+        Maybe.Some(v) => v,
+        Maybe.None => return Result.Err(BlsError.InvalidPoint("point not on E2")),
+    };
+    if fp2_is_zero(&y) {
+        if s_flag {
+            return Result.Err(BlsError.InvalidPoint("invalid sign bit for y == 0"));
+        }
+    } else if fp2_is_lex_largest(&y) != s_flag {
+        y = fp2_neg(&y);
+    }
+    let aff = BlsG2Affine { x: x, y: y, infinity: false };
+    if check_subgroup {
+        let proj = g2_proj_from_affine(&aff);
+        if !g2_proj_in_subgroup(&proj) {
+            return Result.Err(BlsError.InvalidPoint("point not in G2 prime-order subgroup"));
+        }
+    }
+    Result.Ok(aff)
+}
+
+// =============================================================================
+// RFC 9380 Hash-to-Curve: G1 (SSWU + 11-Isogeny) and G2 (SSWU + 3-Isogeny)
+// =============================================================================
+
+fn g1_sswu_map(u: &BlsFp) -> BlsG1Proj {
+    let z = fp_11_mont();
+    let ap = fp_g1_a_prime_mont();
+    let bp = fp_g1_b_prime_mont();
+    let c1 = fp_g1_c1_mont();
+    let c2 = fp_g1_c2_mont();
+    let one = fp_one();
+
+    let u2 = fp_sq(u);
+    let tv1 = fp_mul(&z, &u2);
+    let tv2 = fp_sq(&tv1);
+    let d = fp_add(&tv1, &tv2);
+    let x1_base = if fp_is_zero(&d) { c2 } else { fp_add(&fp_inv(&d), &one) };
+    let x1 = fp_mul(&x1_base, &c1);
+    let gx1 = fp_add(&fp_add(&fp_mul(&fp_sq(&x1), &x1), &fp_mul(&ap, &x1)), &bp);
+
+    let (xp, mut yp) = match fp_sqrt(&gx1) {
+        Maybe.Some(y1) => (x1, y1),
+        Maybe.None => {
+            let x2 = fp_mul(&tv1, &x1);
+            let gx2 = fp_mul(&fp_mul(&tv2, &tv1), &gx1);
+            let y2 = match fp_sqrt(&gx2) {
+                Maybe.Some(v) => v,
+                Maybe.None => fp_zero(),
+            };
+            (x2, y2)
+        },
+    };
+    if fp_sgn0(u) != fp_sgn0(&yp) {
+        yp = fp_neg(&yp);
+    }
+
+    // Evaluate 11-isogeny via Horner's method
+    let mut xnum = g1_iso11_xnum(11);
+    let mut i = 10;
+    while i >= 0 {
+        let c = g1_iso11_xnum(i);
+        xnum = fp_add(&fp_mul(&xnum, &xp), &c);
+        i = i - 1;
+    }
+    let mut xden = g1_iso11_xden(10);
+    i = 9;
+    while i >= 0 {
+        let c = g1_iso11_xden(i);
+        xden = fp_add(&fp_mul(&xden, &xp), &c);
+        i = i - 1;
+    }
+    let mut ynum = g1_iso11_ynum(15);
+    i = 14;
+    while i >= 0 {
+        let c = g1_iso11_ynum(i);
+        ynum = fp_add(&fp_mul(&ynum, &xp), &c);
+        i = i - 1;
+    }
+    let mut yden = g1_iso11_yden(15);
+    i = 14;
+    while i >= 0 {
+        let c = g1_iso11_yden(i);
+        yden = fp_add(&fp_mul(&yden, &xp), &c);
+        i = i - 1;
+    }
+
+    if fp_is_zero(&xden) || fp_is_zero(&yden) {
+        return g1_proj_identity();
+    }
+    let x = fp_mul(&xnum, &fp_inv(&xden));
+    let y = fp_mul(&yp, &fp_mul(&ynum, &fp_inv(&yden)));
+    BlsG1Proj { x: x, y: y, z: fp_one() }
+}
+
+fn g1_clear_cofactor(p: &BlsG1Proj) -> BlsG1Proj {
+    // h_eff(G1) = 1 - x = 1 + |x|
+    let xp = g1_proj_mul_x_abs(p);
+    g1_proj_add(p, &xp)
+}
+
+fn g1_hash_to_curve_impl(msg: &[Byte], dst: &[Byte]) -> G1Point {
+    let uniform = expand_message_xmd_sha256(msg, dst, 128);
+    let u0 = fp_from_be64_mod_p(uniform.as_slice(), 0);
+    let u1 = fp_from_be64_mod_p(uniform.as_slice(), 64);
+    let q0 = g1_sswu_map(&u0);
+    let q1 = g1_sswu_map(&u1);
+    let sum = g1_proj_add(&q0, &q1);
+    let cleared = g1_clear_cofactor(&sum);
+    g1_proj_to_compressed(&cleared)
+}
+
+fn g2_sswu_map(u: &BlsFp2) -> BlsG2Proj {
+    let z = fp2_g2_z_mont();
+    let ap = fp2_g2_a_prime_mont();
+    let bp = fp2_g2_b_prime_mont();
+    let c1 = fp2_g2_c1_mont();
+    let c2 = fp2_g2_c2_mont();
+    let one = fp2_one();
+
+    let u2 = fp2_sq(u);
+    let tv1 = fp2_mul(&z, &u2);
+    let tv2 = fp2_sq(&tv1);
+    let d = fp2_add(&tv1, &tv2);
+    let x1_base = if fp2_is_zero(&d) { c2 } else { fp2_add(&fp2_inv(&d), &one) };
+    let x1 = fp2_mul(&x1_base, &c1);
+    let gx1 = fp2_add(&fp2_add(&fp2_mul(&fp2_sq(&x1), &x1), &fp2_mul(&ap, &x1)), &bp);
+
+    let (xp, mut yp) = match fp2_sqrt(&gx1) {
+        Maybe.Some(y1) => (x1, y1),
+        Maybe.None => {
+            let x2 = fp2_mul(&tv1, &x1);
+            let gx2 = fp2_mul(&fp2_mul(&tv2, &tv1), &gx1);
+            let y2 = match fp2_sqrt(&gx2) {
+                Maybe.Some(v) => v,
+                Maybe.None => fp2_zero(),
+            };
+            (x2, y2)
+        },
+    };
+    if fp2_sgn0(u) != fp2_sgn0(&yp) {
+        yp = fp2_neg(&yp);
+    }
+
+    // Evaluate 3-isogeny via Horner's method
+    let mut xnum = g2_iso3_xnum(3);
+    let mut i = 2;
+    while i >= 0 {
+        let c = g2_iso3_xnum(i);
+        xnum = fp2_add(&fp2_mul(&xnum, &xp), &c);
+        i = i - 1;
+    }
+    let mut xden = g2_iso3_xden(2);
+    i = 1;
+    while i >= 0 {
+        let c = g2_iso3_xden(i);
+        xden = fp2_add(&fp2_mul(&xden, &xp), &c);
+        i = i - 1;
+    }
+    let mut ynum = g2_iso3_ynum(3);
+    i = 2;
+    while i >= 0 {
+        let c = g2_iso3_ynum(i);
+        ynum = fp2_add(&fp2_mul(&ynum, &xp), &c);
+        i = i - 1;
+    }
+    let mut yden = g2_iso3_yden(3);
+    i = 2;
+    while i >= 0 {
+        let c = g2_iso3_yden(i);
+        yden = fp2_add(&fp2_mul(&yden, &xp), &c);
+        i = i - 1;
+    }
+
+    if fp2_is_zero(&xden) || fp2_is_zero(&yden) {
+        return g2_proj_identity();
+    }
+    let x = fp2_mul(&xnum, &fp2_inv(&xden));
+    let y = fp2_mul(&yp, &fp2_mul(&ynum, &fp2_inv(&yden)));
+    BlsG2Proj { x: x, y: y, z: fp2_one() }
+}
+
+/// Budroni-Pintore fast G2 cofactor clearing (exact h_eff(G2)).
+fn g2_clear_cofactor(r: &BlsG2Proj) -> BlsG2Proj {
+    let t1 = g2_proj_neg(&g2_proj_mul_x_abs(r)); // [x] R
+    let t2 = g2_proj_psi(r);                     // psi(R)
+    let r2 = g2_proj_double(r);                  // [2] R
+    let t3 = g2_proj_psi(&g2_proj_psi(&r2));     // psi^2([2] R)
+    let neg_r = g2_proj_neg(r);
+    let inner = g2_proj_add(&g2_proj_add(&t1, &neg_r), &t2);
+    let s1 = g2_proj_neg(&g2_proj_mul_x_abs(&inner));
+    let neg_t2 = g2_proj_neg(&t2);
+    g2_proj_add(&g2_proj_add(&g2_proj_add(&s1, &neg_r), &neg_t2), &t3)
+}
+
+fn g2_hash_to_curve_impl(msg: &[Byte], dst: &[Byte]) -> G2Point {
+    let uniform = expand_message_xmd_sha256(msg, dst, 256);
+    let u0 = BlsFp2 {
+        c0: fp_from_be64_mod_p(uniform.as_slice(), 0),
+        c1: fp_from_be64_mod_p(uniform.as_slice(), 64),
+    };
+    let u1 = BlsFp2 {
+        c0: fp_from_be64_mod_p(uniform.as_slice(), 128),
+        c1: fp_from_be64_mod_p(uniform.as_slice(), 192),
+    };
+    let q0 = g2_sswu_map(&u0);
+    let q1 = g2_sswu_map(&u1);
+    let sum = g2_proj_add(&q0, &q1);
+    let cleared = g2_clear_cofactor(&sum);
+    g2_proj_to_compressed(&cleared)
+}
+
+// =============================================================================
+// Optimal Ate Multi-Pairing (Miller Loop + HHT20 Final Exponentiation)
+// =============================================================================
+
+/// Homogeneous projective G2 point (x = X/Z, y = Y/Z) for zero-inversion Miller loop.
+type BlsG2Homog is {
+    x: BlsFp2,
+    y: BlsFp2,
+    z: BlsFp2,
+};
+
+fn fp2_mul_b_twist(a: &BlsFp2) -> BlsFp2 {
+    let t = fp2_mul_xi(a);
+    let t2 = fp2_double(&t);
+    fp2_double(&t2)
+}
+
+fn miller_line_double_proj(t: &BlsG2Homog, p: &BlsG1Affine, inv2: &BlsFp) -> (BlsG2Homog, BlsLineEval) {
+    let a = fp2_mul_fp(&fp2_mul(&t.x, &t.y), inv2);
+    let b = fp2_sq(&t.y);
+    let c = fp2_sq(&t.z);
+    let d = fp2_add(&fp2_double(&c), &c);
+    let e = fp2_mul_b_twist(&d);
+    let f = fp2_add(&fp2_double(&e), &e);
+    let g = fp2_mul_fp(&fp2_add(&b, &f), inv2);
+    let h = fp2_sub(&fp2_sq(&fp2_add(&t.y, &t.z)), &fp2_add(&b, &c));
+    let j = fp2_sq(&t.x);
+    let e2 = fp2_sq(&e);
+    let xn = fp2_mul(&a, &fp2_sub(&b, &f));
+    let yn = fp2_sub(&fp2_sq(&g), &fp2_add(&fp2_double(&e2), &e2));
+    let zn = fp2_mul(&b, &h);
+
+    let c00 = fp2_sub(&b, &e);
+    let j3 = fp2_add(&fp2_double(&j), &j);
+    let c01 = fp2_neg(&fp2_mul_fp(&j3, &p.x));
+    let c11 = fp2_mul_fp(&h, &p.y);
+    (
+        BlsG2Homog { x: xn, y: yn, z: zn },
+        BlsLineEval { c00: c00, c01: c01, c11: c11 },
+    )
+}
+
+fn miller_line_add_proj(t: &BlsG2Homog, q: &BlsG2Affine, p: &BlsG1Affine) -> (BlsG2Homog, BlsLineEval) {
+    let theta = fp2_sub(&t.y, &fp2_mul(&q.y, &t.z));
+    let lam = fp2_sub(&t.x, &fp2_mul(&q.x, &t.z));
+    let c = fp2_sq(&theta);
+    let d = fp2_sq(&lam);
+    let e = fp2_mul(&d, &lam);
+    let f = fp2_mul(&t.z, &c);
+    let g = fp2_mul(&t.x, &d);
+    let h = fp2_sub(&fp2_add(&e, &f), &fp2_double(&g));
+    let xn = fp2_mul(&lam, &h);
+    let yn = fp2_sub(&fp2_mul(&theta, &fp2_sub(&g, &h)), &fp2_mul(&t.y, &e));
+    let zn = fp2_mul(&t.z, &e);
+
+    let c00 = fp2_sub(&fp2_mul(&theta, &q.x), &fp2_mul(&lam, &q.y));
+    let c01 = fp2_neg(&fp2_mul_fp(&theta, &p.x));
+    let c11 = fp2_mul_fp(&lam, &p.y);
+    (
+        BlsG2Homog { x: xn, y: yn, z: zn },
+        BlsLineEval { c00: c00, c01: c01, c11: c11 },
+    )
+}
+
+fn final_exponentiation(f_in: &BlsFp12) -> BlsFp12 {
+    // Easy part: f^{(p^6 - 1)(p^2 + 1)}
+    let t0 = fp12_mul(&fp12_conj(f_in), &fp12_inv(f_in));
+    let m = fp12_mul(&fp12_frob2(&t0), &t0);
+
+    // Hard part (Hayashida-Hayasaka-Teruya ePrint 2020/875): m^{3*(p^4 - p^2 + 1)/r}
+    let y0 = fp12_mul(&fp12_pow_x(&m), &fp12_conj(&m));
+    let y1 = fp12_mul(&fp12_pow_x(&y0), &fp12_conj(&y0));
+    let y2 = fp12_mul(&fp12_pow_x(&y1), &fp12_frob1(&y1));
+    let y2_x2 = fp12_pow_x(&fp12_pow_x(&y2));
+    let y3 = fp12_mul(&fp12_mul(&y2_x2, &fp12_frob2(&y2)), &fp12_conj(&y2));
+    let m3 = fp12_mul(&m, &fp12_cyc_sq(&m));
+    fp12_mul(&y3, &m3)
+}
+
+fn multi_pairing_affine(p_list: &List<BlsG1Affine>, q_list: &List<BlsG2Affine>) -> GTElement {
+    let n = p_list.len();
+    if n == 0 {
+        return GTElement.one();
+    }
+    let inv2 = fp_inv2_mont();
+    let mut t_list: List<BlsG2Homog> = List.with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        t_list.push(BlsG2Homog { x: q_list[i].x, y: q_list[i].y, z: fp2_one() });
+        i = i + 1;
+    }
+
+    let mut f = fp12_one();
+    let mut bit = 62;
+    while bit >= 0 {
+        f = fp12_sq(&f);
+        i = 0;
+        while i < n {
+            let (next_t, line) = miller_line_double_proj(&t_list[i], &p_list[i], &inv2);
+            t_list[i] = next_t;
+            f = fp12_mul_sparse_014(&f, &line);
+            i = i + 1;
+        }
+        if ((BLS_X_ABS >> (bit as UInt64)) & 1_u64) != 0_u64 {
+            i = 0;
+            while i < n {
+                let (next_t, line) = miller_line_add_proj(&t_list[i], &q_list[i], &p_list[i]);
+                t_list[i] = next_t;
+                f = fp12_mul_sparse_014(&f, &line);
+                i = i + 1;
+            }
+        }
+        bit = bit - 1;
+    }
+    // Account for x < 0
+    f = fp12_conj(&f);
+    let gt = final_exponentiation(&f);
+    fp12_to_gt(&gt)
+}
+
+/// Multi-scalar multiplication in G1: sum_i scalars[i] * bases[i].
+/// Exposed inside `core.security` for Halo2 / KZG10 commitments.
+public(in core.security) fn g1_msm(bases: &List<G1Point>, scalars: &List<Scalar>) -> G1Point {
+    let n = if bases.len() < scalars.len() { bases.len() } else { scalars.len() };
+    let mut acc = g1_proj_identity();
+    let mut i = 0;
+    while i < n {
+        match g1_decompress_internal(&bases[i].bytes, false) {
+            Result.Ok(aff) => {
+                if !aff.infinity {
+                    let p = g1_proj_from_affine(&aff);
+                    let term = g1_proj_mul_le32(&p, &scalars[i].bytes);
+                    acc = g1_proj_add(&acc, &term);
+                }
+            },
+            Result.Err(_) => {},
+        }
+        i = i + 1;
+    }
+    g1_proj_to_compressed(&acc)
+}
+
+// =============================================================================
+// Public Group Operations — G1
 // =============================================================================
 
 implement G1Point {
     /// Identity (point at infinity).
     public fn identity() -> G1Point {
-        let bytes: [Byte; 48] = @intrinsic("verum.crypto.bls12_381_g1_identity");
         let mut b: [Byte; 48] = [0; 48];
-        let mut i: Int = 0; while i < 48 { b[i] = bytes[i]; i = i + 1; }
+        b[0] = 0xC0 as Byte;
         G1Point { bytes: b }
     }
 
-    /// Generator G1 (canonical, draft-pairing-friendly-curves §4.2.1).
+    /// Canonical generator G1 (draft-pairing-friendly-curves §4.2.1).
     public fn generator() -> G1Point {
-        let bytes: [Byte; 48] = @intrinsic("verum.crypto.bls12_381_g1_generator");
-        let mut b: [Byte; 48] = [0; 48];
-        let mut i: Int = 0; while i < 48 { b[i] = bytes[i]; i = i + 1; }
-        G1Point { bytes: b }
+        let aff = BlsG1Affine { x: fp_g1_x_mont(), y: fp_g1_y_mont(), infinity: false };
+        g1_affine_to_compressed(&aff)
     }
 
     public fn from_compressed(bytes: &[Byte; 48]) -> Result<G1Point, BlsError> {
-        match @intrinsic("verum.crypto.bls12_381_g1_decompress", bytes) {
-            G1DecodeResult.Ok(b) => {
-                let mut out: [Byte; 48] = [0; 48];
-                let mut i: Int = 0; while i < 48 { out[i] = b[i]; i = i + 1; }
-                Ok(G1Point { bytes: out })
-            }
-            G1DecodeResult.Err(why) => Err(InvalidPoint(why)),
-        }
+        let aff = g1_decompress_internal(bytes, true)?;
+        Result.Ok(g1_affine_to_compressed(&aff))
     }
 
     public fn to_compressed(&self) -> [Byte; 48] {
@@ -316,78 +2889,82 @@ implement G1Point {
 
     /// Group law: P + Q.
     public fn add(&self, other: &G1Point) -> G1Point {
-        let bytes: [Byte; 48] = @intrinsic("verum.crypto.bls12_381_g1_add", self, other);
-        let mut b: [Byte; 48] = [0; 48];
-        let mut i: Int = 0; while i < 48 { b[i] = bytes[i]; i = i + 1; }
-        G1Point { bytes: b }
+        let p = match g1_decompress_internal(&self.bytes, false) {
+            Result.Ok(a) => g1_proj_from_affine(&a),
+            Result.Err(_) => g1_proj_identity(),
+        };
+        let q = match g1_decompress_internal(&other.bytes, false) {
+            Result.Ok(a) => g1_proj_from_affine(&a),
+            Result.Err(_) => g1_proj_identity(),
+        };
+        g1_proj_to_compressed(&g1_proj_add(&p, &q))
     }
 
-    /// Scalar multiplication: k · P.
+    /// Scalar multiplication: k * P.
     public fn mul(&self, k: &Scalar) -> G1Point {
-        let bytes: [Byte; 48] = @intrinsic("verum.crypto.bls12_381_g1_mul", self, k);
-        let mut b: [Byte; 48] = [0; 48];
-        let mut i: Int = 0; while i < 48 { b[i] = bytes[i]; i = i + 1; }
-        G1Point { bytes: b }
+        let p = match g1_decompress_internal(&self.bytes, false) {
+            Result.Ok(a) => g1_proj_from_affine(&a),
+            Result.Err(_) => return G1Point.identity(),
+        };
+        g1_proj_to_compressed(&g1_proj_mul_le32(&p, &k.bytes))
     }
 
-    /// `−P` — additive inverse.
+    /// Additive inverse: -P.
     public fn neg(&self) -> G1Point {
-        let bytes: [Byte; 48] = @intrinsic("verum.crypto.bls12_381_g1_neg", self);
-        let mut b: [Byte; 48] = [0; 48];
-        let mut i: Int = 0; while i < 48 { b[i] = bytes[i]; i = i + 1; }
-        G1Point { bytes: b }
+        let a = match g1_decompress_internal(&self.bytes, false) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return G1Point.identity(),
+        };
+        if a.infinity {
+            return G1Point.identity();
+        }
+        g1_affine_to_compressed(&BlsG1Affine { x: a.x, y: fp_neg(&a.y), infinity: false })
     }
 
-    /// Hash-to-curve under the named domain-separation tag (RFC 9380
-    /// §8.8.1 — BLS12381G1_XMD:SHA-256_SSWU_RO_).
+    /// RFC 9380 §8.8.1 — BLS12381G1_XMD:SHA-256_SSWU_RO_.
     public fn hash_to_curve(msg: &[Byte], dst: &Text) -> G1Point {
-        let bytes: [Byte; 48] = @intrinsic("verum.crypto.bls12_381_g1_hash_to_curve", msg, dst);
-        let mut b: [Byte; 48] = [0; 48];
-        let mut i: Int = 0; while i < 48 { b[i] = bytes[i]; i = i + 1; }
-        G1Point { bytes: b }
+        g1_hash_to_curve_impl(msg, dst.as_bytes())
     }
 
-    /// Sub-group membership check — `r · P == identity`. Required
-    /// before any pairing operation; pairings on non-subgroup points
-    /// are not bilinear.
+    /// Sub-group membership check — r * P == identity.
     public fn is_in_subgroup(&self) -> Bool {
-        @intrinsic("verum.crypto.bls12_381_g1_subgroup_check", self)
+        match g1_decompress_internal(&self.bytes, false) {
+            Result.Ok(a) => g1_proj_in_subgroup(&g1_proj_from_affine(&a)),
+            Result.Err(_) => false,
+        }
     }
 
-    /// `Eq` — constant-time bytewise compare on canonical compressed form.
+    /// Constant-time bytewise compare on canonical compressed form.
     public fn eq(&self, other: &G1Point) -> Bool {
-        @intrinsic("verum.crypto.bls12_381_g1_eq", self, other)
+        let mut diff: Int = 0;
+        let mut i = 0;
+        while i < 48 {
+            diff = diff | ((self.bytes[i] as Int) ^ (other.bytes[i] as Int));
+            i = i + 1;
+        }
+        diff == 0
     }
 }
 
 // =============================================================================
-// Group operations — G2
+// Public Group Operations — G2
 // =============================================================================
 
 implement G2Point {
     public fn identity() -> G2Point {
-        let bytes: [Byte; 96] = @intrinsic("verum.crypto.bls12_381_g2_identity");
         let mut b: [Byte; 96] = [0; 96];
-        let mut i: Int = 0; while i < 96 { b[i] = bytes[i]; i = i + 1; }
+        b[0] = 0xC0 as Byte;
         G2Point { bytes: b }
     }
 
     public fn generator() -> G2Point {
-        let bytes: [Byte; 96] = @intrinsic("verum.crypto.bls12_381_g2_generator");
-        let mut b: [Byte; 96] = [0; 96];
-        let mut i: Int = 0; while i < 96 { b[i] = bytes[i]; i = i + 1; }
-        G2Point { bytes: b }
+        let aff = BlsG2Affine { x: fp2_g2_x_mont(), y: fp2_g2_y_mont(), infinity: false };
+        g2_affine_to_compressed(&aff)
     }
 
     public fn from_compressed(bytes: &[Byte; 96]) -> Result<G2Point, BlsError> {
-        match @intrinsic("verum.crypto.bls12_381_g2_decompress", bytes) {
-            G2DecodeResult.Ok(b) => {
-                let mut out: [Byte; 96] = [0; 96];
-                let mut i: Int = 0; while i < 96 { out[i] = b[i]; i = i + 1; }
-                Ok(G2Point { bytes: out })
-            }
-            G2DecodeResult.Err(why) => Err(InvalidPoint(why)),
-        }
+        let aff = g2_decompress_internal(bytes, true)?;
+        Result.Ok(g2_affine_to_compressed(&aff))
     }
 
     public fn to_compressed(&self) -> [Byte; 96] {
@@ -398,87 +2975,121 @@ implement G2Point {
     }
 
     public fn add(&self, other: &G2Point) -> G2Point {
-        let bytes: [Byte; 96] = @intrinsic("verum.crypto.bls12_381_g2_add", self, other);
-        let mut b: [Byte; 96] = [0; 96];
-        let mut i: Int = 0; while i < 96 { b[i] = bytes[i]; i = i + 1; }
-        G2Point { bytes: b }
+        let p = match g2_decompress_internal(&self.bytes, false) {
+            Result.Ok(a) => g2_proj_from_affine(&a),
+            Result.Err(_) => g2_proj_identity(),
+        };
+        let q = match g2_decompress_internal(&other.bytes, false) {
+            Result.Ok(a) => g2_proj_from_affine(&a),
+            Result.Err(_) => g2_proj_identity(),
+        };
+        g2_proj_to_compressed(&g2_proj_add(&p, &q))
     }
 
     public fn mul(&self, k: &Scalar) -> G2Point {
-        let bytes: [Byte; 96] = @intrinsic("verum.crypto.bls12_381_g2_mul", self, k);
-        let mut b: [Byte; 96] = [0; 96];
-        let mut i: Int = 0; while i < 96 { b[i] = bytes[i]; i = i + 1; }
-        G2Point { bytes: b }
+        let p = match g2_decompress_internal(&self.bytes, false) {
+            Result.Ok(a) => g2_proj_from_affine(&a),
+            Result.Err(_) => return G2Point.identity(),
+        };
+        g2_proj_to_compressed(&g2_proj_mul_le32(&p, &k.bytes))
     }
 
     public fn neg(&self) -> G2Point {
-        let bytes: [Byte; 96] = @intrinsic("verum.crypto.bls12_381_g2_neg", self);
-        let mut b: [Byte; 96] = [0; 96];
-        let mut i: Int = 0; while i < 96 { b[i] = bytes[i]; i = i + 1; }
-        G2Point { bytes: b }
+        let a = match g2_decompress_internal(&self.bytes, false) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return G2Point.identity(),
+        };
+        if a.infinity {
+            return G2Point.identity();
+        }
+        g2_affine_to_compressed(&BlsG2Affine { x: a.x, y: fp2_neg(&a.y), infinity: false })
     }
 
     /// RFC 9380 §8.8.2 — BLS12381G2_XMD:SHA-256_SSWU_RO_.
     public fn hash_to_curve(msg: &[Byte], dst: &Text) -> G2Point {
-        let bytes: [Byte; 96] = @intrinsic("verum.crypto.bls12_381_g2_hash_to_curve", msg, dst);
-        let mut b: [Byte; 96] = [0; 96];
-        let mut i: Int = 0; while i < 96 { b[i] = bytes[i]; i = i + 1; }
-        G2Point { bytes: b }
+        g2_hash_to_curve_impl(msg, dst.as_bytes())
     }
 
     public fn is_in_subgroup(&self) -> Bool {
-        @intrinsic("verum.crypto.bls12_381_g2_subgroup_check", self)
+        match g2_decompress_internal(&self.bytes, false) {
+            Result.Ok(a) => g2_proj_in_subgroup(&g2_proj_from_affine(&a)),
+            Result.Err(_) => false,
+        }
     }
 
     public fn eq(&self, other: &G2Point) -> Bool {
-        @intrinsic("verum.crypto.bls12_381_g2_eq", self, other)
+        let mut diff: Int = 0;
+        let mut i = 0;
+        while i < 96 {
+            diff = diff | ((self.bytes[i] as Int) ^ (other.bytes[i] as Int));
+            i = i + 1;
+        }
+        diff == 0
     }
 }
 
 // =============================================================================
-// Pairing
+// Public Pairing
 // =============================================================================
 
-/// Optimal-Ate pairing e: G1 × G2 → GT. Bilinear:
-/// e(a·P, b·Q) = e(P, Q)^(a·b). Non-degenerate: e(G1_gen, G2_gen) ≠ 1.
+/// Optimal-Ate pairing e: G1 x G2 -> GT.
 public fn pairing(p: &G1Point, q: &G2Point) -> GTElement {
-    let bytes: [Byte; 576] = @intrinsic("verum.crypto.bls12_381_pairing", p, q);
-    let mut b: [Byte; 576] = [0; 576];
-    let mut i: Int = 0; while i < 576 { b[i] = bytes[i]; i = i + 1; }
-    GTElement { bytes: b }
+    let mut pairs: List<(G1Point, G2Point)> = List.with_capacity(1);
+    pairs.push((*p, *q));
+    multi_pairing(&pairs)
 }
 
-/// Multi-pairing — Π e(P_i, Q_i). Computed in one Miller loop +
-/// final exponentiation, ~2× faster than N independent pairings.
-/// Used in batch-verification and the BLS aggregate-verify path.
+/// Multi-pairing — product_i e(P_i, Q_i) in one Miller loop + final exponentiation.
 public fn multi_pairing(pairs: &List<(G1Point, G2Point)>) -> GTElement {
-    let bytes: [Byte; 576] = @intrinsic("verum.crypto.bls12_381_multi_pairing", pairs);
-    let mut b: [Byte; 576] = [0; 576];
-    let mut i: Int = 0; while i < 576 { b[i] = bytes[i]; i = i + 1; }
-    GTElement { bytes: b }
+    let mut ps: List<BlsG1Affine> = List.new();
+    let mut qs: List<BlsG2Affine> = List.new();
+    let mut i = 0;
+    while i < pairs.len() {
+        let (p_pt, q_pt) = pairs[i];
+        match g1_decompress_internal(&p_pt.bytes, false) {
+            Result.Ok(pa) => {
+                if !pa.infinity {
+                    match g2_decompress_internal(&q_pt.bytes, false) {
+                        Result.Ok(qa) => {
+                            if !qa.infinity {
+                                ps.push(pa);
+                                qs.push(qa);
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+        i = i + 1;
+    }
+    multi_pairing_affine(&ps, &qs)
 }
 
 implement GTElement {
-    /// Constant-time bytewise compare. The verify equation reduces to
-    /// `e(σ, G2) == e(H(m), pk)`; this method performs that final test.
     public fn eq(&self, other: &GTElement) -> Bool {
-        @intrinsic("verum.crypto.bls12_381_gt_eq", self, other)
+        let mut diff: Int = 0;
+        let mut i = 0;
+        while i < 576 {
+            diff = diff | ((self.bytes[i] as Int) ^ (other.bytes[i] as Int));
+            i = i + 1;
+        }
+        diff == 0
     }
 
-    /// Multiplicative identity — e(P, Q) when P or Q is identity.
+    /// Multiplicative identity 1 in F_{p^12}.
     public fn one() -> GTElement {
-        let bytes: [Byte; 576] = @intrinsic("verum.crypto.bls12_381_gt_one");
         let mut b: [Byte; 576] = [0; 576];
-        let mut i: Int = 0; while i < 576 { b[i] = bytes[i]; i = i + 1; }
+        b[47] = 1 as Byte;
         GTElement { bytes: b }
     }
 }
 
 // =============================================================================
-// Scalar (𝔽_r)
+// Scalar (F_r)
 // =============================================================================
 
-// The BLS12-381 subgroup order in the canonical little-endian scalar encoding.
 const SCALAR_ORDER_LE: [Byte; 32] = [
     0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
     0xfe, 0x5b, 0xfe, 0xff, 0x02, 0xa4, 0xbd, 0x53,
@@ -488,7 +3099,9 @@ const SCALAR_ORDER_LE: [Byte; 32] = [
 
 implement Scalar {
     public fn from_bytes_le(bytes: &[Byte; 32]) -> Result<Scalar, BlsError> {
-        if !scalar_below_order_le(bytes, &SCALAR_ORDER_LE) { return Result.Err(BlsError.InvalidScalar); }
+        if !scalar_below_order_le(bytes, &SCALAR_ORDER_LE) {
+            return Result.Err(BlsError.InvalidScalar);
+        }
         Result.Ok(Scalar { bytes: *bytes })
     }
 
@@ -498,285 +3111,673 @@ implement Scalar {
 }
 
 // =============================================================================
-// Signature primitives — IETF draft-irtf-cfrg-bls-signature
+// Signature primitives — IETF draft-irtf-cfrg-bls-signature-05
 // =============================================================================
 
-/// Secret scalar in the range 1 through r−1.
 public type BlsSecretKey is {
     bytes: [Byte; 32],
 };
 
-/// Public key — point in G1 or G2 depending on ciphersuite.
 public type BlsPublicKey is {
-    suite: BlsCipherSuite,
-    /// Compressed encoding — exactly `suite.public_key_size()` bytes.
-    /// Stored as List<Byte> rather than fixed array since the size
-    /// varies (48 / 96) by suite.
-    bytes: List<Byte>,
+    public suite: BlsCipherSuite,
+    public bytes: List<Byte>,
 };
 
-/// Signature — point in G2 or G1 depending on ciphersuite.
 public type BlsSignature is {
-    suite: BlsCipherSuite,
-    bytes: List<Byte>,
+    public suite: BlsCipherSuite,
+    public bytes: List<Byte>,
 };
 
-/// Proof-of-possession — a signature *under the same ciphersuite as
-/// the keypair* over the public key bytes themselves. PoP defends
-/// the multi-sig path against rogue-key attacks. PoP must be checked
-/// before accepting `pk` into any aggregator.
 public type BlsProofOfPossession is {
-    suite: BlsCipherSuite,
-    bytes: List<Byte>,
+    public suite: BlsCipherSuite,
+    public bytes: List<Byte>,
 };
+
+fn list_to_g1_arr(xs: &List<Byte>) -> Result<[Byte; 48], BlsError> {
+    if xs.len() != 48 {
+        return Result.Err(BlsError.InvalidPoint(f"expected 48 bytes, got {xs.len()}"));
+    }
+    let mut out: [Byte; 48] = [0; 48];
+    let mut i = 0;
+    while i < 48 { out[i] = xs[i]; i = i + 1; }
+    Result.Ok(out)
+}
+
+fn list_to_g2_arr(xs: &List<Byte>) -> Result<[Byte; 96], BlsError> {
+    if xs.len() != 96 {
+        return Result.Err(BlsError.InvalidPoint(f"expected 96 bytes, got {xs.len()}"));
+    }
+    let mut out: [Byte; 96] = [0; 96];
+    let mut i = 0;
+    while i < 96 { out[i] = xs[i]; i = i + 1; }
+    Result.Ok(out)
+}
+
+fn g1_to_list(p: &G1Point) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(48);
+    let mut i = 0;
+    while i < 48 { out.push(p.bytes[i]); i = i + 1; }
+    out
+}
+
+fn g2_to_list(p: &G2Point) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(96);
+    let mut i = 0;
+    while i < 96 { out.push(p.bytes[i]); i = i + 1; }
+    out
+}
+
+fn sign_with_scalar_and_dst(
+    sk: &Scalar,
+    suite: BlsCipherSuite,
+    message: &[Byte],
+    dst: &Text,
+) -> List<Byte> {
+    match suite {
+        BlsCipherSuite.MinPk => {
+            let h = G2Point.hash_to_curve(message, dst);
+            let sig = h.mul(sk);
+            g2_to_list(&sig)
+        },
+        BlsCipherSuite.MinSig => {
+            let h = G1Point.hash_to_curve(message, dst);
+            let sig = h.mul(sk);
+            g1_to_list(&sig)
+        },
+    }
+}
+
+fn verify_with_dst(
+    public_key: &BlsPublicKey,
+    message: &[Byte],
+    sig_bytes: &List<Byte>,
+    dst: &Text,
+) -> Bool {
+    if public_key.validate().is_err() {
+        return false;
+    }
+    match public_key.suite {
+        BlsCipherSuite.MinPk => {
+            let pk_arr = match list_to_g1_arr(&public_key.bytes) {
+                Result.Ok(a) => a,
+                Result.Err(_) => return false,
+            };
+            let pk_pt = match G1Point.from_compressed(&pk_arr) {
+                Result.Ok(p) => p,
+                Result.Err(_) => return false,
+            };
+            let sig_arr = match list_to_g2_arr(sig_bytes) {
+                Result.Ok(a) => a,
+                Result.Err(_) => return false,
+            };
+            let sig_pt = match G2Point.from_compressed(&sig_arr) {
+                Result.Ok(p) => p,
+                Result.Err(_) => return false,
+            };
+            let h = G2Point.hash_to_curve(message, dst);
+            let neg_g1 = G1Point.generator().neg();
+            let mut pairs: List<(G1Point, G2Point)> = List.with_capacity(2);
+            pairs.push((pk_pt, h));
+            pairs.push((neg_g1, sig_pt));
+            multi_pairing(&pairs).eq(&GTElement.one())
+        },
+        BlsCipherSuite.MinSig => {
+            let pk_arr = match list_to_g2_arr(&public_key.bytes) {
+                Result.Ok(a) => a,
+                Result.Err(_) => return false,
+            };
+            let pk_pt = match G2Point.from_compressed(&pk_arr) {
+                Result.Ok(p) => p,
+                Result.Err(_) => return false,
+            };
+            let sig_arr = match list_to_g1_arr(sig_bytes) {
+                Result.Ok(a) => a,
+                Result.Err(_) => return false,
+            };
+            let sig_pt = match G1Point.from_compressed(&sig_arr) {
+                Result.Ok(p) => p,
+                Result.Err(_) => return false,
+            };
+            let h = G1Point.hash_to_curve(message, dst);
+            let neg_g2 = G2Point.generator().neg();
+            let mut pairs: List<(G1Point, G2Point)> = List.with_capacity(2);
+            pairs.push((h, pk_pt));
+            pairs.push((sig_pt, neg_g2));
+            multi_pairing(&pairs).eq(&GTElement.one())
+        },
+    }
+}
 
 implement BlsSecretKey {
-    /// Sample a fresh secret key — calls into the runtime CSPRNG.
-    pub fn generate() -> BlsSecretKey {
+    /// Sample a fresh secret key via the runtime CSPRNG.
+    public fn generate() -> BlsSecretKey {
         BlsSecretKey { bytes: sample_scalar_le(&SCALAR_ORDER_LE, true) }
     }
 
-    /// Derive secret key from input keying material per IETF draft §2.3
-    /// (HKDF-SHA-256). `ikm` MUST be at least 32 bytes of high-entropy
-    /// material. `key_info` is an optional context-binding label.
+    /// IETF draft-05 §2.3 KeyGen(IKM, key_info) via HKDF-SHA-256.
     public fn key_gen(ikm: &[Byte], key_info: &[Byte]) -> Result<BlsSecretKey, BlsError> {
         if ikm.len() < 32 {
-            return Err(InvalidScalar);
+            return Result.Err(BlsError.InvalidScalar);
         }
-        let bytes: [Byte; 32] = @intrinsic("verum.crypto.bls12_381_key_gen", ikm, key_info);
-        let mut sk: [Byte; 32] = [0; 32];
-        let mut i: Int = 0; while i < 32 { sk[i] = bytes[i]; i = i + 1; }
-        Ok(BlsSecretKey { bytes: sk })
+        let mut salt_bytes: List<Byte> = List.new();
+        let init_salt_txt: Text = "BLS-SIG-KEYGEN-SALT-".to_text();
+        let init_salt = init_salt_txt.as_bytes();
+        let mut i = 0;
+        while i < init_salt.len() { salt_bytes.push(init_salt[i]); i = i + 1; }
+
+        let mut ikm0: List<Byte> = List.with_capacity(ikm.len() + 1);
+        i = 0;
+        while i < ikm.len() { ikm0.push(ikm[i]); i = i + 1; }
+        ikm0.push(0 as Byte);
+
+        let mut info_l: List<Byte> = List.with_capacity(key_info.len() + 2);
+        i = 0;
+        while i < key_info.len() { info_l.push(key_info[i]); i = i + 1; }
+        info_l.push(0 as Byte);
+        info_l.push(48 as Byte);
+
+        let mut attempt = 0;
+        while attempt < 64 {
+            let salt_h = bls_sha256_slice(salt_bytes.as_slice());
+            let prk = bls_hmac_sha256(&salt_h, ikm0.as_slice());
+
+            // HKDF-Expand(PRK, info_l, L=48): 2 blocks T(1), T(2)
+            let mut b1_in: List<Byte> = List.with_capacity(info_l.len() + 1);
+            i = 0;
+            while i < info_l.len() { b1_in.push(info_l[i]); i = i + 1; }
+            b1_in.push(1 as Byte);
+            let t1 = bls_hmac_sha256(&prk, b1_in.as_slice());
+
+            let mut b2_in: List<Byte> = List.with_capacity(32 + info_l.len() + 1);
+            i = 0;
+            while i < 32 { b2_in.push(t1.b[i] as Byte); i = i + 1; }
+            i = 0;
+            while i < info_l.len() { b2_in.push(info_l[i]); i = i + 1; }
+            b2_in.push(2 as Byte);
+            let t2 = bls_hmac_sha256(&prk, b2_in.as_slice());
+
+            let mut okm = bls_b48_zero();
+            i = 0;
+            while i < 32 { okm.b[i] = t1.b[i]; i = i + 1; }
+            i = 0;
+            while i < 16 { okm.b[32 + i] = t2.b[i]; i = i + 1; }
+
+            let sk_fr = fr_from_be48_mod_r(&okm);
+            if !fr_is_zero(&sk_fr) {
+                return Result.Ok(BlsSecretKey { bytes: fr_to_le_bytes(&sk_fr) });
+            }
+
+            // Rehash salt_h for next iteration
+            salt_bytes = List.with_capacity(32);
+            i = 0;
+            while i < 32 { salt_bytes.push(salt_h.b[i] as Byte); i = i + 1; }
+            attempt = attempt + 1;
+        }
+        Result.Err(BlsError.InvalidScalar)
     }
 
-    /// Derive the matching public key. Direction depends on suite: for
-    /// `MinPk` the pk lives in G1 (sk · G1_gen); for `MinSig` it lives
-    /// in G2 (sk · G2_gen).
     public fn public_key(&self, suite: BlsCipherSuite) -> BlsPublicKey {
-        let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_sk_to_pk", self, suite);
-        BlsPublicKey { suite, bytes }
+        let sk = Scalar { bytes: self.bytes };
+        let bytes = match suite {
+            BlsCipherSuite.MinPk => g1_to_list(&G1Point.generator().mul(&sk)),
+            BlsCipherSuite.MinSig => g2_to_list(&G2Point.generator().mul(&sk)),
+        };
+        BlsPublicKey { suite: suite, bytes: bytes }
     }
 
-    /// IETF draft §2.6 — Sign(SK, message) → signature.
-    /// Deterministic: same (sk, message, suite) → same signature.
     public fn sign(&self, suite: BlsCipherSuite, message: &[Byte]) -> BlsSignature {
-        let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_sign", self, suite, message);
-        BlsSignature { suite, bytes }
+        let sk = Scalar { bytes: self.bytes };
+        let dst = suite.dst();
+        let bytes = sign_with_scalar_and_dst(&sk, suite, message, &dst);
+        BlsSignature { suite: suite, bytes: bytes }
     }
 
-    /// IETF draft §3.3 — PopProve(SK). Required before adding the
-    /// matching public key to a multi-sig aggregator.
     public fn prove_possession(&self, suite: BlsCipherSuite) -> BlsProofOfPossession {
-        let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_pop_prove", self, suite);
-        BlsProofOfPossession { suite, bytes }
+        let pk = self.public_key(suite);
+        let sk = Scalar { bytes: self.bytes };
+        let dst = suite.pop_dst();
+        let bytes = sign_with_scalar_and_dst(&sk, suite, pk.bytes.as_slice(), &dst);
+        BlsProofOfPossession { suite: suite, bytes: bytes }
     }
 }
 
 implement BlsPublicKey {
-    /// IETF draft §2.5 — KeyValidate(PK). Subgroup check + non-identity.
+    /// IETF draft-05 §2.5 KeyValidate(PK): canonical, on-curve, subgroup, non-identity.
     public fn validate(&self) -> Result<(), BlsError> {
-        match @intrinsic("verum.crypto.bls12_381_pk_validate", self) {
-            true  => Ok(()),
-            false => Err(BlsError.InvalidPublicKey),
+        if self.bytes.len() != self.suite.public_key_size() {
+            return Result.Err(BlsError.InvalidPublicKey);
+        }
+        match self.suite {
+            BlsCipherSuite.MinPk => {
+                let arr = match list_to_g1_arr(&self.bytes) {
+                    Result.Ok(a) => a,
+                    Result.Err(_) => return Result.Err(BlsError.InvalidPublicKey),
+                };
+                match G1Point.from_compressed(&arr) {
+                    Result.Ok(pt) => {
+                        if pt.eq(&G1Point.identity()) {
+                            Result.Err(BlsError.InvalidPublicKey)
+                        } else {
+                            Result.Ok(())
+                        }
+                    },
+                    Result.Err(_) => Result.Err(BlsError.InvalidPublicKey),
+                }
+            },
+            BlsCipherSuite.MinSig => {
+                let arr = match list_to_g2_arr(&self.bytes) {
+                    Result.Ok(a) => a,
+                    Result.Err(_) => return Result.Err(BlsError.InvalidPublicKey),
+                };
+                match G2Point.from_compressed(&arr) {
+                    Result.Ok(pt) => {
+                        if pt.eq(&G2Point.identity()) {
+                            Result.Err(BlsError.InvalidPublicKey)
+                        } else {
+                            Result.Ok(())
+                        }
+                    },
+                    Result.Err(_) => Result.Err(BlsError.InvalidPublicKey),
+                }
+            },
         }
     }
 
-    /// PoP-check companion to BlsSecretKey.prove_possession.
-    /// IETF draft §3.3.3 — PopVerify(PK, proof) → bool.
+    /// IETF draft-05 §3.3.3 PopVerify(PK, proof).
     public fn verify_possession(&self, proof: &BlsProofOfPossession) -> Result<(), BlsError> {
         if proof.suite != self.suite {
-            return Err(AggregateMismatch("PoP suite mismatch"));
+            return Result.Err(BlsError.AggregateMismatch("PoP suite mismatch"));
         }
-        match @intrinsic("verum.crypto.bls12_381_pop_verify", self, proof) {
-            true  => Ok(()),
-            false => Err(BlsError.VerificationFailed),
+        let dst = self.suite.pop_dst();
+        if verify_with_dst(self, self.bytes.as_slice(), &proof.bytes, &dst) {
+            Result.Ok(())
+        } else {
+            Result.Err(BlsError.VerificationFailed)
         }
     }
 }
 
 implement BlsSignature {
-    /// IETF draft §2.7 — Verify(PK, message, signature).
-    pub fn verify(
+    /// IETF draft-05 §2.7 Verify(PK, message, signature).
+    public fn verify(
         &self,
         public_key: &BlsPublicKey,
         message: &[Byte],
     ) -> Result<(), BlsError> {
         if self.suite != public_key.suite {
-            return Err(AggregateMismatch("signature/pk suite mismatch"));
+            return Result.Err(BlsError.AggregateMismatch("signature/pk suite mismatch"));
         }
-        match @intrinsic("verum.crypto.bls12_381_verify", public_key, message, self) {
-            true  => Ok(()),
-            false => Err(BlsError.VerificationFailed),
+        let dst = self.suite.dst();
+        if verify_with_dst(public_key, message, &self.bytes, &dst) {
+            Result.Ok(())
+        } else {
+            Result.Err(BlsError.VerificationFailed)
         }
     }
 }
 
 // =============================================================================
-// Aggregation
+// Aggregation (IETF draft-05 §2.8, §3.1.1, §3.3.4)
 // =============================================================================
 
-/// Aggregate `signatures` (which must all share one ciphersuite) into
-/// a single 48 / 96-byte aggregate signature. Used when each signer
-/// signed *their own* message (`AggregateVerify` flow). For the
-/// multi-sig flow (everyone signs the *same* message) use
-/// `aggregate_signatures` first then `fast_aggregate_verify`.
 public fn aggregate_signatures(
     signatures: &List<BlsSignature>,
 ) -> Result<BlsSignature, BlsError> {
     if signatures.is_empty() {
-        return Err(AggregateMismatch("empty signature list"));
+        return Result.Err(BlsError.AggregateMismatch("empty signature list"));
     }
     let suite = signatures[0].suite;
-    for s in signatures.iter() {
-        if s.suite != suite {
-            return Err(AggregateMismatch("mixed-suite signatures"));
+    let mut i = 0;
+    while i < signatures.len() {
+        if signatures[i].suite != suite {
+            return Result.Err(BlsError.AggregateMismatch("mixed-suite signatures"));
         }
+        i = i + 1;
     }
-    let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_aggregate_sigs", signatures);
-    Ok(BlsSignature { suite, bytes })
+    match suite {
+        BlsCipherSuite.MinPk => {
+            let mut acc = g2_proj_identity();
+            i = 0;
+            while i < signatures.len() {
+                let arr = match list_to_g2_arr(&signatures[i].bytes) {
+                    Result.Ok(a) => a,
+                    Result.Err(_) => return Result.Err(BlsError.InvalidSignature("bad signature length")),
+                };
+                let aff = match g2_decompress_internal(&arr, true) {
+                    Result.Ok(p) => p,
+                    Result.Err(_) => return Result.Err(BlsError.InvalidSignature("invalid G2 signature point")),
+                };
+                acc = g2_proj_add(&acc, &g2_proj_from_affine(&aff));
+                i = i + 1;
+            }
+            Result.Ok(BlsSignature { suite: suite, bytes: g2_to_list(&g2_proj_to_compressed(&acc)) })
+        },
+        BlsCipherSuite.MinSig => {
+            let mut acc = g1_proj_identity();
+            i = 0;
+            while i < signatures.len() {
+                let arr = match list_to_g1_arr(&signatures[i].bytes) {
+                    Result.Ok(a) => a,
+                    Result.Err(_) => return Result.Err(BlsError.InvalidSignature("bad signature length")),
+                };
+                let aff = match g1_decompress_internal(&arr, true) {
+                    Result.Ok(p) => p,
+                    Result.Err(_) => return Result.Err(BlsError.InvalidSignature("invalid G1 signature point")),
+                };
+                acc = g1_proj_add(&acc, &g1_proj_from_affine(&aff));
+                i = i + 1;
+            }
+            Result.Ok(BlsSignature { suite: suite, bytes: g1_to_list(&g1_proj_to_compressed(&acc)) })
+        },
+    }
 }
 
-/// Aggregate `public_keys` — multi-sig flow. Each pk MUST have a verified
-/// proof-of-possession on file before aggregation; without PoP the multi-
-/// sig is rogue-key-vulnerable.
 public fn aggregate_public_keys(
     public_keys: &List<BlsPublicKey>,
 ) -> Result<BlsPublicKey, BlsError> {
     if public_keys.is_empty() {
-        return Err(AggregateMismatch("empty public-key list"));
+        return Result.Err(BlsError.AggregateMismatch("empty public-key list"));
     }
     let suite = public_keys[0].suite;
-    for pk in public_keys.iter() {
-        if pk.suite != suite {
-            return Err(AggregateMismatch("mixed-suite public keys"));
+    let mut i = 0;
+    while i < public_keys.len() {
+        if public_keys[i].suite != suite {
+            return Result.Err(BlsError.AggregateMismatch("mixed-suite public keys"));
         }
+        i = i + 1;
     }
-    let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_aggregate_pks", public_keys);
-    Ok(BlsPublicKey { suite, bytes })
+    match suite {
+        BlsCipherSuite.MinPk => {
+            let mut acc = g1_proj_identity();
+            i = 0;
+            while i < public_keys.len() {
+                public_keys[i].validate()?;
+                let arr = list_to_g1_arr(&public_keys[i].bytes).map_err(|_| BlsError.InvalidPublicKey)?;
+                let aff = g1_decompress_internal(&arr, false).map_err(|_| BlsError.InvalidPublicKey)?;
+                acc = g1_proj_add(&acc, &g1_proj_from_affine(&aff));
+                i = i + 1;
+            }
+            Result.Ok(BlsPublicKey { suite: suite, bytes: g1_to_list(&g1_proj_to_compressed(&acc)) })
+        },
+        BlsCipherSuite.MinSig => {
+            let mut acc = g2_proj_identity();
+            i = 0;
+            while i < public_keys.len() {
+                public_keys[i].validate()?;
+                let arr = list_to_g2_arr(&public_keys[i].bytes).map_err(|_| BlsError.InvalidPublicKey)?;
+                let aff = g2_decompress_internal(&arr, false).map_err(|_| BlsError.InvalidPublicKey)?;
+                acc = g2_proj_add(&acc, &g2_proj_from_affine(&aff));
+                i = i + 1;
+            }
+            Result.Ok(BlsPublicKey { suite: suite, bytes: g2_to_list(&g2_proj_to_compressed(&acc)) })
+        },
+    }
 }
 
-/// IETF draft §3.1.1 — AggregateVerify(PKs, msgs, sig). Each (pk_i, msg_i)
-/// pair authenticates *its own* signer-message link; the aggregate
-/// signature certifies all of them.
+fn byte_lists_equal(a: &List<Byte>, b: &List<Byte>) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+/// IETF draft-05 §3.1.1 Basic AggregateVerify(PKs, msgs, sig) — requires distinct messages.
 public fn aggregate_verify(
     public_keys: &List<BlsPublicKey>,
     messages:    &List<List<Byte>>,
     signature:   &BlsSignature,
 ) -> Result<(), BlsError> {
     if public_keys.len() != messages.len() {
-        return Err(AggregateMismatch("|pks| ≠ |msgs|"));
+        return Result.Err(BlsError.AggregateMismatch("|pks| != |msgs|"));
     }
     if public_keys.is_empty() {
-        return Err(AggregateMismatch("empty pk list"));
+        return Result.Err(BlsError.AggregateMismatch("empty pk list"));
     }
     let suite = signature.suite;
-    for pk in public_keys.iter() {
-        if pk.suite != suite {
-            return Err(AggregateMismatch("mixed-suite public keys"));
+    let n = public_keys.len();
+    let mut i = 0;
+    while i < n {
+        if public_keys[i].suite != suite {
+            return Result.Err(BlsError.AggregateMismatch("mixed-suite public keys"));
         }
+        i = i + 1;
     }
-    match @intrinsic(
-        "verum.crypto.bls12_381_aggregate_verify",
-        public_keys, messages, signature
-    ) {
-        true  => Ok(()),
-        false => Err(BlsError.VerificationFailed),
+    // Check pairwise distinct messages per Basic scheme §3.1.1
+    i = 0;
+    while i < n {
+        let mut j = i + 1;
+        while j < n {
+            if byte_lists_equal(&messages[i], &messages[j]) {
+                return Result.Err(BlsError.VerificationFailed);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    let dst = suite.dst();
+    match suite {
+        BlsCipherSuite.MinPk => {
+            let sig_arr = match list_to_g2_arr(&signature.bytes) {
+                Result.Ok(a) => a,
+                Result.Err(_) => return Result.Err(BlsError.VerificationFailed),
+            };
+            let sig_pt = match G2Point.from_compressed(&sig_arr) {
+                Result.Ok(p) => p,
+                Result.Err(_) => return Result.Err(BlsError.VerificationFailed),
+            };
+            let mut pairs: List<(G1Point, G2Point)> = List.with_capacity(n + 1);
+            i = 0;
+            while i < n {
+                if public_keys[i].validate().is_err() {
+                    return Result.Err(BlsError.VerificationFailed);
+                }
+                let pk_arr = match list_to_g1_arr(&public_keys[i].bytes) {
+                    Result.Ok(a) => a,
+                    Result.Err(_) => return Result.Err(BlsError.VerificationFailed),
+                };
+                let pk_pt = match G1Point.from_compressed(&pk_arr) {
+                    Result.Ok(p) => p,
+                    Result.Err(_) => return Result.Err(BlsError.VerificationFailed),
+                };
+                let h = G2Point.hash_to_curve(messages[i].as_slice(), &dst);
+                pairs.push((pk_pt, h));
+                i = i + 1;
+            }
+            pairs.push((G1Point.generator().neg(), sig_pt));
+            if multi_pairing(&pairs).eq(&GTElement.one()) {
+                Result.Ok(())
+            } else {
+                Result.Err(BlsError.VerificationFailed)
+            }
+        },
+        BlsCipherSuite.MinSig => {
+            let sig_arr = match list_to_g1_arr(&signature.bytes) {
+                Result.Ok(a) => a,
+                Result.Err(_) => return Result.Err(BlsError.VerificationFailed),
+            };
+            let sig_pt = match G1Point.from_compressed(&sig_arr) {
+                Result.Ok(p) => p,
+                Result.Err(_) => return Result.Err(BlsError.VerificationFailed),
+            };
+            let mut pairs: List<(G1Point, G2Point)> = List.with_capacity(n + 1);
+            i = 0;
+            while i < n {
+                if public_keys[i].validate().is_err() {
+                    return Result.Err(BlsError.VerificationFailed);
+                }
+                let pk_arr = match list_to_g2_arr(&public_keys[i].bytes) {
+                    Result.Ok(a) => a,
+                    Result.Err(_) => return Result.Err(BlsError.VerificationFailed),
+                };
+                let pk_pt = match G2Point.from_compressed(&pk_arr) {
+                    Result.Ok(p) => p,
+                    Result.Err(_) => return Result.Err(BlsError.VerificationFailed),
+                };
+                let h = G1Point.hash_to_curve(messages[i].as_slice(), &dst);
+                pairs.push((h, pk_pt));
+                i = i + 1;
+            }
+            pairs.push((sig_pt, G2Point.generator().neg()));
+            if multi_pairing(&pairs).eq(&GTElement.one()) {
+                Result.Ok(())
+            } else {
+                Result.Err(BlsError.VerificationFailed)
+            }
+        },
     }
 }
 
-/// IETF draft §3.3.4 — FastAggregateVerify(PKs, m, sig). Multi-sig
-/// flow: every pk co-signed the *same* m. Faster than aggregate_verify
-/// (one pairing instead of N+1) and the canonical path for validator
-/// BFT vote aggregation.
+/// IETF draft-05 §3.3.4 FastAggregateVerify(PKs, message, sig).
 public fn fast_aggregate_verify(
     public_keys: &List<BlsPublicKey>,
     message:     &[Byte],
     signature:   &BlsSignature,
 ) -> Result<(), BlsError> {
     if public_keys.is_empty() {
-        return Err(AggregateMismatch("empty pk list"));
+        return Result.Err(BlsError.AggregateMismatch("empty pk list"));
     }
     let suite = signature.suite;
-    for pk in public_keys.iter() {
-        if pk.suite != suite {
-            return Err(AggregateMismatch("mixed-suite public keys"));
+    let mut i = 0;
+    while i < public_keys.len() {
+        if public_keys[i].suite != suite {
+            return Result.Err(BlsError.AggregateMismatch("mixed-suite public keys"));
         }
+        i = i + 1;
     }
-    match @intrinsic(
-        "verum.crypto.bls12_381_fast_aggregate_verify",
-        public_keys, message, signature
-    ) {
-        true  => Ok(()),
-        false => Err(BlsError.VerificationFailed),
+    let agg_pk = match aggregate_public_keys(public_keys) {
+        Result.Ok(p) => p,
+        Result.Err(_) => return Result.Err(BlsError.VerificationFailed),
+    };
+    // Draft-05 requires aggregate PK != identity (KeyValidate checks this too)
+    let dst = suite.dst();
+    if verify_with_dst(&agg_pk, message, &signature.bytes, &dst) {
+        Result.Ok(())
+    } else {
+        Result.Err(BlsError.VerificationFailed)
     }
 }
 
 // =============================================================================
-// Threshold (t-of-n Shamir)
+// Threshold (t-of-n Shamir Lagrange interpolation over F_r)
 // =============================================================================
 
-/// Distinct identity for a threshold-share holder. Indices MUST be
-/// non-zero and unique within a committee (Lagrange interpolation
-/// requires distinct evaluation points).
-public type ThresholdId is { value: UInt32 };
+public type ThresholdId is { public value: UInt32 };
 
-/// Partial signature from one share-holder.
 public type ThresholdShare is {
-    suite:  BlsCipherSuite,
-    id:     ThresholdId,
-    bytes:  List<Byte>,
+    public suite:  BlsCipherSuite,
+    public id:     ThresholdId,
+    public bytes:  List<Byte>,
 };
 
 implement ThresholdShare {
-    /// Sign with one share — same protocol as full BLS sign, just with
-    /// the share scalar instead of the full secret. Verify with the
-    /// share's *partial public key* to detect malformed shares early.
     public fn sign(
         secret_share: &Scalar,
         suite:        BlsCipherSuite,
         id:           ThresholdId,
         message:      &[Byte],
     ) -> ThresholdShare {
-        let bytes: List<Byte> = @intrinsic(
-            "verum.crypto.bls12_381_threshold_sign",
-            secret_share, suite, id, message
-        );
-        ThresholdShare { suite, id, bytes }
+        let dst = suite.dst();
+        let bytes = sign_with_scalar_and_dst(secret_share, suite, message, &dst);
+        ThresholdShare { suite: suite, id: id, bytes: bytes }
     }
 }
 
-/// Combine ≥ `threshold` shares (signed over the *same* message) into
-/// a full BLS signature under the group public key. Lagrange
-/// interpolation in 𝔽_r over the share IDs. Returns `Err` if fewer than
-/// `threshold` shares are provided, IDs collide, or shares are mixed-suite.
 public fn threshold_combine(
     shares:    &List<ThresholdShare>,
     threshold: Int,
 ) -> Result<BlsSignature, BlsError> {
+    if threshold <= 0 {
+        return Result.Err(BlsError.ThresholdRebuildFailed("threshold must be positive"));
+    }
     if shares.len() < threshold {
-        return Err(ThresholdRebuildFailed(f"only {shares.len()} of ≥{threshold} shares"));
+        return Result.Err(BlsError.ThresholdRebuildFailed(f"only {shares.len()} of >= {threshold} shares"));
     }
     let suite = shares[0].suite;
-    for s in shares.iter() {
-        if s.suite != suite {
-            return Err(ThresholdRebuildFailed("mixed-suite shares"));
+    let m = shares.len();
+    let mut i = 0;
+    while i < m {
+        if shares[i].suite != suite {
+            return Result.Err(BlsError.ThresholdRebuildFailed("mixed-suite shares"));
         }
+        if shares[i].id.value == 0_u32 {
+            return Result.Err(BlsError.ThresholdRebuildFailed("share id must be non-zero"));
+        }
+        let mut j = i + 1;
+        while j < m {
+            if shares[i].id.value == shares[j].id.value {
+                return Result.Err(BlsError.ThresholdRebuildFailed("duplicate share id"));
+            }
+            j = j + 1;
+        }
+        i = i + 1;
     }
-    let bytes: List<Byte> = @intrinsic(
-        "verum.crypto.bls12_381_threshold_combine",
-        shares, threshold
-    );
-    Ok(BlsSignature { suite, bytes })
+
+    // Compute Lagrange basis coefficients lambda_i(0) in F_r
+    let mut xs: List<BlsFr> = List.with_capacity(m);
+    i = 0;
+    while i < m {
+        xs.push(fr_from_u64(shares[i].id.value as UInt64));
+        i = i + 1;
+    }
+    let mut lambdas: List<[Byte; 32]> = List.with_capacity(m);
+    i = 0;
+    while i < m {
+        let mut num = fr_one();
+        let mut den = fr_one();
+        let mut j = 0;
+        while j < m {
+            if j != i {
+                num = fr_mul(&num, &xs[j]);
+                let diff = fr_sub(&xs[j], &xs[i]);
+                den = fr_mul(&den, &diff);
+            }
+            j = j + 1;
+        }
+        let lam = fr_mul(&num, &fr_inv(&den));
+        lambdas.push(fr_to_le_bytes(&lam));
+        i = i + 1;
+    }
+
+    match suite {
+        BlsCipherSuite.MinPk => {
+            let mut acc = g2_proj_identity();
+            i = 0;
+            while i < m {
+                let arr = match list_to_g2_arr(&shares[i].bytes) {
+                    Result.Ok(a) => a,
+                    Result.Err(_) => return Result.Err(BlsError.ThresholdRebuildFailed("invalid share byte length")),
+                };
+                let aff = match g2_decompress_internal(&arr, true) {
+                    Result.Ok(p) => p,
+                    Result.Err(_) => return Result.Err(BlsError.ThresholdRebuildFailed("invalid G2 share point")),
+                };
+                let term = g2_proj_mul_le32(&g2_proj_from_affine(&aff), &lambdas[i]);
+                acc = g2_proj_add(&acc, &term);
+                i = i + 1;
+            }
+            Result.Ok(BlsSignature { suite: suite, bytes: g2_to_list(&g2_proj_to_compressed(&acc)) })
+        },
+        BlsCipherSuite.MinSig => {
+            let mut acc = g1_proj_identity();
+            i = 0;
+            while i < m {
+                let arr = match list_to_g1_arr(&shares[i].bytes) {
+                    Result.Ok(a) => a,
+                    Result.Err(_) => return Result.Err(BlsError.ThresholdRebuildFailed("invalid share byte length")),
+                };
+                let aff = match g1_decompress_internal(&arr, true) {
+                    Result.Ok(p) => p,
+                    Result.Err(_) => return Result.Err(BlsError.ThresholdRebuildFailed("invalid G1 share point")),
+                };
+                let term = g1_proj_mul_le32(&g1_proj_from_affine(&aff), &lambdas[i]);
+                acc = g1_proj_add(&acc, &term);
+                i = i + 1;
+            }
+            Result.Ok(BlsSignature { suite: suite, bytes: g1_to_list(&g1_proj_to_compressed(&acc)) })
+        },
+    }
 }
-
-// =============================================================================
-// Backend response variants
-// =============================================================================
-
-type G1DecodeResult is
-    | Ok([Byte; 48])
-    | Err(Text);
-
-type G2DecodeResult is
-    | Ok([Byte; 96])
-    | Err(Text);

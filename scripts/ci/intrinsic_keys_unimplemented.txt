@@ -17,41 +17,6 @@
 # against a socket `connect`, `verum.libm_deterministic.sin` against the
 # platform `sin` whose whole point is that it is NOT reproducible.  A
 # reroute there would trade an honest abort for a silently wrong answer.
-verum.crypto.bls12_381_aggregate_pks
-verum.crypto.bls12_381_aggregate_sigs
-verum.crypto.bls12_381_aggregate_verify
-verum.crypto.bls12_381_fast_aggregate_verify
-verum.crypto.bls12_381_g1_add
-verum.crypto.bls12_381_g1_decompress
-verum.crypto.bls12_381_g1_eq
-verum.crypto.bls12_381_g1_generator
-verum.crypto.bls12_381_g1_hash_to_curve
-verum.crypto.bls12_381_g1_identity
-verum.crypto.bls12_381_g1_mul
-verum.crypto.bls12_381_g1_neg
-verum.crypto.bls12_381_g1_subgroup_check
-verum.crypto.bls12_381_g2_add
-verum.crypto.bls12_381_g2_decompress
-verum.crypto.bls12_381_g2_eq
-verum.crypto.bls12_381_g2_generator
-verum.crypto.bls12_381_g2_hash_to_curve
-verum.crypto.bls12_381_g2_identity
-verum.crypto.bls12_381_g2_mul
-verum.crypto.bls12_381_g2_neg
-verum.crypto.bls12_381_g2_subgroup_check
-verum.crypto.bls12_381_gt_eq
-verum.crypto.bls12_381_gt_one
-verum.crypto.bls12_381_key_gen
-verum.crypto.bls12_381_multi_pairing
-verum.crypto.bls12_381_pairing
-verum.crypto.bls12_381_pk_validate
-verum.crypto.bls12_381_pop_prove
-verum.crypto.bls12_381_pop_verify
-verum.crypto.bls12_381_sign
-verum.crypto.bls12_381_sk_to_pk
-verum.crypto.bls12_381_threshold_combine
-verum.crypto.bls12_381_threshold_sign
-verum.crypto.bls12_381_verify
 verum.crypto.halo2_canonical_hash_gate
 verum.crypto.halo2_canonical_range_table
 verum.crypto.halo2_precompute
