@@ -173,9 +173,9 @@ implement Poly1305 {
             }
         }
 
-        // Process full blocks direct.
+        // Process full blocks direct (hoisted outside loop for Tier-1 AOT stack parity).
+        let mut block: [Byte; 16] = [0; 16];
         while off + 16 <= n {
-            let mut block: [Byte; 16] = [0; 16];
             let mut i = 0;
             while i < 16 { block[i] = data[off + i]; i = i + 1; }
             process_block(&mut self.a, &block, &self.r, true);

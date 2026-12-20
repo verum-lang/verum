@@ -156,9 +156,10 @@ public fn generate_with_alphabet(alphabet: &[Byte], n: Int) -> Text {
     let step = ((1.6 * (mask as Float) * (n as Float)) / (alpha_size as Float)) as Int;
     let chunk_size = if step < 16 { 16 } else { step };
 
+    let mut b: [Byte; 32] = [0_u8; 32];
+
     while count < n {
         let mut buf: List<Byte> = [];
-        let mut b: [Byte; 32] = [0_u8; 32];
         let mut produced: Int = 0;
         while produced < chunk_size {
             fill_random(&mut b);

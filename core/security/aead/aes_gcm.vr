@@ -268,8 +268,8 @@ fn ghash_feed(
 ) {
     let n = data.len();
     let mut off = 0;
+    let mut block: [Byte; 16] = [0; 16];
     while off + 16 <= n {
-        let mut block: [Byte; 16] = [0; 16];
         let mut i = 0;
         while i < 16 { block[i] = data[off + i]; i = i + 1; }
         ghash_block(y, &block, h);

@@ -391,14 +391,15 @@ implement UdpSocket {
         // which the per-platform errno mapping already
         // classifies correctly.
         let mut last_err: Maybe<IoError> = Maybe.None;
+        let mut sa: [Byte; 28] = [0; 28];
 
         for socket_addr in addrs {
             // FFI-BYTE-BUFFER-STRIDE-1: pack the sockaddr in-scope (see bind).
             let addr_bytes = serialize_socket_addr(&socket_addr);
             let addr_n = addr_bytes.len();
-            let mut sa: [Byte; 28] = [0; 28];
             let mut pi = 0;
             while pi < addr_n { sa[pi] = addr_bytes[pi]; pi = pi + 1; }
+            while pi < 28 { sa[pi] = 0; pi = pi + 1; }
 
             @cfg(any(target_os = "linux", target_os = "windows"))
             let result: Result<(), OSError> = connect(self.fd, &sa[0] as &unsafe Byte,
@@ -794,8 +795,9 @@ implement UdpSocket {
         // Ensure non-blocking mode
         self.set_nonblocking(true)?;
 
+        let mut addr_buf: [Byte; 128] = [0; 128];
+
         loop {
-            let mut addr_buf: [Byte; 128] = [0; 128];
             let mut addr_len: UInt32 = 128;
 
             @cfg(any(target_os = "linux", target_os = "windows"))

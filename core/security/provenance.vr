@@ -558,6 +558,7 @@ pub fn dsse_verify_statement(
     let pae = dsse_pae(&envelope.payload_type, &payload_bytes);
 
     let mut verified = false;
+    let mut arr: [Byte; 64] = [0_u8; 64];
     let mut i: Int = 0;
     while i < envelope.signatures.len() {
         let sig = &envelope.signatures[i];
@@ -566,7 +567,6 @@ pub fn dsse_verify_statement(
                 let sig_bytes = core.encoding.base64.decode(&sig.sig_b64)
                     .map_err(|e| DsseVerifyError.DecodeError(f"sig b64: {e}"))?;
                 if sig_bytes.len() == 64 {
-                    let mut arr: [Byte; 64] = [0_u8; 64];
                     let mut k: Int = 0;
                     while k < 64 { arr[k] = sig_bytes[k]; k = k + 1; }
                     if security.ecc.ed25519.verify(pubkey, pae.as_slice(), &arr).is_ok() {

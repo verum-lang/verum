@@ -155,6 +155,7 @@ public fn hkdf_expand_sha256(
 
     let n_blocks = (length + core.hash.crypto.sha256.OUTPUT_SIZE - 1) / core.hash.crypto.sha256.OUTPUT_SIZE;
     let mut t_prev: [Byte; 32] = [0; 32];
+    let mut ctr: [Byte; 1] = [0; 1];
     let mut produced = 0;
 
     let mut i = 1;
@@ -162,7 +163,7 @@ public fn hkdf_expand_sha256(
         let mut mac = HmacSha256.new(prk);
         if i > 1 { mac.update(&t_prev); }
         mac.update(info);
-        let ctr: [Byte; 1] = [i as Byte];
+        ctr[0] = i as Byte;
         mac.update(&ctr);
         let t_i = mac.finalize();
 
@@ -220,6 +221,7 @@ public fn hkdf_expand_sha384(
 
     let n_blocks = (length + core.hash.crypto.sha384.OUTPUT_SIZE - 1) / core.hash.crypto.sha384.OUTPUT_SIZE;
     let mut t_prev: [Byte; 48] = [0; 48];
+    let mut ctr: [Byte; 1] = [0; 1];
     let mut produced = 0;
 
     let mut i = 1;
@@ -227,7 +229,7 @@ public fn hkdf_expand_sha384(
         let mut mac = HmacSha384.new(prk);
         if i > 1 { mac.update(&t_prev); }
         mac.update(info);
-        let ctr: [Byte; 1] = [i as Byte];
+        ctr[0] = i as Byte;
         mac.update(&ctr);
         let t_i = mac.finalize();
 
@@ -284,6 +286,7 @@ public fn hkdf_expand_sha512(
 
     let n_blocks = (length + core.hash.crypto.sha512.OUTPUT_SIZE - 1) / core.hash.crypto.sha512.OUTPUT_SIZE;
     let mut t_prev: [Byte; 64] = [0; 64];
+    let mut ctr: [Byte; 1] = [0; 1];
     let mut produced = 0;
 
     let mut i = 1;
@@ -291,7 +294,7 @@ public fn hkdf_expand_sha512(
         let mut mac = HmacSha512.new(prk);
         if i > 1 { mac.update(&t_prev); }
         mac.update(info);
-        let ctr: [Byte; 1] = [i as Byte];
+        ctr[0] = i as Byte;
         mac.update(&ctr);
         let t_i = mac.finalize();
 

@@ -424,6 +424,7 @@ fn exec_on_connection(conn: &mut RedisConnection, args: &[Text]) -> Result<RespV
 }
 
 fn read_one_frame(conn: &mut RedisConnection) -> Result<RespValue, RedisError> {
+    let mut buf: [Byte; 4096] = [0_u8; 4096];
     loop {
         let cur = core.redis.protocol.cursor_new(conn.rx_buffer.clone());
         match decode(&cur) {
@@ -438,7 +439,6 @@ fn read_one_frame(conn: &mut RedisConnection) -> Result<RespValue, RedisError> {
                 }
             }
             Result.Err(RespError.UnexpectedEof) => {
-                let mut buf: [Byte; 4096] = [0_u8; 4096];
                 let n = match conn.stream.read(&mut buf[..]) {
                     Result.Ok(n) => n,
                     Result.Err(e) => return Result.Err(RedisError.Network(f"read: {e}")),

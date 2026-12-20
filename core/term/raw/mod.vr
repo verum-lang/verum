@@ -253,11 +253,11 @@ fn write_packed(fd: FileDesc, bytes: &[Byte]) -> IoResult<Int> {
 public(in core.term.raw) fn read_terminal_reply(fd: FileDesc, bytes: &mut [Byte], end: Byte) -> IoResult<Int> {
     let start = Instant.now();
     let mut size = 0;
+    let mut single: [Byte; 1] = [0_u8; 1];
     while size < bytes.len() {
         let remaining = 100_000_000 - start.elapsed().as_nanos();
         if remaining <= 0 { return Result.Err(StreamError.new(IoErrorKind.TimedOut)); }
         let wait = Duration.from_millis((remaining + 999_999) / 1_000_000);
-        let mut single: [Byte; 1] = [0_u8; 1];
         if poll_read(fd, &mut single[..], wait) != 1 { return Result.Err(StreamError.new(IoErrorKind.TimedOut)); }
         let byte = single[0];
         let stop = byte == end || (end == 7_u8 && byte == 92_u8 && size > 0 && bytes[size - 1] == 27_u8);

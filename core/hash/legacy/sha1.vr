@@ -69,8 +69,8 @@ implement Sha1 {
             }
         }
         // Process whole blocks directly from input
+        let mut block: [Byte; 64] = [0; 64];
         while data.len() - i >= SHA1_BLOCK_SIZE {
-            let mut block: [Byte; 64] = [0; 64];
             let mut k = 0;
             while k < 64 {
                 block[k] = data[i + k];
