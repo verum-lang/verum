@@ -25,8 +25,8 @@ use verum_ast::expr::*;
 use verum_ast::pattern::MatchArm;
 use verum_ast::ty::PathSegment;
 use verum_ast::visitor::{
-    IterativeVisitor, Visitor, traverse_expr_iteratively, walk_expr, walk_item, walk_pattern,
-    walk_stmt, walk_type,
+    IterativeCallbacks, IterativeVisitor, VisitControl, VisitLimit, Visitor, WorkItem,
+    traverse_expr_iteratively, walk_expr, walk_item, walk_pattern, walk_stmt, walk_type,
 };
 use verum_ast::*;
 use verum_common::{Heap, List, Maybe, Set};
@@ -61,6 +61,21 @@ impl CountingVisitor {
             types: 0,
             literals: 0,
         }
+    }
+}
+
+impl IterativeCallbacks for CountingVisitor {
+    fn enter(&mut self, node: WorkItem<'_>) -> VisitControl {
+        match node {
+            WorkItem::Item(_) => self.items += 1,
+            WorkItem::Expr(_) => self.exprs += 1,
+            WorkItem::Stmt(_) => self.stmts += 1,
+            WorkItem::Pattern(_) => self.patterns += 1,
+            WorkItem::Type(_) => self.types += 1,
+            WorkItem::Literal(_) => self.literals += 1,
+            _ => {}
+        }
+        VisitControl::Descend
     }
 }
 
@@ -813,7 +828,7 @@ fn test_iterative_visitor_basic() {
 
     let counter = CountingVisitor::new();
     let mut iter_visitor = IterativeVisitor::new(counter);
-    iter_visitor.traverse_expr(&expr);
+    iter_visitor.traverse_expr(&expr).unwrap();
     let counter = iter_visitor.into_inner();
 
     assert_eq!(counter.exprs, 3); // Binary expr + 2 literal exprs
@@ -858,7 +873,7 @@ fn test_iterative_visitor_matches_recursive() {
     // Iterative mode
     let iterative_counter = CountingVisitor::new();
     let mut iter_visitor = IterativeVisitor::new(iterative_counter);
-    iter_visitor.traverse_expr(&neg);
+    iter_visitor.traverse_expr(&neg).unwrap();
     let iterative_counter = iter_visitor.into_inner();
 
     // Both should produce the same counts
@@ -880,7 +895,7 @@ fn test_traverse_expr_iteratively_convenience() {
     );
 
     let counter = CountingVisitor::new();
-    let counter = traverse_expr_iteratively(counter, &expr);
+    let counter = traverse_expr_iteratively(counter, &expr).unwrap();
 
     assert_eq!(counter.exprs, 3);
     assert_eq!(counter.literals, 2);
@@ -893,7 +908,7 @@ fn test_iterative_mode_depth_100() {
 
     let counter = CountingVisitor::new();
     let mut iter_visitor = IterativeVisitor::new(counter);
-    iter_visitor.traverse_expr(&deep_expr);
+    iter_visitor.traverse_expr(&deep_expr).unwrap();
     let counter = iter_visitor.into_inner();
 
     // Should have visited all nodes: 100 binary + 101 literals = 201
@@ -908,7 +923,7 @@ fn test_iterative_mode_depth_1000() {
 
     let counter = CountingVisitor::new();
     let mut iter_visitor = IterativeVisitor::new(counter);
-    iter_visitor.traverse_expr(&deep_expr);
+    iter_visitor.traverse_expr(&deep_expr).unwrap();
     let counter = iter_visitor.into_inner();
 
     // Should have visited all nodes: 1000 binary + 1001 literals = 2001
@@ -917,24 +932,21 @@ fn test_iterative_mode_depth_1000() {
 }
 
 #[test]
+fn drop_deep_binary_expression_without_traversal() {
+    drop(create_deep_expr(2000));
+}
+
+#[test]
 fn test_iterative_mode_depth_2000() {
-    // Test with deep tree (2000 levels)
-    //
-
-    // Note: While `create_deep_expr` builds the tree iteratively (stack-safe),
-    // the current `IterativeVisitor` architecture still has recursive calls
-    // when the inner visitor's `visit_*` methods call `walk_*` functions.
-    // The `walk_*` functions use `visit_child!` macro which falls back to
-    // recursion when the visitor doesn't provide a `work_stack()`.
-    //
-
-    // Depth 2000 is chosen to fit within typical test thread stack limits
-    // (~512KB on macOS) while still exercising the iterative traversal logic.
     let deep_expr = create_deep_expr(2000);
 
     let counter = CountingVisitor::new();
     let mut iter_visitor = IterativeVisitor::new(counter);
-    iter_visitor.traverse_expr(&deep_expr);
+    assert_eq!(
+        iter_visitor.node_limit(),
+        verum_ast::source_definition::Limits::default().nodes
+    );
+    iter_visitor.traverse_expr(&deep_expr).unwrap();
     let counter = iter_visitor.into_inner();
 
     // Should have visited all nodes: 2000 binary + 2001 literals = 4001
@@ -942,6 +954,247 @@ fn test_iterative_mode_depth_2000() {
     assert_eq!(counter.literals, 2001);
 }
 
-// Note: For truly arbitrary depth traversal without stack limits, the inner
-// visitor must not call `walk_*` functions, or the architecture needs to be
-// extended so the inner visitor has access to the work stack.
+#[test]
+fn iterative_budget_rejects_then_reuses_the_same_visitor_at_depth_16384() {
+    let depth = 16_384;
+    let mut root = create_deep_expr(depth);
+    // Each binary node has an expression for its right operand, plus the
+    // initial expression. Every literal also has its own leaf callback.
+    let nodes = 3 * depth + 2;
+    let mut rejecting = IterativeVisitor::with_node_limit(CountingVisitor::new(), nodes - 1);
+    let rejected = rejecting.traverse_expr(&root);
+    *rejecting.inner_mut() = CountingVisitor::new();
+    let retried = rejecting.traverse_expr(&create_deep_expr(1));
+    let mut iter = IterativeVisitor::with_node_limit(CountingVisitor::new(), nodes);
+    let accepted = iter.traverse_expr(&root);
+
+    // This test isolates the borrowed traversal. Dismantle the owned spine
+    // without recursively dropping 16K boxes, including on an assertion failure.
+    while let ExprKind::Binary { left, .. } = root.kind {
+        root = *left;
+    }
+
+    assert_eq!(rejected, Err(VisitLimit { limit: nodes - 1 }));
+    assert_eq!(retried, Ok(()));
+    assert_eq!(rejecting.inner().exprs, 3);
+    assert_eq!(accepted, Ok(()));
+    assert_eq!(iter.inner().exprs, 2 * depth + 1);
+    assert_eq!(iter.inner().literals, depth + 1);
+}
+
+#[test]
+fn iterative_budget_covers_wide_nodes_and_empty_budget() {
+    let span = test_span();
+    let items = (0..4096)
+        .map(|i| Expr::literal(Literal::int(i, span)))
+        .collect();
+    let wide = Expr::new(ExprKind::Tuple(items), span);
+    let mut iter = IterativeVisitor::with_node_limit(CountingVisitor::new(), 0);
+    assert_eq!(iter.traverse_expr(&wide), Err(VisitLimit { limit: 0 }));
+    assert_eq!(iter.inner().exprs, 0);
+    let mut iter = IterativeVisitor::with_node_limit(CountingVisitor::new(), 16);
+    assert_eq!(
+        iter.traverse(WorkItem::Expr(&wide)),
+        Err(VisitLimit { limit: 16 })
+    );
+    assert_eq!(iter.inner().exprs, 1);
+}
+
+#[test]
+fn iterative_walk_preserves_order_pruning_and_nested_visits() {
+    #[derive(Default)]
+    struct Trace(List<i128>);
+    impl IterativeCallbacks for Trace {
+        fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
+            if matches!(expr.kind, ExprKind::Unary { .. }) {
+                return VisitControl::Prune;
+            }
+            if matches!(expr.kind, ExprKind::Binary { .. }) {
+                let nested = traverse_expr_iteratively(CountingVisitor::new(), expr).unwrap();
+                assert_eq!(nested.literals, 2);
+            }
+            VisitControl::Descend
+        }
+
+        fn enter_literal(&mut self, literal: &Literal) {
+            let LiteralKind::Int(value) = &literal.kind else {
+                unreachable!()
+            };
+            self.0.push(value.value);
+        }
+    }
+
+    let span = test_span();
+    let literal = |n| Expr::literal(Literal::int(n, span));
+    let sum = Expr::new(
+        ExprKind::Binary {
+            op: BinOp::Add,
+            left: Heap::new(literal(1)),
+            right: Heap::new(literal(2)),
+        },
+        span,
+    );
+    let skipped = Expr::new(
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr: Heap::new(literal(3)),
+        },
+        span,
+    );
+    let tuple = Expr::new(
+        ExprKind::Tuple(List::from_iter([sum, skipped, literal(4)])),
+        span,
+    );
+    let trace = traverse_expr_iteratively(Trace::default(), &tuple).unwrap();
+    assert_eq!(trace.0.as_slice(), &[1, 2, 4]);
+}
+
+#[test]
+fn panicking_callback_cannot_leave_pending_nodes() {
+    #[derive(Default)]
+    struct PanicOnce(usize);
+    impl IterativeCallbacks for PanicOnce {
+        fn enter_expr(&mut self, _expr: &Expr) -> VisitControl {
+            self.0 += 1;
+            if self.0 == 2 {
+                panic!("visitor interrupted");
+            }
+            VisitControl::Descend
+        }
+    }
+
+    let mut iter = IterativeVisitor::new(PanicOnce::default());
+    let tree = create_deep_expr(2);
+    let aborted =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iter.traverse_expr(&tree)));
+    assert!(aborted.is_err());
+    assert_eq!(iter.inner().0, 2);
+    drop(tree);
+    iter.traverse_expr(&create_deep_expr(1)).unwrap();
+    assert_eq!(iter.inner().0, 2 + 3);
+}
+
+#[test]
+fn named_callbacks_match_recursive_order_including_leaves_and_proof_steps() {
+    #[derive(Default)]
+    struct Trace(List<&'static str>);
+
+    macro_rules! trace_callbacks {
+        ($($ty:ident => $visit:ident, $enter:ident, $walk:ident;)*) => {
+            impl Visitor for Trace {
+                $(fn $visit(&mut self, node: &$ty) {
+                    self.0.push(stringify!($ty));
+                    verum_ast::visitor::$walk(self, node);
+                })*
+                fn visit_ident(&mut self, _: &Ident) { self.0.push("Ident"); }
+                fn visit_path(&mut self, _: &Path) { self.0.push("Path"); }
+                fn visit_literal(&mut self, _: &Literal) { self.0.push("Literal"); }
+            }
+
+            impl IterativeCallbacks for Trace {
+                $(fn $enter(&mut self, _: &$ty) -> VisitControl {
+                    self.0.push(stringify!($ty));
+                    VisitControl::Descend
+                })*
+                fn enter_ident(&mut self, _: &Ident) { self.0.push("Ident"); }
+                fn enter_path(&mut self, _: &Path) { self.0.push("Path"); }
+                fn enter_literal(&mut self, _: &Literal) { self.0.push("Literal"); }
+            }
+        };
+    }
+    trace_callbacks! {
+        Item => visit_item, enter_item, walk_item;
+        TheoremDecl => visit_theorem, enter_theorem, walk_theorem;
+        FunctionParam => visit_function_param, enter_function_param, walk_function_param;
+        Pattern => visit_pattern, enter_pattern, walk_pattern;
+        Type => visit_type, enter_type, walk_type;
+        Expr => visit_expr, enter_expr, walk_expr;
+        WhereClause => visit_where_clause, enter_where_clause, walk_where_clause;
+        WherePredicate => visit_where_predicate, enter_where_predicate, walk_where_predicate;
+        ProofBody => visit_proof_body, enter_proof_body, walk_proof_body;
+        ProofStep => visit_proof_step, enter_proof_step, walk_proof_step;
+    }
+
+    let span = test_span();
+    let proposition = Expr::new(
+        ExprKind::MethodCall {
+            receiver: Heap::new(Expr::ident(test_ident("x"))),
+            method: test_ident("equals"),
+            type_args: List::new(),
+            args: List::from_iter([Expr::literal(Literal::int(1, span))]),
+        },
+        span,
+    );
+    let mut theorem = TheoremDecl::new(test_ident("test"), proposition, span);
+    theorem.params.push(FunctionParam::new(
+        FunctionParamKind::Regular {
+            pattern: Pattern::ident(test_ident("x"), false, span),
+            ty: Type::int(span),
+            default_value: None,
+        },
+        span,
+    ));
+    theorem.meta_where_clause = Some(WhereClause::new(
+        List::from_iter([WherePredicate {
+            kind: WherePredicateKind::Meta {
+                constraint: Expr::ident(test_ident("condition")),
+            },
+            span,
+        }]),
+        span,
+    ));
+    let inner = ProofStep {
+        kind: ProofStepKind::Let {
+            pattern: Pattern::ident(test_ident("y"), false, span),
+            ty: Some(Type::int(span)),
+            value: Heap::new(Expr::ident(test_ident("x"))),
+        },
+        span,
+    };
+    theorem.proof = Some(ProofBody::Structured(ProofStructure {
+        steps: List::from_iter([ProofStep {
+            kind: ProofStepKind::Focus {
+                goal_index: 0,
+                steps: List::from_iter([inner]),
+            },
+            span,
+        }]),
+        conclusion: None,
+        span,
+    }));
+    let item = Item::new(ItemKind::Theorem(theorem), span);
+    let mut recursive = Trace::default();
+    recursive.visit_item(&item);
+    let iterative = verum_ast::visitor::traverse_item_iteratively(Trace::default(), &item).unwrap();
+    assert_eq!(iterative.0, recursive.0);
+    assert_eq!(
+        iterative.0.as_slice(),
+        &[
+            "Item",
+            "TheoremDecl",
+            "Ident",
+            "FunctionParam",
+            "Pattern",
+            "Ident",
+            "Type",
+            "Expr",
+            "Expr",
+            "Path",
+            "Ident",
+            "Expr",
+            "Literal",
+            "WhereClause",
+            "WherePredicate",
+            "Expr",
+            "Path",
+            "ProofBody",
+            "ProofStep",
+            "ProofStep",
+            "Pattern",
+            "Ident",
+            "Type",
+            "Expr",
+            "Path",
+        ]
+    );
+}

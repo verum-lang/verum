@@ -8,41 +8,56 @@
 //! The visitor system supports two traversal modes:
 //!
 //! 1. **Recursive Mode** (default): Simple, correct traversal using the call stack.
-//!  Suitable for most ASTs with depth < 1000.
+//!  Suitable for shallow ASTs and visitors that need postorder actions.
 //!
 //! 2. **Iterative Mode**: Stack-safe traversal using a heap-allocated work stack.
-//!  Required for very deep ASTs (depth > 1000) to avoid stack overflow.
+//!  Use this for preorder callbacks on deeply nested trees.
 //!
 //! ## Usage
 //!
 //! ### Simple Visitor (Recursive Mode)
 //!
-//! ```ignore
+//! ```
+//! use verum_ast::{Expr, Literal, Span, Visitor, walk_expr};
+//!
 //! struct ExprCounter { count: usize }
 //!
 //! impl Visitor for ExprCounter {
-//!  fn visit_expr(&mut self, expr: &Expr) {
-//!  self.count += 1;
-//!  walk_expr(self, expr); // Recurse into children
-//!  }
+//!     fn visit_expr(&mut self, expr: &Expr) {
+//!         self.count += 1;
+//!         walk_expr(self, expr);
+//!     }
 //! }
 //!
+//! let root_expr = Expr::literal(Literal::int(1, Span::dummy()));
 //! let mut counter = ExprCounter { count: 0 };
 //! counter.visit_expr(&root_expr);
+//! assert_eq!(counter.count, 1);
 //! ```
 //!
 //! ### Deep AST Visitor (Iterative Mode)
 //!
-//! ```ignore
-//! let analyzer = MyAnalyzer::new();
-//! let mut iter_visitor = IterativeVisitor::new(analyzer);
-//! iter_visitor.traverse(&very_deep_ast);
+//! ```
+//! use verum_ast::{Expr, Literal, Span};
+//! use verum_ast::visitor::{IterativeCallbacks, VisitControl, traverse_expr_iteratively};
+//!
+//! struct Counter(usize);
+//! impl IterativeCallbacks for Counter {
+//!     fn enter_expr(&mut self, _expr: &Expr) -> VisitControl {
+//!         self.0 += 1;
+//!         VisitControl::Descend
+//!     }
+//! }
+//! let root = Expr::literal(Literal::int(1, Span::dummy()));
+//! let counter = traverse_expr_iteratively(Counter(0), &root)?;
+//! assert_eq!(counter.0, 1);
+//! # Ok::<(), verum_ast::visitor::VisitLimit>(())
 //! ```
 //!
 //! # Design Notes
 //!
 //! The dual-mode design ensures:
-//! - **Correctness**: `visitor.visit_*` is called for EVERY node
+//! - **Order**: Both modes enumerate children in the same order
 //! - **Stack Safety**: Iterative mode prevents stack overflow
 //! - **API Stability**: Existing code using recursive mode continues to work
 //! - **No Unsafe**: Implementation uses safe Rust only
@@ -63,8 +78,11 @@ use crate::ffi::FFIBoundary;
 use crate::literal::Literal;
 use crate::pattern::{Pattern, PatternKind, VariantPatternData};
 use crate::stmt::{Stmt, StmtKind};
-use crate::ty::{GenericArg, GenericParam, GenericParamKind, Ident, Path, Type, TypeBound, TypeBoundKind, TypeKind, WhereClause, WherePredicate};
-use verum_common::Maybe;
+use crate::ty::{
+    GenericArg, GenericParam, GenericParamKind, Ident, Path, Type, TypeBound, TypeBoundKind,
+    TypeKind, WhereClause, WherePredicate,
+};
+use verum_common::{List, Maybe};
 
 // ============================================================================
 // WORK ITEM ENUM
@@ -74,7 +92,7 @@ use verum_common::Maybe;
 ///
 /// This enum represents all visitable AST node types. It enables stack-safe
 /// traversal by storing pending work on the heap instead of the call stack.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum WorkItem<'a> {
     /// Expression node
     Expr(&'a Expr),
@@ -124,6 +142,14 @@ pub enum WorkItem<'a> {
     ViewConstructor(&'a crate::decl::ViewConstructor),
     /// Function parameter
     FunctionParam(&'a FunctionParam),
+    /// Literal leaf
+    Literal(&'a Literal),
+    /// Identifier leaf
+    Ident(&'a Ident),
+    /// Path leaf
+    Path(&'a Path),
+    /// Structured proof step
+    ProofStep(&'a crate::decl::ProofStep),
     /// If condition (for iterative processing)
     IfCondition(&'a IfCondition),
     /// Comprehension clause (for iterative processing)
@@ -141,26 +167,9 @@ pub enum WorkItem<'a> {
 ///
 /// # Traversal Modes
 ///
-/// By default, visitors use recursive traversal. For very deep ASTs that
-/// might cause stack overflow, use [`IterativeVisitor`] wrapper:
-///
-/// ```ignore
-/// let my_visitor = MyVisitor::new();
-/// let mut iter = IterativeVisitor::new(my_visitor);
-/// iter.traverse_expr(&deep_ast);
-/// ```
+/// This trait supports recursive traversal. For deeply nested ASTs use
+/// [`IterativeCallbacks`] with [`IterativeVisitor`] instead.
 pub trait Visitor: Sized {
-    /// Returns a mutable reference to the work stack for iterative traversal.
-    ///
-    /// - Returns `None` (default): Use recursive traversal
-    /// - Returns `Some(stack)`: Use iterative traversal, pushing work items to stack
-    ///
-    /// This method is automatically managed by [`IterativeVisitor`].
-    /// You typically don't need to override this method.
-    fn work_stack(&mut self) -> Option<&mut Vec<WorkItem<'_>>> {
-        None
-    }
-
     /// Visit an item.
     fn visit_item(&mut self, item: &Item) {
         walk_item(self, item);
@@ -295,503 +304,236 @@ pub trait Visitor: Sized {
     fn visit_function_param(&mut self, param: &FunctionParam) {
         walk_function_param(self, param);
     }
-}
 
-// ============================================================================
-// VISIT CHILD MACRO
-// ============================================================================
-
-/// Internal macro for dual-mode child visitation.
-///
-/// In recursive mode (work_stack returns None): calls visitor.visit_*() directly
-/// In iterative mode (work_stack returns Some): pushes WorkItem to the stack
-macro_rules! visit_child {
-    ($visitor:expr, $node:expr, Expr) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Expr($node));
-        } else {
-            $visitor.visit_expr($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Stmt) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Stmt($node));
-        } else {
-            $visitor.visit_stmt($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Block) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Block($node));
-        } else {
-            $visitor.visit_block($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Pattern) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Pattern($node));
-        } else {
-            $visitor.visit_pattern($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Type) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Type($node));
-        } else {
-            $visitor.visit_type($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Item) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Item($node));
-        } else {
-            $visitor.visit_item($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Function) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Function($node));
-        } else {
-            $visitor.visit_function($node);
-        }
-    };
-    ($visitor:expr, $node:expr, TypeDecl) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::TypeDecl($node));
-        } else {
-            $visitor.visit_type_decl($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Protocol) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Protocol($node));
-        } else {
-            $visitor.visit_protocol($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Impl) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Impl($node));
-        } else {
-            $visitor.visit_impl($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Predicate) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Predicate($node));
-        } else {
-            $visitor.visit_predicate($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Context) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Context($node));
-        } else {
-            $visitor.visit_context($node);
-        }
-    };
-    ($visitor:expr, $node:expr, ContextGroup) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::ContextGroup($node));
-        } else {
-            $visitor.visit_context_group($node);
-        }
-    };
-    ($visitor:expr, $node:expr, FFIBoundary) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::FFIBoundary($node));
-        } else {
-            $visitor.visit_ffi_boundary($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Theorem) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Theorem($node));
-        } else {
-            $visitor.visit_theorem($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Axiom) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Axiom($node));
-        } else {
-            $visitor.visit_axiom($node);
-        }
-    };
-    ($visitor:expr, $node:expr, Tactic) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::Tactic($node));
-        } else {
-            $visitor.visit_tactic($node);
-        }
-    };
-    ($visitor:expr, $node:expr, TacticExpr) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::TacticExpr($node));
-        } else {
-            $visitor.visit_tactic_expr($node);
-        }
-    };
-    ($visitor:expr, $node:expr, ProofBody) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::ProofBody($node));
-        } else {
-            $visitor.visit_proof_body($node);
-        }
-    };
-    ($visitor:expr, $node:expr, WhereClause) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::WhereClause($node));
-        } else {
-            $visitor.visit_where_clause($node);
-        }
-    };
-    ($visitor:expr, $node:expr, WherePredicate) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::WherePredicate($node));
-        } else {
-            $visitor.visit_where_predicate($node);
-        }
-    };
-    ($visitor:expr, $node:expr, View) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::View($node));
-        } else {
-            $visitor.visit_view($node);
-        }
-    };
-    ($visitor:expr, $node:expr, ViewConstructor) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::ViewConstructor($node));
-        } else {
-            $visitor.visit_view_constructor($node);
-        }
-    };
-    ($visitor:expr, $node:expr, FunctionParam) => {
-        if let Some(stack) = $visitor.work_stack() {
-            stack.push(WorkItem::FunctionParam($node));
-        } else {
-            $visitor.visit_function_param($node);
-        }
-    };
-}
-
-// ============================================================================
-// ITERATIVE VISITOR WRAPPER
-// ============================================================================
-
-/// Wrapper that enables iterative (stack-safe) mode for any visitor.
-///
-/// Use this wrapper when traversing very deep ASTs that might cause
-/// stack overflow with recursive traversal.
-///
-/// # Example
-///
-/// ```ignore
-/// struct MyAnalyzer { /* ... */ }
-///
-/// impl Visitor for MyAnalyzer {
-///  fn visit_expr(&mut self, expr: &Expr) {
-///  // analyze expression...
-///  walk_expr(self, expr); // This works in both modes!
-///  }
-/// }
-///
-/// // For deep ASTs, use IterativeVisitor wrapper
-/// let analyzer = MyAnalyzer::new();
-/// let mut iter_visitor = IterativeVisitor::new(analyzer);
-/// iter_visitor.traverse_expr(&very_deep_ast);
-/// let result = iter_visitor.into_inner();
-/// ```
-///
-/// # Implementation Notes
-///
-/// The wrapper manages a work stack that stores pending nodes to visit.
-/// When `walk_*` functions detect the work stack (via `work_stack()` method),
-/// they push child nodes to the stack instead of making recursive calls.
-/// The main loop then pops items and dispatches to the appropriate `visit_*` method.
-#[derive(Debug)]
-pub struct IterativeVisitor<V> {
-    /// The wrapped visitor implementation
-    inner: V,
-    /// Work stack for pending nodes (empty when not actively traversing)
-    stack: Vec<WorkItem<'static>>,
-}
-
-impl<V: Visitor> IterativeVisitor<V> {
-    /// Create a new iterative visitor wrapper.
-    pub fn new(inner: V) -> Self {
-        Self {
-            inner,
-            stack: Vec::with_capacity(256),
-        }
+    /// Visit an if condition.
+    fn visit_if_condition(&mut self, condition: &IfCondition) {
+        walk_if_condition(self, condition);
     }
 
-    /// Get a reference to the inner visitor.
+    /// Visit a comprehension clause.
+    fn visit_comprehension_clause(&mut self, clause: &ComprehensionClause) {
+        walk_comprehension_clause(self, clause);
+    }
+
+    /// Visit a structured proof step.
+    fn visit_proof_step(&mut self, step: &crate::decl::ProofStep) {
+        walk_proof_step(self, step);
+    }
+}
+
+/// An iterative callback chooses whether to schedule a node's children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisitControl {
+    Descend,
+    Prune,
+}
+
+/// The same child enumerators serve recursive and iterative walks. In
+/// recursive mode each child is dispatched immediately. In iterative mode
+/// the callback requests descent and the driver schedules borrowed children
+/// only after the callback has returned.
+macro_rules! walkers {
+    ($($kind:ident($node:ty) => $visit:ident, $enter:ident, $walk:ident, $children:ident;)*) => {
+        /// Preorder callbacks for [`IterativeVisitor`]. Override `enter` to
+        /// handle all nodes or an individual `enter_*` method to specialize it.
+        /// The driver owns the traversal, including descent and pruning.
+        pub trait IterativeCallbacks {
+            fn enter(&mut self, _node: WorkItem<'_>) -> VisitControl {
+                VisitControl::Descend
+            }
+
+            $(fn $enter(&mut self, node: &$node) -> VisitControl {
+                self.enter(WorkItem::$kind(node))
+            })*
+
+            fn enter_literal(&mut self, lit: &Literal) { self.enter(WorkItem::Literal(lit)); }
+            fn enter_ident(&mut self, ident: &Ident) { self.enter(WorkItem::Ident(ident)); }
+            fn enter_path(&mut self, path: &Path) { self.enter(WorkItem::Path(path)); }
+        }
+
+        $(
+            #[doc = concat!("Walk the children of a `", stringify!($node), "`.")]
+            pub fn $walk<V: Visitor>(visitor: &mut V, node: &$node) {
+                let result = $children(&mut |child| {
+                    child.visit(visitor);
+                    Ok::<(), std::convert::Infallible>(())
+                }, node);
+                match result {
+                    Ok(()) => {}
+                    Err(never) => match never {},
+                }
+            }
+        )*
+
+        impl<'a> WorkItem<'a> {
+            fn visit<V: Visitor>(self, visitor: &mut V) {
+                match self {
+                    $(Self::$kind(node) => visitor.$visit(node),)*
+                    Self::Literal(lit) => visitor.visit_literal(lit),
+                    Self::Ident(ident) => visitor.visit_ident(ident),
+                    Self::Path(path) => visitor.visit_path(path),
+                }
+            }
+
+            fn schedule<V: IterativeCallbacks>(
+                self,
+                visitor: &mut V,
+                push: &mut impl FnMut(WorkItem<'a>) -> Result<(), VisitLimit>,
+            ) -> Result<(), VisitLimit> {
+                match self {
+                    $(Self::$kind(node) => {
+                        if visitor.$enter(node) == VisitControl::Descend {
+                            $children(push, node)?;
+                        }
+                    })*
+                    Self::Literal(lit) => visitor.enter_literal(lit),
+                    Self::Ident(ident) => visitor.enter_ident(ident),
+                    Self::Path(path) => visitor.enter_path(path),
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+walkers! {
+    Item(Item) => visit_item, enter_item, walk_item, item_children;
+    Function(FunctionDecl) => visit_function, enter_function, walk_function, function_children;
+    TypeDecl(TypeDecl) => visit_type_decl, enter_type_decl, walk_type_decl, type_decl_children;
+    Protocol(ProtocolDecl) => visit_protocol, enter_protocol, walk_protocol, protocol_children;
+    Impl(ImplDecl) => visit_impl, enter_impl, walk_impl, impl_children;
+    Predicate(PredicateDecl) => visit_predicate, enter_predicate, walk_predicate, predicate_children;
+    Context(ContextDecl) => visit_context, enter_context, walk_context, context_children;
+    ContextGroup(ContextGroupDecl) => visit_context_group, enter_context_group, walk_context_group, context_group_children;
+    Expr(Expr) => visit_expr, enter_expr, walk_expr, expr_children;
+    Stmt(Stmt) => visit_stmt, enter_stmt, walk_stmt, stmt_children;
+    Pattern(Pattern) => visit_pattern, enter_pattern, walk_pattern, pattern_children;
+    Type(Type) => visit_type, enter_type, walk_type, type_children;
+    Block(Block) => visit_block, enter_block, walk_block, block_children;
+    IfCondition(IfCondition) => visit_if_condition, enter_if_condition, walk_if_condition, if_condition_children;
+    ComprehensionClause(ComprehensionClause) => visit_comprehension_clause, enter_comprehension_clause, walk_comprehension_clause, comprehension_clause_children;
+    WhereClause(WhereClause) => visit_where_clause, enter_where_clause, walk_where_clause, where_clause_children;
+    WherePredicate(WherePredicate) => visit_where_predicate, enter_where_predicate, walk_where_predicate, where_predicate_children;
+    FFIBoundary(FFIBoundary) => visit_ffi_boundary, enter_ffi_boundary, walk_ffi_boundary, ffi_boundary_children;
+    Theorem(TheoremDecl) => visit_theorem, enter_theorem, walk_theorem, theorem_children;
+    Axiom(AxiomDecl) => visit_axiom, enter_axiom, walk_axiom, axiom_children;
+    Tactic(TacticDecl) => visit_tactic, enter_tactic, walk_tactic, tactic_children;
+    TacticExpr(TacticExpr) => visit_tactic_expr, enter_tactic_expr, walk_tactic_expr, tactic_expr_children;
+    ProofBody(ProofBody) => visit_proof_body, enter_proof_body, walk_proof_body, proof_body_children;
+    ProofStep(crate::decl::ProofStep) => visit_proof_step, enter_proof_step, walk_proof_step, proof_step_children;
+    View(crate::decl::ViewDecl) => visit_view, enter_view, walk_view, view_children;
+    ViewConstructor(crate::decl::ViewConstructor) => visit_view_constructor, enter_view_constructor, walk_view_constructor, view_constructor_children;
+    FunctionParam(FunctionParam) => visit_function_param, enter_function_param, walk_function_param, function_param_children;
+}
+
+/// The number of scheduled nodes would exceed the traversal budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisitLimit {
+    pub limit: usize,
+}
+
+impl std::fmt::Display for VisitLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AST traversal exceeds its {}-node limit", self.limit)
+    }
+}
+
+impl std::error::Error for VisitLimit {}
+
+/// Preorder traversal in source order using a local work list.
+///
+/// Callbacks return [`VisitControl::Descend`] or [`VisitControl::Prune`].
+/// For postorder actions that depend on child results use [`Visitor`].
+/// Each walk defaults to the AST node budget from [`crate::source_definition::Limits`].
+/// Use [`Self::with_node_limit`] to choose a different budget.
+#[derive(Debug)]
+pub struct IterativeVisitor<V> {
+    inner: V,
+    node_limit: usize,
+}
+
+impl<V: IterativeCallbacks> IterativeVisitor<V> {
+    pub fn new(inner: V) -> Self {
+        Self::with_node_limit(inner, crate::source_definition::Limits::default().nodes)
+    }
+
+    pub fn with_node_limit(inner: V, node_limit: usize) -> Self {
+        Self { inner, node_limit }
+    }
+
+    pub fn node_limit(&self) -> usize {
+        self.node_limit
+    }
+
     pub fn inner(&self) -> &V {
         &self.inner
     }
 
-    /// Get a mutable reference to the inner visitor.
     pub fn inner_mut(&mut self) -> &mut V {
         &mut self.inner
     }
 
-    /// Consume the wrapper and return the inner visitor.
     pub fn into_inner(self) -> V {
         self.inner
     }
 
-    /// Traverse an expression iteratively.
-    ///
-    /// This method is stack-safe and can handle ASTs with arbitrary depth.
-    pub fn traverse_expr<'a>(&'a mut self, expr: &'a Expr) {
-        // SAFETY: We use transmute to extend the lifetime to 'static.
-        // This is safe because:
-        // 1. The stack is cleared before this function returns
-        // 2. No references from the stack escape to the caller
-        // 3. The wrapper owns the stack lifetime
-        //
-
-        // The alternative (using a proper lifetime-parameterized stack) would
-        // require significant API changes. This contained transmute is the
-        // pragmatic solution used by other AST visitor implementations.
-        let expr_static = unsafe { std::mem::transmute::<&Expr, &'static Expr>(expr) };
-        self.stack.push(WorkItem::Expr(expr_static));
-        self.run_loop();
+    pub fn traverse_expr(&mut self, expr: &Expr) -> Result<(), VisitLimit> {
+        self.traverse(WorkItem::Expr(expr))
     }
 
-    // SAFETY contract for every `transmute::<&T, &'static T>` in
-    // the `traverse_*` family below. The work-stack-based
-    // iterative visitor stores AST node references as
-    // `WorkItem::*(&'static Stmt|Block|Item|Pattern|Type|…)` so
-    // recursion bounded by stack depth never blows the call stack.
-    // The 'static lifetime is a lie — the stored reference's true
-    // lifetime is the caller's `'a` borrow. The unsafety is sound
-    // because:
-    //  1. `traverse_*` methods take `&'a mut self` + `&'a T` —
-    //  both borrows are alive for the function body.
-    //  2. After `push(WorkItem::T(t_static))`, `run_loop()` is
-    //  called immediately and DRAINS the entire stack before
-    //  returning (see `while let Some(item) = self.stack.pop()`
-    //  loop in run_loop).
-    //  3. Therefore no WorkItem outlives the original `&'a T`
-    //  borrow — the laundered 'static is consumed within the
-    //  same function call where the borrow was active.
-    //
-
-    // A change that ever causes `run_loop` to NOT drain the stack
-    // (e.g., early-return on visitor error, async pause) would
-    // break this contract — pin tests in run_loop would catch the
-    // regression at construction time.
-
-    /// Traverse a statement iteratively.
-    pub fn traverse_stmt<'a>(&'a mut self, stmt: &'a Stmt) {
-        // SAFETY: see the contract block above for traverse_*.
-        let stmt_static = unsafe { std::mem::transmute::<&Stmt, &'static Stmt>(stmt) };
-        self.stack.push(WorkItem::Stmt(stmt_static));
-        self.run_loop();
+    pub fn traverse_stmt(&mut self, stmt: &Stmt) -> Result<(), VisitLimit> {
+        self.traverse(WorkItem::Stmt(stmt))
     }
 
-    /// Traverse a block iteratively.
-    pub fn traverse_block<'a>(&'a mut self, block: &'a Block) {
-        // SAFETY: see the contract block above for traverse_*.
-        let block_static = unsafe { std::mem::transmute::<&Block, &'static Block>(block) };
-        self.stack.push(WorkItem::Block(block_static));
-        self.run_loop();
+    pub fn traverse_block(&mut self, block: &Block) -> Result<(), VisitLimit> {
+        self.traverse(WorkItem::Block(block))
     }
 
-    /// Traverse an item iteratively.
-    pub fn traverse_item<'a>(&'a mut self, item: &'a Item) {
-        // SAFETY: see the contract block above for traverse_*.
-        let item_static = unsafe { std::mem::transmute::<&Item, &'static Item>(item) };
-        self.stack.push(WorkItem::Item(item_static));
-        self.run_loop();
+    pub fn traverse_item(&mut self, item: &Item) -> Result<(), VisitLimit> {
+        self.traverse(WorkItem::Item(item))
     }
 
-    /// Traverse a pattern iteratively.
-    pub fn traverse_pattern<'a>(&'a mut self, pattern: &'a Pattern) {
-        // SAFETY: see the contract block above for traverse_*.
-        let pattern_static = unsafe { std::mem::transmute::<&Pattern, &'static Pattern>(pattern) };
-        self.stack.push(WorkItem::Pattern(pattern_static));
-        self.run_loop();
+    pub fn traverse_pattern(&mut self, pattern: &Pattern) -> Result<(), VisitLimit> {
+        self.traverse(WorkItem::Pattern(pattern))
     }
 
-    /// Traverse a type iteratively.
-    pub fn traverse_type<'a>(&'a mut self, ty: &'a Type) {
-        // SAFETY: see the contract block above for traverse_*.
-        let ty_static = unsafe { std::mem::transmute::<&Type, &'static Type>(ty) };
-        self.stack.push(WorkItem::Type(ty_static));
-        self.run_loop();
+    pub fn traverse_type(&mut self, ty: &Type) -> Result<(), VisitLimit> {
+        self.traverse(WorkItem::Type(ty))
     }
 
-    /// Main loop that processes work items from the stack.
-    fn run_loop(&mut self) {
-        while let Some(item) = self.stack.pop() {
-            match item {
-                WorkItem::Expr(e) => self.inner.visit_expr(e),
-                WorkItem::Stmt(s) => self.inner.visit_stmt(s),
-                WorkItem::Block(b) => self.inner.visit_block(b),
-                WorkItem::Pattern(p) => self.inner.visit_pattern(p),
-                WorkItem::Type(t) => self.inner.visit_type(t),
-                WorkItem::Item(i) => self.inner.visit_item(i),
-                WorkItem::Function(f) => self.inner.visit_function(f),
-                WorkItem::TypeDecl(td) => self.inner.visit_type_decl(td),
-                WorkItem::Protocol(p) => self.inner.visit_protocol(p),
-                WorkItem::Impl(i) => self.inner.visit_impl(i),
-                WorkItem::Predicate(p) => self.inner.visit_predicate(p),
-                WorkItem::Context(c) => self.inner.visit_context(c),
-                WorkItem::ContextGroup(cg) => self.inner.visit_context_group(cg),
-                WorkItem::FFIBoundary(fb) => self.inner.visit_ffi_boundary(fb),
-                WorkItem::Theorem(th) => self.inner.visit_theorem(th),
-                WorkItem::Axiom(ax) => self.inner.visit_axiom(ax),
-                WorkItem::Tactic(t) => self.inner.visit_tactic(t),
-                WorkItem::TacticExpr(te) => self.inner.visit_tactic_expr(te),
-                WorkItem::ProofBody(pb) => self.inner.visit_proof_body(pb),
-                WorkItem::WhereClause(wc) => self.inner.visit_where_clause(wc),
-                WorkItem::WherePredicate(wp) => self.inner.visit_where_predicate(wp),
-                WorkItem::View(v) => self.inner.visit_view(v),
-                WorkItem::ViewConstructor(vc) => self.inner.visit_view_constructor(vc),
-                WorkItem::FunctionParam(fp) => self.inner.visit_function_param(fp),
-                WorkItem::IfCondition(c) => {
-                    // Process if condition inline
-                    walk_if_condition_internal(&mut self.inner, c);
-                }
-                WorkItem::ComprehensionClause(c) => {
-                    // Process comprehension clause inline
-                    walk_comprehension_clause_internal(&mut self.inner, c);
-                }
-            }
+    /// Count visited and pending nodes, including leaf callbacks. Exhaustion
+    /// immediately stops child enumeration and drops the queue. A caller may
+    /// inspect partial observations, but only `Ok(())` denotes a complete walk.
+    pub fn traverse(&mut self, root: WorkItem<'_>) -> Result<(), VisitLimit> {
+        let limit = self.node_limit;
+        let mut remaining = limit.checked_sub(1).ok_or(VisitLimit { limit })?;
+        let mut stack = List::new();
+        stack.push(root);
+        while let Some(item) = stack.pop() {
+            let first = stack.len();
+            item.schedule(&mut self.inner, &mut |child| {
+                remaining = remaining.checked_sub(1).ok_or(VisitLimit { limit })?;
+                stack.push(child);
+                Ok(())
+            })?;
+            // Pop the first child first without disturbing pending siblings.
+            stack.as_mut_slice()[first..].reverse();
         }
+        Ok(())
     }
 }
 
-impl<V: Visitor> Visitor for IterativeVisitor<V> {
-    fn work_stack(&mut self) -> Option<&mut Vec<WorkItem<'_>>> {
-        // SAFETY: The lifetime downgrade is safe because the stack is managed
-        // internally and cleared before any references could escape.
-        Some(unsafe {
-            std::mem::transmute::<&mut Vec<WorkItem<'static>>, &mut Vec<WorkItem<'_>>>(
-                &mut self.stack,
-            )
-        })
-    }
-
-    fn visit_item(&mut self, item: &Item) {
-        self.inner.visit_item(item);
-    }
-
-    fn visit_function(&mut self, func: &FunctionDecl) {
-        self.inner.visit_function(func);
-    }
-
-    fn visit_type_decl(&mut self, ty_decl: &TypeDecl) {
-        self.inner.visit_type_decl(ty_decl);
-    }
-
-    fn visit_protocol(&mut self, protocol: &ProtocolDecl) {
-        self.inner.visit_protocol(protocol);
-    }
-
-    fn visit_impl(&mut self, impl_decl: &ImplDecl) {
-        self.inner.visit_impl(impl_decl);
-    }
-
-    fn visit_predicate(&mut self, predicate: &PredicateDecl) {
-        self.inner.visit_predicate(predicate);
-    }
-
-    fn visit_context(&mut self, context: &ContextDecl) {
-        self.inner.visit_context(context);
-    }
-
-    fn visit_context_group(&mut self, context_group: &ContextGroupDecl) {
-        self.inner.visit_context_group(context_group);
-    }
-
-    fn visit_ffi_boundary(&mut self, ffi_boundary: &FFIBoundary) {
-        self.inner.visit_ffi_boundary(ffi_boundary);
-    }
-
-    fn visit_theorem(&mut self, theorem: &TheoremDecl) {
-        self.inner.visit_theorem(theorem);
-    }
-
-    fn visit_axiom(&mut self, axiom: &AxiomDecl) {
-        self.inner.visit_axiom(axiom);
-    }
-
-    fn visit_tactic(&mut self, tactic: &TacticDecl) {
-        self.inner.visit_tactic(tactic);
-    }
-
-    fn visit_view(&mut self, view: &crate::decl::ViewDecl) {
-        self.inner.visit_view(view);
-    }
-
-    fn visit_view_constructor(&mut self, constructor: &crate::decl::ViewConstructor) {
-        self.inner.visit_view_constructor(constructor);
-    }
-
-    fn visit_tactic_expr(&mut self, tactic_expr: &TacticExpr) {
-        self.inner.visit_tactic_expr(tactic_expr);
-    }
-
-    fn visit_proof_body(&mut self, proof_body: &ProofBody) {
-        self.inner.visit_proof_body(proof_body);
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        self.inner.visit_expr(expr);
-    }
-
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        self.inner.visit_stmt(stmt);
-    }
-
-    fn visit_pattern(&mut self, pattern: &Pattern) {
-        self.inner.visit_pattern(pattern);
-    }
-
-    fn visit_type(&mut self, ty: &Type) {
-        self.inner.visit_type(ty);
-    }
-
-    fn visit_literal(&mut self, lit: &Literal) {
-        self.inner.visit_literal(lit);
-    }
-
-    fn visit_ident(&mut self, ident: &Ident) {
-        self.inner.visit_ident(ident);
-    }
-
-    fn visit_path(&mut self, path: &Path) {
-        self.inner.visit_path(path);
-    }
-
-    fn visit_block(&mut self, block: &Block) {
-        self.inner.visit_block(block);
-    }
-
-    fn visit_where_clause(&mut self, where_clause: &WhereClause) {
-        self.inner.visit_where_clause(where_clause);
-    }
-
-    fn visit_where_predicate(&mut self, predicate: &WherePredicate) {
-        self.inner.visit_where_predicate(predicate);
-    }
-
-    fn visit_function_param(&mut self, param: &FunctionParam) {
-        self.inner.visit_function_param(param);
-    }
+macro_rules! visit_child {
+    ($visitor:expr, $node:expr, $kind:ident) => {
+        $visitor(WorkItem::$kind($node))?
+    };
 }
-
-// ============================================================================
-// WALK FUNCTIONS
-// ============================================================================
 
 /// Walk an item, visiting all its children.
-pub fn walk_item<V: Visitor>(visitor: &mut V, item: &Item) {
+fn item_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    item: &'a Item,
+) -> Result<(), E> {
     match &item.kind {
         ItemKind::Function(func) => visit_child!(visitor, func, Function),
         ItemKind::Type(ty_decl) => visit_child!(visitor, ty_decl, TypeDecl),
@@ -800,7 +542,7 @@ pub fn walk_item<V: Visitor>(visitor: &mut V, item: &Item) {
         ItemKind::Module(module) => {
             // Visit module-level context requirements
             for ctx_req in &module.contexts {
-                visitor.visit_path(&ctx_req.path);
+                visit_child!(visitor, &ctx_req.path, Path);
                 for ty in &ctx_req.args {
                     visit_child!(visitor, ty, Type);
                 }
@@ -847,7 +589,7 @@ pub fn walk_item<V: Visitor>(visitor: &mut V, item: &Item) {
 
         // Active pattern declarations (F#-style pattern matchers)
         ItemKind::Pattern(pattern_decl) => {
-            visitor.visit_ident(&pattern_decl.name);
+            visit_child!(visitor, &pattern_decl.name, Ident);
             for param in &pattern_decl.type_params {
                 visit_child!(visitor, param, FunctionParam);
             }
@@ -858,12 +600,16 @@ pub fn walk_item<V: Visitor>(visitor: &mut V, item: &Item) {
             visit_child!(visitor, &pattern_decl.body, Expr);
         }
     }
+    Ok(())
 }
 
 /// Walk a function declaration.
-pub fn walk_function<V: Visitor>(visitor: &mut V, func: &FunctionDecl) {
-    visitor.visit_ident(&func.name);
-    walk_generic_parameters(visitor, &func.generics);
+fn function_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    func: &'a FunctionDecl,
+) -> Result<(), E> {
+    visit_child!(visitor, &func.name, Ident);
+    walk_generic_parameters(visitor, &func.generics)?;
 
     for param in &func.params {
         visit_child!(visitor, param, FunctionParam);
@@ -896,12 +642,16 @@ pub fn walk_function<V: Visitor>(visitor: &mut V, func: &FunctionDecl) {
             FunctionBody::Expr(expr) => visit_child!(visitor, expr, Expr),
         }
     }
+    Ok(())
 }
 
 /// Walk a type declaration.
-pub fn walk_type_decl<V: Visitor>(visitor: &mut V, ty_decl: &TypeDecl) {
-    visitor.visit_ident(&ty_decl.name);
-    walk_generic_parameters(visitor, &ty_decl.generics);
+fn type_decl_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    ty_decl: &'a TypeDecl,
+) -> Result<(), E> {
+    visit_child!(visitor, &ty_decl.name, Ident);
+    walk_generic_parameters(visitor, &ty_decl.generics)?;
 
     // Visit generic where clause (where type T: Protocol)
     if let Maybe::Some(where_clause) = &ty_decl.generic_where_clause {
@@ -965,19 +715,29 @@ pub fn walk_type_decl<V: Visitor>(visitor: &mut V, ty_decl: &TypeDecl) {
                             }
                         }
                     }
-                    crate::decl::ProtocolItemKind::Type { name, type_params, bounds, where_clause, default_type } => {
-                        visitor.visit_ident(name);
-                        walk_generic_parameters(visitor, type_params);
-                        walk_type_bounds(visitor, bounds);
-                        if let Some(clause) = where_clause { visit_child!(visitor, clause, WhereClause); }
-                        if let Some(ty) = default_type { visit_child!(visitor, ty, Type); }
+                    crate::decl::ProtocolItemKind::Type {
+                        name,
+                        type_params,
+                        bounds,
+                        where_clause,
+                        default_type,
+                    } => {
+                        visit_child!(visitor, name, Ident);
+                        walk_generic_parameters(visitor, type_params)?;
+                        walk_type_bounds(visitor, bounds)?;
+                        if let Some(clause) = where_clause {
+                            visit_child!(visitor, clause, WhereClause);
+                        }
+                        if let Some(ty) = default_type {
+                            visit_child!(visitor, ty, Type);
+                        }
                     }
                     crate::decl::ProtocolItemKind::Const { name, ty } => {
-                        visitor.visit_ident(name);
+                        visit_child!(visitor, name, Ident);
                         visit_child!(visitor, ty, Type);
                     }
                     crate::decl::ProtocolItemKind::Axiom(axiom_decl) => {
-                        visitor.visit_ident(&axiom_decl.name);
+                        visit_child!(visitor, &axiom_decl.name, Ident);
                         visit_child!(visitor, axiom_decl.proposition.as_ref(), Expr);
                     }
                 }
@@ -1030,31 +790,45 @@ pub fn walk_type_decl<V: Visitor>(visitor: &mut V, ty_decl: &TypeDecl) {
                             }
                         }
                     }
-                    crate::decl::ProtocolItemKind::Type { name, type_params, bounds, where_clause, default_type } => {
-                        visitor.visit_ident(name);
-                        walk_generic_parameters(visitor, type_params);
-                        walk_type_bounds(visitor, bounds);
-                        if let Some(clause) = where_clause { visit_child!(visitor, clause, WhereClause); }
-                        if let Some(ty) = default_type { visit_child!(visitor, ty, Type); }
+                    crate::decl::ProtocolItemKind::Type {
+                        name,
+                        type_params,
+                        bounds,
+                        where_clause,
+                        default_type,
+                    } => {
+                        visit_child!(visitor, name, Ident);
+                        walk_generic_parameters(visitor, type_params)?;
+                        walk_type_bounds(visitor, bounds)?;
+                        if let Some(clause) = where_clause {
+                            visit_child!(visitor, clause, WhereClause);
+                        }
+                        if let Some(ty) = default_type {
+                            visit_child!(visitor, ty, Type);
+                        }
                     }
                     crate::decl::ProtocolItemKind::Const { name, ty } => {
-                        visitor.visit_ident(name);
+                        visit_child!(visitor, name, Ident);
                         visit_child!(visitor, ty, Type);
                     }
                     crate::decl::ProtocolItemKind::Axiom(axiom_decl) => {
-                        visitor.visit_ident(&axiom_decl.name);
+                        visit_child!(visitor, &axiom_decl.name, Ident);
                         visit_child!(visitor, axiom_decl.proposition.as_ref(), Expr);
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Walk a protocol declaration.
-pub fn walk_protocol<V: Visitor>(visitor: &mut V, protocol: &ProtocolDecl) {
-    visitor.visit_ident(&protocol.name);
-    walk_generic_parameters(visitor, &protocol.generics);
+fn protocol_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    protocol: &'a ProtocolDecl,
+) -> Result<(), E> {
+    visit_child!(visitor, &protocol.name, Ident);
+    walk_generic_parameters(visitor, &protocol.generics)?;
 
     // Visit generic where clause (where type T: Protocol)
     if let Maybe::Some(where_clause) = &protocol.generic_where_clause {
@@ -1077,12 +851,22 @@ pub fn walk_protocol<V: Visitor>(visitor: &mut V, protocol: &ProtocolDecl) {
                     }
                 }
             }
-            ProtocolItemKind::Type { name, type_params, bounds, where_clause, default_type } => {
-                visitor.visit_ident(name);
-                walk_generic_parameters(visitor, type_params);
-                walk_type_bounds(visitor, bounds);
-                if let Some(clause) = where_clause { visit_child!(visitor, clause, WhereClause); }
-                if let Some(ty) = default_type { visit_child!(visitor, ty, Type); }
+            ProtocolItemKind::Type {
+                name,
+                type_params,
+                bounds,
+                where_clause,
+                default_type,
+            } => {
+                visit_child!(visitor, name, Ident);
+                walk_generic_parameters(visitor, type_params)?;
+                walk_type_bounds(visitor, bounds)?;
+                if let Some(clause) = where_clause {
+                    visit_child!(visitor, clause, WhereClause);
+                }
+                if let Some(ty) = default_type {
+                    visit_child!(visitor, ty, Type);
+                }
             }
             ProtocolItemKind::Axiom(axiom_decl) => {
                 visit_child!(visitor, axiom_decl.proposition.as_ref(), Expr);
@@ -1092,11 +876,15 @@ pub fn walk_protocol<V: Visitor>(visitor: &mut V, protocol: &ProtocolDecl) {
             }
         }
     }
+    Ok(())
 }
 
 /// Walk an implementation block.
-pub fn walk_impl<V: Visitor>(visitor: &mut V, impl_decl: &ImplDecl) {
-    walk_generic_parameters(visitor, &impl_decl.generics);
+fn impl_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    impl_decl: &'a ImplDecl,
+) -> Result<(), E> {
+    walk_generic_parameters(visitor, &impl_decl.generics)?;
     match &impl_decl.kind {
         ImplKind::Inherent(ty) => visit_child!(visitor, ty, Type),
         ImplKind::Protocol { for_type, .. } => visit_child!(visitor, for_type, Type),
@@ -1121,16 +909,20 @@ pub fn walk_impl<V: Visitor>(visitor: &mut V, impl_decl: &ImplDecl) {
                 visit_child!(visitor, value, Expr);
             }
             ImplItemKind::Proof { axiom_name, tactic } => {
-                visitor.visit_ident(axiom_name);
-                walk_tactic_expr(visitor, tactic);
+                visit_child!(visitor, axiom_name, Ident);
+                visit_child!(visitor, tactic, TacticExpr);
             }
         }
     }
+    Ok(())
 }
 
 /// Walk a predicate declaration.
-pub fn walk_predicate<V: Visitor>(visitor: &mut V, predicate: &PredicateDecl) {
-    visitor.visit_ident(&predicate.name);
+fn predicate_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    predicate: &'a PredicateDecl,
+) -> Result<(), E> {
+    visit_child!(visitor, &predicate.name, Ident);
 
     for param in &predicate.params {
         visit_child!(visitor, param, FunctionParam);
@@ -1138,32 +930,40 @@ pub fn walk_predicate<V: Visitor>(visitor: &mut V, predicate: &PredicateDecl) {
 
     visit_child!(visitor, &predicate.return_type, Type);
     visit_child!(visitor, &predicate.body, Expr);
+    Ok(())
 }
 
 /// Walk a context declaration.
-pub fn walk_context<V: Visitor>(visitor: &mut V, context: &ContextDecl) {
-    visitor.visit_ident(&context.name);
+fn context_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    context: &'a ContextDecl,
+) -> Result<(), E> {
+    visit_child!(visitor, &context.name, Ident);
 
     for method in context.methods.iter() {
         visit_child!(visitor, method, Function);
     }
+    Ok(())
 }
 
 /// Walk a context group declaration.
-pub fn walk_context_group<V: Visitor>(visitor: &mut V, context_group: &ContextGroupDecl) {
-    visitor.visit_ident(&context_group.name);
+fn context_group_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    context_group: &'a ContextGroupDecl,
+) -> Result<(), E> {
+    visit_child!(visitor, &context_group.name, Ident);
     // Context names are just Text values, no need to visit them
+    Ok(())
 }
 
 /// Walk an expression, visiting all its children.
-///
-/// This function supports both recursive and iterative traversal modes:
-/// - In recursive mode (default): child nodes are visited via direct function calls
-/// - In iterative mode: child nodes are pushed to the work stack
-pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
+fn expr_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    expr: &'a Expr,
+) -> Result<(), E> {
     match &expr.kind {
-        ExprKind::Literal(lit) => visitor.visit_literal(lit),
-        ExprKind::Path(path) => visitor.visit_path(path),
+        ExprKind::Literal(lit) => visit_child!(visitor, lit, Literal),
+        ExprKind::Path(path) => visit_child!(visitor, path, Path),
         ExprKind::Binary { left, right, .. } => {
             visit_child!(visitor, left.as_ref(), Expr);
             visit_child!(visitor, right.as_ref(), Expr);
@@ -1199,7 +999,7 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
             args,
         } => {
             visit_child!(visitor, receiver.as_ref(), Expr);
-            visitor.visit_ident(method);
+            visit_child!(visitor, method, Ident);
             for type_arg in type_args.iter() {
                 match type_arg {
                     GenericArg::Type(ty) => visit_child!(visitor, ty, Type),
@@ -1214,11 +1014,11 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
         }
         ExprKind::Field { expr: inner, field } => {
             visit_child!(visitor, inner.as_ref(), Expr);
-            visitor.visit_ident(field);
+            visit_child!(visitor, field, Ident);
         }
         ExprKind::OptionalChain { expr: inner, field } => {
             visit_child!(visitor, inner.as_ref(), Expr);
-            visitor.visit_ident(field);
+            visit_child!(visitor, field, Ident);
         }
         ExprKind::TupleIndex { expr: inner, .. } => {
             visit_child!(visitor, inner.as_ref(), Expr);
@@ -1333,7 +1133,7 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
         } => {
             visit_child!(visitor, inner.as_ref(), Expr);
             for clause in clauses.iter() {
-                walk_comprehension_clause_internal(visitor, clause);
+                visit_child!(visitor, clause, ComprehensionClause);
             }
         }
         ExprKind::MapComprehension {
@@ -1344,7 +1144,7 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
             visit_child!(visitor, key_expr.as_ref(), Expr);
             visit_child!(visitor, value_expr.as_ref(), Expr);
             for clause in clauses.iter() {
-                walk_comprehension_clause_internal(visitor, clause);
+                visit_child!(visitor, clause, ComprehensionClause);
             }
         }
         ExprKind::Record { fields, base, .. } => {
@@ -1387,7 +1187,7 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
             then_branch,
             else_branch,
         } => {
-            walk_if_condition_internal(visitor, condition);
+            visit_child!(visitor, condition, IfCondition);
             visit_child!(visitor, then_branch, Block);
             if let Maybe::Some(else_expr) = else_branch {
                 visit_child!(visitor, else_expr.as_ref(), Expr);
@@ -1516,14 +1316,14 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
             visit_child!(visitor, inner.as_ref(), Expr);
         }
         ExprKind::Inject { type_path } => {
-            visitor.visit_path(type_path);
+            visit_child!(visitor, type_path, Path);
         }
         ExprKind::Spawn {
             expr: inner,
             contexts,
         } => {
             for context in contexts {
-                visitor.visit_path(&context.path);
+                visit_child!(visitor, &context.path, Path);
                 for ty in &context.args {
                     visit_child!(visitor, ty, Type);
                 }
@@ -1549,7 +1349,7 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
             handler,
             body,
         } => {
-            visitor.visit_path(context);
+            visit_child!(visitor, context, Path);
             visit_child!(visitor, handler.as_ref(), Expr);
             visit_child!(visitor, body.as_ref(), Expr);
         }
@@ -1603,7 +1403,7 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
             visit_child!(visitor, pattern, Pattern);
         }
         ExprKind::MacroCall { path, .. } => {
-            visitor.visit_path(path);
+            visit_child!(visitor, path, Path);
             // MacroArgs are unparsed token trees, no need to visit
         }
         ExprKind::Attenuate { context, .. } => {
@@ -1616,11 +1416,11 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
             visit_child!(visitor, ty, Type);
         }
         ExprKind::TypeBound { type_param, bound } => {
-            visitor.visit_ident(type_param);
+            visit_child!(visitor, type_param, Ident);
             visit_child!(visitor, bound, Type);
         }
         ExprKind::MetaFunction { name, args, .. } => {
-            visitor.visit_ident(name);
+            visit_child!(visitor, name, Ident);
             for arg in args.iter() {
                 visit_child!(visitor, arg, Expr);
             }
@@ -1695,7 +1495,7 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
                         visit_child!(visitor, out_place.as_ref(), Expr);
                     }
                     crate::expr::AsmOperandKind::Sym { path } => {
-                        visitor.visit_path(path);
+                        visit_child!(visitor, path, Path);
                     }
                     crate::expr::AsmOperandKind::Const { expr } => {
                         visit_child!(visitor, expr.as_ref(), Expr);
@@ -1736,10 +1536,14 @@ pub fn walk_expr<V: Visitor>(visitor: &mut V, expr: &Expr) {
             }
         }
     }
+    Ok(())
 }
 
 /// Walk a statement, visiting all its children.
-pub fn walk_stmt<V: Visitor>(visitor: &mut V, stmt: &Stmt) {
+fn stmt_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    stmt: &'a Stmt,
+) -> Result<(), E> {
     match &stmt.kind {
         StmtKind::Let { pattern, ty, value } => {
             visit_child!(visitor, pattern, Pattern);
@@ -1782,21 +1586,25 @@ pub fn walk_stmt<V: Visitor>(visitor: &mut V, stmt: &Stmt) {
         }
         StmtKind::Empty => {}
     }
+    Ok(())
 }
 
 /// Walk a pattern.
-pub fn walk_pattern<V: Visitor>(visitor: &mut V, pattern: &Pattern) {
+fn pattern_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    pattern: &'a Pattern,
+) -> Result<(), E> {
     match &pattern.kind {
         PatternKind::Wildcard | PatternKind::Rest => {}
         PatternKind::Ident {
             name, subpattern, ..
         } => {
-            visitor.visit_ident(name);
+            visit_child!(visitor, name, Ident);
             if let Maybe::Some(subpat) = subpattern {
                 visit_child!(visitor, subpat.as_ref(), Pattern);
             }
         }
-        PatternKind::Literal(lit) => visitor.visit_literal(lit),
+        PatternKind::Literal(lit) => visit_child!(visitor, lit, Literal),
         PatternKind::Tuple(patterns) | PatternKind::Array(patterns) => {
             for pat in patterns {
                 visit_child!(visitor, pat, Pattern);
@@ -1818,7 +1626,7 @@ pub fn walk_pattern<V: Visitor>(visitor: &mut V, pattern: &Pattern) {
             }
         }
         PatternKind::Record { path, fields, .. } => {
-            visitor.visit_path(path);
+            visit_child!(visitor, path, Path);
             for field in fields {
                 if let Maybe::Some(pat) = &field.pattern {
                     visit_child!(visitor, pat, Pattern);
@@ -1826,7 +1634,7 @@ pub fn walk_pattern<V: Visitor>(visitor: &mut V, pattern: &Pattern) {
             }
         }
         PatternKind::Variant { path, data } => {
-            visitor.visit_path(path);
+            visit_child!(visitor, path, Path);
             if let Maybe::Some(data) = data {
                 match data {
                     VariantPatternData::Tuple(patterns) => {
@@ -1864,7 +1672,7 @@ pub fn walk_pattern<V: Visitor>(visitor: &mut V, pattern: &Pattern) {
             params,
             bindings,
         } => {
-            visitor.visit_ident(name);
+            visit_child!(visitor, name, Ident);
             for arg in params {
                 visit_child!(visitor, arg, Expr);
             }
@@ -1878,7 +1686,7 @@ pub fn walk_pattern<V: Visitor>(visitor: &mut V, pattern: &Pattern) {
             }
         }
         PatternKind::TypeTest { binding, test_type } => {
-            visitor.visit_ident(binding);
+            visit_child!(visitor, binding, Ident);
             visit_child!(visitor, test_type, Type);
         }
         // Stream pattern: stream[first, second, ...rest]
@@ -1891,7 +1699,7 @@ pub fn walk_pattern<V: Visitor>(visitor: &mut V, pattern: &Pattern) {
                 visit_child!(visitor, pat, Pattern);
             }
             if let Maybe::Some(rest_ident) = rest {
-                visitor.visit_ident(rest_ident);
+                visit_child!(visitor, rest_ident, Ident);
             }
         }
 
@@ -1908,10 +1716,14 @@ pub fn walk_pattern<V: Visitor>(visitor: &mut V, pattern: &Pattern) {
             visit_child!(visitor, guard.as_ref(), Expr);
         }
     }
+    Ok(())
 }
 
 /// Walk a type.
-pub fn walk_type<V: Visitor>(visitor: &mut V, ty: &Type) {
+fn type_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    ty: &'a Type,
+) -> Result<(), E> {
     match &ty.kind {
         TypeKind::Unit
         | TypeKind::Never
@@ -1922,7 +1734,7 @@ pub fn walk_type<V: Visitor>(visitor: &mut V, ty: &Type) {
         | TypeKind::Text
         | TypeKind::Inferred
         | TypeKind::Unknown => {}
-        TypeKind::Path(path) => visitor.visit_path(path),
+        TypeKind::Path(path) => visit_child!(visitor, path, Path),
         TypeKind::PathType { carrier, lhs, rhs } => {
             visit_child!(visitor, carrier.as_ref(), Type);
             visit_child!(visitor, lhs.as_ref(), Expr);
@@ -1996,8 +1808,8 @@ pub fn walk_type<V: Visitor>(visitor: &mut V, ty: &Type) {
             assoc_name,
         } => {
             visit_child!(visitor, self_ty.as_ref(), Type);
-            visitor.visit_path(trait_ref);
-            visitor.visit_ident(assoc_name);
+            visit_child!(visitor, trait_ref, Path);
+            visit_child!(visitor, assoc_name, Ident);
         }
         TypeKind::Refined { base, predicate } => {
             visit_child!(visitor, base.as_ref(), Type);
@@ -2028,12 +1840,12 @@ pub fn walk_type<V: Visitor>(visitor: &mut V, ty: &Type) {
             }
         }
         TypeKind::Existential { name, .. } => {
-            visitor.visit_ident(name);
+            visit_child!(visitor, name, Ident);
             // Bounds would be visited through TypeBound visitor if needed
         }
         TypeKind::AssociatedType { base, assoc } => {
             visit_child!(visitor, base.as_ref(), Type);
-            visitor.visit_ident(assoc);
+            visit_child!(visitor, assoc, Ident);
         }
         TypeKind::CapabilityRestricted { base, capabilities } => {
             visit_child!(visitor, base.as_ref(), Type);
@@ -2046,7 +1858,7 @@ pub fn walk_type<V: Visitor>(visitor: &mut V, ty: &Type) {
         }
         TypeKind::Record { fields, .. } => {
             for field in fields.iter() {
-                visitor.visit_ident(&field.name);
+                visit_child!(visitor, &field.name, Ident);
                 visit_child!(visitor, &field.ty, Type);
             }
         }
@@ -2058,30 +1870,38 @@ pub fn walk_type<V: Visitor>(visitor: &mut V, ty: &Type) {
         }
         TypeKind::PureCallable(function) => visit_child!(visitor, function.as_ref(), Type),
         TypeKind::CallableInput { name, domain } => {
-            visitor.visit_ident(name);
+            visit_child!(visitor, name, Ident);
             visit_child!(visitor, domain.as_ref(), Type);
         }
         TypeKind::TypeLambda { params, body } => {
             for param in params.iter() {
-                visitor.visit_ident(param);
+                visit_child!(visitor, param, Ident);
             }
             visit_child!(visitor, body.as_ref(), Type);
         }
     }
+    Ok(())
 }
 
 /// Walk a block, visiting all its children.
-pub fn walk_block<V: Visitor>(visitor: &mut V, block: &Block) {
+fn block_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    block: &'a Block,
+) -> Result<(), E> {
     for stmt in block.stmts.iter() {
         visit_child!(visitor, stmt, Stmt);
     }
     if let Maybe::Some(expr) = &block.expr {
         visit_child!(visitor, expr.as_ref(), Expr);
     }
+    Ok(())
 }
 
 /// Internal helper for walking if conditions.
-fn walk_if_condition_internal<V: Visitor>(visitor: &mut V, condition: &IfCondition) {
+fn if_condition_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    condition: &'a IfCondition,
+) -> Result<(), E> {
     for cond in condition.conditions.iter() {
         match cond {
             ConditionKind::Expr(expr) => {
@@ -2093,10 +1913,14 @@ fn walk_if_condition_internal<V: Visitor>(visitor: &mut V, condition: &IfConditi
             }
         }
     }
+    Ok(())
 }
 
 /// Internal helper for walking comprehension clauses.
-fn walk_comprehension_clause_internal<V: Visitor>(visitor: &mut V, clause: &ComprehensionClause) {
+fn comprehension_clause_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    clause: &'a ComprehensionClause,
+) -> Result<(), E> {
     match &clause.kind {
         ComprehensionClauseKind::For { pattern, iter } => {
             visit_child!(visitor, pattern, Pattern);
@@ -2113,14 +1937,19 @@ fn walk_comprehension_clause_internal<V: Visitor>(visitor: &mut V, clause: &Comp
             visit_child!(visitor, value, Expr);
         }
     }
+    Ok(())
 }
 
 /// Walk a where clause.
 /// Mount statement for importing names into scope.#where-clause-disambiguation
-pub fn walk_where_clause<V: Visitor>(visitor: &mut V, where_clause: &WhereClause) {
+fn where_clause_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    where_clause: &'a WhereClause,
+) -> Result<(), E> {
     for predicate in where_clause.predicates.iter() {
         visit_child!(visitor, predicate, WherePredicate);
     }
+    Ok(())
 }
 
 /// Walk a where predicate.
@@ -2131,14 +1960,17 @@ pub fn walk_where_clause<V: Visitor>(visitor: &mut V, where_clause: &WhereClause
 /// 2. `where meta N > 0` - Meta-parameter refinements
 /// 3. `where value it > 0` - Value refinements
 /// 4. `where ensures result >= 0` - Postconditions
-pub fn walk_where_predicate<V: Visitor>(visitor: &mut V, predicate: &WherePredicate) {
+fn where_predicate_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    predicate: &'a WherePredicate,
+) -> Result<(), E> {
     use crate::ty::WherePredicateKind;
 
     match &predicate.kind {
         // 1. Generic type constraint: where type T: Protocol
         WherePredicateKind::Type { ty, bounds } => {
             visit_child!(visitor, ty, Type);
-            walk_type_bounds(visitor, bounds);
+            walk_type_bounds(visitor, bounds)?;
         }
 
         // 2. Meta-parameter refinement: where meta N > 0
@@ -2156,87 +1988,136 @@ pub fn walk_where_predicate<V: Visitor>(visitor: &mut V, predicate: &WherePredic
             visit_child!(visitor, postcondition, Expr);
         }
         WherePredicateKind::ReceiverResults(_)
-        | WherePredicateKind::CallableResults(_) | WherePredicateKind::PureCallableResults(_) | WherePredicateKind::ProtocolPureCallableResults | WherePredicateKind::CheckedPureWrites | WherePredicateKind::ProtocolPureWrites | WherePredicateKind::CheckedPureOutput
+        | WherePredicateKind::CallableResults(_)
+        | WherePredicateKind::PureCallableResults(_)
+        | WherePredicateKind::ProtocolPureCallableResults
+        | WherePredicateKind::CheckedPureWrites
+        | WherePredicateKind::ProtocolPureWrites
+        | WherePredicateKind::CheckedPureOutput
         | WherePredicateKind::ConsumedResults(_)
         | WherePredicateKind::ConsumedReceiverResults(_)
-        | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_)
-        | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::NestedCallbackResults(_) | WherePredicateKind::CapturedCallbackResults { .. } | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_)
-        | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. }
+        | WherePredicateKind::ConsumedApplications(_)
+        | WherePredicateKind::ImplementationReceiverApplications(_)
+        | WherePredicateKind::DelegatedReceiverResults(_)
+        | WherePredicateKind::BorrowedCallbackResults(_)
+        | WherePredicateKind::RetainedCallbackResults(_)
+        | WherePredicateKind::NestedCallbackResults(_)
+        | WherePredicateKind::CapturedCallbackResults { .. }
+        | WherePredicateKind::ConsumedFactoryResult(_)
+        | WherePredicateKind::ReceiverWrites(_)
+        | WherePredicateKind::BorrowedParameterResults(_)
+        | WherePredicateKind::AwaitedParameterResults { .. }
         | WherePredicateKind::StaticBorrowedParameterResults(_)
         | WherePredicateKind::ImplementationParameterResults(_)
         | WherePredicateKind::SharedReceiverOrigin(_)
-        | WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ReborrowedFieldCall(_) | WherePredicateKind::ConsumedReceiverBorrows => {}
+        | WherePredicateKind::ForwardedBorrowedCall(_)
+        | WherePredicateKind::ReborrowedFieldCall(_)
+        | WherePredicateKind::ConsumedReceiverBorrows => {}
     }
+    Ok(())
 }
 
-fn walk_generic_parameters<V: Visitor>(visitor: &mut V, parameters: &[GenericParam]) {
+fn walk_generic_parameters<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    parameters: &'a [GenericParam],
+) -> Result<(), E> {
     for parameter in parameters {
         match &parameter.kind {
-            GenericParamKind::Type { name, bounds, default } => {
-                visitor.visit_ident(name);
-                walk_type_bounds(visitor, bounds);
-                if let Some(ty) = default { visit_child!(visitor, ty, Type); }
+            GenericParamKind::Type {
+                name,
+                bounds,
+                default,
+            } => {
+                visit_child!(visitor, name, Ident);
+                walk_type_bounds(visitor, bounds)?;
+                if let Some(ty) = default {
+                    visit_child!(visitor, ty, Type);
+                }
             }
             GenericParamKind::HigherKinded { name, bounds, .. }
             | GenericParamKind::KindAnnotated { name, bounds, .. } => {
-                visitor.visit_ident(name);
-                walk_type_bounds(visitor, bounds);
+                visit_child!(visitor, name, Ident);
+                walk_type_bounds(visitor, bounds)?;
             }
             GenericParamKind::Const { name, ty } => {
-                visitor.visit_ident(name);
+                visit_child!(visitor, name, Ident);
                 visit_child!(visitor, ty, Type);
             }
-            GenericParamKind::Meta { name, ty, refinement } => {
-                visitor.visit_ident(name);
+            GenericParamKind::Meta {
+                name,
+                ty,
+                refinement,
+            } => {
+                visit_child!(visitor, name, Ident);
                 visit_child!(visitor, ty, Type);
-                if let Some(expr) = refinement { visit_child!(visitor, expr, Expr); }
+                if let Some(expr) = refinement {
+                    visit_child!(visitor, expr, Expr);
+                }
             }
             GenericParamKind::Context { name } | GenericParamKind::Level { name } => {
-                visitor.visit_ident(name);
+                visit_child!(visitor, name, Ident);
             }
             GenericParamKind::Lifetime { .. } => {}
         }
     }
+    Ok(())
 }
 
 /// Associated bounds can contain further bounds. Keep their traversal off
 /// the call stack while sending each type through the visitor's normal hook.
-fn walk_type_bounds<V: Visitor>(visitor: &mut V, bounds: &[TypeBound]) {
+fn walk_type_bounds<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    bounds: &'a [TypeBound],
+) -> Result<(), E> {
     let mut pending: smallvec::SmallVec<[_; 4]> = bounds.iter().rev().collect();
     while let Some(bound) = pending.pop() {
         match &bound.kind {
             TypeBoundKind::Protocol(path) | TypeBoundKind::NegativeProtocol(path) => {
-                visitor.visit_path(path);
+                visit_child!(visitor, path, Path);
             }
-            TypeBoundKind::Equality(ty) | TypeBoundKind::GenericProtocol(ty) | TypeBoundKind::Callable(ty) => {
+            TypeBoundKind::Equality(ty)
+            | TypeBoundKind::GenericProtocol(ty)
+            | TypeBoundKind::Callable(ty) => {
                 visit_child!(visitor, ty, Type);
             }
-            TypeBoundKind::AssociatedTypeBound { type_path, assoc_name, bounds } => {
-                visitor.visit_path(type_path);
-                visitor.visit_ident(assoc_name);
+            TypeBoundKind::AssociatedTypeBound {
+                type_path,
+                assoc_name,
+                bounds,
+            } => {
+                visit_child!(visitor, type_path, Path);
+                visit_child!(visitor, assoc_name, Ident);
                 pending.extend(bounds.iter().rev());
             }
-            TypeBoundKind::AssociatedTypeEquality { type_path, assoc_name, eq_type } => {
-                visitor.visit_path(type_path);
-                visitor.visit_ident(assoc_name);
+            TypeBoundKind::AssociatedTypeEquality {
+                type_path,
+                assoc_name,
+                eq_type,
+            } => {
+                visit_child!(visitor, type_path, Path);
+                visit_child!(visitor, assoc_name, Ident);
                 visit_child!(visitor, eq_type, Type);
             }
         }
     }
+    Ok(())
 }
 
 /// Walk an FFI boundary declaration.
 ///
 /// Visits all functions and their contract expressions within the boundary.
 /// Walk an FFI boundary declaration (compile-time specification for C ABI interop).
-pub fn walk_ffi_boundary<V: Visitor>(visitor: &mut V, ffi_boundary: &FFIBoundary) {
-    visitor.visit_ident(&ffi_boundary.name);
+fn ffi_boundary_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    ffi_boundary: &'a FFIBoundary,
+) -> Result<(), E> {
+    visit_child!(visitor, &ffi_boundary.name, Ident);
 
     // Visit each FFI function in the boundary
     for ffi_func in ffi_boundary.functions.iter() {
         // Visit function signature types
         for (param_name, param_type) in ffi_func.signature.params.iter() {
-            visitor.visit_ident(param_name);
+            visit_child!(visitor, param_name, Ident);
             visit_child!(visitor, param_type, Type);
         }
         visit_child!(visitor, &ffi_func.signature.return_type, Type);
@@ -2267,6 +2148,7 @@ pub fn walk_ffi_boundary<V: Visitor>(visitor: &mut V, ffi_boundary: &FFIBoundary
             crate::ffi::ErrorProtocol::Exception => {}
         }
     }
+    Ok(())
 }
 
 // ==================== Formal Proofs Visitors (v2.0+ extension) ====================
@@ -2275,8 +2157,11 @@ pub fn walk_ffi_boundary<V: Visitor>(visitor: &mut V, ffi_boundary: &FFIBoundary
 ///
 /// Visits theorem parameters, proposition, where clauses, and proof body.
 /// Walk a theorem declaration including its proposition and proof body.
-pub fn walk_theorem<V: Visitor>(visitor: &mut V, theorem: &TheoremDecl) {
-    visitor.visit_ident(&theorem.name);
+fn theorem_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    theorem: &'a TheoremDecl,
+) -> Result<(), E> {
+    visit_child!(visitor, &theorem.name, Ident);
 
     // Visit parameters
     for param in &theorem.params {
@@ -2298,13 +2183,17 @@ pub fn walk_theorem<V: Visitor>(visitor: &mut V, theorem: &TheoremDecl) {
     if let Maybe::Some(proof_body) = &theorem.proof {
         visit_child!(visitor, proof_body, ProofBody);
     }
+    Ok(())
 }
 
 /// Walk an axiom declaration.
 ///
 /// Visits axiom parameters, proposition, and where clauses.
-pub fn walk_axiom<V: Visitor>(visitor: &mut V, axiom: &AxiomDecl) {
-    visitor.visit_ident(&axiom.name);
+fn axiom_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    axiom: &'a AxiomDecl,
+) -> Result<(), E> {
+    visit_child!(visitor, &axiom.name, Ident);
 
     // Visit parameters
     for param in &axiom.params {
@@ -2321,16 +2210,20 @@ pub fn walk_axiom<V: Visitor>(visitor: &mut V, axiom: &AxiomDecl) {
     if let Maybe::Some(meta_where) = &axiom.meta_where_clause {
         visit_child!(visitor, meta_where, WhereClause);
     }
+    Ok(())
 }
 
 /// Walk a tactic declaration.
 ///
 /// Visits tactic body.
 /// Walk a tactic declaration including parameters and tactic body.
-pub fn walk_tactic<V: Visitor>(visitor: &mut V, tactic: &TacticDecl) {
+fn tactic_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    tactic: &'a TacticDecl,
+) -> Result<(), E> {
     use crate::decl::TacticBody;
 
-    visitor.visit_ident(&tactic.name);
+    visit_child!(visitor, &tactic.name, Ident);
 
     // Visit tactic body
     match &tactic.body {
@@ -2343,13 +2236,17 @@ pub fn walk_tactic<V: Visitor>(visitor: &mut V, tactic: &TacticDecl) {
             }
         }
     }
+    Ok(())
 }
 
 /// Walk a tactic expression.
 ///
 /// Visits all sub-expressions within a tactic.
 /// Walk proof body structures including tactics, have/show steps, and case analysis.
-pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
+fn tactic_expr_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    tactic_expr: &'a TacticExpr,
+) -> Result<(), E> {
     match tactic_expr {
         TacticExpr::Trivial
         | TacticExpr::Assumption
@@ -2371,7 +2268,7 @@ pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
 
         TacticExpr::Intro(idents) => {
             for ident in idents {
-                visitor.visit_ident(ident);
+                visit_child!(visitor, ident, Ident);
             }
         }
 
@@ -2389,7 +2286,7 @@ pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
         } => {
             visit_child!(visitor, hypothesis, Expr);
             if let Maybe::Some(target) = at_target {
-                visitor.visit_ident(target);
+                visit_child!(visitor, target, Ident);
             }
         }
 
@@ -2398,13 +2295,13 @@ pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
                 visit_child!(visitor, lemma, Expr);
             }
             if let Maybe::Some(target) = at_target {
-                visitor.visit_ident(target);
+                visit_child!(visitor, target, Ident);
             }
         }
 
         TacticExpr::Auto { with_hints } => {
             for hint in with_hints {
-                visitor.visit_ident(hint);
+                visit_child!(visitor, hint, Ident);
             }
         }
 
@@ -2417,7 +2314,7 @@ pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
         }
 
         TacticExpr::CasesOn(ident) | TacticExpr::InductionOn(ident) => {
-            visitor.visit_ident(ident);
+            visit_child!(visitor, ident, Ident);
         }
 
         TacticExpr::Exact(expr) => {
@@ -2426,7 +2323,7 @@ pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
 
         TacticExpr::Unfold(idents) => {
             for ident in idents {
-                visitor.visit_ident(ident);
+                visit_child!(visitor, ident, Ident);
             }
         }
 
@@ -2453,9 +2350,9 @@ pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
             generic_args,
             args,
         } => {
-            visitor.visit_ident(name);
+            visit_child!(visitor, name, Ident);
             for ty in generic_args {
-                visitor.visit_type(ty);
+                visit_child!(visitor, ty, Type);
             }
             for arg in args {
                 visit_child!(visitor, arg, Expr);
@@ -2463,9 +2360,9 @@ pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
         }
 
         TacticExpr::Let { name, ty, value } => {
-            visitor.visit_ident(name);
+            visit_child!(visitor, name, Ident);
             if let Maybe::Some(t) = ty {
-                visitor.visit_type(t);
+                visit_child!(visitor, t, Type);
             }
             visit_child!(visitor, value.as_ref(), Expr);
         }
@@ -2473,7 +2370,7 @@ pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
         TacticExpr::Match { scrutinee, arms } => {
             visit_child!(visitor, scrutinee.as_ref(), Expr);
             for arm in arms {
-                visitor.visit_pattern(&arm.pattern);
+                visit_child!(visitor, &arm.pattern, Pattern);
                 if let Maybe::Some(g) = &arm.guard {
                     visit_child!(visitor, g.as_ref(), Expr);
                 }
@@ -2497,13 +2394,17 @@ pub fn walk_tactic_expr<V: Visitor>(visitor: &mut V, tactic_expr: &TacticExpr) {
             }
         }
     }
+    Ok(())
 }
 
 /// Walk a proof body.
 ///
 /// Visits all expressions and tactics within a proof.
 /// Walk proof body structures including tactics, have/show steps, and case analysis.
-pub fn walk_proof_body<V: Visitor>(visitor: &mut V, proof_body: &ProofBody) {
+fn proof_body_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    proof_body: &'a ProofBody,
+) -> Result<(), E> {
     match proof_body {
         ProofBody::Term(expr) => {
             visit_child!(visitor, expr, Expr);
@@ -2514,35 +2415,43 @@ pub fn walk_proof_body<V: Visitor>(visitor: &mut V, proof_body: &ProofBody) {
         }
 
         ProofBody::Structured(structure) => {
-            walk_proof_structure(visitor, structure);
+            walk_proof_structure(visitor, structure)?;
         }
 
         ProofBody::ByMethod(method) => {
-            walk_proof_method(visitor, method);
+            walk_proof_method(visitor, method)?;
         }
     }
+    Ok(())
 }
 
 /// Walk a structured proof.
-fn walk_proof_structure<V: Visitor>(visitor: &mut V, structure: &crate::decl::ProofStructure) {
+fn walk_proof_structure<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    structure: &'a crate::decl::ProofStructure,
+) -> Result<(), E> {
     for step in &structure.steps {
-        walk_proof_step(visitor, step);
+        visit_child!(visitor, step, ProofStep);
     }
 
     if let Maybe::Some(conclusion) = &structure.conclusion {
         visit_child!(visitor, conclusion, TacticExpr);
     }
+    Ok(())
 }
 
 /// Walk a proof step.
-fn walk_proof_step<V: Visitor>(visitor: &mut V, step: &crate::decl::ProofStep) {
+fn proof_step_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    step: &'a crate::decl::ProofStep,
+) -> Result<(), E> {
     match &step.kind {
         ProofStepKind::Have {
             name,
             proposition,
             justification,
         } => {
-            visitor.visit_ident(name);
+            visit_child!(visitor, name, Ident);
             visit_child!(visitor, proposition, Expr);
             visit_child!(visitor, justification, TacticExpr);
         }
@@ -2589,7 +2498,7 @@ fn walk_proof_step<V: Visitor>(visitor: &mut V, step: &crate::decl::ProofStep) {
             for case in cases {
                 visit_child!(visitor, &case.pattern, Pattern);
                 for step in &case.proof {
-                    walk_proof_step(visitor, step);
+                    visit_child!(visitor, step, ProofStep);
                 }
             }
         }
@@ -2599,7 +2508,7 @@ fn walk_proof_step<V: Visitor>(visitor: &mut V, step: &crate::decl::ProofStep) {
             steps,
         } => {
             for step in steps {
-                walk_proof_step(visitor, step);
+                visit_child!(visitor, step, ProofStep);
             }
         }
 
@@ -2607,21 +2516,25 @@ fn walk_proof_step<V: Visitor>(visitor: &mut V, step: &crate::decl::ProofStep) {
             visit_child!(visitor, tactic, TacticExpr);
         }
     }
+    Ok(())
 }
 
 /// Walk a proof method.
-fn walk_proof_method<V: Visitor>(visitor: &mut V, method: &crate::decl::ProofMethod) {
+fn walk_proof_method<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    method: &'a crate::decl::ProofMethod,
+) -> Result<(), E> {
     use crate::decl::ProofMethod;
 
     match method {
         ProofMethod::Induction { on, cases } => {
             if let Maybe::Some(ident) = on {
-                visitor.visit_ident(ident);
+                visit_child!(visitor, ident, Ident);
             }
             for case in cases {
                 visit_child!(visitor, &case.pattern, Pattern);
                 for step in &case.proof {
-                    walk_proof_step(visitor, step);
+                    visit_child!(visitor, step, ProofStep);
                 }
             }
         }
@@ -2631,24 +2544,24 @@ fn walk_proof_method<V: Visitor>(visitor: &mut V, method: &crate::decl::ProofMet
             for case in cases {
                 visit_child!(visitor, &case.pattern, Pattern);
                 for step in &case.proof {
-                    walk_proof_step(visitor, step);
+                    visit_child!(visitor, step, ProofStep);
                 }
             }
         }
 
         ProofMethod::Contradiction { assumption, proof } => {
-            visitor.visit_ident(assumption);
+            visit_child!(visitor, assumption, Ident);
             for step in proof {
-                walk_proof_step(visitor, step);
+                visit_child!(visitor, step, ProofStep);
             }
         }
 
         ProofMethod::StrongInduction { on, cases } => {
-            visitor.visit_ident(on);
+            visit_child!(visitor, on, Ident);
             for case in cases {
                 visit_child!(visitor, &case.pattern, Pattern);
                 for step in &case.proof {
-                    walk_proof_step(visitor, step);
+                    visit_child!(visitor, step, ProofStep);
                 }
             }
         }
@@ -2659,23 +2572,27 @@ fn walk_proof_method<V: Visitor>(visitor: &mut V, method: &crate::decl::ProofMet
             cases,
         } => {
             visit_child!(visitor, relation, Expr);
-            visitor.visit_ident(on);
+            visit_child!(visitor, on, Ident);
             for case in cases {
                 visit_child!(visitor, &case.pattern, Pattern);
                 for step in &case.proof {
-                    walk_proof_step(visitor, step);
+                    visit_child!(visitor, step, ProofStep);
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Walk a view declaration.
 ///
 /// Visits view name, parameter/return types, and constructors.
 /// Walk view declarations (alternative pattern interfaces, v2.0+ planned).
-pub fn walk_view<V: Visitor>(visitor: &mut V, view: &crate::decl::ViewDecl) {
-    visitor.visit_ident(&view.name);
+fn view_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    view: &'a crate::decl::ViewDecl,
+) -> Result<(), E> {
+    visit_child!(visitor, &view.name, Ident);
     visit_child!(visitor, &view.param_type, Type);
     visit_child!(visitor, &view.return_type, Type);
 
@@ -2683,22 +2600,27 @@ pub fn walk_view<V: Visitor>(visitor: &mut V, view: &crate::decl::ViewDecl) {
     for constructor in &view.constructors {
         visit_child!(visitor, constructor, ViewConstructor);
     }
+    Ok(())
 }
 
 /// Walk a view constructor.
 ///
 /// Visits constructor name and result type.
 /// Walk view declarations (alternative pattern interfaces, v2.0+ planned).
-pub fn walk_view_constructor<V: Visitor>(
-    visitor: &mut V,
-    constructor: &crate::decl::ViewConstructor,
-) {
-    visitor.visit_ident(&constructor.name);
+fn view_constructor_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    constructor: &'a crate::decl::ViewConstructor,
+) -> Result<(), E> {
+    visit_child!(visitor, &constructor.name, Ident);
     visit_child!(visitor, &constructor.result_type, Type);
+    Ok(())
 }
 
 /// Walk a function parameter.
-pub fn walk_function_param<V: Visitor>(visitor: &mut V, param: &FunctionParam) {
+fn function_param_children<'a, E>(
+    visitor: &mut impl FnMut(WorkItem<'a>) -> Result<(), E>,
+    param: &'a FunctionParam,
+) -> Result<(), E> {
     match &param.kind {
         FunctionParamKind::Regular {
             pattern,
@@ -2723,6 +2645,7 @@ pub fn walk_function_param<V: Visitor>(visitor: &mut V, param: &FunctionParam) {
         | FunctionParamKind::SelfOwn
         | FunctionParamKind::SelfOwnMut => {}
     }
+    Ok(())
 }
 
 // ============================================================================
@@ -2731,38 +2654,58 @@ pub fn walk_function_param<V: Visitor>(visitor: &mut V, param: &FunctionParam) {
 
 /// Traverse an expression iteratively (stack-safe).
 ///
-/// This is a convenience function that wraps any visitor in [`IterativeVisitor`]
+/// This is a convenience function that wraps callbacks in [`IterativeVisitor`]
 /// and performs stack-safe traversal.
 ///
 /// # Example
 ///
-/// ```ignore
-/// let mut counter = ExprCounter::new();
-/// traverse_expr_iteratively(&mut counter, &very_deep_ast);
 /// ```
-pub fn traverse_expr_iteratively<V: Visitor>(visitor: V, expr: &Expr) -> V {
+/// use verum_ast::{Expr, Literal, Span};
+/// use verum_ast::visitor::{IterativeCallbacks, traverse_expr_iteratively};
+///
+/// struct Literals(usize);
+/// impl IterativeCallbacks for Literals {
+///     fn enter_literal(&mut self, _: &Literal) { self.0 += 1; }
+/// }
+/// let root = Expr::literal(Literal::int(42, Span::dummy()));
+/// assert_eq!(traverse_expr_iteratively(Literals(0), &root)?.0, 1);
+/// # Ok::<(), verum_ast::visitor::VisitLimit>(())
+/// ```
+pub fn traverse_expr_iteratively<V: IterativeCallbacks>(
+    visitor: V,
+    expr: &Expr,
+) -> Result<V, VisitLimit> {
     let mut iter = IterativeVisitor::new(visitor);
-    iter.traverse_expr(expr);
-    iter.into_inner()
+    iter.traverse_expr(expr)?;
+    Ok(iter.into_inner())
 }
 
 /// Traverse a statement iteratively (stack-safe).
-pub fn traverse_stmt_iteratively<V: Visitor>(visitor: V, stmt: &Stmt) -> V {
+pub fn traverse_stmt_iteratively<V: IterativeCallbacks>(
+    visitor: V,
+    stmt: &Stmt,
+) -> Result<V, VisitLimit> {
     let mut iter = IterativeVisitor::new(visitor);
-    iter.traverse_stmt(stmt);
-    iter.into_inner()
+    iter.traverse_stmt(stmt)?;
+    Ok(iter.into_inner())
 }
 
 /// Traverse a block iteratively (stack-safe).
-pub fn traverse_block_iteratively<V: Visitor>(visitor: V, block: &Block) -> V {
+pub fn traverse_block_iteratively<V: IterativeCallbacks>(
+    visitor: V,
+    block: &Block,
+) -> Result<V, VisitLimit> {
     let mut iter = IterativeVisitor::new(visitor);
-    iter.traverse_block(block);
-    iter.into_inner()
+    iter.traverse_block(block)?;
+    Ok(iter.into_inner())
 }
 
 /// Traverse an item iteratively (stack-safe).
-pub fn traverse_item_iteratively<V: Visitor>(visitor: V, item: &Item) -> V {
+pub fn traverse_item_iteratively<V: IterativeCallbacks>(
+    visitor: V,
+    item: &Item,
+) -> Result<V, VisitLimit> {
     let mut iter = IterativeVisitor::new(visitor);
-    iter.traverse_item(item);
-    iter.into_inner()
+    iter.traverse_item(item)?;
+    Ok(iter.into_inner())
 }

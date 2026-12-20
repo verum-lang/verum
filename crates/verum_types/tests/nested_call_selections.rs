@@ -1,22 +1,25 @@
 //! Checked selections must reach the same nested bodies that were admitted.
-use verum_ast::{Expr, ExprKind, Module, Span, Visitor, expr::ResolvedCallTarget};
+use verum_ast::visitor::{IterativeCallbacks, VisitControl};
+use verum_ast::{Expr, ExprKind, Module, Span, expr::ResolvedCallTarget};
 use verum_common::{List, Map, Maybe, Text};
 use verum_fast_parser::Parser;
 use verum_types::TypeChecker;
 
 #[derive(Default)]
 struct Calls(List<(Span, Maybe<ResolvedCallTarget>)>);
-impl Visitor for Calls {
-    fn visit_expr(&mut self, expr: &Expr) {
+impl IterativeCallbacks for Calls {
+    fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
         if matches!(expr.kind, ExprKind::MethodCall { .. } | ExprKind::Path(_)) {
             self.0.push((expr.span, expr.resolved_call_target.clone()));
         }
+        VisitControl::Descend
     }
 }
 fn selections(module: &Module) -> Calls {
     let mut calls = Calls::default();
     for item in &module.items {
-        calls = verum_ast::visitor::traverse_item_iteratively(calls, item);
+        calls = verum_ast::visitor::traverse_item_iteratively(calls, item)
+            .expect("complete traversal of the fixture item");
     }
     calls
 }
@@ -205,13 +208,14 @@ fn nested_default_does_not_authorize_invalid_copy() {
 fn a_checked_factory_binding_retains_only_its_closed_nominal_arguments() {
     #[derive(Default)]
     struct Bindings(Map<Text, Maybe<Text>>);
-    impl Visitor for Bindings {
-        fn visit_stmt(&mut self, statement: &verum_ast::Stmt) {
+    impl IterativeCallbacks for Bindings {
+        fn enter_stmt(&mut self, statement: &verum_ast::Stmt) -> VisitControl {
             if let verum_ast::StmtKind::Let { pattern, ty, .. } = &statement.kind
                 && let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind
             {
                 self.0.insert(name.name.clone(), ty.as_ref().map(verum_ast::pretty::format_type));
             }
+            VisitControl::Descend
         }
     }
     let source = r#"
@@ -235,7 +239,8 @@ fn a_checked_factory_binding_retains_only_its_closed_nominal_arguments() {
     for module in [direct, transferred] {
         let mut bindings = Bindings::default();
         for item in &module.items {
-            bindings = verum_ast::visitor::traverse_item_iteratively(bindings, item);
+            bindings = verum_ast::visitor::traverse_item_iteratively(bindings, item)
+                .expect("complete traversal of the fixture item");
         }
         assert_eq!(bindings.0.get(&Text::from("inferred")).and_then(Option::as_deref), Some("fixture.records.Batch<Int>"));
         assert_eq!(bindings.0.get(&Text::from("open")), Some(&None));

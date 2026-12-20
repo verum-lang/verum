@@ -44,7 +44,7 @@ The `verum_ast` crate provides the core AST data structures used throughout the 
 │                          SUPPORT MODULES                                │
 ├─────────────────┬──────────────────┬───────────────────┬────────────────┤
 │ visitor.rs      │ pattern.rs       │ stmt.rs           │ pretty.rs      │
-│ 2379 lines      │ 368 lines        │ 236 lines         │ 3899 lines     │
+│ 2711 lines      │ 368 lines        │ 236 lines         │ 3899 lines     │
 │                 │                  │                   │                │
 │ - Visitor trait │ - Pattern        │ - Stmt/StmtKind   │ - PrettyPrint  │
 │ - IterativeVis. │ - PatternKind    │ - Let/Block       │ - Formatting   │
@@ -70,7 +70,7 @@ The `verum_ast` crate provides the core AST data structures used throughout the 
 |--------|-------|----------------|
 | `pretty.rs` | 3899 | Pretty printing for all AST nodes |
 | `decl.rs` | 2573 | Declarations (functions, types, protocols, FFI) |
-| `visitor.rs` | 2379 | Recursive and iterative AST traversal |
+| `visitor.rs` | 2711 | Recursive and iterative AST traversal |
 | `expr.rs` | 2071 | Expressions with capability tracking |
 | `attr/conversion.rs` | 1057 | Attribute parsing and conversion |
 | `ty.rs` | 944 | Type system nodes |
@@ -244,21 +244,33 @@ impl Visitor for MyVisitor {
 
 ### Iterative Traversal
 
-For deep ASTs that could overflow the stack:
+The iterative driver visits siblings in the same order as the recursive
+visitor. Each `IterativeCallbacks` method returns `VisitControl::Descend`
+or `VisitControl::Prune` for a node with children. Use the recursive visitor
+when a callback needs child results before it returns.
 
 ```rust
-use verum_ast::{IterativeVisitor, traverse_expr_iteratively};
+use verum_ast::visitor::{IterativeCallbacks, IterativeVisitor, VisitControl};
 
-let counter = CountingVisitor::new();
-let mut iter_visitor = IterativeVisitor::new(counter);
-iter_visitor.traverse_expr(&deep_expr);
-let result = iter_visitor.into_inner();
+struct Counter(usize);
+impl IterativeCallbacks for Counter {
+    fn enter_expr(&mut self, _expr: &verum_ast::Expr) -> VisitControl {
+        self.0 += 1;
+        VisitControl::Descend
+    }
+}
 
-// Or use the convenience function
-traverse_expr_iteratively(&expr, |e| {
-    // Process expression
-});
+let mut visitor = IterativeVisitor::with_node_limit(Counter(0), 100_000);
+visitor.traverse_expr(&deep_expr)?;
+let result = visitor.into_inner();
 ```
+
+`IterativeVisitor::new` and the `traverse_*_iteratively` helpers use the AST
+budget from `source_definition::Limits::default().nodes` (1,048,576 nodes).
+Each walk counts the root, leaf callbacks and pending nodes. Exceeding the
+limit immediately returns `Err(VisitLimit)` and discards the queue. Only
+`Ok` indicates a complete walk. The visitor retains any partial observations.
+The walk borrows the tree. It does not change how the owner drops it.
 
 ## Attribute System
 
@@ -353,7 +365,7 @@ Comprehensive test suite with **315+ tests** across 24 test files:
 | **Expression tests** | 31 | All expression kinds, operators |
 | **Type tests** | 59 | Type kinds, refinements, references |
 | **Pattern tests** | 17 | All pattern kinds, nesting |
-| **Visitor tests** | 16 | Recursive and iterative traversal |
+| **Visitor tests** | 22 | Recursive and iterative traversal |
 | **Declaration tests** | 29 | Functions, types, protocols |
 | **Serialization tests** | 23 | JSON round-trip stability |
 | **Doc tests** | 19 | Documentation examples |
