@@ -1,8 +1,12 @@
+#[cfg(feature = "codegen")]
 use std::sync::Arc;
-use verum_ast::cfg::{CfgEvaluator, TargetConfig};
+use verum_ast::cfg::CfgEvaluator;
+#[cfg(feature = "codegen")]
+use verum_ast::cfg::TargetConfig;
 use verum_ast::decl::{ImplItemKind, ImplKind, ProtocolItemKind};
 use verum_ast::{FunctionParamKind, GenericArg, ItemKind, TypeDeclBody, TypeKind};
 use verum_fast_parser::Parser;
+#[cfg(feature = "codegen")]
 use verum_vbc::{
     codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen},
     interpreter::Interpreter,
@@ -79,6 +83,7 @@ fn all_platform_wait_methods_match_the_real_io_engine_timeout_type() {
     }
 }
 
+#[cfg(feature = "codegen")]
 fn engine_duration_provider() -> verum_ast::Module {
     let mut provider = parse("core/sys/io_engine.vr");
     // A source API unit: preserve the actual constructor and conversion bodies,
@@ -94,6 +99,7 @@ fn engine_duration_provider() -> verum_ast::Module {
     provider
 }
 
+#[cfg(feature = "codegen")]
 fn duration_image(provider: &verum_ast::Module, config: CodegenConfig) -> verum_vbc::VbcModule {
     let client=Parser::new("module duration_probe; mount core.sys.io_engine.EngineDuration; fn run() -> UInt64 { let a=EngineDuration.from_millis(7_u64); let b=EngineDuration.from_nanos(1000000_u64); a.as_nanos()+b.as_millis() }").parse_module().unwrap();
     let mut generator = VbcCodegen::with_config(config);
@@ -106,6 +112,7 @@ fn duration_image(provider: &verum_ast::Module, config: CodegenConfig) -> verum_
     generator.finalize_module_from_state().unwrap()
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn unchecked_duration_methods_cannot_be_serialized() {
     let module = duration_image(
@@ -120,6 +127,7 @@ fn unchecked_duration_methods_cannot_be_serialized() {
     );
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn actual_engine_duration_construction_and_conversion_execute() {
     let config = CodegenConfig::new("main").with_validation();
@@ -157,6 +165,7 @@ fn actual_engine_duration_construction_and_conversion_execute() {
     }
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn synthetic_exit_codes_round_trip_through_the_target_status_representation() {
     let mut process = parse("core/io/process.vr");
@@ -250,6 +259,7 @@ fn actual_watcher_source_selects_exactly_one_available_backend() {
     }
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn windows_watch_handle_belongs_to_its_defining_module() {
     use verum_vbc::types::TypeRef;

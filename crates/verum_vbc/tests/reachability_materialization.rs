@@ -78,6 +78,7 @@ fn a_declared_record_return_does_not_require_local_construction() {
     assert!(reachability::analyze(&module).unwrap().reachable_ids.contains(&2));
 }
 
+#[cfg(feature = "codegen")]
 fn named_call(qualifier: &str, arity: u8, prefix: Option<Instruction>) -> VbcModule {
     use verum_fast_parser::Parser;
     use verum_vbc::codegen::VbcCodegen;
@@ -111,6 +112,7 @@ fn named_call(qualifier: &str, arity: u8, prefix: Option<Instruction>) -> VbcMod
     image
 }
 
+#[cfg(feature = "codegen")]
 fn assert_named_call(image: &VbcModule, exact: bool) {
     let caller = image.find_function_by_name("invoke").unwrap();
     let first = image.find_function_by_name("First.tick").unwrap();
@@ -130,6 +132,7 @@ fn assert_named_call(image: &VbcModule, exact: bool) {
     assert_eq!(result.called_method_names.contains("tick"), !exact);
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn an_exact_instance_without_sidecars_follows_the_same_body_as_native_lowering() {
     for previous in [None, Some(Instruction::Nop)] {
@@ -139,6 +142,7 @@ fn an_exact_instance_without_sidecars_follows_the_same_body_as_native_lowering()
     }
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn a_bare_dynamic_or_incomplete_selector_remains_conservative() {
     for (selector, count) in [
@@ -155,6 +159,7 @@ fn a_bare_dynamic_or_incomplete_selector_remains_conservative() {
     assert_named_call(&image, false);
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn unresolved_receiver_evidence_cannot_be_bypassed_by_a_qualified_selector() {
     let witness = Instruction::BindMethodReceiver {
@@ -266,6 +271,7 @@ fn virtual_call_follows_the_selected_slot_even_for_unconstructed_receivers() {
 
 // T5381: two implementation modules may extend the same scalar. Neither
 // declaration is a reason to instantiate the same method on a different type.
+#[cfg(feature = "codegen")]
 fn scalar_extensions() -> VbcModule {
     use verum_fast_parser::Parser;
     use verum_vbc::codegen::VbcCodegen;
@@ -309,6 +315,7 @@ fn scalar_extensions() -> VbcModule {
     image
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn ambiguous_scalar_dispatch_retains_both_declarations_and_only_live_specializations() {
     use verum_vbc::module::Constant;
@@ -348,6 +355,7 @@ fn ambiguous_scalar_dispatch_retains_both_declarations_and_only_live_specializat
     }
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn ambiguous_scalar_dispatch_with_unresolved_evidence_stays_conservative() {
     let mut image = scalar_extensions();
@@ -382,6 +390,7 @@ fn ambiguous_scalar_dispatch_with_unresolved_evidence_stays_conservative() {
     }
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn a_witnessed_generic_method_retains_its_declaration_before_specialization() {
     use verum_fast_parser::Parser;
@@ -586,6 +595,7 @@ fn t5582_escape_analyzer_analyze_module_matches_analyze_and_scopes_to_reachable(
     );
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn t5635_dyn_protocol_callm_narrows_to_declared_protocol_implementors_only() {
     use verum_fast_parser::Parser;

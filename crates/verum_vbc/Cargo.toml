@@ -180,6 +180,81 @@ required-features = ["codegen"]
 name = "global_type_table_consistency_tests"
 required-features = ["codegen"]
 
+# These tests all compile source directly or through a shared fixture.
+# CI runs them in vbc-guardrails (--features codegen,ffi --tests).
+# Mixed suites keep their bytecode-only tests available without codegen.
+[[test]]
+name = "a_pointer_to_a_field_is_not_a_record_read"
+required-features = ["codegen"]
+
+[[test]]
+name = "associated_call_parameters"
+required-features = ["codegen"]
+
+[[test]]
+name = "bare_impl_value_roles"
+required-features = ["codegen"]
+
+[[test]]
+name = "blocking_pool_contract"
+required-features = ["codegen"]
+
+[[test]]
+name = "borrowed_temporary_callable"
+required-features = ["codegen"]
+
+[[test]]
+name = "borrowed_variant_operands"
+required-features = ["codegen"]
+
+[[test]]
+name = "buffered_write_recovery"
+required-features = ["codegen"]
+
+[[test]]
+name = "chain_reader"
+required-features = ["codegen"]
+
+[[test]]
+name = "constructor_value_witness"
+required-features = ["codegen"]
+
+[[test]]
+name = "darwin_pthread"
+required-features = ["codegen"]
+
+[[test]]
+name = "darwin_tls_id"
+required-features = ["codegen"]
+
+[[test]]
+name = "dynamic_callable_argument"
+required-features = ["codegen"]
+
+[[test]]
+name = "float32_cast_precision"
+required-features = ["codegen"]
+
+[[test]]
+name = "foreign_record_inputs"
+required-features = ["codegen"]
+
+[[test]]
+name = "match_dispatch_totality"
+required-features = ["codegen"]
+
+[[test]]
+name = "recovery_intrinsic_refusal"
+required-features = ["codegen"]
+
+[[test]]
+name = "stdlib_operator_defaults"
+required-features = ["codegen"]
+
+[[test]]
+name = "worker_callable_transfer"
+required-features = ["codegen"]
+
 [[bench]]
 name = "bootstrap_exports"
 harness = false

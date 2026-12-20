@@ -1,17 +1,24 @@
 //! The record telescope survives archives; a template is not an executable type.
+#[cfg(feature = "codegen")]
 use verum_fast_parser::Parser;
 use verum_vbc::{
-    Instruction, Reg, TypeRef, VbcModule,
+    Instruction, Reg, TypeRef,
     bytecode::{decode_instructions, encode_instruction},
     bytecode_remap::{IdRemap, rewrite_type_ref_ids},
+    types::TypeId,
+};
+#[cfg(feature = "codegen")]
+use verum_vbc::{
+    VbcModule,
     codegen::{CodegenConfig, VbcCodegen},
     deserialize::deserialize_module,
     module::{FunctionDescriptor, ParamDescriptor},
     serialize::serialize_module,
-    types::{TypeId, TypeParamDescriptor, TypeParamId},
+    types::{TypeParamDescriptor, TypeParamId},
     validate::validate_module,
 };
 
+#[cfg(feature = "codegen")]
 fn declaration() -> VbcModule {
     let ast =
         Parser::new("module telescope; public type Envelope is { carrier: Type, value: carrier };")
@@ -22,6 +29,7 @@ fn declaration() -> VbcModule {
         .unwrap()
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn source_record_fields_keep_their_owner_through_the_archive() {
     let original = declaration();
@@ -81,6 +89,7 @@ fn instruction_codec_and_remapping_preserve_the_exact_slot() {
     );
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn a_free_projection_cannot_be_published_as_a_function_result() {
     let mut module = declaration();
@@ -102,6 +111,7 @@ fn a_free_projection_cannot_be_published_as_a_function_result() {
     );
 }
 
+#[cfg(feature = "codegen")]
 fn generic_function(module: &mut VbcModule) -> FunctionDescriptor {
     let mut function = FunctionDescriptor::new(module.intern_string("generic_identity"));
     function.register_count = 1;
@@ -128,6 +138,7 @@ fn generic_function(module: &mut VbcModule) -> FunctionDescriptor {
     function
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn free_record_projections_cannot_escape_through_function_metadata() {
     for position in ["semantic_return", "semantic_parameter", "default", "bound", "yield"] {
@@ -159,6 +170,7 @@ fn free_record_projections_cannot_escape_through_function_metadata() {
     }
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn ordinary_generic_defaults_and_callable_bounds_survive_validation() {
     let mut module = declaration();
@@ -178,6 +190,7 @@ fn ordinary_generic_defaults_and_callable_bounds_survive_validation() {
         if params == &[TypeRef::Generic(TypeParamId(0))] && **return_type == TypeRef::Generic(TypeParamId(0))));
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn record_fields_do_not_escape_to_the_following_declaration() {
     let ast = Parser::new("module telescope; type Envelope is { carrier: Type, value: carrier }; type Leak is { value: carrier };")
@@ -189,6 +202,7 @@ fn record_fields_do_not_escape_to_the_following_declaration() {
     assert!(error.contains("carrier"), "{error}");
 }
 
+#[cfg(feature = "codegen")]
 #[test]
 fn a_forward_field_is_not_a_binder() {
     let ast = Parser::new("type Envelope is { value: carrier, carrier: Type };")
