@@ -359,20 +359,14 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     /// A checked project supplies its source declaration.
-    /// Scripts use their generated wrapper. Other standalone modules use
-    /// ordinary VBC application entry discovery.
+    /// Scripts and standalone modules share `VbcModule::entry_main_for`
+    /// so Tier 0 (interpreter) and Tier 1 (AOT) always agree on the
+    /// exact entry point (including `__verum_script_main`).
     pub(super) fn find_main_function_id(
         &self,
         vbc_module: &VbcModule,
         entry_name: Option<&str>,
     ) -> Result<VbcFunctionId> {
-        if entry_name.is_none() {
-            for (idx, function) in vbc_module.functions.iter().enumerate() {
-                if vbc_module.get_string(function.name) == Some("__verum_script_main") {
-                    return Ok(VbcFunctionId(idx as u32));
-                }
-            }
-        }
         match vbc_module.entry_main_for(entry_name) {
             verum_vbc::module::EntryMain::Unique { index } => {
                 Ok(VbcFunctionId(index as u32))

@@ -982,7 +982,10 @@ impl VbcModule {
     /// An explicit source entry can also be a named test runner. Only
     /// implicit discovery requires the conventional main spelling. Both
     /// paths require the application ABI and reject duplicate candidates.
+    /// Script modules synthesize `__verum_script_main`; both Tier 0 and
+    /// Tier 1 select it by this single rule.
     pub fn entry_main_for(&self, expected: Option<&str>) -> EntryMain {
+        let mut script_all: Vec<usize> = Vec::new();
         let mut bare: Option<usize> = None;
         let mut bare_all: Vec<usize> = Vec::new();
         let mut qualified: Vec<(usize, String)> = Vec::new();
@@ -1007,7 +1010,11 @@ impl VbcModule {
             if !self.accepts_program_arguments(func) {
                 continue;
             }
-            if name == "main" {
+            if expected.is_none()
+                && (name == "__verum_script_main" || name.ends_with(".__verum_script_main"))
+            {
+                script_all.push(idx);
+            } else if name == "main" {
                 // COUNT them. Overwriting kept the LAST bare `main` and
                 // returned Unique, so a project whose files each declare
                 // one ran an arbitrary neighbour's — silently, while the
@@ -1026,6 +1033,22 @@ impl VbcModule {
             } else if expected.is_some() || name.ends_with(".main") {
                 qualified.push((idx, name.to_string()));
             }
+        }
+        if script_all.len() > 1 {
+            return EntryMain::Ambiguous {
+                candidates: script_all
+                    .iter()
+                    .map(|idx| {
+                        let name = self
+                            .get_string(self.functions[*idx].name)
+                            .unwrap_or("__verum_script_main");
+                        format!("{name} (function #{idx})")
+                    })
+                    .collect(),
+            };
+        }
+        if let Some(&idx) = script_all.first() {
+            return EntryMain::Unique { index: idx };
         }
         if bare_all.len() > 1 {
             return EntryMain::Ambiguous {

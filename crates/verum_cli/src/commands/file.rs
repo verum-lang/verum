@@ -105,13 +105,50 @@ pub fn build(
         ..Default::default()
     };
 
+    // If the single file is script-shaped (`#!` or `// /// script`), validate
+    // frontmatter version constraints, resolve declared dependencies, and
+    // bake the resolved permission policy into the native executable — exact
+    // parity with `verum run --aot` and Tier 0.
+    let mut script_cog_resolver: Option<verum_modules::cog_resolver::CogResolver> = None;
+    let mut aot_permission_policy = None;
+    let mut _source_snapshots = Vec::new();
+    if is_script_shaped(&input) {
+        use crate::script::context::{ScriptContext, ScriptContextOptions};
+        let ctx = ScriptContext::from_path(
+            &input,
+            &ScriptContextOptions {
+                flags: crate::script::permission_flags::PermissionFlags::default(),
+                compiler_version: env!("CARGO_PKG_VERSION").to_string(),
+                extra_cache_flags: Vec::new(),
+            },
+        )
+        .map_err(|e| CliError::Custom(format!("script context: {e}")))?;
+        if let Some(fm) = ctx.frontmatter.as_ref() {
+            check_frontmatter_version(fm)?;
+            if !fm.dependencies.is_empty() {
+                let resolved = resolve_script_dependencies(fm, &input)?;
+                persist_script_lockfile(&ctx, &input, &resolved.locked)?;
+                script_cog_resolver = Some(resolved.resolver);
+                _source_snapshots = resolved.sources;
+            }
+        }
+        aot_permission_policy = build_aot_permission_policy(&ctx);
+    }
+
     let mut session = Session::new(options);
+    if let Some(policy) = aot_permission_policy {
+        session.set_aot_permission_policy(policy);
+    }
+    if let Some(resolver) = script_cog_resolver {
+        session.set_cog_resolver(resolver);
+    }
     let mut pipeline = CompilationPipeline::new(&mut session);
 
     // Build native executable instead of interpreting
     let executable_path = pipeline
         .run_native_compilation()
         .map_err(|e| CliError::CompilationFailed(e.to_string()))?;
+    drop(_source_snapshots);
 
     let opt_tag = if opt_level >= 2 {
         "optimized"
@@ -338,59 +375,81 @@ pub fn run_with_observation(
             // policy is also handed to the LLVM lowerer here so every
             // `PermissionAssert` site in the binary enforces the
             // same `(scope, target)` grants the interpreter would.
-            // Script-shaped AOT path: validate frontmatter, then
-            // try the persistent native-binary cache. On hit, exec
-            // the cached binary directly — sub-millisecond cold
-            // start. On miss, run the LLVM pipeline below and
-            // store the result.
-            let (aot_permission_policy, aot_cache_key) = {
+            // Script-shaped AOT path: validate frontmatter, check the
+            // persistent native-binary cache (including transitive mounted
+            // dependencies) BEFORE any network dependency resolution, and
+            // on cache hit `exec()` directly into the cached binary.
+            let canonical = input.canonicalize().or_else(|_| std::path::absolute(&input))?;
+            let manifest = CompilationPipeline::source_project_manifest(&canonical);
+            let mut aot_flags = aot_cache_flag_inputs(verify_mode, 2, &language_features);
+            aot_flags.push(format!(
+                "file-entry={}",
+                hex::encode(canonical.as_os_str().as_encoded_bytes())
+            ));
+            if let Some(path) = &manifest {
+                aot_flags.push(format!(
+                    "project-manifest={}:{}",
+                    hex::encode(path.as_os_str().as_encoded_bytes()),
+                    crate::script::cache::dep_hash(&std::fs::read(path)?),
+                ));
+            }
+            aot_flags.push(format!(
+                "stdlib={}",
+                verum_compiler::embedded_stdlib_vbc::resolved_stdlib_identity()
+            ));
+
+            let script_ctx = {
                 use crate::script::context::{ScriptContext, ScriptContextOptions};
-                let ctx = ScriptContext::from_path(
+                ScriptContext::from_path(
                     &input,
                     &ScriptContextOptions {
                         flags: permission_flags.clone(),
                         compiler_version: env!("CARGO_PKG_VERSION").to_string(),
-                        extra_cache_flags: {
-                            let mut f = aot_cache_flag_inputs();
-                            // T0523: same stdlib-identity contributor as the
-                            // interpreted script cache.
-                            f.push(format!(
-                                "stdlib={}",
-                                verum_compiler::embedded_stdlib_vbc::resolved_stdlib_identity()
-                            ));
-                            f
-                        },
+                        extra_cache_flags: aot_flags,
                     },
                 )
-                .map_err(|e| CliError::Custom(format!("script context: {e}")))?;
-                if let Some(fm) = ctx.frontmatter.as_ref() {
-                    check_frontmatter_version(fm)?;
-                    if !fm.dependencies.is_empty() {
-                        ui::warn(
-                            "script frontmatter declares dependencies — \
-                                 registry resolution lands separately; for \
-                                 now they are ignored",
-                        );
-                    }
-                }
-                let aot_permission_policy = build_aot_permission_policy(&ctx);
-                if aot_permission_policy.is_some() {
-                    ui::status(
-                        "Permissions",
-                        &format!("{} grants baked into AOT binary", ctx.permissions.len()),
-                    );
-                }
-                let cache_key = if is_script_shaped(&input) {
-                    if let Some(cached) = lookup_aot_binary(ctx.cache_key) {
-                        ui::status("Running", &format!("`{}` (cached AOT)", cached.display()));
-                        return exec_native_binary(&cached, &args);
-                    }
-                    Some(ctx.cache_key)
-                } else {
-                    None
-                };
-                (aot_permission_policy, cache_key)
+                .map_err(|e| CliError::Custom(format!("script context: {e}")))?
             };
+            if let Some(fm) = script_ctx.frontmatter.as_ref() {
+                check_frontmatter_version(fm)?;
+            }
+            let aot_permission_policy = build_aot_permission_policy(&script_ctx);
+            if aot_permission_policy.is_some() {
+                ui::status(
+                    "Permissions",
+                    &format!(
+                        "{} grants baked into AOT binary",
+                        script_ctx.permissions.len()
+                    ),
+                );
+            }
+            let is_temp_script = is_ephemeral_temp_script(&input);
+            let aot_cache_key = if is_script_shaped(&input) && !is_temp_script {
+                if let Some(cached) =
+                    lookup_aot_binary(script_ctx.cache_key, script_ctx.source.len() as u64)
+                {
+                    if ui::is_verbose() {
+                        ui::status("Running", &format!("`{}` (cached AOT)", cached.display()));
+                    }
+                    return exec_native_binary(&cached, &args, true);
+                }
+                Some(script_ctx.cache_key)
+            } else {
+                None
+            };
+
+            let mut script_cog_resolver: Option<verum_modules::cog_resolver::CogResolver> = None;
+            let mut _source_snapshots = Vec::new();
+            if let Some(fm) = script_ctx.frontmatter.as_ref()
+                && !fm.dependencies.is_empty()
+            {
+                let resolved = resolve_script_dependencies(fm, &input)?;
+                if !is_temp_script {
+                    persist_script_lockfile(&script_ctx, &input, &resolved.locked)?;
+                }
+                script_cog_resolver = Some(resolved.resolver);
+                _source_snapshots = resolved.sources;
+            }
 
             let options = CompilerOptions {
                 input: input.clone(),
@@ -403,6 +462,9 @@ pub fn run_with_observation(
             if let Some(policy) = aot_permission_policy {
                 session.set_aot_permission_policy(policy);
             }
+            if let Some(resolver) = script_cog_resolver {
+                session.set_cog_resolver(resolver);
+            }
             let mut pipeline = CompilationPipeline::new(&mut session);
 
             match pipeline.run_native_compilation() {
@@ -411,39 +473,30 @@ pub fn run_with_observation(
                         print_phase_timings(&session);
                     }
 
-                    // Persist the freshly-compiled AOT binary in the
-                    // script cache so subsequent runs of the same
-                    // source skip the LLVM pipeline entirely.
-                    // Best-effort — write failures don't fail the run.
+                    // Persist the freshly-compiled AOT binary + transitive
+                    // mount dependencies in the script cache so subsequent
+                    // runs skip LLVM while still invalidating on sibling edits.
                     if let Some(key) = aot_cache_key {
-                        if let Err(e) = store_aot_binary(key, &executable) {
+                        let deps = script_cache_deps(&session, &script_ctx.source_path);
+                        if let Err(e) = store_aot_binary(
+                            key,
+                            &executable,
+                            script_ctx.source.len() as u64,
+                            &deps,
+                        ) {
                             ui::warn(&format!("AOT cache store failed: {e}"));
                         }
                     }
+                    drop(_source_snapshots);
 
-                    ui::status("Running", &format!("`{}`", executable.display()));
-
-                    // Execute the native binary
-                    let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                    let status = std::process::Command::new(&executable)
-                        .args(&args_str)
-                        .status()
-                        .map_err(|e| {
-                            CliError::RuntimeError(format!("Failed to run executable: {}", e))
-                        })?;
-
-                    if !status.success() {
-                        // Propagate the child program's exit code so this
-                        // wrapper is transparent to callers (test runners,
-                        // shells using $?). Treating any non-zero as a
-                        // wrapper error masked the user's exit value with
-                        // a constant 1, which broke vtest's @expected-exit
-                        // contract.
-                        let exit_code = status.code().unwrap_or(-1);
-                        std::process::exit(exit_code);
+                    if !is_script_shaped(&input) || ui::is_verbose() {
+                        ui::status("Running", &format!("`{}`", executable.display()));
                     }
+
+                    exec_native_binary(&executable, &args, !is_temp_script)?;
                 }
                 Err(aot_err) => {
+                    drop(_source_snapshots);
                     // Tier 1 is an explicit execution request. Reporting an
                     // interpreter success here would conceal a broken native
                     // build and execute the program under a different tier.
@@ -1726,30 +1779,60 @@ fn iterate_grants<'a>(
     .flat_map(move |k| set.grants_of(k))
 }
 
+const AOT_CACHE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct AotCacheMeta {
+    schema_version: u32,
+    source_len: u64,
+    #[serde(default)]
+    deps: Vec<crate::script::cache::CacheDep>,
+}
+
+fn is_ephemeral_temp_script(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    (name.starts_with("verum-eval-") || name.starts_with("verum-stdin-"))
+        && path.parent().is_some_and(|p| p == std::env::temp_dir())
+}
+
 /// Cache-key contributors specific to the AOT script-binary cache.
-/// Identical (source, compiler, flags) tuples should produce
-/// byte-identical AOT binaries on the same target — but a
-/// different target triple, opt level, or LTO mode produces a
-/// different binary, so each must contribute to the key.
-fn aot_cache_flag_inputs() -> Vec<String> {
+/// Identical `(source, compiler, flags, features)` tuples produce
+/// equivalent AOT binaries on the same target; any change in verify mode,
+/// optimization level, or `-Z` language features must produce a distinct key.
+fn aot_cache_flag_inputs(
+    verify_mode: VerifyMode,
+    opt_level: u8,
+    language_features: &verum_compiler::language_features::LanguageFeatures,
+) -> Vec<String> {
+    let features_digest = crate::script::cache::dep_hash(
+        format!("{language_features:?}").as_bytes(),
+    );
     vec![
-        format!("aot=1"),
+        "aot=1".to_string(),
         format!("target={}", std::env::consts::ARCH),
         format!("os={}", std::env::consts::OS),
+        format!("verify={verify_mode:?}"),
+        format!("opt={opt_level}"),
+        format!("features={features_digest}"),
     ]
 }
 
 /// Resolve the AOT script-binary cache root: `~/.verum/script-aot-cache/`.
-/// Returns `None` on any I/O glitch — the AOT cache is best-effort.
+/// Cross-platform via `dirs::home_dir()`.
 fn aot_cache_root() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    let home = dirs::home_dir()?;
     Some(home.join(".verum").join("script-aot-cache"))
 }
 
-/// Look up a previously-compiled AOT binary for the given cache key.
-/// Returns `Some(path)` on hit (binary exists at the canonical
-/// location), `None` on miss or any I/O failure.
-fn lookup_aot_binary(key: crate::script::cache::CacheKey) -> Option<std::path::PathBuf> {
+/// Look up a previously-compiled AOT binary for the given cache key, verifying
+/// `source_len` and every recorded transitive mount dependency so edits to
+/// sibling `.vr` modules invalidate the cached binary cleanly.
+fn lookup_aot_binary(
+    key: crate::script::cache::CacheKey,
+    expected_source_len: u64,
+) -> Option<std::path::PathBuf> {
     let root = aot_cache_root()?;
     let entry = root.join(key.to_hex());
     let bin_name = if cfg!(windows) {
@@ -1758,20 +1841,34 @@ fn lookup_aot_binary(key: crate::script::cache::CacheKey) -> Option<std::path::P
         "binary"
     };
     let bin = entry.join(bin_name);
-    if bin.is_file() { Some(bin) } else { None }
+    let meta_path = entry.join("meta.toml");
+    if !bin.is_file() || !meta_path.is_file() {
+        return None;
+    }
+    let meta_text = std::fs::read_to_string(&meta_path).ok()?;
+    let meta: AotCacheMeta = toml::from_str(&meta_text).ok()?;
+    if meta.schema_version != AOT_CACHE_SCHEMA_VERSION || meta.source_len != expected_source_len {
+        return None;
+    }
+    for dep in &meta.deps {
+        let bytes = std::fs::read(&dep.path).ok()?;
+        if bytes.len() as u64 != dep.len || crate::script::cache::dep_hash(&bytes) != dep.hash {
+            return None;
+        }
+    }
+    Some(bin)
 }
 
-/// Persist a freshly-compiled AOT binary into the cache. Atomic at
-/// the rename boundary (write to temp filename, fsync, rename) so a
-/// crash mid-write doesn't leave a corrupt entry visible to the
-/// next lookup. Best-effort — caller must not fail the run on
-/// `Err`.
+/// Persist a freshly-compiled AOT binary and its transitive dependency
+/// metadata into the cache atomically via rename.
 fn store_aot_binary(
     key: crate::script::cache::CacheKey,
     src_binary: &std::path::Path,
+    source_len: u64,
+    deps: &[crate::script::cache::CacheDep],
 ) -> std::io::Result<()> {
     let root = aot_cache_root()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "$HOME unset"))?;
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "home dir unavailable"))?;
     let entry = root.join(key.to_hex());
     std::fs::create_dir_all(&entry)?;
     let bin_name = if cfg!(windows) {
@@ -1792,27 +1889,65 @@ fn store_aot_binary(
         std::fs::set_permissions(&tmp_path, perms)?;
     }
     std::fs::rename(&tmp_path, &final_path)?;
+
+    let meta = AotCacheMeta {
+        schema_version: AOT_CACHE_SCHEMA_VERSION,
+        source_len,
+        deps: deps.to_vec(),
+    };
+    let meta_text = toml::to_string(&meta)
+        .map_err(|e| std::io::Error::other(format!("serialize aot meta: {e}")))?;
+    let meta_final = entry.join("meta.toml");
+    let meta_tmp = entry.join(format!("meta.toml.tmp-{}", std::process::id()));
+    std::fs::write(&meta_tmp, meta_text)?;
+    std::fs::rename(&meta_tmp, &meta_final)?;
     Ok(())
 }
 
-/// Exec a cached AOT binary with the script's args, propagating its
-/// exit code. Mirrors the live-compile path's exec semantics so the
-/// observed behaviour is identical between cache-hit and cache-miss
-/// runs.
-fn exec_native_binary(binary: &std::path::Path, args: &List<Text>) -> Result<(), CliError> {
+/// Exec a native AOT binary with the script's args, propagating its exit
+/// code (and `128 + signal` on Unix signal termination).
+///
+/// When `replace_process` is true on Unix (and no caller-side Drop cleanup
+/// remains), replaces the `verum` process directly via `execve` for zero
+/// wrapper overhead and native signal semantics.
+fn exec_native_binary(
+    binary: &std::path::Path,
+    args: &List<Text>,
+    replace_process: bool,
+) -> Result<(), CliError> {
     let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    #[cfg(unix)]
+    if replace_process {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(binary).args(&args_str).exec();
+        return Err(CliError::RuntimeError(format!(
+            "Failed to exec AOT binary {}: {}",
+            binary.display(),
+            err
+        )));
+    }
+    let _ = replace_process;
     let status = std::process::Command::new(binary)
         .args(&args_str)
         .status()
         .map_err(|e| {
             CliError::RuntimeError(format!(
-                "Failed to run cached AOT binary {}: {}",
+                "Failed to run AOT binary {}: {}",
                 binary.display(),
                 e
             ))
         })?;
     if !status.success() {
-        let exit_code = status.code().unwrap_or(-1);
+        #[cfg(unix)]
+        let exit_code = {
+            use std::os::unix::process::ExitStatusExt;
+            status
+                .code()
+                .or_else(|| status.signal().map(|sig| 128 + sig))
+                .unwrap_or(1)
+        };
+        #[cfg(not(unix))]
+        let exit_code = status.code().unwrap_or(1);
         std::process::exit(exit_code);
     }
     Ok(())

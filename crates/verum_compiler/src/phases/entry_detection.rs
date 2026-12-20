@@ -139,10 +139,11 @@ impl EntryDetectionPhase {
 
         // Script path: the parser synthesises `__verum_script_main`
         // from top-level statements in script-tagged modules. Used
-        // when no application `fn main` resolved above. A `fn main`
-        // in a script module is intentionally ignored here so the
-        // boundary between application and script entry semantics
-        // stays unambiguous.
+        // when no application `fn main` resolved above. If a shebang
+        // script has no top-level statements at all and defines an
+        // explicit `fn main()` (e.g. `#!/usr/bin/env verum\nfn main() {}`),
+        // fall back to that `fn main()` so executable shebang wrappers
+        // around explicit mains work seamlessly in both Tier 0 and Tier 1.
         let script_entry = if main_fn.is_none() {
             modules
                 .iter()
@@ -160,6 +161,24 @@ impl EntryDetectionPhase {
                     }
                 })
                 .next()
+                .or_else(|| {
+                    modules
+                        .iter()
+                        .filter(|m| m.is_script())
+                        .flat_map(|m| &m.items)
+                        .filter_map(|item| {
+                            if let ItemKind::Function(func) = &item.kind {
+                                if func.name.as_str() == "main" {
+                                    Some(func)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                        .next()
+                })
         } else {
             None
         };

@@ -286,3 +286,18 @@ fn set_on_module_idempotent_and_replacing() {
     assert_eq!(after_binary, 1);
     assert_eq!(CogKind::of(&module), CogKind::Binary);
 }
+
+// ----------------------------------------------------------------
+// Scenario 9 (T5658): shebang script with explicit `fn main()` and
+// zero top-level statements still resolves an entry point cleanly.
+// ----------------------------------------------------------------
+#[test]
+fn shebang_script_with_only_fn_main_resolves_entry() {
+    let module = parse_script_and_tag("fn main() { print(\"ok\"); }\n");
+    assert!(module.is_script());
+    let phase = EntryDetectionPhase::new();
+    let cfg = phase
+        .detect_entry_point(&[module])
+        .expect("shebang script with explicit fn main() must resolve entry");
+    assert!(matches!(cfg, MainConfig::Sync));
+}

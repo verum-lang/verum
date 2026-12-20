@@ -1724,11 +1724,50 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
 
         // Finalize the selected process entry and complete lowering diagnostics.
         if let Some(index) = entry_index {
-            let function_id = vbc_module.functions[index].id.0;
+            let entry_desc = &vbc_module.functions[index];
+            let function_id = entry_desc.id.0;
             let entry_function = self.functions.get(&function_id).copied()
                 .or_internal("selected program entry has no native declaration")?;
-            platform.emit_program_entry(
-                &self.module, entry_function, vbc_module.functions[index].arity() == 1,
+            let return_ty = entry_desc
+                .semantic_return
+                .as_ref()
+                .unwrap_or(&entry_desc.return_type);
+            let resolved_ret = verum_vbc::type_layout::numeric_identity_with(
+                return_ty,
+                |id| vbc_module.get_type(id),
+            )
+            .map(TypeRef::Concrete)
+            .unwrap_or_else(|| return_ty.clone());
+            let exit_kind = match resolved_ret {
+                TypeRef::Concrete(TypeId::BOOL) => super::platform_ir::EntryExitKind::Bool,
+                TypeRef::Concrete(
+                    TypeId::INT
+                    | TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64,
+                ) => super::platform_ir::EntryExitKind::Int,
+                TypeRef::Concrete(TypeId::UNIT) => {
+                    // An unannotated script wrapper without semantic_return may still
+                    // return a tail Int if the LLVM function carries a non-void return.
+                    if entry_desc.semantic_return.is_none()
+                        && entry_function.get_type().get_return_type().is_some()
+                    {
+                        super::platform_ir::EntryExitKind::InferFromLlvm
+                    } else {
+                        super::platform_ir::EntryExitKind::Zero
+                    }
+                }
+                _ => super::platform_ir::EntryExitKind::Zero,
+            };
+            platform.emit_program_entry_with_exit_kind(
+                &self.module,
+                entry_function,
+                entry_desc.arity() == 1,
+                exit_kind,
             )?;
         }
         // Architectural-invariant gate: every declaration of an

@@ -2054,14 +2054,31 @@ impl<'ctx> PlatformIR<'ctx> {
         builder.build_unreachable().or_llvm_err()?;
         Ok(())
     }
+}
 
-    /// Emit the program entry point as LLVM IR.
-    /// On macOS: `main(argc, argv)` calls `verum_main()`.
-    /// On Linux: `_start` naked asm extracts argc/argv, calls `verum_main()`.
-    /// On Windows: `mainCRTStartup` calls `verum_main()`.
-    // ========================================================================
-    // Entry point — main() in LLVM IR
-    // ========================================================================
+/// How the native C `main` wrapper translates the selected Verum entry
+/// function's return value into an OS process exit code.
+///
+/// Mirrors Tier 0's `propagate_main_exit_code`: integer returns pass through
+/// as exit codes, boolean returns follow Unix predicate convention (`true` -> 0,
+/// `false` -> 1), and all other types (Unit, Text, Float, objects, references)
+/// exit 0 rather than leaking raw pointer/bit patterns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryExitKind {
+    /// Legacy callers that do not pass VBC semantic return metadata.
+    InferFromLlvm,
+    /// Unit / Text / Float / Object / Pointer — always exit 0.
+    Zero,
+    /// Integer return — truncate/extend to `i32`.
+    Int,
+    /// Boolean return — `true` (non-zero) -> 0, `false` (0) -> 1.
+    Bool,
+}
+
+impl<'ctx> PlatformIR<'ctx> {
+    // =========================================================================
+    // Platform Entry Point Generation
+    // =========================================================================
 
     /// Emit process entry points for the application's selected declaration.
     /// The caller provides the argument convention proven by VBC entry discovery.
@@ -2071,6 +2088,23 @@ impl<'ctx> PlatformIR<'ctx> {
         module: &Module<'ctx>,
         entry_function: FunctionValue<'ctx>,
         takes_argument_list: bool,
+    ) -> super::error::Result<()> {
+        self.emit_program_entry_with_exit_kind(
+            module,
+            entry_function,
+            takes_argument_list,
+            EntryExitKind::InferFromLlvm,
+        )
+    }
+
+    /// Emit process entry points with explicit return-to-exit-code semantics
+    /// matching Tier 0's `propagate_main_exit_code`.
+    pub fn emit_program_entry_with_exit_kind(
+        &self,
+        module: &Module<'ctx>,
+        entry_function: FunctionValue<'ctx>,
+        takes_argument_list: bool,
+        exit_kind: EntryExitKind,
     ) -> super::error::Result<()> {
         let expected = u32::from(takes_argument_list);
         if entry_function.count_params() != expected
@@ -2086,7 +2120,7 @@ impl<'ctx> PlatformIR<'ctx> {
                 "main(List<Text>) requires an argv provider on Windows",
             ));
         }
-        self.emit_main_entry(module, entry_function, takes_argument_list)?;
+        self.emit_main_entry(module, entry_function, takes_argument_list, exit_kind)?;
         if target_is_linux(module) {
             self.emit_linux_entry(module)?;
         }
@@ -2160,6 +2194,7 @@ impl<'ctx> PlatformIR<'ctx> {
         module: &Module<'ctx>,
         entry_function: FunctionValue<'ctx>,
         takes_argument_list: bool,
+        exit_kind: EntryExitKind,
     ) -> super::error::Result<()> {
         // Only emit if main doesn't already exist
         if module
@@ -2233,8 +2268,37 @@ impl<'ctx> PlatformIR<'ctx> {
         if let Some(cleanup_fn) = module.get_function("verum_runtime_cleanup") {
             builder.build_call(cleanup_fn, &[], "").or_llvm_err()?;
         }
-        let ret_val = match result {
-            BasicValueEnum::IntValue(i) => {
+        let ret_val = match (exit_kind, result) {
+            (EntryExitKind::Zero, _) => i32_type.const_zero(),
+            (EntryExitKind::Bool, BasicValueEnum::IntValue(i)) => {
+                let zero = i.get_type().const_zero();
+                let is_true = builder
+                    .build_int_compare(IntPredicate::NE, i, zero, "entry_bool")
+                    .or_llvm_err()?;
+                builder
+                    .build_select(
+                        is_true,
+                        i32_type.const_zero(),
+                        i32_type.const_int(1, false),
+                        "bool_exit",
+                    )
+                    .or_llvm_err()?
+                    .into_int_value()
+            }
+            (EntryExitKind::InferFromLlvm, BasicValueEnum::IntValue(i))
+                if i.get_type().get_bit_width() == 1 =>
+            {
+                builder
+                    .build_select(
+                        i,
+                        i32_type.const_zero(),
+                        i32_type.const_int(1, false),
+                        "bool_exit",
+                    )
+                    .or_llvm_err()?
+                    .into_int_value()
+            }
+            (EntryExitKind::Int | EntryExitKind::InferFromLlvm, BasicValueEnum::IntValue(i)) => {
                 if i.get_type().get_bit_width() > 32 {
                     builder
                         .build_int_truncate(i, i32_type, "ret32")
