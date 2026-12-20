@@ -153,6 +153,14 @@ fn field_borrow_survives_only_along_paths_that_keep_its_register_or_a_copy() {
         operands: vec![4, 0, 0],
     };
     for replacement in [
+        I::LoadFalse { dst: Reg(4) },
+        I::LoadTrue { dst: Reg(4) },
+        I::LoadK { dst: Reg(4), const_id: 0 },
+        I::LoadF { dst: Reg(4), value: 1.0 },
+        I::LoadNil { dst: Reg(4) },
+        I::BinaryI { op: verum_vbc::instruction::BinaryIntOp::Sub, dst: Reg(4), a: Reg(1), b: Reg(2) },
+        I::UnaryI { op: verum_vbc::instruction::UnaryIntOp::Neg, dst: Reg(4), src: Reg(1) },
+        I::Not { dst: Reg(4), src: Reg(1) },
         I::CmpI { dst: Reg(4), a: Reg(1), b: Reg(2), op: CompareOp::Eq },
         I::CmpU { dst: Reg(4), a: Reg(1), b: Reg(2), sub_op: verum_vbc::instruction::CmpSubOpcode::LtU },
         I::CmpF { dst: Reg(4), a: Reg(1), b: Reg(2), op: CompareOp::Eq },
@@ -167,6 +175,8 @@ fn field_borrow_survives_only_along_paths_that_keep_its_register_or_a_copy() {
         I::NewG { dst: Reg(4), type_id: 515, type_args: vec![Reg(2)] },
         I::MakeVariant { dst: Reg(4), tag: 0, field_count: 0 },
         I::MakeVariantTyped { dst: Reg(4), type_id: 515, tag: 0, field_count: 0 },
+        I::Unpack { dst_start: Reg(3), tuple: Reg(1), count: 2 },
+        I::IterNext { dst: Reg(3), has_next: Reg(4), iter: Reg(1) },
         field.clone(),
     ] {
         let returns = I::Ret { value: Reg(4) };
@@ -181,9 +191,35 @@ fn field_borrow_survives_only_along_paths_that_keep_its_register_or_a_copy() {
 
         let copy = [
             field.clone(), I::Mov { dst: Reg(5), src: Reg(4) },
-            replacement, I::Ret { value: Reg(5) },
+            replacement.clone(), I::Ret { value: Reg(5) },
         ];
         assert!(super::field_borrow_needs_address(&copy, 0, Reg(4)).unwrap());
+
+        // Semaphore.try_acquire_many shape (T5640): field borrow in r7 is passed
+        // to a method call, then every downstream branch reuses r7 (via Sub or
+        // LoadFalse) before moving r7 into the returned register.
+        let try_acquire_shape = [
+            I::CbgrExtended {
+                sub_op: verum_vbc::instruction::CbgrSubOpcode::RefField as u8,
+                operands: vec![7, 0, 0],
+            },
+            I::CallM {
+                dst: Reg(3),
+                receiver: Reg(7),
+                method_id: 0,
+                args: verum_vbc::instruction::RegRange::new(Reg(6), 1),
+            },
+            I::JmpNot { cond: Reg(2), offset: 3 },
+            I::BinaryI { op: verum_vbc::instruction::BinaryIntOp::Sub, dst: Reg(7), a: Reg(8), b: Reg(1) },
+            I::Ret { value: Reg(2) },
+            I::LoadFalse { dst: Reg(7) },
+            I::Mov { dst: Reg(17), src: Reg(7) },
+            I::Ret { value: Reg(17) },
+        ];
+        assert!(
+            !super::field_borrow_needs_address(&try_acquire_shape, 0, Reg(7)).unwrap(),
+            "reused RefField register overwritten by Sub/LoadFalse must not demand slot address"
+        );
     }
 }
 

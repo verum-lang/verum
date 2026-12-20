@@ -117,6 +117,398 @@ impl<'a> Edges<'a> {
     }
 }
 
+/// Exhaustive check for whether `op` overwrites register `target`.
+///
+/// No wildcard `_ => false` is permitted on `Instruction`: adding a new VBC
+/// opcode must classify its written registers here so CFG borrow-tracking
+/// passes (`field_borrow_needs_address`, `caller_slot_address_fate`) never
+/// leak stale register provenance across register reuse (T5640).
+fn overwrites_register(op: &Instruction, target: verum_vbc::Reg) -> bool {
+    use crate::llvm::array_storage::operands::{Assignment, Operands};
+    use verum_vbc::Instruction as I;
+
+    match op {
+        I::Mov { dst, .. }
+        | I::LoadK { dst, .. }
+        | I::LoadI { dst, .. }
+        | I::LoadF { dst, .. }
+        | I::LoadTrue { dst }
+        | I::LoadFalse { dst }
+        | I::LoadUnit { dst }
+        | I::LoadNil { dst }
+        | I::LoadSmallI { dst, .. }
+        | I::LoadT { dst, .. }
+        | I::Exp10 { dst, .. }
+        | I::RemQuo { dst, .. }
+        | I::ScalarBitcast { dst, .. }
+        | I::InitMemory { dst, .. }
+        | I::BoundedInteger { dst, .. }
+        | I::TypeIdentity { dst, .. }
+        | I::TypeInspect { dst, .. }
+        | I::TypeLayout { dst, .. }
+        | I::TypeResource { dst, .. }
+        | I::TargetHasAtomic { dst, .. }
+        | I::TargetHasFeature { dst, .. }
+        | I::StaticSlotRef { dst, .. }
+        | I::ProgramStaticGet { dst, .. }
+        | I::CvtIF { dst, .. }
+        | I::CvtFI { dst, .. }
+        | I::CvtIC { dst, .. }
+        | I::CvtCI { dst, .. }
+        | I::CvtBI { dst, .. }
+        | I::CvtToI { dst, .. }
+        | I::CvtToF { dst, .. }
+        | I::BinaryI { dst, .. }
+        | I::BinaryF { dst, .. }
+        | I::BinaryG { dst, .. }
+        | I::UnaryI { dst, .. }
+        | I::UnaryF { dst, .. }
+        | I::Not { dst, .. }
+        | I::Bitwise { dst, .. }
+        | I::CmpI { dst, .. }
+        | I::CmpF { dst, .. }
+        | I::CmpG { dst, .. }
+        | I::CmpU { dst, .. }
+        | I::Call { dst, .. }
+        | I::CallM { dst, .. }
+        | I::CallG { dst, .. }
+        | I::CallV { dst, .. }
+        | I::CallC { dst, .. }
+        | I::CallR { dst, .. }
+        | I::CallClosure { dst, .. }
+        | I::CallClosureTyped { dst, .. }
+        | I::CallContextMethod { dst, .. }
+        | I::NewClosure { dst, .. }
+        | I::New { dst, .. }
+        | I::NewG { dst, .. }
+        | I::NewList { dst, .. }
+        | I::NewMap { dst, .. }
+        | I::NewSet { dst, .. }
+        | I::NewDeque { dst, .. }
+        | I::NewRange { dst, .. }
+        | I::GetF { dst, .. }
+        | I::GetFieldNamed { dst, .. }
+        | I::GetE { dst, .. }
+        | I::Len { dst, .. }
+        | I::ListPop { dst, .. }
+        | I::MapGet { dst, .. }
+        | I::MapContains { dst, .. }
+        | I::SetContains { dst, .. }
+        | I::IterNew { dst, .. }
+        | I::Iter { dst, .. }
+        | I::Clone { dst, .. }
+        | I::CloneTyped { dst, .. }
+        | I::RetainCopy { dst, .. }
+        | I::Ref { dst, .. }
+        | I::RefMut { dst, .. }
+        | I::RefLocal { dst, .. }
+        | I::RefObj { dst, .. }
+        | I::RefChecked { dst, .. }
+        | I::RefUnsafe { dst, .. }
+        | I::Deref { dst, .. }
+        | I::DerefWideRef { dst, .. }
+        | I::HeapSlot { dst, .. }
+        | I::IsVar { dst, .. }
+        | I::IsType { dst, .. }
+        | I::AsVar { dst, .. }
+        | I::GetTag { dst, .. }
+        | I::MakeVariant { dst, .. }
+        | I::MakeVariantTyped { dst, .. }
+        | I::GetVariantData { dst, .. }
+        | I::GetVariantDataRef { dst, .. }
+        | I::Pack { dst, .. }
+        | I::MakePi { dst, .. }
+        | I::MakeSigma { dst, .. }
+        | I::MakeWitness { dst, .. }
+        | I::GenCreate { dst, .. }
+        | I::GenNext { dst, .. }
+        | I::GenHasNext { dst, .. }
+        | I::Spawn { dst, .. }
+        | I::Await { dst, .. }
+        | I::Select { dst, .. }
+        | I::NurseryInit { dst, .. }
+        | I::NurserySpawn { dst, .. }
+        | I::NurseryGetError { dst, .. }
+        | I::GradAccumulate { dst, .. }
+        | I::GradStop { dst, .. }
+        | I::CtxGet { dst, .. }
+        | I::Attenuate { dst, .. }
+        | I::ToString { dst, .. }
+        | I::Concat { dst, .. }
+        | I::CharToStr { dst, .. }
+        | I::Pop { dst, .. }
+        | I::GetException { dst }
+        | I::DiscardException { dst }
+        | I::FutureReady { dst, .. }
+        | I::FutureGet { dst, .. }
+        | I::AsyncNext { dst, .. }
+        | I::MetaQuote { dst, .. }
+        | I::MetaEval { dst, .. }
+        | I::MetaReflect { dst, .. }
+        | I::MakeTensor { dst, .. }
+        | I::TensorFlashAttention { dst, .. }
+        | I::TensorContiguousView { dst, .. }
+        | I::RandomU64 { dst }
+        | I::RandomFloat { dst, .. }
+        | I::GlobalAllocator { dst }
+        | I::MemNewId { dst }
+        | I::MemAllocTensor { dst, .. }
+        | I::PermissionCheckWire { dst, .. }
+        | I::PermissionStatsRead { dst, .. }
+        | I::PermissionStatsClear { dst }
+        | I::GpuAlloc { dst, .. }
+        | I::GpuStreamCreate { dst }
+        | I::GpuStreamCreateWithPriority { dst, .. }
+        | I::GpuStreamCreateNonBlocking { dst }
+        | I::GpuStreamQuery { dst, .. }
+        | I::GpuStreamGetPriority { dst, .. }
+        | I::GpuEventCreate { dst }
+        | I::GpuEventCreateWithFlags { dst, .. }
+        | I::GpuEventQuery { dst, .. }
+        | I::GpuEventElapsed { dst, .. }
+        | I::GpuGetDevice { dst }
+        | I::GpuGetDeviceCount { dst }
+        | I::GpuGetDeviceProperty { dst, .. }
+        | I::GpuCanAccessPeer { dst, .. }
+        | I::GpuMallocManaged { dst, .. }
+        | I::GpuMemGetAttribute { dst, .. }
+        | I::GpuGraphCreate { dst }
+        | I::GpuGraphEndCapture { dst, .. }
+        | I::GpuGraphInstantiate { dst, .. }
+        | I::GpuEnumerateDevices { dst, .. }
+        | I::TensorArange { dst, .. }
+        | I::TensorLinspace { dst, .. }
+        | I::TensorRand { dst, .. }
+        | I::TensorClone { dst, .. }
+        | I::TensorIdentity { dst, .. }
+        | I::TensorIndex { dst, .. }
+        | I::TensorConcat { dst, .. }
+        | I::TensorStack { dst, .. }
+        | I::TensorBroadcast { dst, .. }
+        | I::TensorSqueeze { dst, .. }
+        | I::TensorCmp { dst, .. }
+        | I::TensorWhere { dst, .. }
+        | I::TensorClamp { dst, .. }
+        | I::TensorCast { dst, .. }
+        | I::TensorMaskedFill { dst, .. }
+        | I::TensorLerp { dst, .. }
+        | I::TensorDot { dst, .. }
+        | I::TensorConv { dst, .. }
+        | I::TensorBatchMatmul { dst, .. }
+        | I::TensorEinsum { dst, .. }
+        | I::TensorOuter { dst, .. }
+        | I::TensorTriSolve { dst, .. }
+        | I::TensorCholesky { dst, .. }
+        | I::TensorArgmax { dst, .. }
+        | I::TensorCumulative { dst, .. }
+        | I::TensorSoftmax { dst, .. }
+        | I::TensorLayerNorm { dst, .. }
+        | I::TensorBatchNorm { dst, .. }
+        | I::TensorRmsNorm { dst, .. }
+        | I::TensorFft { dst, .. }
+        | I::TensorScatter { dst, .. }
+        | I::TensorPool { dst, .. }
+        | I::TensorArgmin { dst, .. }
+        | I::TensorSolve { dst, .. }
+        | I::TensorGather { dst, .. }
+        | I::TensorPermute { dst, .. }
+        | I::TensorDet { dst, .. }
+        | I::TensorTrace { dst, .. }
+        | I::TensorNorm { dst, .. }
+        | I::SyscallLinux { dst, .. }
+        | I::Mmap { dst, .. }
+        | I::Munmap { dst, .. }
+        | I::AtomicLoad { dst, .. }
+        | I::AtomicCas { dst, .. }
+        | I::IoSubmit { dst, .. }
+        | I::IoPoll { dst, .. }
+        | I::TlsGet { dst, .. }
+        | I::CubicalExtended { dst, .. } => *dst == target,
+        I::IterNext { dst, has_next, .. } => *dst == target || *has_next == target,
+        I::Unpack { dst_start, count, .. } => {
+            target.0 >= dst_start.0 && (target.0 - dst_start.0) < u16::from(*count)
+        }
+        I::NurseryAwaitAll { success, .. } => *success == target,
+        I::GradEnd { grad_out, grad_regs, .. } => {
+            *grad_out == target || grad_regs.contains(&target)
+        }
+        I::GpuGetMemoryInfo { free, total, .. } => *free == target || *total == target,
+        I::TensorTopk { values, indices, .. } => *values == target || *indices == target,
+        I::TensorQR { q, r, .. } => *q == target || *r == target,
+        I::TensorSVD { u, s, vh, .. } => *u == target || *s == target || *vh == target,
+        I::TensorLU { p, l, u, .. } => *p == target || *l == target || *u == target,
+        I::TensorEig { eigenvalues, eigenvectors, .. }
+        | I::TensorEigSymmetric { eigenvalues, eigenvectors, .. } => {
+            *eigenvalues == target || *eigenvectors == target
+        }
+        I::TensorLstsq { x, residuals, rank, s, .. } => {
+            *x == target || *residuals == target || *rank == target || *s == target
+        }
+        I::CbgrExtended { sub_op, operands } => {
+            if let Some(decoded) = Operands::for_returned_projection(op) {
+                match decoded.assignment {
+                    Assignment::Overwrite(dst)
+                    | Assignment::Allocate(dst)
+                    | Assignment::Move(dst, _) => return dst == target,
+                    Assignment::OverwritePair(a, b) => return a == target || b == target,
+                    Assignment::OverwriteRange(range) => {
+                        return range.iter().any(|dst| dst == target);
+                    }
+                    Assignment::None => return false,
+                }
+            }
+            if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField as u8 {
+                return verum_vbc::encoding::decode_reg(operands, &mut 0).ok() == Some(target);
+            }
+            op.intrinsic_result_type().is_some_and(|(dst, _)| dst == target)
+        }
+        I::MemExtended { .. }
+        | I::TextExtended { .. }
+        | I::ArithExtended { .. }
+        | I::TensorExtended { .. }
+        | I::MathExtended { .. }
+        | I::SimdExtended { .. }
+        | I::CharExtended { .. }
+        | I::GpuExtended { .. }
+        | I::FfiExtended { .. }
+        | I::TimeExtended { .. }
+        | I::SysExtended { .. }
+        | I::MachExtended { .. }
+        | I::SyncExtended { .. }
+        | I::Extended { .. }
+        | I::LogExtended { .. } => {
+            if let Some(decoded) = Operands::for_returned_projection(op) {
+                match decoded.assignment {
+                    Assignment::Overwrite(dst)
+                    | Assignment::Allocate(dst)
+                    | Assignment::Move(dst, _) => return dst == target,
+                    Assignment::OverwritePair(a, b) => return a == target || b == target,
+                    Assignment::OverwriteRange(range) => {
+                        return range.iter().any(|dst| dst == target);
+                    }
+                    Assignment::None => return false,
+                }
+            }
+            op.intrinsic_result_type().is_some_and(|(dst, _)| dst == target)
+        }
+        I::LocalStorage { .. }
+        | I::ProgramStaticSet { .. }
+        | I::Nop
+        | I::Jmp { .. }
+        | I::JmpIf { .. }
+        | I::JmpNot { .. }
+        | I::JmpCmp { .. }
+        | I::Ret { .. }
+        | I::RetV
+        | I::TailCall { .. }
+        | I::SetF { .. }
+        | I::SetFieldNamed { .. }
+        | I::SetE { .. }
+        | I::ListPush { .. }
+        | I::MapSet { .. }
+        | I::MapInsert { .. }
+        | I::DerefMut { .. }
+        | I::ChkRef { .. }
+        | I::DropRef { .. }
+        | I::DropTyped { .. }
+        | I::PtrWriteRecord { .. }
+        | I::Switch { .. }
+        | I::Yield { .. }
+        | I::AsyncYield
+        | I::NurserySetTimeout { .. }
+        | I::NurserySetMaxTasks { .. }
+        | I::NurserySetErrorBehavior { .. }
+        | I::NurseryEnter { .. }
+        | I::NurseryExit { .. }
+        | I::NurseryCancel { .. }
+        | I::GradBegin { .. }
+        | I::GradCheckpoint { .. }
+        | I::ProvideContextMethods { .. }
+        | I::CtxProvide { .. }
+        | I::CtxEnd
+        | I::CtxCheckNegative { .. }
+        | I::Spec { .. }
+        | I::Guard { .. }
+        | I::Assert { .. }
+        | I::Panic { .. }
+        | I::PanicValue { .. }
+        | I::PanicAt { .. }
+        | I::TakePanic { .. }
+        | I::Trap
+        | I::DebugTrap
+        | I::Assume { .. }
+        | I::Prefetch { .. }
+        | I::Unreachable
+        | I::DebugPrint { .. }
+        | I::SetInsert { .. }
+        | I::SetRemove { .. }
+        | I::Push { .. }
+        | I::Throw { .. }
+        | I::TryBegin { .. }
+        | I::TryEnd
+        | I::PushContext { .. }
+        | I::PopContext { .. }
+        | I::MetaSplice { .. }
+        | I::BindMethodReceiver { .. }
+        | I::BindProtocolReceiver { .. }
+        | I::SetCallWitness { .. }
+        | I::SetVariantData { .. }
+        | I::PermissionAssert { .. }
+        | I::GpuLaunch { .. }
+        | I::GpuSync { .. }
+        | I::GpuMemcpy { .. }
+        | I::GpuStreamDestroy { .. }
+        | I::GpuStreamWaitEvent { .. }
+        | I::GpuStreamAddCallback { .. }
+        | I::GpuEventDestroy { .. }
+        | I::GpuEventRecord { .. }
+        | I::GpuEventRecordWithFlags { .. }
+        | I::GpuEventSynchronize { .. }
+        | I::GpuSetDevice { .. }
+        | I::GpuEnablePeerAccess { .. }
+        | I::GpuDisablePeerAccess { .. }
+        | I::GpuDeviceReset { .. }
+        | I::GpuSetDeviceFlags { .. }
+        | I::GpuMemcpyAsync { .. }
+        | I::GpuFree { .. }
+        | I::GpuPinMemory { .. }
+        | I::GpuUnpinMemory { .. }
+        | I::GpuPrefetch { .. }
+        | I::GpuMemset { .. }
+        | I::GpuMemsetAsync { .. }
+        | I::GpuMemcpy2D { .. }
+        | I::GpuMemcpy2DAsync { .. }
+        | I::GpuMemcpyH2D { .. }
+        | I::GpuMemcpyD2H { .. }
+        | I::GpuMemcpyD2D { .. }
+        | I::GpuMemcpyAsyncH2D { .. }
+        | I::GpuMemcpyAsyncD2H { .. }
+        | I::GpuMemAdvise { .. }
+        | I::GpuPrefetchAsync { .. }
+        | I::GpuGraphBeginCapture { .. }
+        | I::GpuGraphLaunch { .. }
+        | I::GpuGraphDestroy { .. }
+        | I::GpuGraphExecDestroy { .. }
+        | I::GpuGraphExecUpdate { .. }
+        | I::GpuProfileRangeStart { .. }
+        | I::GpuProfileRangeEnd
+        | I::GpuProfileMarkerPush { .. }
+        | I::GpuProfileMarkerPop
+        | I::GpuLaunchCooperative { .. }
+        | I::GpuLaunchMultiDevice { .. }
+        | I::GpuDeviceSync
+        | I::AtomicStore { .. }
+        | I::AtomicFence { .. }
+        | I::TlsSet { .. }
+        | I::LoopHint { .. }
+        | I::BranchHint { .. }
+        | I::PrefetchHint { .. }
+        | I::OptBarrier { .. }
+        | I::Raw { .. }
+        | I::RethrowException => false,
+    }
+}
+
 /// Follow this particular field borrow, including copies that survive a write
 /// to the original register. A write kills the old value only on its own path.
 /// Each reachable (instruction, alias register) pair is queued at most once.
@@ -149,26 +541,8 @@ pub(in crate::llvm) fn field_borrow_needs_address(
                     continue;
                 }
             }
-            I::Mov { dst, .. } | I::Deref { dst, .. } | I::DropTyped { src: dst, .. }
-            | I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::LoadUnit { dst }
-            | I::CvtIF { dst, .. } | I::CvtFI { dst, .. } | I::CvtIC { dst, .. }
-            | I::CvtCI { dst, .. } | I::CvtBI { dst, .. }
-            | I::CvtToI { dst, .. } | I::CvtToF { dst, .. }
-            | I::GetF { dst, .. } | I::Call { dst, .. } | I::CallM { dst, .. }
-            | I::CallG { dst, .. } | I::CallClosure { dst, .. } | I::CallClosureTyped { dst, .. }
-            | I::CallV { dst, .. } | I::CallC { dst, .. } | I::CallR { dst, .. }
-            // An allocation may reuse a field-borrow temporary for the
-            // returned record. Only copies of the old borrow survive.
-            | I::New { dst, .. } | I::NewG { dst, .. }
-            | I::MakeVariant { dst, .. } | I::MakeVariantTyped { dst, .. }
-                if *dst == live => continue,
-            I::CbgrExtended { sub_op, operands }
-                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField as u8
-                    && verum_vbc::encoding::decode_reg(operands, &mut 0).ok() == Some(live) =>
-            {
-                continue;
-            }
-            _ if op.intrinsic_result_type().is_some_and(|(dst, _)| dst == live) => continue,
+            I::DropTyped { src, .. } | I::DropRef { src } if *src == live => continue,
+            _ if overwrites_register(op, live) => continue,
             _ => {}
         }
         let mut exhausted = false;
@@ -279,31 +653,8 @@ pub(in crate::llvm) fn caller_slot_address_fate(
                     continue;
                 }
             }
-            I::Mov { dst, .. } | I::Deref { dst, .. } | I::DropTyped { src: dst, .. }
-            | I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::LoadK { dst, .. }
-            | I::LoadF { dst, .. } | I::LoadTrue { dst } | I::LoadFalse { dst }
-            | I::LoadUnit { dst } | I::LoadNil { dst }
-            | I::CvtIF { dst, .. } | I::CvtFI { dst, .. } | I::CvtIC { dst, .. }
-            | I::CvtCI { dst, .. } | I::CvtBI { dst, .. }
-            | I::CvtToI { dst, .. } | I::CvtToF { dst, .. }
-            | I::GetF { dst, .. } | I::GetE { dst, .. } | I::Len { dst, .. }
-            | I::BinaryI { dst, .. } | I::BinaryF { dst, .. }
-            | I::CmpI { dst, .. } | I::CmpU { dst, .. } | I::CmpF { dst, .. } | I::CmpG { dst, .. }
-            | I::Call { dst, .. } | I::CallM { dst, .. } | I::CallG { dst, .. }
-            | I::CallClosure { dst, .. } | I::CallClosureTyped { dst, .. }
-            | I::CallV { dst, .. } | I::CallC { dst, .. } | I::CallR { dst, .. }
-            | I::New { dst, .. } | I::NewG { dst, .. } | I::NewList { dst, .. }
-            | I::MakeVariant { dst, .. } | I::MakeVariantTyped { dst, .. }
-            | I::GetVariantData { dst, .. } | I::GetVariantDataRef { dst, .. }
-            | I::IsVar { dst, .. } | I::AsVar { dst, .. } | I::IsType { dst, .. }
-                if *dst == live => continue,
-            I::CbgrExtended { sub_op, operands }
-                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField as u8
-                    && verum_vbc::encoding::decode_reg(operands, &mut 0).ok() == Some(live) =>
-            {
-                continue;
-            }
-            _ if op.intrinsic_result_type().is_some_and(|(dst, _)| dst == live) => continue,
+            I::DropTyped { src, .. } | I::DropRef { src } if *src == live => continue,
+            _ if overwrites_register(op, live) => continue,
             _ => {}
         }
         let mut exhausted = false;
