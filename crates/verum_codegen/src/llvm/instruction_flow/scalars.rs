@@ -136,7 +136,8 @@ impl InstructionFlow {
                                 _ => None,
                             },
                         ),
-                        I::ScalarBitcast { dst, target, .. } => (
+                        I::ScalarBitcast { dst, target, .. }
+                        | I::InitMemory { dst, type_ref: target, .. } => (
                             *dst,
                             match numeric_representation_with(target, |id| module.get_type(id)) {
                                 Some(NumericRepresentation::Integer { bits: 1..=64, .. }) => {

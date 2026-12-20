@@ -52,7 +52,7 @@ impl<'ctx> Plan<'ctx> {
             || f.is_generator
             || f.is_gpu_only
             || f.suspend_point_count != 0
-            || f.intrinsic_name.is_some()
+            || f.requires_intrinsic_implementation()
             || !f.has_definition()
             || f.calling_convention != CallingConvention::C
             || f.semantic_return.as_ref().is_some_and(|ty| {
@@ -107,6 +107,9 @@ impl<'ctx> Plan<'ctx> {
             I::MemExtended { sub_op, .. }
                 if *sub_op == MemSubOpcode::NewByteArray.to_byte() && shape == Some(fact) =>
             {
+                returns.projections.insert(target, proof);
+            }
+            I::InitMemory { .. } if shape == Some(fact) => {
                 returns.projections.insert(target, proof);
             }
             I::Call { func_id, args, dst } => {

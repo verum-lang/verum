@@ -3220,6 +3220,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     }
                 }
                 Instruction::ScalarBitcast { dst, target: type_ref, .. } |
+                Instruction::InitMemory { dst, type_ref, .. } |
                 Instruction::CloneTyped { dst, type_ref, .. } => {
                     if matches!(verum_vbc::type_layout::numeric_representation_with(
                         type_ref, |id| vbc_module.get_type(id)),
@@ -4547,6 +4548,13 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                             Some(verum_vbc::type_layout::NumericRepresentation::Float { .. })) {
                             float_regs_from_prescan.insert(reg.0);
                         }
+                    }
+                }
+                Instruction::InitMemory { dst, type_ref, .. } => {
+                    if matches!(verum_vbc::type_layout::numeric_representation_with(
+                        type_ref, |id| vbc_module.get_type(id)),
+                        Some(verum_vbc::type_layout::NumericRepresentation::Float { .. })) {
+                        float_regs_from_prescan.insert(dst.0);
                     }
                 }
                 Instruction::BinaryF { a, b, dst, .. } => {

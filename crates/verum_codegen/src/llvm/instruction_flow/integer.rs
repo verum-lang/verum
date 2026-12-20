@@ -163,6 +163,7 @@ impl InstructionFlow {
                         ),
                         I::DerefWideRef { dst, .. } => (*dst, Some(Width::Wide)),
                         I::ScalarBitcast { dst, target: type_ref, .. } |
+                        I::InitMemory { dst, type_ref, .. } |
                         I::TypeInspect {
                             dst,
                             type_ref,

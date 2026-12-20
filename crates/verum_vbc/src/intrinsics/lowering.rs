@@ -296,7 +296,7 @@ impl IntrinsicLowering {
             // Runtime calls require the selected source declaration and its
             // executable ABI. This inline MLIR interface has neither, so it
             // cannot fabricate an operation or a result for the caller.
-            CodegenStrategy::X25519ScalarMult | CodegenStrategy::FixedArraySplat | CodegenStrategy::ScalarBitcast | CodegenStrategy::BoundedInteger(_) | CodegenStrategy::Exp10 | CodegenStrategy::RemQuo | CodegenStrategy::RetainCopy | CodegenStrategy::RuntimeCall
+            CodegenStrategy::X25519ScalarMult | CodegenStrategy::FixedArraySplat | CodegenStrategy::InitMemory { .. } | CodegenStrategy::ScalarBitcast | CodegenStrategy::BoundedInteger(_) | CodegenStrategy::Exp10 | CodegenStrategy::RemQuo | CodegenStrategy::RetainCopy | CodegenStrategy::RuntimeCall
             | CodegenStrategy::BlockingPool(_) | CodegenStrategy::CallableEnvironmentQuery | CodegenStrategy::LinuxSignal(_) | CodegenStrategy::SystemRegisters(_)
             | CodegenStrategy::Rdtscp
             | CodegenStrategy::TargetHasAtomic | CodegenStrategy::TargetHasFeature
@@ -1221,16 +1221,6 @@ impl IntrinsicLowering {
                     region: None,
                 })
             }
-            InlineSequenceId::Uninit => {
-                // Return undef value (uninitialized)
-                self.emit(MlirOp {
-                    name: "llvm.mlir.undef".to_string(),
-                    attrs: vec![],
-                    result_types: vec![MlirType::I64], // placeholder
-                    operands: vec![],
-                    region: None,
-                })
-            }
             // ENV-IMPL-TRIO-1: env intrinsics are CPU-runtime System
             // sub-ops (FfiExtended 0x88..0x8A); the GPU/MLIR pipeline has
             // no environment — lower to a zero placeholder like the other
@@ -1242,16 +1232,6 @@ impl IntrinsicLowering {
                     name: "llvm.mlir.zero".to_string(),
                     attrs: vec![],
                     result_types: vec![MlirType::I64],
-                    operands: vec![],
-                    region: None,
-                })
-            }
-            InlineSequenceId::Zeroed => {
-                // Return zeroinitializer
-                self.emit(MlirOp {
-                    name: "llvm.mlir.zero".to_string(),
-                    attrs: vec![],
-                    result_types: vec![MlirType::I64], // placeholder
                     operands: vec![],
                     region: None,
                 })

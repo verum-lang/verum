@@ -708,6 +708,13 @@ impl<'a> BytecodeSpecializer<'a> {
                 let inst = self.instantiate_witness(type_ref)?;
                 *type_ref = self.expand_transparent_byte_array(inst);
             }
+            I::InitMemory { type_ref, .. } => {
+                let inst = self.instantiate_witness(type_ref)?;
+                let expanded = self.expand_transparent_byte_array(inst);
+                crate::type_layout::storage_init_layout_with(&expanded, |id| self.module.get_type(id))
+                    .map_err(|reason| SpecializationError::InvalidWitness(reason.into()))?;
+                *type_ref = expanded;
+            }
             I::CallClosureTyped { type_ref, .. } | I::BindMethodReceiver { type_ref }
             | I::RetainCopy { type_ref, .. }
             | I::BoundedInteger { type_ref, .. }
@@ -927,6 +934,7 @@ impl<'a> BytecodeSpecializer<'a> {
             | I::TypeIdentity { dst, .. } | I::TypeInspect { dst, .. }
             | I::TypeLayout { dst, .. }
             | I::ScalarBitcast { dst, .. }
+            | I::InitMemory { dst, .. }
             | I::BoundedInteger { dst, .. }
             | I::Exp10 { dst, .. } | I::RemQuo { dst, .. }
             | I::LoadK { dst, .. }

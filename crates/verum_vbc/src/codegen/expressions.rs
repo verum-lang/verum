@@ -37765,10 +37765,10 @@ impl VbcCodegen {
         type_args: &[verum_ast::ty::GenericArg],
         receiver: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
-        use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+        use crate::intrinsics::registry::CodegenStrategy;
         let shape = if matches!(intrinsic.intrinsic.strategy,
             CodegenStrategy::FixedArraySplat
-                | CodegenStrategy::InlineSequence(InlineSequenceId::Uninit | InlineSequenceId::Zeroed)
+                | CodegenStrategy::InitMemory { .. }
                 | CodegenStrategy::ScalarBitcast
                 | CodegenStrategy::BoundedInteger(_)
                 | CodegenStrategy::Exp10
@@ -37872,9 +37872,9 @@ impl VbcCodegen {
         use crate::intrinsics::registry::OpcodeType::Scalar;
         use crate::types::TypeRef;
         let mut registers = verum_common::List::with_capacity(args.len());
-        use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+        use crate::intrinsics::registry::CodegenStrategy;
         if matches!(info.intrinsic.strategy, CodegenStrategy::Rdtscp
-            | CodegenStrategy::InlineSequence(InlineSequenceId::Uninit | InlineSequenceId::Zeroed))
+            | CodegenStrategy::InitMemory { .. })
             && !args.is_empty()
         {
             return Err(CodegenError::new(CodegenErrorKind::WrongArgumentCount {
@@ -37966,7 +37966,8 @@ impl VbcCodegen {
             | crate::intrinsics::registry::CodegenStrategy::Rdtscp
             | crate::intrinsics::registry::CodegenStrategy::BoundedInteger(_)
             | crate::intrinsics::registry::CodegenStrategy::Exp10
-            | crate::intrinsics::registry::CodegenStrategy::RemQuo) {
+            | crate::intrinsics::registry::CodegenStrategy::RemQuo
+            | crate::intrinsics::registry::CodegenStrategy::InitMemory { .. }) {
             // A generic function's ordinary return_type is an erased carrier.
             // Only the producer selected by the enclosing declaration owns D.
             return self.result_declaration(span, demand);
@@ -37991,21 +37992,31 @@ impl VbcCodegen {
         use crate::instruction::HeapSlotAction;
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         use crate::types::{Mutability, TypeRef};
-        // A byte buffer may be allocated only after ordinary call resolution
-        // selected the registry operation and established the array result.
-        if matches!(strategy, CodegenStrategy::InlineSequence(
-            InlineSequenceId::Uninit | InlineSequenceId::Zeroed
-        )) && let Some(array) = declared_return.cloned().and_then(|ty| self.expand_declared_alias(ty))
-            && let Some((element, extent)) = array.fixed_array_parts()
-            && let Some(packed) = crate::array_storage::PackedElement::for_declaration(
-                element, |id| self.type_by_id(id),
-            )
-            && packed.width == 1
-        {
-            let span = self.ctx.selected_call_result_span.or(self.ctx.expected_value_span).unwrap_or_default();
-            let (count, _) = self.emit_fixed_array_extent(extent, span)?;
-            self.emit_zeroed_packed_allocation(dest, count, packed);
-            self.ctx.free_temp(count);
+        // Storage initialization retains its full declared TypeRef (including
+        // generic parameters) so both Tier-0 witness resolution and Tier-1
+        // monomorphization allocate the exact required array, record, tuple, or scalar layout.
+        if let CodegenStrategy::InitMemory { zeroed } = strategy {
+            let invalid = |message: &'static str| {
+                CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into()))
+            };
+            if !operands.is_empty() || !args.is_empty() {
+                return Err(CodegenError::new(CodegenErrorKind::WrongArgumentCount {
+                    expected: 0,
+                    found: operands.len().max(args.len()),
+                    function: if *zeroed { "zeroed" } else { "uninit" }.into(),
+                }));
+            }
+            let target = declared_return
+                .cloned()
+                .ok_or_else(|| invalid("zeroed/uninit requires a declared result type"))?;
+            let target = self.expand_declared_alias(target.clone()).unwrap_or(target);
+            crate::type_layout::storage_init_layout_with(&target, |id| self.type_by_id(id))
+                .map_err(invalid)?;
+            self.ctx.emit(Instruction::InitMemory {
+                dst: dest,
+                type_ref: target,
+                zeroed: *zeroed,
+            });
             return Ok(true);
         }
         if let CodegenStrategy::BoundedInteger(op) = strategy {
@@ -38950,6 +38961,9 @@ impl VbcCodegen {
                 self.emit_intrinsic_compile_time_constant(intrinsic.name, dest)?;
             }
             CodegenStrategy::FixedArraySplat => return Err(CodegenError::internal("SIMD lane broadcast requires its declared array shape")),
+            CodegenStrategy::InitMemory { .. } => return Err(CodegenError::internal(
+                "zeroed/uninit requires its declared storage type",
+            )),
             CodegenStrategy::BoundedInteger(_) => return Err(CodegenError::internal(
                 "bounded arithmetic requires declared operands",
             )),
@@ -40228,20 +40242,6 @@ impl VbcCodegen {
             InlineSequenceId::MakeSlice { .. } => return Err(CodegenError::internal(
                 "raw slice requires its declared pointer operand",
             )),
-
-            InlineSequenceId::Uninit => {
-                // Return uninitialized value (just allocate register, don't init)
-                // For now, load unit as placeholder
-                self.ctx.emit(Instruction::LoadUnit { dst: dest });
-            }
-
-            InlineSequenceId::Zeroed => {
-                // Return zeroed value
-                self.ctx.emit(Instruction::LoadI {
-                    dst: dest,
-                    value: 0,
-                });
-            }
 
             // Extended math functions - library calls
             InlineSequenceId::CbrtF64

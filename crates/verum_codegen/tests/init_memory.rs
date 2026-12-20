@@ -1,0 +1,122 @@
+//! Tier-1 LLVM lowering for `Instruction::InitMemory` across packed arrays,
+//! slot arrays, records, tuples, scalars, and unsupported-layout refusal (T5346).
+use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
+use verum_fast_parser::Parser;
+use verum_llvm::{context::Context, values::AnyValue};
+use verum_vbc::{
+    ArchiveBuilder, Instruction, VbcModule,
+    bytecode::{decode_instructions, jump_offsets_to_instr_indices},
+    codegen::VbcCodegen,
+    types::{CbgrTier, Mutability, TypeId, TypeRef},
+};
+
+fn build_wire_module(source: &str) -> VbcModule {
+    let ast = Parser::new(source).parse_module().unwrap();
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    let mut archive = ArchiveBuilder::new().with_compression();
+    archive.add_module(&module.name, &module, &[]).unwrap();
+    let mut image = archive.finish().load_module_by_index(0).unwrap();
+    for f in &mut image.functions {
+        let start = f.bytecode_offset as usize;
+        let mut code =
+            decode_instructions(&image.bytecode[start..start + f.bytecode_length as usize])
+                .unwrap();
+        jump_offsets_to_instr_indices(&mut code);
+        f.instructions = Some(code);
+    }
+    image
+}
+
+#[test]
+fn init_memory_lowers_packed_arrays_slot_arrays_records_and_tuples_cleanly() {
+    let source = r#"
+        type Pair is { a: Int, b: Float };
+
+        fn zero_bytes() -> [Byte; 2] { unsafe { @intrinsic("zeroed") } }
+        fn uninit_bytes() -> [Byte; 4] { unsafe { @intrinsic("uninit") } }
+        fn zero_ints() -> [Int; 3] { unsafe { @intrinsic("zeroed") } }
+        fn zero_ptrs() -> [&unsafe Byte; 4] { unsafe { @intrinsic("zeroed") } }
+        fn zero_record() -> Pair { unsafe { @intrinsic("zeroed") } }
+        fn zero_tuple() -> (Int, Bool) { unsafe { @intrinsic("zeroed") } }
+
+        fn read_returned_zero_bytes() -> Int {
+            let a: [Byte; 2] = zero_bytes();
+            (a[0] as Int) + (a[1] as Int)
+        }
+    "#;
+    let image = build_wire_module(source);
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("init_memory")
+                .with_debug_info(false)
+                .with_target(target),
+        );
+        lowering.lower_module(&image).unwrap();
+        lowering.module().verify().unwrap();
+
+        for name in ["zero_bytes", "uninit_bytes", "zero_ints"] {
+            let ir = lowering
+                .module()
+                .get_function(name)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                ir.contains("@verum_cbgr_allocate") && ir.contains("@llvm.memset.p0.i64"),
+                "{target}/{name} must allocate and zero packed array buffer, got:\n{ir}"
+            );
+        }
+
+        let reader_ir = lowering
+            .module()
+            .get_function("read_returned_zero_bytes")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            reader_ir.contains("@zero_bytes"),
+            "{target}/read_returned_zero_bytes must call zero_bytes:\n{reader_ir}"
+        );
+    }
+}
+
+#[test]
+fn forged_unsupported_init_memory_layout_is_refused_in_tier1() {
+    let source = r#"
+        fn make_bytes() -> [Byte; 2] { unsafe { @intrinsic("zeroed") } }
+    "#;
+    for forged in [
+        TypeRef::Concrete(TypeId::TEXT),
+        TypeRef::Reference {
+            inner: Box::new(TypeRef::Concrete(TypeId::INT)),
+            mutability: Mutability::Immutable,
+            tier: CbgrTier::Tier0,
+        },
+    ] {
+        let mut image = build_wire_module(source);
+        let mut patched = 0;
+        for f in &mut image.functions {
+            for op in f.instructions.iter_mut().flatten() {
+                if let Instruction::InitMemory { type_ref, .. } = op {
+                    *type_ref = forged.clone();
+                    patched += 1;
+                }
+            }
+        }
+        assert_eq!(patched, 1);
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("forged_init").with_target("x86_64-unknown-linux-gnu"),
+        );
+        let err = lowering
+            .lower_module(&image)
+            .expect_err("forged unsupported InitMemory must be refused");
+        assert!(
+            err.to_string().contains("managed"),
+            "unexpected lowering error: {err}"
+        );
+    }
+}

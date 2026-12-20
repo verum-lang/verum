@@ -136,6 +136,7 @@ pub fn rewrite_instruction_ids(instr: &mut Instruction, remap: &dyn IdRemap) {
         | Instruction::RetainCopy { type_ref, .. }
         | Instruction::BoundedInteger { type_ref, .. }
         | Instruction::Exp10 { type_ref, .. } | Instruction::RemQuo { type_ref, .. }
+        | Instruction::InitMemory { type_ref, .. }
         | Instruction::CloneTyped { type_ref, .. }
         | Instruction::PtrWriteRecord { type_ref, .. }
         | Instruction::HeapSlot { type_ref, .. } | Instruction::DropTyped { type_ref, .. }

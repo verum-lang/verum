@@ -143,6 +143,18 @@ impl Operands {
                 escapes.push(*src);
                 Overwrite(*dst)
             }
+            I::InitMemory { dst, type_ref, .. } => {
+                let is_packed = matches!(
+                    type_ref,
+                    verum_vbc::types::TypeRef::Array { element, .. }
+                        if verum_vbc::array_storage::PackedElement::for_element(element).is_some()
+                );
+                if is_packed {
+                    Allocate(*dst)
+                } else {
+                    Overwrite(*dst)
+                }
+            }
             // The iterator element and availability flag are separately
             // allocated registers. No interval between them is written.
             I::IterNext { dst, has_next, iter } if dst != has_next => {

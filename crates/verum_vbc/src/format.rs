@@ -239,7 +239,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.146 registers readable and writable descriptor waits under SysExtended.
 /// VBC 2.147 carries a fixed-width declaration on checked and saturating integer operations.
 /// VBC 2.148 distinguishes a present context word of zero from a cleared raw pointer.
-pub const VERSION_MINOR: u16 = 148;
+/// VBC 2.149 carries the declared storage type on zeroed/uninit memory initialization.
+pub const VERSION_MINOR: u16 = 149;
+pub const TYPED_STORAGE_INIT_VERSION: u16 = 149;
 pub const CONTEXT_VALUE_SLOT_VERSION: u16 = 148;
 pub const BOUNDED_INTEGER_VERSION: u16 = 147;
 pub const IO_READINESS_VERSION: u16 = 146;

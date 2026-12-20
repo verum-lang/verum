@@ -1078,6 +1078,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(*src, 8, &state);
                     write = Some((*dst, R::Value));
                 }
+                I::InitMemory { dst, .. } => {
+                    write = Some((*dst, R::Value));
+                }
                 I::AtomicLoad { dst, ptr, .. } => {
                     use_input(*ptr, 2, &state);
                     write = Some((*dst, R::Value));

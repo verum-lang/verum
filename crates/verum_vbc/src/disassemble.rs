@@ -632,6 +632,7 @@ fn write_instruction(
             write!(out, "BOUNDED_INTEGER {:?} {}, {}, {}, {}", op, r(dst), r(a), r(b), format_type_ref(module, type_ref)),
         RemQuo { dst, a, b, type_ref } => write!(out, "REMQUO {}, {}, {}, {}", r(dst), r(a), r(b), format_type_ref(module, type_ref)),
         ScalarBitcast { dst, src, source, target } => write!(out, "SCALAR_BITCAST {}, {}, {}, {}", r(dst), r(src), format_type_ref(module, source), format_type_ref(module, target)),
+        InitMemory { dst, type_ref, zeroed } => write!(out, "INIT_MEMORY {}, {}, {}", r(dst), if *zeroed { "zeroed" } else { "uninit" }, format_type_ref(module, type_ref)),
         CloneTyped { dst, src, type_ref } => write!(out, "CLONE_TYPED {}, {}, {}", r(dst), r(src), format_type_ref(module, type_ref)),
         DropTyped { src, type_ref } => write!(out, "DROP_TYPED {}, {}", r(src), format_type_ref(module, type_ref)),
 

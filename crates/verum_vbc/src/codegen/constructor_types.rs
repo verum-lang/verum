@@ -1152,7 +1152,11 @@ impl VbcCodegen {
         args.first()
             .and_then(|operand| Self::intrinsic_operand_name(name.as_str(), operand))
             .and_then(|name| crate::intrinsics::lookup_intrinsic(name.as_ref()))
-            .is_some_and(|info| matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::FixedArraySplat))
+            .is_some_and(|info| matches!(
+                info.intrinsic.strategy,
+                crate::intrinsics::registry::CodegenStrategy::FixedArraySplat
+                    | crate::intrinsics::registry::CodegenStrategy::InitMemory { .. }
+            ))
     }
 
     pub(super) fn admits_value_context(expr: &Expr) -> bool {

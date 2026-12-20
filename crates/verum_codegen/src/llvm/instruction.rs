@@ -41,6 +41,7 @@ pub(super) mod dispatch_obligation;
 mod heap_slot;
 mod retain_copy;
 mod copy_typed;
+mod init_memory;
 mod scalar_bitcast;
 mod script;
 mod bounded_integer;
@@ -2829,6 +2830,8 @@ fn lower_instruction_impl<'ctx>(
             float_math::lower(ctx, *dst, *a, Some(*b), type_ref),
         Instruction::ScalarBitcast { dst, src, source, target } =>
             scalar_bitcast::lower(ctx, *dst, *src, source, target),
+        Instruction::InitMemory { dst, type_ref, zeroed } =>
+            init_memory::lower(ctx, *dst, type_ref, *zeroed),
         Instruction::CloneTyped { dst, src, type_ref } => {
             copy_typed::lower(ctx, *dst, *src, type_ref).map_err(|error| match error {
                 LlvmLoweringError::UnprovenArrayStorage(reason) => {
@@ -30426,6 +30429,9 @@ fn lower_extended<'ctx>(
         )),
         Some(ExtendedSubOpcode::ScalarBitcast) => Err(LlvmLoweringError::unsupported(
             "ScalarBitcast requires both declarations from the canonical decoded instruction",
+        )),
+        Some(ExtendedSubOpcode::InitMemory) => Err(LlvmLoweringError::unsupported(
+            "InitMemory requires the canonical decoded instruction",
         )),
         Some(ExtendedSubOpcode::CloneTyped) => Err(LlvmLoweringError::unsupported("CloneTyped requires the canonical decoded instruction")),
         Some(ExtendedSubOpcode::RetainCopy) => Err(LlvmLoweringError::unsupported("RetainCopy requires the canonical decoded instruction")),

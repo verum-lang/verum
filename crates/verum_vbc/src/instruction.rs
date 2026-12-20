@@ -10275,6 +10275,8 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     WriteStderr = 0x6a,
     /// Enforce negative context exclusion (`using [!Context]`): `[0x1F][0x6b][ctx_type:varint][func_name:varint]`.
     CtxCheckNegative = 0x6b,
+    /// Allocate or materialize declared zeroed/uninit storage: `[0x1F][0x6c][dst:reg][zeroed:u8][type_ref]`.
+    InitMemory = 0x6c,
 
     /// Discard the pending exception according to its issuer and write Unit to dst.
     DiscardException = 0x13,
@@ -10421,6 +10423,7 @@ impl ExtendedSubOpcode {
             0x65 => Some(Self::PrefetchWrite),
             0x6a => Some(Self::WriteStderr),
             0x6b => Some(Self::CtxCheckNegative),
+            0x6c => Some(Self::InitMemory),
 
             _ => None,
         }
@@ -10467,6 +10470,7 @@ impl ExtendedSubOpcode {
             Self::ProcessExit => "EXT_PROCESS_EXIT",
             Self::WriteStderr => "EXT_WRITE_STDERR",
             Self::CtxCheckNegative => "EXT_CTX_CHECK_NEGATIVE",
+            Self::InitMemory => "EXT_INIT_MEMORY",
             Self::Trap => "EXT_TRAP",
             Self::DebugTrap => "EXT_DEBUGTRAP",
             Self::Assume => "EXT_ASSUME",
@@ -11102,6 +11106,15 @@ pub enum Instruction {    // ===================================================
         source: TypeRef,
         /// Declaration of the resulting scalar.
         target: TypeRef,
+    },
+    /// Materialize zeroed or uninitialized storage according to the declared type.
+    InitMemory {
+        /// Destination register.
+        dst: Reg,
+        /// Full declared storage type, substituted by frame witness or monomorphizer.
+        type_ref: TypeRef,
+        /// True for `zeroed`, false for `uninit`.
+        zeroed: bool,
     },
     /// Load type reference.
     LoadT {
@@ -14513,6 +14526,7 @@ impl Instruction {
                 return Some((*dst, result));
             }
             Self::Exp10 { dst, type_ref, .. } => return Some((*dst, type_ref.clone())),
+            Self::InitMemory { dst, type_ref, .. } => return Some((*dst, type_ref.clone())),
             Self::RemQuo { dst, type_ref, .. } => return Some((*dst, TypeRef::Tuple(vec![
                 type_ref.clone(), TypeRef::Concrete(crate::types::TypeId::I64),
             ]))),

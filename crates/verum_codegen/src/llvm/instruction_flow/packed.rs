@@ -123,8 +123,11 @@ impl InstructionFlow {
         if !include_calls && (!body.iter().any(|op| matches!(op, I::CbgrExtended { sub_op, .. }
             if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice)))
             || field_inputs.is_none_or(|inputs| inputs.is_empty())
-                && !body.iter().any(|op| matches!(op, I::MemExtended { sub_op, .. }
-                    if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray))))) {
+                && !body.iter().any(|op| matches!(op,
+                    I::MemExtended { sub_op, .. }
+                        if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray)))
+                    || matches!(op, I::InitMemory { type_ref: verum_vbc::types::TypeRef::Array { element, .. }, .. }
+                        if verum_vbc::array_storage::PackedElement::for_element(element).is_some()))) {
             return Ok(trace);
         }
         // Refuse fallthrough, mixed exits, and any recovery return. This

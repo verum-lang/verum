@@ -846,9 +846,6 @@ fn expand_sequence(
         }
         // A register-only fallback has no source declaration for its pointee.
         InlineSequenceId::MakeSlice { .. } => return false,
-        InlineSequenceId::Uninit => {
-            e.emit(Instruction::LoadUnit { dst: dest });
-        }
         InlineSequenceId::CbgrDealloc => {
             let mut operands = Vec::<u8>::new();
             crate::encoding::encode_reg(dest, &mut operands);

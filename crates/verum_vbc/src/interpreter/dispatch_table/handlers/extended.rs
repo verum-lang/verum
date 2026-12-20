@@ -136,6 +136,189 @@ pub(in super::super) fn validate_make_variant_typed(
 
 mod float_math;
 
+const MAX_INIT_ALLOC_BYTES: usize = 1 << 30;
+
+fn init_memory(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    let dst = read_reg(state)?;
+    let raw_zeroed = read_u8(state)?;
+    let zeroed = match raw_zeroed {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(InterpreterError::InvalidBytecode {
+                pc: state.pc() as usize,
+                message: format!("invalid InitMemory zeroed flag {other}"),
+            });
+        }
+    };
+    let ty = super::bytecode_io::read_type_ref(state)?;
+    let ty = state.resolve_generic_witness(&ty)?;
+    let layout = crate::type_layout::storage_init_layout(&state.module, &ty)
+        .map_err(|message| InterpreterError::Panic { message: message.into() })?
+        .ok_or_else(|| InterpreterError::Panic {
+            message: "InitMemory requires a concrete type witness".into(),
+        })?;
+    let value = materialize_storage_init(state, &layout, zeroed, 0)?;
+    state.set_reg(dst, value);
+    Ok(DispatchResult::Continue)
+}
+
+fn materialize_storage_init(
+    state: &mut InterpreterState,
+    layout: &crate::type_layout::StorageInitLayout,
+    zeroed: bool,
+    depth: usize,
+) -> InterpreterResult<crate::value::Value> {
+    use super::super::super::heap::OBJECT_HEADER_SIZE;
+    use crate::type_layout::{StorageInitLayout, ZeroScalar};
+    use crate::types::TypeId;
+    use crate::value::Value;
+
+    if depth >= 64 {
+        return Err(InterpreterError::Panic {
+            message: "InitMemory layout nesting exceeds depth limit".into(),
+        });
+    }
+    match layout {
+        StorageInitLayout::Scalar(scalar) => Ok(match scalar {
+            ZeroScalar::Unit => Value::unit(),
+            ZeroScalar::Bool => Value::from_bool(false),
+            ZeroScalar::Char => Value::from_char('\0'),
+            ZeroScalar::Int | ZeroScalar::RawPtr => Value::from_i64(0),
+            ZeroScalar::Int128 { signed } => Value::from_i128_raw_signed(0, *signed),
+            ZeroScalar::Float => Value::from_f64(0.0),
+        }),
+        StorageInitLayout::PackedByteArray { length } => {
+            let len = usize::try_from(*length).map_err(|_| InterpreterError::OutOfMemory {
+                requested: usize::MAX,
+                available: MAX_INIT_ALLOC_BYTES,
+            })?;
+            if len > MAX_INIT_ALLOC_BYTES {
+                return Err(InterpreterError::OutOfMemory {
+                    requested: len,
+                    available: MAX_INIT_ALLOC_BYTES,
+                });
+            }
+            let obj = state.heap.alloc_with_init(TypeId::U8, len, |buf| buf.fill(0))?;
+            state.record_allocation();
+            Ok(Value::from_ptr(obj.as_ptr() as *mut u8))
+        }
+        StorageInitLayout::PackedTypedArray { width, float, length } => {
+            let len = usize::try_from(*length).map_err(|_| InterpreterError::OutOfMemory {
+                requested: usize::MAX,
+                available: MAX_INIT_ALLOC_BYTES,
+            })?;
+            let total_bytes = len.checked_mul(*width).ok_or(InterpreterError::OutOfMemory {
+                requested: usize::MAX,
+                available: MAX_INIT_ALLOC_BYTES,
+            })?;
+            if total_bytes > MAX_INIT_ALLOC_BYTES {
+                return Err(InterpreterError::OutOfMemory {
+                    requested: total_bytes,
+                    available: MAX_INIT_ALLOC_BYTES,
+                });
+            }
+            let type_id = if *float {
+                match *width {
+                    4 => TypeId::F32,
+                    _ => TypeId::F64,
+                }
+            } else {
+                match *width {
+                    1 => TypeId::U8,
+                    2 => TypeId::U16,
+                    4 => TypeId::U32,
+                    _ => TypeId::U64,
+                }
+            };
+            let obj = state
+                .heap
+                .alloc_with_init(type_id, total_bytes, |buf| buf.fill(0))?;
+            state.record_allocation();
+            Ok(Value::from_ptr(obj.as_ptr() as *mut u8))
+        }
+        StorageInitLayout::SlotArray { element, length } => {
+            let len = usize::try_from(*length).map_err(|_| InterpreterError::OutOfMemory {
+                requested: usize::MAX,
+                available: MAX_INIT_ALLOC_BYTES,
+            })?;
+            let slot_bytes = len
+                .checked_mul(std::mem::size_of::<Value>())
+                .ok_or(InterpreterError::OutOfMemory {
+                    requested: usize::MAX,
+                    available: MAX_INIT_ALLOC_BYTES,
+                })?;
+            if slot_bytes > MAX_INIT_ALLOC_BYTES {
+                return Err(InterpreterError::OutOfMemory {
+                    requested: slot_bytes,
+                    available: MAX_INIT_ALLOC_BYTES,
+                });
+            }
+            let cap = len.max(1);
+            let backing = state.heap.alloc_array(TypeId::LIST, cap)?;
+            state.record_allocation();
+            let backing_data =
+                unsafe { (backing.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE) as *mut Value };
+            for i in 0..len {
+                let elem_val = materialize_storage_init(state, element, zeroed, depth + 1)?;
+                // SAFETY: `backing` holds `cap >= len` Value slots past OBJECT_HEADER_SIZE.
+                unsafe {
+                    *backing_data.add(i) = elem_val;
+                }
+            }
+            let list = state
+                .heap
+                .alloc(TypeId::LIST, 3 * std::mem::size_of::<Value>())?;
+            state.record_allocation();
+            let data_ptr =
+                unsafe { (list.as_ptr() as *mut u8).add(OBJECT_HEADER_SIZE) as *mut Value };
+            // SAFETY: `list` holds 3 Value slots `[len, cap, backing_ptr]`.
+            unsafe {
+                *data_ptr = Value::from_i64(len as i64);
+                *data_ptr.add(1) = Value::from_i64(cap as i64);
+                *data_ptr.add(2) = Value::from_ptr(backing.as_ptr() as *mut u8);
+            }
+            Ok(Value::from_ptr(list.as_ptr() as *mut u8))
+        }
+        StorageInitLayout::Record { type_id, fields } => {
+            let mut values = Vec::with_capacity(fields.len());
+            for field in fields {
+                values.push(materialize_storage_init(state, field, zeroed, depth + 1)?);
+            }
+            let size = fields.len().max(1) * std::mem::size_of::<Value>();
+            let obj = state.heap.alloc(*type_id, size)?;
+            state.record_allocation();
+            let base = obj.as_ptr() as *mut u8;
+            let data_ptr = unsafe { base.add(OBJECT_HEADER_SIZE) as *mut Value };
+            for (i, val) in values.into_iter().enumerate() {
+                // SAFETY: `obj` holds `fields.len().max(1)` Value slots past OBJECT_HEADER_SIZE.
+                unsafe {
+                    *data_ptr.add(i) = val;
+                }
+            }
+            Ok(Value::from_ptr(base))
+        }
+        StorageInitLayout::Tuple(elements) => {
+            let mut values = Vec::with_capacity(elements.len());
+            for element in elements {
+                values.push(materialize_storage_init(state, element, zeroed, depth + 1)?);
+            }
+            let size = elements.len().max(1) * std::mem::size_of::<Value>();
+            let obj = state.heap.alloc(TypeId::TUPLE, size)?;
+            state.record_allocation();
+            let base = obj.as_ptr() as *mut u8;
+            let data_ptr = unsafe { base.add(OBJECT_HEADER_SIZE) as *mut Value };
+            for (i, val) in values.into_iter().enumerate() {
+                // SAFETY: `obj` holds `elements.len().max(1)` Value slots past OBJECT_HEADER_SIZE.
+                unsafe {
+                    *data_ptr.add(i) = val;
+                }
+            }
+            Ok(Value::from_ptr(base))
+        }
+    }
+}
+
 fn bounded_integer(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
     use crate::Value;
     use crate::instruction::BoundedIntegerOp;
@@ -486,6 +669,7 @@ pub(in super::super) fn handle_extended(
         Some(ExtendedSubOpcode::Exp10) => floating_operation(state, false),
         Some(ExtendedSubOpcode::RemQuo) => floating_operation(state, true),
         Some(ExtendedSubOpcode::ScalarBitcast) => scalar_bitcast(state),
+        Some(ExtendedSubOpcode::InitMemory) => init_memory(state),
         Some(ExtendedSubOpcode::CloneTyped) => super::copy_typed::handle(state),
         Some(ExtendedSubOpcode::RetainCopy) => super::retain_copy::handle(state),
         Some(ExtendedSubOpcode::DropTyped) => super::cbgr::handle_drop_typed(state),

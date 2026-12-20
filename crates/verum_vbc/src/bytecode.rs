@@ -177,6 +177,13 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_type_ref(source, output);
             encode_type_ref(target, output);
         }
+        Instruction::InitMemory { dst, type_ref, zeroed } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::InitMemory.to_byte());
+            encode_reg(*dst, output);
+            output.push(u8::from(*zeroed));
+            encode_type_ref(type_ref, output);
+        }
         Instruction::CloneTyped { dst, src, type_ref } => {
             output.push(Opcode::Extended.to_byte());
             output.push(ExtendedSubOpcode::CloneTyped.to_byte());
@@ -5666,6 +5673,20 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     source: decode_type_ref(data, offset)?,
                     target: decode_type_ref(data, offset)?,
                 }),
+                Some(ExtendedSubOpcode::InitMemory) => {
+                    let dst = decode_reg(data, offset)?;
+                    let zeroed = match decode_u8(data, offset)? {
+                        0 => false,
+                        1 => true,
+                        other => {
+                            return Err(VbcError::Deserialization(format!(
+                                "invalid InitMemory zeroed flag {other}"
+                            )));
+                        }
+                    };
+                    let type_ref = decode_type_ref(data, offset)?;
+                    Ok(Instruction::InitMemory { dst, type_ref, zeroed })
+                }
                 Some(ExtendedSubOpcode::CloneTyped) => Ok(Instruction::CloneTyped {
                     dst: decode_reg(data, offset)?, src: decode_reg(data, offset)?,
                     type_ref: decode_type_ref(data, offset)?,

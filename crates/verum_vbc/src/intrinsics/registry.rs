@@ -471,6 +471,8 @@ pub enum CodegenStrategy {
     RemQuo,
     /// Broadcast into a fixed array using its declared lane element and extent.
     FixedArraySplat,
+    /// Allocate or materialize zeroed or uninitialized storage for the declared type.
+    InitMemory { zeroed: bool },
     /// Inspect an exact declaration after generic substitution.
     TypeInspect(crate::instruction::TypeInspection),
     /// Type-witness query against explicit backend target capabilities.
@@ -763,10 +765,6 @@ pub enum InlineSequenceId {
     /// source of truth for the byte-view materialisation across all
     /// Text representations.
     TextAsBytes,
-    /// uninit: allocate uninitialized memory on stack
-    Uninit,
-    /// zeroed: allocate zeroed memory on stack
-    Zeroed,
     /// cbrt_f64: cube root
     CbrtF64,
     /// expm1_f64: e^x - 1
@@ -1918,6 +1916,7 @@ impl Intrinsic {
             | CodegenStrategy::ScalarBitcast
             | CodegenStrategy::BoundedInteger(_)
             | CodegenStrategy::RemQuo
+            | CodegenStrategy::InitMemory { .. }
             | CodegenStrategy::DirectOpcode(Opcode::Shl | Opcode::Shr | Opcode::Ushr)
             | CodegenStrategy::InlineSequence(InlineSequenceId::RotateLeft)
             // Reading the stored length never visits the buffer. A full-width
@@ -3260,7 +3259,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 0,
         return_count: 1,
-        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::Uninit),
+        strategy: CodegenStrategy::InitMemory { zeroed: false },
         mlir_op: Some("llvm.alloca"),
         doc: "Create uninitialized memory",
     },
@@ -3274,7 +3273,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 0,
         return_count: 1,
-        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::Zeroed),
+        strategy: CodegenStrategy::InitMemory { zeroed: true },
         mlir_op: Some("llvm.alloca"),
         doc: "Create zeroed memory",
     },

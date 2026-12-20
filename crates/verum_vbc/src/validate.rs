@@ -1548,6 +1548,20 @@ impl<'a> Validator<'a> {
                     });
                 }
             }
+            Instruction::InitMemory { dst, type_ref, .. } => {
+                if self.module.header.version_minor < crate::format::TYPED_STORAGE_INIT_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "InitMemory requires VBC 2.149".into(),
+                    });
+                }
+                self.check_reg(*dst, max_reg, &func_name);
+                self.validate_function_operand(type_ref, func);
+                if let Err(reason) = crate::type_layout::storage_init_layout_with(type_ref, |id| self.module.get_type(id)) {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: reason.into(),
+                    });
+                }
+            }
             Instruction::CloneTyped { dst, src, type_ref } => {
                 if self.module.header.version_minor < 57 {
                     self.errors.push(VbcError::InvalidInstructionEncoding {

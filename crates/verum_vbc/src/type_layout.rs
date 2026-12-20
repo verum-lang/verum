@@ -363,3 +363,228 @@ fn unsized_pointee<'a>(
         _ => Some(false),
     }
 }
+
+/// Scalar zero-bit representation shared by `InitMemory` across both tiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroScalar {
+    /// Unit value (`()`).
+    Unit,
+    /// `Bool` (`false`).
+    Bool,
+    /// `Char` (`'\0'`).
+    Char,
+    /// Machine-word integer (`Int`, `Int8..64`, `UInt8..64`, `Byte`).
+    Int,
+    /// 128-bit integer (`Int128`, `UInt128`).
+    Int128 { signed: bool },
+    /// Floating-point scalar (`Float`, `Float32`, `Float64`).
+    Float,
+    /// Raw unsafe thin pointer (`&unsafe T`, `USize`, `ISize`, `TypeId::PTR`).
+    RawPtr,
+}
+
+/// Concrete physical layout produced by `Instruction::InitMemory`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StorageInitLayout {
+    /// Packed 1-byte fixed array (`[Byte; N]`, `[Int8; N]`, `[UInt8; N]`).
+    PackedByteArray { length: u64 },
+    /// Packed multi-byte numeric fixed array (`[Int16..64; N]`, `[Float32/64; N]`).
+    PackedTypedArray { width: usize, float: bool, length: u64 },
+    /// Non-packed fixed array stored as canonical List of `length` Value slots.
+    SlotArray { element: Box<StorageInitLayout>, length: u64 },
+    /// Single-register scalar or null raw pointer.
+    Scalar(ZeroScalar),
+    /// Nominal record/newtype heap object with field layouts in declaration order.
+    Record { type_id: TypeId, fields: Vec<StorageInitLayout> },
+    /// Tuple heap object (`TypeId::TUPLE`) with element layouts in positional order.
+    Tuple(Vec<StorageInitLayout>),
+}
+
+/// Resolve the `InitMemory` storage layout using a module's exact type table.
+pub fn storage_init_layout(
+    module: &VbcModule,
+    ty: &TypeRef,
+) -> Result<Option<StorageInitLayout>, &'static str> {
+    storage_init_layout_with(ty, |id| module.get_type(id))
+}
+
+/// Shared producer/validator/runtime authority for `zeroed`/`uninit` storage.
+/// Returns `Ok(None)` only when an open generic parameter defers concreteness.
+/// Unsupported concrete layouts (managed CBGR references, slices, functions,
+/// `Text`, `List`, `Map`, sums, protocols) are rejected with `Err`.
+pub fn storage_init_layout_with<'a>(
+    ty: &TypeRef,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Result<Option<StorageInitLayout>, &'static str> {
+    storage_init_layout_inner(ty, &lookup, 0)
+}
+
+fn storage_init_layout_inner<'a>(
+    ty: &TypeRef,
+    lookup: &impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+    depth: usize,
+) -> Result<Option<StorageInitLayout>, &'static str> {
+    if depth >= 64 {
+        return Err("storage initialization layout nesting exceeds depth limit");
+    }
+    match ty {
+        TypeRef::Generic(_)
+        | TypeRef::AssociatedProjection { .. }
+        | TypeRef::RecordFieldProjection { .. }
+        | TypeRef::ConstValue(_)
+        | TypeRef::ConstSequence(_) => Ok(None),
+        TypeRef::Reference { tier: CbgrTier::Tier2, inner, .. } => {
+            match unsized_pointee(inner, lookup, depth + 1) {
+                None => Ok(None),
+                Some(false) => Ok(Some(StorageInitLayout::Scalar(ZeroScalar::RawPtr))),
+                Some(true) => Err("zeroed/uninit does not support unsized raw pointers"),
+            }
+        }
+        TypeRef::Reference { .. } => {
+            Err("zeroed/uninit cannot initialize managed CBGR references")
+        }
+        TypeRef::Slice(_) | TypeRef::Dynamic(_) => {
+            Err("zeroed/uninit requires a statically sized storage type")
+        }
+        TypeRef::Function { .. } | TypeRef::Rank2Function { .. } => {
+            Err("zeroed/uninit cannot initialize function values")
+        }
+        TypeRef::Array { element, length } => {
+            if let Some(packed) = crate::array_storage::PackedElement::for_declaration(element, lookup) {
+                let bytes = length
+                    .checked_mul(packed.width as u64)
+                    .filter(|&n| n <= isize::MAX as u64)
+                    .ok_or("array storage size overflow")?;
+                let _ = bytes;
+                if packed.width == 1 {
+                    return Ok(Some(StorageInitLayout::PackedByteArray { length: *length }));
+                }
+                return Ok(Some(StorageInitLayout::PackedTypedArray {
+                    width: packed.width,
+                    float: packed.float,
+                    length: *length,
+                }));
+            }
+            let Some(elem_layout) = storage_init_layout_inner(element, lookup, depth + 1)? else {
+                return Ok(None);
+            };
+            length
+                .checked_mul(abi::VALUE_SLOT_SIZE)
+                .filter(|&n| n <= isize::MAX as u64)
+                .ok_or("array storage size overflow")?;
+            Ok(Some(StorageInitLayout::SlotArray {
+                element: Box::new(elem_layout),
+                length: *length,
+            }))
+        }
+        TypeRef::Tuple(elements) => {
+            if elements.is_empty() {
+                return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Unit)));
+            }
+            let mut layouts = Vec::with_capacity(elements.len());
+            let mut has_open = false;
+            for element in elements {
+                match storage_init_layout_inner(element, lookup, depth + 1)? {
+                    Some(layout) => layouts.push(layout),
+                    None => has_open = true,
+                }
+            }
+            if has_open {
+                return Ok(None);
+            }
+            Ok(Some(StorageInitLayout::Tuple(layouts)))
+        }
+        TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => {
+            if matches!(ty, TypeRef::Concrete(_)) {
+                match *id {
+                    TypeId::UNIT => return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Unit))),
+                    TypeId::BOOL => return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Bool))),
+                    TypeId::CHAR => return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Char))),
+                    TypeId::PTR => return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::RawPtr))),
+                    TypeId::I128 => {
+                        return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Int128 {
+                            signed: true,
+                        })));
+                    }
+                    TypeId::U128 => {
+                        return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Int128 {
+                            signed: false,
+                        })));
+                    }
+                    _ if id.is_integer() => {
+                        return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Int)));
+                    }
+                    _ if id.is_float() => {
+                        return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Float)));
+                    }
+                    TypeId::TEXT
+                    | TypeId::NEVER
+                    | TypeId::RESERVED
+                    | TypeId::TOKEN_STREAM
+                    | TypeId::TOKEN
+                    | TypeId::TOKEN_KIND
+                    | TypeId::SPAN => {
+                        return Err("zeroed/uninit cannot initialize managed runtime types");
+                    }
+                    _ => {}
+                }
+            }
+            if id.is_semantic_type() || *id == TypeId::TEXT || *id == TypeId::NEVER {
+                return Err("zeroed/uninit cannot initialize managed containers or sum types");
+            }
+            let descriptor = lookup(*id)
+                .ok_or("zeroed/uninit requires a declared type layout")?;
+            match descriptor.kind {
+                TypeKind::Unit => Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Unit))),
+                TypeKind::Alias => {
+                    let Some(target) = alias_target(ty, descriptor) else {
+                        return if ty.is_generic() {
+                            Ok(None)
+                        } else {
+                            Err("zeroed/uninit alias target could not be resolved")
+                        };
+                    };
+                    storage_init_layout_inner(&target, lookup, depth + 1)
+                }
+                TypeKind::Record | TypeKind::Newtype | TypeKind::Tuple => {
+                    let args = match ty {
+                        TypeRef::Instantiated { args, .. } => args.as_slice(),
+                        _ => &[],
+                    };
+                    if args.len() != descriptor.type_params.len() {
+                        return Err("zeroed/uninit generic record requires exact type arguments");
+                    }
+                    let subst = crate::mono::TypeSubstitution::new(&descriptor.type_params, args);
+                    let mut fields = Vec::with_capacity(descriptor.fields.len());
+                    let mut has_open = false;
+                    for field in &descriptor.fields {
+                        let declared = field.declaration_type.as_ref().unwrap_or(&field.type_ref);
+                        let concrete = subst
+                            .apply(declared)
+                            .map_err(|_| "zeroed/uninit field substitution failed")?;
+                        match storage_init_layout_inner(&concrete, lookup, depth + 1)? {
+                            Some(layout) => fields.push(layout),
+                            None => has_open = true,
+                        }
+                    }
+                    if has_open {
+                        return Ok(None);
+                    }
+                    Ok(Some(StorageInitLayout::Record {
+                        type_id: *id,
+                        fields,
+                    }))
+                }
+                TypeKind::Sum
+                | TypeKind::Protocol
+                | TypeKind::Primitive
+                | TypeKind::Array
+                | TypeKind::Tensor
+                | TypeKind::Slice
+                | TypeKind::Function => {
+                    Err("zeroed/uninit does not support sum, protocol, slice, function, or unlowered nominal types")
+                }
+            }
+        }
+    }
+}

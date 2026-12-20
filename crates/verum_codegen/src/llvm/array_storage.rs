@@ -336,6 +336,12 @@ impl PrivatePackedArrays {
                 self.assign(*dst, None);
             }
             I::Assert { .. } | I::Nop => {}
+            I::InitMemory { dst, .. } => {
+                let private = facts.get(*dst).and_then(|fact| {
+                    matches!(fact, ArrayResultFact::Packed { .. }).then_some((self.instruction, fact))
+                });
+                self.assign(*dst, private);
+            }
             I::MemExtended { sub_op, operands } if *sub_op == MemSubOpcode::X25519ScalarMult.to_byte() => {
                 let Ok((dst, _)) = verum_vbc::encoding::decode_x25519_operands(operands, &mut 0) else { return false };
                 self.assign(dst, facts.get(dst).map(|fact| (self.instruction, fact)));
@@ -757,6 +763,23 @@ impl ArrayStorage {
     }
 
     fn packed_destination(&self, instruction: &Instruction) -> Result<Maybe<Reg>> {
+        if let Instruction::InitMemory {
+            dst,
+            type_ref: TypeRef::Array { element, .. },
+            ..
+        } = instruction
+            && let Some(packed) = verum_vbc::array_storage::PackedElement::for_element(element)
+        {
+            if self.has_generic_access && !self.straight_line
+                && !(packed.width > 1 && self.private_typed.contains(dst))
+                && !(packed.width == 1 && self.private_byte_output == Some(*dst))
+            {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    format!("InitMemory produces r{} with no proof of separate storage for packed arrays and generic container accesses across control flow", dst.0).into(),
+                ));
+            }
+            return Ok(Some(*dst));
+        }
         let Some((kind, operands)) = Self::packed_producer(instruction) else {
             return Ok(None);
         };

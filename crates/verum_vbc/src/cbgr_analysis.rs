@@ -278,6 +278,7 @@ impl VbcEscapeAnalyzer {
                 | Instruction::TypeIdentity { dst, .. } | Instruction::TypeInspect { dst, .. }
                 | Instruction::TypeLayout { dst, .. }
                 | Instruction::ScalarBitcast { dst, .. }
+                | Instruction::InitMemory { dst, .. }
                 | Instruction::Exp10 { dst, .. }
                 | Instruction::LoadF { dst, .. }
                 | Instruction::LoadTrue { dst }

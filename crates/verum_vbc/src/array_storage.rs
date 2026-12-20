@@ -167,6 +167,29 @@ impl ArrayResultFacts {
                 self.values.insert(*dst, ArrayResultFact::List);
                 self.fresh_lists.insert(*dst);
             }
+            I::InitMemory { dst, type_ref: TypeRef::Array { element, length }, .. } => {
+                self.forget(*dst);
+                if let Some(packed) = PackedElement::for_element(element) {
+                    if length
+                        .checked_mul(packed.width as u64)
+                        .is_some_and(|n| n <= isize::MAX as u64)
+                    {
+                        self.values.insert(
+                            *dst,
+                            ArrayResultFact::Packed {
+                                width: packed.width,
+                                float: packed.float,
+                                count: *length,
+                            },
+                        );
+                    }
+                } else if !element.is_generic() {
+                    self.values.insert(*dst, ArrayResultFact::List);
+                }
+            }
+            I::InitMemory { dst, .. } => {
+                self.forget(*dst);
+            }
             I::TensorExtended { sub_op, operands }
                 if crate::instruction::TensorSubOpcode::from_byte(*sub_op)
                     == Some(crate::instruction::TensorSubOpcode::TensorFromSliceUsize) =>
