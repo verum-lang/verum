@@ -25,6 +25,7 @@
 module core.security.zk.halo2.verifier;
 mount core.security.zk.halo2.prover.{Halo2Proof, VerifyingKey};
 mount core.security.zk.halo2.srs.{UniversalSrs};
+mount core.security.zk.halo2.engine.{halo2_verify_impl, halo2_verify_batch_impl};
 
 // =============================================================================
 // Errors
@@ -33,7 +34,7 @@ mount core.security.zk.halo2.srs.{UniversalSrs};
 public type VerifierError is
     /// Public-inputs vector is the wrong length for the verifying key's
     /// circuit (every Instance column needs exactly one Fp value).
-    | PublicInputArity { expected: Int, got: Int }
+    | PublicInputArity { public expected: Int, public got: Int }
     /// Wire-format of the proof is invalid (truncated, wrong header,
     /// elements off-curve).
     | MalformedProof(Text)
@@ -78,18 +79,7 @@ public fn verify(
     proof:        &Halo2Proof,
     srs:          &UniversalSrs,
 ) -> Result<(), VerifierError> {
-    match @intrinsic(
-        "verum.crypto.halo2_verify",
-        vk, public_inputs, proof, srs
-    ) {
-        VerifyResult.Accepted              => Result.Ok(()),
-        VerifyResult.Rejected              => Result.Err(VerifierError.VerificationFailed),
-        VerifyResult.PublicInputArity(e, g) => Result.Err(VerifierError.PublicInputArity { expected: e, got: g }),
-        VerifyResult.MalformedProof(why)   => Result.Err(VerifierError.MalformedProof(why)),
-        VerifyResult.MalformedInput(idx)   => Result.Err(MalformedPublicInput(idx)),
-        VerifyResult.SrsMismatch           => Result.Err(VerifierError.SrsMismatch),
-        VerifyResult.Backend(why)          => Result.Err(BackendError(why)),
-    }
+    halo2_verify_impl(vk, public_inputs, proof, srs)
 }
 
 /// Verify N proofs that all share `vk`. Pairing equations combine via
@@ -103,29 +93,5 @@ public fn verify_batch(
     if proofs_with_inputs.is_empty() {
         return Result.Ok(());
     }
-    match @intrinsic(
-        "verum.crypto.halo2_verify_batch",
-        vk, proofs_with_inputs, srs
-    ) {
-        VerifyResult.Accepted              => Result.Ok(()),
-        VerifyResult.Rejected              => Result.Err(VerifierError.VerificationFailed),
-        VerifyResult.PublicInputArity(e, g) => Result.Err(VerifierError.PublicInputArity { expected: e, got: g }),
-        VerifyResult.MalformedProof(why)   => Result.Err(VerifierError.MalformedProof(why)),
-        VerifyResult.MalformedInput(idx)   => Result.Err(MalformedPublicInput(idx)),
-        VerifyResult.SrsMismatch           => Result.Err(VerifierError.SrsMismatch),
-        VerifyResult.Backend(why)          => Result.Err(BackendError(why)),
-    }
+    halo2_verify_batch_impl(vk, proofs_with_inputs, srs)
 }
-
-// =============================================================================
-// Internal — backend response variants
-// =============================================================================
-
-type VerifyResult is
-    | Accepted
-    | Rejected
-    | PublicInputArity(Int, Int)
-    | MalformedProof(Text)
-    | MalformedInput(Int)
-    | SrsMismatch
-    | Backend(Text);

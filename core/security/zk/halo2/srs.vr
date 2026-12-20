@@ -35,6 +35,12 @@
 )
 module core.security.zk.halo2.srs;
 
+mount core.security.ecc.bls12_381.{G1Point, G2Point};
+mount core.security.zk.halo2.engine.{
+    srs_setup_impl, srs_setup_mpc_impl, srs_verify_impl,
+    srs_serialize_impl, srs_load_impl,
+};
+
 // =============================================================================
 // Parameters
 // =============================================================================
@@ -42,15 +48,15 @@ module core.security.zk.halo2.srs;
 public type SrsParams is {
     /// Capacity exponent. Number of polynomial commits per circuit
     /// upper-bounded by `2^k`.
-    k:           Int,
+    public k:           Int,
     /// Application label baked into the ceremony transcript. Two SRSs
     /// produced from the same τ but different labels are *distinct*
     /// public objects; cross-using them across applications is rejected.
-    label:       Text,
+    public label:       Text,
     /// Ceremony participants' public keys (BLS12-381 pubkeys), in
     /// chronological order. Used to verify the ceremony transcript's
     /// hash chain.
-    participants: List<List<Byte>>,
+    public participants: List<List<Byte>>,
 };
 
 implement SrsParams {
@@ -72,36 +78,24 @@ implement SrsParams {
 /// the OS pages-on-demand from a few-GB file); the Verum surface
 /// exposes only verification-relevant metadata.
 public type UniversalSrs is {
-    params:        SrsParams,
+    public params:        SrsParams,
     /// 32-byte BLAKE3 digest over the canonical encoding of the
     /// G1/G2 powers + the participant transcript. Use this as the
     /// content-address of the SRS in any registry.
-    transcript_hash: [Byte; 32],
-    /// Opaque integer — runtime-side handle into the loaded SRS.
+    public transcript_hash: [Byte; 32],
+    /// Legacy handle identifier retained for wire compatibility.
     handle:        Int,
+    g1_powers:     List<G1Point>,
+    g2_gen:        G2Point,
+    g2_tau:        G2Point,
 };
-
-// =============================================================================
-// Setup — produces a fresh SRS via a one-shot ceremony
-// =============================================================================
-//
-// This is the *trusted* step: the ceremony's randomness must be
-// non-recoverable. Production deployments run a multi-party
-// computation (perpetual-powers-of-tau), each participant
-// contributing entropy and proving they did. The chain operator
-// commits the final transcript hash to genesis.
-// =============================================================================
 
 /// Run a single-machine ceremony — for development / testnet only.
 /// **Do not use in production**: a single-machine ceremony has no
 /// distributed-trust guarantee. Production runs `setup_with_entropy`
 /// across N participants and chain-anchors each contribution.
 public fn setup(params: SrsParams) -> Result<UniversalSrs, SrsError> {
-    let result: SrsSetupResult = @intrinsic("verum.crypto.halo2_srs_setup", params);
-    match result {
-        SrsSetupResult.Ok(srs) => Ok(srs),
-        SrsSetupResult.Err(why) => Err(SrsError.SetupFailed(why)),
-    }
+    srs_setup_impl(params)
 }
 
 /// Multi-party setup — accepts a list of participant entropy blobs.
@@ -119,17 +113,27 @@ public fn setup_with_entropy(
     if contributions.len() != params.participants.len() {
         return Err(SrsError.SetupFailed(f"|contributions| ≠ |participants|"));
     }
-    let result: SrsSetupResult = @intrinsic(
-        "verum.crypto.halo2_srs_setup_mpc",
-        params, contributions
-    );
-    match result {
-        SrsSetupResult.Ok(srs)   => Ok(srs),
-        SrsSetupResult.Err(why)  => Err(SrsError.SetupFailed(why)),
-    }
+    srs_setup_mpc_impl(params, contributions)
 }
 
 implement UniversalSrs {
+    public(in core.security.zk.halo2) fn from_parts(
+        params: SrsParams,
+        transcript_hash: [Byte; 32],
+        handle: Int,
+        g1_powers: List<G1Point>,
+        g2_gen: G2Point,
+        g2_tau: G2Point,
+    ) -> UniversalSrs {
+        UniversalSrs { params, transcript_hash, handle, g1_powers, g2_gen, g2_tau }
+    }
+
+    public(in core.security.zk.halo2) fn params_ref(&self) -> &SrsParams { &self.params }
+    public(in core.security.zk.halo2) fn transcript_hash_val(&self) -> [Byte; 32] { self.transcript_hash }
+    public(in core.security.zk.halo2) fn g1_powers_ref(&self) -> &List<G1Point> { &self.g1_powers }
+    public(in core.security.zk.halo2) fn g2_gen_val(&self) -> G2Point { self.g2_gen }
+    public(in core.security.zk.halo2) fn g2_tau_val(&self) -> G2Point { self.g2_tau }
+
     /// Largest circuit dimension exponent supported by this SRS.
     public pure fn capacity_exponent(&self) -> Int { self.params.k }
 
@@ -138,26 +142,19 @@ implement UniversalSrs {
     /// pairing on the side h_τ basis. This is what the chain runs at
     /// genesis to authenticate the ceremony output.
     public fn verify(&self) -> Result<(), SrsError> {
-        match @intrinsic("verum.crypto.halo2_srs_verify", self) {
-            true  => Ok(()),
-            false => Err(SrsError.IntegrityFailed),
-        }
+        srs_verify_impl(self)
     }
 
     /// Load an SRS from on-disk bytes. The digest is recomputed and
     /// compared against the committed transcript hash; mismatch raises
     /// `IntegrityFailed`.
     public fn load(bytes: &[Byte], params: SrsParams) -> Result<UniversalSrs, SrsError> {
-        match @intrinsic("verum.crypto.halo2_srs_load", bytes, params) {
-            SrsLoadResult.Ok(srs)  => Ok(srs),
-            SrsLoadResult.Err(why) => Err(SrsError.LoadFailed(why)),
-        }
+        srs_load_impl(bytes, params)
     }
 
-    /// Serialise to wire bytes. The encoded format is the IETF
-    /// "Plonkish-SRS" CBOR with deterministic ordering.
+    /// Serialise to wire bytes.
     public fn serialize(&self) -> List<Byte> {
-        @intrinsic("verum.crypto.halo2_srs_serialize", self)
+        srs_serialize_impl(self)
     }
 }
 
@@ -182,15 +179,3 @@ implement Display for SrsError {
         }
     }
 }
-
-// =============================================================================
-// Internal — backend response variants
-// =============================================================================
-
-type SrsSetupResult is
-    | Ok(UniversalSrs)
-    | Err(Text);
-
-type SrsLoadResult is
-    | Ok(UniversalSrs)
-    | Err(Text);

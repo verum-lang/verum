@@ -83,6 +83,7 @@
 module core.security.zk.halo2;
 
 public module circuit;
+module engine;
 public module prover;
 public module verifier;
 public module srs;
@@ -105,7 +106,8 @@ public mount .circuit.{
 };
 
 public mount .prover.{
-    Halo2Proof, ProvingKey, VerifyingKey, precompute, prove, prove_with_aux, ProverError,
+    Halo2Proof, ProvingKey, VerifyingKey, precompute, prove, prove_with_aux,
+    prove_witness, prove_witness_with_aux, ProverError,
 };
 
 public mount .verifier.{

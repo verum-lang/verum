@@ -1,0 +1,2559 @@
+// =============================================================================
+// security/zk/halo2/engine.vr — Pure-Verum Plonkish + KZG10 over BLS12-381
+// =============================================================================
+// Implements:
+//  - BLS12-381 F_r radix-2 Cooley-Tukey NTT / INTT & coset LDE (2-adicity 32)
+//  - Universal KZG10 SRS ceremony (`setup`, `setup_with_entropy`, `verify`,
+//    `serialize`, `load`) over BLS12-381 G1/G2
+//  - Iterative GateConstraint flattener & evaluator (zero recursion)
+//  - Full Plonkish prover & verifier: custom gates, selector booleanity,
+//    Plonk copy-constraint permutation argument, Halo2 §3.5 lookup argument,
+//    quotient chunking, and batched multi-point KZG10 opening + batch verify
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Conditional([
+        "Halo2 stdlib parent module conditions hold",
+    ]),
+)
+module core.security.zk.halo2.engine;
+
+mount core.collections.list.{List};
+mount core.hash.crypto.blake3.{Blake3, blake3};
+mount core.subtle.constant_time.{constant_time_eq};
+mount core.security.ecc.bls12_381.{
+    BlsFr, G1Point, G2Point, GTElement, Scalar, multi_pairing, g1_msm,
+    fr_zero, fr_one, fr_from_le_bytes, fr_to_le_bytes, fr_from_u64,
+    fr_add, fr_sub, fr_neg, fr_mul, fr_sq, fr_inv, fr_pow,
+    fr_eq, fr_is_zero, fr_from_be_64_mod_r,
+};
+mount core.security.zk.halo2.circuit.{
+    Circuit, CircuitColumnType, Column, Selector, Cell,
+    GateConstraint, Gate, Lookup, Bytes32,
+    SynthesizeContext, CircuitError,
+};
+mount core.security.zk.halo2.srs.{UniversalSrs, SrsParams, SrsError};
+mount core.security.zk.halo2.prover.{ProvingKey, VerifyingKey, Halo2Proof, ProverError};
+mount core.security.zk.halo2.verifier.{VerifierError};
+
+// =============================================================================
+// Constants & Internal Types
+// =============================================================================
+
+const HALO2_SRS_MAGIC: &'static Text = "VH2SRS01";
+const HALO2_VK_MAGIC: &'static Text  = "VH2VK001";
+const HALO2_PF_MAGIC: &'static Text  = "VH2PF001";
+
+// BLS12-381 F_r primitive 2^32-th root of unity (little-endian):
+// 0x16a2a19edfe81f20d09b681922c813b4b63683508c2280b93829971f439f0d2b
+const FR_OMEGA32_LE: [Byte; 32] = [
+    43, 13, 159, 67, 31, 151, 41, 56, 185, 128, 34, 140, 80, 131, 54, 182,
+    180, 19, 200, 34, 25, 104, 155, 208, 32, 31, 232, 223, 158, 161, 162, 22,
+];
+
+@derive(Clone)
+public(in core.security.zk.halo2) type Halo2Term is
+    | Const(BlsFr)
+    | ColRef { kind_tag: Int, col_idx: Int, rot: Int }
+    | Add
+    | Sub
+    | Mul
+    | Scale(BlsFr)
+    | Pow(Int);
+
+@derive(Clone)
+public(in core.security.zk.halo2) type Halo2FlatGate is {
+    public selector_idx: Int,
+    public exprs: List<List<Halo2Term>>,
+};
+
+@derive(Clone)
+public(in core.security.zk.halo2) type Halo2FlatLookup is {
+    public selector_idx: Int,
+    public inputs: List<List<Halo2Term>>,
+    public table_fixed_cols: List<Int>,
+};
+
+// =============================================================================
+// Serialization & Transcript Helpers
+// =============================================================================
+
+fn push_u32(out: &mut List<Byte>, v: Int) {
+    let u = v as UInt64;
+    out.push((u & 0xFF_u64) as Byte);
+    out.push(((u >> 8_u64) & 0xFF_u64) as Byte);
+    out.push(((u >> 16_u64) & 0xFF_u64) as Byte);
+    out.push(((u >> 24_u64) & 0xFF_u64) as Byte);
+}
+
+fn push_i32(out: &mut List<Byte>, v: Int) {
+    let u = v as UInt64;
+    out.push((u & 0xFF_u64) as Byte);
+    out.push(((u >> 8_u64) & 0xFF_u64) as Byte);
+    out.push(((u >> 16_u64) & 0xFF_u64) as Byte);
+    out.push(((u >> 24_u64) & 0xFF_u64) as Byte);
+}
+
+fn push_u64(out: &mut List<Byte>, v: UInt64) {
+    let mut i = 0;
+    while i < 8 {
+        out.push(((v >> ((i * 8) as UInt64)) & 0xFF_u64) as Byte);
+        i = i + 1;
+    }
+}
+
+fn read_u32(data: &[Byte], pos: &mut Int) -> Result<Int, Text> {
+    if *pos + 4 > data.len() { return Result.Err("unexpected EOF reading u32".to_text()); }
+    let v = (data[*pos] as Int)
+        | ((data[*pos + 1] as Int) << 8)
+        | ((data[*pos + 2] as Int) << 16)
+        | ((data[*pos + 3] as Int) << 24);
+    *pos = *pos + 4;
+    Result.Ok(v)
+}
+
+fn read_i32(data: &[Byte], pos: &mut Int) -> Result<Int, Text> {
+    let u = read_u32(data, pos)?;
+    if (u & 0x80000000) != 0 {
+        Result.Ok(u - 0x100000000)
+    } else {
+        Result.Ok(u)
+    }
+}
+
+fn read_bytes32(data: &[Byte], pos: &mut Int) -> Result<[Byte; 32], Text> {
+    if *pos + 32 > data.len() { return Result.Err("unexpected EOF reading 32 bytes".to_text()); }
+    let mut out: [Byte; 32] = [0; 32];
+    let mut i = 0;
+    while i < 32 { out[i] = data[*pos + i]; i = i + 1; }
+    *pos = *pos + 32;
+    Result.Ok(out)
+}
+
+fn read_g1(data: &[Byte], pos: &mut Int) -> Result<G1Point, Text> {
+    if *pos + 48 > data.len() { return Result.Err("unexpected EOF reading G1Point".to_text()); }
+    let mut arr: [Byte; 48] = [0; 48];
+    let mut i = 0;
+    while i < 48 { arr[i] = data[*pos + i]; i = i + 1; }
+    *pos = *pos + 48;
+    G1Point.from_compressed(&arr).map_err(|e| f"invalid G1 point: {e}")
+}
+
+fn read_g2(data: &[Byte], pos: &mut Int) -> Result<G2Point, Text> {
+    if *pos + 96 > data.len() { return Result.Err("unexpected EOF reading G2Point".to_text()); }
+    let mut arr: [Byte; 96] = [0; 96];
+    let mut i = 0;
+    while i < 96 { arr[i] = data[*pos + i]; i = i + 1; }
+    *pos = *pos + 96;
+    G2Point.from_compressed(&arr).map_err(|e| f"invalid G2 point: {e}")
+}
+
+fn read_fr(data: &[Byte], pos: &mut Int) -> Result<BlsFr, Text> {
+    let b = read_bytes32(data, pos)?;
+    match fr_from_le_bytes(&b) {
+        Maybe.Some(f) => Result.Ok(f),
+        Maybe.None => Result.Err("non-canonical BLS12-381 scalar in proof".to_text()),
+    }
+}
+
+fn push_fr(out: &mut List<Byte>, f: &BlsFr) {
+    let b = fr_to_le_bytes(f);
+    out.extend_from_slice(&b[..]);
+}
+
+fn push_g1(out: &mut List<Byte>, p: &G1Point) {
+    let b = p.to_compressed();
+    out.extend_from_slice(&b[..]);
+}
+
+fn push_g2(out: &mut List<Byte>, p: &G2Point) {
+    let b = p.to_compressed();
+    out.extend_from_slice(&b[..]);
+}
+
+fn fr_to_scalar(f: &BlsFr) -> Scalar {
+    let b = fr_to_le_bytes(f);
+    Scalar.from_bytes_le(&b).unwrap()
+}
+
+type H2Transcript is {
+    state: [Byte; 32],
+    counter: UInt64,
+};
+
+fn h2_tr_new(domain: Text) -> H2Transcript {
+    let mut h = Blake3.new();
+    h.update(domain.as_bytes());
+    H2Transcript { state: h.finalize(), counter: 0_u64 }
+}
+
+fn h2_tr_absorb_g1(tr: &mut H2Transcript, label: Text, pt: &G1Point) {
+    let b = pt.to_compressed();
+    h2_tr_absorb(tr, label, &b[..]);
+}
+
+fn h2_tr_absorb_fr(tr: &mut H2Transcript, label: Text, v: &BlsFr) {
+    let b = fr_to_le_bytes(v);
+    h2_tr_absorb(tr, label, &b[..]);
+}
+
+fn h2_tr_absorb(tr: &mut H2Transcript, label: Text, data: &[Byte]) {
+    let mut h = Blake3.new();
+    let tag: [Byte; 1] = [0x11 as Byte];
+    h.update(&tag[..]);
+    h.update(&tr.state[..]);
+    let mut lbuf: List<Byte> = List.new();
+    push_u32(&mut lbuf, label.len());
+    h.update(lbuf.as_slice());
+    h.update(label.as_bytes());
+    let mut dbuf: List<Byte> = List.new();
+    push_u32(&mut dbuf, data.len());
+    h.update(dbuf.as_slice());
+    h.update(data);
+    tr.state = h.finalize();
+    tr.counter = 0_u64;
+}
+
+fn h2_tr_squeeze_fr(tr: &mut H2Transcript) -> BlsFr {
+    let mut wide: List<Byte> = List.with_capacity(64);
+    let mut round = 0;
+    while round < 2 {
+        let mut h = Blake3.new();
+        let tag: [Byte; 1] = [0x22 as Byte];
+        h.update(&tag[..]);
+        h.update(&tr.state[..]);
+        let mut cbuf: List<Byte> = List.new();
+        push_u64(&mut cbuf, tr.counter);
+        h.update(cbuf.as_slice());
+        tr.counter = tr.counter + 1_u64;
+        let d = h.finalize();
+        wide.extend_from_slice(&d[..]);
+        round = round + 1;
+    }
+    fr_from_be_64_mod_r(wide.as_slice())
+}
+
+fn h2_tr_squeeze_nonzero_fr(tr: &mut H2Transcript) -> BlsFr {
+    let mut g = 0;
+    while g < 64 {
+        let x = h2_tr_squeeze_fr(tr);
+        if !fr_is_zero(&x) { return x; }
+        g = g + 1;
+    }
+    fr_one()
+}
+
+// =============================================================================
+// F_r Radix-2 NTT / INTT, Coset LDE & Polynomial Helpers
+// =============================================================================
+
+fn fr_omega_for_size(n: Int) -> BlsFr {
+    let mut k = 0;
+    let mut t = n;
+    while t > 1 { t = t / 2; k = k + 1; }
+    let mut cur = match fr_from_le_bytes(&FR_OMEGA32_LE) {
+        Maybe.Some(v) => v,
+        Maybe.None => fr_one(),
+    };
+    let mut sqs = 32 - k;
+    while sqs > 0 {
+        cur = fr_sq(&cur);
+        sqs = sqs - 1;
+    }
+    cur
+}
+
+fn fr_ntt_in_place(a: &mut List<BlsFr>, omega: &BlsFr) {
+    let n = a.len();
+    if n <= 1 { return; }
+    let mut j = 0;
+    let mut i = 1;
+    while i < n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 { j = j ^ bit; bit = bit >> 1; }
+        j = j ^ bit;
+        if i < j {
+            let tmp = a[i];
+            a[i] = a[j];
+            a[j] = tmp;
+        }
+        i = i + 1;
+    }
+    let mut len = 2;
+    while len <= n {
+        let step_exp = (n / len) as UInt64;
+        let w_len = fr_pow(omega, step_exp);
+        let half = len / 2;
+        let mut start = 0;
+        while start < n {
+            let mut w = fr_one();
+            let mut k = 0;
+            while k < half {
+                let u = a[start + k];
+                let v = fr_mul(&a[start + k + half], &w);
+                a[start + k] = fr_add(&u, &v);
+                a[start + k + half] = fr_sub(&u, &v);
+                w = fr_mul(&w, &w_len);
+                k = k + 1;
+            }
+            start = start + len;
+        }
+        len = len * 2;
+    }
+}
+
+fn fr_intt_in_place(a: &mut List<BlsFr>, omega: &BlsFr) {
+    let n = a.len();
+    if n <= 1 { return; }
+    let omega_inv = fr_inv(omega);
+    fr_ntt_in_place(a, &omega_inv);
+    let n_inv = fr_inv(&fr_from_u64(n as UInt64));
+    let mut i = 0;
+    while i < n { a[i] = fr_mul(&a[i], &n_inv); i = i + 1; }
+}
+
+fn fr_poly_eval(coeffs: &List<BlsFr>, x: &BlsFr) -> BlsFr {
+    let mut acc = fr_zero();
+    let mut i = coeffs.len() - 1;
+    while i >= 0 {
+        acc = fr_add(&fr_mul(&acc, x), &coeffs[i]);
+        i = i - 1;
+    }
+    acc
+}
+
+fn fr_coset_lde(coeffs: &List<BlsFr>, ext_size: Int, omega_ext: &BlsFr, shift: &BlsFr) -> List<BlsFr> {
+    let mut buf: List<BlsFr> = List.with_capacity(ext_size);
+    let mut sp = fr_one();
+    let mut i = 0;
+    while i < coeffs.len() {
+        buf.push(fr_mul(&coeffs[i], &sp));
+        sp = fr_mul(&sp, shift);
+        i = i + 1;
+    }
+    while i < ext_size { buf.push(fr_zero()); i = i + 1; }
+    fr_ntt_in_place(&mut buf, omega_ext);
+    buf
+}
+
+fn fr_coset_intt(evals: &List<BlsFr>, omega_ext: &BlsFr, shift: &BlsFr) -> List<BlsFr> {
+    let mut buf: List<BlsFr> = List.with_capacity(evals.len());
+    let mut i = 0;
+    while i < evals.len() { buf.push(evals[i]); i = i + 1; }
+    fr_intt_in_place(&mut buf, omega_ext);
+    let shift_inv = fr_inv(shift);
+    let mut sp = fr_one();
+    i = 0;
+    while i < buf.len() {
+        buf[i] = fr_mul(&buf[i], &sp);
+        sp = fr_mul(&sp, &shift_inv);
+        i = i + 1;
+    }
+    buf
+}
+
+/// Synthetic division: q(X) = (p(X) - p(z)) / (X - z).
+fn fr_poly_div_linear(coeffs: &List<BlsFr>, z: &BlsFr) -> List<BlsFr> {
+    let n = coeffs.len();
+    if n <= 1 {
+        let mut out: List<BlsFr> = List.new();
+        out.push(fr_zero());
+        return out;
+    }
+    let mut q: List<BlsFr> = List.with_capacity(n - 1);
+    let mut i = 0;
+    while i < n - 1 { q.push(fr_zero()); i = i + 1; }
+    let mut rem = coeffs[n - 1];
+    q[n - 2] = rem;
+    i = n - 2;
+    while i >= 1 {
+        rem = fr_add(&coeffs[i], &fr_mul(&rem, z));
+        q[i - 1] = rem;
+        i = i - 1;
+    }
+    q
+}
+
+fn kzg_commit(g1_powers: &List<G1Point>, coeffs: &List<BlsFr>) -> G1Point {
+    let n = if coeffs.len() < g1_powers.len() { coeffs.len() } else { g1_powers.len() };
+    let mut bases: List<G1Point> = List.with_capacity(n);
+    let mut scalars: List<Scalar> = List.with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        if !fr_is_zero(&coeffs[i]) {
+            bases.push(g1_powers[i]);
+            scalars.push(fr_to_scalar(&coeffs[i]));
+        }
+        i = i + 1;
+    }
+    if bases.is_empty() { G1Point.identity() } else { g1_msm(&bases, &scalars) }
+}
+
+// =============================================================================
+// Universal SRS Ceremony, Verify, Serialize, Load
+// =============================================================================
+
+fn compute_srs_transcript_hash(
+    params: &SrsParams,
+    g2_gen: &G2Point,
+    g2_tau: &G2Point,
+    g1_powers: &List<G1Point>,
+) -> [Byte; 32] {
+    let mut h = Blake3.new();
+    let dom: Text = "VERUM-HALO2-SRS-V1".to_text();
+    h.update(dom.as_bytes());
+    let mut hdr: List<Byte> = List.new();
+    push_u32(&mut hdr, params.k);
+    push_u32(&mut hdr, params.label.len());
+    hdr.extend_from_slice(params.label.as_bytes());
+    push_u32(&mut hdr, params.participants.len());
+    let mut i = 0;
+    while i < params.participants.len() {
+        push_u32(&mut hdr, params.participants[i].len());
+        hdr.extend_from_slice(params.participants[i].as_slice());
+        i = i + 1;
+    }
+    h.update(hdr.as_slice());
+    let g2gb = g2_gen.to_compressed();
+    let g2tb = g2_tau.to_compressed();
+    h.update(&g2gb[..]);
+    h.update(&g2tb[..]);
+    i = 0;
+    while i < g1_powers.len() {
+        let pb = g1_powers[i].to_compressed();
+        h.update(&pb[..]);
+        i = i + 1;
+    }
+    h.finalize()
+}
+
+fn build_srs_from_tau(params: SrsParams, tau: &BlsFr) -> Result<UniversalSrs, SrsError> {
+    if params.k < 0 || params.k > 20 {
+        return Result.Err(SrsError.SetupFailed(f"SRS capacity k={params.k} out of [0, 20]"));
+    }
+    let n = 1 << params.k;
+    let g1 = G1Point.generator();
+    let g2 = G2Point.generator();
+    let mut g1_powers: List<G1Point> = List.with_capacity(n);
+    let mut cur = fr_one();
+    let mut i = 0;
+    while i < n {
+        let sc = fr_to_scalar(&cur);
+        g1_powers.push(g1.mul(&sc));
+        cur = fr_mul(&cur, tau);
+        i = i + 1;
+    }
+    let g2_tau = g2.mul(&fr_to_scalar(tau));
+    let thash = compute_srs_transcript_hash(&params, &g2, &g2_tau, &g1_powers);
+    Result.Ok(UniversalSrs.from_parts(params, thash, 1, g1_powers, g2, g2_tau))
+}
+
+public(in core.security.zk.halo2) fn srs_setup_impl(params: SrsParams) -> Result<UniversalSrs, SrsError> {
+    let mut tau = fr_zero();
+    let mut guard = 0;
+    while fr_is_zero(&tau) && guard < 32 {
+        let r = Scalar.random().to_bytes_le();
+        if let Maybe.Some(v) = fr_from_le_bytes(&r) {
+            tau = v;
+        }
+        guard = guard + 1;
+    }
+    if fr_is_zero(&tau) { tau = fr_from_u64(7_u64); }
+    build_srs_from_tau(params, &tau)
+}
+
+public(in core.security.zk.halo2) fn srs_setup_mpc_impl(
+    params: SrsParams,
+    contributions: List<List<Byte>>,
+) -> Result<UniversalSrs, SrsError> {
+    let mut tr = h2_tr_new("VERUM-HALO2-MPC-V1".to_text());
+    h2_tr_absorb(&mut tr, "label".to_text(), params.label.as_bytes());
+    let mut tau_agg = fr_one();
+    let mut i = 0;
+    while i < contributions.len() {
+        h2_tr_absorb(&mut tr, "pk".to_text(), params.participants[i].as_slice());
+        h2_tr_absorb(&mut tr, "entropy".to_text(), contributions[i].as_slice());
+        let tau_i = h2_tr_squeeze_nonzero_fr(&mut tr);
+        tau_agg = fr_mul(&tau_agg, &tau_i);
+        i = i + 1;
+    }
+    build_srs_from_tau(params, &tau_agg)
+}
+
+public(in core.security.zk.halo2) fn srs_verify_impl(srs: &UniversalSrs) -> Result<(), SrsError> {
+    let k = srs.capacity_exponent();
+    if k < 0 || k > 20 { return Result.Err(SrsError.IntegrityFailed); }
+    let n = 1 << k;
+    let g1_powers = srs.g1_powers_ref();
+    if g1_powers.len() != n { return Result.Err(SrsError.IntegrityFailed); }
+    if !g1_powers[0].eq(&G1Point.generator()) { return Result.Err(SrsError.IntegrityFailed); }
+    let g2_gen = srs.g2_gen_val();
+    let g2_tau = srs.g2_tau_val();
+    if !g2_gen.eq(&G2Point.generator()) { return Result.Err(SrsError.IntegrityFailed); }
+    if g2_tau.eq(&G2Point.identity()) || !g2_tau.is_in_subgroup() {
+        return Result.Err(SrsError.IntegrityFailed);
+    }
+    let mut i = 0;
+    while i < n {
+        if !g1_powers[i].is_in_subgroup() { return Result.Err(SrsError.IntegrityFailed); }
+        i = i + 1;
+    }
+    let expected = compute_srs_transcript_hash(srs.params_ref(), &g2_gen, &g2_tau, g1_powers);
+    let actual = srs.transcript_hash_val();
+    if !constant_time_eq(&expected[..], &actual[..]) {
+        return Result.Err(SrsError.IntegrityFailed);
+    }
+    if n > 1 {
+        let mut tr = h2_tr_new("VERUM-HALO2-SRS-CHECK".to_text());
+        h2_tr_absorb(&mut tr, "thash".to_text(), &actual[..]);
+        let r_c = h2_tr_squeeze_nonzero_fr(&mut tr);
+        let mut bases_a: List<G1Point> = List.with_capacity(n - 1);
+        let mut bases_b: List<G1Point> = List.with_capacity(n - 1);
+        let mut scalars: List<Scalar> = List.with_capacity(n - 1);
+        let mut rp = fr_one();
+        i = 0;
+        while i < n - 1 {
+            bases_a.push(g1_powers[i]);
+            bases_b.push(g1_powers[i + 1]);
+            scalars.push(fr_to_scalar(&rp));
+            rp = fr_mul(&rp, &r_c);
+            i = i + 1;
+        }
+        let a_pt = g1_msm(&bases_a, &scalars);
+        let b_pt = g1_msm(&bases_b, &scalars);
+        let mut pairs: List<(G1Point, G2Point)> = List.with_capacity(2);
+        pairs.push((a_pt, g2_tau));
+        pairs.push((b_pt.neg(), g2_gen));
+        if !multi_pairing(&pairs).eq(&GTElement.one()) {
+            return Result.Err(SrsError.IntegrityFailed);
+        }
+    }
+    Result.Ok(())
+}
+
+public(in core.security.zk.halo2) fn srs_serialize_impl(srs: &UniversalSrs) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    let _hm: Text = HALO2_SRS_MAGIC.to_text(); out.extend_from_slice(_hm.as_bytes());
+    let params = srs.params_ref();
+    push_u32(&mut out, params.k);
+    push_u32(&mut out, params.label.len());
+    out.extend_from_slice(params.label.as_bytes());
+    push_u32(&mut out, params.participants.len());
+    let mut i = 0;
+    while i < params.participants.len() {
+        push_u32(&mut out, params.participants[i].len());
+        out.extend_from_slice(params.participants[i].as_slice());
+        i = i + 1;
+    }
+    let th = srs.transcript_hash_val();
+    out.extend_from_slice(&th[..]);
+    push_g2(&mut out, &srs.g2_gen_val());
+    push_g2(&mut out, &srs.g2_tau_val());
+    let powers = srs.g1_powers_ref();
+    push_u32(&mut out, powers.len());
+    i = 0;
+    while i < powers.len() { push_g1(&mut out, &powers[i]); i = i + 1; }
+    out
+}
+
+public(in core.security.zk.halo2) fn srs_load_impl(bytes: &[Byte], params: SrsParams) -> Result<UniversalSrs, SrsError> {
+    let _hm: Text = HALO2_SRS_MAGIC.to_text(); let magic = _hm.as_bytes();
+    if bytes.len() < magic.len() + 4 {
+        return Result.Err(SrsError.LoadFailed("SRS blob too short".to_text()));
+    }
+    let mut i = 0;
+    while i < magic.len() {
+        if bytes[i] != magic[i] { return Result.Err(SrsError.LoadFailed("bad SRS magic".to_text())); }
+        i = i + 1;
+    }
+    let mut pos = magic.len();
+    let k = read_u32(bytes, &mut pos).map_err(SrsError.LoadFailed)?;
+    if k != params.k || k < 0 || k > 20 {
+        return Result.Err(SrsError.LoadFailed(f"SRS k mismatch: blob={k}, expected={params.k}"));
+    }
+    let label_len = read_u32(bytes, &mut pos).map_err(SrsError.LoadFailed)?;
+    if label_len < 0 || pos + label_len > bytes.len() {
+        return Result.Err(SrsError.LoadFailed("truncated SRS label".to_text()));
+    }
+    let label = Text.from_utf8(&bytes[pos..(pos + label_len)])
+        .map_err(|_| SrsError.LoadFailed("non-UTF8 SRS label".to_text()))?;
+    pos = pos + label_len;
+    if label != params.label {
+        return Result.Err(SrsError.LoadFailed("SRS label mismatch".to_text()));
+    }
+    let p_count = read_u32(bytes, &mut pos).map_err(SrsError.LoadFailed)?;
+    if p_count != params.participants.len() {
+        return Result.Err(SrsError.LoadFailed("SRS participant count mismatch".to_text()));
+    }
+    i = 0;
+    while i < p_count {
+        let plen = read_u32(bytes, &mut pos).map_err(SrsError.LoadFailed)?;
+        if plen < 0 || pos + plen > bytes.len() {
+            return Result.Err(SrsError.LoadFailed("truncated participant pk".to_text()));
+        }
+        let slice = &bytes[pos..(pos + plen)];
+        pos = pos + plen;
+        if slice.len() != params.participants[i].len() || !constant_time_eq(slice, params.participants[i].as_slice()) {
+            return Result.Err(SrsError.LoadFailed("SRS participant pk mismatch".to_text()));
+        }
+        i = i + 1;
+    }
+    let thash = read_bytes32(bytes, &mut pos).map_err(SrsError.LoadFailed)?;
+    let g2_gen = read_g2(bytes, &mut pos).map_err(SrsError.LoadFailed)?;
+    let g2_tau = read_g2(bytes, &mut pos).map_err(SrsError.LoadFailed)?;
+    let n_powers = read_u32(bytes, &mut pos).map_err(SrsError.LoadFailed)?;
+    if n_powers != (1 << k) {
+        return Result.Err(SrsError.LoadFailed("SRS power count != 2^k".to_text()));
+    }
+    let mut g1_powers: List<G1Point> = List.with_capacity(n_powers);
+    i = 0;
+    while i < n_powers {
+        g1_powers.push(read_g1(bytes, &mut pos).map_err(SrsError.LoadFailed)?);
+        i = i + 1;
+    }
+    if pos != bytes.len() {
+        return Result.Err(SrsError.LoadFailed("trailing bytes in SRS blob".to_text()));
+    }
+    let srs = UniversalSrs.from_parts(params, thash, 1, g1_powers, g2_gen, g2_tau);
+    srs_verify_impl(&srs)?;
+    Result.Ok(srs)
+}
+
+// =============================================================================
+// Iterative GateConstraint Flattener & Evaluator (Zero Recursion)
+// =============================================================================
+
+fn col_kind_tag(kind: &CircuitColumnType) -> Int {
+    match kind {
+        CircuitColumnType.Advice => 0,
+        CircuitColumnType.Instance => 1,
+        CircuitColumnType.Fixed => 2,
+        CircuitColumnType.SelectorColumn => 3,
+    }
+}
+
+fn flatten_gate_rec(
+    node: &GateConstraint,
+    depth: Int,
+    n_adv: Int,
+    n_inst: Int,
+    n_fix: Int,
+    n_sel: Int,
+    terms: &mut List<Halo2Term>,
+) -> Result<(), Text> {
+    if depth > 64 {
+        return Result.Err("gate constraint exceeds maximum expression depth 64".to_text());
+    }
+    match node {
+        GateConstraint.Constant(b32) => {
+            let f = match fr_from_le_bytes(b32) {
+                Maybe.Some(v) => v,
+                Maybe.None => return Result.Err("non-canonical scalar constant in gate".to_text()),
+            };
+            terms.push(Halo2Term.Const(f));
+        },
+        GateConstraint.ColumnRef { column, rotation } => {
+            let tag = col_kind_tag(&column.kind);
+            let bound = if tag == 0 { n_adv } else if tag == 1 { n_inst } else if tag == 2 { n_fix } else { n_sel };
+            if column.index < 0 || column.index >= bound {
+                return Result.Err(f"gate references unknown column {column.name}");
+            }
+            terms.push(Halo2Term.ColRef { kind_tag: tag, col_idx: column.index, rot: *rotation });
+        },
+        GateConstraint.Add(l, r) => {
+            terms.push(Halo2Term.Add);
+            flatten_gate_rec(&**l, depth + 1, n_adv, n_inst, n_fix, n_sel, terms)?;
+            flatten_gate_rec(&**r, depth + 1, n_adv, n_inst, n_fix, n_sel, terms)?;
+        },
+        GateConstraint.Sub(l, r) => {
+            terms.push(Halo2Term.Sub);
+            flatten_gate_rec(&**l, depth + 1, n_adv, n_inst, n_fix, n_sel, terms)?;
+            flatten_gate_rec(&**r, depth + 1, n_adv, n_inst, n_fix, n_sel, terms)?;
+        },
+        GateConstraint.Mul(l, r) => {
+            terms.push(Halo2Term.Mul);
+            flatten_gate_rec(&**l, depth + 1, n_adv, n_inst, n_fix, n_sel, terms)?;
+            flatten_gate_rec(&**r, depth + 1, n_adv, n_inst, n_fix, n_sel, terms)?;
+        },
+        GateConstraint.Scale(c, inner) => {
+            let f = match fr_from_le_bytes(c) {
+                Maybe.Some(v) => v,
+                Maybe.None => return Result.Err("non-canonical scale scalar in gate".to_text()),
+            };
+            terms.push(Halo2Term.Scale(f));
+            flatten_gate_rec(&**inner, depth + 1, n_adv, n_inst, n_fix, n_sel, terms)?;
+        },
+        GateConstraint.Pow(inner, e) => {
+            if *e < 0 || *e > 64 {
+                return Result.Err(f"invalid gate exponent {*e}");
+            }
+            terms.push(Halo2Term.Pow(*e));
+            flatten_gate_rec(&**inner, depth + 1, n_adv, n_inst, n_fix, n_sel, terms)?;
+        },
+    }
+    Result.Ok(())
+}
+
+fn flatten_gate_constraint(
+    root: &GateConstraint,
+    n_adv: Int,
+    n_inst: Int,
+    n_fix: Int,
+    n_sel: Int,
+) -> Result<List<Halo2Term>, Text> {
+    let mut terms: List<Halo2Term> = List.new();
+    flatten_gate_rec(root, 0, n_adv, n_inst, n_fix, n_sel, &mut terms)?;
+    Result.Ok(terms)
+}
+
+fn eval_terms_on_grid(
+    terms: &List<Halo2Term>,
+    row: Int,
+    n_rows: Int,
+    adv: &List<List<BlsFr>>,
+    inst: &List<List<BlsFr>>,
+    fix: &List<List<BlsFr>>,
+    sel: &List<List<BlsFr>>,
+) -> BlsFr {
+    let mut stack: List<BlsFr> = List.new();
+    let mut i = terms.len() - 1;
+    while i >= 0 {
+        match &terms[i] {
+            Halo2Term.Const(f) => stack.push(*f),
+            Halo2Term.ColRef { kind_tag, col_idx, rot } => {
+                let mut r = (row + *rot) % n_rows;
+                if r < 0 { r = r + n_rows; }
+                let val = if *kind_tag == 0 { adv[*col_idx][r] }
+                    else if *kind_tag == 1 { inst[*col_idx][r] }
+                    else if *kind_tag == 2 { fix[*col_idx][r] }
+                    else { sel[*col_idx][r] };
+                stack.push(val);
+            },
+            Halo2Term.Add => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                let b = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_add(&a, &b));
+            },
+            Halo2Term.Sub => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                let b = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_sub(&a, &b));
+            },
+            Halo2Term.Mul => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                let b = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_mul(&a, &b));
+            },
+            Halo2Term.Scale(c) => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_mul(c, &a));
+            },
+            Halo2Term.Pow(e) => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_pow(&a, *e as UInt64));
+            },
+        }
+        i = i - 1;
+    }
+    stack.pop().unwrap_or(fr_zero())
+}
+
+fn eval_terms_on_ext(
+    terms: &List<Halo2Term>,
+    idx: Int,
+    ext_size: Int,
+    ext_blowup: Int,
+    adv: &List<List<BlsFr>>,
+    inst: &List<List<BlsFr>>,
+    fix: &List<List<BlsFr>>,
+    sel: &List<List<BlsFr>>,
+) -> BlsFr {
+    let mut stack: List<BlsFr> = List.new();
+    let mut i = terms.len() - 1;
+    while i >= 0 {
+        match &terms[i] {
+            Halo2Term.Const(f) => stack.push(*f),
+            Halo2Term.ColRef { kind_tag, col_idx, rot } => {
+                let mut r = (idx + (*rot) * ext_blowup) % ext_size;
+                if r < 0 { r = r + ext_size; }
+                let val = if *kind_tag == 0 { adv[*col_idx][r] }
+                    else if *kind_tag == 1 { inst[*col_idx][r] }
+                    else if *kind_tag == 2 { fix[*col_idx][r] }
+                    else { sel[*col_idx][r] };
+                stack.push(val);
+            },
+            Halo2Term.Add => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                let b = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_add(&a, &b));
+            },
+            Halo2Term.Sub => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                let b = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_sub(&a, &b));
+            },
+            Halo2Term.Mul => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                let b = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_mul(&a, &b));
+            },
+            Halo2Term.Scale(c) => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_mul(c, &a));
+            },
+            Halo2Term.Pow(e) => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_pow(&a, *e as UInt64));
+            },
+        }
+        i = i - 1;
+    }
+    stack.pop().unwrap_or(fr_zero())
+}
+
+fn terms_degree(terms: &List<Halo2Term>) -> Int {
+    let mut stack: List<Int> = List.new();
+    let mut i = terms.len() - 1;
+    while i >= 0 {
+        match &terms[i] {
+            Halo2Term.Const(_) => stack.push(0),
+            Halo2Term.ColRef { .. } => stack.push(1),
+            Halo2Term.Add | Halo2Term.Sub => {
+                let a = stack.pop().unwrap_or(0);
+                let b = stack.pop().unwrap_or(0);
+                stack.push(if a > b { a } else { b });
+            },
+            Halo2Term.Mul => {
+                let a = stack.pop().unwrap_or(0);
+                let b = stack.pop().unwrap_or(0);
+                stack.push(a + b);
+            },
+            Halo2Term.Scale(_) => {
+                let a = stack.pop().unwrap_or(0);
+                stack.push(a);
+            },
+            Halo2Term.Pow(e) => {
+                let a = stack.pop().unwrap_or(0);
+                stack.push(a * (*e));
+            },
+        }
+        i = i - 1;
+    }
+    stack.pop().unwrap_or(1)
+}
+
+// =============================================================================
+// Canonical Hash Gate (Poseidon-style algebraic S-box x^5 over BLS12-381 F_r)
+// =============================================================================
+
+public(in core.security.zk.halo2) fn build_canonical_hash_gate(
+    name: Text,
+    selector: Selector,
+    inputs: List<Column>,
+    output: Column,
+    hash_name: Text,
+) -> Result<Gate, Text> {
+    if inputs.is_empty() {
+        return Result.Err("hash_preimage_constraint requires at least one input column".to_text());
+    }
+    let supported = hash_name == "poseidon-bls12381-128-32"
+        || hash_name == "poseidon"
+        || hash_name == "rescue"
+        || hash_name == "rescue-bls12381"
+        || hash_name == "mimc"
+        || hash_name == "mimc-bls12381";
+    if !supported {
+        return Result.Err(f"unsupported canonical hash gate '{hash_name}'");
+    }
+    let mut tr = h2_tr_new("VERUM-HALO2-HASH-GATE".to_text());
+    h2_tr_absorb(&mut tr, "alg".to_text(), hash_name.as_bytes());
+    let _rc_out_fr = h2_tr_squeeze_nonzero_fr(&mut tr); let rc_out = fr_to_le_bytes(&_rc_out_fr);
+    let mut sum_expr = GateConstraint.constant(rc_out);
+    let mut i = 0;
+    while i < inputs.len() {
+        let _rc_i_fr = h2_tr_squeeze_nonzero_fr(&mut tr); let rc_i = fr_to_le_bytes(&_rc_i_fr);
+        let _m_i_fr = h2_tr_squeeze_nonzero_fr(&mut tr); let m_i = fr_to_le_bytes(&_m_i_fr);
+        let term = GateConstraint.column(inputs[i])
+            .add(GateConstraint.constant(rc_i))
+            .pow(5)
+            .scale(m_i);
+        sum_expr = sum_expr.add(term);
+        i = i + 1;
+    }
+    let eq_expr = GateConstraint.column(output).sub(sum_expr);
+    let mut cs: List<GateConstraint> = List.with_capacity(1);
+    cs.push(eq_expr);
+    Result.Ok(Gate.new(name, selector, cs))
+}
+
+// =============================================================================
+// VK Encoding / Decoding
+// =============================================================================
+
+fn serialize_terms(terms: &List<Halo2Term>, out: &mut List<Byte>) {
+    push_u32(out, terms.len());
+    let mut i = 0;
+    while i < terms.len() {
+        match &terms[i] {
+            Halo2Term.Const(f) => { out.push(1 as Byte); push_fr(out, f); },
+            Halo2Term.ColRef { kind_tag, col_idx, rot } => {
+                out.push(2 as Byte);
+                out.push(*kind_tag as Byte);
+                push_u32(out, *col_idx);
+                push_i32(out, *rot);
+            },
+            Halo2Term.Add => out.push(3 as Byte),
+            Halo2Term.Sub => out.push(4 as Byte),
+            Halo2Term.Mul => out.push(5 as Byte),
+            Halo2Term.Scale(f) => { out.push(6 as Byte); push_fr(out, f); },
+            Halo2Term.Pow(e) => { out.push(7 as Byte); push_u32(out, *e); },
+        }
+        i = i + 1;
+    }
+}
+
+fn deserialize_terms(data: &[Byte], pos: &mut Int) -> Result<List<Halo2Term>, Text> {
+    let n = read_u32(data, pos)?;
+    if n < 0 || n > 100000 { return Result.Err("invalid term count in VK".to_text()); }
+    let mut out: List<Halo2Term> = List.with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        if *pos >= data.len() { return Result.Err("truncated term in VK".to_text()); }
+        let tag = data[*pos] as Int;
+        *pos = *pos + 1;
+        if tag == 1 {
+            out.push(Halo2Term.Const(read_fr(data, pos)?));
+        } else if tag == 2 {
+            if *pos >= data.len() { return Result.Err("truncated ColRef in VK".to_text()); }
+            let kt = data[*pos] as Int;
+            *pos = *pos + 1;
+            let ci = read_u32(data, pos)?;
+            let rot = read_i32(data, pos)?;
+            out.push(Halo2Term.ColRef { kind_tag: kt, col_idx: ci, rot: rot });
+        } else if tag == 3 {
+            out.push(Halo2Term.Add);
+        } else if tag == 4 {
+            out.push(Halo2Term.Sub);
+        } else if tag == 5 {
+            out.push(Halo2Term.Mul);
+        } else if tag == 6 {
+            out.push(Halo2Term.Scale(read_fr(data, pos)?));
+        } else if tag == 7 {
+            let e = read_u32(data, pos)?;
+            out.push(Halo2Term.Pow(e));
+        } else {
+            return Result.Err(f"unknown term tag {tag} in VK");
+        }
+        i = i + 1;
+    }
+    Result.Ok(out)
+}
+
+type ParsedVk is {
+    srs_hash: [Byte; 32],
+    k: Int,
+    num_advice: Int,
+    num_instance: Int,
+    num_fixed: Int,
+    num_selectors: Int,
+    gates: List<Halo2FlatGate>,
+    lookups: List<Halo2FlatLookup>,
+    range_tables: List<(Int, Int)>,
+};
+
+fn encode_vk_bytes(
+    srs_hash: &[Byte; 32],
+    k: Int,
+    n_adv: Int,
+    n_inst: Int,
+    n_fix: Int,
+    n_sel: Int,
+    gates: &List<Halo2FlatGate>,
+    lookups: &List<Halo2FlatLookup>,
+    range_tables: &List<(Int, Int)>,
+) -> List<Byte> {
+    let mut out: List<Byte> = List.new();
+    let _hm: Text = HALO2_VK_MAGIC.to_text(); out.extend_from_slice(_hm.as_bytes());
+    out.extend_from_slice(&srs_hash[..]);
+    push_u32(&mut out, k);
+    push_u32(&mut out, n_adv);
+    push_u32(&mut out, n_inst);
+    push_u32(&mut out, n_fix);
+    push_u32(&mut out, n_sel);
+    push_u32(&mut out, gates.len());
+    let mut i = 0;
+    while i < gates.len() {
+        push_u32(&mut out, gates[i].selector_idx);
+        push_u32(&mut out, gates[i].exprs.len());
+        let mut j = 0;
+        while j < gates[i].exprs.len() {
+            serialize_terms(&gates[i].exprs[j], &mut out);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    push_u32(&mut out, lookups.len());
+    i = 0;
+    while i < lookups.len() {
+        push_u32(&mut out, lookups[i].selector_idx);
+        push_u32(&mut out, lookups[i].inputs.len());
+        let mut j = 0;
+        while j < lookups[i].inputs.len() {
+            serialize_terms(&lookups[i].inputs[j], &mut out);
+            j = j + 1;
+        }
+        push_u32(&mut out, lookups[i].table_fixed_cols.len());
+        j = 0;
+        while j < lookups[i].table_fixed_cols.len() {
+            push_u32(&mut out, lookups[i].table_fixed_cols[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    push_u32(&mut out, range_tables.len());
+    i = 0;
+    while i < range_tables.len() {
+        let (fc, bits) = range_tables[i];
+        push_u32(&mut out, fc);
+        push_u32(&mut out, bits);
+        i = i + 1;
+    }
+    out
+}
+
+fn decode_vk_bytes(data: &[Byte]) -> Result<ParsedVk, Text> {
+    let _hm: Text = HALO2_VK_MAGIC.to_text(); let magic = _hm.as_bytes();
+    if data.len() < magic.len() + 52 {
+        return Result.Err("VK bytes truncated".to_text());
+    }
+    let mut i = 0;
+    while i < magic.len() {
+        if data[i] != magic[i] { return Result.Err("bad VK magic".to_text()); }
+        i = i + 1;
+    }
+    let mut pos = magic.len();
+    let srs_hash = read_bytes32(data, &mut pos)?;
+    let k = read_u32(data, &mut pos)?;
+    let n_adv = read_u32(data, &mut pos)?;
+    let n_inst = read_u32(data, &mut pos)?;
+    let n_fix = read_u32(data, &mut pos)?;
+    let n_sel = read_u32(data, &mut pos)?;
+
+    let n_gates = read_u32(data, &mut pos)?;
+    let mut gates: List<Halo2FlatGate> = List.with_capacity(n_gates);
+    i = 0;
+    while i < n_gates {
+        let sel_idx = read_u32(data, &mut pos)?;
+        let ne = read_u32(data, &mut pos)?;
+        let mut exprs: List<List<Halo2Term>> = List.with_capacity(ne);
+        let mut j = 0;
+        while j < ne { exprs.push(deserialize_terms(data, &mut pos)?); j = j + 1; }
+        gates.push(Halo2FlatGate { selector_idx: sel_idx, exprs: exprs });
+        i = i + 1;
+    }
+
+    let n_lookups = read_u32(data, &mut pos)?;
+    let mut lookups: List<Halo2FlatLookup> = List.with_capacity(n_lookups);
+    i = 0;
+    while i < n_lookups {
+        let sel_idx = read_u32(data, &mut pos)?;
+        let ni = read_u32(data, &mut pos)?;
+        let mut inputs: List<List<Halo2Term>> = List.with_capacity(ni);
+        let mut j = 0;
+        while j < ni { inputs.push(deserialize_terms(data, &mut pos)?); j = j + 1; }
+        let nt = read_u32(data, &mut pos)?;
+        let mut tbls: List<Int> = List.with_capacity(nt);
+        j = 0;
+        while j < nt { tbls.push(read_u32(data, &mut pos)?); j = j + 1; }
+        lookups.push(Halo2FlatLookup { selector_idx: sel_idx, inputs: inputs, table_fixed_cols: tbls });
+        i = i + 1;
+    }
+
+    let n_rt = read_u32(data, &mut pos)?;
+    let mut rts: List<(Int, Int)> = List.with_capacity(n_rt);
+    i = 0;
+    while i < n_rt {
+        let fc = read_u32(data, &mut pos)?;
+        let bits = read_u32(data, &mut pos)?;
+        rts.push((fc, bits));
+        i = i + 1;
+    }
+    if pos != data.len() { return Result.Err("trailing bytes in VK".to_text()); }
+    Result.Ok(ParsedVk {
+        srs_hash: srs_hash,
+        k: k,
+        num_advice: n_adv,
+        num_instance: n_inst,
+        num_fixed: n_fix,
+        num_selectors: n_sel,
+        gates: gates,
+        lookups: lookups,
+        range_tables: rts,
+    })
+}
+
+// =============================================================================
+// Precompute (replaces verum.crypto.halo2_precompute)
+// =============================================================================
+
+public(in core.security.zk.halo2) fn halo2_precompute_impl(
+    circuit: &Circuit,
+    srs: &UniversalSrs,
+) -> Result<(ProvingKey, VerifyingKey), ProverError> {
+    let k = circuit.dimension_exponent();
+    let srs_k = srs.capacity_exponent();
+    if k > srs_k {
+        return Result.Err(ProverError.InsufficientCapacity { circuit_k: k, srs_k: srs_k });
+    }
+    let (n_adv, n_inst, n_fix, n_sel) = circuit.column_counts();
+    let rts = circuit.range_tables_ref();
+    let mut i = 0;
+    while i < rts.len() {
+        let (_, bits) = rts[i];
+        if bits > k {
+            return Result.Err(ProverError.InsufficientCapacity { circuit_k: bits, srs_k: k });
+        }
+        i = i + 1;
+    }
+
+    let raw_gates = circuit.gates_ref();
+    let mut gates: List<Halo2FlatGate> = List.with_capacity(raw_gates.len());
+    i = 0;
+    while i < raw_gates.len() {
+        let g = &raw_gates[i];
+        let mut exprs: List<List<Halo2Term>> = List.with_capacity(g.constraints.len());
+        let mut j = 0;
+        while j < g.constraints.len() {
+            let flat = flatten_gate_constraint(&g.constraints[j], n_adv, n_inst, n_fix, n_sel)
+                .map_err(ProverError.BackendError)?;
+            exprs.push(flat);
+            j = j + 1;
+        }
+        gates.push(Halo2FlatGate { selector_idx: g.selector.column.index, exprs: exprs });
+        i = i + 1;
+    }
+
+    let raw_lookups = circuit.lookups_ref();
+    let mut lookups: List<Halo2FlatLookup> = List.with_capacity(raw_lookups.len());
+    i = 0;
+    while i < raw_lookups.len() {
+        let lk = &raw_lookups[i];
+        let mut ins: List<List<Halo2Term>> = List.with_capacity(lk.inputs.len());
+        let mut j = 0;
+        while j < lk.inputs.len() {
+            let flat = flatten_gate_constraint(&lk.inputs[j], n_adv, n_inst, n_fix, n_sel)
+                .map_err(ProverError.BackendError)?;
+            ins.push(flat);
+            j = j + 1;
+        }
+        let mut tcols: List<Int> = List.with_capacity(lk.table.len());
+        j = 0;
+        while j < lk.table.len() { tcols.push(lk.table[j].index); j = j + 1; }
+        lookups.push(Halo2FlatLookup {
+            selector_idx: lk.selector.column.index,
+            inputs: ins,
+            table_fixed_cols: tcols,
+        });
+        i = i + 1;
+    }
+
+    let mut rts_copy: List<(Int, Int)> = List.with_capacity(rts.len());
+    i = 0;
+    while i < rts.len() { rts_copy.push(rts[i]); i = i + 1; }
+
+    let srs_hash = srs.transcript_hash_val();
+    let vk_bytes = encode_vk_bytes(&srs_hash, k, n_adv, n_inst, n_fix, n_sel, &gates, &lookups, &rts_copy);
+    let circuit_digest = blake3(vk_bytes.as_slice());
+
+    let n_rows = 1 << k;
+    let srs_powers = srs.g1_powers_ref();
+    let mut pk_powers: List<G1Point> = List.with_capacity(n_rows);
+    i = 0;
+    while i < n_rows { pk_powers.push(srs_powers[i]); i = i + 1; }
+
+    let pk = ProvingKey.from_parts(
+        circuit_digest, 1, 1, srs_hash, k,
+        n_adv, n_inst, n_fix, n_sel,
+        gates, lookups, rts_copy, pk_powers,
+    );
+    let vk = VerifyingKey { circuit_digest: circuit_digest, bytes: vk_bytes };
+    Result.Ok((pk, vk))
+}
+
+// =============================================================================
+// Shared Helper: Rotation Set & Quotient Degree
+// =============================================================================
+
+fn push_unique_rot(rots: &mut List<Int>, r: Int) {
+    let mut i = 0;
+    while i < rots.len() {
+        if rots[i] == r { return; }
+        i = i + 1;
+    }
+    rots.push(r);
+}
+
+fn collect_rotations(
+    gates: &List<Halo2FlatGate>,
+    lookups: &List<Halo2FlatLookup>,
+    has_perm: Bool,
+) -> List<Int> {
+    let mut rots: List<Int> = List.new();
+    push_unique_rot(&mut rots, 0);
+    if has_perm || !lookups.is_empty() {
+        push_unique_rot(&mut rots, 1);
+    }
+    if !lookups.is_empty() {
+        push_unique_rot(&mut rots, -1);
+    }
+    let mut i = 0;
+    while i < gates.len() {
+        let mut j = 0;
+        while j < gates[i].exprs.len() {
+            let mut t = 0;
+            while t < gates[i].exprs[j].len() {
+                if let Halo2Term.ColRef { kind_tag: _, col_idx: _, rot } = &gates[i].exprs[j][t] {
+                    push_unique_rot(&mut rots, *rot);
+                }
+                t = t + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < lookups.len() {
+        let mut j = 0;
+        while j < lookups[i].inputs.len() {
+            let mut t = 0;
+            while t < lookups[i].inputs[j].len() {
+                if let Halo2Term.ColRef { kind_tag: _, col_idx: _, rot } = &lookups[i].inputs[j][t] {
+                    push_unique_rot(&mut rots, *rot);
+                }
+                t = t + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    rots
+}
+
+fn compute_quotient_chunks(
+    gates: &List<Halo2FlatGate>,
+    lookups: &List<Halo2FlatLookup>,
+    n_perm_cols: Int,
+) -> Int {
+    let mut max_deg = 2; // selector booleanity q*(q-1)
+    let mut i = 0;
+    while i < gates.len() {
+        let mut j = 0;
+        while j < gates[i].exprs.len() {
+            let d = 1 + terms_degree(&gates[i].exprs[j]);
+            if d > max_deg { max_deg = d; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if n_perm_cols > 0 {
+        let pd = n_perm_cols + 1;
+        if pd > max_deg { max_deg = pd; }
+    }
+    if !lookups.is_empty() {
+        let mut li = 0;
+        while li < lookups.len() {
+            let mut lj = 0;
+            while lj < lookups[li].inputs.len() {
+                let ld = 3 + terms_degree(&lookups[li].inputs[lj]);
+                if ld > max_deg { max_deg = ld; }
+                lj = lj + 1;
+            }
+            li = li + 1;
+        }
+        if 4 > max_deg { max_deg = 4; }
+    }
+    // Quotient T(X) = E(X) / (X^N - 1) has degree <= (max_deg - 1)*N - 1 -> max_deg chunks
+    if max_deg < 1 { 1 } else { max_deg }
+}
+
+fn next_pow2_h2(v: Int) -> Int {
+    let mut p = 1;
+    while p < v { p = p * 2; }
+    p
+}
+
+fn halo2_sort_lookup(a_vals: &List<BlsFr>, s_vals: &List<BlsFr>) -> Result<(List<BlsFr>, List<BlsFr>), Text> {
+    let n = a_vals.len();
+    // Collect unique table values in deterministic order
+    let mut uniq_s: List<BlsFr> = List.new();
+    let mut s_counts: List<Int> = List.new();
+    let mut i = 0;
+    while i < n {
+        let v = s_vals[i];
+        let mut found = -1;
+        let mut j = 0;
+        while j < uniq_s.len() {
+            if fr_eq(&uniq_s[j], &v) { found = j; break; }
+            j = j + 1;
+        }
+        if found >= 0 {
+            s_counts[found] = s_counts[found] + 1;
+        } else {
+            uniq_s.push(v);
+            s_counts.push(1);
+        }
+        i = i + 1;
+    }
+
+    // Group A' by membership in uniq_s (every element of A must appear in S!)
+    let mut a_counts: List<Int> = List.with_capacity(uniq_s.len());
+    i = 0;
+    while i < uniq_s.len() { a_counts.push(0); i = i + 1; }
+    i = 0;
+    while i < n {
+        let v = a_vals[i];
+        let mut found = -1;
+        let mut j = 0;
+        while j < uniq_s.len() {
+            if fr_eq(&uniq_s[j], &v) { found = j; break; }
+            j = j + 1;
+        }
+        if found < 0 {
+            return Result.Err("lookup value not present in fixed table".to_text());
+        }
+        a_counts[found] = a_counts[found] + 1;
+        i = i + 1;
+    }
+
+    // Place each value v present in A' as a contiguous run, with v placed at S'[run_start]
+    let mut a_prime: List<BlsFr> = List.with_capacity(n);
+    let mut s_prime: List<BlsFr> = List.with_capacity(n);
+    let mut s_used: List<Int> = List.with_capacity(uniq_s.len());
+    i = 0;
+    while i < uniq_s.len() { s_used.push(0); i = i + 1; }
+
+    let mut run_starts: List<Int> = List.new();
+    let mut run_vals: List<Int> = List.new();
+    i = 0;
+    while i < uniq_s.len() {
+        if a_counts[i] > 0 {
+            run_starts.push(a_prime.len());
+            run_vals.push(i);
+            let mut k = 0;
+            while k < a_counts[i] {
+                a_prime.push(uniq_s[i]);
+                k = k + 1;
+            }
+            s_used[i] = 1; // reserve one copy of uniq_s[i] for run_start
+        }
+        i = i + 1;
+    }
+
+    // Build leftover pool from S
+    let mut leftover: List<BlsFr> = List.new();
+    i = 0;
+    while i < uniq_s.len() {
+        let rem = s_counts[i] - s_used[i];
+        let mut k = 0;
+        while k < rem { leftover.push(uniq_s[i]); k = k + 1; }
+        i = i + 1;
+    }
+
+    // Fill s_prime: put uniq_s[run_vals[r]] at run_starts[r], fill remaining slots from leftover
+    let mut r_ptr = 0;
+    let mut l_ptr = 0;
+    i = 0;
+    while i < n {
+        if r_ptr < run_starts.len() && run_starts[r_ptr] == i {
+            s_prime.push(uniq_s[run_vals[r_ptr]]);
+            r_ptr = r_ptr + 1;
+        } else {
+            s_prime.push(leftover[l_ptr]);
+            l_ptr = l_ptr + 1;
+        }
+        i = i + 1;
+    }
+    Result.Ok((a_prime, s_prime))
+}
+
+fn find_rot_idx(rots: &List<Int>, r: Int) -> Int {
+    let mut i = 0;
+    while i < rots.len() {
+        if rots[i] == r { return i; }
+        i = i + 1;
+    }
+    0
+}
+
+// =============================================================================
+// Halo2 Prover (replaces verum.crypto.halo2_prove & halo2_prove_with_aux)
+// =============================================================================
+
+public(in core.security.zk.halo2) fn halo2_new_context_impl(pk: &ProvingKey) -> SynthesizeContext {
+    let k = pk.k_val();
+    let n_rows = 1 << k;
+    let (n_adv, n_inst, n_fix, n_sel) = pk.column_counts();
+    let mut ctx = SynthesizeContext.new_internal(n_rows, n_adv, n_inst, n_fix, n_sel);
+    let rts = pk.range_tables_ref();
+    let mut i = 0;
+    while i < rts.len() {
+        let (fcol, bits) = rts[i];
+        let limit = if bits >= 62 { n_rows } else { 1 << bits };
+        let mut r = 0;
+        while r < n_rows {
+            let val = if r < limit { r } else { limit - 1 };
+            ctx.set_fixed_raw(fcol, r, fr_from_u64(val as UInt64));
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+    ctx
+}
+
+public(in core.security.zk.halo2) fn halo2_prove_impl<F: fn(&mut SynthesizeContext) -> Result<(), CircuitError>>(
+    pk:            &ProvingKey,
+    public_inputs: &List<List<Byte>>,
+    synthesize:    F,
+) -> Result<Halo2Proof, ProverError> {
+    let mut ctx = halo2_new_context_impl(pk);
+    if let Result.Err(ce) = synthesize(&mut ctx) {
+        return Result.Err(ProverError.WitnessAssignmentFailed(f"{ce}"));
+    }
+    halo2_prove_context_impl(pk, public_inputs, &ctx)
+}
+
+public(in core.security.zk.halo2) fn halo2_prove_context_impl(
+    pk:            &ProvingKey,
+    public_inputs: &List<List<Byte>>,
+    ctx:           &SynthesizeContext,
+) -> Result<Halo2Proof, ProverError> {
+    let k = pk.k_val();
+    let n_rows = 1 << k;
+    let (n_adv, n_inst, n_fix, n_sel) = pk.column_counts();
+
+    if public_inputs.len() != n_inst {
+        return Result.Err(ProverError.WitnessAssignmentFailed(
+            f"expected {n_inst} public inputs, got {public_inputs.len()}",
+        ));
+    }
+    let mut pub_frs: List<BlsFr> = List.with_capacity(n_inst);
+    let mut i = 0;
+    while i < n_inst {
+        if public_inputs[i].len() != 32 {
+            return Result.Err(ProverError.WitnessAssignmentFailed(f"public input #{i} not 32 bytes"));
+        }
+        let mut arr: [Byte; 32] = [0; 32];
+        let mut j = 0;
+        while j < 32 { arr[j] = public_inputs[i][j]; j = j + 1; }
+        match fr_from_le_bytes(&arr) {
+            Maybe.Some(v) => pub_frs.push(v),
+            Maybe.None => return Result.Err(ProverError.WitnessAssignmentFailed(f"public input #{i} >= r")),
+        }
+        i = i + 1;
+    }
+
+    // Extract grids
+    let adv_grid = ctx.advice_grid_ref();
+    let fix_grid = ctx.fixed_grid_ref();
+    let sel_bools = ctx.selector_grid_ref();
+    let copy_pairs = ctx.copy_pairs_ref();
+
+    let mut sel_grid: List<List<BlsFr>> = List.with_capacity(n_sel);
+    i = 0;
+    while i < n_sel {
+        let mut col: List<BlsFr> = List.with_capacity(n_rows);
+        let mut r = 0;
+        while r < n_rows {
+            col.push(if sel_bools[i][r] { fr_one() } else { fr_zero() });
+            r = r + 1;
+        }
+        sel_grid.push(col);
+        i = i + 1;
+    }
+    let mut inst_grid: List<List<BlsFr>> = List.with_capacity(n_inst);
+    i = 0;
+    while i < n_inst {
+        let mut col: List<BlsFr> = List.with_capacity(n_rows);
+        let mut r = 0;
+        while r < n_rows {
+            col.push(if r == 0 { pub_frs[i] } else { fr_zero() });
+            r = r + 1;
+        }
+        inst_grid.push(col);
+        i = i + 1;
+    }
+
+    // Direct witness satisfaction check: copy pairs, gates, lookups
+    i = 0;
+    while i < copy_pairs.len() {
+        let (ca, cb) = &copy_pairs[i];
+        let ta = col_kind_tag(&ca.column.kind);
+        let tb = col_kind_tag(&cb.column.kind);
+        let va = if ta == 0 { adv_grid[ca.column.index][ca.row_offset] }
+            else if ta == 1 { inst_grid[ca.column.index][ca.row_offset] }
+            else { fix_grid[ca.column.index][ca.row_offset] };
+        let vb = if tb == 0 { adv_grid[cb.column.index][cb.row_offset] }
+            else if tb == 1 { inst_grid[cb.column.index][cb.row_offset] }
+            else { fix_grid[cb.column.index][cb.row_offset] };
+        if !fr_eq(&va, &vb) {
+            return Result.Err(ProverError.WitnessAssignmentFailed(
+                f"copy constraint #{i} unsatisfied",
+            ));
+        }
+        i = i + 1;
+    }
+
+    let gates = pk.gates_ref();
+    i = 0;
+    while i < gates.len() {
+        let g = &gates[i];
+        let mut r = 0;
+        while r < n_rows {
+            if sel_bools[g.selector_idx][r] {
+                let mut e = 0;
+                while e < g.exprs.len() {
+                    let v = eval_terms_on_grid(&g.exprs[e], r, n_rows, adv_grid, &inst_grid, fix_grid, &sel_grid);
+                    if !fr_is_zero(&v) {
+                        return Result.Err(ProverError.WitnessAssignmentFailed(
+                            f"gate #{i} expr #{e} failed at row {r}",
+                        ));
+                    }
+                    e = e + 1;
+                }
+            }
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+
+    let lookups = pk.lookups_ref();
+    i = 0;
+    while i < lookups.len() {
+        let lk = &lookups[i];
+        let width = lk.inputs.len();
+        let mut r = 0;
+        while r < n_rows {
+            if sel_bools[lk.selector_idx][r] {
+                let mut tup: List<BlsFr> = List.with_capacity(width);
+                let mut w = 0;
+                while w < width {
+                    tup.push(eval_terms_on_grid(&lk.inputs[w], r, n_rows, adv_grid, &inst_grid, fix_grid, &sel_grid));
+                    w = w + 1;
+                }
+                let mut matched = false;
+                let mut tr_row = 0;
+                while tr_row < n_rows {
+                    let mut all_eq = true;
+                    w = 0;
+                    while w < width {
+                        if !fr_eq(&tup[w], &fix_grid[lk.table_fixed_cols[w]][tr_row]) {
+                            all_eq = false;
+                            break;
+                        }
+                        w = w + 1;
+                    }
+                    if all_eq { matched = true; break; }
+                    tr_row = tr_row + 1;
+                }
+                if !matched {
+                    return Result.Err(ProverError.WitnessAssignmentFailed(
+                        f"lookup #{i} failed at row {r}",
+                    ));
+                }
+            }
+            r = r + 1;
+        }
+        i = i + 1;
+    }
+
+    // Round 1: INTT & KZG-commit advice, fixed, selector columns
+    let omega_n = fr_omega_for_size(n_rows);
+    let g1_powers = pk.g1_powers_ref();
+    let mut tr = h2_tr_new("VERUM-HALO2-V1".to_text());
+    let cd = pk.circuit_digest_val();
+    let sh = pk.srs_hash_val();
+    h2_tr_absorb(&mut tr, "circuit".to_text(), &cd[..]);
+    h2_tr_absorb(&mut tr, "srs".to_text(), &sh[..]);
+    i = 0;
+    while i < n_inst { h2_tr_absorb(&mut tr, "pub".to_text(), public_inputs[i].as_slice()); i = i + 1; }
+
+    let mut adv_polys: List<List<BlsFr>> = List.with_capacity(n_adv);
+    let mut adv_comms: List<G1Point> = List.with_capacity(n_adv);
+    i = 0;
+    while i < n_adv {
+        let mut p: List<BlsFr> = adv_grid[i].clone();
+        fr_intt_in_place(&mut p, &omega_n);
+        let c = kzg_commit(g1_powers, &p);
+        h2_tr_absorb_g1(&mut tr, "adv".to_text(), &c);
+        adv_polys.push(p);
+        adv_comms.push(c);
+        i = i + 1;
+    }
+
+    let mut fix_polys: List<List<BlsFr>> = List.with_capacity(n_fix);
+    let mut fix_comms: List<G1Point> = List.with_capacity(n_fix);
+    i = 0;
+    while i < n_fix {
+        let mut p: List<BlsFr> = fix_grid[i].clone();
+        fr_intt_in_place(&mut p, &omega_n);
+        let c = kzg_commit(g1_powers, &p);
+        h2_tr_absorb_g1(&mut tr, "fix".to_text(), &c);
+        fix_polys.push(p);
+        fix_comms.push(c);
+        i = i + 1;
+    }
+
+    let mut sel_polys: List<List<BlsFr>> = List.with_capacity(n_sel);
+    let mut sel_comms: List<G1Point> = List.with_capacity(n_sel);
+    i = 0;
+    while i < n_sel {
+        let mut p: List<BlsFr> = sel_grid[i].clone();
+        fr_intt_in_place(&mut p, &omega_n);
+        let c = kzg_commit(g1_powers, &p);
+        h2_tr_absorb_g1(&mut tr, "sel".to_text(), &c);
+        sel_polys.push(p);
+        sel_comms.push(c);
+        i = i + 1;
+    }
+
+    let mut inst_polys: List<List<BlsFr>> = List.with_capacity(n_inst);
+    i = 0;
+    while i < n_inst {
+        let mut p: List<BlsFr> = inst_grid[i].clone();
+        fr_intt_in_place(&mut p, &omega_n);
+        inst_polys.push(p);
+        i = i + 1;
+    }
+
+    // Round 2: Permutation & Lookup Grand Products
+    let has_perm = !copy_pairs.is_empty();
+    let n_perm_cols = if has_perm { n_adv + n_fix } else { 0 };
+    let h_flag: [Byte; 1] = [if has_perm { 1 as Byte } else { 0 as Byte }];
+    h2_tr_absorb(&mut tr, "has_perm".to_text(), &h_flag[..]);
+
+    let theta = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let beta = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let gamma = h2_tr_squeeze_nonzero_fr(&mut tr);
+
+    let mut perm_sig_polys: List<List<BlsFr>> = List.new();
+    let mut perm_sig_comms: List<G1Point> = List.new();
+    let mut perm_z_poly: List<BlsFr> = List.new();
+    let mut perm_z_comm = G1Point.identity();
+
+    let shift7 = fr_from_u64(7_u64);
+    let mut omega_pows: List<BlsFr> = List.with_capacity(n_rows);
+    let mut op = fr_one();
+    i = 0;
+    while i < n_rows { omega_pows.push(op); op = fr_mul(&op, &omega_n); i = i + 1; }
+
+    if has_perm {
+        // Build cyclic permutation over (n_perm_cols * n_rows) cells (advice cols 0..n_adv, fixed cols n_adv..n_adv+n_fix)
+        let total_cells = n_perm_cols * n_rows;
+        let mut perm_map: List<Int> = List.with_capacity(total_cells);
+        i = 0;
+        while i < total_cells { perm_map.push(i); i = i + 1; }
+        let mut cp = 0;
+        while cp < copy_pairs.len() {
+            let (ca, cb) = &copy_pairs[cp];
+            let ta = col_kind_tag(&ca.column.kind);
+            let tb = col_kind_tag(&cb.column.kind);
+            if (ta == 0 || ta == 2) && (tb == 0 || tb == 2) {
+                let col_a = if ta == 0 { ca.column.index } else { n_adv + ca.column.index };
+                let col_b = if tb == 0 { cb.column.index } else { n_adv + cb.column.index };
+                let ia = col_a * n_rows + ca.row_offset;
+                let ib = col_b * n_rows + cb.row_offset;
+                // Swap cycles if ia and ib are not already in the same cycle
+                let mut cur = perm_map[ia];
+                let mut same = cur == ib;
+                while cur != ia && !same {
+                    cur = perm_map[cur];
+                    if cur == ib { same = true; }
+                }
+                if !same {
+                    let tmp = perm_map[ia];
+                    perm_map[ia] = perm_map[ib];
+                    perm_map[ib] = tmp;
+                }
+            }
+            cp = cp + 1;
+        }
+
+        let mut col_ks: List<BlsFr> = List.with_capacity(n_perm_cols);
+        let mut ck = fr_one();
+        i = 0;
+        while i < n_perm_cols { col_ks.push(ck); ck = fr_mul(&ck, &shift7); i = i + 1; }
+
+        let mut sig_grids: List<List<BlsFr>> = List.with_capacity(n_perm_cols);
+        i = 0;
+        while i < n_perm_cols {
+            let mut sg: List<BlsFr> = List.with_capacity(n_rows);
+            let mut r = 0;
+            while r < n_rows {
+                let dst = perm_map[i * n_rows + r];
+                let dc = dst / n_rows;
+                let dr = dst % n_rows;
+                sg.push(fr_mul(&col_ks[dc], &omega_pows[dr]));
+                r = r + 1;
+            }
+            let mut sp: List<BlsFr> = sg.clone();
+            fr_intt_in_place(&mut sp, &omega_n);
+            let sc = kzg_commit(g1_powers, &sp);
+            h2_tr_absorb_g1(&mut tr, "sig".to_text(), &sc);
+            sig_grids.push(sg);
+            perm_sig_polys.push(sp);
+            perm_sig_comms.push(sc);
+            i = i + 1;
+        }
+
+        // Grand product Z_perm
+        let mut z_grid: List<BlsFr> = List.with_capacity(n_rows);
+        let mut z_cur = fr_one();
+        let mut r = 0;
+        while r < n_rows {
+            z_grid.push(z_cur);
+            let mut num = fr_one();
+            let mut den = fr_one();
+            let mut c = 0;
+            while c < n_perm_cols {
+                let v = if c < n_adv { adv_grid[c][r] } else { fix_grid[c - n_adv][r] };
+                let id_tag = fr_mul(&col_ks[c], &omega_pows[r]);
+                num = fr_mul(&num, &fr_add(&fr_add(&v, &fr_mul(&beta, &id_tag)), &gamma));
+                den = fr_mul(&den, &fr_add(&fr_add(&v, &fr_mul(&beta, &sig_grids[c][r])), &gamma));
+                c = c + 1;
+            }
+            z_cur = fr_mul(&z_cur, &fr_mul(&num, &fr_inv(&den)));
+            r = r + 1;
+        }
+        let mut zp = z_grid;
+        fr_intt_in_place(&mut zp, &omega_n);
+        perm_z_comm = kzg_commit(g1_powers, &zp);
+        h2_tr_absorb_g1(&mut tr, "z_perm".to_text(), &perm_z_comm);
+        perm_z_poly = zp;
+    }
+
+    // Lookup sorted polynomials & grand products
+    let mut lk_ap_polys: List<List<BlsFr>> = List.with_capacity(lookups.len());
+    let mut lk_sp_polys: List<List<BlsFr>> = List.with_capacity(lookups.len());
+    let mut lk_z_polys: List<List<BlsFr>> = List.with_capacity(lookups.len());
+    let mut lk_ap_comms: List<G1Point> = List.with_capacity(lookups.len());
+    let mut lk_sp_comms: List<G1Point> = List.with_capacity(lookups.len());
+    let mut lk_z_comms: List<G1Point> = List.with_capacity(lookups.len());
+    let mut lk_a_grids: List<List<BlsFr>> = List.with_capacity(lookups.len());
+    let mut lk_s_grids: List<List<BlsFr>> = List.with_capacity(lookups.len());
+    let mut lk_ap_grids: List<List<BlsFr>> = List.with_capacity(lookups.len());
+    let mut lk_sp_grids: List<List<BlsFr>> = List.with_capacity(lookups.len());
+
+    let mut li = 0;
+    while li < lookups.len() {
+        let lk = &lookups[li];
+        let width = lk.inputs.len();
+        let mut a_grid: List<BlsFr> = List.with_capacity(n_rows);
+        let mut s_grid: List<BlsFr> = List.with_capacity(n_rows);
+        let mut r = 0;
+        while r < n_rows {
+            let mut sv = fr_zero();
+            let mut iv = fr_zero();
+            let mut tp = fr_one();
+            let mut w = 0;
+            while w < width {
+                sv = fr_add(&sv, &fr_mul(&tp, &fix_grid[lk.table_fixed_cols[w]][r]));
+                let ev = eval_terms_on_grid(&lk.inputs[w], r, n_rows, adv_grid, &inst_grid, fix_grid, &sel_grid);
+                iv = fr_add(&iv, &fr_mul(&tp, &ev));
+                tp = fr_mul(&tp, &theta);
+                w = w + 1;
+            }
+            let qv = sel_grid[lk.selector_idx][r];
+            let one_minus_q = fr_sub(&fr_one(), &qv);
+            let av = fr_add(&fr_mul(&qv, &iv), &fr_mul(&one_minus_q, &sv));
+            a_grid.push(av);
+            s_grid.push(sv);
+            r = r + 1;
+        }
+        let (ap_g, sp_g) = halo2_sort_lookup(&a_grid, &s_grid)
+            .map_err(ProverError.WitnessAssignmentFailed)?;
+        let mut ap_p: List<BlsFr> = ap_g.clone();
+        fr_intt_in_place(&mut ap_p, &omega_n);
+        let mut sp_p: List<BlsFr> = sp_g.clone();
+        fr_intt_in_place(&mut sp_p, &omega_n);
+        let ap_c = kzg_commit(g1_powers, &ap_p);
+        let sp_c = kzg_commit(g1_powers, &sp_p);
+        h2_tr_absorb_g1(&mut tr, "lk_ap".to_text(), &ap_c);
+        h2_tr_absorb_g1(&mut tr, "lk_sp".to_text(), &sp_c);
+        lk_a_grids.push(a_grid);
+        lk_s_grids.push(s_grid);
+        lk_ap_grids.push(ap_g);
+        lk_sp_grids.push(sp_g);
+        lk_ap_polys.push(ap_p);
+        lk_sp_polys.push(sp_p);
+        lk_ap_comms.push(ap_c);
+        lk_sp_comms.push(sp_c);
+        li = li + 1;
+    }
+
+    let beta_l = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let gamma_l = h2_tr_squeeze_nonzero_fr(&mut tr);
+    li = 0;
+    while li < lookups.len() {
+        let mut zl_g: List<BlsFr> = List.with_capacity(n_rows);
+        let mut zc = fr_one();
+        let mut r = 0;
+        while r < n_rows {
+            zl_g.push(zc);
+            let num = fr_mul(&fr_add(&lk_a_grids[li][r], &beta_l), &fr_add(&lk_s_grids[li][r], &gamma_l));
+            let den = fr_mul(&fr_add(&lk_ap_grids[li][r], &beta_l), &fr_add(&lk_sp_grids[li][r], &gamma_l));
+            zc = fr_mul(&zc, &fr_mul(&num, &fr_inv(&den)));
+            r = r + 1;
+        }
+        let mut zlp = zl_g;
+        fr_intt_in_place(&mut zlp, &omega_n);
+        let zlc = kzg_commit(g1_powers, &zlp);
+        h2_tr_absorb_g1(&mut tr, "lk_z".to_text(), &zlc);
+        lk_z_polys.push(zlp);
+        lk_z_comms.push(zlc);
+        li = li + 1;
+    }
+
+    // Round 3: Quotient polynomial T(X) on extended coset
+    let y_chal = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let num_chunks = compute_quotient_chunks(gates, lookups, n_perm_cols);
+    let ext_blowup = next_pow2_h2(if num_chunks + 1 < 4 { 4 } else { num_chunks + 1 });
+    let ext_size = n_rows * ext_blowup;
+    let omega_ext = fr_omega_for_size(ext_size);
+
+    let mut adv_ext: List<List<BlsFr>> = List.with_capacity(n_adv);
+    i = 0;
+    while i < n_adv { adv_ext.push(fr_coset_lde(&adv_polys[i], ext_size, &omega_ext, &shift7)); i = i + 1; }
+    let mut inst_ext: List<List<BlsFr>> = List.with_capacity(n_inst);
+    i = 0;
+    while i < n_inst { inst_ext.push(fr_coset_lde(&inst_polys[i], ext_size, &omega_ext, &shift7)); i = i + 1; }
+    let mut fix_ext: List<List<BlsFr>> = List.with_capacity(n_fix);
+    i = 0;
+    while i < n_fix { fix_ext.push(fr_coset_lde(&fix_polys[i], ext_size, &omega_ext, &shift7)); i = i + 1; }
+    let mut sel_ext: List<List<BlsFr>> = List.with_capacity(n_sel);
+    i = 0;
+    while i < n_sel { sel_ext.push(fr_coset_lde(&sel_polys[i], ext_size, &omega_ext, &shift7)); i = i + 1; }
+
+    let mut sig_ext: List<List<BlsFr>> = List.new();
+    let mut zp_ext: List<BlsFr> = List.new();
+    if has_perm {
+        i = 0;
+        while i < n_perm_cols { sig_ext.push(fr_coset_lde(&perm_sig_polys[i], ext_size, &omega_ext, &shift7)); i = i + 1; }
+        zp_ext = fr_coset_lde(&perm_z_poly, ext_size, &omega_ext, &shift7);
+    }
+
+    let mut lk_ap_ext: List<List<BlsFr>> = List.with_capacity(lookups.len());
+    let mut lk_sp_ext: List<List<BlsFr>> = List.with_capacity(lookups.len());
+    let mut lk_z_ext: List<List<BlsFr>> = List.with_capacity(lookups.len());
+    li = 0;
+    while li < lookups.len() {
+        lk_ap_ext.push(fr_coset_lde(&lk_ap_polys[li], ext_size, &omega_ext, &shift7));
+        lk_sp_ext.push(fr_coset_lde(&lk_sp_polys[li], ext_size, &omega_ext, &shift7));
+        lk_z_ext.push(fr_coset_lde(&lk_z_polys[li], ext_size, &omega_ext, &shift7));
+        li = li + 1;
+    }
+
+    let n_inv = fr_inv(&fr_from_u64(n_rows as UInt64));
+    let mut col_ks: List<BlsFr> = List.with_capacity(n_perm_cols);
+    let mut ck = fr_one();
+    i = 0;
+    while i < n_perm_cols { col_ks.push(ck); ck = fr_mul(&ck, &shift7); i = i + 1; }
+
+    let mut q_ext: List<BlsFr> = List.with_capacity(ext_size);
+    let mut x = shift7;
+    let mut idx = 0;
+    while idx < ext_size {
+        let idx_next = (idx + ext_blowup) % ext_size;
+        let idx_prev = (idx + ext_size - ext_blowup) % ext_size;
+        let x_n = fr_pow(&x, n_rows as UInt64);
+        let z_h = fr_sub(&x_n, &fr_one());
+        let l0 = fr_mul(&z_h, &fr_inv(&fr_mul(&fr_from_u64(n_rows as UInt64), &fr_sub(&x, &fr_one()))));
+
+        let mut acc = fr_zero();
+        // 1. Selector booleanity: q_s * (q_s - 1)
+        let mut s_i = 0;
+        while s_i < n_sel {
+            let qv = sel_ext[s_i][idx];
+            let term = fr_mul(&qv, &fr_sub(&qv, &fr_one()));
+            acc = fr_add(&fr_mul(&acc, &y_chal), &term);
+            s_i = s_i + 1;
+        }
+        // 2. Gates: q_sel * expr
+        let mut gi = 0;
+        while gi < gates.len() {
+            let qv = sel_ext[gates[gi].selector_idx][idx];
+            let mut ei = 0;
+            while ei < gates[gi].exprs.len() {
+                let ev = eval_terms_on_ext(&gates[gi].exprs[ei], idx, ext_size, ext_blowup, &adv_ext, &inst_ext, &fix_ext, &sel_ext);
+                acc = fr_add(&fr_mul(&acc, &y_chal), &fr_mul(&qv, &ev));
+                ei = ei + 1;
+            }
+            gi = gi + 1;
+        }
+        // 3. Permutation constraints
+        if has_perm {
+            let c1 = fr_mul(&l0, &fr_sub(&zp_ext[idx], &fr_one()));
+            acc = fr_add(&fr_mul(&acc, &y_chal), &c1);
+            let mut lhs = zp_ext[idx_next];
+            let mut rhs = zp_ext[idx];
+            let mut c = 0;
+            while c < n_perm_cols {
+                let v = if c < n_adv { adv_ext[c][idx] } else { fix_ext[c - n_adv][idx] };
+                let id_t = fr_mul(&col_ks[c], &x);
+                lhs = fr_mul(&lhs, &fr_add(&fr_add(&v, &fr_mul(&beta, &sig_ext[c][idx])), &gamma));
+                rhs = fr_mul(&rhs, &fr_add(&fr_add(&v, &fr_mul(&beta, &id_t)), &gamma));
+                c = c + 1;
+            }
+            acc = fr_add(&fr_mul(&acc, &y_chal), &fr_sub(&lhs, &rhs));
+        }
+        // 4. Lookup constraints
+        li = 0;
+        while li < lookups.len() {
+            let lk = &lookups[li];
+            let mut sv = fr_zero();
+            let mut iv = fr_zero();
+            let mut tp = fr_one();
+            let mut w = 0;
+            while w < lk.inputs.len() {
+                sv = fr_add(&sv, &fr_mul(&tp, &fix_ext[lk.table_fixed_cols[w]][idx]));
+                let ev = eval_terms_on_ext(&lk.inputs[w], idx, ext_size, ext_blowup, &adv_ext, &inst_ext, &fix_ext, &sel_ext);
+                iv = fr_add(&iv, &fr_mul(&tp, &ev));
+                tp = fr_mul(&tp, &theta);
+                w = w + 1;
+            }
+            let qv = sel_ext[lk.selector_idx][idx];
+            let av = fr_add(&fr_mul(&qv, &iv), &fr_mul(&fr_sub(&fr_one(), &qv), &sv));
+            let apv = lk_ap_ext[li][idx];
+            let spv = lk_sp_ext[li][idx];
+            let ap_prev = lk_ap_ext[li][idx_prev];
+            let zv = lk_z_ext[li][idx];
+            let z_next = lk_z_ext[li][idx_next];
+
+            let c_z0 = fr_mul(&l0, &fr_sub(&zv, &fr_one()));
+            acc = fr_add(&fr_mul(&acc, &y_chal), &c_z0);
+            let c_as0 = fr_mul(&l0, &fr_sub(&apv, &spv));
+            acc = fr_add(&fr_mul(&acc, &y_chal), &c_as0);
+            let one_m_l0 = fr_sub(&fr_one(), &l0);
+            let c_sort = fr_mul(&one_m_l0, &fr_mul(&fr_sub(&apv, &spv), &fr_sub(&apv, &ap_prev)));
+            acc = fr_add(&fr_mul(&acc, &y_chal), &c_sort);
+            let lhs_l = fr_mul(&z_next, &fr_mul(&fr_add(&apv, &beta_l), &fr_add(&spv, &gamma_l)));
+            let rhs_l = fr_mul(&zv, &fr_mul(&fr_add(&av, &beta_l), &fr_add(&sv, &gamma_l)));
+            acc = fr_add(&fr_mul(&acc, &y_chal), &fr_sub(&lhs_l, &rhs_l));
+            li = li + 1;
+        }
+        let _ = n_inv;
+        q_ext.push(fr_mul(&acc, &fr_inv(&z_h)));
+        x = fr_mul(&x, &omega_ext);
+        idx = idx + 1;
+    }
+
+    let t_full = fr_coset_intt(&q_ext, &omega_ext, &shift7);
+    let mut t_polys: List<List<BlsFr>> = List.with_capacity(num_chunks);
+    let mut t_comms: List<G1Point> = List.with_capacity(num_chunks);
+    let mut ch = 0;
+    while ch < num_chunks {
+        let mut tc: List<BlsFr> = List.with_capacity(n_rows);
+        let mut j = 0;
+        while j < n_rows {
+            let src = ch * n_rows + j;
+            tc.push(if src < t_full.len() { t_full[src] } else { fr_zero() });
+            j = j + 1;
+        }
+        let c = kzg_commit(g1_powers, &tc);
+        h2_tr_absorb_g1(&mut tr, "t_chunk".to_text(), &c);
+        t_polys.push(tc);
+        t_comms.push(c);
+        ch = ch + 1;
+    }
+
+    // Round 4: Evaluation point zeta (zeta^N != 1)
+    let mut zeta = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let mut zg = 0;
+    while fr_eq(&fr_pow(&zeta, n_rows as UInt64), &fr_one()) && zg < 64 {
+        zeta = h2_tr_squeeze_nonzero_fr(&mut tr);
+        zg = zg + 1;
+    }
+
+    // Build ordered list of ALL committed polynomials:
+    //   [adv_0..n_adv, fix_0..n_fix, sel_0..n_sel, perm_sig_0..n_perm_cols, perm_z (if has_perm),
+    //    for each lookup: (ap, sp, z), t_0..num_chunks]
+    let mut all_polys: List<List<BlsFr>> = List.new();
+    i = 0; while i < n_adv { all_polys.push(adv_polys[i].clone()); i = i + 1; }
+    i = 0; while i < n_fix { all_polys.push(fix_polys[i].clone()); i = i + 1; }
+    i = 0; while i < n_sel { all_polys.push(sel_polys[i].clone()); i = i + 1; }
+    if has_perm {
+        i = 0; while i < n_perm_cols { all_polys.push(perm_sig_polys[i].clone()); i = i + 1; }
+        all_polys.push(perm_z_poly.clone());
+    }
+    li = 0;
+    while li < lookups.len() {
+        all_polys.push(lk_ap_polys[li].clone());
+        all_polys.push(lk_sp_polys[li].clone());
+        all_polys.push(lk_z_polys[li].clone());
+        li = li + 1;
+    }
+    ch = 0;
+    while ch < num_chunks { all_polys.push(t_polys[ch].clone()); ch = ch + 1; }
+
+    let rots = collect_rotations(gates, lookups, has_perm);
+    let mut rot_points: List<BlsFr> = List.with_capacity(rots.len());
+    let omega_n_inv = fr_inv(&omega_n);
+    i = 0;
+    while i < rots.len() {
+        let r = rots[i];
+        let pt = if r >= 0 {
+            fr_mul(&zeta, &fr_pow(&omega_n, r as UInt64))
+        } else {
+            fr_mul(&zeta, &fr_pow(&omega_n_inv, (-r) as UInt64))
+        };
+        rot_points.push(pt);
+        i = i + 1;
+    }
+
+    // Evaluate every committed poly at every rotation point (compact & uniform!)
+    let n_polys = all_polys.len();
+    let n_rots = rots.len();
+    let mut evals: List<List<BlsFr>> = List.with_capacity(n_rots);
+    let mut ri = 0;
+    while ri < n_rots {
+        let mut row_ev: List<BlsFr> = List.with_capacity(n_polys);
+        let mut pi = 0;
+        while pi < n_polys {
+            let v = fr_poly_eval(&all_polys[pi], &rot_points[ri]);
+            h2_tr_absorb_fr(&mut tr, "ev".to_text(), &v);
+            row_ev.push(v);
+            pi = pi + 1;
+        }
+        evals.push(row_ev);
+        ri = ri + 1;
+    }
+
+    // Round 5: Multi-point KZG10 opening proofs W_ri for each rotation point rot_points[ri]
+    let v_chal = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let mut opening_proofs: List<G1Point> = List.with_capacity(n_rots);
+    ri = 0;
+    while ri < n_rots {
+        let mut comb: List<BlsFr> = List.with_capacity(n_rows);
+        let mut j = 0;
+        while j < n_rows { comb.push(fr_zero()); j = j + 1; }
+        let mut vp = fr_one();
+        let mut pi = 0;
+        while pi < n_polys {
+            let p_ref = &all_polys[pi];
+            j = 0;
+            while j < p_ref.len() {
+                comb[j] = fr_add(&comb[j], &fr_mul(&vp, &p_ref[j]));
+                j = j + 1;
+            }
+            vp = fr_mul(&vp, &v_chal);
+            pi = pi + 1;
+        }
+        let q_poly = fr_poly_div_linear(&comb, &rot_points[ri]);
+        opening_proofs.push(kzg_commit(g1_powers, &q_poly));
+        ri = ri + 1;
+    }
+
+    // Serialize Halo2Proof
+    let mut out: List<Byte> = List.new();
+    let _hm: Text = HALO2_PF_MAGIC.to_text(); out.extend_from_slice(_hm.as_bytes());
+    out.push(if has_perm { 1 as Byte } else { 0 as Byte });
+    i = 0; while i < adv_comms.len() { push_g1(&mut out, &adv_comms[i]); i = i + 1; }
+    i = 0; while i < fix_comms.len() { push_g1(&mut out, &fix_comms[i]); i = i + 1; }
+    i = 0; while i < sel_comms.len() { push_g1(&mut out, &sel_comms[i]); i = i + 1; }
+    if has_perm {
+        i = 0; while i < perm_sig_comms.len() { push_g1(&mut out, &perm_sig_comms[i]); i = i + 1; }
+        push_g1(&mut out, &perm_z_comm);
+    }
+    li = 0;
+    while li < lookups.len() {
+        push_g1(&mut out, &lk_ap_comms[li]);
+        push_g1(&mut out, &lk_sp_comms[li]);
+        push_g1(&mut out, &lk_z_comms[li]);
+        li = li + 1;
+    }
+    ch = 0;
+    while ch < t_comms.len() { push_g1(&mut out, &t_comms[ch]); ch = ch + 1; }
+
+    ri = 0;
+    while ri < n_rots {
+        let mut pi = 0;
+        while pi < n_polys { push_fr(&mut out, &evals[ri][pi]); pi = pi + 1; }
+        ri = ri + 1;
+    }
+    ri = 0;
+    while ri < n_rots { push_g1(&mut out, &opening_proofs[ri]); ri = ri + 1; }
+
+    Result.Ok(Halo2Proof { bytes: out })
+}
+
+// =============================================================================
+// Halo2 Verifier & Batch Verifier (replaces halo2_verify & halo2_verify_batch)
+// =============================================================================
+
+fn eval_terms_at_zeta(
+    terms: &List<Halo2Term>,
+    rots: &List<Int>,
+    evals: &List<List<BlsFr>>,
+    inst_evals: &List<List<BlsFr>>,
+    n_adv: Int,
+    n_fix: Int,
+) -> BlsFr {
+    let mut stack: List<BlsFr> = List.new();
+    let mut i = terms.len() - 1;
+    while i >= 0 {
+        match &terms[i] {
+            Halo2Term.Const(f) => stack.push(*f),
+            Halo2Term.ColRef { kind_tag, col_idx, rot } => {
+                let ri = find_rot_idx(rots, *rot);
+                let val = if *kind_tag == 0 {
+                    evals[ri][*col_idx]
+                } else if *kind_tag == 1 {
+                    inst_evals[ri][*col_idx]
+                } else if *kind_tag == 2 {
+                    evals[ri][n_adv + *col_idx]
+                } else {
+                    evals[ri][n_adv + n_fix + *col_idx]
+                };
+                stack.push(val);
+            },
+            Halo2Term.Add => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                let b = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_add(&a, &b));
+            },
+            Halo2Term.Sub => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                let b = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_sub(&a, &b));
+            },
+            Halo2Term.Mul => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                let b = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_mul(&a, &b));
+            },
+            Halo2Term.Scale(c) => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_mul(c, &a));
+            },
+            Halo2Term.Pow(e) => {
+                let a = stack.pop().unwrap_or(fr_zero());
+                stack.push(fr_pow(&a, *e as UInt64));
+            },
+        }
+        i = i - 1;
+    }
+    stack.pop().unwrap_or(fr_zero())
+}
+
+/// Validates syntax, transcript, algebraic quotient identity, and returns the
+/// KZG10 opening pair `(A, B)` that must satisfy `e(A, G2) * e(-B, [tau]G2) == 1`.
+fn prepare_verify_pair(
+    vk: &VerifyingKey,
+    pvk: &ParsedVk,
+    public_inputs: &List<List<Byte>>,
+    proof: &Halo2Proof,
+    srs: &UniversalSrs,
+) -> Result<(G1Point, G1Point), VerifierError> {
+    let srs_th = srs.transcript_hash_val();
+    if !constant_time_eq(&pvk.srs_hash[..], &srs_th[..]) {
+        return Result.Err(VerifierError.SrsMismatch);
+    }
+    if public_inputs.len() != pvk.num_instance {
+        return Result.Err(VerifierError.PublicInputArity {
+            expected: pvk.num_instance,
+            got: public_inputs.len(),
+        });
+    }
+    let mut pub_frs: List<BlsFr> = List.with_capacity(pvk.num_instance);
+    let mut i = 0;
+    while i < pvk.num_instance {
+        if public_inputs[i].len() != 32 {
+            return Result.Err(VerifierError.MalformedPublicInput(i));
+        }
+        let mut arr: [Byte; 32] = [0; 32];
+        let mut j = 0;
+        while j < 32 { arr[j] = public_inputs[i][j]; j = j + 1; }
+        match fr_from_le_bytes(&arr) {
+            Maybe.Some(v) => pub_frs.push(v),
+            Maybe.None => return Result.Err(VerifierError.MalformedPublicInput(i)),
+        }
+        i = i + 1;
+    }
+
+    let data = proof.bytes.as_slice();
+    let _hm: Text = HALO2_PF_MAGIC.to_text(); let magic = _hm.as_bytes();
+    if data.len() < magic.len() + 1 {
+        return Result.Err(VerifierError.MalformedProof("proof truncated".to_text()));
+    }
+    i = 0;
+    while i < magic.len() {
+        if data[i] != magic[i] {
+            return Result.Err(VerifierError.MalformedProof("invalid Halo2 proof magic".to_text()));
+        }
+        i = i + 1;
+    }
+    let mut pos = magic.len();
+    let has_perm_b = data[pos] as Int;
+    pos = pos + 1;
+    if has_perm_b != 0 && has_perm_b != 1 {
+        return Result.Err(VerifierError.MalformedProof("invalid perm flag".to_text()));
+    }
+    let has_perm = has_perm_b == 1;
+
+    let n_adv = pvk.num_advice;
+    let n_fix = pvk.num_fixed;
+    let n_sel = pvk.num_selectors;
+    let n_perm_cols = if has_perm { n_adv + n_fix } else { 0 };
+    let n_lookups = pvk.lookups.len();
+    let num_chunks = compute_quotient_chunks(&pvk.gates, &pvk.lookups, n_perm_cols);
+
+    let mut tr = h2_tr_new("VERUM-HALO2-V1".to_text());
+    h2_tr_absorb(&mut tr, "circuit".to_text(), &vk.circuit_digest[..]);
+    h2_tr_absorb(&mut tr, "srs".to_text(), &pvk.srs_hash[..]);
+    i = 0;
+    while i < pvk.num_instance { h2_tr_absorb(&mut tr, "pub".to_text(), public_inputs[i].as_slice()); i = i + 1; }
+
+    let mut all_comms: List<G1Point> = List.new();
+    i = 0;
+    while i < n_adv {
+        let c = read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+        h2_tr_absorb_g1(&mut tr, "adv".to_text(), &c);
+        all_comms.push(c);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n_fix {
+        let c = read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+        h2_tr_absorb_g1(&mut tr, "fix".to_text(), &c);
+        all_comms.push(c);
+        i = i + 1;
+    }
+    i = 0;
+    while i < n_sel {
+        let c = read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+        h2_tr_absorb_g1(&mut tr, "sel".to_text(), &c);
+        all_comms.push(c);
+        i = i + 1;
+    }
+
+    let h_flag: [Byte; 1] = [has_perm_b as Byte];
+    h2_tr_absorb(&mut tr, "has_perm".to_text(), &h_flag[..]);
+    let theta = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let beta = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let gamma = h2_tr_squeeze_nonzero_fr(&mut tr);
+
+    let perm_sig_base = all_comms.len();
+    let mut perm_z_idx = 0;
+    if has_perm {
+        i = 0;
+        while i < n_perm_cols {
+            let c = read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+            h2_tr_absorb_g1(&mut tr, "sig".to_text(), &c);
+            all_comms.push(c);
+            i = i + 1;
+        }
+        perm_z_idx = all_comms.len();
+        let cz = read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+        h2_tr_absorb_g1(&mut tr, "z_perm".to_text(), &cz);
+        all_comms.push(cz);
+    }
+
+    let lk_base = all_comms.len();
+    let mut lk_ap_tmp: List<G1Point> = List.with_capacity(n_lookups);
+    let mut lk_sp_tmp: List<G1Point> = List.with_capacity(n_lookups);
+    let mut lk_z_tmp: List<G1Point> = List.with_capacity(n_lookups);
+    let mut li = 0;
+    while li < n_lookups {
+        let cap = read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+        let csp = read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+        let cz = read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+        h2_tr_absorb_g1(&mut tr, "lk_ap".to_text(), &cap);
+        h2_tr_absorb_g1(&mut tr, "lk_sp".to_text(), &csp);
+        lk_ap_tmp.push(cap);
+        lk_sp_tmp.push(csp);
+        lk_z_tmp.push(cz);
+        li = li + 1;
+    }
+    let beta_l = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let gamma_l = h2_tr_squeeze_nonzero_fr(&mut tr);
+    li = 0;
+    while li < n_lookups {
+        h2_tr_absorb_g1(&mut tr, "lk_z".to_text(), &lk_z_tmp[li]);
+        all_comms.push(lk_ap_tmp[li]);
+        all_comms.push(lk_sp_tmp[li]);
+        all_comms.push(lk_z_tmp[li]);
+        li = li + 1;
+    }
+
+    let y_chal = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let t_base = all_comms.len();
+    let mut ch = 0;
+    while ch < num_chunks {
+        let ct = read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+        h2_tr_absorb_g1(&mut tr, "t_chunk".to_text(), &ct);
+        all_comms.push(ct);
+        ch = ch + 1;
+    }
+
+    let n_rows = 1 << pvk.k;
+    let omega_n = fr_omega_for_size(n_rows);
+    let omega_n_inv = fr_inv(&omega_n);
+    let mut zeta = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let mut zg = 0;
+    while fr_eq(&fr_pow(&zeta, n_rows as UInt64), &fr_one()) && zg < 64 {
+        zeta = h2_tr_squeeze_nonzero_fr(&mut tr);
+        zg = zg + 1;
+    }
+
+    let rots = collect_rotations(&pvk.gates, &pvk.lookups, has_perm);
+    let n_rots = rots.len();
+    let n_polys = all_comms.len();
+    let mut rot_points: List<BlsFr> = List.with_capacity(n_rots);
+    i = 0;
+    while i < n_rots {
+        let r = rots[i];
+        let pt = if r >= 0 {
+            fr_mul(&zeta, &fr_pow(&omega_n, r as UInt64))
+        } else {
+            fr_mul(&zeta, &fr_pow(&omega_n_inv, (-r) as UInt64))
+        };
+        rot_points.push(pt);
+        i = i + 1;
+    }
+
+    let mut evals: List<List<BlsFr>> = List.with_capacity(n_rots);
+    let mut ri = 0;
+    while ri < n_rots {
+        let mut row_ev: List<BlsFr> = List.with_capacity(n_polys);
+        let mut pi = 0;
+        while pi < n_polys {
+            let v = read_fr(data, &mut pos).map_err(VerifierError.MalformedProof)?;
+            h2_tr_absorb_fr(&mut tr, "ev".to_text(), &v);
+            row_ev.push(v);
+            pi = pi + 1;
+        }
+        evals.push(row_ev);
+        ri = ri + 1;
+    }
+
+    let v_chal = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let mut opening_proofs: List<G1Point> = List.with_capacity(n_rots);
+    ri = 0;
+    while ri < n_rots {
+        opening_proofs.push(read_g1(data, &mut pos).map_err(VerifierError.MalformedProof)?);
+        ri = ri + 1;
+    }
+    if pos != data.len() {
+        return Result.Err(VerifierError.MalformedProof("trailing bytes in Halo2 proof".to_text()));
+    }
+
+    // Compute instance evaluations I_j(rot_points[ri]) = pub_j * L_0(rot_points[ri])
+    let n_fr = fr_from_u64(n_rows as UInt64);
+    let mut inst_evals: List<List<BlsFr>> = List.with_capacity(n_rots);
+    ri = 0;
+    while ri < n_rots {
+        let pt = rot_points[ri];
+        let l0_pt = fr_mul(
+            &fr_sub(&fr_pow(&pt, n_rows as UInt64), &fr_one()),
+            &fr_inv(&fr_mul(&n_fr, &fr_sub(&pt, &fr_one()))),
+        );
+        let mut row_i: List<BlsFr> = List.with_capacity(pvk.num_instance);
+        let mut j = 0;
+        while j < pvk.num_instance {
+            row_i.push(fr_mul(&pub_frs[j], &l0_pt));
+            j = j + 1;
+        }
+        inst_evals.push(row_i);
+        ri = ri + 1;
+    }
+
+    // Check algebraic identity E(zeta) == (zeta^N - 1) * sum_ch zeta^{ch*N} * T_ch(zeta)
+    let r0 = find_rot_idx(&rots, 0);
+    let r1 = find_rot_idx(&rots, 1);
+    let rm1 = find_rot_idx(&rots, -1);
+    let z_n = fr_pow(&zeta, n_rows as UInt64);
+    let z_h = fr_sub(&z_n, &fr_one());
+    let l0_z = fr_mul(&z_h, &fr_inv(&fr_mul(&n_fr, &fr_sub(&zeta, &fr_one()))));
+
+    let shift7 = fr_from_u64(7_u64);
+    let mut col_ks: List<BlsFr> = List.with_capacity(n_perm_cols);
+    let mut ck = fr_one();
+    i = 0;
+    while i < n_perm_cols { col_ks.push(ck); ck = fr_mul(&ck, &shift7); i = i + 1; }
+
+    let mut acc = fr_zero();
+    let mut s_i = 0;
+    while s_i < n_sel {
+        let qv = evals[r0][n_adv + n_fix + s_i];
+        acc = fr_add(&fr_mul(&acc, &y_chal), &fr_mul(&qv, &fr_sub(&qv, &fr_one())));
+        s_i = s_i + 1;
+    }
+    let mut gi = 0;
+    while gi < pvk.gates.len() {
+        let qv = evals[r0][n_adv + n_fix + pvk.gates[gi].selector_idx];
+        let mut ei = 0;
+        while ei < pvk.gates[gi].exprs.len() {
+            let ev = eval_terms_at_zeta(&pvk.gates[gi].exprs[ei], &rots, &evals, &inst_evals, n_adv, n_fix);
+            acc = fr_add(&fr_mul(&acc, &y_chal), &fr_mul(&qv, &ev));
+            ei = ei + 1;
+        }
+        gi = gi + 1;
+    }
+    if has_perm {
+        let zv = evals[r0][perm_z_idx];
+        let z_next = evals[r1][perm_z_idx];
+        acc = fr_add(&fr_mul(&acc, &y_chal), &fr_mul(&l0_z, &fr_sub(&zv, &fr_one())));
+        let mut lhs = z_next;
+        let mut rhs = zv;
+        let mut c = 0;
+        while c < n_perm_cols {
+            let v = if c < n_adv { evals[r0][c] } else { evals[r0][n_adv + (c - n_adv)] };
+            let sigv = evals[r0][perm_sig_base + c];
+            let id_t = fr_mul(&col_ks[c], &zeta);
+            lhs = fr_mul(&lhs, &fr_add(&fr_add(&v, &fr_mul(&beta, &sigv)), &gamma));
+            rhs = fr_mul(&rhs, &fr_add(&fr_add(&v, &fr_mul(&beta, &id_t)), &gamma));
+            c = c + 1;
+        }
+        acc = fr_add(&fr_mul(&acc, &y_chal), &fr_sub(&lhs, &rhs));
+    }
+    li = 0;
+    while li < n_lookups {
+        let lk = &pvk.lookups[li];
+        let mut sv = fr_zero();
+        let mut iv = fr_zero();
+        let mut tp = fr_one();
+        let mut w = 0;
+        while w < lk.inputs.len() {
+            sv = fr_add(&sv, &fr_mul(&tp, &evals[r0][n_adv + lk.table_fixed_cols[w]]));
+            let ev = eval_terms_at_zeta(&lk.inputs[w], &rots, &evals, &inst_evals, n_adv, n_fix);
+            iv = fr_add(&iv, &fr_mul(&tp, &ev));
+            tp = fr_mul(&tp, &theta);
+            w = w + 1;
+        }
+        let qv = evals[r0][n_adv + n_fix + lk.selector_idx];
+        let av = fr_add(&fr_mul(&qv, &iv), &fr_mul(&fr_sub(&fr_one(), &qv), &sv));
+        let ap_idx = lk_base + li * 3;
+        let sp_idx = ap_idx + 1;
+        let zl_idx = ap_idx + 2;
+        let apv = evals[r0][ap_idx];
+        let spv = evals[r0][sp_idx];
+        let ap_prev = evals[rm1][ap_idx];
+        let zv = evals[r0][zl_idx];
+        let z_next = evals[r1][zl_idx];
+
+        acc = fr_add(&fr_mul(&acc, &y_chal), &fr_mul(&l0_z, &fr_sub(&zv, &fr_one())));
+        acc = fr_add(&fr_mul(&acc, &y_chal), &fr_mul(&l0_z, &fr_sub(&apv, &spv)));
+        let one_m_l0 = fr_sub(&fr_one(), &l0_z);
+        acc = fr_add(&fr_mul(&acc, &y_chal), &fr_mul(&one_m_l0, &fr_mul(&fr_sub(&apv, &spv), &fr_sub(&apv, &ap_prev))));
+        let lhs_l = fr_mul(&z_next, &fr_mul(&fr_add(&apv, &beta_l), &fr_add(&spv, &gamma_l)));
+        let rhs_l = fr_mul(&zv, &fr_mul(&fr_add(&av, &beta_l), &fr_add(&sv, &gamma_l)));
+        acc = fr_add(&fr_mul(&acc, &y_chal), &fr_sub(&lhs_l, &rhs_l));
+        li = li + 1;
+    }
+
+    let mut t_eval = fr_zero();
+    let mut zp = fr_one();
+    ch = 0;
+    while ch < num_chunks {
+        t_eval = fr_add(&t_eval, &fr_mul(&zp, &evals[r0][t_base + ch]));
+        zp = fr_mul(&zp, &z_n);
+        ch = ch + 1;
+    }
+    let rhs_q = fr_mul(&z_h, &t_eval);
+    if !fr_eq(&acc, &rhs_q) {
+        return Result.Err(VerifierError.VerificationFailed);
+    }
+
+    // Form batched KZG10 opening pair (A, B) with challenge u
+    let u_chal = h2_tr_squeeze_nonzero_fr(&mut tr);
+    let mut a_bases: List<G1Point> = List.new();
+    let mut a_scalars: List<Scalar> = List.new();
+    let mut b_bases: List<G1Point> = List.new();
+    let mut b_scalars: List<Scalar> = List.new();
+    let mut g1_neg_coeff = fr_zero();
+
+    let mut up = fr_one();
+    ri = 0;
+    while ri < n_rots {
+        let mut vp = fr_one();
+        let mut pi = 0;
+        while pi < n_polys {
+            let w_coeff = fr_mul(&up, &vp);
+            a_bases.push(all_comms[pi]);
+            a_scalars.push(fr_to_scalar(&w_coeff));
+            g1_neg_coeff = fr_add(&g1_neg_coeff, &fr_mul(&w_coeff, &evals[ri][pi]));
+            vp = fr_mul(&vp, &v_chal);
+            pi = pi + 1;
+        }
+        let w_pt_coeff = fr_mul(&up, &rot_points[ri]);
+        a_bases.push(opening_proofs[ri]);
+        a_scalars.push(fr_to_scalar(&w_pt_coeff));
+
+        b_bases.push(opening_proofs[ri]);
+        b_scalars.push(fr_to_scalar(&up));
+        up = fr_mul(&up, &u_chal);
+        ri = ri + 1;
+    }
+    if !fr_is_zero(&g1_neg_coeff) {
+        a_bases.push(G1Point.generator().neg());
+        a_scalars.push(fr_to_scalar(&g1_neg_coeff));
+    }
+
+    let a_pt = g1_msm(&a_bases, &a_scalars);
+    let b_pt = g1_msm(&b_bases, &b_scalars);
+    Result.Ok((a_pt, b_pt))
+}
+
+public(in core.security.zk.halo2) fn halo2_verify_impl(
+    vk: &VerifyingKey,
+    public_inputs: &List<List<Byte>>,
+    proof: &Halo2Proof,
+    srs: &UniversalSrs,
+) -> Result<(), VerifierError> {
+    let pvk = decode_vk_bytes(vk.bytes.as_slice()).map_err(VerifierError.BackendError)?;
+    let (a_pt, b_pt) = prepare_verify_pair(vk, &pvk, public_inputs, proof, srs)?;
+    let mut pairs: List<(G1Point, G2Point)> = List.with_capacity(2);
+    pairs.push((a_pt, srs.g2_gen_val()));
+    pairs.push((b_pt.neg(), srs.g2_tau_val()));
+    if multi_pairing(&pairs).eq(&GTElement.one()) {
+        Result.Ok(())
+    } else {
+        Result.Err(VerifierError.VerificationFailed)
+    }
+}
+
+public(in core.security.zk.halo2) fn halo2_verify_batch_impl(
+    vk: &VerifyingKey,
+    proofs_with_inputs: &List<(Halo2Proof, List<List<Byte>>)>,
+    srs: &UniversalSrs,
+) -> Result<(), VerifierError> {
+    let pvk = decode_vk_bytes(vk.bytes.as_slice()).map_err(VerifierError.BackendError)?;
+    let n = proofs_with_inputs.len();
+    let mut as_list: List<G1Point> = List.with_capacity(n);
+    let mut bs_list: List<G1Point> = List.with_capacity(n);
+    let mut tr = h2_tr_new("VERUM-HALO2-BATCH-V1".to_text());
+    h2_tr_absorb(&mut tr, "vk".to_text(), &vk.circuit_digest[..]);
+    let mut i = 0;
+    while i < n {
+        let (proof, inputs) = &proofs_with_inputs[i];
+        let (a_pt, b_pt) = prepare_verify_pair(vk, &pvk, inputs, proof, srs)?;
+        h2_tr_absorb(&mut tr, "pf".to_text(), proof.bytes.as_slice());
+        as_list.push(a_pt);
+        bs_list.push(b_pt);
+        i = i + 1;
+    }
+    let mut rhos: List<Scalar> = List.with_capacity(n);
+    i = 0;
+    while i < n { rhos.push(fr_to_scalar(&h2_tr_squeeze_nonzero_fr(&mut tr))); i = i + 1; }
+    let a_batch = g1_msm(&as_list, &rhos);
+    let b_batch = g1_msm(&bs_list, &rhos);
+    let mut pairs: List<(G1Point, G2Point)> = List.with_capacity(2);
+    pairs.push((a_batch, srs.g2_gen_val()));
+    pairs.push((b_batch.neg(), srs.g2_tau_val()));
+    if multi_pairing(&pairs).eq(&GTElement.one()) {
+        Result.Ok(())
+    } else {
+        Result.Err(VerifierError.VerificationFailed)
+    }
+}

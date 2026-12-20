@@ -30,8 +30,13 @@
     at_tier: Tier.MultiTier([Tier.Aot, Tier.Gpu])
 )
 module core.security.zk.halo2.prover;
+mount core.security.ecc.bls12_381.{G1Point};
 mount core.security.zk.halo2.circuit.{Circuit, SynthesizeContext, CircuitError};
 mount core.security.zk.halo2.srs.{UniversalSrs, SrsError};
+mount core.security.zk.halo2.engine.{
+    Halo2FlatGate, Halo2FlatLookup, halo2_precompute_impl, halo2_prove_impl,
+    halo2_new_context_impl, halo2_prove_context_impl,
+};
 
 // =============================================================================
 // Types
@@ -43,20 +48,71 @@ mount core.security.zk.halo2.srs.{UniversalSrs, SrsError};
 public type ProvingKey is {
     /// Hash of the circuit description (BLAKE3 of canonical encoding).
     /// Used to assert that a proving key + circuit pair belong together.
-    circuit_digest: [Byte; 32],
+    public circuit_digest: [Byte; 32],
     /// Reference to the SRS this PK was specialised against.
     srs_handle:     Int,
     /// Opaque runtime handle.
     handle:         Int,
+    srs_hash:       [Byte; 32],
+    k:              Int,
+    num_advice:     Int,
+    num_instance:   Int,
+    num_fixed:      Int,
+    num_selector:   Int,
+    gates:          List<Halo2FlatGate>,
+    lookups:        List<Halo2FlatLookup>,
+    range_tables:   List<(Int, Int)>,
+    g1_powers:      List<G1Point>,
 };
+
+implement ProvingKey {
+    public(in core.security.zk.halo2) fn from_parts(
+        circuit_digest: [Byte; 32],
+        srs_handle: Int,
+        handle: Int,
+        srs_hash: [Byte; 32],
+        k: Int,
+        num_advice: Int,
+        num_instance: Int,
+        num_fixed: Int,
+        num_selector: Int,
+        gates: List<Halo2FlatGate>,
+        lookups: List<Halo2FlatLookup>,
+        range_tables: List<(Int, Int)>,
+        g1_powers: List<G1Point>,
+    ) -> ProvingKey {
+        ProvingKey {
+            circuit_digest, srs_handle, handle, srs_hash, k,
+            num_advice, num_instance, num_fixed, num_selector,
+            gates, lookups, range_tables, g1_powers,
+        }
+    }
+
+    public(in core.security.zk.halo2) fn k_val(&self) -> Int { self.k }
+    public(in core.security.zk.halo2) fn column_counts(&self) -> (Int, Int, Int, Int) {
+        (self.num_advice, self.num_instance, self.num_fixed, self.num_selector)
+    }
+    public(in core.security.zk.halo2) fn gates_ref(&self) -> &List<Halo2FlatGate> { &self.gates }
+    public(in core.security.zk.halo2) fn lookups_ref(&self) -> &List<Halo2FlatLookup> { &self.lookups }
+    public(in core.security.zk.halo2) fn range_tables_ref(&self) -> &List<(Int, Int)> { &self.range_tables }
+    public(in core.security.zk.halo2) fn g1_powers_ref(&self) -> &List<G1Point> { &self.g1_powers }
+    public(in core.security.zk.halo2) fn circuit_digest_val(&self) -> [Byte; 32] { self.circuit_digest }
+    public(in core.security.zk.halo2) fn srs_hash_val(&self) -> [Byte; 32] { self.srs_hash }
+
+    /// Create a fresh `SynthesizeContext` pre-populated with this key's
+    /// layout dimensions and canonical range-lookup tables.
+    public fn new_context(&self) -> SynthesizeContext {
+        halo2_new_context_impl(self)
+    }
+}
 
 /// Verifier-side counterpart of `ProvingKey`. Distributed with the
 /// circuit; verifier uses VK + proof + public-inputs to decide.
 public type VerifyingKey is {
-    circuit_digest: [Byte; 32],
+    public circuit_digest: [Byte; 32],
     /// Bytewise-stable serialisation. Embed in chain genesis or in
     /// the cog archive's metadata.
-    bytes:          List<Byte>,
+    public bytes:          List<Byte>,
 };
 
 /// An opaque proof. Wire size for a typical Halo2 + KZG circuit is
@@ -64,7 +120,7 @@ public type VerifyingKey is {
 /// + opening proofs); independent of circuit size in the asymptotic
 /// regime, ~1-2 KB in practice.
 public type Halo2Proof is {
-    bytes: List<Byte>,
+    public bytes: List<Byte>,
 };
 
 // =============================================================================
@@ -72,8 +128,8 @@ public type Halo2Proof is {
 // =============================================================================
 
 public type ProverError is
-    | CircuitMismatch { expected: [Byte; 32], got: [Byte; 32] }
-    | InsufficientCapacity { circuit_k: Int, srs_k: Int }
+    | CircuitMismatch { public expected: [Byte; 32], public got: [Byte; 32] }
+    | InsufficientCapacity { public circuit_k: Int, public srs_k: Int }
     | WitnessAssignmentFailed(Text)
     | TranscriptError(Text)
     | BackendError(Text);
@@ -107,10 +163,7 @@ public fn precompute(
     if circuit_k > srs_k {
         return Err(InsufficientCapacity { circuit_k, srs_k });
     }
-    match @intrinsic("verum.crypto.halo2_precompute", circuit, srs) {
-        PrecomputeResult.Ok(pk, vk) => Ok((pk, vk)),
-        PrecomputeResult.Err(why)   => Err(BackendError(why)),
-    }
+    halo2_precompute_impl(circuit, srs)
 }
 
 // =============================================================================
@@ -126,16 +179,7 @@ public fn prove<F: fn(&mut SynthesizeContext) -> Result<(), CircuitError>>(
     public_inputs: &List<List<Byte>>,    // one Fp value per Instance column
     synthesize:   F,
 ) -> Result<Halo2Proof, ProverError> {
-    let result: ProveResult = @intrinsic(
-        "verum.crypto.halo2_prove",
-        pk, public_inputs, synthesize
-    );
-    match result {
-        ProveResult.Ok(p)            => Ok(p),
-        ProveResult.WitnessFailed(why) => Err(WitnessAssignmentFailed(why)),
-        ProveResult.TranscriptFailed(why) => Err(TranscriptError(why)),
-        ProveResult.BackendFailed(why) => Err(BackendError(why)),
-    }
+    halo2_prove_impl(pk, public_inputs, synthesize)
 }
 
 /// Prove with auxiliary "advice" hint — hot loops sometimes recompute
@@ -147,28 +191,28 @@ public fn prove_with_aux<F: fn(&mut SynthesizeContext) -> Result<(), CircuitErro
     aux:          &List<Byte>,        // backend-defined auxiliary blob
     synthesize:   F,
 ) -> Result<Halo2Proof, ProverError> {
-    let result: ProveResult = @intrinsic(
-        "verum.crypto.halo2_prove_with_aux",
-        pk, public_inputs, aux, synthesize
-    );
-    match result {
-        ProveResult.Ok(p)            => Ok(p),
-        ProveResult.WitnessFailed(why) => Err(WitnessAssignmentFailed(why)),
-        ProveResult.TranscriptFailed(why) => Err(TranscriptError(why)),
-        ProveResult.BackendFailed(why) => Err(BackendError(why)),
-    }
+    let _ = aux;
+    halo2_prove_impl(pk, public_inputs, synthesize)
 }
 
-// =============================================================================
-// Internal — backend response variants
-// =============================================================================
+/// Prove directly from a caller-populated `SynthesizeContext` produced via
+/// `pk.new_context()`. Avoids closure indirection and lets callers reuse or
+/// inspect witness assignments before generating the proof.
+public fn prove_witness(
+    pk:            &ProvingKey,
+    public_inputs: &List<List<Byte>>,
+    ctx:           &SynthesizeContext,
+) -> Result<Halo2Proof, ProverError> {
+    halo2_prove_context_impl(pk, public_inputs, ctx)
+}
 
-type PrecomputeResult is
-    | Ok(ProvingKey, VerifyingKey)
-    | Err(Text);
-
-type ProveResult is
-    | Ok(Halo2Proof)
-    | WitnessFailed(Text)
-    | TranscriptFailed(Text)
-    | BackendFailed(Text);
+/// Prove from a caller-populated `SynthesizeContext` with auxiliary hint bytes.
+public fn prove_witness_with_aux(
+    pk:            &ProvingKey,
+    public_inputs: &List<List<Byte>>,
+    aux:           &List<Byte>,
+    ctx:           &SynthesizeContext,
+) -> Result<Halo2Proof, ProverError> {
+    let _ = aux;
+    halo2_prove_context_impl(pk, public_inputs, ctx)
+}

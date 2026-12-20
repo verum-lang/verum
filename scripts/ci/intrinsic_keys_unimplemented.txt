@@ -17,18 +17,3 @@
 # against a socket `connect`, `verum.libm_deterministic.sin` against the
 # platform `sin` whose whole point is that it is NOT reproducible.  A
 # reroute there would trade an honest abort for a silently wrong answer.
-verum.crypto.halo2_canonical_hash_gate
-verum.crypto.halo2_canonical_range_table
-verum.crypto.halo2_precompute
-verum.crypto.halo2_prove
-verum.crypto.halo2_prove_with_aux
-verum.crypto.halo2_srs_load
-verum.crypto.halo2_srs_serialize
-verum.crypto.halo2_srs_setup
-verum.crypto.halo2_srs_setup_mpc
-verum.crypto.halo2_srs_verify
-verum.crypto.halo2_synth_assign
-verum.crypto.halo2_synth_copy
-verum.crypto.halo2_synth_enable
-verum.crypto.halo2_verify
-verum.crypto.halo2_verify_batch

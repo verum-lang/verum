@@ -37,6 +37,8 @@
 module core.security.zk.halo2.circuit;
 
 mount core.base.memory.{Heap, replace};
+mount core.security.ecc.bls12_381.{BlsFr, fr_zero, fr_from_le_bytes};
+mount core.security.zk.halo2.engine.{build_canonical_hash_gate};
 
 // =============================================================================
 // Column types
@@ -55,10 +57,10 @@ public type CircuitColumnType is
 
 /// A single column in the circuit's grid layout.
 public type Column is {
-    index: Int,             // 0-based, unique within `CircuitColumnType`
-    kind:  CircuitColumnType,
+    public index: Int,             // 0-based, unique within `CircuitColumnType`
+    public kind:  CircuitColumnType,
     /// Caller-defined annotation — surfaces in proof-failure traces.
-    name:  Text,
+    public name:  Text,
 };
 
 implement Column {
@@ -73,7 +75,7 @@ implement Column {
 /// selectors at the proving step (see Halo2 §3.4); irrelevant at the
 /// circuit-DSL surface.
 public type Selector is {
-    column: Column,
+    public column: Column,
 };
 
 // =============================================================================
@@ -98,8 +100,8 @@ public type Region is {
 /// A cell is a (column, relative-row) coordinate within a region.
 /// Equality of cells (across regions) declares a copy-constraint.
 public type Cell is {
-    column:    Column,
-    row_offset: Int,       // 0 = first row of the region
+    public column:    Column,
+    public row_offset: Int,       // 0 = first row of the region
 };
 
 // =============================================================================
@@ -123,7 +125,7 @@ public type Cell is {
 /// reference impl); the prover detects degree overflow at config time.
 public type GateConstraint is
     | Constant(Bytes32)              // 32-byte little-endian Fp constant
-    | ColumnRef { column: Column, rotation: Int }
+    | ColumnRef { public column: Column, public rotation: Int }
     | Add(Heap<GateConstraint>, Heap<GateConstraint>)
     | Sub(Heap<GateConstraint>, Heap<GateConstraint>)
     | Mul(Heap<GateConstraint>, Heap<GateConstraint>)
@@ -171,9 +173,9 @@ implement GateConstraint {
 /// proving system encodes them as a single packed multi-poly via the
 /// "selectors compression" pass.
 public type Gate is {
-    name:        Text,
-    selector:    Selector,
-    constraints: List<GateConstraint>,
+    public name:        Text,
+    public selector:    Selector,
+    public constraints: List<GateConstraint>,
 };
 
 implement Gate {
@@ -186,10 +188,10 @@ implement Gate {
 /// at a row where `selector` is on must be a row of `table`. The
 /// table is a fixed-column tuple. Halo2 §3.5.
 public type Lookup is {
-    name:        Text,
-    selector:    Selector,
-    inputs:      List<GateConstraint>,
-    table:       List<Column>,        // columns of CircuitColumnType.Fixed
+    public name:        Text,
+    public selector:    Selector,
+    public inputs:      List<GateConstraint>,
+    public table:       List<Column>,        // columns of CircuitColumnType.Fixed
 };
 
 implement Lookup {
@@ -220,6 +222,8 @@ public type affine Circuit is {
     gates:       List<Gate>,
     lookups:     List<Lookup>,
     permutation: Permutation,
+    /// Canonical range tables `(fixed_col_index, bits)` allocated by `range_constraint`.
+    range_tables: List<(Int, Int)>,
     /// Required circuit dimension `k`: row count = 2^k. Powers-of-two
     /// requirement comes from the FFT-based polynomial commitment;
     /// the SRS must be sized at least `2^k` group elements.
@@ -233,6 +237,28 @@ implement Circuit {
     public pure fn selector_count(&self) -> Int { self.selectors.len() }
     public pure fn gate_count(&self) -> Int { self.gates.len() }
     public pure fn lookup_count(&self) -> Int { self.lookups.len() }
+
+    public(in core.security.zk.halo2) fn column_counts(&self) -> (Int, Int, Int, Int) {
+        let mut n_adv = 0;
+        let mut n_inst = 0;
+        let mut n_fix = 0;
+        let mut n_sel = 0;
+        let mut i = 0;
+        while i < self.columns.len() {
+            match self.columns[i].kind {
+                CircuitColumnType.Advice => { n_adv = n_adv + 1; },
+                CircuitColumnType.Instance => { n_inst = n_inst + 1; },
+                CircuitColumnType.Fixed => { n_fix = n_fix + 1; },
+                CircuitColumnType.SelectorColumn => { n_sel = n_sel + 1; },
+            }
+            i = i + 1;
+        }
+        (n_adv, n_inst, n_fix, n_sel)
+    }
+
+    public(in core.security.zk.halo2) fn gates_ref(&self) -> &List<Gate> { &self.gates }
+    public(in core.security.zk.halo2) fn lookups_ref(&self) -> &List<Lookup> { &self.lookups }
+    public(in core.security.zk.halo2) fn range_tables_ref(&self) -> &List<(Int, Int)> { &self.range_tables }
 }
 
 /// Builder context exposed to `Circuit.configure`. Allocates columns
@@ -246,6 +272,7 @@ public type affine ConfigureContext is {
     next_selector: Int,
     accumulated_gates:   List<Gate>,
     accumulated_lookups: List<Lookup>,
+    range_tables: List<(Int, Int)>,
 };
 
 implement ConfigureContext {
@@ -259,6 +286,7 @@ implement ConfigureContext {
             next_selector: 0,
             accumulated_gates: [],
             accumulated_lookups: [],
+            range_tables: [],
         }
     }
 
@@ -328,7 +356,9 @@ implement ConfigureContext {
             selectors: replace(&mut self.selectors, []),
             gates: replace(&mut self.accumulated_gates, []),
             lookups: replace(&mut self.accumulated_lookups, []),
-            permutation: Permutation { classes: [] }, k,
+            permutation: Permutation { classes: [] },
+            range_tables: replace(&mut self.range_tables, []),
+            k,
         })
     }
 
@@ -344,44 +374,142 @@ implement ConfigureContext {
 /// Builder context for `Circuit.synthesize`. The prover hands one of
 /// these to the user; the user fills cells with witness bytes.
 public type SynthesizeContext is {
-    /// Internal handle — opaque to the user, threaded through assigner
-    /// methods.
-    handle: Int,
+    n_rows: Int,
+    num_advice: Int,
+    num_instance: Int,
+    num_fixed: Int,
+    num_selector: Int,
+    advice_values: List<List<BlsFr>>,
+    fixed_values: List<List<BlsFr>>,
+    selector_values: List<List<Bool>>,
+    copy_pairs: List<(Cell, Cell)>,
 };
 
 implement SynthesizeContext {
+    public(in core.security.zk.halo2) fn new_internal(
+        n_rows: Int,
+        num_advice: Int,
+        num_instance: Int,
+        num_fixed: Int,
+        num_selector: Int,
+    ) -> SynthesizeContext {
+        let mut adv: List<List<BlsFr>> = List.with_capacity(num_advice);
+        let mut i = 0;
+        while i < num_advice {
+            let mut col: List<BlsFr> = List.with_capacity(n_rows);
+            let mut r = 0;
+            while r < n_rows { col.push(fr_zero()); r = r + 1; }
+            adv.push(col);
+            i = i + 1;
+        }
+        let mut fix: List<List<BlsFr>> = List.with_capacity(num_fixed);
+        i = 0;
+        while i < num_fixed {
+            let mut col: List<BlsFr> = List.with_capacity(n_rows);
+            let mut r = 0;
+            while r < n_rows { col.push(fr_zero()); r = r + 1; }
+            fix.push(col);
+            i = i + 1;
+        }
+        let mut sel: List<List<Bool>> = List.with_capacity(num_selector);
+        i = 0;
+        while i < num_selector {
+            let mut col: List<Bool> = List.with_capacity(n_rows);
+            let mut r = 0;
+            while r < n_rows { col.push(false); r = r + 1; }
+            sel.push(col);
+            i = i + 1;
+        }
+        SynthesizeContext {
+            n_rows: n_rows,
+            num_advice: num_advice,
+            num_instance: num_instance,
+            num_fixed: num_fixed,
+            num_selector: num_selector,
+            advice_values: adv,
+            fixed_values: fix,
+            selector_values: sel,
+            copy_pairs: [],
+        }
+    }
+
+    public(in core.security.zk.halo2) fn set_fixed_raw(&mut self, col: Int, row: Int, val: BlsFr) {
+        if col >= 0 && col < self.num_fixed && row >= 0 && row < self.n_rows {
+            self.fixed_values[col][row] = val;
+        }
+    }
+
+    public(in core.security.zk.halo2) fn advice_grid_ref(&self) -> &List<List<BlsFr>> { &self.advice_values }
+    public(in core.security.zk.halo2) fn fixed_grid_ref(&self) -> &List<List<BlsFr>> { &self.fixed_values }
+    public(in core.security.zk.halo2) fn selector_grid_ref(&self) -> &List<List<Bool>> { &self.selector_values }
+    public(in core.security.zk.halo2) fn copy_pairs_ref(&self) -> &List<(Cell, Cell)> { &self.copy_pairs }
+
     /// Assign a witness value to a cell.
     public fn assign(&mut self, cell: Cell, value: &[Byte; 32]) -> Result<(), CircuitError> {
-        match @intrinsic(
-            "verum.crypto.halo2_synth_assign",
-            self.handle, cell, value
-        ) {
-            true  => Ok(()),
-            false => Err(CircuitError.AssignmentFailed("synthesize.assign")),
+        if cell.row_offset < 0 || cell.row_offset >= self.n_rows {
+            return Result.Err(CircuitError.AssignmentFailed(
+                f"row {cell.row_offset} out of [0, {self.n_rows})",
+            ));
+        }
+        let fr_val = match fr_from_le_bytes(value) {
+            Maybe.Some(v) => v,
+            Maybe.None => return Result.Err(CircuitError.AssignmentFailed("non-canonical scalar >= r".to_text())),
+        };
+        match cell.column.kind {
+            CircuitColumnType.Advice => {
+                if cell.column.index < 0 || cell.column.index >= self.num_advice {
+                    return Result.Err(CircuitError.UnknownColumn(cell.column.name));
+                }
+                self.advice_values[cell.column.index][cell.row_offset] = fr_val;
+                Result.Ok(())
+            },
+            CircuitColumnType.Fixed => {
+                if cell.column.index < 0 || cell.column.index >= self.num_fixed {
+                    return Result.Err(CircuitError.UnknownColumn(cell.column.name));
+                }
+                self.fixed_values[cell.column.index][cell.row_offset] = fr_val;
+                Result.Ok(())
+            },
+            _ => Result.Err(CircuitError.AssignmentFailed("can only assign Advice or Fixed columns".to_text())),
         }
     }
 
     /// Declare a copy-constraint between two cells. Both cells must
     /// hold the same field element in any valid witness.
     public fn copy(&mut self, a: Cell, b: Cell) -> Result<(), CircuitError> {
-        match @intrinsic(
-            "verum.crypto.halo2_synth_copy",
-            self.handle, a, b
-        ) {
-            true  => Ok(()),
-            false => Err(CircuitError.AssignmentFailed("synthesize.copy")),
+        if a.row_offset < 0 || a.row_offset >= self.n_rows || b.row_offset < 0 || b.row_offset >= self.n_rows {
+            return Result.Err(CircuitError.AssignmentFailed("copy row out of range".to_text()));
         }
+        let ok_a = match a.column.kind {
+            CircuitColumnType.Advice => a.column.index >= 0 && a.column.index < self.num_advice,
+            CircuitColumnType.Fixed => a.column.index >= 0 && a.column.index < self.num_fixed,
+            _ => false,
+        };
+        let ok_b = match b.column.kind {
+            CircuitColumnType.Advice => b.column.index >= 0 && b.column.index < self.num_advice,
+            CircuitColumnType.Fixed => b.column.index >= 0 && b.column.index < self.num_fixed,
+            _ => false,
+        };
+        if !ok_a || !ok_b {
+            return Result.Err(CircuitError.AssignmentFailed("copy cell column invalid".to_text()));
+        }
+        self.copy_pairs.push((a, b));
+        Result.Ok(())
     }
 
     /// Activate a selector in this row.
     public fn enable(&mut self, selector: &Selector, row: Int) -> Result<(), CircuitError> {
-        match @intrinsic(
-            "verum.crypto.halo2_synth_enable",
-            self.handle, selector, row
-        ) {
-            true  => Ok(()),
-            false => Err(CircuitError.AssignmentFailed("synthesize.enable")),
+        if row < 0 || row >= self.n_rows {
+            return Result.Err(CircuitError.AssignmentFailed(f"selector row {row} out of range"));
         }
+        if !(selector.column.kind is CircuitColumnType.SelectorColumn)
+            || selector.column.index < 0
+            || selector.column.index >= self.num_selector
+        {
+            return Result.Err(CircuitError.UnknownColumn(selector.column.name.clone()));
+        }
+        self.selector_values[selector.column.index][row] = true;
+        Result.Ok(())
     }
 }
 
@@ -403,18 +531,13 @@ public fn range_constraint(
     if bits <= 0 || bits > 64 {
         return Result.Err(CircuitError.InvalidGateShape(f"range_constraint: bits={bits}"));
     }
-    let table = match @intrinsic(
-        "verum.crypto.halo2_canonical_range_table",
-        bits
-    ) {
-        TableResult.Ok(cols) => cols,
-        TableResult.Err(why) => return Result.Err(CircuitError.InvalidGateShape(why)),
-    };
+    let table_col = cfg.alloc_fixed(f"__range_{bits}");
+    cfg.range_tables.push((table_col.index, bits));
     cfg.add_lookup(Lookup.new(
         name,
         selector,
         [GateConstraint.column(advice)],
-        table,
+        [table_col],
     ));
     Result.Ok(())
 }
@@ -442,20 +565,8 @@ public fn set_membership_constraint(
     Result.Ok(())
 }
 
-fn canonical_hash_gate(
-    name:      Text,
-    selector:  Selector,
-    inputs:    List<Column>,
-    output:    Column,
-    hash_name: Text,
-) -> HashGateResult {
-    @intrinsic("verum.crypto.halo2_canonical_hash_gate", name, selector, inputs, output, hash_name)
-}
-
 /// Hash-preimage gate: forces `out == H(in_0, …, in_k)` where H is one
-/// of the canonical Plonk-friendly hashes (Poseidon, Rescue, MiMC). The
-/// concrete hash is selected at Halo2-runtime via the SRS — the
-/// circuit's role is to *declare* that the preimage relation must hold.
+/// of the canonical Plonk-friendly hashes (Poseidon, Rescue, MiMC).
 public fn hash_preimage_constraint(
     cfg:        &mut ConfigureContext,
     name:       Text,
@@ -464,9 +575,9 @@ public fn hash_preimage_constraint(
     output:     Column,
     hash_name:  Text,         // canonical: "poseidon-bls12381-128-32"
 ) -> Result<(), CircuitError> {
-    let gate = match canonical_hash_gate(name.clone(), selector, inputs, output, hash_name) {
-        HashGateResult.Ok(g) => g,
-        HashGateResult.Err(why) => return Result.Err(CircuitError.InvalidGateShape(why)),
+    let gate = match build_canonical_hash_gate(name.clone(), selector, inputs, output, hash_name) {
+        Result.Ok(g) => g,
+        Result.Err(why) => return Result.Err(CircuitError.InvalidGateShape(why)),
     };
     cfg.add_gate(gate);
     Result.Ok(())
@@ -496,15 +607,3 @@ implement Display for CircuitError {
         }
     }
 }
-
-// =============================================================================
-// Internal — backend response variants
-// =============================================================================
-
-type TableResult is
-    | Ok(List<Column>)
-    | Err(Text);
-
-type HashGateResult is
-    | Ok(Gate)
-    | Err(Text);
