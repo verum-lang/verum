@@ -25,7 +25,7 @@ fn storage_and_metadata_flags_match_the_writer() {
     assert_eq(FLAG_STRIP_PROTOCOL_DETAILS, 128);
 }
 
-// ArchiveBuilder::stdlib() with DEBUG_INFO and STRIP_VARIANT_NAMES.
+// Standard library archive built with DEBUG_INFO and STRIP_VARIANT_NAMES.
 // Stored "a" contains A5. Stored "b" contains 42 FF and depends on "a".
 fn compact_archive() -> List<Byte> {
     [

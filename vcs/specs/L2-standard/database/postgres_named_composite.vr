@@ -10,7 +10,7 @@ mount core.database.postgres.wire.typed.{decode_composite_at, TypedComposite, Tv
 mount core.database.postgres.composite_registry.{CompositeSchema, field_by_name};
 
 fn probe_postgres_named_fields() -> Int {
-    // PostgreSQL record_send(ROW(23::integer, NULL::text)).
+    // PostgreSQL record_send(ROW(CAST(23 AS integer), CAST(NULL AS text))).
     let packet: List<Byte> = [
         0_u8, 0_u8, 0_u8, 2_u8, 0_u8, 0_u8, 0_u8, 23_u8,
         0_u8, 0_u8, 0_u8, 4_u8, 0_u8, 0_u8, 0_u8, 23_u8,
