@@ -574,8 +574,6 @@ public mount .windows.{
 
     // Console I/O
     GetStdHandle,
-    WriteConsoleA,
-    ReadConsoleA,
     STD_INPUT_HANDLE,
     STD_OUTPUT_HANDLE,
     STD_ERROR_HANDLE,
@@ -699,9 +697,6 @@ public mount .windows.{
     // I/O Types
     IocpDriver,
     OverlappedEntry,
-    IoOperation,
-    // I/O Constants
-    MAX_IOCP_ENTRIES,
 };
 
 // =============================================================================
@@ -762,7 +757,6 @@ public mount .windows.{
     sleep_ms,
     sleep_us,
     get_perf_freq,
-    perf_counter_to_nanos,
     // Constants
     NANOS_PER_SEC,
     NANOS_PER_MILLI,

@@ -129,11 +129,11 @@ public const WAIT_FAILED: UInt32 = 0xFFFFFFFF;
 
 /// Overlapped structure for async I/O
 public type Overlapped is {
-    internal: Int,
-    internal_high: Int,
-    offset: UInt32,
-    offset_high: UInt32,
-    event: Handle,
+    public internal: Int,
+    public internal_high: Int,
+    public offset: UInt32,
+    public offset_high: UInt32,
+    public event: Handle,
 };
 
 implement Overlapped {
@@ -911,31 +911,31 @@ public const LOCKFILE_EXCLUSIVE_LOCK: UInt32 = 0x00000002;
 // Memory Operations
 // =============================================================================
 
-/// Allocate virtual memory
-@extern("kernel32.dll")
-public fn VirtualAlloc(
-    address: &unsafe Byte,
-    size: Int,
-    allocation_type: UInt32,
-    protect: UInt32,
-) -> &unsafe Byte;
+@ffi("kernel32.dll")
+extern "system" {
+    /// Allocate virtual memory
+    public fn VirtualAlloc(
+        address: &unsafe Byte,
+        size: Int,
+        allocation_type: UInt32,
+        protect: UInt32,
+    ) -> &unsafe Byte;
 
-/// Free virtual memory
-@extern("kernel32.dll")
-public fn VirtualFree(
-    address: &unsafe Byte,
-    size: Int,
-    free_type: UInt32,
-) -> Int32;
+    /// Free virtual memory
+    public fn VirtualFree(
+        address: &unsafe Byte,
+        size: Int,
+        free_type: UInt32,
+    ) -> Int32;
 
-/// Protect virtual memory
-@extern("kernel32.dll")
-public fn VirtualProtect(
-    address: &unsafe Byte,
-    size: Int,
-    new_protect: UInt32,
-    old_protect: &mut UInt32,
-) -> Int32;
+    /// Protect virtual memory
+    public fn VirtualProtect(
+        address: &unsafe Byte,
+        size: Int,
+        new_protect: UInt32,
+        old_protect: &mut UInt32,
+    ) -> Int32;
+}
 
 /// Query virtual memory
 @extern("kernel32.dll")
@@ -1009,10 +1009,10 @@ public fn GetQueuedCompletionStatusEx(
 
 /// Overlapped entry structure (for GetQueuedCompletionStatusEx)
 public type OverlappedEntry is {
-    completion_key: Int,
-    overlapped: &Overlapped,
-    internal: Int,
-    number_of_bytes_transferred: UInt32,
+    public completion_key: Int,
+    public overlapped: &Overlapped,
+    public internal: Int,
+    public number_of_bytes_transferred: UInt32,
 };
 
 implement OverlappedEntry {
@@ -1028,32 +1028,30 @@ implement OverlappedEntry {
 // Process and WindowsThread
 // =============================================================================
 
-/// Get current process handle
-@extern("kernel32.dll")
-public fn GetCurrentProcess() -> Handle;
+@ffi("kernel32.dll")
+extern "system" {
+    /// Get current process handle
+    public fn GetCurrentProcess() -> Handle;
 
-/// Get current thread handle
-@extern("kernel32.dll")
-public fn GetCurrentThread() -> Handle;
+    /// Get current thread handle
+    public fn GetCurrentThread() -> Handle;
 
-/// Get current process ID
-@extern("kernel32.dll")
-public fn GetCurrentProcessId() -> UInt32;
+    /// Get current process ID
+    public fn GetCurrentProcessId() -> UInt32;
 
-/// Get current thread ID
-@extern("kernel32.dll")
-public fn GetCurrentThreadId() -> UInt32;
+    /// Get current thread ID
+    public fn GetCurrentThreadId() -> UInt32;
 
-/// Create a thread
-@extern("kernel32.dll")
-public fn CreateThread(
-    thread_attributes: &SecurityAttributes,
-    stack_size: Int,
-    start_address: &unsafe Byte,
-    parameter: &unsafe Byte,
-    creation_flags: UInt32,
-    thread_id: &mut UInt32,
-) -> Handle;
+    /// Create a thread
+    public fn CreateThread(
+        thread_attributes: &SecurityAttributes,
+        stack_size: Int,
+        start_address: fn(&unsafe Byte) -> UInt32,
+        parameter: &unsafe Byte,
+        creation_flags: UInt32,
+        thread_id: &mut UInt32,
+    ) -> Handle;
+}
 
 /// Exit thread
 @extern("kernel32.dll")
@@ -1415,21 +1413,20 @@ public fn DeleteCriticalSection(critical_section: &unsafe Byte);
 // WindowsThread-Local Storage
 // =============================================================================
 
-/// Allocate a TLS index
-@extern("kernel32.dll")
-public fn TlsAlloc() -> UInt32;
+@ffi("kernel32.dll")
+extern "system" {
+    /// Allocate a TLS index
+    public fn TlsAlloc() -> UInt32;
 
-/// Free a TLS index
-@extern("kernel32.dll")
-public fn TlsFree(tls_index: UInt32) -> Int32;
+    /// Free a TLS index
+    public fn TlsFree(tls_index: UInt32) -> Int32;
 
-/// Get TLS value
-@extern("kernel32.dll")
-public fn TlsGetValue(tls_index: UInt32) -> &unsafe Byte;
+    /// Get TLS value
+    public fn TlsGetValue(tls_index: UInt32) -> &unsafe Byte;
 
-/// Set TLS value
-@extern("kernel32.dll")
-public fn TlsSetValue(tls_index: UInt32, tls_value: &unsafe Byte) -> Int32;
+    /// Set TLS value
+    public fn TlsSetValue(tls_index: UInt32, tls_value: &unsafe Byte) -> Int32;
+}
 
 /// Invalid TLS index
 public const TLS_OUT_OF_INDEXES: UInt32 = 0xFFFFFFFF;
@@ -1438,13 +1435,14 @@ public const TLS_OUT_OF_INDEXES: UInt32 = 0xFFFFFFFF;
 // Time Functions
 // =============================================================================
 
-/// Get tick count (milliseconds since system start)
-@extern("kernel32.dll")
-public fn GetTickCount() -> UInt32;
+@ffi("kernel32.dll")
+extern "system" {
+    /// Get tick count (milliseconds since system start)
+    public fn GetTickCount() -> UInt32;
 
-/// Get tick count 64-bit
-@extern("kernel32.dll")
-public fn GetTickCount64() -> UInt64;
+    /// Get tick count 64-bit
+    public fn GetTickCount64() -> UInt64;
+}
 
 /// Query performance counter
 @extern("kernel32.dll")
@@ -1456,14 +1454,14 @@ public fn QueryPerformanceFrequency(frequency: &mut LargeInteger) -> Int32;
 
 /// System time structure
 public type WindowsSystemTime is {
-    year: UInt16,
-    month: UInt16,
-    day_of_week: UInt16,
-    day: UInt16,
-    hour: UInt16,
-    minute: UInt16,
-    second: UInt16,
-    milliseconds: UInt16,
+    public year: UInt16,
+    public month: UInt16,
+    public day_of_week: UInt16,
+    public day: UInt16,
+    public hour: UInt16,
+    public minute: UInt16,
+    public second: UInt16,
+    public milliseconds: UInt16,
 };
 
 /// Get system time (UTC)

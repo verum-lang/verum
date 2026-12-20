@@ -370,7 +370,7 @@ implement IocpDriver {
         self.open = false;
         self.iocp = Handle.INVALID;
 
-        if !result {
+        if result == 0 {
             Result.Err(WindowsIoDriverError.from_error_code(GetLastError()))
         } else {
             Result.Ok(())
@@ -378,7 +378,7 @@ implement IocpDriver {
     }
 
     /// Check if driver is open.
-    public fn is_open(&self) -> Bool {
+    public pure fn is_open(&self) -> Bool {
         self.open
     }
 
@@ -478,10 +478,10 @@ implement IocpDriver {
             MAX_EVENTS as UInt32,
             &mut num_entries,
             timeout_ms,
-            false,  // Not alertable
+            0,  // Not alertable
         );
 
-        if !result {
+        if result == 0 {
             let error = GetLastError();
             if error == ERROR_TIMEOUT {
                 self.num_entries = 0;
@@ -567,7 +567,7 @@ implement IocpDriver {
             timeout_ms,
         );
 
-        if !result {
+        if result == 0 {
             let error = GetLastError();
             if error == ERROR_TIMEOUT || (overlapped as Int == 0 && error == WAIT_TIMEOUT) {
                 return Result.Ok(Maybe.None);
@@ -684,7 +684,7 @@ public fn async_read(
         &mut overlapped.overlapped,
     );
 
-    if !result {
+    if result == 0 {
         let error = GetLastError();
         if error == ERROR_IO_PENDING {
             return Result.Ok(());  // Async operation started successfully
@@ -718,7 +718,7 @@ public fn async_write(
         &mut overlapped.overlapped,
     );
 
-    if !result {
+    if result == 0 {
         let error = GetLastError();
         if error == ERROR_IO_PENDING {
             return Result.Ok(());  // Async operation started successfully
@@ -759,11 +759,12 @@ public(cog) fn convert_error(err: WindowsIoDriverError) -> EngineIoError {
 }
 
 implement IocpDriver {
-    fn submit_completion(&mut self, op: &CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
+    fn submit_nop(&mut self, is_nop: Bool, user_data: UInt64) -> Result<(), EngineIoError> {
         if !self.open { return Result.Err(EngineIoError.Closed); }
-        match op {
-            CompletionOp.Nop => self.post_user_event(WindowsIoToken(user_data)).map_err(convert_error),
-            _ => Result.Err(EngineIoError.NotSupported),
+        if is_nop {
+            self.post_user_event(WindowsIoToken(user_data)).map_err(convert_error)
+        } else {
+            Result.Err(EngineIoError.NotSupported)
         }
     }
 }
@@ -778,7 +779,11 @@ implement IOEngine for IocpDriver {
 
         let mut submitted = 0;
         while submitted < ops.len() {
-            match self.submit_completion(&ops[submitted].0, ops[submitted].1) {
+            let is_nop = match &ops[submitted].0 {
+                CompletionOp.Nop => true,
+                _ => false,
+            };
+            match self.submit_nop(is_nop, ops[submitted].1) {
                 Result.Ok(()) => submitted += 1,
                 Result.Err(error) => {
                     if submitted == 0 { return Result.Err(error); }
@@ -790,7 +795,11 @@ implement IOEngine for IocpDriver {
     }
 
     fn submit_one(&mut self, op: CompletionOp, user_data: UInt64) -> Result<(), EngineIoError> {
-        self.submit_completion(&op, user_data)
+        let is_nop = match op {
+            CompletionOp.Nop => true,
+            _ => false,
+        };
+        self.submit_nop(is_nop, user_data)
     }
 
     /// Wait for completions with timeout.
@@ -831,10 +840,10 @@ implement IOEngine for IocpDriver {
             max_entries,
             &mut num_entries,
             timeout_ms,
-            false,  // Not alertable
+            0,  // Not alertable
         );
 
-        if !result {
+        if result == 0 {
             let error = GetLastError();
             if error == ERROR_TIMEOUT || error == WAIT_TIMEOUT {
                 // Timeout is not an error if min_complete is 0
@@ -864,11 +873,11 @@ implement IOEngine for IocpDriver {
                 entry.number_of_bytes_transferred as Int32
             };
 
-            results[i] = CompletionResult {
-                user_data: entry.completion_key as UInt64,
-                result: result_val,
-                flags: 0,
-            };
+            results[i] = CompletionResult.from_native(
+                entry.completion_key as UInt64,
+                result_val,
+                0,
+            );
         }
 
         // Update pending count
@@ -897,7 +906,7 @@ implement IOEngine for IocpDriver {
             0 as &Overlapped,
         );
 
-        if !result {
+        if result == 0 {
             Result.Err(EngineIoError.from_os_code(GetLastError() as Int))
         } else {
             Result.Ok(())
@@ -935,7 +944,7 @@ implement IOEngine for IocpDriver {
         self.open = false;
         self.iocp = Handle.INVALID;
 
-        if !result {
+        if result == 0 {
             Result.Err(EngineIoError.from_os_code(GetLastError() as Int))
         } else {
             Result.Ok(())

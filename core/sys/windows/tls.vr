@@ -153,9 +153,9 @@ implement WindowsTlsError {
 /// Per-slot context entry with stack support
 public type WindowsContextEntry is {
     /// Current context value (opaque pointer)
-    value: &unsafe Byte,
+    value: *const Byte,
     /// Stack for nested contexts
-    stack: [&unsafe Byte; 8],  // CONTEXT_STACK_DEPTH
+    stack: [*const Byte; 8],  // CONTEXT_STACK_DEPTH
     /// Current stack depth
     depth: Int,
 };
@@ -191,7 +191,7 @@ public type WindowsThreadControlBlock is {
     stack_canary: UInt64,
 
     /// User data pointer
-    user_data: &unsafe Byte,
+    user_data: *const Byte,
 };
 
 // =============================================================================
@@ -278,14 +278,14 @@ public fn create_thread_tls() -> Result<&mut WindowsThreadControlBlock, WindowsT
         &mut old_protect,
     );
 
-    if !guard_result {
+    if guard_result == 0 {
         VirtualFree(base, 0, MEM_RELEASE);
         return Result.Err(AllocationFailed { code: GetLastError(), size: 0 });
     }
 
     // TCB is after the guard page
-    let tcb_addr = (base as Int + GUARD_PAGE_SIZE) as &mut WindowsThreadControlBlock;
-    let tcb = tcb_addr;
+    let tcb_ptr = base as Int + GUARD_PAGE_SIZE;
+    let tcb = tcb_ptr as &mut WindowsThreadControlBlock;
 
     // Initialize TCB
     tcb.magic = TCB_MAGIC;
@@ -293,21 +293,23 @@ public fn create_thread_tls() -> Result<&mut WindowsThreadControlBlock, WindowsT
     tcb.pid = GetCurrentProcessId();
     tcb.last_error = 0;
     tcb.stack_canary = generate_stack_canary();
-    tcb.user_data = 0 as &unsafe Byte;
+    tcb.user_data = 0 as *const Byte;
 
-    // Initialize all context slots
-    for i in 0..MAX_CONTEXT_SLOTS {
+    // Initialize all context slots (explicit loop avoids iterator dispatch in synchronous TLS bootstrap)
+    let mut i = 0;
+    while i < MAX_CONTEXT_SLOTS {
         tcb.context_slots.slots[i] = WindowsContextEntry {
-            value: 0 as &unsafe Byte,
-            stack: [0 as &unsafe Byte; 8],
+            value: 0 as *const Byte,
+            stack: [0 as *const Byte; 8],
             depth: 0,
         };
+        i += 1;
     }
 
     // Store TCB in TLS
     unsafe {
-        let set_result = TlsSetValue(TLS_INDEX, tcb_addr as &unsafe Byte);
-        if !set_result {
+        let set_result = TlsSetValue(TLS_INDEX, tcb_ptr as &unsafe Byte);
+        if set_result == 0 {
             VirtualFree(base, 0, MEM_RELEASE);
             return Result.Err(AllocationFailed { code: GetLastError(), size: 0 });
         }
@@ -429,7 +431,7 @@ public fn ctx_get(slot: Int) -> Maybe<&unsafe Byte> {
             if entry.value as Int == 0 {
                 Maybe.None
             } else {
-                Maybe.Some(entry.value)
+                Maybe.Some(entry.value as &unsafe Byte)
             }
         }
         Maybe.None => Maybe.None,
@@ -448,12 +450,12 @@ public fn ctx_get_mut(slot: Int) -> Maybe<&unsafe Byte> {
 /// Set a context value in a slot.
 public fn ctx_set(slot: Int, value: &unsafe Byte) -> Result<(), WindowsTlsError> {
     if slot < 0 || slot >= MAX_CONTEXT_SLOTS {
-        return Result.Err(InvalidSlot { slot: slot });
+        return Result.Err(WindowsTlsError.InvalidSlot { slot: slot });
     }
 
     match get_context_slots() {
         Maybe.Some(slots) => {
-            slots.slots[slot].value = value;
+            slots.slots[slot].value = value as *const Byte;
             Result.Ok(())
         }
         Maybe.None => Result.Err(WindowsTlsError.NotInitialized),
@@ -472,14 +474,14 @@ public fn ctx_clear<T>(slot: Int) -> Result<(), WindowsTlsError> {
 /// The previous value is saved and can be restored with ctx_pop.
 public fn ctx_push(slot: Int, value: &unsafe Byte) -> Result<(), WindowsTlsError> {
     if slot < 0 || slot >= MAX_CONTEXT_SLOTS {
-        return Result.Err(InvalidSlot { slot: slot });
+        return Result.Err(WindowsTlsError.InvalidSlot { slot: slot });
     }
 
     match get_context_slots() {
         Maybe.Some(slots) => {
             let entry = &mut slots.slots[slot];
             if entry.depth >= CONTEXT_STACK_DEPTH {
-                return Result.Err(StackOverflow { slot: slot });
+                return Result.Err(WindowsTlsError.StackOverflow { slot: slot });
             }
 
             // Save current value to stack
@@ -487,7 +489,7 @@ public fn ctx_push(slot: Int, value: &unsafe Byte) -> Result<(), WindowsTlsError
             entry.depth += 1;
 
             // Set new value
-            entry.value = value;
+            entry.value = value as *const Byte;
             Result.Ok(())
         }
         Maybe.None => Result.Err(WindowsTlsError.NotInitialized),
@@ -500,7 +502,7 @@ public fn ctx_push(slot: Int, value: &unsafe Byte) -> Result<(), WindowsTlsError
 /// Restores the previous value that was saved by ctx_push.
 public fn ctx_pop(slot: Int) -> Result<&unsafe Byte, WindowsTlsError> {
     if slot < 0 || slot >= MAX_CONTEXT_SLOTS {
-        return Result.Err(InvalidSlot { slot: slot });
+        return Result.Err(WindowsTlsError.InvalidSlot { slot: slot });
     }
 
     match get_context_slots() {
@@ -516,9 +518,9 @@ public fn ctx_pop(slot: Int) -> Result<&unsafe Byte, WindowsTlsError> {
             // Restore previous value
             entry.depth -= 1;
             entry.value = entry.stack[entry.depth];
-            entry.stack[entry.depth] = 0 as &unsafe Byte;
+            entry.stack[entry.depth] = 0 as *const Byte;
 
-            Result.Ok(popped)
+            Result.Ok(popped as &unsafe Byte)
         }
         Maybe.None => Result.Err(WindowsTlsError.NotInitialized),
     }
@@ -575,7 +577,7 @@ public fn ctx_pop_frame() -> Result<(), WindowsTlsError> {
                 if entry.depth > 0 {
                     entry.depth -= 1;
                     entry.value = entry.stack[entry.depth];
-                    entry.stack[entry.depth] = 0 as &unsafe Byte;
+                    entry.stack[entry.depth] = 0 as *const Byte;
                 }
                 i += 1;
             }
@@ -630,7 +632,7 @@ public fn is_tls_initialized() -> Bool {
 /// Get user data pointer from TCB.
 public fn get_user_data() -> Maybe<&unsafe Byte> {
     match get_current_tcb() {
-        Maybe.Some(tcb) => Maybe.Some(tcb.user_data),
+        Maybe.Some(tcb) => Maybe.Some(tcb.user_data as &unsafe Byte),
         Maybe.None => Maybe.None,
     }
 }
@@ -639,7 +641,7 @@ public fn get_user_data() -> Maybe<&unsafe Byte> {
 public fn set_user_data(data: &unsafe Byte) -> Result<(), WindowsTlsError> {
     match get_current_tcb() {
         Maybe.Some(tcb) => {
-            tcb.user_data = data;
+            tcb.user_data = data as *const Byte;
             Result.Ok(())
         }
         Maybe.None => Result.Err(WindowsTlsError.NotInitialized),

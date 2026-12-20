@@ -232,7 +232,7 @@ implement WindowsThread {
         let handle = CreateThread(
             &security_attrs,
             0,  // Default stack size
-            thread_entry as &unsafe Byte,
+            thread_entry,
             &entry_data as &unsafe Byte,
             0,  // Run immediately
             &mut tid,
@@ -262,7 +262,7 @@ implement WindowsThread {
         let handle = CreateThread(
             &security_attrs,
             0,
-            thread_entry as &unsafe Byte,
+            thread_entry,
             &entry_data as &unsafe Byte,
             CREATE_SUSPENDED,
             &mut tid,
@@ -397,7 +397,7 @@ implement WindowsMutex {
     public fn new() -> Result<WindowsMutex, WindowsThreadError> {
         let handle = CreateMutexW(
             &SecurityAttributes.default(),
-            false,  // Not initially owned
+            0,  // Not initially owned
             0 as &UInt16,  // No name (anonymous)
         );
 
@@ -470,8 +470,8 @@ implement WindowsCondvar {
     public fn new() -> Result<WindowsCondvar, WindowsThreadError> {
         let event = CreateEventW(
             &SecurityAttributes.default(),
-            false,  // Auto-reset event
-            false,  // Initially non-signaled
+            0,  // Auto-reset event
+            0,  // Initially non-signaled
             0 as &UInt16,  // No name
         );
 
@@ -658,8 +658,8 @@ implement WindowsOnce {
                 if !self.initialized {
                     self.event = CreateEventW(
                         &SecurityAttributes.default(),
-                        true,   // Manual-reset
-                        false,  // Initially non-signaled
+                        1,   // Manual-reset
+                        0,   // Initially non-signaled
                         0 as &UInt16,
                     );
                     self.initialized = self.event.is_valid();
@@ -737,7 +737,7 @@ implement Win32Semaphore {
     /// Signal (release) the semaphore.
     public fn signal(&mut self) -> Result<Int32, WindowsThreadError> {
         let mut previous: Int32 = 0;
-        if ReleaseSemaphore(self.handle, 1, &mut previous) {
+        if ReleaseSemaphore(self.handle, 1, &mut previous) != 0 {
             Result.Ok(previous)
         } else {
             Result.Err(MutexLockFailed { code: GetLastError() })
@@ -747,7 +747,7 @@ implement Win32Semaphore {
     /// Signal with count.
     public fn signal_many(&mut self, count: Int32) -> Result<Int32, WindowsThreadError> {
         let mut previous: Int32 = 0;
-        if ReleaseSemaphore(self.handle, count, &mut previous) {
+        if ReleaseSemaphore(self.handle, count, &mut previous) != 0 {
             Result.Ok(previous)
         } else {
             Result.Err(MutexLockFailed { code: GetLastError() })

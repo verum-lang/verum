@@ -27,6 +27,7 @@ module core.sys.windows.time;
 mount core.intrinsics.platform.{spin_hint};
 mount super.ntdll.{LargeInteger};
 mount super.kernel32.{
+    INFINITE,
     WindowsSystemTime,
     QueryPerformanceCounter,
     QueryPerformanceFrequency,
@@ -647,7 +648,7 @@ implement WindowsDeadlineTimer {
     /// Returns INFINITE if no deadline.
     public fn remaining_ms(&self) -> UInt32 {
         if !self.has_deadline {
-            super.kernel32.INFINITE
+            INFINITE
         } else {
             match self.remaining() {
                 Maybe.Some(d) => {

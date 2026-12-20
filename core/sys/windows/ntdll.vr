@@ -357,7 +357,7 @@ public fn NtSetInformationFile(
 @extern("ntdll.dll")
 public fn NtAllocateVirtualMemory(
     process_handle: Handle,
-    base_address: &mut &unsafe Byte,
+    base_address: &mut *mut Byte,
     zero_bits: Int,
     region_size: &mut Int,
     allocation_type: UInt32,
@@ -368,7 +368,7 @@ public fn NtAllocateVirtualMemory(
 @extern("ntdll.dll")
 public fn NtFreeVirtualMemory(
     process_handle: Handle,
-    base_address: &mut &unsafe Byte,
+    base_address: &mut *mut Byte,
     region_size: &mut Int,
     free_type: UInt32,
 ) -> NtStatus;
@@ -377,7 +377,7 @@ public fn NtFreeVirtualMemory(
 @extern("ntdll.dll")
 public fn NtProtectVirtualMemory(
     process_handle: Handle,
-    base_address: &mut &unsafe Byte,
+    base_address: &mut *mut Byte,
     region_size: &mut Int,
     new_protect: UInt32,
     old_protect: &mut UInt32,
@@ -739,7 +739,7 @@ public fn safe_allocate(
     size: Int,
     protect: UInt32,
 ) -> Result<&unsafe Byte, NtStatus> {
-    let mut base: &unsafe Byte = 0 as &unsafe Byte;
+    let mut base: *mut Byte = 0 as *mut Byte;
     let mut region_size = size;
 
     let status = NtAllocateVirtualMemory(
@@ -752,7 +752,7 @@ public fn safe_allocate(
     );
 
     if status.is_success() {
-        Result.Ok(base)
+        Result.Ok(base as &unsafe Byte)
     } else {
         Result.Err(status)
     }
@@ -760,7 +760,7 @@ public fn safe_allocate(
 
 /// Free virtual memory safely
 public fn safe_free(base: &unsafe Byte) -> Result<(), NtStatus> {
-    let mut base_mut = base;
+    let mut base_mut: *mut Byte = base as *const Byte as *mut Byte;
     let mut region_size = 0;
 
     let status = NtFreeVirtualMemory(

@@ -73,7 +73,7 @@ public module bcrypt;
 // NT Status Re-exports
 // =============================================================================
 
-public mount ntstatus.{
+public mount .ntstatus.{
     NtStatus,
     STATUS_SUCCESS,
     STATUS_ACCESS_DENIED,
@@ -108,7 +108,7 @@ public mount core.sys.windows.ntdll.{
     FILE_SHARE_DELETE,
 };
 
-public mount ntdll.{
+public mount .ntdll.{
     // Types
     Handle,
     ObjectAttributes,
@@ -162,7 +162,7 @@ public mount ntdll.{
 // Kernel32 API Re-exports
 // =============================================================================
 
-public mount kernel32.{
+public mount .kernel32.{
     // Error handling
     GetLastError,
     SetLastError,
@@ -328,7 +328,7 @@ public mount kernel32.{
 // TLS Re-exports
 // =============================================================================
 
-public mount tls.{
+public mount .tls.{
     // T1320 — these four named types the module does not declare. It
     // declares the Windows-prefixed forms, and the bare names have no
     // declaration anywhere in core/, which is why all four sit in
@@ -391,7 +391,7 @@ public mount core.sys.windows.kernel32.OverlappedEntry;
 // Thread Re-exports
 // =============================================================================
 
-public mount thread.{
+public mount .thread.{
     WindowsThreadError as ThreadError,
     WindowsThread as Thread,
     WindowsThreadId as ThreadId,
@@ -460,7 +460,7 @@ public mount core.sys.windows.time.{
 // Winsock2 Re-exports
 // =============================================================================
 
-public mount winsock2.{
+public mount .winsock2.{
     // Socket operations (POSIX-compatible names)
     winsock_socket as socket,
     winsock_connect as connect,
@@ -495,7 +495,7 @@ public mount winsock2.{
     peek, recv_nonblock, send_nonblock,
 
     // Types
-    SockaddrIn, SockaddrIn6,
+    WindowsSockaddrIn as SockaddrIn, WindowsSockaddrIn6 as SockaddrIn6,
 
     // Constants
     AF_INET, AF_INET6,
