@@ -397,18 +397,46 @@ impl PermissionSet {
     }
 }
 
-/// Path-prefix match: `path` is authorised by `target` if, after
-/// best-effort normalisation, `path` starts at or below `target`.
-///
-/// "Best effort" because we operate on lexical paths — we don't
-/// canonicalise via the filesystem (which would refuse symlinks and
-/// non-existent paths). For the purposes of permission checks, lexical
-/// matching is sufficient: an attacker who controls the path argument
-/// can already pick whatever lexical prefix they like.
+/// Lexically normalize a path (resolving relative paths against `cwd` when
+/// available and collapsing `.` and `..` components) without requiring the
+/// target to exist on disk. This prevents path-traversal escapes such as
+/// `./data/../secret.txt` from matching a `./data` prefix grant while allowing
+/// `./data/a.txt`, `data/a.txt`, and `<cwd>/data/a.txt` to match uniformly.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Pop the last Normal component; never pop past RootDir/Prefix.
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !abs.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Path-prefix match: `path` is authorised by `target` if, after lexical
+/// normalisation (preventing `..` traversal escapes and aligning relative vs
+/// absolute paths), `path` is equal to or descends beneath `target`.
 fn path_prefix_matches(path: &Path, target: &str) -> bool {
-    let t = PathBuf::from(target);
-    let mut p_iter = path.components();
-    for tc in t.components() {
+    let norm_path = normalize_lexical_path(path);
+    let norm_target = normalize_lexical_path(Path::new(target));
+    let mut p_iter = norm_path.components();
+    for tc in norm_target.components() {
         match p_iter.next() {
             Some(pc) if pc == tc => continue,
             _ => return false,
@@ -417,11 +445,24 @@ fn path_prefix_matches(path: &Path, target: &str) -> bool {
     true
 }
 
+/// Host pattern match: exact equality or leading wildcard subdomain
+/// (`*.example.com` matches `api.example.com` and `a.b.example.com`, but NOT
+/// `example.com` or `evil-example.com`).
+fn net_host_matches(pattern: &str, host: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        if let Some(prefix) = host.strip_suffix(suffix) {
+            return prefix.ends_with('.') && prefix.len() > 1;
+        }
+        return false;
+    }
+    pattern.eq_ignore_ascii_case(host)
+}
+
 /// Net target match: a grant `target` matches a request `(host, port)`.
 ///
 /// Target forms:
-///  - `"host"` — any port on this host
-///  - `"host:port"` — exact host + port
+///  - `"host"` or `"*.domain"` — any port on matching host
+///  - `"host:port"` or `"*.domain:port"` — matching host + exact port
 ///  - `":port"` — any host on this port
 fn net_target_matches(target: &str, host: &str, port: Option<u16>) -> bool {
     if let Some(suffix) = target.strip_prefix(':') {
@@ -430,12 +471,17 @@ fn net_target_matches(target: &str, host: &str, port: Option<u16>) -> bool {
     }
     match target.rsplit_once(':') {
         // host:port form. `rsplit_once` so `[::1]:443` style addresses
-        // (which we do not support yet) don't trip on internal `:`.
+        // don't trip on internal `:`.
         Some((thost, tport)) if tport.parse::<u16>().is_ok() => {
-            thost == host && tport.parse::<u16>().ok() == port
+            let thost = thost.trim_start_matches('[').trim_end_matches(']');
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            net_host_matches(thost, host) && tport.parse::<u16>().ok() == port
         }
         // Bare host form — port is a wildcard.
-        _ => target == host,
+        _ => net_host_matches(
+            target.trim_start_matches('[').trim_end_matches(']'),
+            host.trim_start_matches('[').trim_end_matches(']'),
+        ),
     }
 }
 

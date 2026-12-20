@@ -2837,7 +2837,10 @@ fn command_may_use_llvm(command: Option<&Commands>) -> bool {
             }
             match file.as_deref() {
                 Some("-") => false,
-                Some(path) => std::path::Path::new(path).is_dir(),
+                Some(path) => {
+                    std::path::Path::new(path).is_dir()
+                        || commands::file::script_frontmatter_requests_aot(path)
+                }
                 None => true,
             }
         }
@@ -2946,15 +2949,16 @@ fn main_inner() {
         std::env::set_var("VERUM_VERBOSE", verbose_level.to_string());
     }
 
-    // Ultra-fast cached AOT script path: on `verum run --aot script.vr` with a
-    // warm verified native binary in `~/.verum/script-aot-cache/`, execve right
-    // on the main thread without initializing LLVM or spawning `verum-main`.
+    // Ultra-fast cached AOT script path: on `verum run --aot script.vr` (or a
+    // script with frontmatter `[profile] tier = 1`) with a warm verified native
+    // binary in `~/.verum/script-aot-cache/`, execve right on the main thread
+    // without initializing LLVM or spawning `verum-main`.
     if let Some(Commands::Run {
         file: Some(ref path),
         eval: None,
         stdin_filepath: None,
         interp: false,
-        aot: true,
+        aot,
         timings: false,
         ref args,
         ref feature_overrides,
@@ -2964,6 +2968,7 @@ fn main_inner() {
     }) = cli.command
         && path.as_str() != "-"
         && runtime_report.runtime_report.is_none()
+        && (aot || commands::file::script_frontmatter_requests_aot(path.as_str()))
     {
         feature_overrides::install(feature_overrides.clone());
         match commands::file::try_fast_exec_cached_aot(path.as_str(), args, permission_flags) {

@@ -109,6 +109,9 @@ public fn parse(source: &Text) -> Result<Frontmatter, FrontmatterError> {
     let mut line_no: Int = 0;
 
     let open_marker = Text.from("//! ---");
+    let pep723_open = Text.from("// /// script");
+    let pep723_close = Text.from("// ///");
+    let mut pep723_mode = false;
 
     while line_no < lines.len() {
         let raw = &lines[line_no];
@@ -121,7 +124,14 @@ public fn parse(source: &Text) -> Result<Frontmatter, FrontmatterError> {
                     line_no = line_no + 1;
                     continue;
                 }
+                if line == &pep723_open {
+                    pep723_mode = true;
+                    state = State.Inside;
+                    line_no = line_no + 1;
+                    continue;
+                }
                 if line == &open_marker {
+                    pep723_mode = false;
                     state = State.Inside;
                     line_no = line_no + 1;
                     continue;
@@ -130,20 +140,37 @@ public fn parse(source: &Text) -> Result<Frontmatter, FrontmatterError> {
                 return Result.Err(FrontmatterError.NoFrontmatter);
             },
             State.Inside => {
-                if line == &open_marker {
-                    return Result.Ok(fm);
-                }
-                let prefix = Text.from("//!");
-                if !line.starts_with(&prefix) {
-                    return Result.Err(FrontmatterError.InvalidLine(line_no, line.clone()));
-                }
-                let body = line.slice(3, line.len()).trim();
-                if body.is_empty() {
+                if pep723_mode {
+                    if line == &pep723_close {
+                        return Result.Ok(fm);
+                    }
+                    let prefix = Text.from("//");
+                    if !line.starts_with(&prefix) {
+                        return Result.Err(FrontmatterError.InvalidLine(line_no, line.clone()));
+                    }
+                    let body = line.slice(2, line.len()).trim();
+                    if body.is_empty() || body.starts_with(&Text.from("[")) {
+                        line_no = line_no + 1;
+                        continue;
+                    }
+                    apply_kv_line(&body, &mut fm)?;
                     line_no = line_no + 1;
-                    continue;
+                } else {
+                    if line == &open_marker {
+                        return Result.Ok(fm);
+                    }
+                    let prefix = Text.from("//!");
+                    if !line.starts_with(&prefix) {
+                        return Result.Err(FrontmatterError.InvalidLine(line_no, line.clone()));
+                    }
+                    let body = line.slice(3, line.len()).trim();
+                    if body.is_empty() {
+                        line_no = line_no + 1;
+                        continue;
+                    }
+                    apply_kv_line(&body, &mut fm)?;
+                    line_no = line_no + 1;
                 }
-                apply_kv_line(&body, &mut fm)?;
-                line_no = line_no + 1;
             },
         }
     }
@@ -212,12 +239,12 @@ fn apply_kv_line(body: &Text, fm: &mut Frontmatter) -> Result<Unit, FrontmatterE
         fm.description = Maybe.Some(unquote(&value_raw));
         return Result.Ok(());
     }
-    if &key == &Text.from("requires-verum") {
+    if &key == &Text.from("requires-verum") || &key == &Text.from("verum") {
         match &fm.requires_verum { Maybe.Some(_) => return Result.Err(FrontmatterError.DuplicateKey(key.clone())), Maybe.None => {} }
         fm.requires_verum = Maybe.Some(unquote(&value_raw));
         return Result.Ok(());
     }
-    if &key == &Text.from("requires-cogs") {
+    if &key == &Text.from("requires-cogs") || &key == &Text.from("dependencies") {
         if fm.requires_cogs.len() > 0 {
             return Result.Err(FrontmatterError.DuplicateKey(key.clone()));
         }

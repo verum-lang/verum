@@ -58,22 +58,51 @@ pub struct FunctionId(pub u64);
 
 /// A compilation session that tracks all state during compilation
 ///
-/// Type-erased script-permission policy. Wraps a boxed `Fn` whose
-/// signature exactly matches `PermissionRouter::set_policy`. Has a
-/// `Debug` stub so the surrounding `Session` can keep its derived
-/// `Debug` impl intact — the closure body itself is opaque to
-/// debug printing, only its presence is reported.
+/// Type-erased script-permission policy.
+///
+/// Field `.0` matches `PermissionRouter::set_policy` (hash-keyed fast check used
+/// by raw syscall gates and bytecode `PermissionAssert`). Optional field `.1`
+/// matches `PermissionRouter::set_target_policy` (structured string-target check
+/// for filesystem path prefixes, host/port patterns, program names, and env keys).
+/// Has a `Debug` stub so `Session` keeps its derived `Debug` impl intact.
 pub struct ScriptPermissionPolicy(
-    pub  Box<
-        dyn Fn(
-                verum_vbc::interpreter::permission::PermissionScope,
-                u64,
-            ) -> verum_vbc::interpreter::permission::PermissionDecision
-            + Send
-            + Sync
-            + 'static,
-    >,
+    pub Box<verum_vbc::interpreter::permission::PolicyFn>,
+    pub Option<Box<verum_vbc::interpreter::permission::TargetPolicyFn>>,
 );
+
+impl ScriptPermissionPolicy {
+    /// Construct a policy carrying both the hash-keyed fallback and the
+    /// structured string-target evaluator.
+    pub fn with_target(
+        hash_policy: Box<verum_vbc::interpreter::permission::PolicyFn>,
+        target_policy: Box<verum_vbc::interpreter::permission::TargetPolicyFn>,
+    ) -> Self {
+        Self(hash_policy, Some(target_policy))
+    }
+
+    /// Evaluate a structured target directly (used by unit tests and tooling).
+    pub fn check_target(
+        &self,
+        scope: verum_vbc::interpreter::permission::PermissionScope,
+        target: &str,
+    ) -> verum_vbc::interpreter::permission::PermissionDecision {
+        if let Some(target_policy) = &self.1 {
+            target_policy(scope, target)
+        } else {
+            let tid = verum_vbc::interpreter::permission::target_id_for(target);
+            if (self.0)(scope, tid) == verum_vbc::interpreter::permission::PermissionDecision::Allow
+                || (self.0)(
+                    scope,
+                    verum_vbc::interpreter::permission::WILDCARD_TARGET_ID,
+                ) == verum_vbc::interpreter::permission::PermissionDecision::Allow
+            {
+                verum_vbc::interpreter::permission::PermissionDecision::Allow
+            } else {
+                verum_vbc::interpreter::permission::PermissionDecision::Deny
+            }
+        }
+    }
+}
 
 impl std::fmt::Debug for ScriptPermissionPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

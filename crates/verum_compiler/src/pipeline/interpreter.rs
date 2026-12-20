@@ -141,6 +141,12 @@ impl<'s> CompilationPipeline<'s> {
         interpreter.state.config.max_instructions = 0;
         if let Some(policy) = self.session.take_script_permission_policy() {
             interpreter.state.permission_router.set_policy(policy.0);
+            if let Some(target_policy) = policy.1 {
+                interpreter
+                    .state
+                    .permission_router
+                    .set_target_policy(target_policy);
+            }
         }
         if self.session.options().runtime_diagnostics {
             interpreter.state.enable_cbgr_diagnostics(

@@ -393,13 +393,7 @@ fn stdio_from_cfg(tag: u32) -> std::process::Stdio {
 /// modern intercepts (`check_process_permission`) and the raw-i64
 /// legacy `__process_spawn_raw` surface (T0111 C1).
 fn process_spawn_denied(state: &mut InterpreterState, program: &str) -> bool {
-    use crate::interpreter::permission::{target_id_for, WILDCARD_TARGET_ID};
-    let tid = target_id_for(program);
-    if state.check_permission(PermissionScope::Process, tid) == PermissionDecision::Allow {
-        return false;
-    }
-    state.check_permission(PermissionScope::Process, WILDCARD_TARGET_ID)
-        == PermissionDecision::Deny
+    state.check_permission_target(PermissionScope::Process, program) == PermissionDecision::Deny
 }
 
 fn check_process_permission(

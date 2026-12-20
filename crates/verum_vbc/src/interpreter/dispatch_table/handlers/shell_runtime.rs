@@ -142,17 +142,22 @@ pub(in super::super) fn try_intercept_shell_runtime(
     // only that exact invocation.  Falls through to WILDCARD for
     // scripts that grant `"run"` without a target.
     {
-        use crate::interpreter::permission::{target_id_for, WILDCARD_TARGET_ID};
-        let tid = target_id_for(&cmd_text);
-        if state.check_permission(PermissionScope::Process, tid) != PermissionDecision::Allow
-            && state.check_permission(PermissionScope::Process, WILDCARD_TARGET_ID)
-                == PermissionDecision::Deny
-        {
+        let full_ok =
+            state.check_permission_target(PermissionScope::Process, &cmd_text) == PermissionDecision::Allow;
+        let head_ok = !full_ok
+            && cmd_text
+                .split_whitespace()
+                .next()
+                .is_some_and(|head| {
+                    state.check_permission_target(PermissionScope::Process, head)
+                        == PermissionDecision::Allow
+                });
+        if !full_ok && !head_ok {
             // Build Err(ShellError.SpawnFailed { command, reason }) directly.
             return Ok(Some(build_err_spawn_failed(
                 state,
                 &cmd_text,
-                "permission denied: shell-spawn requires Process grant",
+                "permission denied: shell-spawn requires `run` grant",
             )?));
         }
     }
@@ -268,16 +273,13 @@ fn intercept_run_argv(
     let display = render_argv(&program, &argv);
 
     {
-        use crate::interpreter::permission::{target_id_for, WILDCARD_TARGET_ID};
-        let tid = target_id_for(&program);
-        if state.check_permission(PermissionScope::Process, tid) != PermissionDecision::Allow
-            && state.check_permission(PermissionScope::Process, WILDCARD_TARGET_ID)
-                == PermissionDecision::Deny
+        if state.check_permission_target(PermissionScope::Process, &program)
+            == PermissionDecision::Deny
         {
             return Ok(Some(build_err_spawn_failed(
                 state,
                 &display,
-                "permission denied: process spawn requires Process grant",
+                "permission denied: process spawn requires `run` grant",
             )?));
         }
     }

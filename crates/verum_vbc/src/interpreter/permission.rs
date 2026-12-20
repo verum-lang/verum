@@ -79,6 +79,14 @@ pub enum PermissionScope {
     /// **not** gated; this scope exists for the rare
     /// privileged clock (`clock_settime`).
     Time,
+    /// Granular read-only filesystem access (`fs:read`).
+    FsRead,
+    /// Granular mutating filesystem access (`fs:write`).
+    FsWrite,
+    /// Environment variable read / enumeration (`env`).
+    EnvRead,
+    /// Environment variable mutation (`env`).
+    EnvWrite,
 }
 
 impl PermissionScope {
@@ -100,6 +108,10 @@ impl PermissionScope {
             PermissionScope::Memory => 4,
             PermissionScope::Cryptography => 5,
             PermissionScope::Time => 6,
+            PermissionScope::FsRead => 7,
+            PermissionScope::FsWrite => 8,
+            PermissionScope::EnvRead => 9,
+            PermissionScope::EnvWrite => 10,
         }
     }
 
@@ -115,6 +127,10 @@ impl PermissionScope {
             4 => PermissionScope::Memory,
             5 => PermissionScope::Cryptography,
             6 => PermissionScope::Time,
+            7 => PermissionScope::FsRead,
+            8 => PermissionScope::FsWrite,
+            9 => PermissionScope::EnvRead,
+            10 => PermissionScope::EnvWrite,
             _ => PermissionScope::Syscall,
         }
     }
@@ -180,6 +196,11 @@ pub enum PermissionDecision {
 /// the surrounding hot loop.
 pub type PolicyFn = dyn Fn(PermissionScope, PermissionTargetId) -> PermissionDecision + Send + Sync;
 
+/// Trait alias for structured string-target policy evaluation (path prefixes,
+/// wildcard hostnames, program names, environment variable keys). Invoked only
+/// on cache misses; results are cached by `(scope, target_id_for(target))`.
+pub type TargetPolicyFn = dyn Fn(PermissionScope, &str) -> PermissionDecision + Send + Sync;
+
 /// Statistics recorded by the router.
 ///
 /// Used by the diagnostic surface (`verum audit --capabilities`)
@@ -223,6 +244,10 @@ pub struct PermissionRouter {
     map: HashMap<(PermissionScope, PermissionTargetId), PermissionDecision>,
     /// User-supplied policy. `None` means "allow all".
     policy: Option<Box<PolicyFn>>,
+    /// Optional structured string-target policy (path prefixes, host patterns,
+    /// exact env/program matching). Consulted by [`Self::check_target`] on
+    /// cache miss while preserving the ≤2ns `(scope, target_id)` cache.
+    target_policy: Option<Box<TargetPolicyFn>>,
     /// Diagnostic counters.
     pub stats: PermissionRouterStats,
 }
@@ -233,6 +258,7 @@ impl std::fmt::Debug for PermissionRouter {
             .field("last", &self.last)
             .field("map_size", &self.map.len())
             .field("policy_set", &self.policy.is_some())
+            .field("target_policy_set", &self.target_policy.is_some())
             .field("stats", &self.stats)
             .finish()
     }
@@ -254,6 +280,7 @@ impl PermissionRouter {
             last: None,
             map: HashMap::new(),
             policy: None,
+            target_policy: None,
             stats: PermissionRouterStats::default(),
         }
     }
@@ -270,6 +297,7 @@ impl PermissionRouter {
             last: None,
             map: HashMap::new(),
             policy: Some(Box::new(policy)),
+            target_policy: None,
             stats: PermissionRouterStats::default(),
         }
     }
@@ -283,6 +311,14 @@ impl PermissionRouter {
         F: Fn(PermissionScope, PermissionTargetId) -> PermissionDecision + Send + Sync + 'static,
     {
         self.policy = Some(Box::new(policy));
+    }
+
+    /// Install a structured string-target policy for [`Self::check_target`].
+    pub fn set_target_policy<F>(&mut self, policy: F)
+    where
+        F: Fn(PermissionScope, &str) -> PermissionDecision + Send + Sync + 'static,
+    {
+        self.target_policy = Some(Box::new(policy));
     }
 
     /// Clear `last` and the backing map. Used by host code
@@ -359,11 +395,76 @@ impl PermissionRouter {
         decision
     }
 
+    /// Route a structured string-target check (filesystem path prefix, host:port,
+    /// env var key, program name) through the same warm-path `(scope, target_id)`
+    /// cache. On a cache miss, consults `target_policy` when installed, or falls
+    /// back to the hash-based `policy` (`specific || wildcard`) otherwise.
+    #[inline]
+    pub fn check_target(&mut self, scope: PermissionScope, target: &str) -> PermissionDecision {
+        if self.target_policy.is_none() && self.policy.is_none() {
+            self.stats.total = self.stats.total.saturating_add(1);
+            return PermissionDecision::Allow;
+        }
+        let target_id = target_id_for(target);
+        self.stats.total = self.stats.total.saturating_add(1);
+
+        if let Some(last) = self.last
+            && last.scope == scope
+            && last.target_id == target_id
+        {
+            self.stats.last_entry_hits = self.stats.last_entry_hits.saturating_add(1);
+            if last.decision == PermissionDecision::Deny {
+                self.stats.denials = self.stats.denials.saturating_add(1);
+            }
+            return last.decision;
+        }
+
+        if let Some(decision) = self.map.get(&(scope, target_id)).copied() {
+            self.stats.map_hits = self.stats.map_hits.saturating_add(1);
+            self.last = Some(LastEntry {
+                scope,
+                target_id,
+                decision,
+            });
+            if decision == PermissionDecision::Deny {
+                self.stats.denials = self.stats.denials.saturating_add(1);
+            }
+            return decision;
+        }
+
+        let decision = if let Some(target_policy) = &self.target_policy {
+            self.stats.policy_invocations = self.stats.policy_invocations.saturating_add(1);
+            target_policy(scope, target)
+        } else if let Some(policy) = &self.policy {
+            self.stats.policy_invocations = self.stats.policy_invocations.saturating_add(1);
+            if policy(scope, target_id) == PermissionDecision::Allow
+                || policy(scope, WILDCARD_TARGET_ID) == PermissionDecision::Allow
+            {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny
+            }
+        } else {
+            PermissionDecision::Allow
+        };
+
+        self.map.insert((scope, target_id), decision);
+        self.last = Some(LastEntry {
+            scope,
+            target_id,
+            decision,
+        });
+        if decision == PermissionDecision::Deny {
+            self.stats.denials = self.stats.denials.saturating_add(1);
+        }
+        decision
+    }
+
     /// `true` when the router carries a host-supplied policy.
     /// Used by diagnostic surfaces that want to distinguish
     /// "default permissive" from "production capability-gated".
     pub fn has_policy(&self) -> bool {
-        self.policy.is_some()
+        self.policy.is_some() || self.target_policy.is_some()
     }
 }
 
@@ -382,6 +483,10 @@ mod tests {
             PermissionScope::Memory,
             PermissionScope::Cryptography,
             PermissionScope::Time,
+            PermissionScope::FsRead,
+            PermissionScope::FsWrite,
+            PermissionScope::EnvRead,
+            PermissionScope::EnvWrite,
         ] {
             let tag = scope.to_wire_tag();
             assert_eq!(
@@ -394,13 +499,52 @@ mod tests {
 
     #[test]
     fn unknown_wire_tag_collapses_to_syscall() {
-        for bad in [7, 8, 100, 255] {
+        for bad in [11, 12, 100, 255] {
             assert_eq!(
                 PermissionScope::from_wire_tag(bad),
                 PermissionScope::Syscall,
                 "unknown tag {bad} must collapse to Syscall"
             );
         }
+    }
+
+    #[test]
+    fn check_target_enforces_and_caches_granular_decisions() {
+        let mut router = PermissionRouter::allow_all();
+        let calls = Arc::new(Mutex::new(0u64));
+        let calls_ref = calls.clone();
+        router.set_target_policy(move |scope, target| {
+            *calls_ref.lock().unwrap() += 1;
+            match scope {
+                PermissionScope::FsRead if target.starts_with("./data/") => {
+                    PermissionDecision::Allow
+                }
+                PermissionScope::EnvRead if target == "ALLOWED" => PermissionDecision::Allow,
+                _ => PermissionDecision::Deny,
+            }
+        });
+        assert!(router.has_policy());
+        assert_eq!(
+            router.check_target(PermissionScope::FsRead, "./data/a.txt"),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            router.check_target(PermissionScope::FsRead, "./data/a.txt"),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            router.check_target(PermissionScope::FsWrite, "./data/a.txt"),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            router.check_target(PermissionScope::EnvRead, "ALLOWED"),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            router.check_target(PermissionScope::EnvRead, "SECRET"),
+            PermissionDecision::Deny
+        );
+        assert_eq!(*calls.lock().unwrap(), 4);
     }
 
     #[test]

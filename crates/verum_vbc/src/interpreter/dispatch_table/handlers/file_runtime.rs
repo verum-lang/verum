@@ -923,21 +923,26 @@ fn bytes_from_resolved_list(unwrapped: Value) -> Vec<u8> {
 /// to its `WILDCARD_TARGET_ID` fallback when the script's policy
 /// has any wildcard fs grant — preserving backward compatibility
 /// for scripts that grant `"fs:read"` without a target.
-fn check_fs_permission(state: &mut InterpreterState, _kind: &str, target_path: &str) -> Option<Value> {
-    use crate::interpreter::permission::{target_id_for, WILDCARD_TARGET_ID};
-    let target_id = target_id_for(target_path);
-    // Granular check first.  If the policy doesn't have a
-    // path-specific entry, fall through to the wildcard check that
-    // matches the legacy "any fs grant allows" behaviour.
-    if state.check_permission(PermissionScope::FileSystem, target_id) == PermissionDecision::Allow {
+fn check_fs_permission(state: &mut InterpreterState, kind: &str, target_path: &str) -> Option<Value> {
+    let scope = if kind == "write" {
+        PermissionScope::FsWrite
+    } else {
+        PermissionScope::FsRead
+    };
+    if state.check_permission_target(scope, target_path) == PermissionDecision::Allow {
         return None;
     }
-    if state.check_permission(PermissionScope::FileSystem, WILDCARD_TARGET_ID) != PermissionDecision::Deny {
-        return None;
-    }
-    // Build an Err(PermissionDenied) result.
+    // Build an Err(PermissionDenied) result with explicit read-vs-write detail.
     let kind_variant = build_io_error_kind(state, "PermissionDenied", 1).ok()?;
-    let msg = format!("permission denied: filesystem access to {}", target_path);
+    let label = if kind == "write" {
+        "fs:write"
+    } else {
+        "fs:read"
+    };
+    let msg = format!(
+        "permission denied: filesystem {} to `{}` requires `{}` grant",
+        kind, target_path, label
+    );
     let msg_text = alloc_string_value(state, &msg).ok()?;
     let msg_some = wrap_in_variant(state, "Maybe", 1, &[msg_text]).ok()?;
     let stream_err =

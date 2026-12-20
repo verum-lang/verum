@@ -175,21 +175,29 @@ fn ffi_symbol_permission_scope(
         | "execvpe" | "posix_spawn" | "posix_spawnp" | "CreateProcessA" | "CreateProcessW"
         | "TerminateProcess" => Some(PermissionScope::Process),
 
-        // Filesystem read/write/metadata.
-        "open" | "openat" | "creat" | "fopen" | "fopen64" | "freopen" | "read" | "pread"
-        | "pread64" | "readv" | "preadv" | "write" | "pwrite" | "pwrite64" | "writev"
-        | "pwritev" | "unlink" | "unlinkat" | "remove" | "rename" | "renameat" | "mkdir"
-        | "mkdirat" | "rmdir" | "stat" | "stat64" | "lstat" | "lstat64" | "fstat" | "fstat64"
-        | "fstatat" | "access" | "faccessat" | "chmod" | "fchmod" | "fchmodat" | "chown"
-        | "fchown" | "fchownat" | "link" | "linkat" | "symlink" | "symlinkat" | "readlink"
-        | "readlinkat" | "truncate" | "ftruncate" | "truncate64" | "ftruncate64"
-        | "CreateFileA" | "CreateFileW" | "DeleteFileA" | "DeleteFileW" | "ReadFile"
-        | "WriteFile" | "MoveFileA" | "MoveFileW" | "MoveFileExW" | "CreateHardLinkW"
-        | "CreateDirectoryA" | "CreateDirectoryW"
+        // Filesystem read-only metadata queries.
+        "stat" | "stat64" | "lstat" | "lstat64" | "fstat" | "fstat64"
+        | "fstatat" | "access" | "faccessat" | "readlink" | "readlinkat"
         | "GetFileInformationByHandle" | "GetFileInformationByHandleEx"
-        | "RemoveDirectoryA" | "RemoveDirectoryW"
-        | "GetCurrentDirectoryW" | "SetCurrentDirectoryW" | "GetFinalPathNameByHandleW"
-        | "DeviceIoControl" | "FindFirstFileW" | "FindNextFileW" | "FindClose" => Some(PermissionScope::FileSystem),
+        | "GetCurrentDirectoryW" | "GetFinalPathNameByHandleW"
+        | "FindFirstFileW" | "FindNextFileW" | "FindClose" => Some(PermissionScope::FsRead),
+
+        // Filesystem mutating operations.
+        "creat" | "unlink" | "unlinkat" | "remove" | "rename" | "renameat" | "mkdir"
+        | "mkdirat" | "rmdir" | "chmod" | "fchmod" | "fchmodat" | "chown"
+        | "fchown" | "fchownat" | "link" | "linkat" | "symlink" | "symlinkat"
+        | "truncate" | "ftruncate" | "truncate64" | "ftruncate64"
+        | "DeleteFileA" | "DeleteFileW" | "MoveFileA" | "MoveFileW" | "MoveFileExW"
+        | "CreateHardLinkW" | "CreateDirectoryA" | "CreateDirectoryW"
+        | "RemoveDirectoryA" | "RemoveDirectoryW" | "SetCurrentDirectoryW" => {
+            Some(PermissionScope::FsWrite)
+        }
+
+        // General filesystem open/descriptor I/O (mode determined at runtime).
+        "open" | "openat" | "fopen" | "fopen64" | "freopen" | "read" | "pread"
+        | "pread64" | "readv" | "preadv" | "write" | "pwrite" | "pwrite64" | "writev"
+        | "pwritev" | "CreateFileA" | "CreateFileW" | "ReadFile" | "WriteFile"
+        | "DeviceIoControl" => Some(PermissionScope::FileSystem),
 
         // Network — sockets, DNS, send/recv.
         "socket" | "bind" | "listen" | "accept" | "accept4" | "connect" | "shutdown" | "send"
@@ -216,18 +224,16 @@ fn ffi_symbol_permission_scope(
         "settimeofday" | "clock_settime" | "stime" | "adjtime" | "SetSystemTime"
         | "SetLocalTime" => Some(PermissionScope::Time),
 
-        // Environment variable mutation as the script-level
-        // boundary. Reading is unrestricted; setting could
-        // affect child-process behaviour.
-        // Mapped to Process so a script-level `permissions =
-        // ["run"]` grant covers it (changing env affects child
-        // execve behaviour).
+        // Environment variable reads and mutations.
+        "getenv" | "secure_getenv" | "GetEnvironmentVariableA" | "GetEnvironmentVariableW" => {
+            Some(PermissionScope::EnvRead)
+        }
         "setenv"
         | "unsetenv"
         | "putenv"
         | "clearenv"
         | "SetEnvironmentVariableA"
-        | "SetEnvironmentVariableW" => Some(PermissionScope::Process),
+        | "SetEnvironmentVariableW" => Some(PermissionScope::EnvWrite),
 
         _ => None,
     }

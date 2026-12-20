@@ -4567,19 +4567,7 @@ fn tensor_extended_body(
                     } else {
                         0
                     };
-                    let scope = match scope_byte {
-                        0 => PermissionScope::Syscall,
-                        1 => PermissionScope::FileSystem,
-                        2 => PermissionScope::Network,
-                        3 => PermissionScope::Process,
-                        4 => PermissionScope::Memory,
-                        5 => PermissionScope::Cryptography,
-                        6 => PermissionScope::Time,
-                        // Unknown scope tag → conservative: treat
-                        // as Syscall so a malformed call site
-                        // errs on stronger gating, not weaker.
-                        _ => PermissionScope::Syscall,
-                    };
+                    let scope = PermissionScope::from_wire_tag(scope_byte);
                     crate::interpreter::permission::assert_permission(state, scope, target_id)?;
                     Ok(DispatchResult::Continue)
                 }
@@ -4608,16 +4596,7 @@ fn tensor_extended_body(
                     } else {
                         0
                     };
-                    let scope = match scope_tag {
-                        0 => PermissionScope::Syscall,
-                        1 => PermissionScope::FileSystem,
-                        2 => PermissionScope::Network,
-                        3 => PermissionScope::Process,
-                        4 => PermissionScope::Memory,
-                        5 => PermissionScope::Cryptography,
-                        6 => PermissionScope::Time,
-                        _ => PermissionScope::Syscall,
-                    };
+                    let scope = PermissionScope::from_wire_tag(scope_tag.min(255) as u8);
                     let target_id = if target_val.is_int() {
                         target_val.as_i64() as u64
                     } else {

@@ -887,13 +887,20 @@ pub(super) fn should_parse_as_script(
     opts: &crate::options::CompilerOptions,
     source_path: Option<&std::path::Path>,
 ) -> bool {
-    // (1) Shebang autodetection — BOM-tolerant.
-    let bytes = source.as_bytes();
-    if bytes.len() >= 2 && &bytes[..2] == b"#!" {
+    // (1) Shebang or inline PEP-723 `// /// script` frontmatter autodetection (BOM-tolerant).
+    let stripped = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    if stripped.starts_with("#!") {
         return true;
     }
-    if bytes.len() >= 5 && bytes[..3] == [0xEF, 0xBB, 0xBF] && &bytes[3..5] == b"#!" {
-        return true;
+    for line in stripped.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "// /// script" {
+            return true;
+        }
+        break;
     }
 
     // (2) Explicit entry-source flag.

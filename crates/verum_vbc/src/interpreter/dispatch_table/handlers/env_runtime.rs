@@ -82,13 +82,13 @@ pub(in super::super) fn try_intercept_env_runtime(
             let value_bytes = extract_byte_list_arg(state, args_start_reg + 1, caller_base)?;
             let key = String::from_utf8_lossy(&name_bytes).into_owned();
             let value = String::from_utf8_lossy(&value_bytes).into_owned();
-            env_set_raw(state, &key, &value);
+            env_set_raw(state, &key, &value)?;
             Ok(Some(env_unit_ok(state)?))
         }
         "unset_env_impl" if arg_count == 1 => {
             let name_bytes = extract_byte_list_arg(state, args_start_reg, caller_base)?;
             let key = String::from_utf8_lossy(&name_bytes).into_owned();
-            env_unset_raw(state, &key);
+            env_unset_raw(state, &key)?;
             Ok(Some(env_unit_ok(state)?))
         }
         "set_var" => {
@@ -143,6 +143,7 @@ pub(super) fn env_get_maybe(
     state: &mut InterpreterState,
     key: &str,
 ) -> InterpreterResult<Option<Value>> {
+    require_env_read(state, key)?;
     match env_get_raw(key) {
         Ok(value) => {
             let text = alloc_string_value(state, &value)?;
@@ -153,39 +154,51 @@ pub(super) fn env_get_maybe(
 }
 
 /// `Result.Ok(())` — the shape `set_env_impl` / `unset_env_impl` are declared
-/// to return (`Result<(), Text>`). A permission denial is reported as `Ok`
-/// here, preserving the pre-existing behaviour of the Call-level intercepts:
-/// the stdlib discards this value (`let _ = set_env_impl(...)`), so surfacing
-/// a denial as `Err` would be a user-visible semantic change that belongs to
-/// the permission-policy surface, not to this wiring.
+/// to return (`Result<(), Text>`).
 pub(super) fn env_unit_ok(state: &mut InterpreterState) -> InterpreterResult<Value> {
     let unit = Value::unit();
     wrap_in_variant(state, "Result", 0, &[unit])
 }
 
-/// Read an environment variable. Reads are ungated — the permission boundary
-/// is on mutation. The full `VarError` is preserved so callers that
-/// distinguish `NotPresent` from `NotUnicode` still can.
+/// Enforce `PermissionScope::EnvRead` for reading a specific environment variable.
+fn require_env_read(state: &mut InterpreterState, key: &str) -> InterpreterResult<()> {
+    if state.check_permission_target(PermissionScope::EnvRead, key) == PermissionDecision::Deny {
+        return Err(crate::interpreter::error::InterpreterError::Panic {
+            message: format!(
+                "permission denied: environment read `{}` requires `env` grant",
+                key
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Enforce `PermissionScope::EnvWrite` for mutating a specific environment variable.
+fn require_env_write(state: &mut InterpreterState, key: &str) -> InterpreterResult<()> {
+    if state.check_permission_target(PermissionScope::EnvWrite, key) == PermissionDecision::Deny {
+        return Err(crate::interpreter::error::InterpreterError::Panic {
+            message: format!(
+                "permission denied: environment write `{}` requires `env` grant",
+                key
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Read an environment variable after the caller has checked `require_env_read`.
 pub(super) fn env_get_raw(key: &str) -> Result<String, std::env::VarError> {
     std::env::var(key)
 }
 
-/// VBC-PERM-1 gate for environment mutation. A script frontmatter
-/// `permissions = ["env=PATH"]` grants only the named variable via the hashed
-/// target id; a bare `"env"` grant falls through to the wildcard check.
-fn env_mutation_allowed(state: &mut InterpreterState, key: &str) -> bool {
-    use crate::interpreter::permission::{WILDCARD_TARGET_ID, target_id_for};
-    state.check_permission(PermissionScope::Process, target_id_for(key)) == PermissionDecision::Allow
-        || state.check_permission(PermissionScope::Process, WILDCARD_TARGET_ID)
-            != PermissionDecision::Deny
-}
-
-/// Set an environment variable. Returns `false` when the permission router
-/// denied the write, in which case the variable is left untouched.
-pub(super) fn env_set_raw(state: &mut InterpreterState, key: &str, value: &str) -> bool {
-    if !env_mutation_allowed(state, key) {
-        return false;
-    }
+/// Set an environment variable. Fails with a permission-denied panic when
+/// `PermissionScope::EnvWrite` is denied for `key`.
+pub(super) fn env_set_raw(
+    state: &mut InterpreterState,
+    key: &str,
+    value: &str,
+) -> InterpreterResult<bool> {
+    require_env_write(state, key)?;
     // A VERUM PROGRAMME MUST NOT BE ABLE TO ABORT THE INTERPRETER, and
     // `std::env::set_var` PANICS — it does not return an error — when
     // the key is empty, when either side carries a NUL, or when the key
@@ -202,14 +215,14 @@ pub(super) fn env_set_raw(state: &mut InterpreterState, key: &str, value: &str) 
     // process was lost, and the report blamed the law rather than the
     // call.
     if !env_name_is_settable(key) || value.contains('\0') {
-        return false;
+        return Ok(false);
     }
     // SAFETY: `set_var` is unsafe in newer Rust because concurrent readers in
     // other threads would race; the interpreter is single-threaded here.
     unsafe {
         std::env::set_var(key, value);
     }
-    true
+    Ok(true)
 }
 
 /// The names `std::env::{set_var, remove_var}` accept without panicking.
@@ -221,22 +234,21 @@ fn env_name_is_settable(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.contains('\0')
 }
 
-/// Remove an environment variable. Returns `false` when denied.
-pub(super) fn env_unset_raw(state: &mut InterpreterState, key: &str) -> bool {
-    if !env_mutation_allowed(state, key) {
-        return false;
-    }
+/// Remove an environment variable. Fails with a permission-denied panic when
+/// `PermissionScope::EnvWrite` is denied for `key`.
+pub(super) fn env_unset_raw(state: &mut InterpreterState, key: &str) -> InterpreterResult<bool> {
+    require_env_write(state, key)?;
     // `remove_var` panics on the same three shapes `set_var` does; see
     // `env_name_is_settable`. A key that could never have been set
     // cannot be set now, so refusing is also the right answer.
     if !env_name_is_settable(key) {
-        return false;
+        return Ok(false);
     }
     // SAFETY: see `env_set_raw`.
     unsafe {
         std::env::remove_var(key);
     }
-    true
+    Ok(true)
 }
 
 // ============================================================================
@@ -249,6 +261,7 @@ fn intercept_var_opt(
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let key = extract_text_arg(state, args_start_reg, caller_base)?;
+    require_env_read(state, &key)?;
     match env_get_raw(&key) {
         Ok(value) => {
             let text = alloc_string_value(state, &value)?;
@@ -264,6 +277,7 @@ fn intercept_var(
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let key = extract_text_arg(state, args_start_reg, caller_base)?;
+    require_env_read(state, &key)?;
     match env_get_raw(&key) {
         Ok(value) => {
             let text = alloc_string_value(state, &value)?;
@@ -293,9 +307,7 @@ fn intercept_set_var(
 ) -> InterpreterResult<Option<Value>> {
     let key = extract_text_arg(state, args_start_reg, caller_base)?;
     let value = extract_text_arg(state, args_start_reg + 1, caller_base)?;
-    // `env.set_var` is declared to return unit, so a permission denial is
-    // silent here — the gate itself lives in `env_set_raw`.
-    env_set_raw(state, &key, &value);
+    env_set_raw(state, &key, &value)?;
     Ok(Some(Value::unit()))
 }
 
@@ -305,8 +317,7 @@ fn intercept_remove_var(
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let key = extract_text_arg(state, args_start_reg, caller_base)?;
-    // `env.remove_var` returns unit; the gate lives in `env_unset_raw`.
-    env_unset_raw(state, &key);
+    env_unset_raw(state, &key)?;
     Ok(Some(Value::unit()))
 }
 

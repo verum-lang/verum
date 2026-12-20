@@ -1966,16 +1966,15 @@ fn check_net_permission_for(
     state: &mut InterpreterState,
     endpoint: Option<&str>,
 ) -> Option<Value> {
-    use crate::interpreter::permission::{target_id_for, WILDCARD_TARGET_ID};
-    if let Some(ep) = endpoint {
-        let tid = target_id_for(ep);
-        if state.check_permission(PermissionScope::Network, tid) == PermissionDecision::Allow {
-            return None;
+    use crate::interpreter::permission::WILDCARD_TARGET_ID;
+    let allowed = match endpoint {
+        Some(ep) => state.check_permission_target(PermissionScope::Network, ep) == PermissionDecision::Allow,
+        None => {
+            state.check_permission(PermissionScope::Network, WILDCARD_TARGET_ID)
+                != PermissionDecision::Deny
         }
-    }
-    if state.check_permission(PermissionScope::Network, WILDCARD_TARGET_ID)
-        != PermissionDecision::Deny
-    {
+    };
+    if allowed {
         return None;
     }
     let msg = match endpoint {

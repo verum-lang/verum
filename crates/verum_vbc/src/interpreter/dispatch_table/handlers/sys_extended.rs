@@ -505,7 +505,18 @@ fn sys_extended_body(
         Some(SysSubOpcode::EnvironmentBytes) => {
             let dst = read_reg(state)?;
             let mut bytes = verum_common::List::new();
+            let enforce_env = state.permission_router.has_policy();
             for (key, value) in std::env::vars_os() {
+                if enforce_env {
+                    let key_str = key.to_string_lossy();
+                    if state.check_permission_target(
+                        crate::interpreter::permission::PermissionScope::EnvRead,
+                        &key_str,
+                    ) == crate::interpreter::permission::PermissionDecision::Deny
+                    {
+                        continue;
+                    }
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::ffi::OsStrExt;
@@ -546,7 +557,7 @@ fn sys_extended_body(
             let val = super::file_runtime::extract_byte_list_arg(state, value_reg.0, base)?;
             let key = String::from_utf8_lossy(&name).into_owned();
             let value = String::from_utf8_lossy(&val).into_owned();
-            super::env_runtime::env_set_raw(state, &key, &value);
+            super::env_runtime::env_set_raw(state, &key, &value)?;
             let ok = super::env_runtime::env_unit_ok(state)?;
             state.set_reg(dst, ok);
             Ok(DispatchResult::Continue)
@@ -558,7 +569,7 @@ fn sys_extended_body(
             let base = state.reg_base();
             let name = super::file_runtime::extract_byte_list_arg(state, name_reg.0, base)?;
             let key = String::from_utf8_lossy(&name).into_owned();
-            super::env_runtime::env_unset_raw(state, &key);
+            super::env_runtime::env_unset_raw(state, &key)?;
             let ok = super::env_runtime::env_unit_ok(state)?;
             state.set_reg(dst, ok);
             Ok(DispatchResult::Continue)

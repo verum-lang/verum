@@ -333,13 +333,37 @@ pub fn run_stdin_at(
     )
 }
 
+/// Fast frontmatter `[profile]` peek on a script path (reads only the leading
+/// 8 KiB so `main_inner` can decide LLVM init and fast-exec AOT cache lookup
+/// before reading/hashing the full file or spawning `verum-main`).
+fn peek_script_profile(path: &std::path::Path) -> Option<crate::script::frontmatter::ProfileOverrides> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 8192];
+    let n = f.read(&mut buf).ok()?;
+    let head = std::str::from_utf8(&buf[..n]).ok()?;
+    let extracted = crate::script::frontmatter::extract_lossy(head)?;
+    extracted.frontmatter.profile
+}
+
+/// Returns `true` when `file` is a script whose inline `// /// script`
+/// frontmatter requests `[profile] tier = 1` (AOT execution).
+pub fn script_frontmatter_requests_aot(file: &str) -> bool {
+    let path = PathBuf::from(file);
+    if !path.is_file() || !is_script_shaped(&path) {
+        return false;
+    }
+    peek_script_profile(&path).and_then(|p| p.tier) == Some(1)
+}
+
 /// Fast-path pre-LLVM, pre-thread-spawn lookup for cached Tier-1 AOT scripts.
 ///
 /// Called on the main thread from `main_inner` when `verum run --aot <file>`
-/// targets an on-disk script. On a verified cache hit (entry bytes, compiler,
-/// flags, features, stdlib digest, and every transitive `CacheDep` all match),
+/// (or a script whose frontmatter declares `[profile] tier = 1`) targets an
+/// on-disk script. On a verified cache hit (entry bytes, compiler, flags,
+/// features, stdlib digest, and every transitive `CacheDep` all match),
 /// replaces the current process directly via Unix `execve` without touching
-/// LLVM or spawning `verum-main` — delivering ~10ms end-to-end startup.
+/// LLVM or spawning `verum-main` — delivering ~20ms end-to-end startup.
 ///
 /// Returns `Ok(false)` on cache miss (or any non-script / unsupported case)
 /// so the normal compiler pipeline runs seamlessly.
@@ -352,10 +376,16 @@ pub fn try_fast_exec_cached_aot(
     if !input.is_file() || !is_script_shaped(&input) || is_ephemeral_temp_script(&input) {
         return Ok(false);
     }
+    let profile = peek_script_profile(&input);
+    let verify_mode = match profile.as_ref().and_then(|p| p.verify.as_deref()) {
+        Some(v) => parse_verify_mode(v)?.0,
+        None => VerifyMode::Auto,
+    };
+    let opt_level = profile.as_ref().and_then(|p| p.opt_level).unwrap_or(2).min(3);
     let language_features = crate::feature_overrides::source_features(&input)?;
     let canonical = input.canonicalize().or_else(|_| std::path::absolute(&input))?;
     let manifest = CompilationPipeline::source_project_manifest(&canonical);
-    let mut aot_flags = aot_cache_flag_inputs(VerifyMode::Auto, 2, &language_features);
+    let mut aot_flags = aot_cache_flag_inputs(verify_mode, opt_level, &language_features);
     aot_flags.push(format!(
         "file-entry={}",
         hex::encode(canonical.as_os_str().as_encoded_bytes())
@@ -420,12 +450,25 @@ pub fn run_with_observation(
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
 ) -> Result<(), CliError> {
-    if runtime_report.is_some() && tier.is_some_and(|tier| tier != 0) {
+    let input = PathBuf::from(file);
+    if !input.exists() {
+        return Err(CliError::FileNotFound(file.to_string()));
+    }
+
+    // Honor inline `// /// script` `[profile]` (`tier`, `verify`, `opt-level`)
+    // when the caller did not supply an explicit CLI tier/skip-verify override.
+    let fm_profile = if is_script_shaped(&input) {
+        peek_script_profile(&input)
+    } else {
+        None
+    };
+    let effective_tier = tier.or_else(|| fm_profile.as_ref().and_then(|p| p.tier));
+    if runtime_report.is_some() && effective_tier.is_some_and(|t| t != 0) {
         return Err(CliError::InvalidArgument(
             "Runtime diagnostics require interpreter execution".into(),
         ));
     }
-    let tier_num = match tier {
+    let tier_num = match effective_tier {
         Some(0) | None => 0,
         Some(1) => 1,
         Some(t) => {
@@ -435,11 +478,18 @@ pub fn run_with_observation(
             )));
         }
     };
-
-    let input = PathBuf::from(file);
-    if !input.exists() {
-        return Err(CliError::FileNotFound(file.to_string()));
-    }
+    let (profile_verify_mode, profile_verify_strategy) = if skip_verify {
+        (VerifyMode::Runtime, verum_compiler::VerifyStrategy::default())
+    } else if let Some(ref verify_str) = fm_profile.as_ref().and_then(|p| p.verify.clone()) {
+        parse_verify_mode(verify_str)?
+    } else {
+        (VerifyMode::Auto, verum_compiler::VerifyStrategy::default())
+    };
+    let profile_opt_level = fm_profile
+        .as_ref()
+        .and_then(|p| p.opt_level)
+        .unwrap_or(2)
+        .min(3);
 
     // The source's owning project supplies policy; CLI overrides are then
     // applied identically for interpreter and AOT execution.
@@ -451,11 +501,8 @@ pub fn run_with_observation(
             // selection and the same source/compiler/policy cache identity.
             let options = CompilerOptions {
                 input: input.clone(),
-                verify_mode: if skip_verify {
-                    VerifyMode::Runtime
-                } else {
-                    VerifyMode::Auto
-                },
+                verify_mode: profile_verify_mode,
+                verify_strategy: profile_verify_strategy,
                 output_format: OutputFormat::Human,
                 language_features: language_features.clone(),
                 ..Default::default()
@@ -467,29 +514,17 @@ pub fn run_with_observation(
         }
         1 => {
             // Tier 1: AOT compilation to native binary then execute.
-            // Mode is content-driven (shebang autodetect, no flag) — see
-            // Tier-0 comment.
-            let verify_mode = if skip_verify {
-                VerifyMode::Runtime
-            } else {
-                VerifyMode::Auto
-            };
+            // Mode is content-driven (shebang or `// /// script` autodetect).
+            let verify_mode = profile_verify_mode;
 
-            // Script-shaped sources go through frontmatter validation
-            // (compiler-version pin, declared-deps audit) before LLVM
-            // compilation so an unbuildable script fails fast with a
-            // clear diagnostic instead of a confusing native-link
-            // error half a megabyte deeper. The resolved permission
-            // policy is also handed to the LLVM lowerer here so every
-            // `PermissionAssert` site in the binary enforces the
-            // same `(scope, target)` grants the interpreter would.
             // Script-shaped AOT path: validate frontmatter, check the
             // persistent native-binary cache (including transitive mounted
             // dependencies) BEFORE any network dependency resolution, and
             // on cache hit `exec()` directly into the cached binary.
             let canonical = input.canonicalize().or_else(|_| std::path::absolute(&input))?;
             let manifest = CompilationPipeline::source_project_manifest(&canonical);
-            let mut aot_flags = aot_cache_flag_inputs(verify_mode, 2, &language_features);
+            let mut aot_flags =
+                aot_cache_flag_inputs(verify_mode, profile_opt_level, &language_features);
             aot_flags.push(format!(
                 "file-entry={}",
                 hex::encode(canonical.as_os_str().as_encoded_bytes())
@@ -562,6 +597,8 @@ pub fn run_with_observation(
             let options = CompilerOptions {
                 input: input.clone(),
                 verify_mode,
+                verify_strategy: profile_verify_strategy,
+                optimization_level: profile_opt_level,
                 output_format: OutputFormat::Human,
                 language_features: language_features.clone(),
                 ..Default::default()
@@ -1681,24 +1718,34 @@ fn hash_grant_target(target: &str) -> u64 {
 /// match in `build_script_permission_policy`'s closure — kept
 /// separate so the policy builder and the lookup-key constructor
 /// agree byte-for-byte on the mapping.
-fn cli_kind_to_router_scope(
+fn cli_kind_to_router_scopes(
     kind: crate::script::permissions::PermissionKind,
-) -> Option<verum_vbc::interpreter::permission::PermissionScope> {
+) -> &'static [verum_vbc::interpreter::permission::PermissionScope] {
     use crate::script::permissions::PermissionKind;
     use verum_vbc::interpreter::permission::PermissionScope;
-    Some(match kind {
-        PermissionKind::Ffi => PermissionScope::Syscall,
-        PermissionKind::FsRead | PermissionKind::FsWrite => PermissionScope::FileSystem,
-        PermissionKind::Net => PermissionScope::Network,
-        PermissionKind::Run => PermissionScope::Process,
-        PermissionKind::Time | PermissionKind::Random => PermissionScope::Time,
-        // `Env` doesn't map cleanly to a Router scope today.
-        // Process covers env-mutating syscalls; pure env reads
-        // aren't gated. Returning None means env-grants don't
-        // contribute Router entries — they remain advisory at
-        // the language-level boundary.
-        PermissionKind::Env => return None,
-    })
+    match kind {
+        PermissionKind::Ffi => &[PermissionScope::Syscall],
+        PermissionKind::FsRead => &[PermissionScope::FsRead, PermissionScope::FileSystem],
+        PermissionKind::FsWrite => &[PermissionScope::FsWrite, PermissionScope::FileSystem],
+        PermissionKind::Net => &[PermissionScope::Network],
+        PermissionKind::Run => &[PermissionScope::Process],
+        PermissionKind::Env => &[PermissionScope::EnvRead, PermissionScope::EnvWrite],
+        PermissionKind::Time | PermissionKind::Random => &[PermissionScope::Time],
+    }
+}
+
+/// Split an endpoint target (`host`, `host:port`, `[::1]:443`, `:port`) into
+/// `(host, Option<port>)` for `PermissionRequest::Net`.
+fn parse_net_endpoint(endpoint: &str) -> (&str, Option<u16>) {
+    if let Some(port_str) = endpoint.strip_prefix(':') {
+        return ("", port_str.parse::<u16>().ok());
+    }
+    if let Some((host, port_str)) = endpoint.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (host.trim_start_matches('[').trim_end_matches(']'), Some(port));
+    }
+    (endpoint.trim_start_matches('[').trim_end_matches(']'), None)
 }
 
 /// Build a permission policy from a script's `ScriptContext`.
@@ -1774,17 +1821,16 @@ fn build_aot_permission_policy(
         .insert(PermissionScope::Cryptography.to_wire_tag());
 
     for grant in iterate_grants(permissions) {
-        let Some(scope) = cli_kind_to_router_scope(grant.kind) else {
-            continue;
-        };
-        let scope_tag = scope.to_wire_tag();
-        match &grant.scope {
-            CliScope::Any => {
-                policy.wildcards.insert(scope_tag);
-            }
-            CliScope::Targets(targets) => {
-                for t in targets {
-                    policy.specific.insert((scope_tag, hash_grant_target(t)));
+        for &scope in cli_kind_to_router_scopes(grant.kind) {
+            let scope_tag = scope.to_wire_tag();
+            match &grant.scope {
+                CliScope::Any => {
+                    policy.wildcards.insert(scope_tag);
+                }
+                CliScope::Targets(targets) => {
+                    for t in targets {
+                        policy.specific.insert((scope_tag, hash_grant_target(t)));
+                    }
                 }
             }
         }
@@ -1796,6 +1842,8 @@ fn build_aot_permission_policy(
 fn build_script_permission_policy(
     ctx: &crate::script::context::ScriptContext,
 ) -> Option<verum_compiler::session::ScriptPermissionPolicy> {
+    use crate::script::permissions::{PermissionRequest, PermissionScope as CliScope};
+    use std::collections::HashSet;
     use verum_compiler::session::ScriptPermissionPolicy;
     use verum_vbc::interpreter::permission::{PermissionDecision, PermissionScope};
 
@@ -1803,56 +1851,30 @@ fn build_script_permission_policy(
     // installs a denying policy rather than restoring ambient authority.
     let permissions = ctx.enforced_permissions()?;
 
-    use crate::script::permissions::PermissionScope as CliScope;
-    use std::collections::HashSet;
-
-    // Pre-compute the (scope, target_id) lookup set. Wildcard
-    // grants ("permissions = [\"net\"]") populate the
-    // (scope, WILDCARD_TARGET_ID) entry; specific grants
-    // ("permissions = [\"net=api.example.com:443\"]") populate
-    // (scope, hash(target)) per target. The runtime gate hashes
-    // the same target at call time and probes both the specific
-    // entry and the wildcard fallback before denying.
-    //
-
-    // O(1) at check time (one HashSet lookup), bounded by
-    // grant count at build time. No allocation in the hot path.
+    // 1. Hash-keyed `(scope, target_id)` policy for raw syscalls and bytecode
+    //    `PermissionAssert` checks.
     let mut allow_set: HashSet<(PermissionScope, u64)> = HashSet::new();
     for grant in iterate_grants(permissions) {
-        let Some(scope) = cli_kind_to_router_scope(grant.kind) else {
-            continue;
-        };
-        match &grant.scope {
-            CliScope::Any => {
-                allow_set.insert((scope, WILDCARD_TARGET_ID));
-            }
-            CliScope::Targets(targets) => {
-                for t in targets {
-                    allow_set.insert((scope, hash_grant_target(t)));
+        for &scope in cli_kind_to_router_scopes(grant.kind) {
+            match &grant.scope {
+                CliScope::Any => {
+                    allow_set.insert((scope, WILDCARD_TARGET_ID));
+                }
+                CliScope::Targets(targets) => {
+                    for t in targets {
+                        allow_set.insert((scope, hash_grant_target(t)));
+                    }
                 }
             }
         }
-        // FsRead and FsWrite share the FileSystem scope. A grant
-        // of either kind contributes to the same map entry; the
-        // gate doesn't distinguish read-vs-write in target_id
-        // space (yet). When fine-grained read/write distinction
-        // lands, add a sub-key suffix to the hash.
     }
 
-    let policy = move |scope: PermissionScope, target_id: u64| -> PermissionDecision {
-        // Specific-target entry wins; wildcard is the per-scope
-        // fallback. Order avoids a redundant HashSet lookup when
-        // the gate did pass a real target.
+    let hash_policy = move |scope: PermissionScope, target_id: u64| -> PermissionDecision {
         if allow_set.contains(&(scope, target_id))
             || allow_set.contains(&(scope, WILDCARD_TARGET_ID))
         {
             PermissionDecision::Allow
         } else {
-            // Memory and Cryptography scopes have no script-level
-            // kind today — leave them open by policy regardless
-            // of the script's declared grants. Future work may
-            // tie them to explicit kinds if the threat model
-            // requires it.
             match scope {
                 PermissionScope::Memory | PermissionScope::Cryptography => {
                     PermissionDecision::Allow
@@ -1862,7 +1884,51 @@ fn build_script_permission_policy(
         }
     };
 
-    Some(ScriptPermissionPolicy(Box::new(policy)))
+    // 2. Structured string-target policy delegating directly to `PermissionSet`
+    //    so path-prefix matching (with `..` normalization), read-vs-write fs
+    //    separation, wildcard net subdomains (`*.example.com:443`), exact env
+    //    keys, and exact process names all work identically to the documented
+    //    permission grammar.
+    let perm_set = permissions.clone();
+    let target_policy = move |scope: PermissionScope, target: &str| -> PermissionDecision {
+        let allowed = match scope {
+            PermissionScope::FsRead => {
+                perm_set.check(&PermissionRequest::FsRead(std::path::Path::new(target))).is_ok()
+            }
+            PermissionScope::FsWrite => {
+                perm_set.check(&PermissionRequest::FsWrite(std::path::Path::new(target))).is_ok()
+            }
+            PermissionScope::FileSystem => {
+                let p = std::path::Path::new(target);
+                perm_set.check(&PermissionRequest::FsRead(p)).is_ok()
+                    || perm_set.check(&PermissionRequest::FsWrite(p)).is_ok()
+            }
+            PermissionScope::Network => {
+                let (host, port) = parse_net_endpoint(target);
+                perm_set.check(&PermissionRequest::Net { host, port }).is_ok()
+            }
+            PermissionScope::EnvRead | PermissionScope::EnvWrite => {
+                perm_set.check(&PermissionRequest::Env(target)).is_ok()
+            }
+            PermissionScope::Process => perm_set.check(&PermissionRequest::Run(target)).is_ok(),
+            PermissionScope::Syscall => perm_set.check(&PermissionRequest::Ffi(target)).is_ok(),
+            PermissionScope::Time => {
+                perm_set.check(&PermissionRequest::Time).is_ok()
+                    || perm_set.check(&PermissionRequest::Random).is_ok()
+            }
+            PermissionScope::Memory | PermissionScope::Cryptography => true,
+        };
+        if allowed {
+            PermissionDecision::Allow
+        } else {
+            PermissionDecision::Deny
+        }
+    };
+
+    Some(ScriptPermissionPolicy::with_target(
+        Box::new(hash_policy),
+        Box::new(target_policy),
+    ))
 }
 
 /// Walk every grant in a `PermissionSet`. The set's API exposes

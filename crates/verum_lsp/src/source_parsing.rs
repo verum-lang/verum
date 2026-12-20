@@ -6,7 +6,18 @@ use verum_common::source_mode::SourceMode;
 use verum_parser::{ParseError, ParseResult, VerumParser};
 
 pub(crate) fn is_script(source: &str, file_id: FileId) -> bool {
-    Lexer::new(source, file_id).had_shebang()
+    if Lexer::new(source, file_id).had_shebang() {
+        return true;
+    }
+    let stripped = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    for line in stripped.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return trimmed == "// /// script";
+    }
+    false
 }
 
 pub(crate) fn parse(source: &str, file_id: FileId) -> ParseResult<Module> {

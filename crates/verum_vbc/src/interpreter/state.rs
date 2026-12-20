@@ -3040,6 +3040,32 @@ impl InterpreterState {
         self.permission_router.check(scope, target_id)
     }
 
+    /// Route a structured string-target permission check (path prefix, host:port,
+    /// program name, environment variable key) through the warm-path router cache.
+    #[inline]
+    pub fn check_permission_target(
+        &mut self,
+        scope: crate::interpreter::permission::PermissionScope,
+        target: &str,
+    ) -> crate::interpreter::permission::PermissionDecision {
+        self.permission_router.check_target(scope, target)
+    }
+
+    /// Install a structured string-target permission policy on the running
+    /// interpreter.
+    pub fn set_permission_target_policy<F>(&mut self, policy: F)
+    where
+        F: Fn(
+                crate::interpreter::permission::PermissionScope,
+                &str,
+            ) -> crate::interpreter::permission::PermissionDecision
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.permission_router.set_target_policy(policy);
+    }
+
     /// Install a host-supplied permission policy on the running
     /// interpreter. Subsequent permission checks consult the
     /// policy on cache miss; cached entries from the prior

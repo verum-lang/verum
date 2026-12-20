@@ -226,3 +226,88 @@ fn conflicting_policy_overrides_still_fail_before_execution() {
         .is_err()
     );
 }
+
+#[test]
+fn fs_read_prefix_separates_write_and_blocks_traversal() {
+    let ctx = context(
+        Some("permissions = [\"fs:read=./data\"]"),
+        PermissionFlags::default(),
+    );
+    let policy = build_script_permission_policy(&ctx).expect("explicit policy");
+    assert_eq!(
+        policy.check_target(PermissionScope::FsRead, "./data/sub/a.txt"),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::FsRead, "data/a.txt"),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::FsWrite, "./data/sub/a.txt"),
+        PermissionDecision::Deny,
+        "fs:read grant must NEVER allow fs:write"
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::FsRead, "./data/../secret.txt"),
+        PermissionDecision::Deny,
+        "parent-dir traversal must not escape ./data prefix"
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::FsRead, "./other/a.txt"),
+        PermissionDecision::Deny
+    );
+}
+
+#[test]
+fn env_target_policy_enforces_exact_key_for_reads_and_writes() {
+    let ctx = context(
+        Some("permissions = [\"env=ALLOWED_VAR\"]"),
+        PermissionFlags::default(),
+    );
+    let policy = build_script_permission_policy(&ctx).expect("explicit policy");
+    assert_eq!(
+        policy.check_target(PermissionScope::EnvRead, "ALLOWED_VAR"),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::EnvWrite, "ALLOWED_VAR"),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::EnvRead, "SECRET_VAR"),
+        PermissionDecision::Deny
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::EnvWrite, "SECRET_VAR"),
+        PermissionDecision::Deny
+    );
+}
+
+#[test]
+fn net_wildcard_subdomain_and_port_enforced() {
+    let ctx = context(
+        Some("permissions = [\"net=*.example.com:443\"]"),
+        PermissionFlags::default(),
+    );
+    let policy = build_script_permission_policy(&ctx).expect("explicit policy");
+    assert_eq!(
+        policy.check_target(PermissionScope::Network, "api.example.com:443"),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::Network, "a.b.example.com:443"),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::Network, "api.example.com:80"),
+        PermissionDecision::Deny
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::Network, "example.com:443"),
+        PermissionDecision::Deny
+    );
+    assert_eq!(
+        policy.check_target(PermissionScope::Network, "evil-example.com:443"),
+        PermissionDecision::Deny
+    );
+}
