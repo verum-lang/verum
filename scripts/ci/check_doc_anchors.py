@@ -17,10 +17,13 @@ It does NOT replace the site build — a build catches broken links,
 missing assets and MDX errors too — it catches this one class early,
 where the cost of the mistake is a re-run rather than a red main.
 
-ANCHOR RULES, matching Docusaurus' GitHub-flavoured slugger: lowercase,
-strip anything that is not a letter, number, underscore, space or hyphen (Unicode
-letters COUNT — `Π` survives as `π`), then spaces to hyphens. An
-explicit `{#custom-id}` on the heading wins over the generated slug.
+ANCHOR RULES, matching the Lumen heading slugifier (`@omnitron-dev/lumen-ast`
+`slugifyHeading` / `extractHeadingMetadata`): strip HTML tags, trailing
+`{#custom-id}` blocks, and `$` / backtick / `*` / `_` / `~` formatting
+markers; keep inline link labels; lowercase; collapse every run of characters
+that is neither a Unicode letter (`L*`) nor a Unicode number (`N*`) into a
+single `-`; trim leading/trailing `-`. An explicit `{#custom-id}` (Unicode
+letters, numbers, `_`, `-`) overrides the generated slug.
 
 Usage:
     check_doc_anchors.py            # report
@@ -50,34 +53,55 @@ DOCS = Path(os.environ["VERUM_DOCS_DIR"]) if os.environ.get("VERUM_DOCS_DIR") \
     else REPO.parent / "website" / "docs"
 
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*$", re.M)
-CUSTOM_ID = re.compile(r"\{#([A-Za-z0-9_-]+)\}\s*$")
+TRAILING_ATTR = re.compile(r"\s*\{([^{}]+)\}\s*$")
 HTML_ANCHOR_ID = re.compile(r"""<a\b[^>]*\bid=(?:"([^"]+)"|'([^']+)')""", re.I)
 # [text](target#anchor) — target may be empty (same-page link).
 LINK = re.compile(r"\]\(([^)\s]*?)#([^)\s]+)\)")
 CODE_FENCE = re.compile(r"^(`{3,})[^\n]*\n.*?\n\1[ \t]*$", re.M | re.S)
+LOCALE_DOCS_PREFIX = re.compile(r"^/([a-z]{2}(?:-[a-z]{2})?)/docs/")
+
+
+def _is_unicode_letter_or_number(ch: str) -> bool:
+    return unicodedata.category(ch)[0] in ("L", "N")
+
+
+def extract_custom_id(title: str) -> tuple[str | None, str]:
+    """Match Lumen's trailing `{#id ...}` attribute block (Unicode letters/numbers/_/-)."""
+    m = TRAILING_ATTR.search(title)
+    if not m:
+        return None, title
+    inner = m.group(1).strip()
+    if not inner.startswith("#"):
+        return None, title
+    chars: list[str] = []
+    for ch in inner[1:]:
+        if _is_unicode_letter_or_number(ch) or ch in "_-":
+            chars.append(ch)
+        else:
+            break
+    if not chars:
+        return None, title
+    return "".join(chars), title[: m.start()].strip()
 
 
 def slug(text: str) -> str:
-    """Docusaurus' generated anchor for a heading."""
-    text = re.sub(r"`([^`]*)`", r"\1", text)          # inline code keeps its text
+    """Lumen's generated anchor for a heading (`slugifyHeading`)."""
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)  # links keep their text
-    # Only `*` — stripping `_` as an emphasis marker also ate the
-    # underscore in `count_o`, which the real slugger keeps, and the
-    # gate then disagreed with a green build on five links.
-    text = re.sub(r"\*", "", text)                     # emphasis markers
-    text = text.lower()
-    out = []
+    text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"\{#[^}]+\}", "", text)
+    text = re.sub(r"[$`*_~]", "", text)
+    text = text.strip().lower()
+    out: list[str] = []
+    in_sep = False
     for ch in text:
-        if ch.isalnum() or ch in " -_":
+        if _is_unicode_letter_or_number(ch):
+            if in_sep and out:
+                out.append("-")
+            in_sep = False
             out.append(ch)
-        elif unicodedata.category(ch).startswith("M"):
-            out.append(ch)
-    # Each space becomes a hyphen — do NOT collapse runs. An em-dash is
-    # stripped and leaves the spaces on either side of it behind, so
-    # "Layer 4 — Tensor system" is `layer-4--tensor-system` with TWO
-    # hyphens. Collapsing them was this gate's first bug and it reported
-    # 54 false breaks.
-    return "".join(out).strip().replace(" ", "-")
+        else:
+            in_sep = True
+    return "".join(out).strip("-")
 
 
 def anchors_of(path: Path) -> set[str]:
@@ -87,13 +111,14 @@ def anchors_of(path: Path) -> set[str]:
         found.add(m.group(1) or m.group(2))
     for m in HEADING.finditer(body):
         title = m.group(1)
-        custom = CUSTOM_ID.search(title)
-        if custom:
-            found.add(custom.group(1))
-            title = CUSTOM_ID.sub("", title).strip()
+        custom_id, title = extract_custom_id(title)
+        if custom_id:
+            found.add(custom_id)
         title = re.sub(r"<[^>]+>", "", title).strip()
         if title:
-            found.add(slug(title))
+            s = slug(title)
+            if s:
+                found.add(s)
     return found
 
 
@@ -134,6 +159,18 @@ def resolve(src: Path, target: str, docs_root: Path = DOCS) -> Path | None:
             if cand.is_file():
                 return cand
         return None
+    lm = LOCALE_DOCS_PREFIX.match(target)
+    if lm:
+        locale = lm.group(1)
+        rel = target[lm.end() :].rstrip("/")
+        for cand in (
+            docs_root / locale / f"{rel}.md",
+            docs_root / locale / rel / "index.md",
+            docs_root / locale / f"{rel}.mdx",
+        ):
+            if cand.is_file():
+                return cand
+        return None
     cand = (src.parent / target).resolve()
     if cand.is_file():
         return cand
@@ -164,19 +201,22 @@ def main() -> int:
         ok = True
         cases = [
             ("The two surface forms of Π", "the-two-surface-forms-of-π"),
-            ("`Layer` — declarative wiring (`layer.vr`)", "layer--declarative-wiring-layervr"),
+            ("`Layer` — declarative wiring (`layer.vr`)", "layer-declarative-wiring-layer-vr"),
             ("Why VBC as the stable IR?", "why-vbc-as-the-stable-ir"),
-            ("1.4.2 Text", "142-text"),
-            # UNDERSCORES SURVIVE. Dropping them reported five false
-            # breaks against a site build that was green — the gate has
-            # to agree with the build or it is noise.
-            ("5. The count_o quantifier of quantity", "5-the-count_o-quantifier-of-quantity"),
+            ("1.4.2 Text", "1-4-2-text"),
+            ("5. The count_o quantifier of quantity", "5-the-counto-quantifier-of-quantity"),
+            ("Display + Debug + Eq", "display-debug-eq"),
         ]
         for title, want in cases:
             got = slug(title)
             if got != want:
                 print(f"self-test FAIL: {title!r} -> {got!r}, want {want!r}")
                 ok = False
+        # Unicode custom IDs (`{#2-the-eight-ε-primitives}`) must be extracted verbatim.
+        cid, cleaned = extract_custom_id("2. Die acht ε-Primitive {#2-the-eight-ε-primitives}")
+        if cid != "2-the-eight-ε-primitives" or cleaned != "2. Die acht ε-Primitive":
+            print(f"self-test FAIL: unicode custom id -> {(cid, cleaned)!r}")
+            ok = False
         # The motivating case: the OLD anchor must not match the NEW heading.
         if slug("The two surface forms of Π") == "the-three-surface-forms-of-π":
             print("self-test FAIL: a renamed heading still matches its old anchor")
@@ -191,7 +231,7 @@ def main() -> int:
             page.write_text(
                 "# Display + Debug + Eq\n\n"
                 "## <a id=\"explicit-anchor\"></a>Anchored section {#custom-id}\n\n"
-                "See [top](#display--debug--eq), [html](#explicit-anchor), "
+                "See [top](#display-debug-eq), [html](#explicit-anchor), "
                 "and [custom](#custom-id).\n\n"
                 "````markdown\n"
                 "[sample](#inside-four-tick-fence)\n"
@@ -243,7 +283,7 @@ def main() -> int:
         print(f"  {f}:{line}  {link}")
     print(f"\ncheck-doc-anchors: {len(broken)} broken of {total} in-tree anchor link(s)")
     if broken and args.check:
-        print("A broken anchor FAILS the site build; Docusaurus refuses to emit output.")
+        print("A broken anchor FAILS the site build; Lumen check-routes refuses to emit output.")
         return 1
     return 0
 
