@@ -722,7 +722,10 @@ pub enum InlineSequenceId {
     /// drop_in_place: run destructor via pointer
     DropInPlace,
     /// make_slice: construct fat pointer from ptr + len
-    MakeSlice { mutable: bool },
+    MakeSlice {
+        /// Whether the resulting slice permits writes to its elements.
+        mutable: bool
+    },
     /// slice_len: extract length from fat pointer
     SliceLen,
     /// slice_as_ptr: extract pointer from fat pointer
@@ -1408,13 +1411,17 @@ pub enum InlineSequenceId {
     // =========================================================================
     /// Initialize or transfer a language value in storage belonging to Heap.
     HeapSlotInit,
+    /// Move the stored value out of its Heap allocation, leaving the slot vacant.
     HeapSlotTake,
     /// Run the destructor selected by the original allocating declaration.
     HeapSlotDrop,
     /// Release a verified empty callback environment and vacate its owning slot.
     HeapSlotTryReleaseCallable,
     /// Reborrow the allocated payload with the requested access.
-    HeapSlotBorrow { mutable: bool },
+    HeapSlotBorrow {
+        /// Whether the borrow grants mutable access to the payload.
+        mutable: bool
+    },
     /// Initialize Shared counters and issue an owned payload type.
     SharedSlotInit,
     /// Transfer the uniquely claimed Shared value to the caller.
@@ -1594,24 +1601,40 @@ pub enum IntrinsicCallBound {
 /// may change the element in a particular slot within the same owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageLayoutOp {
+    /// Query the byte distance between consecutive physical list elements.
     Stride,
+    /// Change backing capacity while preserving the initialized elements.
     Resize,
+    /// Move a range within one owner, including overlapping ranges.
     MoveWithin,
 }
 
 /// Exact argument and result types of system operations callable through VBC declarations.
 #[derive(Copy, Clone)]
-pub enum OpcodeType {    ByteArray32,
+pub enum OpcodeType {
+    /// Fixed-size array of exactly 32 bytes.
+    ByteArray32,
+    /// Timestamp counter and auxiliary value returned as `(UInt64, UInt32)`.
     RdtscpPair,
+    /// Concrete scalar matching this exact type ID.
     Scalar(crate::types::TypeId),
+    /// Mutable Tier 0 reference to a `Text` value.
     MutableText,
+    /// Read-only Tier 0 reference to a byte slice.
     ByteSlice,
+    /// By-value `List<Byte>` operand or result.
     ByteList,
+    /// By-value list of 64-bit floating-point elements.
     FloatList,
+    /// Read-only Tier 0 reference to a `List<Float>`.
     BorrowedFloatList,
+    /// Read-only Tier 2 reference to a single byte.
     RawBytePointer,
     /// A raw address of any element type with the specified access.
-    PrefetchPointer { mutable: bool },
+    PrefetchPointer {
+        /// Require a mutable raw pointer when true and a read-only one otherwise.
+        mutable: bool
+    },
 }
 
 pub(crate) enum SignaturePart {
@@ -1854,6 +1877,8 @@ impl Intrinsic {
         }
     }
 
+    /// Identify a List or Deque layout operation from its lowering strategy.
+    /// Returns `None` for other operations, including individual slot reads and writes.
     pub fn storage_layout_operation(&self) -> Option<(verum_common::well_known_types::WellKnownType, StorageLayoutOp)> {
         use verum_common::well_known_types::WellKnownType;
         match self.strategy {

@@ -17,6 +17,8 @@ impl VbcModule {
         Ok(self.specialized_function_id(target, &arguments))
     }
 
+    /// Resolve a string-pool index to a unique structural context declaration.
+    /// An unknown name or a declaration without a method table is an error.
     pub fn structural_context(&self, name: u32) -> Result<&TypeDescriptor, Text> {
         let name = self
             .get_string(StringId(name))
@@ -137,6 +139,9 @@ impl VbcModule {
             .collect()
     }
 
+    /// Check the provider table against the context identified by the name index.
+    /// Each target must match the receiver and the operation at its declaration
+    /// ordinal. Reject incomplete, oversized or incompatible tables.
     pub fn validate_context_methods(
         &self,
         name: u32,

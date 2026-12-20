@@ -66,6 +66,7 @@ pub struct SpecializedFunction {
 /// Error during specialization.
 #[derive(Debug, Clone)]
 pub enum SpecializationError {
+    /// Applying the instance's type arguments failed during substitution.
     TypeSubstitution(super::SubstitutionError),
     /// Invalid declaration-owned type witness.
     InvalidWitness(String),

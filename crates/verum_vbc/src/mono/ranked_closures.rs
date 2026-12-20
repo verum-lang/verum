@@ -8,8 +8,11 @@ use verum_common::{List, Set};
 /// arguments identify one activation of the family in that environment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RankedFormation {
+    /// Generic function that supplies the closure body for this family.
     pub target: FunctionId,
+    /// Closed type arguments fixed when the closure captures its environment.
     pub lexical: List<TypeRef>,
+    /// Producer signature after applying the lexical arguments, with invocation binders intact.
     pub signature: TypeRef,
 }
 
@@ -39,6 +42,8 @@ impl RankedFormation {
     }
 }
 
+/// Distinct closure formations and closed call signatures collected for specialization.
+/// The site count and the number of candidate pairs both obey the collection limit.
 #[derive(Default)]
 pub struct RankedClosureSites {
     formations: List<RankedFormation>,
@@ -101,6 +106,7 @@ impl RankedClosureSites {
         Ok(Some(sites))
     }
 
+    /// Return formations in discovery order, unique by target and lexical arguments.
     pub fn formations(&self) -> &[RankedFormation] {
         &self.formations
     }

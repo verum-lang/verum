@@ -745,7 +745,12 @@ pub enum TypeRef {    /// Concrete type (no generics).
     /// This is a template bound by `owner`, not an independent generic variable
     /// or a projection from an arbitrary runtime receiver. `ordinal` is the
     /// declaration ordinal (not a global field-name index).
-    RecordFieldProjection { owner: TypeId, ordinal: u32 },
+    RecordFieldProjection {
+        /// Record declaration that binds the projected field.
+        owner: TypeId,
+        /// Zero-based position of the earlier type-valued field in that record.
+        ordinal: u32
+    },
     /// A closed generic value argument. Its shape and elements survive the wire.
     ConstSequence(crate::const_sequence::ConstSequence),
 
@@ -766,7 +771,9 @@ pub const MAX_TYPE_REF_NODES: usize = 4096;
 /// A complete protocol application; arguments remain typed values or types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProtocolApplication {
+    /// Protocol declaration that determines the argument list.
     pub protocol: ProtocolId,
+    /// Type and constant arguments in the protocol's parameter order.
     pub args: Vec<TypeRef>,
 }
 
@@ -1780,12 +1787,19 @@ impl Default for TypeParamDescriptor {
 /// `In` names an absolute declaration-owned scope in this module's string pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeclaredFieldVisibility {
+    /// Default access within the declaring module.
     Private,
+    /// Access from any module.
     Public,
+    /// Access restricted to the declaring cog.
     Cog,
+    /// Access granted to the immediate parent module.
     Super,
+    /// Absolute module path in the string pool that bounds the visible subtree.
     In(StringId),
+    /// Explicit `internal` policy preserved for source visibility checks.
     Internal,
+    /// Explicit `protected` policy preserved when reconstructing declarations.
     Protected,
 }
 
@@ -1931,7 +1945,9 @@ impl Default for VariantDescriptor {
 /// A protocol implementation head in the binder scope of its source definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplementationApplication {
+    /// Identity of the implementation scope that binds generic references in `arguments`.
     pub scope: [u8; 32],
+    /// Applied protocol arguments in declaration order, expressed in this scope.
     pub arguments: Vec<TypeRef>,
 }
 

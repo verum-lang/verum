@@ -1181,8 +1181,10 @@ pub struct ContextStack {
 }
 
 impl ContextStack {
+    /// Create a stack with no bindings or fork boundaries.
     pub fn new() -> Self { Self::default() }
 
+    /// Bind a value at the given call depth, shadowing any older binding of this type.
     pub fn provide(&mut self, ctx_type: u32, value: Value, stack_depth: usize) {
         self.provide_lexical(ctx_type, value, stack_depth, None);
     }
@@ -1205,6 +1207,7 @@ impl ContextStack {
         self.entries.iter().rposition(ContextEntry::is_frame).map_or(0, |index| index + 1)
     }
 
+    /// Look up the newest binding of this type. A cleared slot masks earlier values.
     pub fn get(&self, ctx_type: u32) -> Option<Value> {
         self.entry(ctx_type).map(|entry| entry.value)
     }
@@ -1279,6 +1282,7 @@ impl ContextStack {
         }
     }
 
+    /// Remove entries at or above the call depth being unwound.
     pub fn end_scope(&mut self, stack_depth: usize) {
         self.entries.retain(|entry| entry.stack_depth < stack_depth);
     }
@@ -1299,6 +1303,7 @@ impl ContextStack {
         }
     }
 
+    /// Return the call depth of the visible binding, or `None` if absent or masked.
     pub fn top_depth_by_type(&self, ctx_type: u32) -> Option<usize> {
         self.entries.iter().rev()
             .find(|entry| !entry.is_frame() && entry.ctx_type == ctx_type)
@@ -1306,6 +1311,8 @@ impl ContextStack {
             .map(|entry| entry.stack_depth)
     }
 
+    /// Remove the newest entry of this type in the current context frame.
+    /// Return false if no such entry exists on this side of the fork boundary.
     pub fn end_by_type(&mut self, ctx_type: u32) -> bool {
         let start = self.frame_start();
         if let Some(index) = self.entries.as_slice()[start..].iter().rposition(|entry| entry.ctx_type == ctx_type) {
@@ -1316,14 +1323,19 @@ impl ContextStack {
         }
     }
 
+    /// Discard all bindings, masks and frame boundaries.
     pub fn clear(&mut self) { self.entries.clear(); }
 
+    /// Count present entries, including shadowed bindings but excluding cleared slots and frames.
     pub fn len(&self) -> usize { self.entries.iter().filter(|entry| entry.present).count() }
 
+    /// Return true when no entry holds a value, even if frame boundaries remain.
     pub fn is_empty(&self) -> bool { !self.entries.iter().any(|entry| entry.present) }
 
+    /// Snapshot bindings, masks and frame boundaries in stack order for suspension.
     pub fn clone_entries(&self) -> Vec<ContextEntry> { self.entries.clone().into() }
 
+    /// Replace the current stack with a snapshot, preserving its shadowing order.
     pub fn restore_entries(&mut self, entries: Vec<ContextEntry>) { self.entries = entries.into(); }
 
     // =========================================================================

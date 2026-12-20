@@ -4953,11 +4953,13 @@ pub enum AtomicRmwOp {
     Xor = 4,
     /// `*ptr = val` (atomic exchange)
     Xchg = 5,
-    /// Compare the two bit patterns as signed integers.
+    /// Store the greater operand under signed comparison at the cell width.
     Max = 6,
+    /// Store the lesser operand under signed comparison at the cell width.
     Min = 7,
-    /// Compare the two bit patterns as unsigned integers.
+    /// Store the greater operand under unsigned comparison at the cell width.
     UMax = 8,
+    /// Store the lesser operand under unsigned comparison at the cell width.
     UMin = 9,
     /// Complement the conjunction, truncated to the cell width.
     Nand = 10,
@@ -10962,7 +10964,10 @@ pub enum HeapSlotAction {
     /// Transfer the stored value and vacate the slot.
     Take,
     /// Issue a reference tied to the live allocation.
-    Borrow { mutable: bool },
+    Borrow {
+        /// Request exclusive write access when true, or a shared read when false.
+        mutable: bool
+    },
     /// Return true after releasing the stored callback, or false with its owner intact.
     TryReleaseCallable,
     /// Vacate the slot and destroy its value with the allocating type's glue.
@@ -11487,7 +11492,16 @@ pub enum Instruction {    // ===================================================
         args: RegRange,
     },
     /// Call a producer-issued function carrier under its consumer's closed signature.
-    CallClosureTyped { dst: Reg, closure: Reg, args: RegRange, type_ref: TypeRef },
+    CallClosureTyped {
+        /// Register that receives the invocation result.
+        dst: Reg,
+        /// Register holding the callable supplied by the producer.
+        closure: Reg,
+        /// Consecutive argument registers in parameter order.
+        args: RegRange,
+        /// Function signature required at the call site, including the result type.
+        type_ref: TypeRef
+    },
     /// Create closure.
     ///
     /// Creates a new closure object on the heap with the specified function ID
@@ -11758,8 +11772,6 @@ pub enum Instruction {    // ===================================================
         /// Register holding the value to drop.
         src: Reg,
     },
-    /// Copy an exactly declared shallow handle and retain its explicit counter.
-    /// The unsafe source contract binds that counter to the handle's release.
     /// Copy an unrestricted value without sharing its owned components.
     CloneTyped {
         /// Destination of the complete independent copy.
@@ -11769,6 +11781,8 @@ pub enum Instruction {    // ===================================================
         /// Actual declaration, including lexical generic witnesses.
         type_ref: TypeRef,
     },
+    /// Copy a shallow handle only after retaining its associated strong counter.
+    /// The unsafe source contract binds that counter to the handle's release.
     RetainCopy {
         /// Complete copied handle. Published only after successful retain.
         dst: Reg,
@@ -11780,14 +11794,32 @@ pub enum Instruction {    // ===================================================
         type_ref: TypeRef,
     },
     /// Dereference a managed 128-bit numeric place at its physical width.
-    DerefWideRef { dst: Reg, reference: Reg },
+    DerefWideRef {
+        /// Register that receives the full 128-bit numeric value.
+        dst: Reg,
+        /// Register holding the managed reference to the wide value.
+        reference: Reg
+    },
     /// Move all declared slots into raw storage and retire the source allocation.
-    PtrWriteRecord { address: Reg, value: Reg, type_ref: TypeRef, unaligned: bool },
+    PtrWriteRecord {
+        /// Register holding the raw destination address.
+        address: Reg,
+        /// Register owning the record consumed by this transfer.
+        value: Reg,
+        /// Record declaration that determines which fields move to the destination.
+        type_ref: TypeRef,
+        /// Permit a destination without the record's natural alignment.
+        unaligned: bool
+    },
     /// Access the complete declared value in a Heap allocation.
     HeapSlot {
+        /// Destination for the action's result, such as a borrowed reference or a taken value.
         dst: Reg,
+        /// Register holding the address of the allocation containing the slot.
         address: Reg,
+        /// Operation to perform, including the source register for initialization.
         action: HeapSlotAction,
+        /// Declared payload type used to interpret and destroy the stored value.
         type_ref: TypeRef,
     },
     /// Destroy a value using its declaration-owned type and clear its register.
@@ -12122,18 +12154,28 @@ pub enum Instruction {    // ===================================================
     // ========================================================================
     /// Bind the checked receiver and its declaration-ordered methods to this lexical entry.
     ProvideContextMethods {
+        /// String table index of the structural context's name.
         ctx_type: u32,
+        /// Register holding the provider value bound to this context.
         value: Reg,
+        /// Signed offset from this instruction to the end of the provided scope.
         body_offset: i32,
+        /// Provider type used to validate the selected implementations.
         receiver: TypeRef,
+        /// Function IDs in the context declaration's member order.
         methods: verum_common::List<crate::module::FunctionId>,
     },
     /// Invoke the method at the declared ordinal with the receiver loaded by CtxGet.
     CallContextMethod {
+        /// Register that receives the selected method's result.
         dst: Reg,
+        /// Register containing the provider value retrieved by `CtxGet`.
         receiver: Reg,
+        /// String table index identifying the context whose method table to use.
         ctx_type: u32,
+        /// Zero-based position of the method in the context declaration.
         member: u16,
+        /// Explicit argument registers, excluding the separately supplied receiver.
         args: RegRange,
     },
     /// Get context value.
@@ -12204,10 +12246,28 @@ pub enum Instruction {    // ===================================================
         message: Reg,
     },
     /// Raise a panic with the two Text and two Int source operands.
-    PanicAt { message: Reg, file: Reg, line: Reg, column: Reg },
+    PanicAt {
+        /// Source register containing the panic message as `Text`.
+        message: Reg,
+        /// Source register containing the file name as `Text`.
+        file: Reg,
+        /// Source register containing the line number as `Int`.
+        line: Reg,
+        /// Source register containing the column number as `Int`.
+        column: Reg
+    },
     /// Transfer the pending panic's message and source site. An empty file means
     /// that its issuer supplied no site. A language throw continues unwinding.
-    TakePanic { message: Reg, file: Reg, line: Reg, column: Reg },
+    TakePanic {
+        /// Destination for the pending panic's message.
+        message: Reg,
+        /// Destination for the source file name or the empty string if unknown.
+        file: Reg,
+        /// Destination for the line number recorded at the panic site.
+        line: Reg,
+        /// Destination for the column number recorded at the panic site.
+        column: Reg
+    },
     /// Stop immediately, outside language exception handling.
     Trap,
     /// Break into a debugger. The native debugger may resume this instruction.
@@ -12516,7 +12576,12 @@ pub enum Instruction {    // ===================================================
         type_ref: TypeRef,
     },
     /// Select an instance member through this complete caller-declared protocol application.
-    BindProtocolReceiver { receiver: TypeRef, application: TypeRef },
+    BindProtocolReceiver {
+        /// Type of the value receiving the next instance call in the caller's scope.
+        receiver: TypeRef,
+        /// Protocol and its applied type arguments used to select the implementation.
+        application: TypeRef
+    },
     /// Stage positional generic arguments for the next call.
     SetCallWitness {
         /// Positional type arguments (TypeParamId order of the callee).
@@ -14443,6 +14508,8 @@ impl Instruction {
         direct.into_iter().chain(table.iter().map(|method| &method.0))
     }
 
+    /// Visit function IDs in place for remapping, including every target in a
+    /// `ProvideContextMethods` table in declaration order.
     pub fn direct_callable_operands_mut(&mut self) -> impl Iterator<Item = &mut u32> {
         let (direct, table): (Option<&mut u32>, &mut [crate::module::FunctionId]) = match self {
             Self::Call { func_id, .. } | Self::TailCall { func_id, .. } | Self::NewClosure { func_id, .. }

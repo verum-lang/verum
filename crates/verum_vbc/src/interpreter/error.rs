@@ -16,8 +16,11 @@ pub use verum_common::CbgrViolationKind;
 /// Coordinates supplied by the panic issuer. An empty filename has no location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanicSite {
+    /// Source file reported by the issuer, or an empty string for a panic without a site.
     pub file: verum_common::Text,
+    /// Source line recorded when the panic was raised.
     pub line: i64,
+    /// Column within that source line as supplied by the issuer.
     pub column: i64,
 }
 

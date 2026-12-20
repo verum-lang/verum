@@ -435,6 +435,8 @@ pub fn decode_hessian_operands(data: &[u8]) -> VbcResult<(Reg, Reg, Option<Reg>,
 /// Eight little-endian 32-bit words each for the scalar and u-coordinate.
 pub const X25519_INPUT_WORDS: usize = 16;
 
+/// Decode the destination followed by the scalar and coordinate word registers.
+/// Reject out-of-range register indices and trailing bytes in the operand envelope.
 pub fn decode_x25519_operands(data: &[u8], cursor: &mut usize) -> VbcResult<(Reg, [Reg; X25519_INPUT_WORDS])> {
     let dest = decode_reg(data, cursor)?;
     let mut words = [Reg(0); X25519_INPUT_WORDS];
@@ -463,8 +465,11 @@ pub fn decode_record_field_projection(
 /// omitted the storage byte and did not publish a typed slot to native callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldAddressStorage {
+    /// No storage tag was encoded. Use the managed offset without a typed slot witness.
     Legacy,
+    /// Tag zero places the field at the slot offset after the object header.
     Managed,
+    /// Tag one measures the slot offset directly from the raw record base.
     Headerless,
     /// Byte offset in an external C record, alongside the managed slot offset.
     Foreign(u32),
@@ -538,6 +543,8 @@ impl ForeignScalarField {
         }
     }
 
+    /// Encode the value and receiver registers, both byte offsets and the ABI type.
+    /// The tag's high bit distinguishes a Unicode scalar from an ordinary `U32`.
     pub fn encode(self, value: Reg, receiver: Reg) -> Vec<u8> {
         let mut bytes = Vec::new();
         encode_reg(value, &mut bytes);
@@ -548,6 +555,8 @@ impl ForeignScalarField {
         bytes
     }
 
+    /// Decode the complete field access, requiring an eight-byte-aligned managed
+    /// slot and a supported ABI type. Only `U32` may carry the Unicode scalar flag.
     pub fn decode(data: &[u8], cursor: &mut usize) -> VbcResult<([Reg; 2], Self)> {
         use crate::module::CType::*;
         let regs = [decode_reg(data, cursor)?, decode_reg(data, cursor)?];
@@ -699,7 +708,9 @@ impl ProjectionAccess {
 /// A stride of zero selects the receiver's layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SliceProjectionLayout {
+    /// Byte distance between successive elements, or zero to use the receiver's layout.
     pub stride: u16,
+    /// Upper bound on the permissions of the projected range.
     pub access: ProjectionAccess,
 }
 
@@ -726,16 +737,21 @@ impl SliceProjectionLayout {
 /// inherited authority without recording the source borrow's mutability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementProjectionAccess {
+    /// Preserve the source permissions when the legacy operands omit an access tag.
     Inherit,
+    /// Limit the resulting borrow to read access.
     Shared,
+    /// Request a writable place subject to the source's existing permissions.
     Mutable,
 }
 
 impl ElementProjectionAccess {
+    /// Select the explicit access tag corresponding to a source-level borrow.
     pub fn for_borrow(mutable: bool) -> Self {
         if mutable { Self::Mutable } else { Self::Shared }
     }
 
+    /// Append tag 1 for a shared borrow, 2 for a mutable borrow, or no byte for inheritance.
     pub fn encode(self, output: &mut Vec<u8>) {
         match self {
             Self::Inherit => {}
@@ -744,6 +760,7 @@ impl ElementProjectionAccess {
         }
     }
 
+    /// Intersect shared borrows with read-only access. All other modes preserve source rights.
     pub fn restrict(self, source: crate::value::Capabilities) -> crate::value::Capabilities {
         if self == Self::Shared {
             ProjectionAccess::Shared.restrict(source)
@@ -780,21 +797,28 @@ pub fn decode_element_projection(
 /// use the same register encoding and element-stride domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawSliceOperands {
+    /// Register that receives the resulting slice view.
     pub dst: Reg,
+    /// Register holding the base address of the element storage.
     pub ptr: Reg,
+    /// Register holding the number of elements in the view.
     pub len: Reg,
     stride: u8,
 }
 
 impl RawSliceOperands {
+    /// Construct a view descriptor for a byte stride of 1, 2, 4 or 8.
+    /// Other strides have no raw-slice encoding.
     pub fn new(dst: Reg, ptr: Reg, len: Reg, stride: u8) -> Option<Self> {
         matches!(stride, 1 | 2 | 4 | 8).then_some(Self { dst, ptr, len, stride })
     }
 
+    /// Return the validated byte distance between adjacent elements.
     pub fn stride(self) -> u8 {
         self.stride
     }
 
+    /// Build `RefSliceRaw` with three variable-length registers followed by the stride byte.
     pub fn instruction(self) -> crate::Instruction {
         let mut operands = Vec::with_capacity(7);
         for register in [self.dst, self.ptr, self.len] {

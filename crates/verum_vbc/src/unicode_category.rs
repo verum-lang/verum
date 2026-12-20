@@ -1,5 +1,6 @@
 //! Unicode 17.0 General_Category codes used by the scalar VBC intrinsic.
 //! Generated from DerivedGeneralCategory.txt by scripts/generate_unicode_categories.py.
+/// Number of one-byte page indices covering U+0000 through U+10FFFF in blocks of 256.
 pub const PAGE_COUNT: usize = 0x1100;
 /// First the one-byte page indices, then the distinct 256-byte category pages.
 pub const TABLE: &[u8] = include_bytes!("unicode_category/ucd17.bin");

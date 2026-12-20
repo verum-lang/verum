@@ -105,6 +105,8 @@ impl InterpreterState {
         result
     }
 
+    /// Snapshot the per-site dispatch counts, timings and dropped-call count
+    /// without resetting the profile. Returns `None` when profiling is disabled.
     pub fn method_dispatch_report(&self) -> Option<MethodDispatchReport> {
         let capture = self.method_profile.as_ref()?;
         fn label(name: &str) -> Option<Text> {

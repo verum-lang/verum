@@ -12,6 +12,8 @@ use crate::types::{TypeId, TypeRef};
 const SIGNED: u8 = 0x80;
 const BOOLEAN: u8 = 0x40;
 
+/// Checked storage width and scalar encoding for one atomic update.
+/// The operation selects the comparison independently of the stored signedness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell(u8);
 
@@ -30,6 +32,8 @@ impl Cell {
         TypeId::BOOL,
     ];
 
+    /// Select a cell for an 8-, 16-, 32- or 64-bit integer, or for a boolean
+    /// exchange. Other scalar and operation combinations return `None`.
     pub fn for_scalar(op: AtomicRmwOp, id: TypeId) -> Option<Self> {
         if !Self::SCALARS.contains(&id) {
             return None;
@@ -53,15 +57,19 @@ impl Cell {
         }))
     }
 
+    /// Return the byte encoding both the width and the representation flags.
     pub fn wire(self) -> u8 {
         self.0
     }
+    /// Return the size of the addressed cell in bytes.
     pub fn width(self) -> u8 {
         self.0 & 0x0f
     }
+    /// Whether a sub-word signed result needs sign extension in a managed slot.
     pub fn signed_narrow(self) -> bool {
         self.0 & SIGNED != 0
     }
+    /// Whether this is a one-byte `Bool` exchange.
     pub fn boolean(self) -> bool {
         self.0 & BOOLEAN != 0
     }
@@ -92,13 +100,21 @@ impl Cell {
 /// Decoded only inside a length-delimited SyncExtended operand envelope.
 #[derive(Clone, Copy, Debug)]
 pub struct Operands {
+    /// Register that receives the value observed before the update.
     pub dst: Reg,
+    /// Register identifying the cell to update.
     pub ptr: Reg,
+    /// Register holding the input to combine with the observed value.
     pub value: Reg,
+    /// Operation that computes the replacement value.
     pub op: AtomicRmwOp,
+    /// Storage representation validated for this operation.
     pub cell: Cell,
 }
 
+/// Decode exactly one atomic operand payload for the supplied VBC minor version.
+/// Reject noncanonical registers, unsupported operations or cell encodings,
+/// and any truncated or trailing bytes.
 pub fn decode(bytes: &[u8], minor: u16) -> VbcResult<Operands> {
     let invalid = |offset, reason: &'static str| VbcError::InvalidInstructionEncoding {
         offset,

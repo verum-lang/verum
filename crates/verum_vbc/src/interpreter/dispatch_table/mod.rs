@@ -1607,7 +1607,9 @@ pub enum DebugControl {
 pub enum DebugRunOutcome {
     /// Execution suspended by the debug hook before executing `(function, pc)`.
     Stopped {
+        /// Function in the active call frame when the hook requested suspension.
         function: FunctionId,
+        /// Byte offset of the next instruction from the start of this function's bytecode.
         pc: u32,
     },
     /// Execution ran to completion and produced a final value.

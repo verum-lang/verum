@@ -53,8 +53,18 @@ pub fn query_with<'a>(
 /// Numeric meaning of a resolved scalar, distinct from an object's storage size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumericRepresentation {
-    Integer { bits: u32, signed: bool },
-    Float { bits: u32 },
+    /// Integer scalar with a declared range.
+    Integer {
+        /// Total bit width, including the sign bit for signed types.
+        bits: u32,
+        /// Whether the scalar represents signed integers.
+        signed: bool
+    },
+    /// Floating-point scalar with a declared storage width.
+    Float {
+        /// Total bit width of the floating-point encoding.
+        bits: u32
+    },
 }
 
 /// Resolve numeric identity through exact alias declarations. A record with
@@ -88,6 +98,8 @@ fn scalar_identity_with<'a>(
     None
 }
 
+/// Resolve aliases and read the scalar width and signedness from its primitive ABI.
+/// Returns `None` when the type lacks a known numeric identity or primitive size.
 pub fn numeric_representation_with<'a>(
     ty: &TypeRef,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
@@ -210,10 +222,26 @@ pub fn scalar_bitcast_with<'a>(
 /// Exact finite scalar bound, before either tier chooses its value carrier.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NumericBound {
-    Integer { raw: u128, bits: u32, signed: bool },
-    Float { value: f64, bits: u32 },
+    /// Minimum or maximum integer in the declared range.
+    Integer {
+        /// Bound encoded in 128 bits, sign-extended for negative minima.
+        raw: u128,
+        /// Width of the original integer type in bits.
+        bits: u32,
+        /// Whether to interpret the bound as a signed integer.
+        signed: bool
+    },
+    /// Most negative or most positive finite floating-point value.
+    Float {
+        /// Exact bound, widened to `f64` for a 32-bit source.
+        value: f64,
+        /// Width of the source format, either 32 or 64 bits.
+        bits: u32
+    },
 }
 
+/// Return the finite maximum when `maximum` is true and the minimum otherwise.
+/// Unresolved scalars and unsupported widths have no bound here.
 pub fn numeric_bound_with<'a>(
     ty: &TypeRef, maximum: bool,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
@@ -376,7 +404,10 @@ pub enum ZeroScalar {
     /// Machine-word integer (`Int`, `Int8..64`, `UInt8..64`, `Byte`).
     Int,
     /// 128-bit integer (`Int128`, `UInt128`).
-    Int128 { signed: bool },
+    Int128 {
+        /// Selects `Int128` when true and `UInt128` otherwise.
+        signed: bool
+    },
     /// Floating-point scalar (`Float`, `Float32`, `Float64`).
     Float,
     /// Raw unsafe thin pointer (`&unsafe T`, `USize`, `ISize`, `TypeId::PTR`).
@@ -387,15 +418,35 @@ pub enum ZeroScalar {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageInitLayout {
     /// Packed 1-byte fixed array (`[Byte; N]`, `[Int8; N]`, `[UInt8; N]`).
-    PackedByteArray { length: u64 },
+    PackedByteArray {
+        /// Number of one-byte elements in the declaration.
+        length: u64
+    },
     /// Packed multi-byte numeric fixed array (`[Int16..64; N]`, `[Float32/64; N]`).
-    PackedTypedArray { width: usize, float: bool, length: u64 },
+    PackedTypedArray {
+        /// Bytes occupied by one packed element.
+        width: usize,
+        /// Whether elements use a floating-point encoding.
+        float: bool,
+        /// Element count before multiplying by the byte width.
+        length: u64
+    },
     /// Non-packed fixed array stored as canonical List of `length` Value slots.
-    SlotArray { element: Box<StorageInitLayout>, length: u64 },
+    SlotArray {
+        /// Layout used to initialize each individual value slot.
+        element: Box<StorageInitLayout>,
+        /// Number of slots required by the fixed-size declaration.
+        length: u64
+    },
     /// Single-register scalar or null raw pointer.
     Scalar(ZeroScalar),
     /// Nominal record/newtype heap object with field layouts in declaration order.
-    Record { type_id: TypeId, fields: Vec<StorageInitLayout> },
+    Record {
+        /// Nominal type assigned to the initialized object.
+        type_id: TypeId,
+        /// Field layouts after substituting the owner's type arguments.
+        fields: Vec<StorageInitLayout>
+    },
     /// Tuple heap object (`TypeId::TUPLE`) with element layouts in positional order.
     Tuple(Vec<StorageInitLayout>),
 }

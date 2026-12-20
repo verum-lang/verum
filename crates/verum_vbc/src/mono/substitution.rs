@@ -112,11 +112,18 @@ impl TypeSubstitution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubstitutionError {
     /// A legacy positional vector cannot have two entries for one binder.
-    TooManyWitnesses { count: u64 },
+    TooManyWitnesses {
+        /// Number of positional witnesses before narrowing to the host index type.
+        count: u64
+    },
+    /// Moving a free parameter under additional binders would overflow its 16-bit index.
     GenericIndexOverflow {
+        /// Original parameter index before lifting.
         index: u16,
+        /// Number of binder positions to add to the index.
         shift: u32,
     },
+    /// Entering another binder would overflow the accumulated binder depth.
     BinderDepthOverflow,
     /// The substituted result exceeds the shared structural-depth boundary.
     TypeDepthLimit,

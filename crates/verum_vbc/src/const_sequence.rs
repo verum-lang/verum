@@ -7,6 +7,7 @@ use crate::types::{TypeId, TypeRef};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
 
+/// Closed constant argument containing integers or nested sequences of integers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConstSequence {
     /// Contiguous scalar data has one representation for literals and repeats.
@@ -26,6 +27,7 @@ pub(crate) fn sequence_domain(domain: &TypeRef) -> Option<(&TypeRef, Option<u64>
 }
 
 impl ConstSequence {
+    /// Count immediate elements, with each nested sequence counting as one.
     pub fn len(&self) -> usize {
         match self {
             Self::Integers(values) => values.len(),
@@ -33,6 +35,7 @@ impl ConstSequence {
         }
     }
 
+    /// Return whether the outer sequence contains no elements.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

@@ -18,9 +18,12 @@ use verum_common::{
 /// Allocation bytes count copied payload/backing capacity, excluding backend headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopyLimits {
+    /// Maximum traversal work and temporary workspace for a single copy.
     pub max_work: usize,
+    /// Maximum total bytes of payload and backing storage the copy may allocate.
     pub max_allocation_bytes: usize,
 }
+/// Default per-copy budget of 2²⁰ work units and 64 MiB of backing storage.
 pub const DEFAULT_COPY_LIMITS: CopyLimits = CopyLimits {
     max_work: 1 << 20,
     max_allocation_bytes: 64 << 20,
@@ -31,15 +34,23 @@ pub const DEFAULT_COPY_LIMITS: CopyLimits = CopyLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum CopyFailure {
+    /// The runtime value cannot be read as the storage specified by the plan.
     InvalidStorage = 1,
+    /// An owned edge leads back to storage already on the active copy path.
     OwnedCycle = 2,
+    /// Traversal or temporary workspace would exceed [`CopyLimits::max_work`].
     WorkLimit = 3,
+    /// The next allocation would exceed [`CopyLimits::max_allocation_bytes`].
     AllocationLimit = 4,
+    /// The allocator could not provide storage for this operation.
     AllocationFailure = 5,
+    /// The shared counter is zero or cannot be incremented without overflow.
     RetainRefused = 6,
+    /// Undoing a retain could no longer establish a live original owner.
     RollbackFailure = 7,
 }
 impl CopyFailure {
+    /// All failure cases in ascending order of their native status codes.
     pub const ALL: [Self; 7] = [
         Self::InvalidStorage,
         Self::OwnedCycle,
@@ -49,6 +60,7 @@ impl CopyFailure {
         Self::RetainRefused,
         Self::RollbackFailure,
     ];
+    /// Diagnostic text for this failure in either execution tier.
     pub const fn message(self) -> &'static str {
         match self {
             Self::InvalidStorage => "typed copy requires valid declared owned storage",
@@ -82,33 +94,60 @@ pub enum CopyNode {
     /// An explicit alias preserves the target's copy operation.
     Alias(NodeId),
     /// Record and tuple slots in declaration order.
-    Record { owner: TypeId, fields: List<NodeId> },
+    Record {
+        /// Declaration that defines the ordered slots of this value.
+        owner: TypeId,
+        /// Copy operation for each slot after substituting type arguments.
+        fields: List<NodeId>
+    },
     /// The runtime tag chooses one of these declared payloads.
     Sum {
+        /// Sum declaration that assigns the runtime tags.
         owner: TypeId,
+        /// Each tag paired with its payload operations, empty for unit variants.
         variants: List<(u32, List<NodeId>)>,
     },
     /// The source List declaration authorizes its owned element storage.
-    List { owner: TypeId, element: NodeId },
+    List {
+        /// Declaration that supplies the list's runtime representation.
+        owner: TypeId,
+        /// Operation applied to each initialized element.
+        element: NodeId
+    },
     /// The Map owns both the key and value of every occupied bucket.
     Map {
+        /// Declaration that supplies the map's runtime representation.
         owner: TypeId,
+        /// Operation applied to the key of an occupied bucket.
         key: NodeId,
+        /// Operation applied to the corresponding mapped value.
         value: NodeId,
     },
     /// A deque owns its initialized ring elements, never the spare capacity.
-    Deque { owner: TypeId, element: NodeId },
+    Deque {
+        /// Declaration that supplies the deque's ring storage.
+        owner: TypeId,
+        /// Operation applied to each element in the live part of the ring.
+        element: NodeId
+    },
     /// The selected array storage supplies its initialized prefix.
     Array {
+        /// Copy operation for the declared element type.
         element: NodeId,
+        /// Element count required by a fixed-size declaration, if present.
         fixed_length: Option<u64>,
+        /// Scalar encoding when the declaration permits packed storage.
         packed: Option<crate::array_storage::PackedElement>,
     },
     /// Shared ownership is retained by its exact source Clone implementation.
     Shared {
+        /// Handle declaration that selects the retain operation.
         owner: TypeId,
+        /// Resolved `Clone` body for this receiver.
         function: FunctionId,
+        /// Concrete arguments in the order of the selected body's type parameters.
         type_args: List<TypeRef>,
+        /// Evidence that this specialization forwards exactly one `RetainCopy`.
         contract: crate::retain_forward::RetainForward,
     },
 }
@@ -116,6 +155,7 @@ pub enum CopyNode {
 /// A bounded, fully resolved graph. Back-edges express recursive declarations.
 #[derive(Clone, Debug)]
 pub struct CopyPlan {
+    /// Operations indexed by [`NodeId`], starting with the root value at index zero.
     pub nodes: List<CopyNode>,
 }
 

@@ -2,8 +2,8 @@
 //! constants, and variant constructors, plus O(1) copy-on-write sharing of a
 //! read-only base registry across bootstrap/parallel compilation units.
 //!
-//! Only names are indexed. Function identities, overloads, and arities are read
-//! from the live registry by the existing resolution rules.
+//! Indexes select candidate names. Resolution reads the live entries so that
+//! local overrides and updated arities take precedence over inherited metadata.
 
 use super::FunctionInfo;
 use crate::module::FunctionId;
@@ -16,6 +16,9 @@ use std::ops::{Bound, Index};
 use std::sync::Arc;
 use verum_common::{Map, Set};
 
+/// Maps visible names to function metadata for one compilation unit.
+/// Local edits can shadow or hide names in an immutable shared base.
+/// Several names may refer to the same function ID.
 #[derive(Clone, Debug, Default)]
 pub struct FunctionRegistry {
     /// Optional immutable shared base registry.
@@ -172,6 +175,7 @@ impl<'a> Iterator for FunctionRegistryIter<'a> {
 }
 
 impl FunctionRegistry {
+    /// Create an empty registry with its function ID index ready for insertion.
     pub fn new() -> Self {
         Self {
             identity_index_ready: true,
@@ -231,15 +235,18 @@ impl FunctionRegistry {
         }
     }
 
+    /// Count visible names, counting a local override only once.
     pub fn len(&self) -> usize {
         let base_len = self.base.as_ref().map_or(0, |b| b.entries.len());
         base_len + self.entries.len() - self.shadowed_count - self.removed.len()
     }
 
+    /// Return whether the registry has no visible local or inherited names.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Look up an exact name locally, then in the base unless it was removed.
     pub fn get<Q>(&self, name: &Q) -> Option<&FunctionInfo>
     where
         String: Borrow<Q>,
@@ -256,6 +263,7 @@ impl FunctionRegistry {
         None
     }
 
+    /// Return the stored name and metadata for the visible binding of a borrowed key.
     pub fn get_key_value<Q>(&self, name: &Q) -> Option<(&String, &FunctionInfo)>
     where
         String: Borrow<Q>,
@@ -272,6 +280,7 @@ impl FunctionRegistry {
         None
     }
 
+    /// Check whether an exact name resolves to a visible binding.
     pub fn contains_key<Q>(&self, name: &Q) -> bool
     where
         String: Borrow<Q>,
@@ -280,6 +289,8 @@ impl FunctionRegistry {
         self.get(name).is_some()
     }
 
+    /// Visit local bindings first, then unshadowed and unremoved base entries.
+    /// The order within each group is unspecified.
     pub fn iter(&self) -> FunctionRegistryIter<'_> {
         FunctionRegistryIter {
             local: self.entries.iter(),
@@ -289,10 +300,12 @@ impl FunctionRegistry {
         }
     }
 
+    /// Visit each visible name once in [`Self::iter`] order.
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.iter().map(|(k, _)| k)
     }
 
+    /// Visit metadata once per visible name, including aliases of the same function.
     pub fn values(&self) -> impl Iterator<Item = &FunctionInfo> {
         self.iter().map(|(_, v)| v)
     }
@@ -600,6 +613,8 @@ impl FunctionRegistry {
         true
     }
 
+    /// Bind a name locally and return its previous visible metadata, if any.
+    /// Reinserting a removed name makes the new binding visible again.
     pub fn insert(&mut self, name: String, info: FunctionInfo) -> Option<FunctionInfo> {
         const SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
         if info.id.0 < SENTINEL_THRESHOLD {
@@ -662,6 +677,8 @@ impl FunctionRegistry {
         }
     }
 
+    /// Remove a visible binding and return its metadata. Removing an override
+    /// also hides the inherited binding until the name is inserted again.
     pub fn remove<Q>(&mut self, name: &Q) -> Option<FunctionInfo>
     where
         String: Borrow<Q>,
@@ -699,6 +716,7 @@ impl FunctionRegistry {
         None
     }
 
+    /// Detach the shared base and clear all local bindings and indexes.
     pub fn clear(&mut self) {
         self.base = None;
         self.entries.clear();
@@ -714,6 +732,8 @@ impl FunctionRegistry {
         self.max_non_sentinel_id = None;
     }
 
+    /// Access a name for insertion or mutation. A visible inherited entry is
+    /// copied into the overlay, while a previously removed name is vacant.
     pub fn entry(&mut self, name: String) -> FunctionRegistryEntry<'_> {
         if !self.entries.contains_key(&name) {
             self.cow_from_base(&name);
@@ -736,8 +756,8 @@ impl FunctionRegistry {
         }
     }
 
-    // Mutable access to values cannot change the name index. In particular,
-    // bootstrap updates of param_count must be observed by live arity lookup.
+    /// Borrow the visible metadata for mutation, copying an inherited binding
+    /// locally first. Arity lookups observe changes to `param_count` immediately.
     pub fn get_mut<Q>(&mut self, name: &Q) -> Option<&mut FunctionInfo>
     where
         String: Borrow<Q>,
@@ -791,12 +811,16 @@ impl FunctionRegistry {
         self.shadowed_count = 0;
     }
 
+    /// Materialize inherited bindings and iterate over all visible values
+    /// mutably. The function ID index will need to be rebuilt.
     pub fn values_mut(&mut self) -> hash_map::ValuesMut<'_, String, FunctionInfo> {
         self.flatten_base();
         self.invalidate_identity_index();
         self.entries.values_mut()
     }
 
+    /// Materialize the visible bindings and keep only those for which the
+    /// callback returns true. The callback may update each binding's metadata.
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut FunctionInfo) -> bool) {
         self.flatten_base();
         self.invalidate_identity_index();
@@ -817,6 +841,8 @@ impl FunctionRegistry {
         });
     }
 
+    /// Shrink the local entry table toward `min_capacity` without growing it
+    /// or changing the shared base and auxiliary indexes.
     pub fn shrink_to(&mut self, min_capacity: usize) {
         self.entries.shrink_to(min_capacity);
     }
@@ -976,18 +1002,23 @@ pub struct FunctionRegistryEntry<'a> {
 }
 
 impl<'a> FunctionRegistryEntry<'a> {
+    /// Borrow the entry's name, including when the entry is vacant.
     pub fn key(&self) -> &String {
         self.entry.key()
     }
 
+    /// Return the existing metadata or insert and return `default` if vacant.
     pub fn or_insert(self, default: FunctionInfo) -> &'a mut FunctionInfo {
         self.or_insert_with(|| default)
     }
 
+    /// Return a mutable binding, calling `default` only for a vacant entry.
     pub fn or_insert_with(self, default: impl FnOnce() -> FunctionInfo) -> &'a mut FunctionInfo {
         self.or_insert_with_key(|_| default())
     }
 
+    /// For a vacant entry, pass its stored name to the factory before updating
+    /// the indexes. Return the existing or newly inserted metadata.
     pub fn or_insert_with_key(
         self,
         default: impl FnOnce(&String) -> FunctionInfo,
@@ -1019,10 +1050,12 @@ impl<'a> FunctionRegistryEntry<'a> {
         }
     }
 
+    /// Return the binding, inserting default function metadata only if vacant.
     pub fn or_default(self) -> &'a mut FunctionInfo {
         self.or_insert_with(FunctionInfo::default)
     }
 
+    /// Apply `modify` only to an occupied entry and return the entry for chaining.
     pub fn and_modify(mut self, modify: impl FnOnce(&mut FunctionInfo)) -> Self {
         if let hash_map::Entry::Occupied(entry) = &mut self.entry {
             modify(entry.get_mut());
