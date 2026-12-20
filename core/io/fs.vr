@@ -536,7 +536,7 @@ implement Iterator for ReadDir {
         loop {
             // Check if we need to read more entries
             if self.buffer_pos >= self.buffer_len {
-                match sys_getdents64(self.fd, &mut self.buffer) {
+                match sys_getdents64(FileDesc.from_raw(self.fd), &mut self.buffer) {
                     Result.Ok(n) => {
                         if n == 0 {
                             self.finished = true;
@@ -597,7 +597,7 @@ implement Iterator for ReadDir {
 @cfg(target_os = "linux")
 implement Drop for ReadDir {
     fn drop(&mut self) {
-        let _ = sys_close(self.fd);
+        let _ = sys_close(FileDesc.from_raw(self.fd));
     }
 }
 
@@ -1048,7 +1048,7 @@ public fn read_dir(path: &Path) -> IoResult<ReadDir> {
     match sys_open(path_bytes, O_RDONLY | O_DIRECTORY, 0) {
         Result.Ok(fd) => {
             Result.Ok(ReadDir {
-                fd: fd,
+                fd: fd.as_raw(),
                 // macOS-only handle; this is the Linux branch, and an
                 // omitted field is not a compile error on the annotated
                 // path today — it reads back as a float zero (T1367).
