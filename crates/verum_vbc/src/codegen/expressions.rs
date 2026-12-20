@@ -4702,58 +4702,7 @@ impl VbcCodegen {
                 // wrappers — already handled by the existing path)
                 // and bare `&T` (the canonical ref class that
                 // DerefMut natively understands).
-                let inner_type = self.infer_expr_type_name(ref_expr);
-                let inner_ref_reg = if let Some(ty_name) = inner_type.as_deref() {
-                    let base = ty_name
-                        .split('<')
-                        .next()
-                        .unwrap_or(ty_name)
-                        .trim()
-                        .to_string();
-                    let skip = base.is_empty()
-                        || base == "Heap"
-                        || base == "Shared"
-                        || base == "Int"
-                        || base == "Float"
-                        || base == "Bool"
-                        || base == "Char"
-                        || base == "Byte"
-                        || base == "Text"
-                        || base.starts_with('&');
-                    if !skip && let Some(method) = self.explicit_deref_reborrow(ref_expr, true)? {
-                        // Keep the owner substitution and mutable borrow together,
-                        // just as for an explicit reborrow of the same place.
-                        Some(self.emit_projection_method(ref_reg, method, None))
-                    } else if !skip {
-                        let qualified = format!("{}.deref_mut", base);
-                        if self
-                            .ctx
-                            .lookup_function(&qualified)
-                            .filter(|f| f.param_count == 1)
-                            .is_some()
-                        {
-                            let inner_dst = self.ctx.alloc_temp();
-                            let method_id_str =
-                                self.ctx.intern_string_raw("deref_mut");
-                            self.ctx.emit(Instruction::CallM {
-                                dst: inner_dst,
-                                receiver: ref_reg,
-                                method_id: method_id_str,
-                                args: crate::instruction::RegRange {
-                                    start: ref_reg,
-                                    count: 0,
-                                },
-                            });
-                            Some(inner_dst)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let inner_ref_reg = self.resolve_deref_mut_target(ref_expr, ref_reg)?;
 
                 let final_ref_reg = inner_ref_reg.unwrap_or(ref_reg);
 
@@ -5215,31 +5164,40 @@ impl VbcCodegen {
             }
 
             // Dereference: *ptr += value
-            // Uses DerefMut instruction to write through mutable reference
+            // Dispatches user `DerefMut` (e.g., MutexGuard<T>, RwLockWriteGuard<T>,
+            // RefMut<T>) identically to `*ptr = value` before reading and writing back
+            // through the inner mutable reference (T5640).
             ExprKind::Unary {
                 op: UnOp::Deref,
                 expr: ref_expr,
             } => {
-                // Get the mutable reference
+                // Get the target reference / smart-pointer guard
                 let ref_reg = self
                     .compile_expr(ref_expr)?
                     .or_internal("deref target has no value")?;
+
+                // Dispatch user DerefMut protocol when `ref_expr` is a smart guard
+                // (not a transparent wrapper or raw/CBGR reference) so `*guard += n`
+                // reads and writes the guarded payload rather than the guard header.
+                let inner_ref_reg = self.resolve_deref_mut_target(ref_expr, ref_reg)?;
+                let final_ref_reg = inner_ref_reg.unwrap_or(ref_reg);
 
                 // Read current value through reference
                 let current_val = self.ctx.alloc_temp();
                 let tier = self.get_deref_tier_for_expr(ref_expr);
                 let destination = self.projection_operand_declaration(target);
-                let native_pointer = self.ctx.is_raw_pointer(ref_reg)
-                    || self.declared_native_referent(ref_expr);
+                let native_pointer = inner_ref_reg.is_none()
+                    && (self.ctx.is_raw_pointer(final_ref_reg)
+                        || self.declared_native_referent(ref_expr));
                 let narrow_load = match destination.as_ref() {
                     Some(crate::types::TypeRef::Concrete(id)) =>
-                        Self::declared_scalar_load(current_val, ref_reg, *id, native_pointer),
+                        Self::declared_scalar_load(current_val, final_ref_reg, *id, native_pointer),
                     _ => None,
                 };
                 if let Some(load) = narrow_load {
                     self.ctx.emit(load);
                 } else {
-                    self.emit_deref_instruction(current_val, ref_reg, tier);
+                    self.emit_deref_instruction(current_val, final_ref_reg, tier);
                 }
 
                 // Compile the right-hand side
@@ -5256,18 +5214,21 @@ impl VbcCodegen {
 
                 // Write back through mutable reference using DerefMut
                 if native_pointer {
-                    self.emit_raw_referent_store(ref_reg, result, destination.as_ref());
+                    self.emit_raw_referent_store(final_ref_reg, result, destination.as_ref());
                 } else {
                     // For Tier 0, validate before write
                     if tier == CbgrTier::Tier0 {
-                        self.ctx.emit(Instruction::ChkRef { ref_reg });
+                        self.ctx.emit(Instruction::ChkRef { ref_reg: final_ref_reg });
                     }
                     self.ctx.emit(Instruction::DerefMut {
-                        ref_reg,
+                        ref_reg: final_ref_reg,
                         value: result,
                     });
                 }
 
+                if let Some(inner) = inner_ref_reg {
+                    self.ctx.free_temp(inner);
+                }
                 self.ctx.free_temp(ref_reg);
                 Ok(Some(result))
             }
@@ -5277,6 +5238,94 @@ impl VbcCodegen {
                 "unsupported compound assignment target",
             )),
         }
+    }
+
+    /// Resolve user `DerefMut` projection (`MutexGuard<T>`, `RwLockWriteGuard<T>`,
+    /// `RefMut<T>`, etc.) for `*target = rhs` and `*target += rhs`.
+    /// Transparent wrappers (`Heap`, `Shared`) and raw/CBGR references (`&T`,
+    /// primitives) stay on direct `Deref`/`DerefMut` instructions.
+    fn resolve_deref_mut_target(
+        &mut self,
+        ref_expr: &Expr,
+        ref_reg: Reg,
+    ) -> CodegenResult<Option<Reg>> {
+        let is_transparent_or_primitive = |base: &str| -> bool {
+            base.is_empty()
+                || base == "Heap"
+                || base == "Shared"
+                || base == "Int"
+                || base == "Float"
+                || base == "Bool"
+                || base == "Char"
+                || base == "Byte"
+                || base == "Text"
+                || base.starts_with('&')
+        };
+
+        let inner_type = self.infer_expr_type_name(ref_expr);
+        let base_opt = inner_type.as_deref().map(|ty_name| {
+            ty_name
+                .split('<')
+                .next()
+                .unwrap_or(ty_name)
+                .trim()
+                .to_string()
+        });
+        if base_opt.as_deref().is_some_and(is_transparent_or_primitive) {
+            return Ok(None);
+        }
+
+        // Consult declaration-owned `explicit_deref_reborrow` first (skipping
+        // `Heap`/`Shared` transparent wrappers even when `infer_expr_type_name`
+        // returned `None`).
+        let declared_is_transparent = self
+            .projection_operand_declaration(ref_expr)
+            .and_then(|owner| {
+                let id = match owner {
+                    crate::types::TypeRef::Concrete(id)
+                    | crate::types::TypeRef::Instantiated { base: id, .. } => id,
+                    _ => return None,
+                };
+                self.type_by_id(id)
+                    .and_then(|desc| self.ctx.strings.get(desc.name.0 as usize).map(String::as_str))
+            })
+            .is_some_and(|name| {
+                let leaf = name.rsplit('.').next().unwrap_or(name);
+                is_transparent_or_primitive(leaf)
+            });
+
+        if !declared_is_transparent
+            && let Some(method) = self.explicit_deref_reborrow(ref_expr, true)?
+        {
+            // Keep the owner substitution and mutable borrow together,
+            // just as for an explicit reborrow of the same place.
+            return Ok(Some(self.emit_projection_method(ref_reg, method, None)));
+        }
+
+        if let Some(base) = base_opt {
+            let qualified = format!("{}.deref_mut", base);
+            if self
+                .ctx
+                .lookup_function(&qualified)
+                .filter(|f| f.param_count == 1)
+                .is_some()
+            {
+                let inner_dst = self.ctx.alloc_temp();
+                let method_id_str = self.ctx.intern_string_raw("deref_mut");
+                self.ctx.emit(Instruction::CallM {
+                    dst: inner_dst,
+                    receiver: ref_reg,
+                    method_id: method_id_str,
+                    args: crate::instruction::RegRange {
+                        start: ref_reg,
+                        count: 0,
+                    },
+                });
+                return Ok(Some(inner_dst));
+            }
+        }
+
+        Ok(None)
     }
 
     // ==================== Unary Operations ====================

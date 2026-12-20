@@ -893,3 +893,53 @@ fn probe(lens: Lens) -> &Int { &lens.padding }
     let refusal = result.err().expect("the record has no Deref implementation");
     assert!(refusal.to_string().contains("field `padding`"), "{refusal}");
 }
+
+#[test]
+fn t5640_compound_assignment_through_deref_mut_guard_updates_inner_and_preserves_guard() {
+    // Regression test for T5640: `*capacity += n` and `*capacity -= 1` in
+    // `Semaphore.add_permits` / `Semaphore.forget_permit` must dispatch through
+    // `DerefMut::deref_mut` rather than reading/overwriting the guard's own
+    // ObjectHeader word 0 (which corrupted MutexGuard's TypeId on DropTyped).
+    let body = r#"
+type CounterGuard is { sentinel: Int, target: Int };
+implement Deref for CounterGuard {
+    type Target = Int;
+    fn deref(&self) -> &Int { &self.target }
+}
+implement DerefMut for CounterGuard {
+    fn deref_mut(&mut self) -> &mut Int { &mut self.target }
+}
+fn probe() -> Int {
+    let mut guard = CounterGuard { sentinel: 1000, target: 3 };
+    *guard += 7;
+    *guard -= 2;
+    guard.sentinel + *guard
+}
+"#;
+    value(body, 1008);
+
+    // Negative control: compound assignment through an immutable or read-only
+    // Deref-only guard must be rejected rather than silently mutating.
+    for bad in [
+        r#"
+type CounterGuard is { target: Int };
+implement Deref for CounterGuard { type Target = Int; fn deref(&self) -> &Int { &self.target } }
+implement DerefMut for CounterGuard { fn deref_mut(&mut self) -> &mut Int { &mut self.target } }
+fn probe() {
+    let guard = CounterGuard { target: 3 };
+    *guard += 7;
+}
+"#,
+        r#"
+type ReadOnlyGuard is { target: Int };
+implement Deref for ReadOnlyGuard { type Target = Int; fn deref(&self) -> &Int { &self.target } }
+fn probe() {
+    let mut guard = ReadOnlyGuard { target: 3 };
+    *guard += 7;
+}
+"#,
+    ] {
+        let error = compile(bad).err().unwrap_or_else(|| panic!("expected mutable DerefMut rejection: {bad}"));
+        assert!(error.to_string().contains("mutable"), "{bad}: {error}");
+    }
+}
