@@ -491,3 +491,27 @@ fn public_panic_handler_notifies_once_and_fatal_entry_terminates() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[test]
+fn t2710_verum_defer_push_bounds_checks_fixed_defer_stack_capacity() {
+    Target::initialize_native(&InitializationConfig::default()).expect("native target");
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(&context, LoweringConfig::new("defer_bounds"));
+    lowering
+        .lower_module(&VbcModule::new("defer_bounds".to_owned()))
+        .expect("lower runtime defer helpers");
+    let module = lowering.module();
+    let defer_push = module
+        .get_function("verum_defer_push")
+        .expect("verum_defer_push must be emitted");
+    assert!(defer_push.verify(true), "verum_defer_push IR must verify");
+    let ir = defer_push.print_to_string().to_string();
+    assert!(
+        ir.contains("icmp ult i64 %cnt, 1024"),
+        "verum_defer_push must unsigned-bounds-check cnt < 1024 before indexing defers[]:\n{ir}"
+    );
+    assert!(
+        ir.contains("call void @verum_panic(") && ir.contains("unreachable"),
+        "verum_defer_push overflow branch must trap via verum_panic + unreachable:\n{ir}"
+    );
+}

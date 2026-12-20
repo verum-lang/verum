@@ -15809,6 +15809,8 @@ impl<'ctx> PlatformIR<'ctx> {
     const EC_DEFER_COUNT: u64 = 239160;
     const EC_EXCEPTION_ENTRY_SIZE: u64 = 208;
     const EC_DEFER_ENTRY_SIZE: u64 = 16;
+    const EC_DEFER_CAPACITY: u64 =
+        (Self::EC_DEFER_COUNT - Self::EC_DEFERS) / Self::EC_DEFER_ENTRY_SIZE;
     const EC_CONTEXT_ENTRY_SIZE: u64 = 24;
     const EC_STACK_FRAME_SIZE: u64 = 24;
 
@@ -17676,6 +17678,31 @@ impl<'ctx> PlatformIR<'ctx> {
                     .build_load(i64_type, cnt_ptr, "cnt")
                     .or_llvm_err()?
                     .into_int_value();
+                // T2710: guard the fixed-size defer stack against overflow or corrupt depth
+                // before writing `defers[cnt]`; unsigned ULT rejects both `cnt >= capacity`
+                // and negative counts.
+                let in_bounds = builder
+                    .build_int_compare(
+                        IntPredicate::ULT,
+                        cnt,
+                        i64_type.const_int(Self::EC_DEFER_CAPACITY, false),
+                        "defer_in_bounds",
+                    )
+                    .or_llvm_err()?;
+                let push_bb = ctx.append_basic_block(func, "defer_push_ok");
+                let overflow_bb = ctx.append_basic_block(func, "defer_overflow");
+                builder
+                    .build_conditional_branch(in_bounds, push_bb, overflow_bb)
+                    .or_llvm_err()?;
+
+                builder.position_at_end(overflow_bb);
+                self.emit_runtime_failure(
+                    module,
+                    &builder,
+                    "defer stack overflow: maximum depth (1024) exceeded",
+                )?;
+
+                builder.position_at_end(push_bb);
                 // Store fn at defers[cnt].cleanup (offset 222776 + cnt*16)
                 let entry_off = builder
                     .build_int_mul(
