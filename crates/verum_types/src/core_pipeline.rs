@@ -521,6 +521,21 @@ impl StdlibTypeRegistry {
             items_checked += 1;
         }
 
+        let deferred = type_checker.take_deferred_errors();
+        let first_err = deferred
+            .first()
+            .or_else(|| type_checker.diagnostic_sources().first());
+        if let Some(first_err) = first_err {
+            let err = RegistrationError {
+                module: module_text,
+                phase: RegistrationPhase::TypeCheck,
+                message: Text::from(format!("{:?}", first_err)),
+                span: first_err.span().into(),
+            };
+            self.errors.push(err.clone());
+            return Err(err);
+        }
+
         Ok(items_checked)
     }
 

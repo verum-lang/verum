@@ -1164,7 +1164,16 @@ impl TypeChecker {
         // First resolve the expected type through any type variables
         let resolved_expected = self.unifier.apply(expected);
         let expanded_expected = self.expand_generic_to_variant(&resolved_expected)?;
-        if let Type::Variant(ref variants) = expanded_expected {
+        let locally_shadowed = {
+            let any = self.ctx.env.lookup(name);
+            let root = self.ctx.env.lookup_in_root_only(name);
+            match (any, root) {
+                (Some(a), Some(r)) => !std::ptr::eq(a, r),
+                (Some(_), None) => true,
+                _ => false,
+            }
+        };
+        if !locally_shadowed && let Type::Variant(ref variants) = expanded_expected {
             if let Some(payload_ty) = variants.get(name) {
                 if matches!(payload_ty, Type::Unit) {
                     self.check_sum_constructor_visibility(&resolved_expected, name, expr.span)?;
@@ -1206,15 +1215,6 @@ impl TypeChecker {
         // is the canonical predicate for "module-level item rather
         // than function-local binding"; when the two lookups
         // disagree the binding is local and this arm stands down.
-        let locally_shadowed = {
-            let any = self.ctx.env.lookup(name);
-            let root = self.ctx.env.lookup_in_root_only(name);
-            match (any, root) {
-                (Some(a), Some(r)) => !std::ptr::eq(a, r),
-                (Some(_), None) => true,
-                _ => false,
-            }
-        };
         let ctor_registered = self
             .variant_constructor_parents
             .contains_key(&Text::from(name));
@@ -1874,20 +1874,25 @@ impl TypeChecker {
             shorthand = Expr::ident(field_init.name.clone());
             &shorthand
         };
-        let diag_len_before = self.diagnostics.len();
-        match self.check_expr(value_expr, expected_field_ty) {
+        // Track `diagnostic_sources().len()` rather than `diagnostics.len()`:
+        // warnings (`W_NOEFFECT`, `W0506`, etc.) append only to `diagnostics`
+        // and must NEVER suppress a real field type mismatch, while direct
+        // errors that bypass `diagnostic_sources` must propagate via `Err(e)`.
+        let source_errors_before = self.diagnostic_sources().len();
+        let resolved_expected = self.unifier.apply(expected_field_ty);
+        match self.check_expr(value_expr, &resolved_expected) {
             Ok(_) => {
                 if field_init.value.is_none() {
-                    self.observe_record_shorthand_origins(field_init, expected_field_ty);
+                    self.observe_record_shorthand_origins(field_init, &resolved_expected);
                 }
-                self.transfer_constructor_handle(value_expr, expected_field_ty)
+                self.transfer_constructor_handle(value_expr, &resolved_expected)
             }
             // Plain type mismatch → field-scoped diagnostic, then keep going so
             // sibling fields are still checked (report ALL bad fields, not just
             // the first).
             Err(TypeError::Mismatch {
                 expected, actual, ..
-            }) if self.diagnostics.len() == diag_len_before => {
+            }) if self.diagnostic_sources().len() == source_errors_before => {
                 // T1038: a rank-2 field is checked by SKOLEMISING its
                 // binder — the expected type is then a rigid constant that
                 // names nothing in the author's program. Printing it
@@ -1920,11 +1925,11 @@ impl TypeChecker {
                 });
                 Ok(())
             }
-            // `check_expr` already emitted its own (richer) diagnostic — keep it,
-            // don't duplicate, and continue.
-            Err(_) if self.diagnostics.len() > diag_len_before => Ok(()),
-            // Genuine abort (unbound variable, etc.) — propagate so it is not
-            // lost.
+            // `check_expr` already recorded a source error in `diagnostic_sources`
+            // — keep it, don't duplicate, and continue checking sibling fields.
+            Err(_) if self.diagnostic_sources().len() > source_errors_before => Ok(()),
+            // Genuine abort (unbound variable, capability error, etc.) — propagate
+            // so it is never silently lost.
             Err(e) => Err(e),
         }
     }
@@ -2046,72 +2051,101 @@ impl TypeChecker {
                 let declaration_ty = self.lookup_record_type(lookup_path, expr.span)?;
                 self.check_record_construction_visibility(&declaration_ty, expr.span)?;
 
-                // Get the stored field types (may contain type variables like T)
-                //
-                // §Y close: every probe of an unqualified type key is
-                // last-write-wins across stdlib modules.  We route the
-                // mount-scoped probes through `lookup_type_mount_scoped`
-                // FIRST so explicit user mounts take precedence over
-                // whichever module's `define_type` happened to land
-                // last.  See `lookup_type_mount_scoped` doc-comment +
-                // audit.md §Y for the architectural rationale.
-                let mount_struct = self
-                    .lookup_type_mount_scoped(
-                        type_name.as_str(),
-                        "__struct_fields_",
-                    );
-                let mount_plain = self
-                    .lookup_type_mount_scoped(type_name.as_str(), "");
-                let stored_fields = match mount_struct {
-                    Some(Type::Record(field_types)) => Some(field_types),
-                    _ => match mount_plain {
-                        Some(Type::Record(field_types)) => Some(field_types),
-                        _ => match self.ctx.lookup_type(struct_key.as_str()) {
-                            Option::Some(Type::Record(field_types)) => Some(field_types.clone()),
-                            _ => match self.ctx.lookup_type(type_name.as_str()) {
-                                Option::Some(Type::Record(field_types)) => Some(field_types.clone()),
-                                _ => {
-                                    if let Type::Variant(variants) = expected {
-                                        variants.get(type_name.as_str()).and_then(|payload| {
-                                            if let Type::Record(field_types) = payload {
-                                                Some(field_types.clone())
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                }
-                            },
-                        },
-                    },
-                };
-
                 let parameter_owner = match &declaration_ty {
                     Type::Named { path, .. } => self.path_to_string(path),
                     Type::Generic { name, .. } => name.clone(),
                     _ => type_name.clone(),
                 };
-                // Use the selected constructor's parameter roster. Loading by
-                // its lexical spelling can replace a local field map with an
-                // unrelated SDK declaration before the next generic call.
+                // Load the selected constructor's owner metadata BEFORE probing
+                // field layouts so renamed mounts, relative qualified paths, and
+                // lazy stdlib owners resolve to the exact owner rather than a
+                // colliding flat-slot twin.
                 if !self.current_module_declared_types.contains(type_name.as_str()) {
                     self.ensure_stdlib_type_loaded_transitive(&parameter_owner);
                 }
+
+                // Get the stored field types (may contain type variables like T).
+                // Probe the exact selected declaration owner FIRST so colliding
+                // flat-slot names or renamed mounts never steal another module's
+                // field layout.
+                let owner_struct_key = format!("__struct_fields_{parameter_owner}");
+                let decl_has_args = matches!(
+                    &declaration_ty,
+                    Type::Named { args, .. } | Type::Generic { args, .. } if !args.is_empty()
+                );
+                let stored_fields = match self.ctx.lookup_type(owner_struct_key.as_str()) {
+                    Option::Some(Type::Record(field_types)) => Some(field_types.clone()),
+                    _ if !decl_has_args => self.resolve_to_record_type(&declaration_ty),
+                    _ => None,
+                }
+                .or_else(|| {
+                    let mount_struct = self.lookup_type_mount_scoped(
+                        type_name.as_str(),
+                        "__struct_fields_",
+                    );
+                    let mount_plain = self.lookup_type_mount_scoped(type_name.as_str(), "");
+                    match mount_struct {
+                        Some(Type::Record(field_types)) => Some(field_types),
+                        _ => match mount_plain {
+                            Some(Type::Record(field_types)) => Some(field_types),
+                            _ => match self.ctx.lookup_type(struct_key.as_str()) {
+                                Option::Some(Type::Record(field_types)) => Some(field_types.clone()),
+                                _ => match self.ctx.lookup_type(type_name.as_str()) {
+                                    Option::Some(Type::Record(field_types)) => Some(field_types.clone()),
+                                    _ => {
+                                        if let Type::Variant(variants) = expected {
+                                            variants.get(type_name.as_str()).and_then(|payload| {
+                                                if let Type::Record(field_types) = payload {
+                                                    Some(field_types.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                },
+                            },
+                        },
+                    }
+                });
+
                 let record_expected = match expected {
                     Type::CapabilityRestricted { base, .. } => base.as_ref(),
                     ty => ty,
                 };
-                let supplied = match record_expected {
-                    Type::Named { args, .. } | Type::Generic { args, .. } if !args.is_empty() => Some(args.as_slice()),
+                let applied_expected = self.unifier.apply(record_expected);
+                let expanded_expected = self
+                    .expand_type_alias(&applied_expected)
+                    .unwrap_or_else(|| applied_expected.clone());
+                let expected_matches_owner = match &expanded_expected {
+                    Type::Named { path, .. } => {
+                        let exp_owner = self.path_to_string(path);
+                        exp_owner == parameter_owner
+                            || exp_owner.as_str().rsplit('.').next()
+                                == parameter_owner.as_str().rsplit('.').next()
+                    }
+                    Type::Generic { name, .. } => {
+                        name == &parameter_owner
+                            || name.as_str().rsplit('.').next()
+                                == parameter_owner.as_str().rsplit('.').next()
+                    }
+                    _ => false,
+                };
+                let supplied = match &expanded_expected {
+                    Type::Named { args, .. } | Type::Generic { args, .. }
+                        if !args.is_empty() && expected_matches_owner =>
+                    {
+                        Some(args.as_slice())
+                    }
                     _ => None,
                 };
                 let Some(field_types) = stored_fields else { return self.synth_and_check(expr, expected); };
                 let (expected_fields, type_args) = self.instantiate_nominal_record_fields(
                     parameter_owner.as_str(), &field_types, supplied, expr.span,
                 )?;
-                let expected_fields = expected_fields.into_iter().map(|(name, ty)|
+                let expected_fields: indexmap::IndexMap<Text, Type> = expected_fields.into_iter().map(|(name, ty)|
                     (name, self.substitute_placeholders(&ty))).collect();
 
                 if !self.check_dependent_record_fields(&declaration_ty, &expected_fields, fields, base.as_deref(), expr.span)? {
@@ -2217,8 +2251,8 @@ impl TypeChecker {
                 // escaping under its own name.
                 let resolved_path = match (&self_resolved_path, &declaration_ty) {
                     (Some(resolved), _) => resolved.clone(),
-                    (None, Type::Named { path: selected, .. }) if path.segments.len() == 1 => selected.clone(),
-                    (None, Type::Generic { name, .. }) if path.segments.len() == 1 => Self::text_to_path(name),
+                    (None, Type::Named { path: selected, .. }) => selected.clone(),
+                    (None, Type::Generic { name, .. }) => Self::text_to_path(name),
                     _ => path.clone(),
                 };
                 // VARIANT-RECORD literal under CHECK (T0701 retry leg):
@@ -2279,6 +2313,22 @@ impl TypeChecker {
                 } else {
                     Type::Named { path: resolved_path, args: type_args }
                 };
+                self.check_value_conversion_obligations(&actual_struct_ty, record_expected, expr.span)?;
+                let final_expected = self.unifier.apply(record_expected);
+                if let Type::Record(structural_fields) = &final_expected {
+                    for (field_name, expected_ty) in structural_fields {
+                        let Some(actual_field_ty) = expected_fields.get(field_name) else {
+                            return Err(TypeError::Mismatch {
+                                expected: final_expected.to_string().into(),
+                                actual: actual_struct_ty.to_string().into(),
+                                span: expr.span,
+                            });
+                        };
+                        let resolved_actual = self.unifier.apply(actual_field_ty);
+                        let resolved_expected = self.unifier.apply(expected_ty);
+                        self.unifier.unify(&resolved_actual, &resolved_expected, expr.span)?;
+                    }
+                }
                 self.unifier.unify(&actual_struct_ty, record_expected, expr.span)?;
 
                 Ok(InferResult::new(expected.clone()))
@@ -10572,18 +10622,41 @@ impl TypeChecker {
         let expected_fields = expected_fields.into_iter().map(|(name, ty)|
             (name, self.substitute_placeholders(&ty))).collect();
 
+        let resolved_path = match &record_ty {
+            Type::Named { path, .. } => path.clone(),
+            Type::Generic { name, .. } => Self::text_to_path(name),
+            _ => path.clone(),
+        };
+        let target_ty = if !type_param_vars.is_empty() {
+            Type::Named {
+                path: resolved_path.clone(),
+                args: type_param_vars.clone(),
+            }
+        } else {
+            record_ty.clone()
+        };
+
         if !self.check_dependent_record_fields(&record_ty, &expected_fields, fields, base.as_deref(), expr.span)? {
-            // Step 3: Handle base record spread (...base syntax)
+            // Step 3: Handle base record spread (..base syntax)
             let mut provided_fields = indexmap::IndexMap::new();
 
             if let Some(base_expr) = base {
-                // Type check base expression
-                let base_result = self.synth_expr(base_expr)?;
-
-                // Base must be a record type (or a named type that resolves to a record)
-                // Try to extract record fields from the base type
-                let base_fields = self.extract_record_fields(&base_result.ty)?;
+                // Check `base_expr` against the constructed nominal record type so
+                // cross-type spreads (`A { ..b }`) and mismatched generic spreads
+                // (`Pair { x: "wrong", ..p }`) are rejected instead of copying
+                // unchecked field types.
+                let base_result = self.check_expr(base_expr, &target_ty)?;
+                let resolved_base_ty = self.unifier.apply(&base_result.ty);
+                let base_fields = self
+                    .resolve_to_record_type(&resolved_base_ty)
+                    .map(Ok)
+                    .unwrap_or_else(|| self.extract_record_fields(&resolved_base_ty))?;
                 for (name, ty) in base_fields.iter() {
+                    if let Some(expected_ty) = expected_fields.get(name) {
+                        let resolved_inherited = self.unifier.apply(ty);
+                        let resolved_expected = self.unifier.apply(expected_ty);
+                        self.unifier.unify(&resolved_inherited, &resolved_expected, base_expr.span)?;
+                    }
                     provided_fields.insert(name.clone(), ty.clone());
                 }
             }
@@ -10635,11 +10708,6 @@ impl TypeChecker {
             let resolved_args = self.finish_record_arguments(&type_name, type_param_vars, expr.span)?;
             // Keep the owner selected during lookup. Reconstructing the
             // caller's alias spelling would give this instance a new name.
-            let resolved_path = match &record_ty {
-                Type::Named { path, .. } => path.clone(),
-                Type::Generic { name, .. } => Self::text_to_path(name),
-                _ => path.clone(),
-            };
             Type::Named {
                 path: resolved_path,
                 args: resolved_args,

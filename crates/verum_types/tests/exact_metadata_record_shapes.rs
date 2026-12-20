@@ -396,7 +396,7 @@ fn generic_field_and_constructor_types_remain_checked() {
             ] {
                 let (_, errors) = check(body, input, reverse, true, false);
                 assert!(
-                    errors.iter().any(|error| error.contains("Mismatch")),
+                    errors.iter().any(|error| error.contains("Mismatch") || error.contains("Type mismatch")),
                     "{input:?},reverse={reverse},body={body}: {errors:?}"
                 );
             }
