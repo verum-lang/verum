@@ -61,6 +61,7 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from check_meta_function_names import (  # noqa: E402
     codegen_builtin_roster,
+    cubical_type_markers,
     inference_roster,
     parser_roster,
     scan,
@@ -242,7 +243,7 @@ def self_test() -> int:
         (d / "b.vr").write_text("fn f() { let x = @type_name(Int); }\n")
         # (c) a declaration attribute at column 0 -> NOT reported
         (d / "c.vr").write_text("@derive(Debug)\npublic type T is { a: Int };\n")
-        got = scan(d, accepted)
+        got = scan(d, accepted, cubical_type_markers())
         if "nonesuch_meta" not in got:
             print("self-test: an unaccepted meta-call was NOT reported")
             bad += 1
@@ -321,7 +322,7 @@ def main() -> int:
                   "missing or the pattern stopped matching. A census of "
                   "nothing is not a clean census.")
             return 1
-        found = scan(tmp, accepted)
+        found = scan(tmp, accepted, cubical_type_markers())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
