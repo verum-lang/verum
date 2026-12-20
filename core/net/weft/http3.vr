@@ -132,7 +132,7 @@ implement WeftQuicConfig {
 // Http3WeftServer<H>
 // =============================================================================
 
-public type Http3WeftServer<H> is {
+public type affine Http3WeftServer<H> is {
     inner: Http3Server,
     app: Shared<H>,
     config: WeftQuicConfig,

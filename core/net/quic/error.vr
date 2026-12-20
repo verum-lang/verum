@@ -66,9 +66,9 @@ implement ApplicationErrorCode {
 public type QuicError is
     | ConnectionRefused(Text)
     | HandshakeFailed(Text)
-    | TransportError { code: TransportErrorCode, frame_type: UInt64, reason: Text }
-    | ApplicationError { code: ApplicationErrorCode, reason: Text }
-    | StreamReset { stream_id: UInt64, code: ApplicationErrorCode }
+    | TransportError { public code: TransportErrorCode, public frame_type: UInt64, public reason: Text }
+    | ApplicationError { public code: ApplicationErrorCode, public reason: Text }
+    | StreamReset { public stream_id: UInt64, public code: ApplicationErrorCode }
     | IdleTimeout
     | StatelessReset
     | VersionMismatch

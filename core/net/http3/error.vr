@@ -44,8 +44,8 @@ implement Http3ErrorCode {
 }
 
 public type Http3Error is
-    | ConnectionError { code: Http3ErrorCode, reason: Text }
-    | StreamError { stream_id: UInt64, code: Http3ErrorCode, reason: Text }
+    | ConnectionError { public code: Http3ErrorCode, public reason: Text }
+    | StreamError { public stream_id: UInt64, public code: Http3ErrorCode, public reason: Text }
     | FrameError(Text)
     | QpackError(Text)
     | ResponseWriter(H3Error)

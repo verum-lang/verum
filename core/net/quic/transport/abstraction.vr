@@ -210,6 +210,17 @@ implement RealUdpTransport {
             },
         }
     }
+
+    /// Open a client UDP socket whose address family matches `peer` (IPv4 -> 0.0.0.0:0, IPv6 -> [::]:0).
+    pub async fn connect_ephemeral_for(peer: &SocketAddr) -> Result<RealUdpTransport, TransportError> {
+        if peer.is_ipv4() {
+            let v4 = SocketAddr.new_v4(Ipv4Addr.unspecified(), 0);
+            RealUdpTransport.bind(&v4).await
+        } else {
+            let v6 = SocketAddr.new_v6(Ipv6Addr.unspecified(), 0);
+            RealUdpTransport.bind(&v6).await
+        }
+    }
 }
 
 implement UdpTransport for RealUdpTransport {
@@ -252,18 +263,38 @@ implement UdpTransport for RealUdpTransport {
 }
 
 /// Keep one extra byte so a truncated datagram never appears to be complete.
+/// Stage through a packed `[Byte; N]` array (FFI-BYTE-BUFFER-STRIDE-1) so
+/// `recvfrom` never receives a NaN-boxed `List<Byte>` backing slice.
 pub(in core.net.quic.transport) fn poll_receive_datagram(socket: &UdpSocket, limit: Int, cx: &mut Context)
     -> Poll<Result<InboundDatagram, TransportError>>
 {
-    let mut data: List<Byte> = [];
-    data.resize(limit + 1, 0_u8);
-    let polled = socket.poll_recv_from(cx, data.as_mut_slice());
+    let want = limit + 1;
+    if want <= 2048 {
+        let mut raw: [Byte; 2048] = [0_u8; 2048];
+        let polled = socket.poll_recv_from(cx, &mut raw[..want]);
+        return match polled {
+            Poll.Pending => Poll.Pending,
+            Poll.Ready(Result.Err(_)) => Poll.Ready(Result.Err(TransportError.IoFailed("recv_from"))),
+            Poll.Ready(Result.Ok((n, peer))) => {
+                if n > limit { return Poll.Ready(Result.Err(TransportError.TooLarge(n))); }
+                let mut data: List<Byte> = List.with_capacity(n);
+                let mut i = 0;
+                while i < n { data.push(raw[i]); i = i + 1; }
+                Poll.Ready(Result.Ok(InboundDatagram { data: data, peer_addr: peer, ecn: EcnCodepoint.NotEct }))
+            }
+        };
+    }
+    let capped = if want < 65536 { want } else { 65536 };
+    let mut raw: [Byte; 65536] = [0_u8; 65536];
+    let polled = socket.poll_recv_from(cx, &mut raw[..capped]);
     match polled {
         Poll.Pending => Poll.Pending,
         Poll.Ready(Result.Err(_)) => Poll.Ready(Result.Err(TransportError.IoFailed("recv_from"))),
         Poll.Ready(Result.Ok((n, peer))) => {
             if n > limit { return Poll.Ready(Result.Err(TransportError.TooLarge(n))); }
-            data.truncate(n);
+            let mut data: List<Byte> = List.with_capacity(n);
+            let mut i = 0;
+            while i < n { data.push(raw[i]); i = i + 1; }
             Poll.Ready(Result.Ok(InboundDatagram { data: data, peer_addr: peer, ecn: EcnCodepoint.NotEct }))
         }
     }
@@ -272,21 +303,48 @@ pub(in core.net.quic.transport) fn poll_receive_datagram(socket: &UdpSocket, lim
 pub(in core.net.quic.transport) async fn receive_datagram(socket: &UdpSocket, limit: Int)
     -> Result<InboundDatagram, TransportError>
 {
-    let mut data: List<Byte> = [];
-    data.resize(limit + 1, 0_u8);
-    let (n, peer) = socket.recv_from_async(data.as_mut_slice()).await
+    let want = limit + 1;
+    if want <= 2048 {
+        let mut raw: [Byte; 2048] = [0_u8; 2048];
+        let (n, peer) = socket.recv_from_async(&mut raw[..want]).await
+            .map_err(|_| TransportError.IoFailed("recv_from"))?;
+        if n > limit { return Result.Err(TransportError.TooLarge(n)); }
+        let mut data: List<Byte> = List.with_capacity(n);
+        let mut i = 0;
+        while i < n { data.push(raw[i]); i = i + 1; }
+        return Result.Ok(InboundDatagram { data: data, peer_addr: peer, ecn: EcnCodepoint.NotEct });
+    }
+    let capped = if want < 65536 { want } else { 65536 };
+    let mut raw: [Byte; 65536] = [0_u8; 65536];
+    let (n, peer) = socket.recv_from_async(&mut raw[..capped]).await
         .map_err(|_| TransportError.IoFailed("recv_from"))?;
     if n > limit { return Result.Err(TransportError.TooLarge(n)); }
-    data.truncate(n);
+    let mut data: List<Byte> = List.with_capacity(n);
+    let mut i = 0;
+    while i < n { data.push(raw[i]); i = i + 1; }
     Result.Ok(InboundDatagram { data: data, peer_addr: peer, ecn: EcnCodepoint.NotEct })
 }
 
 pub(in core.net.quic.transport) async fn send_datagram(socket: &UdpSocket, data: &[Byte], to: &SocketAddr)
     -> Result<(), TransportError>
 {
-    let sent = socket.send_to_async(data, *to).await
-        .map_err(|_| TransportError.IoFailed("send_to"))?;
-    if sent != data.len() { return Result.Err(TransportError.IoFailed("short UDP send")); }
+    let n = data.len();
+    let sent = if n <= 2048 {
+        let mut raw: [Byte; 2048] = [0_u8; 2048];
+        let mut i = 0;
+        while i < n { raw[i] = data[i]; i = i + 1; }
+        socket.send_to_async(&raw[..n], *to).await
+            .map_err(|_| TransportError.IoFailed("send_to"))?
+    } else if n <= 65536 {
+        let mut raw: [Byte; 65536] = [0_u8; 65536];
+        let mut i = 0;
+        while i < n { raw[i] = data[i]; i = i + 1; }
+        socket.send_to_async(&raw[..n], *to).await
+            .map_err(|_| TransportError.IoFailed("send_to"))?
+    } else {
+        return Result.Err(TransportError.TooLarge(n));
+    };
+    if sent != n { return Result.Err(TransportError.IoFailed("short UDP send")); }
     Result.Ok(())
 }
 

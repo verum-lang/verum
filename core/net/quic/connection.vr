@@ -1,9 +1,8 @@
 // =============================================================================
-// net/quic/connection.vr — QUIC QuicConnection + QuicListener
+// net/quic/connection.vr — Pure-Verum QUIC QuicConnection + QuicListener
 // =============================================================================
-// Handle types over the runtime-level quiche (or equivalent) bindings.
-// Actual packet processing — endpoint + send/recv — is driven by the
-// verum.quic.* intrinsic family which invokes the C implementation.
+// Drives real RFC 9000/9001/9002 QUIC connections over UDP via the pure-Verum
+// ConnectionPump + TLS 1.3 handshake engine in `core.net.quic.runtime`.
 // =============================================================================
 
 @arch_module(
@@ -16,21 +15,19 @@ module core.net.quic.connection;
 mount core.net.addr.{SocketAddr};
 mount core.net.quic.error.{QuicError, ApplicationErrorCode};
 mount core.net.quic.stream.{QuicStream, StreamDirection};
-mount core.sys.common.{FileDesc};
-
-// =============================================================================
-// Opaque handle (runtime-owned)
-// =============================================================================
-
-type ConnectionHandle is UInt64;
-type ListenerHandle is UInt64;
+mount core.net.quic.runtime.{
+    QuicBackend, QuicRawEvent,
+    connect_client, bind_listener, accept_listener, try_accept_listener,
+    drive_listener_once, close_listener,
+};
 
 // =============================================================================
 // QuicConnection — one QUIC session
 // =============================================================================
 
 public type QuicConnection is {
-    handle: ConnectionHandle,
+    backend: QuicBackend,
+    conn_id: UInt64,
     peer: SocketAddr,
     local: SocketAddr,
 }
@@ -43,13 +40,39 @@ public type ConnectionEvent is
     | PeerClosed { code: ApplicationErrorCode, reason: Text }
     | Closed;
 
+fn raw_event_to_connection_event(
+    backend: &QuicBackend,
+    conn_id: UInt64,
+    ev: QuicRawEvent,
+) -> ConnectionEvent {
+    match ev {
+        QuicRawEvent.RawIncomingStream { stream_id, is_bidi } => {
+            let dir: StreamDirection = if is_bidi { StreamDirection.Bidirectional } else { StreamDirection.Unidirectional };
+            ConnectionEvent.IncomingStream(QuicStream.from_backend(backend.clone(), conn_id, stream_id, dir))
+        },
+        QuicRawEvent.RawDatagramReceived(data) => ConnectionEvent.DatagramReceived(data),
+        QuicRawEvent.RawHandshakeCompleted => ConnectionEvent.HandshakeCompleted,
+        QuicRawEvent.RawPeerClosed { code, reason } => ConnectionEvent.PeerClosed {
+            code: ApplicationErrorCode.new(code),
+            reason: reason,
+        },
+        QuicRawEvent.RawClosed => ConnectionEvent.Closed,
+    }
+}
+
 implement QuicConnection {
     /// Initiate a client-side connection. Performs handshake before returning.
     pub async fn connect(
         peer: &SocketAddr,
         config: core.net.quic.QuicConfig,
     ) -> Result<QuicConnection, QuicError> {
-        @intrinsic("verum.quic.connect", peer, &config).await
+        let (backend, local) = connect_client(peer, config).await?;
+        Result.Ok(QuicConnection {
+            backend: backend,
+            conn_id: 0_u64,
+            peer: *peer,
+            local: local,
+        })
     }
 
     public fn peer_addr(&self) -> &SocketAddr { &self.peer }
@@ -57,40 +80,45 @@ implement QuicConnection {
 
     /// Open a new outgoing bidirectional stream (§2.1).
     pub async fn open_bidi_stream(&self) -> Result<QuicStream, QuicError> {
-        @intrinsic("verum.quic.open_bidi_stream", self.handle).await
+        let sid = self.backend.open_bidi_stream().await?;
+        Result.Ok(QuicStream.from_backend(self.backend.clone(), self.conn_id, sid, StreamDirection.Bidirectional))
     }
 
     /// Open a new outgoing unidirectional stream (§2.1).
     pub async fn open_uni_stream(&self) -> Result<QuicStream, QuicError> {
-        @intrinsic("verum.quic.open_uni_stream", self.handle).await
+        let sid = self.backend.open_uni_stream().await?;
+        Result.Ok(QuicStream.from_backend(self.backend.clone(), self.conn_id, sid, StreamDirection.Unidirectional))
     }
 
     /// Receive the next connection-level event.
     pub async fn next_event(&self) -> Result<ConnectionEvent, QuicError> {
-        @intrinsic("verum.quic.next_event", self.handle).await
+        let raw = self.backend.next_event().await?;
+        Result.Ok(raw_event_to_connection_event(&self.backend, self.conn_id, raw))
+    }
+
+    /// Non-blocking event poll for HTTP/3 multiplexing.
+    pub(in core.net) fn try_next_event(&self) -> Result<Maybe<ConnectionEvent>, QuicError> {
+        match self.backend.try_next_event()? {
+            Maybe.Some(raw) => Result.Ok(Maybe.Some(raw_event_to_connection_event(&self.backend, self.conn_id, raw))),
+            Maybe.None => Result.Ok(Maybe.None),
+        }
     }
 
     /// Send an unreliable datagram (RFC 9221). Fails if datagrams
     /// were not negotiated during the handshake.
     pub async fn send_datagram(&self, data: &[Byte]) -> Result<(), QuicError> {
-        @intrinsic("verum.quic.send_datagram", self.handle, data).await
+        self.backend.send_datagram(data).await
     }
 
     /// Close the connection with an application-level error code.
     pub async fn close(&self, code: ApplicationErrorCode, reason: &Text) -> Result<(), QuicError> {
-        @intrinsic("verum.quic.close", self.handle, &code, reason).await
+        self.backend.close(code.value(), reason.as_bytes()).await
     }
 
     /// Whether the handshake has fully completed. 0-RTT streams may
     /// already be usable earlier if early_data was negotiated.
     public fn is_established(&self) -> Bool {
-        @intrinsic("verum.quic.is_established", self.handle)
-    }
-}
-
-implement Drop for QuicConnection {
-    fn drop(&mut self) {
-        let _ = @intrinsic("verum.quic.drop", self.handle);
+        self.backend.is_established()
     }
 }
 
@@ -98,8 +126,8 @@ implement Drop for QuicConnection {
 // QuicListener — server-side accept loop
 // =============================================================================
 
-public type QuicListener is {
-    handle: ListenerHandle,
+public type affine QuicListener is {
+    listener_id: UInt64,
     local: SocketAddr,
 }
 
@@ -109,18 +137,50 @@ implement QuicListener {
         local: &SocketAddr,
         config: core.net.quic.QuicConfig,
     ) -> Result<QuicListener, QuicError> {
-        @intrinsic("verum.quic.listen", local, &config).await
+        let (listener_id, bound) = bind_listener(local, config).await?;
+        Result.Ok(QuicListener {
+            listener_id: listener_id,
+            local: bound,
+        })
     }
 
     public fn local_addr(&self) -> &SocketAddr { &self.local }
 
     pub async fn accept(&self) -> Result<(QuicConnection, SocketAddr), QuicError> {
-        @intrinsic("verum.quic.accept", self.handle).await
+        let (conn_id, peer) = accept_listener(self.listener_id).await?;
+        let conn = QuicConnection {
+            backend: QuicBackend.QuicServerBackend { listener_id: self.listener_id, conn_id: conn_id },
+            conn_id: conn_id,
+            peer: peer,
+            local: self.local,
+        };
+        Result.Ok((conn, peer))
+    }
+
+    /// Non-blocking accept probe for HTTP/3 server multiplexing.
+    pub(in core.net) fn try_accept(&self) -> Maybe<(QuicConnection, SocketAddr)> {
+        match try_accept_listener(self.listener_id) {
+            Maybe.Some((conn_id, peer)) => {
+                let conn = QuicConnection {
+                    backend: QuicBackend.QuicServerBackend { listener_id: self.listener_id, conn_id: conn_id },
+                    conn_id: conn_id,
+                    peer: peer,
+                    local: self.local,
+                };
+                Maybe.Some((conn, peer))
+            },
+            Maybe.None => Maybe.None,
+        }
+    }
+
+    /// Drive one UDP receive / timer tick on the shared listener socket.
+    pub(in core.net) async fn poll_once(&self) -> Result<(), QuicError> {
+        drive_listener_once(self.listener_id, 25).await
     }
 }
 
 implement Drop for QuicListener {
     fn drop(&mut self) {
-        let _ = @intrinsic("verum.quic.listener_drop", self.handle);
+        close_listener(self.listener_id);
     }
 }

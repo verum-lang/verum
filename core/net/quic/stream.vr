@@ -1,8 +1,8 @@
 // =============================================================================
 // net/quic/stream.vr — QUIC streams (RFC 9000 §2, §3)
 // =============================================================================
-// Bidirectional and unidirectional byte streams. Each stream has
-// independent flow control windows for both directions.
+// Bidirectional and unidirectional byte streams backed by the pure-Verum
+// QUIC runtime (core.net.quic.runtime).
 // =============================================================================
 
 @arch_module(
@@ -13,28 +13,41 @@
 module core.net.quic.stream;
 
 mount core.net.quic.error.{QuicError, ApplicationErrorCode};
-
-type StreamHandle is UInt64;
+mount core.net.quic.runtime.{QuicBackend};
 
 public type StreamDirection is
     | Bidirectional
     | Unidirectional;
 
 public type QuicStream is {
-    handle: StreamHandle,
+    backend: QuicBackend,
     connection_id: UInt64,
     stream_id: UInt64,
     direction: StreamDirection,
 }
 
 implement QuicStream {
+    pub(in core.net.quic) fn from_backend(
+        backend: QuicBackend,
+        connection_id: UInt64,
+        stream_id: UInt64,
+        direction: StreamDirection,
+    ) -> QuicStream {
+        QuicStream {
+            backend: backend,
+            connection_id: connection_id,
+            stream_id: stream_id,
+            direction: direction,
+        }
+    }
+
     public fn stream_id(&self) -> UInt64 { self.stream_id }
     public fn direction(&self) -> StreamDirection { self.direction }
 
     /// Write payload; returns bytes accepted (may be less than
     /// `buf.len()` under flow-control pressure).
     pub async fn write(&self, buf: &[Byte]) -> Result<Int, QuicError> {
-        @intrinsic("verum.quic.stream_write", self.handle, buf).await
+        self.backend.write_stream(self.stream_id, buf).await
     }
 
     /// Write-all: loops until all bytes are accepted or an error.
@@ -42,6 +55,9 @@ implement QuicStream {
         let mut written = 0;
         while written < buf.len() {
             let n = self.write(&buf[written..]).await?;
+            if n == 0 {
+                return Result.Err(QuicError.Closed);
+            }
             written = written + n;
         }
         Result.Ok(())
@@ -49,27 +65,28 @@ implement QuicStream {
 
     /// Read up to `buf.len()` bytes; returns 0 on FIN.
     pub async fn read(&self, buf: &mut [Byte]) -> Result<Int, QuicError> {
-        @intrinsic("verum.quic.stream_read", self.handle, buf).await
+        self.backend.read_stream(self.stream_id, buf).await
+    }
+
+    /// Non-blocking stream read probe for HTTP/3 multiplexing.
+    /// Returns `Maybe.Some(0)` on FIN, `Maybe.Some(n)` on buffered bytes,
+    /// `Maybe.None` when waiting for network progress.
+    pub(in core.net) fn try_read(&self, buf: &mut [Byte]) -> Result<Maybe<Int>, QuicError> {
+        self.backend.try_read_stream_nonblocking(self.stream_id, buf)
     }
 
     /// Send-side FIN — no further writes permitted.
     pub async fn finish(&self) -> Result<(), QuicError> {
-        @intrinsic("verum.quic.stream_finish", self.handle).await
+        self.backend.finish_stream(self.stream_id).await
     }
 
     /// Abort the send side (RESET_STREAM, §19.4).
     pub async fn reset(&self, code: ApplicationErrorCode) -> Result<(), QuicError> {
-        @intrinsic("verum.quic.stream_reset", self.handle, &code).await
+        self.backend.reset_stream(self.stream_id, code.value()).await
     }
 
     /// Abort the receive side (STOP_SENDING, §19.5).
     pub async fn stop_sending(&self, code: ApplicationErrorCode) -> Result<(), QuicError> {
-        @intrinsic("verum.quic.stream_stop_sending", self.handle, &code).await
-    }
-}
-
-implement Drop for QuicStream {
-    fn drop(&mut self) {
-        let _ = @intrinsic("verum.quic.stream_drop", self.handle);
+        self.backend.stop_sending_stream(self.stream_id, code.value()).await
     }
 }

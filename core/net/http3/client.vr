@@ -1,9 +1,9 @@
 // =============================================================================
-// net/http3/client.vr — High-level HTTP/3 client (RFC 9114)
+// net/http3/client.vr — Pure-Verum HTTP/3 client (RFC 9114 + QPACK RFC 9204)
 // =============================================================================
 // Wraps a QUIC QuicConnection with the HTTP/3 framing layer: opens the
 // control + QPACK streams during the initial handshake, then serves
-// a request/response API.
+// a request/response API using `core.net.h3`.
 // =============================================================================
 
 @arch_module(
@@ -13,31 +13,245 @@
 )
 module core.net.http3.client;
 
+mount core.base.memory.{Shared};
+mount core.collections.list.{List};
+mount core.sync.mutex.{Mutex, MutexGuard};
 mount core.net.addr.{SocketAddr};
 mount core.net.http.{Method, StatusCode, Version};
 mount core.net.http2.hpack.{HeaderField};
-mount core.net.quic.{QuicConnection, QuicConfig};
-mount core.net.quic.error.{QuicError};
-mount core.net.http3.error.{Http3Error};
+mount core.net.quic.{QuicConnection, QuicConfig, QuicStream, ConnectionEvent, StreamDirection};
+mount core.net.quic.error.{QuicError, ApplicationErrorCode};
+mount core.net.http3.error.{Http3Error, Http3ErrorCode};
+mount core.net.h3.connection.{H3Connection};
+mount core.net.h3.settings.{H3Settings};
+mount core.net.h3.error.{H3Error};
+mount core.net.h3.frame.{H3Frame, UniStreamType, encode_stream_type, encode_frame};
+mount core.net.h3.qpack.{QpackHeaderField, encode_field_section};
+
+type Http3ClientInner is {
+    h3: H3Connection,
+    ctrl_stream: QuicStream,
+    qpack_enc_stream: QuicStream,
+    qpack_dec_stream: QuicStream,
+    peer_uni_streams: List<QuicStream>,
+    closed: Bool,
+};
 
 public type Http3Client is {
     connection: QuicConnection,
-    handle: UInt64,
+    authority: Text,
+    state: Shared<Mutex<Http3ClientInner>>,
 }
 
 public type Http3Response is {
-    status: StatusCode,
-    headers: List<HeaderField>,
-    body: List<Byte>,
-    trailers: List<HeaderField>,
+    public status: StatusCode,
+    public headers: List<HeaderField>,
+    public body: List<Byte>,
+    public trailers: List<HeaderField>,
+}
+
+fn lock_h3<T>(m: &Shared<Mutex<T>>) -> MutexGuard<T> {
+    match m.get().lock() {
+        Result.Ok(g) => g,
+        Result.Err(p) => p.into_inner(),
+    }
+}
+
+fn map_quic_err(err: QuicError) -> Http3Error {
+    match err {
+        QuicError.Closed => Http3Error.Closed,
+        QuicError.StreamReset { stream_id, code } => Http3Error.StreamError {
+            stream_id: stream_id,
+            code: Http3ErrorCode.new(code.value()),
+            reason: "stream reset".to_text(),
+        },
+        other => Http3Error.ConnectionError {
+            code: Http3ErrorCode.new(Http3ErrorCode.H3_INTERNAL_ERROR),
+            reason: f"{other}",
+        },
+    }
+}
+
+fn map_h3_err(err: H3Error) -> Http3Error {
+    Http3Error.ResponseWriter(err)
+}
+
+fn lowercase_ascii(s: &Text) -> Text {
+    let bytes = s.as_bytes();
+    let mut out: List<Byte> = List.with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= ('A' as Byte) && b <= ('Z' as Byte) {
+            out.push(((b as Int) + 32) as Byte);
+        } else {
+            out.push(b);
+        }
+        i = i + 1;
+    }
+    Text.from_utf8_lossy(out.as_slice())
+}
+
+fn qpack_to_header_fields(fields: &List<QpackHeaderField>) -> List<HeaderField> {
+    let mut out: List<HeaderField> = List.with_capacity(fields.len());
+    let mut i = 0;
+    while i < fields.len() {
+        out.push(HeaderField.new(fields[i].name.clone(), fields[i].value.clone()));
+        i = i + 1;
+    }
+    out
+}
+
+implement Http3ClientInner {
+    fn drain_peer_uni_locked(&mut self, conn: &QuicConnection) -> Result<(), Http3Error> {
+        loop {
+            match conn.try_next_event() {
+                Result.Ok(Maybe.Some(ConnectionEvent.IncomingStream(stream))) => {
+                    if stream.direction() is StreamDirection.Unidirectional {
+                        self.peer_uni_streams.push(stream);
+                    }
+                },
+                Result.Ok(Maybe.Some(ConnectionEvent.PeerClosed { .. }))
+                | Result.Ok(Maybe.Some(ConnectionEvent.Closed)) => {
+                    self.closed = true;
+                    break;
+                },
+                Result.Ok(Maybe.Some(_)) => {},
+                Result.Ok(Maybe.None) => break,
+                Result.Err(_) => break,
+            }
+        }
+        let mut buf: [Byte; 4096] = [0_u8; 4096];
+        let mut i = 0;
+        while i < self.peer_uni_streams.len() {
+            let sid = self.peer_uni_streams[i].stream_id();
+            loop {
+                match self.peer_uni_streams[i].try_read(&mut buf[..]) {
+                    Result.Ok(Maybe.Some(0)) => {
+                        let _ = self.peer_uni_streams.remove(i);
+                        break;
+                    },
+                    Result.Ok(Maybe.Some(n)) => {
+                        match self.h3.on_uni_stream(sid, &buf[..n]) {
+                            Result.Ok(()) => {},
+                            Result.Err(e) => return Result.Err(map_h3_err(e)),
+                        }
+                    },
+                    Result.Ok(Maybe.None) => {
+                        i = i + 1;
+                        break;
+                    },
+                    Result.Err(_) => {
+                        i = i + 1;
+                        break;
+                    },
+                }
+            }
+        }
+        Result.Ok(())
+    }
+
+    fn feed_and_take_response(&mut self, sid: UInt64, data: &[Byte], fin: Bool) -> Result<Maybe<Http3Response>, Http3Error> {
+        match self.h3.on_bidi_stream(sid, data, fin) {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(map_h3_err(e)),
+        }
+        if fin {
+            match self.h3.take_response(sid) {
+                Maybe.Some(resp) => Result.Ok(Maybe.Some(Http3Response {
+                    status: StatusCode.new(resp.status as Int),
+                    headers: qpack_to_header_fields(&resp.headers),
+                    body: resp.body,
+                    trailers: qpack_to_header_fields(&resp.trailers),
+                })),
+                Maybe.None => Result.Ok(Maybe.None),
+            }
+        } else {
+            Result.Ok(Maybe.None)
+        }
+    }
 }
 
 implement Http3Client {
     /// Establish a QUIC connection + HTTP/3 handshake to `peer`.
-    pub async fn connect(peer: &SocketAddr, config: QuicConfig)
+    pub async fn connect(peer: &SocketAddr, mut config: QuicConfig)
         -> Result<Http3Client, Http3Error>
     {
-        @intrinsic("verum.h3.client_connect", peer, &config).await
+        if config.alpn.is_empty() {
+            config.alpn.push("h3".to_text());
+        }
+        let authority: Text = match &config.server_name {
+            Maybe.Some(name) if !name.is_empty() => {
+                if peer.port() == 443 {
+                    name.clone()
+                } else {
+                    f"{name}:{peer.port()}"
+                }
+            },
+            _ => f"{peer}",
+        };
+
+        let conn = match QuicConnection.connect(peer, config).await {
+            Result.Ok(c) => c,
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        };
+
+        // Open RFC 9114 §6.2 unidirectional streams: control + QPACK encoder + QPACK decoder.
+        let ctrl_stream = match conn.open_uni_stream().await {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        };
+        let qpack_enc_stream = match conn.open_uni_stream().await {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        };
+        let qpack_dec_stream = match conn.open_uni_stream().await {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        };
+
+        let settings = H3Settings.defaults();
+        let mut ctrl_wire: List<Byte> = [];
+        let ctrl_ty = UniStreamType.ControlStream;
+        encode_stream_type(&ctrl_ty, &mut ctrl_wire);
+        let settings_frame = H3Frame.SettingsFrame(settings.to_entries());
+        encode_frame(&settings_frame, &mut ctrl_wire);
+        match ctrl_stream.write_all(ctrl_wire.as_slice()).await {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        }
+
+        let mut enc_wire: List<Byte> = [];
+        let enc_ty = UniStreamType.QpackEncoderStream;
+        encode_stream_type(&enc_ty, &mut enc_wire);
+        match qpack_enc_stream.write_all(enc_wire.as_slice()).await {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        }
+
+        let mut dec_wire: List<Byte> = [];
+        let dec_ty = UniStreamType.QpackDecoderStream;
+        encode_stream_type(&dec_ty, &mut dec_wire);
+        match qpack_dec_stream.write_all(dec_wire.as_slice()).await {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        }
+
+        let mut h3 = H3Connection.new_client(settings);
+        let _ = h3.drain_outbound();
+
+        Result.Ok(Http3Client {
+            connection: conn,
+            authority: authority,
+            state: Shared.new(Mutex.new(Http3ClientInner {
+                h3: h3,
+                ctrl_stream: ctrl_stream,
+                qpack_enc_stream: qpack_enc_stream,
+                qpack_dec_stream: qpack_dec_stream,
+                peer_uni_streams: [],
+                closed: false,
+            })),
+        })
     }
 
     /// Issue a single request and await the full response (headers + body).
@@ -48,11 +262,112 @@ implement Http3Client {
         headers: &List<HeaderField>,
         body: &[Byte],
     ) -> Result<Http3Response, Http3Error> {
-        @intrinsic("verum.h3.client_request",
-            self.handle, method, path, headers, body).await
+        let is_closed = {
+            let g = lock_h3(&self.state);
+            g.closed
+        };
+        if is_closed {
+            return Result.Err(Http3Error.Closed);
+        }
+
+        let stream = match self.connection.open_bidi_stream().await {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        };
+        let sid = stream.stream_id();
+
+        // Build RFC 9114 §4.3.1 pseudo-headers + lowercased regular headers.
+        let mut eff_authority: Text = self.authority.clone();
+        let mut regular: List<QpackHeaderField> = List.with_capacity(headers.len());
+        let colon: Text = ":".to_text();
+        let mut i = 0;
+        while i < headers.len() {
+            let lname = lowercase_ascii(headers[i].name());
+            if lname == ":authority" || lname == "host" {
+                eff_authority = headers[i].value().clone();
+            } else if !lname.starts_with(&colon) {
+                regular.push(QpackHeaderField {
+                    name: lname,
+                    value: headers[i].value().clone(),
+                });
+            }
+            i = i + 1;
+        }
+
+        let mut fields: List<QpackHeaderField> = List.with_capacity(4 + regular.len());
+        fields.push(QpackHeaderField { name: ":method".to_text(), value: method.as_str() });
+        fields.push(QpackHeaderField { name: ":scheme".to_text(), value: "https".to_text() });
+        fields.push(QpackHeaderField { name: ":authority".to_text(), value: eff_authority });
+        let req_path: Text = if path.is_empty() { "/".to_text() } else { path.clone() };
+        fields.push(QpackHeaderField { name: ":path".to_text(), value: req_path });
+        i = 0;
+        while i < regular.len() {
+            fields.push(regular[i].clone());
+            i = i + 1;
+        }
+
+        let mut wire: List<Byte> = [];
+        let encoded_hdrs = encode_field_section(&fields);
+        let hdrs_frame = H3Frame.HeadersFrame(encoded_hdrs);
+        encode_frame(&hdrs_frame, &mut wire);
+
+        if body.len() > 0 {
+            let chunk_size = 16384;
+            let mut off = 0;
+            while off < body.len() {
+                let end = if off + chunk_size < body.len() { off + chunk_size } else { body.len() };
+                let data_frame = H3Frame.DataFrame(List.from_slice(&body[off..end]));
+                encode_frame(&data_frame, &mut wire);
+                off = end;
+            }
+        }
+
+        match stream.write_all(wire.as_slice()).await {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        }
+        match stream.finish().await {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(map_quic_err(e)),
+        }
+
+        let mut buf: [Byte; 8192] = [0_u8; 8192];
+        loop {
+            {
+                let mut g = lock_h3(&self.state);
+                g.drain_peer_uni_locked(&self.connection)?;
+            }
+            let n = match stream.read(&mut buf[..]).await {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(map_quic_err(e)),
+            };
+            let fin = n == 0;
+            let maybe_resp = {
+                let mut g = lock_h3(&self.state);
+                g.feed_and_take_response(sid, &buf[..n], fin)?
+            };
+            if let Maybe.Some(resp) = maybe_resp {
+                return Result.Ok(resp);
+            }
+            if fin {
+                return Result.Err(Http3Error.FrameError("stream ended without complete HTTP/3 response".to_text()));
+            }
+        }
     }
 
     pub async fn close(&self) -> Result<(), Http3Error> {
-        @intrinsic("verum.h3.client_close", self.handle).await
+        {
+            let mut g = lock_h3(&self.state);
+            if g.closed { return Result.Ok(()); }
+            g.closed = true;
+        }
+        let reason: Text = "closed".to_text();
+        match self.connection.close(
+            ApplicationErrorCode.new(Http3ErrorCode.H3_NO_ERROR),
+            &reason,
+        ).await {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(e) => Result.Err(map_quic_err(e)),
+        }
     }
 }

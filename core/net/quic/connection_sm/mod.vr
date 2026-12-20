@@ -108,10 +108,11 @@ mount core.net.quic.connection_id.{ConnectionId};
 mount core.net.quic.transport_params.{TransportParams};
 mount core.net.quic.recovery.{LossDetection, NewReno, CongestionCtrl};
 mount core.net.quic.stream_sm.{SendStream, RecvStream, ConnFlowControl};
-mount core.net.quic.stream_sm.recv.RecvState;
-mount .stream_assembler.{AssemblyBudget, assemble_stream_frames};
+mount core.net.quic.stream_sm.send.{QuicSendError};
+mount core.net.quic.stream_sm.recv.{RecvState};
+mount .stream_assembler.{AssemblyBudget, assemble_stream_frames, maybe_emit_flow_control_updates};
 public mount .aead.{QuicSpaceKeys};
-mount core.net.quic.error.{QuicError};
+mount core.net.quic.error.{QuicError, ApplicationErrorCode};
 mount core.net.quic.frame.{QuicFrame};
 mount core.net.quic.packet.{LongPacketType};
 mount core.net.quic.recovery.pn_space.{PnSpaceKind, SentPacketInfo};
@@ -168,7 +169,9 @@ public type ConnState is {
     version:       UInt32,
 
     // QuicConnectionSm IDs
+    original_dcid: ConnectionId,    // client's initial random DCID (RFC 9000 §7.3)
     dcid_peer:     ConnectionId,    // what we put in DCID on wire toward peer
+    dcid_peer_updated: Bool,        // set once client switches DCID to server SCID (§7.2)
     scid_local:    ConnectionId,    // what we advertise as our SCID
     retry_src_cid: Maybe<ConnectionId>,    // set post-Retry
 
@@ -187,6 +190,7 @@ public type ConnState is {
     flow:          ConnFlowControl,
     send_streams:  List<(UInt64, SendStream)>,
     recv_streams:  List<(UInt64, RecvStream)>,
+    announced_peer_streams: List<UInt64>,
     send_cursor:   UInt64,
 
     // Lifecycle timestamps
@@ -235,6 +239,19 @@ implement ConnState {
         Result.Ok(Maybe.Some(packet))
     }
 
+    pub(in core.net.quic) fn is_client(&self) -> Bool {
+        self.role is QuicRole.ClientEnd
+    }
+
+    /// RFC 9000 §7.2 — upon processing the server's first Initial packet,
+    /// the client switches its outbound DCID to the server's SCID.
+    pub(in core.net.quic) fn update_peer_cid_from_initial(&mut self, server_scid: ConnectionId) {
+        if self.role is QuicRole.ClientEnd && !self.dcid_peer_updated {
+            self.dcid_peer = server_scid;
+            self.dcid_peer_updated = true;
+        }
+    }
+
     pub(in core.net.quic) fn install_handshake_keys(&mut self, tx: QuicSpaceKeys, rx: QuicSpaceKeys) {
         self.keys.handshake = Maybe.Some((tx, rx));
     }
@@ -243,11 +260,45 @@ implement ConnState {
         self.keys.app = Maybe.Some((tx, rx));
     }
 
+    /// RFC 9001 §4.9.1 — drop Initial packet protection keys and recovery state.
+    pub(in core.net.quic) fn discard_initial_keys(&mut self) {
+        if self.keys.initial.is_some() {
+            self.keys.initial = Maybe.None;
+            self.loss.on_keys_discarded(PnSpaceKind.Initial);
+        }
+    }
+
+    /// RFC 9001 §4.9.2 — drop Handshake packet protection keys and recovery state.
+    pub(in core.net.quic) fn discard_handshake_keys(&mut self) {
+        if self.keys.handshake.is_some() {
+            self.keys.handshake = Maybe.None;
+            self.loss.on_keys_discarded(PnSpaceKind.Handshake);
+        }
+    }
+
+    pub(in core.net.quic) fn peer_max_datagram_size(&self) -> Maybe<UInt64> {
+        match &self.params_remote {
+            Maybe.Some(p) => p.max_datagram_size(),
+            Maybe.None => Maybe.None,
+        }
+    }
+
     pub(in core.net.quic) fn accept_client_parameters(&mut self, wire: &[Byte]) -> Result<UInt64, QuicError> {
         let params = core.net.quic.transport_params.decode(wire)
             .map_err(|_| QuicError.InvalidTransportParameter("invalid client transport parameters"))?;
         if !params.valid_client_offer(&self.dcid_peer) {
             return Result.Err(QuicError.InvalidTransportParameter("client connection ID or server-only parameter"));
+        }
+        let timeout = params.local_idle_timeout_ms();
+        self.install_peer_parameters(params)?;
+        Result.Ok(timeout)
+    }
+
+    pub(in core.net.quic) fn accept_server_parameters(&mut self, wire: &[Byte]) -> Result<UInt64, QuicError> {
+        let params = core.net.quic.transport_params.decode(wire)
+            .map_err(|_| QuicError.InvalidTransportParameter("invalid server transport parameters"))?;
+        if !params.valid_server_offer(&self.original_dcid, &self.dcid_peer, &self.retry_src_cid) {
+            return Result.Err(QuicError.InvalidTransportParameter("server connection ID mismatch in transport parameters"));
         }
         let timeout = params.local_idle_timeout_ms();
         self.install_peer_parameters(params)?;
@@ -283,34 +334,45 @@ implement ConnState {
         Result.Ok(outcome)
     }
 
-    pub(in core.net.quic) fn recovery_tick(&mut self, now: Instant) {
+    pub(in core.net.quic) fn loss_timer_fires_at(&self) -> Maybe<Instant> {
+        self.loss.timer_fires_at()
+    }
+
+    pub(in core.net.quic) fn recovery_tick(&mut self, now: Instant) -> Maybe<PnSpaceKind> {
         match self.loss.timer_fires_at() {
-            Maybe.Some(t) => if now >= t { let _ = self.loss.on_timer(now, &mut self.cc); },
-            Maybe.None => {},
+            Maybe.Some(t) => if now >= t { self.loss.on_timer(now, &mut self.cc) } else { Maybe.None },
+            Maybe.None => Maybe.None,
         }
     }
 
     pub(in core.net.quic) fn pacing_rate(&self) -> UInt64 { self.cc.pacing_rate() }
 
     pub(in core.net.quic) fn take_stream_input(&mut self) -> Maybe<StreamInput> {
+        let mut streams = replace(&mut self.recv_streams, []);
+        let mut found: Maybe<StreamInput> = Maybe.None;
         let mut i = 0;
-        while i < self.recv_streams.len() {
-            let (id, stream) = &mut self.recv_streams[i];
-            let stream_id = *id;
-            if !stream.is_finished() {
-                if stream.state() is RecvState.ResetRecvd {
-                    stream.close_read();
-                    return Maybe.Some(StreamInput.Reset(stream_id));
-                }
-                let (bytes, fin) = stream.read();
-                if fin { stream.close_read(); }
-                if fin || !bytes.is_empty() {
-                    return Maybe.Some(StreamInput.Data(stream_id, bytes, fin));
+        while i < streams.len() {
+            {
+                let (id, stream) = &mut streams[i];
+                let stream_id = *id;
+                if !stream.is_finished() {
+                    if stream.state() is RecvState.ResetRecvd {
+                        stream.close_read();
+                        found = Maybe.Some(StreamInput.Reset(stream_id));
+                    } else {
+                        let (bytes, fin) = stream.read();
+                        if fin { stream.close_read(); }
+                        if fin || !bytes.is_empty() {
+                            found = Maybe.Some(StreamInput.Data(stream_id, bytes, fin));
+                        }
+                    }
                 }
             }
+            if found.is_some() { break; }
             i += 1;
         }
-        Maybe.None
+        let _ = replace(&mut self.recv_streams, streams);
+        found
     }
 
     /// None leaves the stream unopened. A zero-byte write can still enqueue FIN.
@@ -341,10 +403,25 @@ implement ConnState {
             self.send_streams.push((sid, SendStream.new(sid, initial)));
         }
         let budget = self.flow.send_budget();
-        let (_, stream) = &mut self.send_streams[i];
-        let written = stream.write(bytes, budget).map_err(|_| QuicError.Closed)?;
-        if written == bytes.len() && fin { stream.close().map_err(|_| QuicError.Closed)?; }
-        Result.Ok(Maybe.Some(written))
+        let mut streams = replace(&mut self.send_streams, []);
+        let res = {
+            let (_, stream) = &mut streams[i];
+            match stream.write(bytes, budget) {
+                Result.Ok(written) => {
+                    if written == bytes.len() && fin {
+                        match stream.close() {
+                            Result.Ok(()) => Result.Ok(Maybe.Some(written)),
+                            Result.Err(_) => Result.Err(QuicError.Closed),
+                        }
+                    } else {
+                        Result.Ok(Maybe.Some(written))
+                    }
+                },
+                Result.Err(_) => Result.Err(QuicError.Closed),
+            }
+        };
+        let _ = replace(&mut self.send_streams, streams);
+        res
     }
 
     pub(in core.net.quic) fn take_stream_frames(&mut self) -> List<QuicFrame> {
@@ -355,17 +432,198 @@ implement ConnState {
         frames
     }
 
-    pub(in core.net.quic) fn reset_send_stream(&mut self, sid: UInt64, code: UInt64) -> Maybe<QuicFrame> {
-        let mut final_size = 0_u64;
+    pub(in core.net.quic) fn open_bidi_stream(&mut self) -> Result<UInt64, QuicError> {
+        let is_server = !(self.role is QuicRole.ClientEnd);
+        match self.flow.alloc_stream_bidi(is_server) {
+            Maybe.Some(sid) => {
+                let max_sd = match &self.params_remote {
+                    Maybe.Some(p) => p.remote_bidi_receive_limit(),
+                    Maybe.None => 0_u64,
+                };
+                let send = SendStream.new(sid, max_sd);
+                let recv = RecvStream.new(sid, self.params_local.local_bidi_receive_limit());
+                self.send_streams.push((sid, send));
+                self.recv_streams.push((sid, recv));
+                Result.Ok(sid)
+            },
+            Maybe.None => Result.Err(QuicError.InvalidTransportParameter(Text.from("bidirectional stream limit reached"))),
+        }
+    }
+
+    pub(in core.net.quic) fn open_uni_stream(&mut self) -> Result<UInt64, QuicError> {
+        let is_server = !(self.role is QuicRole.ClientEnd);
+        match self.flow.alloc_stream_uni(is_server) {
+            Maybe.Some(sid) => {
+                let max_sd = match &self.params_remote {
+                    Maybe.Some(p) => p.uni_receive_limit(),
+                    Maybe.None => 0_u64,
+                };
+                let send = SendStream.new(sid, max_sd);
+                self.send_streams.push((sid, send));
+                Result.Ok(sid)
+            },
+            Maybe.None => Result.Err(QuicError.InvalidTransportParameter(Text.from("unidirectional stream limit reached"))),
+        }
+    }
+
+    fn ensure_send_stream(&mut self, sid: UInt64) -> Result<Int, QuicError> {
         let mut i = 0;
         while i < self.send_streams.len() {
-            if self.send_streams[i].0 == sid {
-                let (_, stream) = &mut self.send_streams[i];
-                final_size = match stream.reset(code) { Result.Ok(size) => size, Result.Err(_) => return Maybe.None };
+            if self.send_streams[i].0 == sid { return Result.Ok(i); }
+            i = i + 1;
+        }
+        // Lazily initialize the send half for a peer-initiated bidirectional stream.
+        let is_bidi = (sid & 2_u64) == 0_u64;
+        let peer_bit: UInt64 = if self.role is QuicRole.ClientEnd { 1_u64 } else { 0_u64 };
+        if is_bidi && (sid & 1_u64) == peer_bit {
+            let mut k = 0;
+            while k < self.recv_streams.len() && self.recv_streams[k].0 != sid { k = k + 1; }
+            if k < self.recv_streams.len() {
+                let initial = match &self.params_remote {
+                    Maybe.Some(p) => p.local_bidi_receive_limit(),
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                self.send_streams.push((sid, SendStream.new(sid, initial)));
+                return Result.Ok(self.send_streams.len() - 1);
+            }
+        }
+        Result.Err(QuicError.Closed)
+    }
+
+    pub(in core.net.quic) fn write_stream(&mut self, sid: UInt64, bytes: &[Byte]) -> Result<Int, QuicError> {
+        let idx = self.ensure_send_stream(sid)?;
+        let budget = self.flow.send_budget();
+        let mut streams = replace(&mut self.send_streams, []);
+        let res = {
+            let (_, stream) = &mut streams[idx];
+            match stream.write(bytes, budget) {
+                Result.Ok(n) => Result.Ok(n),
+                Result.Err(QuicSendError.AlreadyReset) => Result.Err(QuicError.StreamReset {
+                    stream_id: sid,
+                    code: ApplicationErrorCode.new(0_u64),
+                }),
+                Result.Err(_) => Result.Err(QuicError.Closed),
+            }
+        };
+        let _ = replace(&mut self.send_streams, streams);
+        res
+    }
+
+    pub(in core.net.quic) fn finish_stream(&mut self, sid: UInt64) -> Result<(), QuicError> {
+        let idx = self.ensure_send_stream(sid)?;
+        let mut streams = replace(&mut self.send_streams, []);
+        let res = {
+            let (_, stream) = &mut streams[idx];
+            match stream.close() {
+                Result.Ok(()) => Result.Ok(()),
+                Result.Err(QuicSendError.AlreadyReset) => Result.Err(QuicError.StreamReset {
+                    stream_id: sid,
+                    code: ApplicationErrorCode.new(0_u64),
+                }),
+                Result.Err(QuicSendError.AlreadyFinished) => Result.Ok(()),
+                Result.Err(_) => Result.Err(QuicError.Closed),
+            }
+        };
+        let _ = replace(&mut self.send_streams, streams);
+        res
+    }
+
+    pub(in core.net.quic) fn read_stream(&mut self, sid: UInt64, max_len: Int) -> Result<(List<Byte>, Bool), QuicError> {
+        let mut streams = replace(&mut self.recv_streams, []);
+        let mut res: Result<(List<Byte>, Bool), QuicError> = Result.Err(QuicError.Closed);
+        let mut i = 0;
+        while i < streams.len() {
+            if streams[i].0 == sid {
+                {
+                    let (_, stream) = &mut streams[i];
+                    if stream.state() is RecvState.ResetRecvd || stream.state() is RecvState.ResetRead {
+                        let code = stream.reset_error_code().unwrap_or(0_u64);
+                        stream.close_read();
+                        res = Result.Err(QuicError.StreamReset {
+                            stream_id: sid,
+                            code: ApplicationErrorCode.new(code),
+                        });
+                    } else if stream.state() is RecvState.DataRead {
+                        res = Result.Ok(([], true));
+                    } else {
+                        let (bytes, fin) = stream.read_up_to(max_len);
+                        if fin { stream.close_read(); }
+                        res = Result.Ok((bytes, fin));
+                    }
+                }
+                break;
+            }
+            i = i + 1;
+        }
+        let _ = replace(&mut self.recv_streams, streams);
+        res
+    }
+
+    pub(in core.net.quic) fn stop_sending_stream(&mut self, sid: UInt64, code: UInt64) -> Maybe<QuicFrame> {
+        let mut streams = replace(&mut self.recv_streams, []);
+        let mut i = 0;
+        while i < streams.len() {
+            if streams[i].0 == sid {
+                streams[i].1.close_read();
+                break;
+            }
+            i = i + 1;
+        }
+        let _ = replace(&mut self.recv_streams, streams);
+        Maybe.Some(QuicFrame.StopSending { stream_id: sid, error_code: code })
+    }
+
+    pub(in core.net.quic) fn take_new_peer_streams(&mut self) -> List<UInt64> {
+        let peer_bit: UInt64 = if self.role is QuicRole.ClientEnd { 1_u64 } else { 0_u64 };
+        let mut newly: List<UInt64> = [];
+        let mut i = 0;
+        while i < self.recv_streams.len() {
+            let sid = self.recv_streams[i].0;
+            if (sid & 1_u64) == peer_bit {
+                let mut seen = false;
+                let mut k = 0;
+                while k < self.announced_peer_streams.len() {
+                    if self.announced_peer_streams[k] == sid { seen = true; break; }
+                    k = k + 1;
+                }
+                if !seen {
+                    self.announced_peer_streams.push(sid);
+                    newly.push(sid);
+                }
+            }
+            i = i + 1;
+        }
+        newly
+    }
+
+    pub(in core.net.quic) fn take_flow_control_updates(&mut self) -> List<QuicFrame> {
+        maybe_emit_flow_control_updates(
+            &mut self.recv_streams,
+            &mut self.flow,
+            self.params_local.initial_max_data,
+        )
+    }
+
+    pub(in core.net.quic) fn reset_send_stream(&mut self, sid: UInt64, code: UInt64) -> Maybe<QuicFrame> {
+        let mut streams = replace(&mut self.send_streams, []);
+        let mut final_size = 0_u64;
+        let mut failed = false;
+        let mut i = 0;
+        while i < streams.len() {
+            if streams[i].0 == sid {
+                {
+                    let (_, stream) = &mut streams[i];
+                    match stream.reset(code) {
+                        Result.Ok(size) => { final_size = size; },
+                        Result.Err(_) => { failed = true; },
+                    }
+                }
                 break;
             }
             i += 1;
         }
+        let _ = replace(&mut self.send_streams, streams);
+        if failed { return Maybe.None; }
         Maybe.Some(QuicFrame.ResetStream { stream_id: sid, error_code: code, final_size })
     }
 
@@ -423,7 +681,9 @@ implement ConnState {
         ConnState {
             role:          role,
             version:       0x00000001_u32,
+            original_dcid: peer_dcid,
             dcid_peer:     peer_dcid,
+            dcid_peer_updated: false,
             scid_local:    scid_local,
             retry_src_cid: Maybe.None,
             params_local:  params_local,
@@ -434,6 +694,7 @@ implement ConnState {
             flow:          flow,
             send_streams:  [],
             recv_streams:  [],
+            announced_peer_streams: [],
             send_cursor:   0_u64,
             opened_at:     now,
             idle_deadline: Maybe.None,

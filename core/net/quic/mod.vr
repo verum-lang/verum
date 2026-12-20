@@ -60,6 +60,7 @@
 module core.net.quic;
 
 public module error;
+pub(in core.net.quic) module runtime;
 public module connection;
 public module stream;
 
@@ -159,33 +160,33 @@ public mount .address_token.{
 
 public type QuicConfig is {
     // TLS
-    is_client: Bool,
-    server_name: Maybe<Text>,
-    alpn: List<Text>,
-    certificates: List<Certificate>,
-    private_key: Maybe<PrivateKey>,
-    verify_peer: Bool,
+    pub(in core.net) is_client: Bool,
+    pub(in core.net) server_name: Maybe<Text>,
+    pub(in core.net) alpn: List<Text>,
+    pub(in core.net) certificates: List<Certificate>,
+    pub(in core.net) private_key: Maybe<PrivateKey>,
+    pub(in core.net) verify_peer: Bool,
 
     // Flow-control + stream limits (RFC 9000 §4, §18.2)
-    initial_max_data: UInt64,
-    initial_max_stream_data_bidi_local: UInt64,
-    initial_max_stream_data_bidi_remote: UInt64,
-    initial_max_stream_data_uni: UInt64,
-    initial_max_streams_bidi: UInt64,
-    initial_max_streams_uni: UInt64,
+    pub(in core.net) initial_max_data: UInt64,
+    pub(in core.net) initial_max_stream_data_bidi_local: UInt64,
+    pub(in core.net) initial_max_stream_data_bidi_remote: UInt64,
+    pub(in core.net) initial_max_stream_data_uni: UInt64,
+    pub(in core.net) initial_max_streams_bidi: UInt64,
+    pub(in core.net) initial_max_streams_uni: UInt64,
 
     // Timers
-    max_idle_timeout: Duration,
-    max_recv_udp_payload_size: UInt64,
-    max_send_udp_payload_size: UInt64,
+    pub(in core.net) max_idle_timeout: Duration,
+    pub(in core.net) max_recv_udp_payload_size: UInt64,
+    pub(in core.net) max_send_udp_payload_size: UInt64,
 
     // Congestion
-    initial_congestion_window_packets: UInt64,
+    pub(in core.net) initial_congestion_window_packets: UInt64,
 
     // Feature flags
-    enable_early_data: Bool,       // 0-RTT
-    enable_datagrams: Bool,        // RFC 9221 unreliable datagrams
-    enable_hystart: Bool,          // HyStart++ (RFC 9406)
+    pub(in core.net) enable_early_data: Bool,       // 0-RTT
+    pub(in core.net) enable_datagrams: Bool,        // RFC 9221 unreliable datagrams
+    pub(in core.net) enable_hystart: Bool,          // HyStart++ (RFC 9406)
 }
 
 implement QuicConfig {
@@ -273,5 +274,31 @@ implement QuicConfig {
 
     public fn with_datagrams(mut self, enable: Bool) -> QuicConfig {
         self.enable_datagrams = enable; self
+    }
+}
+
+implement Clone for QuicConfig {
+    fn clone(&self) -> QuicConfig {
+        QuicConfig {
+            is_client: self.is_client,
+            server_name: self.server_name.clone(),
+            alpn: self.alpn.clone(),
+            certificates: self.certificates.clone(),
+            private_key: self.private_key.clone(),
+            verify_peer: self.verify_peer,
+            initial_max_data: self.initial_max_data,
+            initial_max_stream_data_bidi_local: self.initial_max_stream_data_bidi_local,
+            initial_max_stream_data_bidi_remote: self.initial_max_stream_data_bidi_remote,
+            initial_max_stream_data_uni: self.initial_max_stream_data_uni,
+            initial_max_streams_bidi: self.initial_max_streams_bidi,
+            initial_max_streams_uni: self.initial_max_streams_uni,
+            max_idle_timeout: self.max_idle_timeout.clone(),
+            max_recv_udp_payload_size: self.max_recv_udp_payload_size,
+            max_send_udp_payload_size: self.max_send_udp_payload_size,
+            initial_congestion_window_packets: self.initial_congestion_window_packets,
+            enable_early_data: self.enable_early_data,
+            enable_datagrams: self.enable_datagrams,
+            enable_hystart: self.enable_hystart,
+        }
     }
 }

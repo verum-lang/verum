@@ -99,6 +99,8 @@ public type Tls13ClientConfig is {
     random:      [Byte; 32],
     /// Public halves of the ephemeral keypairs produced for this handshake.
     key_shares:  List<KeyShareEntry>,
+    /// Optional QUIC transport parameters extension (RFC 9001 §8.2, type 57).
+    quic_parameters: Maybe<List<Byte>>,
 };
 
 implement Tls13ClientConfig {
@@ -113,7 +115,7 @@ implement Tls13ClientConfig {
         Result.Ok(Tls13ClientConfig {
             server_name, alpn, trust, groups, suites, sig_schemes,
             verify_certificate: true, verify_hostname: true,
-            random, key_shares: [],
+            random, key_shares: [], quic_parameters: Maybe.None,
         })
     }
 
@@ -130,7 +132,7 @@ implement Tls13ClientConfig {
         Result.Ok(Tls13ClientConfig {
             server_name, alpn, trust: TrustStore.empty(), groups, suites, sig_schemes,
             verify_certificate: false, verify_hostname: false,
-            random, key_shares: [],
+            random, key_shares: [], quic_parameters: Maybe.None,
         })
     }
 
@@ -143,6 +145,12 @@ implement Tls13ClientConfig {
     /// Enable or disable server hostname / IP SAN verification.
     public fn with_verify_hostname(mut self, verify: Bool) -> Tls13ClientConfig {
         self.verify_hostname = verify;
+        self
+    }
+
+    /// Attach encoded QUIC transport parameters (RFC 9001 §8.2) to ClientHello.
+    public fn with_quic_parameters(mut self, params: List<Byte>) -> Tls13ClientConfig {
+        self.quic_parameters = Maybe.Some(params);
         self
     }
 }
@@ -188,16 +196,19 @@ public type WaitEncryptedExtensions is {
 public type WaitCertOrCr is {
     inner: WaitEncryptedExtensions,
     negotiated_alpn: Maybe<List<Byte>>,
+    peer_quic_parameters: Maybe<List<Byte>>,
 };
 public type WaitCert is {
     inner: WaitEncryptedExtensions,
     negotiated_alpn: Maybe<List<Byte>>,
+    peer_quic_parameters: Maybe<List<Byte>>,
     cert_request: Maybe<CertificateRequest>,
 };
 
 public type WaitCertVerify is {
     inner:            WaitEncryptedExtensions,
     negotiated_alpn:  Maybe<List<Byte>>,
+    peer_quic_parameters: Maybe<List<Byte>>,
     cert_request:     Maybe<CertificateRequest>,
     peer_certificate: X509Certificate,
     peer_chain_der:   List<List<Byte>>,
@@ -214,6 +225,7 @@ implement WaitCertVerify {
 public type WaitFinished is {
     inner:            WaitEncryptedExtensions,
     negotiated_alpn:  Maybe<List<Byte>>,
+    peer_quic_parameters: Maybe<List<Byte>>,
     cert_request:     Maybe<CertificateRequest>,
     peer_certificate: X509Certificate,
 };
@@ -230,6 +242,7 @@ implement Connected {
     public(in core.net) fn exporter_master(&self) -> &[Byte] { self.state.get().exporter_master.as_slice() }
     public(in core.net) fn peer_certificate(&self) -> &X509Certificate { &self.state.get().peer_certificate }
     public(in core.net) fn negotiated_alpn(&self) -> Maybe<List<Byte>> { self.state.get().negotiated_alpn.clone() }
+    public(in core.net) fn peer_quic_parameters(&self) -> Maybe<List<Byte>> { self.state.get().peer_quic_parameters.clone() }
     public(in core.net) fn application_traffic(&self) -> (&TrafficSecret, &TrafficSecret) {
         let connection = self.state.get();
         (&connection.client_ap_traffic, &connection.server_ap_traffic)
@@ -247,6 +260,7 @@ type ConnectedData is {
     exporter_master:   SecretBytes,
     peer_certificate:  X509Certificate,
     negotiated_alpn:   Maybe<List<Byte>>,
+    peer_quic_parameters: Maybe<List<Byte>>,
 };
 
 // =============================================================================
@@ -524,8 +538,10 @@ fn on_encrypted_extensions(
     match msg {
         HandshakeMessage.EncryptedExtensionsMsg(ee) => {
             we.transcript.append(wire);
-            // Validate ALPN selection per RFC 7301 §3.1 / RFC 8446 §4.2.7.
+            // Validate ALPN selection per RFC 7301 §3.1 / RFC 8446 §4.2.7
+            // and QUIC transport parameters per RFC 9001 §8.2.
             let mut negotiated_alpn: Maybe<List<Byte>> = Maybe.None;
+            let mut peer_quic_parameters: Maybe<List<Byte>> = Maybe.None;
             let mut i: Int = 0;
             while i < ee.extensions.len() {
                 match &ee.extensions[i] {
@@ -551,13 +567,26 @@ fn on_encrypted_extensions(
                         }
                         negotiated_alpn = Maybe.Some(selected.clone());
                     },
+                    Extension.QuicTransportParametersExt { params } => {
+                        if we.config.quic_parameters.is_none() {
+                            return Result.Err(TlsError.UnsupportedExtension);
+                        }
+                        if peer_quic_parameters.is_some() {
+                            return Result.Err(TlsError.IllegalParameter);
+                        }
+                        peer_quic_parameters = Maybe.Some(params.clone());
+                    },
                     _ => {},
                 }
                 i = i + 1;
             }
+            if we.config.quic_parameters.is_some() && peer_quic_parameters.is_none() {
+                return Result.Err(TlsError.MissingExtension);
+            }
             Result.Ok((ClientSm.WaitCertOrCrSm(WaitCertOrCr {
                 inner: we,
                 negotiated_alpn: negotiated_alpn,
+                peer_quic_parameters: peer_quic_parameters,
             }), StepOutput { outbound_handshake: [], connected: Maybe.None }))
         },
         _ => Result.Err(TlsError.UnexpectedMessage),
@@ -576,13 +605,14 @@ fn on_cert_or_cr(
             Result.Ok((ClientSm.WaitCertSm(WaitCert {
                 inner: inside,
                 negotiated_alpn: inner.negotiated_alpn,
+                peer_quic_parameters: inner.peer_quic_parameters,
                 cert_request: Maybe.Some(cr),
             }), StepOutput { outbound_handshake: [], connected: Maybe.None }))
         },
         HandshakeMessage.CertificateMsg(cm) => {
             let mut inside = inner.inner;
             inside.transcript.append(wire);
-            on_certificate_inner(inside, inner.negotiated_alpn, cm, Maybe.None)
+            on_certificate_inner(inside, inner.negotiated_alpn, inner.peer_quic_parameters, cm, Maybe.None)
         },
         _ => Result.Err(TlsError.UnexpectedMessage),
     }
@@ -597,7 +627,7 @@ fn on_certificate(
         HandshakeMessage.CertificateMsg(cm) => {
             let mut inside = inner.inner;
             inside.transcript.append(wire);
-            on_certificate_inner(inside, inner.negotiated_alpn, cm, inner.cert_request)
+            on_certificate_inner(inside, inner.negotiated_alpn, inner.peer_quic_parameters, cm, inner.cert_request)
         },
         _ => Result.Err(TlsError.UnexpectedMessage),
     }
@@ -606,6 +636,7 @@ fn on_certificate(
 fn on_certificate_inner(
     inside: WaitEncryptedExtensions,
     negotiated_alpn: Maybe<List<Byte>>,
+    peer_quic_parameters: Maybe<List<Byte>>,
     cm: CertificateMessage,
     cert_request: Maybe<CertificateRequest>,
 ) -> Result<(ClientSm, StepOutput), TlsError> {
@@ -625,6 +656,7 @@ fn on_certificate_inner(
     Result.Ok((ClientSm.WaitCertVerifySm(WaitCertVerify {
         inner: inside,
         negotiated_alpn: negotiated_alpn,
+        peer_quic_parameters: peer_quic_parameters,
         cert_request: cert_request,
         peer_certificate: peer_cert,
         peer_chain_der: chain_der,
@@ -670,6 +702,7 @@ fn on_certificate_verify(
             Result.Ok((ClientSm.WaitFinishedSm(WaitFinished {
                 inner: inside,
                 negotiated_alpn: inner.negotiated_alpn,
+                peer_quic_parameters: inner.peer_quic_parameters,
                 cert_request: inner.cert_request,
                 peer_certificate: inner.peer_certificate,
             }), StepOutput { outbound_handshake: [], connected: Maybe.None }))
@@ -728,6 +761,7 @@ fn on_finished(
                 exporter_master:   exporter,
                 peer_certificate:  inner.peer_certificate,
                 negotiated_alpn:   inner.negotiated_alpn,
+                peer_quic_parameters: inner.peer_quic_parameters,
             }) };
 
             Result.Ok((ClientSm.ConnectedSm(connected.clone()),
@@ -786,6 +820,10 @@ fn build_client_hello(config: &Tls13ClientConfig) -> ClientHello {
     // ALPN
     if config.alpn.len() > 0 {
         exts.push(Extension.AlpnExt { protocols: config.alpn.clone() });
+    }
+    // QUIC transport parameters (RFC 9001 §8.2)
+    if let Maybe.Some(params) = &config.quic_parameters {
+        exts.push(Extension.QuicTransportParametersExt { params: params.clone() });
     }
 
     ClientHello {

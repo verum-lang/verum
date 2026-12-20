@@ -44,25 +44,25 @@ mount core.net.quic.stream_sm.flow_control.{ConnFlowControl};
 // =============================================================================
 
 public type TransportParams is {
-    original_destination_connection_id:  Maybe<ConnectionId>,  // 0x00 (server only)
-    max_idle_timeout_ms:                  UInt64,               // 0x01 (default 0 = disabled)
-    stateless_reset_token:                Maybe<[Byte; 16]>,    // 0x02 (server only)
-    max_udp_payload_size:                 UInt64,               // 0x03 (default 65527, min 1200)
-    initial_max_data:                     UInt64,               // 0x04
-    initial_max_stream_data_bidi_local:   UInt64,               // 0x05
-    initial_max_stream_data_bidi_remote:  UInt64,               // 0x06
-    initial_max_stream_data_uni:          UInt64,               // 0x07
-    initial_max_streams_bidi:             UInt64,               // 0x08
-    initial_max_streams_uni:              UInt64,               // 0x09
-    ack_delay_exponent:                   UInt8,                // 0x0a (default 3)
-    max_ack_delay_ms:                     UInt64,               // 0x0b (default 25)
-    disable_active_migration:             Bool,                 // 0x0c
-    preferred_address:                    Maybe<PreferredAddress>, // 0x0d (server only)
-    active_connection_id_limit:           UInt64,               // 0x0e (default 2)
-    initial_source_connection_id:         Maybe<ConnectionId>,  // 0x0f
-    retry_source_connection_id:           Maybe<ConnectionId>,  // 0x10 (server only)
-    max_datagram_frame_size:              Maybe<UInt64>,        // 0x20 (RFC 9221)
-    grease_quic_bit:                      Bool,                 // 0x2ab2 (RFC 9287)
+    pub(in core.net.quic) original_destination_connection_id:  Maybe<ConnectionId>,  // 0x00 (server only)
+    pub(in core.net.quic) max_idle_timeout_ms:                  UInt64,               // 0x01 (default 0 = disabled)
+    pub(in core.net.quic) stateless_reset_token:                Maybe<[Byte; 16]>,    // 0x02 (server only)
+    pub(in core.net.quic) max_udp_payload_size:                 UInt64,               // 0x03 (default 65527, min 1200)
+    pub(in core.net.quic) initial_max_data:                     UInt64,               // 0x04
+    pub(in core.net.quic) initial_max_stream_data_bidi_local:   UInt64,               // 0x05
+    pub(in core.net.quic) initial_max_stream_data_bidi_remote:  UInt64,               // 0x06
+    pub(in core.net.quic) initial_max_stream_data_uni:          UInt64,               // 0x07
+    pub(in core.net.quic) initial_max_streams_bidi:             UInt64,               // 0x08
+    pub(in core.net.quic) initial_max_streams_uni:              UInt64,               // 0x09
+    pub(in core.net.quic) ack_delay_exponent:                   UInt8,                // 0x0a (default 3)
+    pub(in core.net.quic) max_ack_delay_ms:                     UInt64,               // 0x0b (default 25)
+    pub(in core.net.quic) disable_active_migration:             Bool,                 // 0x0c
+    pub(in core.net.quic) preferred_address:                    Maybe<PreferredAddress>, // 0x0d (server only)
+    pub(in core.net.quic) active_connection_id_limit:           UInt64,               // 0x0e (default 2)
+    pub(in core.net.quic) initial_source_connection_id:         Maybe<ConnectionId>,  // 0x0f
+    pub(in core.net.quic) retry_source_connection_id:           Maybe<ConnectionId>,  // 0x10 (server only)
+    pub(in core.net.quic) max_datagram_frame_size:              Maybe<UInt64>,        // 0x20 (RFC 9221)
+    pub(in core.net.quic) grease_quic_bit:                      Bool,                 // 0x2ab2 (RFC 9287)
 }
 
 /// Preferred address (server only) — alternate address the client
@@ -106,9 +106,14 @@ implement TransportParams {
     }
 
     pub(in core.net.quic) fn local_flow_control(&self) -> ConnFlowControl {
-        ConnFlowControl.new(0_u64, self.initial_max_data,
+        let mut fc = ConnFlowControl.new(0_u64, self.initial_max_data,
                             0_u64, self.initial_max_streams_bidi,
-                            0_u64, self.initial_max_streams_uni)
+                            0_u64, self.initial_max_streams_uni);
+        fc.set_initial_stream_recv_limits(
+            self.initial_max_stream_data_bidi_remote,
+            self.initial_max_stream_data_uni,
+        );
+        fc
     }
 
     pub(in core.net.quic) fn grant_peer_credit(&self, flow: &mut ConnFlowControl) {
@@ -121,6 +126,42 @@ implement TransportParams {
     pub(in core.net.quic) fn local_bidi_receive_limit(&self) -> UInt64 { self.initial_max_stream_data_bidi_local }
     pub(in core.net.quic) fn remote_bidi_receive_limit(&self) -> UInt64 { self.initial_max_stream_data_bidi_remote }
     pub(in core.net.quic) fn uni_receive_limit(&self) -> UInt64 { self.initial_max_stream_data_uni }
+    pub(in core.net.quic) fn max_datagram_size(&self) -> Maybe<UInt64> { self.max_datagram_frame_size }
+
+    /// Bind this client's receive limits to its initial source CID (RFC 9000 §7.3).
+    pub(in core.net.quic) fn encode_client_handshake(&self, local: ConnectionId) -> List<Byte> {
+        let mut params = *self;
+        params.original_destination_connection_id = Maybe.None;
+        params.initial_source_connection_id = Maybe.Some(local);
+        params.retry_source_connection_id = Maybe.None;
+        params.stateless_reset_token = Maybe.None;
+        params.preferred_address = Maybe.None;
+        let mut bytes: List<Byte> = [];
+        encode(&params, &mut bytes);
+        bytes
+    }
+
+    pub(in core.net.quic) fn valid_server_offer(
+        &self,
+        original_dcid: &ConnectionId,
+        server_scid: &ConnectionId,
+        retry_scid: &Maybe<ConnectionId>,
+    ) -> Bool {
+        let orig_ok = match &self.original_destination_connection_id {
+            Maybe.Some(cid) => cid.eq(original_dcid),
+            Maybe.None => false,
+        };
+        let init_ok = match &self.initial_source_connection_id {
+            Maybe.Some(cid) => cid.eq(server_scid),
+            Maybe.None => false,
+        };
+        let retry_ok = match (&self.retry_source_connection_id, retry_scid) {
+            (Maybe.None, Maybe.None) => true,
+            (Maybe.Some(a), Maybe.Some(b)) => a.eq(b),
+            _ => false,
+        };
+        orig_ok && init_ok && retry_ok
+    }
 
     /// Bind this listener's receive limits to the two IDs used for this handshake.
     pub(in core.net.quic) fn encode_server_handshake(&self, original: ConnectionId, local: ConnectionId) -> List<Byte> {

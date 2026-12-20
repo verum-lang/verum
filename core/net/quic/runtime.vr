@@ -1,0 +1,1741 @@
+// =============================================================================
+// net/quic/runtime.vr — Pure-Verum QUIC Session Runtime (RFC 9000/9001/9002)
+// =============================================================================
+// Shared interior-mutability engine backing QuicConnection, QuicListener, and
+// QuicStream without circular imports, mutexes held across `.await`, or
+// trait-object loan propagation into public handle types.
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.net.quic.runtime;
+
+mount core.collections.list.{List};
+mount core.base.memory.{Shared, Heap};
+mount core.sync.mutex.{Mutex, MutexGuard};
+mount core.sync.once.{OnceLock};
+mount core.sync.atomic.{AtomicBool, AtomicInt, MemoryOrdering};
+mount core.time.instant.{Instant};
+mount core.time.duration.{Duration};
+mount core.random.secure.{fill_secure_array};
+mount core.async.timer.{sleep_ms, sleep_until};
+mount core.net.addr.{SocketAddr};
+mount core.net.tls.{quic_signer_from_private_key, build_trust_store};
+mount core.net.tls13.named_group.{NamedGroup};
+mount core.net.tls13.cipher_suite.{CipherSuite};
+mount core.net.tls13.sig_scheme.{SignatureScheme};
+mount core.net.tls13.handshake.client_sm.{Tls13ClientConfig, ClientSm};
+mount core.net.tls13.handshake.server_sm.{ServerConfig, ServerSm};
+mount core.net.tls13.handshake.dhe_pool.{LocalDhePool, DhePool};
+mount core.net.quic.{QuicConfig};
+mount core.net.quic.error.{QuicError, TransportErrorCode};
+mount core.net.quic.version.{VERSION_1};
+mount core.net.quic.connection_id.{ConnectionId, MAX_CID_LEN};
+mount core.net.quic.packet.{parse_long_prefix};
+mount core.net.quic.transport_params.{TransportParams};
+mount core.net.quic.crypto.initial.{derive_initial_secrets};
+mount core.net.quic.connection_sm.{ConnState, QuicRole, QuicSpaceKeys};
+mount core.net.quic.connection_sm.rx.{InboundPacket, parse_long_packet};
+mount core.net.quic.connection_sm.handshake_driver.{HandshakeDriver};
+mount core.net.quic.transport.abstraction.{
+    RealUdpTransport, UdpTransport, UdpRecvFuture, InboundDatagram, TransportError, EcnCodepoint,
+};
+mount core.net.quic.transport.pump.{ConnectionPump, PumpPhase, PumpError};
+
+// =============================================================================
+// Raw Events (converted to ConnectionEvent in connection.vr)
+// =============================================================================
+
+pub(in core.net.quic) type QuicRawEvent is
+    | RawIncomingStream { pub(in core.net.quic) stream_id: UInt64, pub(in core.net.quic) is_bidi: Bool }
+    | RawDatagramReceived(List<Byte>)
+    | RawHandshakeCompleted
+    | RawPeerClosed { pub(in core.net.quic) code: UInt64, pub(in core.net.quic) reason: Text }
+    | RawClosed;
+
+// =============================================================================
+// Process-Local Lock-Free Session Pool (isolates dyn CertSigner / dyn DhePool
+// from public QuicConnection / QuicListener / QuicStream / Http3 handles and
+// returns `&ClientConnInner` / `&ListenerInner` directly from `OnceLock` with
+// zero MutexGuard lifetime coupling).
+// =============================================================================
+
+const CLIENT_GRID: Int = 16;
+const MAX_CLIENT_SLOTS: Int = 256;
+const LISTENER_GRID: Int = 8;
+const MAX_LISTENER_SLOTS: Int = 64;
+
+type QuicRuntimePool is {
+    next_client: Shared<AtomicInt>,
+    next_listener: Shared<AtomicInt>,
+    clients: [[Shared<OnceLock<ClientConnInner>>; 16]; 16],
+    listeners: [[Shared<OnceLock<ListenerInner>>; 8]; 8],
+};
+
+static QUIC_RUNTIME: OnceLock<QuicRuntimePool> = OnceLock.new();
+
+fn new_client_cell() -> Shared<OnceLock<ClientConnInner>> { Shared.new(OnceLock.new()) }
+fn new_client_row() -> [Shared<OnceLock<ClientConnInner>>; 16] {
+    [
+        new_client_cell(), new_client_cell(), new_client_cell(), new_client_cell(),
+        new_client_cell(), new_client_cell(), new_client_cell(), new_client_cell(),
+        new_client_cell(), new_client_cell(), new_client_cell(), new_client_cell(),
+        new_client_cell(), new_client_cell(), new_client_cell(), new_client_cell(),
+    ]
+}
+
+fn new_listener_cell() -> Shared<OnceLock<ListenerInner>> { Shared.new(OnceLock.new()) }
+fn new_listener_row() -> [Shared<OnceLock<ListenerInner>>; 8] {
+    [
+        new_listener_cell(), new_listener_cell(), new_listener_cell(), new_listener_cell(),
+        new_listener_cell(), new_listener_cell(), new_listener_cell(), new_listener_cell(),
+    ]
+}
+
+fn runtime_pool() -> &QuicRuntimePool {
+    if let Maybe.Some(pool) = QUIC_RUNTIME.get() { return pool; }
+    let init = QuicRuntimePool {
+        next_client: Shared.new(AtomicInt.new(0)),
+        next_listener: Shared.new(AtomicInt.new(0)),
+        clients: [
+            new_client_row(), new_client_row(), new_client_row(), new_client_row(),
+            new_client_row(), new_client_row(), new_client_row(), new_client_row(),
+            new_client_row(), new_client_row(), new_client_row(), new_client_row(),
+            new_client_row(), new_client_row(), new_client_row(), new_client_row(),
+        ],
+        listeners: [
+            new_listener_row(), new_listener_row(), new_listener_row(), new_listener_row(),
+            new_listener_row(), new_listener_row(), new_listener_row(), new_listener_row(),
+        ],
+    };
+    match QUIC_RUNTIME.try_get_or_set(init) {
+        Result.Ok(published) => published,
+        Result.Err(_) => match QUIC_RUNTIME.get() {
+            Maybe.Some(p) => p,
+            Maybe.None => panic("QUIC runtime pool initialized"),
+        },
+    }
+}
+
+fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<T> {
+    match m.lock() {
+        Result.Ok(g) => g,
+        Result.Err(poison) => poison.into_inner(),
+    }
+}
+
+fn register_client(inner: ClientConnInner) -> Result<UInt64, QuicError> {
+    let pool = runtime_pool();
+    let idx = pool.next_client.get().fetch_add(1, MemoryOrdering.AcqRel);
+    if idx < 0 || idx >= MAX_CLIENT_SLOTS {
+        return Result.Err(QuicError.ConnectionRefused("QUIC client session table exhausted".to_text()));
+    }
+    let row = &pool.clients[idx / CLIENT_GRID];
+    let slot = &row[idx % CLIENT_GRID];
+    let _ = slot.get().set(inner);
+    Result.Ok((idx + 1) as UInt64)
+}
+
+fn lookup_client(id: UInt64) -> Maybe<&ClientConnInner> {
+    if id == 0_u64 { return Maybe.None; }
+    let idx = (id - 1_u64) as Int;
+    if idx < 0 || idx >= MAX_CLIENT_SLOTS { return Maybe.None; }
+    match QUIC_RUNTIME.get() {
+        Maybe.Some(pool) => {
+            let row = &pool.clients[idx / CLIENT_GRID];
+            let slot = &row[idx % CLIENT_GRID];
+            slot.get().get()
+        },
+        Maybe.None => Maybe.None,
+    }
+}
+
+fn register_listener(inner: ListenerInner) -> Result<UInt64, QuicError> {
+    let pool = runtime_pool();
+    let idx = pool.next_listener.get().fetch_add(1, MemoryOrdering.AcqRel);
+    if idx < 0 || idx >= MAX_LISTENER_SLOTS {
+        return Result.Err(QuicError.ConnectionRefused("QUIC listener table exhausted".to_text()));
+    }
+    let row = &pool.listeners[idx / LISTENER_GRID];
+    let slot = &row[idx % LISTENER_GRID];
+    let _ = slot.get().set(inner);
+    Result.Ok((idx + 1) as UInt64)
+}
+
+fn lookup_listener(id: UInt64) -> Maybe<&ListenerInner> {
+    if id == 0_u64 { return Maybe.None; }
+    let idx = (id - 1_u64) as Int;
+    if idx < 0 || idx >= MAX_LISTENER_SLOTS { return Maybe.None; }
+    match QUIC_RUNTIME.get() {
+        Maybe.Some(pool) => {
+            let row = &pool.listeners[idx / LISTENER_GRID];
+            let slot = &row[idx % LISTENER_GRID];
+            slot.get().get()
+        },
+        Maybe.None => Maybe.None,
+    }
+}
+
+// =============================================================================
+// Error & Config Translation
+// =============================================================================
+
+fn map_pump_err(err: PumpError) -> QuicError {
+    match err {
+        PumpError.Quic(e) => e,
+        PumpError.Handshake(msg) => QuicError.HandshakeFailed(msg),
+        PumpError.Crypto(msg) => QuicError.HandshakeFailed(msg),
+        PumpError.QuicFrame(msg) => QuicError.TransportError {
+            code: TransportErrorCode.new(TransportErrorCode.FRAME_ENCODING_ERROR),
+            frame_type: 0_u64,
+            reason: msg,
+        },
+        PumpError.Transport(TransportError.Closed) => QuicError.Closed,
+        PumpError.Transport(e) => QuicError.ConnectionRefused(f"{e}"),
+        PumpError.Cancelled => QuicError.Closed,
+    }
+}
+
+fn map_transport_err(err: TransportError) -> QuicError {
+    match err {
+        TransportError.Closed => QuicError.Closed,
+        other => QuicError.ConnectionRefused(f"{other}"),
+    }
+}
+
+fn alpn_to_bytes(alpn: &List<Text>) -> List<List<Byte>> {
+    let mut out: List<List<Byte>> = List.with_capacity(alpn.len());
+    let mut i = 0;
+    while i < alpn.len() {
+        let mut entry: List<Byte> = List.new();
+        entry.extend_from_slice(alpn[i].as_bytes());
+        if !entry.is_empty() {
+            out.push(entry);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+pub(in core.net.quic) fn transport_params_from_config(cfg: &QuicConfig) -> Result<TransportParams, QuicError> {
+    let mut p = TransportParams.defaults();
+    p.initial_max_data = cfg.initial_max_data;
+    p.initial_max_stream_data_bidi_local = cfg.initial_max_stream_data_bidi_local;
+    p.initial_max_stream_data_bidi_remote = cfg.initial_max_stream_data_bidi_remote;
+    p.initial_max_stream_data_uni = cfg.initial_max_stream_data_uni;
+    p.initial_max_streams_bidi = cfg.initial_max_streams_bidi;
+    p.initial_max_streams_uni = cfg.initial_max_streams_uni;
+    let nanos = cfg.max_idle_timeout.as_nanos();
+    if nanos > 0 {
+        let ms = nanos / 1_000_000;
+        let rounded = if nanos % 1_000_000 == 0 { ms } else { ms + 1 };
+        p.max_idle_timeout_ms = rounded as UInt64;
+    } else {
+        p.max_idle_timeout_ms = 0_u64;
+    }
+    p.max_udp_payload_size = if cfg.max_recv_udp_payload_size >= 1200_u64 {
+        cfg.max_recv_udp_payload_size
+    } else {
+        1200_u64
+    };
+    p.max_datagram_frame_size = if cfg.enable_datagrams {
+        Maybe.Some(65535_u64)
+    } else {
+        Maybe.None
+    };
+    if !p.bounds_ok() {
+        return Result.Err(QuicError.InvalidTransportParameter("QuicConfig transport parameter out of RFC 9000 bounds".to_text()));
+    }
+    Result.Ok(p)
+}
+
+fn client_tls_config(cfg: &QuicConfig, tp_wire: List<Byte>) -> Result<Tls13ClientConfig, QuicError> {
+    let mut rand: [Byte; 32] = [0_u8; 32];
+    fill_secure_array<32>(&mut rand);
+    let server_name: Text = match &cfg.server_name {
+        Maybe.Some(s) => s.clone(),
+        Maybe.None => Text.new(),
+    };
+    let groups: List<NamedGroup> = [NamedGroup.X25519, NamedGroup.Secp256r1];
+    let suites: List<CipherSuite> = [
+        CipherSuite.TlsAes128GcmSha256,
+        CipherSuite.TlsChaCha20Poly1305Sha256,
+        CipherSuite.TlsAes256GcmSha384,
+    ];
+    let sigs = SignatureScheme.default_offer_list();
+    let alpn = alpn_to_bytes(&cfg.alpn);
+    let base = if cfg.verify_peer {
+        let trust = match build_trust_store(&cfg.certificates, cfg.certificates.is_empty()) {
+            Result.Ok(t) => t,
+            Result.Err(e) => return Result.Err(QuicError.HandshakeFailed(e)),
+        };
+        let sni: Text = if server_name.is_empty() { "localhost".to_text() } else { server_name };
+        match Tls13ClientConfig.new(sni, trust, rand, groups, suites, sigs, alpn) {
+            Result.Ok(c) => c,
+            Result.Err(_) => return Result.Err(QuicError.HandshakeFailed("invalid client TLS configuration".to_text())),
+        }
+    } else {
+        match Tls13ClientConfig.new_unverified(server_name, rand, groups, suites, sigs, alpn) {
+            Result.Ok(c) => c,
+            Result.Err(_) => return Result.Err(QuicError.HandshakeFailed("invalid unverified client TLS configuration".to_text())),
+        }
+    };
+    Result.Ok(base.with_quic_parameters(tp_wire))
+}
+
+fn server_tls_config(cfg: &QuicConfig) -> Result<ServerConfig, QuicError> {
+    if cfg.certificates.is_empty() {
+        return Result.Err(QuicError.HandshakeFailed("QUIC server requires at least one certificate".to_text()));
+    }
+    let key = match &cfg.private_key {
+        Maybe.Some(k) => k,
+        Maybe.None => return Result.Err(QuicError.HandshakeFailed("QUIC server requires a private key".to_text())),
+    };
+    let mut chain: List<List<Byte>> = List.with_capacity(cfg.certificates.len());
+    let mut i = 0;
+    while i < cfg.certificates.len() {
+        let mut der: List<Byte> = List.new();
+        der.extend_from_slice(cfg.certificates[i].der_bytes());
+        chain.push(der);
+        i = i + 1;
+    }
+    let signer = match quic_signer_from_private_key(key) {
+        Result.Ok(s) => s,
+        Result.Err(e) => return Result.Err(QuicError.HandshakeFailed(e)),
+    };
+    let dhe_pool: Heap<dyn DhePool> = Heap.new(LocalDhePool.new()) as Heap<dyn DhePool>;
+    let groups: List<NamedGroup> = [NamedGroup.X25519, NamedGroup.Secp256r1];
+    let suites: List<CipherSuite> = [
+        CipherSuite.TlsAes128GcmSha256,
+        CipherSuite.TlsChaCha20Poly1305Sha256,
+        CipherSuite.TlsAes256GcmSha384,
+    ];
+    let alpn = alpn_to_bytes(&cfg.alpn);
+    Result.Ok(ServerConfig.new(chain, signer, dhe_pool, groups, alpn, suites))
+}
+
+// =============================================================================
+// Client Connection State
+// =============================================================================
+
+type ClientConnState is {
+    pump: ConnectionPump,
+    pending_events: List<QuicRawEvent>,
+    handshake_emitted: Bool,
+    peer_close_emitted: Bool,
+    closed: Bool,
+    fatal_reason: Maybe<Text>,
+};
+
+implement ClientConnState {
+    fn record_drained_events(
+        &mut self,
+        est: Bool,
+        new_streams: List<UInt64>,
+        mut dgs: List<List<Byte>>,
+        peer_close: Maybe<(UInt64, Text, Bool)>,
+    ) {
+        if !self.handshake_emitted && est {
+            self.handshake_emitted = true;
+            self.pending_events.push(QuicRawEvent.RawHandshakeCompleted);
+        }
+        let mut i = 0;
+        while i < new_streams.len() {
+            let sid = new_streams[i];
+            let is_bidi = (sid & 2_u64) == 0_u64;
+            self.pending_events.push(QuicRawEvent.RawIncomingStream { stream_id: sid, is_bidi: is_bidi });
+            i = i + 1;
+        }
+        while let Maybe.Some(dg) = dgs.pop_front() {
+            self.pending_events.push(QuicRawEvent.RawDatagramReceived(dg));
+        }
+        if !self.peer_close_emitted {
+            if let Maybe.Some((code, reason, _is_app)) = peer_close {
+                self.peer_close_emitted = true;
+                self.closed = true;
+                self.pending_events.push(QuicRawEvent.RawPeerClosed { code: code, reason: reason });
+            }
+        }
+    }
+
+    fn build_initial_flight(&mut self, now: Instant) -> Result<List<List<Byte>>, QuicError> {
+        match self.pump.build_outbound_datagrams(now) {
+            Result.Ok(d) => Result.Ok(d),
+            Result.Err(e) => Result.Err(map_pump_err(e)),
+        }
+    }
+
+    fn clear_on_release(&mut self) {
+        self.closed = true;
+        self.pending_events.clear();
+    }
+
+    fn harvest_events(&mut self) {
+        let (est, new_streams, dgs, peer_close) = self.pump.drain_pending_events();
+        self.record_drained_events(est, new_streams, dgs, peer_close);
+    }
+
+    fn on_datagram_and_build(&mut self, dg: Maybe<InboundDatagram>, now: Instant) -> Result<(List<List<Byte>>, Bool, Bool), QuicError> {
+        let (out, est, done, new_streams, dgs, peer_close) = match self.pump.step_and_drain(dg, Maybe.None, now) {
+            Result.Ok(v) => v,
+            Result.Err(e) => {
+                let qe = map_pump_err(e);
+                self.fatal_reason = Maybe.Some(f"{qe}");
+                self.closed = true;
+                return Result.Err(qe);
+            },
+        };
+        self.record_drained_events(est, new_streams, dgs, peer_close);
+        if done && !self.closed {
+            self.closed = true;
+            self.pending_events.push(QuicRawEvent.RawClosed);
+        }
+        Result.Ok((out, est, self.closed))
+    }
+
+    fn next_deadline(&self) -> Maybe<Instant> {
+        self.pump.next_timer_deadline()
+    }
+
+    fn open_bidi(&mut self) -> Result<(UInt64, List<List<Byte>>), QuicError> {
+        if self.closed { return Result.Err(QuicError.Closed); }
+        match self.pump.open_bidi_and_build(Instant.now()) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(e) => Result.Err(map_pump_err(e)),
+        }
+    }
+
+    fn open_uni(&mut self) -> Result<(UInt64, List<List<Byte>>), QuicError> {
+        if self.closed { return Result.Err(QuicError.Closed); }
+        match self.pump.open_uni_and_build(Instant.now()) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(e) => Result.Err(map_pump_err(e)),
+        }
+    }
+
+    fn write_stream_and_build(&mut self, sid: UInt64, buf: &[Byte]) -> Result<(Int, List<List<Byte>>), QuicError> {
+        if self.closed { return Result.Err(QuicError.Closed); }
+        match self.pump.write_stream_and_build(sid, buf, Instant.now()) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(e) => Result.Err(map_pump_err(e)),
+        }
+    }
+
+    fn finish_stream_and_build(&mut self, sid: UInt64) -> Result<List<List<Byte>>, QuicError> {
+        if self.closed { return Result.Err(QuicError.Closed); }
+        match self.pump.finish_stream_and_build(sid, Instant.now()) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(e) => Result.Err(map_pump_err(e)),
+        }
+    }
+
+    fn reset_stream_and_build(&mut self, sid: UInt64, code: UInt64) -> Result<List<List<Byte>>, QuicError> {
+        if self.closed { return Result.Err(QuicError.Closed); }
+        match self.pump.reset_stream_and_build(sid, code, Instant.now()) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(e) => Result.Err(map_pump_err(e)),
+        }
+    }
+
+    fn stop_sending_and_build(&mut self, sid: UInt64, code: UInt64) -> Result<List<List<Byte>>, QuicError> {
+        if self.closed { return Result.Err(QuicError.Closed); }
+        match self.pump.stop_sending_and_build(sid, code, Instant.now()) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(e) => Result.Err(map_pump_err(e)),
+        }
+    }
+
+    fn send_datagram_and_build(&mut self, data: &[Byte]) -> Result<List<List<Byte>>, QuicError> {
+        if self.closed { return Result.Err(QuicError.Closed); }
+        match self.pump.queue_datagram_and_build(data, Instant.now()) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(e) => Result.Err(map_pump_err(e)),
+        }
+    }
+
+    fn close_and_build(&mut self, code: UInt64, reason: &[Byte]) -> Result<List<List<Byte>>, QuicError> {
+        if self.closed { return Result.Ok([]); }
+        self.closed = true;
+        let reason_owned = List.from_slice(reason);
+        let mut out: List<List<Byte>> = [];
+        match self.pump.close_application_with_reason(code, reason_owned) {
+            Result.Ok(Maybe.Some(pkt)) => out.push(pkt),
+            Result.Ok(Maybe.None) => {},
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        }
+        Result.Ok(out)
+    }
+
+    fn try_read_stream(&mut self, sid: UInt64, buf: &mut [Byte]) -> Result<(Maybe<Int>, List<List<Byte>>), QuicError> {
+        let (bytes, fin, out) = match self.pump.read_stream_and_build(sid, buf.len(), Instant.now()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        };
+        if !bytes.is_empty() || fin {
+            let n = bytes.len();
+            let mut i = 0;
+            while i < n { buf[i] = bytes[i]; i = i + 1; }
+            return Result.Ok((Maybe.Some(n), out));
+        }
+        if self.closed {
+            return Result.Err(QuicError.Closed);
+        }
+        Result.Ok((Maybe.None, []))
+    }
+
+    fn try_pop_event(&mut self) -> Result<Maybe<QuicRawEvent>, QuicError> {
+        self.harvest_events();
+        if let Maybe.Some(ev) = self.pending_events.pop_front() {
+            return Result.Ok(Maybe.Some(ev));
+        }
+        if let Maybe.Some(reason) = &self.fatal_reason {
+            return Result.Err(QuicError.HandshakeFailed(reason.clone()));
+        }
+        if self.closed {
+            return Result.Ok(Maybe.Some(QuicRawEvent.RawClosed));
+        }
+        Result.Ok(Maybe.None)
+    }
+}
+
+type ClientConnInner is {
+    transport: Shared<RealUdpTransport>,
+    peer: SocketAddr,
+    local: SocketAddr,
+    established: AtomicBool,
+    closed: AtomicBool,
+    ref_count: AtomicInt,
+    rx_epoch: AtomicInt,
+    rx_in_flight: AtomicBool,
+    state: Mutex<ClientConnState>,
+};
+
+// =============================================================================
+// Server Listener & Per-Connection Slot State
+// =============================================================================
+
+type ServerConnSlot is {
+    conn_id: UInt64,
+    original_dcid: ConnectionId,
+    local_cid: ConnectionId,
+    peer: SocketAddr,
+    pump: ConnectionPump,
+    pending_events: List<QuicRawEvent>,
+    accepted_queued: Bool,
+    established: Bool,
+    peer_close_emitted: Bool,
+    closed: Bool,
+    ref_count: Int,
+};
+
+implement ServerConnSlot {
+    fn matches(&self, peer: &SocketAddr, dcid: &ConnectionId, initial: Bool) -> Bool {
+        if !self.peer.eq(peer) { return false; }
+        if self.local_cid.eq(dcid) { return true; }
+        match self.pump.phase() {
+            PumpPhase.PumpInitial | PumpPhase.PumpHandshake => initial && self.original_dcid.eq(dcid),
+            _ => false,
+        }
+    }
+
+    fn record_drained_events(
+        &mut self,
+        new_streams: List<UInt64>,
+        mut dgs: List<List<Byte>>,
+        peer_close: Maybe<(UInt64, Text, Bool)>,
+    ) {
+        let mut i = 0;
+        while i < new_streams.len() {
+            let sid = new_streams[i];
+            let is_bidi = (sid & 2_u64) == 0_u64;
+            self.pending_events.push(QuicRawEvent.RawIncomingStream { stream_id: sid, is_bidi: is_bidi });
+            i = i + 1;
+        }
+        while let Maybe.Some(dg) = dgs.pop_front() {
+            self.pending_events.push(QuicRawEvent.RawDatagramReceived(dg));
+        }
+        if !self.peer_close_emitted {
+            if let Maybe.Some((code, reason, _is_app)) = peer_close {
+                self.peer_close_emitted = true;
+                self.closed = true;
+                self.pending_events.push(QuicRawEvent.RawPeerClosed { code: code, reason: reason });
+            }
+        }
+    }
+
+    fn build_initial_flight(&mut self, now: Instant) -> Result<List<List<Byte>>, QuicError> {
+        match self.pump.build_outbound_datagrams(now) {
+            Result.Ok(d) => Result.Ok(d),
+            Result.Err(e) => Result.Err(map_pump_err(e)),
+        }
+    }
+
+    fn clear_on_release(&mut self) {
+        self.closed = true;
+        self.pending_events.clear();
+    }
+
+    fn harvest_events(&mut self) {
+        let (_est, new_streams, dgs, peer_close) = self.pump.drain_pending_events();
+        self.record_drained_events(new_streams, dgs, peer_close);
+    }
+}
+
+type ListenerState is {
+    local: SocketAddr,
+    credentials: Shared<ServerConfig>,
+    params: TransportParams,
+    max_connections: UInt64,
+    connections: List<ServerConnSlot>,
+    pending_accepts: List<(UInt64, SocketAddr)>,
+    next_conn_id: UInt64,
+};
+
+fn extract_dcid_raw(data: &[Byte], long: Bool) -> Maybe<ConnectionId> {
+    let (start, len) = if long {
+        if data.len() < 6 { return Maybe.None; }
+        (6, data[5] as Int)
+    } else {
+        (1, 8)
+    };
+    if len > MAX_CID_LEN || start + len > data.len() { return Maybe.None; }
+    match ConnectionId.from_bytes(&data[start..start + len]) {
+        Result.Ok(c) => Maybe.Some(c),
+        Result.Err(_) => Maybe.None,
+    }
+}
+
+fn open_client_initial_raw(wire: &[Byte]) -> Maybe<(ConnectionId, QuicSpaceKeys, QuicSpaceKeys, InboundPacket)> {
+    if wire.len() < 1200 || wire[5] < 8_u8 { return Maybe.None; }
+    let (first, version, original_dcid, client_scid, _) = match parse_long_prefix(wire) {
+        Result.Ok(h) => h,
+        Result.Err(_) => return Maybe.None,
+    };
+    if version != VERSION_1 || (first & 0xf0_u8) != 0xc0_u8 { return Maybe.None; }
+    let secrets = match derive_initial_secrets(original_dcid.as_slice()) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return Maybe.None,
+    };
+    let server_tx = match secrets.server_packet_keys() {
+        Result.Ok(k) => k,
+        Result.Err(_) => return Maybe.None,
+    };
+    let server_rx = match secrets.client_packet_keys() {
+        Result.Ok(k) => k,
+        Result.Err(_) => return Maybe.None,
+    };
+    match parse_long_packet(wire, &server_rx, Maybe.None) {
+        Result.Ok(InboundPacket.Long(packet)) => Maybe.Some((client_scid, server_tx, server_rx, InboundPacket.Long(packet))),
+        _ => Maybe.None,
+    }
+}
+
+fn find_slot_by_route(connections: &List<ServerConnSlot>, peer: &SocketAddr, dcid: &ConnectionId, initial: Bool) -> Maybe<Int> {
+    let mut i = 0;
+    while i < connections.len() {
+        if connections[i].matches(peer, dcid, initial) { return Maybe.Some(i); }
+        i = i + 1;
+    }
+    Maybe.None
+}
+
+fn mint_slot_cid(connections: &List<ServerConnSlot>, original: &ConnectionId) -> ConnectionId {
+    loop {
+        let mut bytes: [Byte; 8] = [0_u8; 8];
+        fill_secure_array<8>(&mut bytes);
+        if let Result.Ok(cid) = ConnectionId.from_bytes(&bytes[..]) {
+            if cid.eq(original) { continue; }
+            let mut dup = false;
+            let mut i = 0;
+            while i < connections.len() {
+                if connections[i].local_cid.eq(&cid) || connections[i].original_dcid.eq(&cid) {
+                    dup = true;
+                    break;
+                }
+                i = i + 1;
+            }
+            if !dup { return cid; }
+        }
+    }
+}
+
+fn route_datagram_fields(
+    local: SocketAddr,
+    credentials: &Shared<ServerConfig>,
+    params: &TransportParams,
+    max_connections: UInt64,
+    next_conn_id: &mut UInt64,
+    connections: &mut List<ServerConnSlot>,
+    dg: Maybe<InboundDatagram>,
+    now: Instant,
+) -> Maybe<(Int, InboundDatagram, Maybe<InboundPacket>)> {
+    let pkt = match dg {
+        Maybe.Some(p) => p,
+        Maybe.None => return Maybe.None,
+    };
+    let (target_idx, first_pkt) = {
+        let wire = pkt.bytes();
+        let peer = pkt.peer_address();
+        let mut found_idx: Maybe<Int> = Maybe.None;
+        let mut fp_out: Maybe<InboundPacket> = Maybe.None;
+        if wire.len() > 0 {
+            let first = wire[0];
+            let long = (first & 0x80_u8) != 0_u8;
+            let initial = (first & 0xf0_u8) == 0xc0_u8;
+            if let Maybe.Some(dcid) = extract_dcid_raw(wire, long) {
+                found_idx = find_slot_by_route(connections, &peer, &dcid, initial);
+                if found_idx.is_none() && initial && dcid.len() >= 8 && wire.len() >= 1200 {
+                    if max_connections == 0_u64 || (connections.len() as UInt64) < max_connections {
+                        if let Maybe.Some((peer_id, tx, rx, fp)) = open_client_initial_raw(wire) {
+                            let local_cid = mint_slot_cid(connections, &dcid);
+                            let state = ConnState.initial(QuicRole.ServerEnd, peer_id, local_cid, *params, tx, rx, now.clone());
+                            let adv = params.encode_server_handshake(dcid, local_cid);
+                            let hs = HandshakeDriver.server(ServerSm.new_session(credentials.clone(), Maybe.Some(adv)));
+                            let pump = ConnectionPump.new_server(local, peer, state, hs, params.local_idle_timeout_ms(), now.clone());
+                            let cid_num = *next_conn_id;
+                            *next_conn_id = cid_num + 1_u64;
+                            let next_idx = connections.len();
+                            connections.push(ServerConnSlot {
+                                conn_id: cid_num,
+                                original_dcid: dcid,
+                                local_cid: local_cid,
+                                peer: peer,
+                                pump: pump,
+                                pending_events: [],
+                                accepted_queued: false,
+                                established: false,
+                                peer_close_emitted: false,
+                                closed: false,
+                                ref_count: 0,
+                            });
+                            found_idx = Maybe.Some(next_idx);
+                            fp_out = Maybe.Some(fp);
+                        }
+                    }
+                }
+            }
+        }
+        (found_idx, fp_out)
+    };
+    match target_idx {
+        Maybe.Some(idx) => Maybe.Some((idx, pkt, first_pkt)),
+        Maybe.None => Maybe.None,
+    }
+}
+
+implement ListenerState {
+    fn find_by_id(&self, conn_id: UInt64) -> Maybe<Int> {
+        let mut i = 0;
+        while i < self.connections.len() {
+            if self.connections[i].conn_id == conn_id { return Maybe.Some(i); }
+            i = i + 1;
+        }
+        Maybe.None
+    }
+
+    fn gc_closed(&mut self) {
+        let mut i = self.connections.len();
+        while i > 0 {
+            i = i - 1;
+            if self.connections[i].closed && self.connections[i].ref_count <= 0 {
+                let _ = self.connections.swap_remove(i);
+            }
+        }
+    }
+
+    fn earliest_deadline(&self) -> Maybe<Instant> {
+        let mut best: Maybe<Instant> = Maybe.None;
+        let mut i = 0;
+        while i < self.connections.len() {
+            if !self.connections[i].closed {
+                if let Maybe.Some(d) = self.connections[i].pump.next_timer_deadline() {
+                    best = match best {
+                        Maybe.None => Maybe.Some(d),
+                        Maybe.Some(cur) => if d < cur { Maybe.Some(d) } else { Maybe.Some(cur) },
+                    };
+                }
+            }
+            i = i + 1;
+        }
+        best
+    }
+
+    fn route_datagram(&mut self, dg: Maybe<InboundDatagram>, now: Instant) -> Maybe<(Int, InboundDatagram, Maybe<InboundPacket>)> {
+        route_datagram_fields(
+            self.local,
+            &self.credentials,
+            &self.params,
+            self.max_connections,
+            &mut self.next_conn_id,
+            &mut self.connections,
+            dg,
+            now,
+        )
+    }
+
+    fn tick_slots(
+        &mut self,
+        routed: Maybe<(Int, InboundDatagram, Maybe<InboundPacket>)>,
+        now: Instant,
+    ) -> List<(SocketAddr, List<Byte>)> {
+        let mut outbound: List<(SocketAddr, List<Byte>)> = [];
+        let (routed_idx, mut routed_dg, mut routed_first) = match routed {
+            Maybe.Some((idx, pkt, fp)) => (Maybe.Some(idx), Maybe.Some(pkt), fp),
+            Maybe.None => (Maybe.None, Maybe.None, Maybe.None),
+        };
+        let mut i = 0;
+        while i < self.connections.len() {
+            let slot = &mut self.connections[i];
+            if !slot.closed {
+                let (slot_dg, slot_first) = match routed_idx {
+                    Maybe.Some(ri) if ri == i => (routed_dg.take(), routed_first.take()),
+                    _ => (Maybe.None, Maybe.None),
+                };
+                match slot.pump.step_and_drain(slot_dg, slot_first, now.clone()) {
+                    Result.Ok((dgs, est, done, new_streams, rx_dgs, peer_close)) => {
+                        let peer = slot.peer;
+                        let mut k = 0;
+                        while k < dgs.len() {
+                            outbound.push((peer, dgs[k].clone()));
+                            k = k + 1;
+                        }
+                        if !slot.accepted_queued && est {
+                            slot.accepted_queued = true;
+                            slot.established = true;
+                            slot.ref_count = slot.ref_count + 1;
+                            self.pending_accepts.push((slot.conn_id, slot.peer));
+                        }
+                        slot.record_drained_events(new_streams, rx_dgs, peer_close);
+                        if done && !slot.closed {
+                            slot.closed = true;
+                            slot.pending_events.push(QuicRawEvent.RawClosed);
+                        }
+                    },
+                    Result.Err(_) => {
+                        slot.closed = true;
+                        slot.pending_events.push(QuicRawEvent.RawClosed);
+                    },
+                }
+            }
+            i = i + 1;
+        }
+        outbound
+    }
+
+    fn clear_on_release(&mut self) {
+        self.connections.clear();
+        self.pending_accepts.clear();
+    }
+
+    fn try_accept(&mut self) -> Maybe<(UInt64, SocketAddr)> {
+        while let Maybe.Some((cid, peer)) = self.pending_accepts.pop_front() {
+            if let Maybe.Some(idx) = self.find_by_id(cid) {
+                if !self.connections[idx].closed {
+                    return Maybe.Some((cid, peer));
+                }
+                self.connections[idx].ref_count = self.connections[idx].ref_count - 1;
+            }
+        }
+        self.gc_closed();
+        Maybe.None
+    }
+
+    fn inc_ref(&mut self, conn_id: UInt64) {
+        if let Maybe.Some(idx) = self.find_by_id(conn_id) {
+            self.connections[idx].ref_count = self.connections[idx].ref_count + 1;
+        }
+    }
+
+    fn dec_ref(&mut self, conn_id: UInt64) {
+        if let Maybe.Some(idx) = self.find_by_id(conn_id) {
+            self.connections[idx].ref_count = self.connections[idx].ref_count - 1;
+        }
+        self.gc_closed();
+    }
+
+    fn is_established(&self, conn_id: UInt64) -> Bool {
+        match self.find_by_id(conn_id) {
+            Maybe.Some(idx) => self.connections[idx].established && !self.connections[idx].closed,
+            Maybe.None => false,
+        }
+    }
+
+    fn open_bidi(&mut self, conn_id: UInt64) -> Result<(UInt64, SocketAddr, List<List<Byte>>), QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Err(QuicError.Closed) };
+        let slot = &mut self.connections[idx];
+        if slot.closed { return Result.Err(QuicError.Closed); }
+        let (sid, out) = match slot.pump.open_bidi_and_build(Instant.now()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        };
+        slot.ref_count = slot.ref_count + 1;
+        Result.Ok((sid, slot.peer, out))
+    }
+
+    fn open_uni(&mut self, conn_id: UInt64) -> Result<(UInt64, SocketAddr, List<List<Byte>>), QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Err(QuicError.Closed) };
+        let slot = &mut self.connections[idx];
+        if slot.closed { return Result.Err(QuicError.Closed); }
+        let (sid, out) = match slot.pump.open_uni_and_build(Instant.now()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        };
+        slot.ref_count = slot.ref_count + 1;
+        Result.Ok((sid, slot.peer, out))
+    }
+
+    fn write_stream(&mut self, conn_id: UInt64, sid: UInt64, buf: &[Byte]) -> Result<(Int, SocketAddr, List<List<Byte>>), QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Err(QuicError.Closed) };
+        let slot = &mut self.connections[idx];
+        if slot.closed { return Result.Err(QuicError.Closed); }
+        let (n, out) = match slot.pump.write_stream_and_build(sid, buf, Instant.now()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        };
+        Result.Ok((n, slot.peer, out))
+    }
+
+    fn finish_stream(&mut self, conn_id: UInt64, sid: UInt64) -> Result<(SocketAddr, List<List<Byte>>), QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Err(QuicError.Closed) };
+        let slot = &mut self.connections[idx];
+        if slot.closed { return Result.Err(QuicError.Closed); }
+        let out = match slot.pump.finish_stream_and_build(sid, Instant.now()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        };
+        Result.Ok((slot.peer, out))
+    }
+
+    fn reset_stream(&mut self, conn_id: UInt64, sid: UInt64, code: UInt64) -> Result<(SocketAddr, List<List<Byte>>), QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Err(QuicError.Closed) };
+        let slot = &mut self.connections[idx];
+        if slot.closed { return Result.Err(QuicError.Closed); }
+        let out = match slot.pump.reset_stream_and_build(sid, code, Instant.now()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        };
+        Result.Ok((slot.peer, out))
+    }
+
+    fn stop_sending(&mut self, conn_id: UInt64, sid: UInt64, code: UInt64) -> Result<(SocketAddr, List<List<Byte>>), QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Err(QuicError.Closed) };
+        let slot = &mut self.connections[idx];
+        if slot.closed { return Result.Err(QuicError.Closed); }
+        let out = match slot.pump.stop_sending_and_build(sid, code, Instant.now()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        };
+        Result.Ok((slot.peer, out))
+    }
+
+    fn send_datagram(&mut self, conn_id: UInt64, data: &[Byte]) -> Result<(SocketAddr, List<List<Byte>>), QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Err(QuicError.Closed) };
+        let slot = &mut self.connections[idx];
+        if slot.closed { return Result.Err(QuicError.Closed); }
+        let out = match slot.pump.queue_datagram_and_build(data, Instant.now()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        };
+        Result.Ok((slot.peer, out))
+    }
+
+    fn close_conn(&mut self, conn_id: UInt64, code: UInt64, reason: &[Byte]) -> Result<(SocketAddr, List<List<Byte>>), QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Ok((self.local, [])) };
+        let slot = &mut self.connections[idx];
+        if slot.closed { return Result.Ok((slot.peer, [])); }
+        slot.closed = true;
+        let reason_owned = List.from_slice(reason);
+        let mut out: List<List<Byte>> = [];
+        match slot.pump.close_application_with_reason(code, reason_owned) {
+            Result.Ok(Maybe.Some(pkt)) => out.push(pkt),
+            Result.Ok(Maybe.None) => {},
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        }
+        Result.Ok((slot.peer, out))
+    }
+
+    fn try_read_stream(&mut self, conn_id: UInt64, sid: UInt64, buf: &mut [Byte]) -> Result<(Maybe<Int>, SocketAddr, List<List<Byte>>), QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Err(QuicError.Closed) };
+        let slot = &mut self.connections[idx];
+        let (bytes, fin, out) = match slot.pump.read_stream_and_build(sid, buf.len(), Instant.now()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(map_pump_err(e)),
+        };
+        if !bytes.is_empty() || fin {
+            let n = bytes.len();
+            let mut i = 0;
+            while i < n { buf[i] = bytes[i]; i = i + 1; }
+            return Result.Ok((Maybe.Some(n), slot.peer, out));
+        }
+        if slot.closed {
+            return Result.Err(QuicError.Closed);
+        }
+        Result.Ok((Maybe.None, slot.peer, []))
+    }
+
+    fn try_pop_event(&mut self, conn_id: UInt64) -> Result<Maybe<QuicRawEvent>, QuicError> {
+        let idx = match self.find_by_id(conn_id) { Maybe.Some(i) => i, Maybe.None => return Result.Ok(Maybe.Some(QuicRawEvent.RawClosed)) };
+        let slot = &mut self.connections[idx];
+        slot.harvest_events();
+        if let Maybe.Some(ev) = slot.pending_events.pop_front() {
+            if ev is QuicRawEvent.RawIncomingStream { .. } {
+                slot.ref_count = slot.ref_count + 1;
+            }
+            return Result.Ok(Maybe.Some(ev));
+        }
+        if slot.closed {
+            return Result.Ok(Maybe.Some(QuicRawEvent.RawClosed));
+        }
+        Result.Ok(Maybe.None)
+    }
+}
+
+type ListenerInner is {
+    transport: Shared<RealUdpTransport>,
+    local: SocketAddr,
+    closed: AtomicBool,
+    ref_count: AtomicInt,
+    rx_epoch: AtomicInt,
+    rx_in_flight: AtomicBool,
+    state: Mutex<ListenerState>,
+};
+
+// =============================================================================
+// Unified Scalar QuicBackend (used by QuicConnection & QuicStream)
+// =============================================================================
+
+@derive(Clone, Copy)
+pub(in core.net.quic) type QuicBackend is
+    | QuicClientBackend(UInt64)
+    | QuicServerBackend { pub(in core.net.quic) listener_id: UInt64, pub(in core.net.quic) conn_id: UInt64 };
+
+async fn send_all_datagrams(transport: &Shared<RealUdpTransport>, peer: &SocketAddr, dgs: &List<List<Byte>>) -> Result<(), QuicError> {
+    let mut i = 0;
+    while i < dgs.len() {
+        match transport.get().send(dgs[i].as_slice(), peer, EcnCodepoint.NotEct).await {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(map_transport_err(e)),
+        }
+        i = i + 1;
+    }
+    Result.Ok(())
+}
+
+async fn send_routed_datagrams(transport: &Shared<RealUdpTransport>, dgs: &List<(SocketAddr, List<Byte>)>) -> Result<(), QuicError> {
+    let mut i = 0;
+    while i < dgs.len() {
+        let (peer, bytes) = &dgs[i];
+        match transport.get().send(bytes.as_slice(), peer, EcnCodepoint.NotEct).await {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(map_transport_err(e)),
+        }
+        i = i + 1;
+    }
+    Result.Ok(())
+}
+
+async fn drive_client_inner_once(inner: &ClientConnInner, max_wait_ms: Int) -> Result<(), QuicError> {
+    if inner.closed.load(MemoryOrdering.Acquire) {
+        return Result.Err(QuicError.Closed);
+    }
+    if inner.rx_in_flight.compare_exchange(false, true, MemoryOrdering.AcqRel, MemoryOrdering.Acquire).is_err() {
+        let epoch = inner.rx_epoch.load(MemoryOrdering.Acquire);
+        sleep_ms(1).await;
+        let _ = epoch;
+        return Result.Ok(());
+    }
+    let deadline = {
+        let g = lock_recover(&inner.state);
+        g.next_deadline()
+    };
+    let cap = Instant.now().checked_add(Duration.from_millis(max_wait_ms)).unwrap_or_else(|| Instant.now());
+    let wake_at: Instant = match deadline {
+        Maybe.Some(d) => if d < cap { d } else { cap },
+        Maybe.None => cap,
+    };
+    let mut received: Maybe<InboundDatagram> = Maybe.None;
+    let mut transport_err: Maybe<QuicError> = Maybe.None;
+    select {
+        pkt = UdpRecvFuture.new(inner.transport.get()).await => {
+            match pkt {
+                Result.Ok(dg) => { received = Maybe.Some(dg); },
+                Result.Err(TransportError.TooLarge(_)) => {},
+                Result.Err(e) => { transport_err = Maybe.Some(map_transport_err(e)); },
+            }
+        },
+        _ = sleep_until(wake_at).await => {},
+    }
+    if let Maybe.Some(err) = transport_err {
+        inner.rx_in_flight.store(false, MemoryOrdering.Release);
+        let _ = inner.rx_epoch.fetch_add(1, MemoryOrdering.AcqRel);
+        return Result.Err(err);
+    }
+    let step_res = {
+        let mut g = lock_recover(&inner.state);
+        g.on_datagram_and_build(received, Instant.now())
+    };
+    let out: List<List<Byte>> = match step_res {
+        Result.Ok((dgs, est, closed)) => {
+            if est { inner.established.store(true, MemoryOrdering.Release); }
+            if closed { inner.closed.store(true, MemoryOrdering.Release); }
+            dgs
+        },
+        Result.Err(e) => {
+            inner.closed.store(true, MemoryOrdering.Release);
+            inner.rx_in_flight.store(false, MemoryOrdering.Release);
+            let _ = inner.rx_epoch.fetch_add(1, MemoryOrdering.AcqRel);
+            return Result.Err(e);
+        },
+    };
+    let send_res = send_all_datagrams(&inner.transport, &inner.peer, &out).await;
+    inner.rx_in_flight.store(false, MemoryOrdering.Release);
+    let _ = inner.rx_epoch.fetch_add(1, MemoryOrdering.AcqRel);
+    send_res
+}
+
+async fn drive_listener_inner_once(inner: &ListenerInner, max_wait_ms: Int) -> Result<(), QuicError> {
+    if inner.closed.load(MemoryOrdering.Acquire) {
+        return Result.Err(QuicError.Closed);
+    }
+    if inner.rx_in_flight.compare_exchange(false, true, MemoryOrdering.AcqRel, MemoryOrdering.Acquire).is_err() {
+        sleep_ms(1).await;
+        return Result.Ok(());
+    }
+    let deadline = {
+        let g = lock_recover(&inner.state);
+        g.earliest_deadline()
+    };
+    let cap = Instant.now().checked_add(Duration.from_millis(max_wait_ms)).unwrap_or_else(|| Instant.now());
+    let wake_at: Instant = match deadline {
+        Maybe.Some(d) => if d < cap { d } else { cap },
+        Maybe.None => cap,
+    };
+    let mut received: Maybe<InboundDatagram> = Maybe.None;
+    let mut transport_err: Maybe<QuicError> = Maybe.None;
+    select {
+        pkt = UdpRecvFuture.new(inner.transport.get()).await => {
+            match pkt {
+                Result.Ok(dg) => { received = Maybe.Some(dg); },
+                Result.Err(TransportError.TooLarge(_)) => {},
+                Result.Err(e) => { transport_err = Maybe.Some(map_transport_err(e)); },
+            }
+        },
+        _ = sleep_until(wake_at).await => {},
+    }
+    if let Maybe.Some(err) = transport_err {
+        inner.rx_in_flight.store(false, MemoryOrdering.Release);
+        let _ = inner.rx_epoch.fetch_add(1, MemoryOrdering.AcqRel);
+        return Result.Err(err);
+    }
+    let now = Instant.now();
+    let routed = {
+        let mut g = lock_recover(&inner.state);
+        g.route_datagram(received, now.clone())
+    };
+    let outbound = {
+        let mut g = lock_recover(&inner.state);
+        g.tick_slots(routed, now)
+    };
+    {
+        let mut g = lock_recover(&inner.state);
+        g.gc_closed();
+    }
+    let send_res = send_routed_datagrams(&inner.transport, &outbound).await;
+    inner.rx_in_flight.store(false, MemoryOrdering.Release);
+    let _ = inner.rx_epoch.fetch_add(1, MemoryOrdering.AcqRel);
+    send_res
+}
+
+pub(in core.net.quic) async fn drive_listener_once(listener_id: UInt64, max_wait_ms: Int) -> Result<(), QuicError> {
+    let inner = match lookup_listener(listener_id) {
+        Maybe.Some(l) => l,
+        Maybe.None => return Result.Err(QuicError.Closed),
+    };
+    drive_listener_inner_once(inner, max_wait_ms).await
+}
+
+// =============================================================================
+// Client Connect & Server Bind / Accept
+// =============================================================================
+
+pub(in core.net.quic) async fn connect_client(
+    peer: &SocketAddr,
+    config: QuicConfig,
+) -> Result<(QuicBackend, SocketAddr), QuicError> {
+    let mut dcid_bytes: [Byte; 8] = [0_u8; 8];
+    let mut scid_bytes: [Byte; 8] = [0_u8; 8];
+    fill_secure_array<8>(&mut dcid_bytes);
+    fill_secure_array<8>(&mut scid_bytes);
+    let original_dcid = match ConnectionId.from_bytes(&dcid_bytes[..]) {
+        Result.Ok(c) => c,
+        Result.Err(_) => return Result.Err(QuicError.HandshakeFailed("invalid client DCID".to_text())),
+    };
+    let scid_local = match ConnectionId.from_bytes(&scid_bytes[..]) {
+        Result.Ok(c) => c,
+        Result.Err(_) => return Result.Err(QuicError.HandshakeFailed("invalid client SCID".to_text())),
+    };
+
+    let secrets = match derive_initial_secrets(original_dcid.as_slice()) {
+        Result.Ok(s) => s,
+        Result.Err(_) => return Result.Err(QuicError.HandshakeFailed("derive Initial secrets failed".to_text())),
+    };
+    let cli_tx = match secrets.client_packet_keys() {
+        Result.Ok(k) => k,
+        Result.Err(_) => return Result.Err(QuicError.HandshakeFailed("derive client Initial keys failed".to_text())),
+    };
+    let cli_rx = match secrets.server_packet_keys() {
+        Result.Ok(k) => k,
+        Result.Err(_) => return Result.Err(QuicError.HandshakeFailed("derive server Initial keys failed".to_text())),
+    };
+
+    let params = transport_params_from_config(&config)?;
+    let tp_wire = params.encode_client_handshake(scid_local);
+    let tls_cfg = client_tls_config(&config, tp_wire)?;
+    let hs = match HandshakeDriver.start_client_driver(ClientSm.new(tls_cfg)) {
+        Result.Ok(d) => d,
+        Result.Err(_) => return Result.Err(QuicError.HandshakeFailed("start client TLS handshake failed".to_text())),
+    };
+
+    let transport = match RealUdpTransport.connect_ephemeral_for(peer).await {
+        Result.Ok(t) => t,
+        Result.Err(e) => return Result.Err(map_transport_err(e)),
+    };
+    let local = transport.local_addr();
+    let tr_sh = Shared.new(transport);
+    let now = Instant.now();
+    let conn_state = ConnState.initial(QuicRole.ClientEnd, original_dcid, scid_local, params, cli_tx, cli_rx, now.clone());
+    let pump = ConnectionPump.new_client(local, *peer, conn_state, hs);
+
+    let client_id = register_client(ClientConnInner {
+        transport: tr_sh,
+        peer: *peer,
+        local: local,
+        established: AtomicBool.new(false),
+        closed: AtomicBool.new(false),
+        ref_count: AtomicInt.new(1),
+        rx_epoch: AtomicInt.new(0),
+        rx_in_flight: AtomicBool.new(false),
+        state: Mutex.new(ClientConnState {
+            pump: pump,
+            pending_events: [],
+            handshake_emitted: false,
+            peer_close_emitted: false,
+            closed: false,
+            fatal_reason: Maybe.None,
+        }),
+    })?;
+
+    let inner = match lookup_client(client_id) {
+        Maybe.Some(c) => c,
+        Maybe.None => return Result.Err(QuicError.Closed),
+    };
+
+    // Send initial ClientHello flight
+    let initial_dgs = {
+        let mut g = lock_recover(&inner.state);
+        g.build_initial_flight(now)?
+    };
+    send_all_datagrams(&inner.transport, &inner.peer, &initial_dgs).await?;
+
+    let hs_timeout_ms = if config.max_idle_timeout.as_millis() > 0 {
+        let m = config.max_idle_timeout.as_millis();
+        if m < 30_000 { m } else { 30_000 }
+    } else {
+        30_000
+    };
+    let hs_deadline = Instant.now().checked_add(Duration.from_millis(hs_timeout_ms)).unwrap_or_else(|| Instant.now());
+
+    while !inner.established.load(MemoryOrdering.Acquire) {
+        if inner.closed.load(MemoryOrdering.Acquire) {
+            return Result.Err(QuicError.HandshakeFailed("connection closed during handshake".to_text()));
+        }
+        if Instant.now() >= hs_deadline {
+            inner.closed.store(true, MemoryOrdering.Release);
+            return Result.Err(QuicError.IdleTimeout);
+        }
+        drive_client_inner_once(inner, 50).await?;
+    }
+
+    Result.Ok((QuicBackend.QuicClientBackend(client_id), local))
+}
+
+pub(in core.net.quic) async fn bind_listener(
+    local: &SocketAddr,
+    config: QuicConfig,
+) -> Result<(UInt64, SocketAddr), QuicError> {
+    let tls_cfg = server_tls_config(&config)?;
+    let params = transport_params_from_config(&config)?;
+    let transport = match RealUdpTransport.bind(local).await {
+        Result.Ok(t) => t,
+        Result.Err(e) => return Result.Err(map_transport_err(e)),
+    };
+    let bound = transport.local_addr();
+    let tr_sh = Shared.new(transport);
+    let lid = register_listener(ListenerInner {
+        transport: tr_sh,
+        local: bound,
+        closed: AtomicBool.new(false),
+        ref_count: AtomicInt.new(1),
+        rx_epoch: AtomicInt.new(0),
+        rx_in_flight: AtomicBool.new(false),
+        state: Mutex.new(ListenerState {
+            local: bound,
+            credentials: Shared.new(tls_cfg),
+            params: params,
+            max_connections: 1024_u64,
+            connections: [],
+            pending_accepts: [],
+            next_conn_id: 1_u64,
+        }),
+    })?;
+    Result.Ok((lid, bound))
+}
+
+pub(in core.net.quic) fn try_accept_listener(listener_id: UInt64) -> Maybe<(UInt64, SocketAddr)> {
+    let inner = match lookup_listener(listener_id) {
+        Maybe.Some(l) => l,
+        Maybe.None => return Maybe.None,
+    };
+    let res = {
+        let mut g = lock_recover(&inner.state);
+        g.try_accept()
+    };
+    if res.is_some() {
+        let _ = inner.ref_count.fetch_add(1, MemoryOrdering.AcqRel);
+    }
+    res
+}
+
+pub(in core.net.quic) async fn accept_listener(listener_id: UInt64) -> Result<(UInt64, SocketAddr), QuicError> {
+    let inner = match lookup_listener(listener_id) {
+        Maybe.Some(l) => l,
+        Maybe.None => return Result.Err(QuicError.Closed),
+    };
+    loop {
+        if let Maybe.Some(pair) = try_accept_listener(listener_id) {
+            return Result.Ok(pair);
+        }
+        if inner.closed.load(MemoryOrdering.Acquire) {
+            return Result.Err(QuicError.Closed);
+        }
+        drive_listener_inner_once(inner, 50).await?;
+    }
+}
+
+pub(in core.net.quic) fn close_listener(listener_id: UInt64) {
+    if let Maybe.Some(inner) = lookup_listener(listener_id) {
+        inner.closed.store(true, MemoryOrdering.Release);
+        let prev = inner.ref_count.fetch_sub(1, MemoryOrdering.AcqRel);
+        if prev <= 1 {
+            let mut g = lock_recover(&inner.state);
+            g.clear_on_release();
+        }
+    }
+}
+
+// =============================================================================
+// QuicBackend Operations
+// =============================================================================
+
+implement QuicBackend {
+    pub(in core.net.quic) fn release_ref(&self) {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                if let Maybe.Some(inner) = lookup_client(*client_id) {
+                    let prev = inner.ref_count.fetch_sub(1, MemoryOrdering.AcqRel);
+                    if prev <= 1 {
+                        inner.closed.store(true, MemoryOrdering.Release);
+                        let mut g = lock_recover(&inner.state);
+                        g.clear_on_release();
+                    }
+                }
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                if let Maybe.Some(inner) = lookup_listener(*listener_id) {
+                    {
+                        let mut g = lock_recover(&inner.state);
+                        g.dec_ref(*conn_id);
+                    }
+                    let prev = inner.ref_count.fetch_sub(1, MemoryOrdering.AcqRel);
+                    if prev <= 1 && inner.closed.load(MemoryOrdering.Acquire) {
+                        let mut g = lock_recover(&inner.state);
+                        g.clear_on_release();
+                    }
+                }
+            },
+        }
+    }
+
+    pub(in core.net.quic) fn is_established(&self) -> Bool {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => match lookup_client(*client_id) {
+                Maybe.Some(inner) => inner.established.load(MemoryOrdering.Acquire) && !inner.closed.load(MemoryOrdering.Acquire),
+                Maybe.None => false,
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => match lookup_listener(*listener_id) {
+                Maybe.Some(inner) => {
+                    let g = lock_recover(&inner.state);
+                    g.is_established(*conn_id)
+                },
+                Maybe.None => false,
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn drive_once(&self, max_wait_ms: Int) -> Result<(), QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                drive_client_inner_once(inner, max_wait_ms).await
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id: _ } => {
+                drive_listener_once(*listener_id, max_wait_ms).await
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn open_bidi_stream(&self) -> Result<UInt64, QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (sid, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.open_bidi()?
+                };
+                let _ = inner.ref_count.fetch_add(1, MemoryOrdering.AcqRel);
+                send_all_datagrams(&inner.transport, &inner.peer, &out).await?;
+                Result.Ok(sid)
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (sid, peer, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.open_bidi(*conn_id)?
+                };
+                let _ = inner.ref_count.fetch_add(1, MemoryOrdering.AcqRel);
+                send_all_datagrams(&inner.transport, &peer, &out).await?;
+                Result.Ok(sid)
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn open_uni_stream(&self) -> Result<UInt64, QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (sid, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.open_uni()?
+                };
+                let _ = inner.ref_count.fetch_add(1, MemoryOrdering.AcqRel);
+                send_all_datagrams(&inner.transport, &inner.peer, &out).await?;
+                Result.Ok(sid)
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (sid, peer, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.open_uni(*conn_id)?
+                };
+                let _ = inner.ref_count.fetch_add(1, MemoryOrdering.AcqRel);
+                send_all_datagrams(&inner.transport, &peer, &out).await?;
+                Result.Ok(sid)
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn write_stream(&self, sid: UInt64, buf: &[Byte]) -> Result<Int, QuicError> {
+        if buf.len() == 0 { return Result.Ok(0); }
+        loop {
+            match self {
+                QuicBackend.QuicClientBackend(client_id) => {
+                    let inner = match lookup_client(*client_id) {
+                        Maybe.Some(c) => c,
+                        Maybe.None => return Result.Err(QuicError.Closed),
+                    };
+                    let (n, out) = {
+                        let mut g = lock_recover(&inner.state);
+                        g.write_stream_and_build(sid, buf)?
+                    };
+                    send_all_datagrams(&inner.transport, &inner.peer, &out).await?;
+                    if n > 0 { return Result.Ok(n); }
+                    drive_client_inner_once(inner, 25).await?;
+                },
+                QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                    let inner = match lookup_listener(*listener_id) {
+                        Maybe.Some(l) => l,
+                        Maybe.None => return Result.Err(QuicError.Closed),
+                    };
+                    let (n, peer, out) = {
+                        let mut g = lock_recover(&inner.state);
+                        g.write_stream(*conn_id, sid, buf)?
+                    };
+                    send_all_datagrams(&inner.transport, &peer, &out).await?;
+                    if n > 0 { return Result.Ok(n); }
+                    drive_listener_inner_once(inner, 25).await?;
+                },
+            }
+        }
+    }
+
+    pub(in core.net.quic) async fn try_read_stream_and_flush(&self, sid: UInt64, buf: &mut [Byte]) -> Result<Maybe<Int>, QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (res, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.try_read_stream(sid, buf)?
+                };
+                if !out.is_empty() {
+                    send_all_datagrams(&inner.transport, &inner.peer, &out).await?;
+                }
+                Result.Ok(res)
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (res, peer, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.try_read_stream(*conn_id, sid, buf)?
+                };
+                if !out.is_empty() {
+                    send_all_datagrams(&inner.transport, &peer, &out).await?;
+                }
+                Result.Ok(res)
+            },
+        }
+    }
+
+    pub(in core.net.quic) fn try_read_stream_nonblocking(&self, sid: UInt64, buf: &mut [Byte]) -> Result<Maybe<Int>, QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let mut g = lock_recover(&inner.state);
+                let (res, _) = g.try_read_stream(sid, buf)?;
+                Result.Ok(res)
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let mut g = lock_recover(&inner.state);
+                let (res, _, _) = g.try_read_stream(*conn_id, sid, buf)?;
+                Result.Ok(res)
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn read_stream(&self, sid: UInt64, buf: &mut [Byte]) -> Result<Int, QuicError> {
+        loop {
+            if let Maybe.Some(n) = self.try_read_stream_and_flush(sid, buf).await? {
+                return Result.Ok(n);
+            }
+            self.drive_once(25).await?;
+        }
+    }
+
+    pub(in core.net.quic) async fn finish_stream(&self, sid: UInt64) -> Result<(), QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let out = {
+                    let mut g = lock_recover(&inner.state);
+                    g.finish_stream_and_build(sid)?
+                };
+                send_all_datagrams(&inner.transport, &inner.peer, &out).await
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (peer, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.finish_stream(*conn_id, sid)?
+                };
+                send_all_datagrams(&inner.transport, &peer, &out).await
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn reset_stream(&self, sid: UInt64, code: UInt64) -> Result<(), QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let out = {
+                    let mut g = lock_recover(&inner.state);
+                    g.reset_stream_and_build(sid, code)?
+                };
+                send_all_datagrams(&inner.transport, &inner.peer, &out).await
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (peer, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.reset_stream(*conn_id, sid, code)?
+                };
+                send_all_datagrams(&inner.transport, &peer, &out).await
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn stop_sending_stream(&self, sid: UInt64, code: UInt64) -> Result<(), QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let out = {
+                    let mut g = lock_recover(&inner.state);
+                    g.stop_sending_and_build(sid, code)?
+                };
+                send_all_datagrams(&inner.transport, &inner.peer, &out).await
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (peer, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.stop_sending(*conn_id, sid, code)?
+                };
+                send_all_datagrams(&inner.transport, &peer, &out).await
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn send_datagram(&self, data: &[Byte]) -> Result<(), QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let out = {
+                    let mut g = lock_recover(&inner.state);
+                    g.send_datagram_and_build(data)?
+                };
+                send_all_datagrams(&inner.transport, &inner.peer, &out).await
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Err(QuicError.Closed),
+                };
+                let (peer, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.send_datagram(*conn_id, data)?
+                };
+                send_all_datagrams(&inner.transport, &peer, &out).await
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn close(&self, code: UInt64, reason: &[Byte]) -> Result<(), QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Ok(()),
+                };
+                inner.closed.store(true, MemoryOrdering.Release);
+                let out = {
+                    let mut g = lock_recover(&inner.state);
+                    g.close_and_build(code, reason)?
+                };
+                send_all_datagrams(&inner.transport, &inner.peer, &out).await
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Ok(()),
+                };
+                let (peer, out) = {
+                    let mut g = lock_recover(&inner.state);
+                    g.close_conn(*conn_id, code, reason)?
+                };
+                send_all_datagrams(&inner.transport, &peer, &out).await
+            },
+        }
+    }
+
+    pub(in core.net.quic) fn try_next_event(&self) -> Result<Maybe<QuicRawEvent>, QuicError> {
+        match self {
+            QuicBackend.QuicClientBackend(client_id) => {
+                let inner = match lookup_client(*client_id) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => return Result.Ok(Maybe.Some(QuicRawEvent.RawClosed)),
+                };
+                let res = {
+                    let mut g = lock_recover(&inner.state);
+                    g.try_pop_event()?
+                };
+                if let Maybe.Some(QuicRawEvent.RawIncomingStream { .. }) = &res {
+                    let _ = inner.ref_count.fetch_add(1, MemoryOrdering.AcqRel);
+                }
+                Result.Ok(res)
+            },
+            QuicBackend.QuicServerBackend { listener_id, conn_id } => {
+                let inner = match lookup_listener(*listener_id) {
+                    Maybe.Some(l) => l,
+                    Maybe.None => return Result.Ok(Maybe.Some(QuicRawEvent.RawClosed)),
+                };
+                let res = {
+                    let mut g = lock_recover(&inner.state);
+                    g.try_pop_event(*conn_id)?
+                };
+                if let Maybe.Some(QuicRawEvent.RawIncomingStream { .. }) = &res {
+                    let _ = inner.ref_count.fetch_add(1, MemoryOrdering.AcqRel);
+                }
+                Result.Ok(res)
+            },
+        }
+    }
+
+    pub(in core.net.quic) async fn next_event(&self) -> Result<QuicRawEvent, QuicError> {
+        loop {
+            if let Maybe.Some(ev) = self.try_next_event()? {
+                return Result.Ok(ev);
+            }
+            self.drive_once(25).await?;
+        }
+    }
+}

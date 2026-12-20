@@ -118,6 +118,9 @@ public type RecvStream is {
     /// Next offset app is allowed to read.
     bytes_read: UInt64,
 
+    /// Highest byte offset ever observed on this stream (for RFC 9000 §4.1 conn FC accounting).
+    highest_offset: UInt64,
+
     /// Our stream-level flow-control credit published to peer.
     max_data_recv: UInt64,
 
@@ -135,6 +138,7 @@ implement RecvStream {
             stream_id:     stream_id,
             runs:          [],
             bytes_read:    0_u64,
+            highest_offset: 0_u64,
             max_data_recv: initial_max_stream_data,
             final_size:    Maybe.None,
             reset_code:    Maybe.None,
@@ -158,6 +162,9 @@ implement RecvStream {
         let high = offset + (data.len() as UInt64);
         if high > self.max_data_recv {
             return Result.Err(QuicRecvError.FlowControlViolation);
+        }
+        if high > self.highest_offset {
+            self.highest_offset = high;
         }
 
         // Final-size consistency if FIN.
@@ -224,6 +231,53 @@ implement RecvStream {
                 i = i + 1;
             }
             self.bytes_read = self.bytes_read + (n as UInt64);
+        }
+        let is_fin = match self.final_size {
+            Maybe.Some(fs) => self.bytes_read >= fs,
+            Maybe.None     => false,
+        };
+        if is_fin {
+            match self.state {
+                RecvState.SizeKnown | RecvState.Recv => { self.state = RecvState.DataRecvd; },
+                _ => {},
+            }
+        }
+        (out, is_fin)
+    }
+
+    pub(in core.net.quic) fn highest_received_offset(&self) -> UInt64 {
+        self.highest_offset
+    }
+
+    pub(in core.net.quic) fn reset_error_code(&self) -> Maybe<UInt64> {
+        self.reset_code
+    }
+
+    /// Bounded read of up to `max_len` contiguous bytes without losing excess data.
+    pub(in core.net.quic) fn read_up_to(&mut self, max_len: Int) -> (List<Byte>, Bool) {
+        let mut out: List<Byte> = [];
+        while max_len > 0 && out.len() < max_len && self.runs.len() > 0 && self.runs[0].start == self.bytes_read {
+            let need = max_len - out.len();
+            if self.runs[0].bytes.len() <= need {
+                let head = self.runs.remove(0);
+                let n = head.bytes.len();
+                let mut i: Int = 0;
+                while i < n {
+                    out.push(head.bytes[i]);
+                    i = i + 1;
+                }
+                self.bytes_read = self.bytes_read + (n as UInt64);
+            } else {
+                let mut i: Int = 0;
+                while i < need {
+                    out.push(self.runs[0].bytes[i]);
+                    i = i + 1;
+                }
+                let tail = self.runs[0].bytes.split_off(need);
+                self.runs[0].bytes = tail;
+                self.runs[0].start = self.runs[0].start + (need as UInt64);
+                self.bytes_read = self.bytes_read + (need as UInt64);
+            }
         }
         let is_fin = match self.final_size {
             Maybe.Some(fs) => self.bytes_read >= fs,

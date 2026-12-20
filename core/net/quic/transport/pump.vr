@@ -54,12 +54,13 @@ module core.net.quic.transport.pump;
 mount core.collections.list.{List};
 mount core.time.instant.{Instant};
 mount core.async.cancellation.{CancellationToken};
+mount core.async.timer.{sleep_until};
 mount core.net.addr.{SocketAddr};
 
 mount core.net.quic.frame.{QuicFrame, decode_all_frames};
 mount core.net.quic.packet.{LongPacketType};
 mount core.net.quic.recovery.{PnSpaceKind};
-mount core.net.quic.error.{QuicError};
+mount core.net.quic.error.{QuicError, TransportErrorCode};
 mount core.net.quic.path.{QuicPath, PathManager};
 mount core.net.quic.connection_sm.{ConnState, QuicSpaceKeys};
 mount core.net.quic.connection_sm.rx.{InboundPacket};
@@ -166,6 +167,12 @@ public type ConnectionPump is {
     /// `max_idle_timeout` transport parameter arrives; callers invoke
     /// `arm_idle_timer` once the local+peer values are known.
     idle:             Maybe<IdleTimeoutTracker>,
+    /// Inbound RFC 9221 unreliable datagrams queued for the application.
+    received_datagrams: List<List<Byte>>,
+    /// Peer-supplied CONNECTION_CLOSE details `(code, reason, is_application)`.
+    peer_close_info:  Maybe<(UInt64, Text, Bool)>,
+    /// Set once HANDSHAKE_DONE has been observed on the client.
+    handshake_done_seen: Bool,
 };
 
 public type PumpPhase is PumpInitial | PumpHandshake | PumpOneRtt | PumpClosing | PumpDraining;
@@ -202,6 +209,9 @@ implement ConnectionPump {
             pending:         [List<QuicFrame>.new(), List<QuicFrame>.new(), List<QuicFrame>.new()],
             ack_due:         [false; 3],
             idle:            Maybe.None,
+            received_datagrams: [],
+            peer_close_info: Maybe.None,
+            handshake_done_seen: false,
         }
     }
 
@@ -229,6 +239,9 @@ implement ConnectionPump {
             pending:         [List<QuicFrame>.new(), List<QuicFrame>.new(), List<QuicFrame>.new()],
             ack_due:         [false; 3],
             idle:            Maybe.Some(IdleTimeoutTracker.new(local_idle_ms, 0_u64, now)),
+            received_datagrams: [],
+            peer_close_info: Maybe.None,
+            handshake_done_seen: false,
         }
     }
 
@@ -249,13 +262,30 @@ implement ConnectionPump {
         loop {
             self.tick(transport, Instant.now()).await?;
             if self.is_drained(Instant.now()) { return Result.Ok(()); }
-            select {
-                _ = cancel.cancelled().await => { return Result.Err(PumpError.Cancelled); },
-                packet = UdpRecvFuture.new(transport).await => {
-                    match packet {
-                        Result.Ok(dg) => { let _ = self.process_datagram(dg, Maybe.None)?; },
-                        Result.Err(TransportError.TooLarge(_)) => {},
-                        Result.Err(e) => return Result.Err(PumpError.Transport(e)),
+            match self.next_timer_deadline() {
+                Maybe.Some(deadline) => {
+                    select {
+                        _ = cancel.cancelled().await => { return Result.Err(PumpError.Cancelled); },
+                        _ = sleep_until(deadline).await => {},
+                        packet = UdpRecvFuture.new(transport).await => {
+                            match packet {
+                                Result.Ok(dg) => { let _ = self.process_datagram(dg, Maybe.None)?; },
+                                Result.Err(TransportError.TooLarge(_)) => {},
+                                Result.Err(e) => return Result.Err(PumpError.Transport(e)),
+                            }
+                        },
+                    }
+                },
+                Maybe.None => {
+                    select {
+                        _ = cancel.cancelled().await => { return Result.Err(PumpError.Cancelled); },
+                        packet = UdpRecvFuture.new(transport).await => {
+                            match packet {
+                                Result.Ok(dg) => { let _ = self.process_datagram(dg, Maybe.None)?; },
+                                Result.Err(TransportError.TooLarge(_)) => {},
+                                Result.Err(e) => return Result.Err(PumpError.Transport(e)),
+                            }
+                        },
                     }
                 },
             }
@@ -263,27 +293,16 @@ implement ConnectionPump {
     }
 
     pub(in core.net.quic) async fn tick<T: UdpTransport>(&mut self, transport: &T, now: Instant) -> Result<(), PumpError> {
-        if self.phase_tag is PumpPhase.PumpDraining { return Result.Ok(()); }
-        self.check_timers(now.clone())?;
-
-        // 2b. RFC 9000 §10.1 idle-timeout tick. When the tracker
-        // expires, the spec (§10.2) allows silent close — we
-        // move to Draining with a zero-duration drain expiry so
-        // the outer loop terminates on the next iteration.
-        match &self.idle {
-            Maybe.Some(tracker) => match tracker.tick(now.clone()) {
-                IdleTickResult.Expired => {
-                    self.phase_tag = PumpPhase.PumpDraining;
-                    self.connection.start_draining(now);
-                    return Result.Ok(());
-                },
-                IdleTickResult.Active(_) => {},
-            },
-            Maybe.None => {},
+        let datagrams = self.build_outbound_datagrams(now)?;
+        let mut i = 0;
+        while i < datagrams.len() {
+            match transport.send(datagrams[i].as_slice(), &self.peer_addr, EcnCodepoint.NotEct).await {
+                Result.Ok(()) => {},
+                Result.Err(e) => return Result.Err(PumpError.Transport(e)),
+            }
+            i = i + 1;
         }
-
-        self.check_handshake_progress()?;
-        self.drain_outbound(transport, now).await
+        Result.Ok(())
     }
 
     /// Open and service this connection's datagram before exposing its new
@@ -327,7 +346,10 @@ implement ConnectionPump {
             let (space, pn, frames) = match packet {
                 InboundPacket.Long(p) => {
                     let space = match p.packet_type() {
-                        LongPacketType.Initial => PnSpaceKind.Initial,
+                        LongPacketType.Initial => {
+                            self.connection.update_peer_cid_from_initial(p.scid());
+                            PnSpaceKind.Initial
+                        },
                         LongPacketType.Handshake => PnSpaceKind.Handshake,
                         _ => break,
                     };
@@ -342,7 +364,21 @@ implement ConnectionPump {
                 Result.Err(_) => return Result.Err(PumpError.QuicFrame("decode frames")),
             };
             self.accept_frames(space, pn, frames)?;
-            if space is PnSpaceKind.Handshake { self.paths.active_mut().confirm_handshake_address(); }
+            if space is PnSpaceKind.Handshake {
+                self.paths.active_mut().confirm_handshake_address();
+                if !self.connection.is_client() {
+                    // RFC 9001 §4.9.1: server discards Initial keys on receiving a Handshake packet.
+                    self.connection.discard_initial_keys();
+                    self.pending[PnSpaceKind.Initial.as_index()] = [];
+                    self.ack_due[PnSpaceKind.Initial.as_index()] = false;
+                }
+            }
+            if space is PnSpaceKind.Application && !self.connection.is_client() {
+                // RFC 9001 §4.9.2: server may discard Handshake keys once client sends 1-RTT.
+                self.connection.discard_handshake_keys();
+                self.pending[PnSpaceKind.Handshake.as_index()] = [];
+                self.ack_due[PnSpaceKind.Handshake.as_index()] = false;
+            }
             // The following packet in the same datagram can already use the
             // secrets obtained from this packet's ServerHello or Finished.
             self.check_handshake_progress()?;
@@ -365,10 +401,27 @@ implement ConnectionPump {
     }
 
     fn absorb_dispatch(&mut self, space: PnSpaceKind, mut outcome: DispatchOutcome) -> Result<(), PumpError> {
+        if let Maybe.Some((code, reason_bytes, is_app)) = outcome.close_info() {
+            let reason = Text.from_utf8_lossy(reason_bytes.as_slice());
+            self.peer_close_info = Maybe.Some((code, reason, is_app));
+        }
         if outcome.peer_closed() {
             self.phase_tag = PumpPhase.PumpDraining;
             self.connection.start_draining(Instant.now());
             return Result.Ok(());
+        }
+        let mut dgs = outcome.take_datagrams();
+        while let Maybe.Some(dg) = dgs.pop_front() {
+            self.received_datagrams.push(dg);
+        }
+        if outcome.handshake_done() {
+            self.handshake_done_seen = true;
+            // RFC 9001 §4.9.2: client discards Handshake keys upon HANDSHAKE_DONE.
+            if self.connection.is_client() {
+                self.connection.discard_handshake_keys();
+                self.pending[PnSpaceKind.Handshake.as_index()] = [];
+                self.ack_due[PnSpaceKind.Handshake.as_index()] = false;
+            }
         }
         let chunks = outcome.take_crypto_chunks();
         for chunk in chunks {
@@ -385,82 +438,163 @@ implement ConnectionPump {
     // ==================== step 2: timers ====================
 
     fn check_timers(&mut self, now: Instant) -> Result<(), PumpError> {
-        self.connection.recovery_tick(now);
+        if let Maybe.Some(pto_space) = self.connection.recovery_tick(now) {
+            let idx = pto_space.as_index();
+            if self.pending[idx].is_empty() {
+                self.pending[idx].push(QuicFrame.PingFrame);
+            }
+        }
         Result.Ok(())
     }
 
     // ==================== step 3: outbound ====================
 
-    async fn drain_outbound<T: UdpTransport>(&mut self, transport: &T, now: Instant) -> Result<(), PumpError> {
-        // RFC 9002 §7.7 — pacer's target rate tracks the CC's current
-        // pacing estimate. Refresh once per drain; the bucket refill
-        // inside `Pacer.check/on_packet_sent` handles sub-tick accuracy.
-        self.pacer.set_rate(self.connection.pacing_rate());
+    /// Lock-safe tick + outbound datagram builder (never awaits I/O).
+    /// Runs loss/PTO timers, idle timeout, handshake key promotion, and packs
+    /// MTU-bounded packets for every active packet number space.
+    pub(in core.net.quic) fn build_outbound_datagrams(&mut self, now: Instant) -> Result<List<List<Byte>>, PumpError> {
+        if self.phase_tag is PumpPhase.PumpDraining { return Result.Ok([]); }
+        self.check_timers(now.clone())?;
+        if self.check_idle_expired(now.clone()) { return Result.Ok([]); }
+        self.check_handshake_progress()?;
+        self.pack_outbound_datagrams(now)
+    }
 
-        if let Maybe.Some(deadline) = self.pacing_next_ok {
-            if now < deadline { return Result.Ok(()); }
+    fn check_idle_expired(&mut self, now: Instant) -> Bool {
+        match &self.idle {
+            Maybe.Some(tracker) => match tracker.tick(now.clone()) {
+                IdleTickResult.Expired => {
+                    self.phase_tag = PumpPhase.PumpDraining;
+                    self.connection.start_draining(now);
+                    true
+                },
+                IdleTickResult.Active(_) => false,
+            },
+            Maybe.None => false,
         }
+    }
 
+    fn pack_outbound_datagrams(&mut self, now: Instant) -> Result<List<List<Byte>>, PumpError> {
+        // Pull handshake CRYPTO frames FIRST (before any &mut self calls).
         let mut handshake_frames = self.handshake.take_outbound();
         while let Maybe.Some((space, frame)) = handshake_frames.pop_front() {
             self.pending[space.as_index()].push(frame);
         }
 
+        // RFC 9002 §7.7 — pacer's target rate tracks the CC's current pacing estimate.
+        self.pacer.set_rate(self.connection.pacing_rate());
+        if let Maybe.Some(deadline) = self.pacing_next_ok {
+            if now < deadline { return Result.Ok([]); }
+        }
+
+        if self.phase_tag is PumpPhase.PumpOneRtt {
+            let mut fc_updates = self.connection.take_flow_control_updates();
+            if !fc_updates.is_empty() {
+                self.pending[PnSpaceKind.Application.as_index()].append(&mut fc_updates);
+            }
+        }
+
+        let mut out_datagrams: List<List<Byte>> = [];
         let mut i = 0;
         while i < 3 {
             let space = match i {
-                0 => PnSpaceKind.Initial, 1 => PnSpaceKind.Handshake, _ => PnSpaceKind.Application,
+                0 => PnSpaceKind.Initial,
+                1 => PnSpaceKind.Handshake,
+                _ => PnSpaceKind.Application,
             };
-            let mut frames = self.pending[i].split_off(0);
-            if i == 2 && frames.is_empty() && self.phase_tag is PumpPhase.PumpOneRtt {
-                frames = self.connection.take_stream_frames();
-            }
-            let mut included_ack = false;
-            if self.ack_due[i] {
-                if let Maybe.Some(ack) = self.connection.pending_ack(space) {
-                    frames.push(ack);
-                    included_ack = true;
+
+            // 1. Drain pending control / CRYPTO / DATAGRAM frames in MTU-safe batches.
+            let mut sent_in_space = 0;
+            while sent_in_space < 16 {
+                let mut batch: List<QuicFrame> = take_mtu_batch(&mut self.pending[i], 1120);
+                let mut included_ack = false;
+                if self.ack_due[i] {
+                    if let Maybe.Some(ack) = self.connection.pending_ack(space) {
+                        batch.push(ack);
+                        included_ack = true;
+                    }
                 }
-            }
-            if !frames.is_empty() {
-                match self.send_packet_in_space(transport, space, frames, now).await? {
-                    Maybe.Some(mut deferred) => {
-                        if included_ack { let _ = deferred.pop(); }
-                        self.pending[i] = deferred;
+                if batch.is_empty() { break; }
+                match self.prepare_packet_in_space(space, batch, now.clone())? {
+                    Result.Ok(wire) => {
+                        if included_ack { self.ack_due[i] = false; }
+                        out_datagrams.push(wire);
+                        if space is PnSpaceKind.Handshake && self.connection.is_client() && self.pending[0].is_empty() {
+                            // RFC 9001 §4.9.1: client discards Initial keys when sending first Handshake packet.
+                            self.connection.discard_initial_keys();
+                            self.ack_due[0] = false;
+                        }
+                        sent_in_space = sent_in_space + 1;
                     },
-                    Maybe.None => if included_ack { self.ack_due[i] = false; },
+                    Result.Err(mut deferred) => {
+                        if included_ack { let _ = deferred.pop(); }
+                        // Preserve remaining pending frames after deferred batch.
+                        let mut rest = self.pending[i].split_off(0);
+                        deferred.append(&mut rest);
+                        self.pending[i] = deferred;
+                        break;
+                    },
                 }
             }
+
+            // 2. Drain application STREAM frames across multiple packets while credit allows.
+            if i == 2 && self.phase_tag is PumpPhase.PumpOneRtt {
+                let mut stream_pkts = 0;
+                while stream_pkts < 16 {
+                    let mut frames = self.connection.take_stream_frames();
+                    if frames.is_empty() { break; }
+                    let mut included_ack = false;
+                    if self.ack_due[2] {
+                        if let Maybe.Some(ack) = self.connection.pending_ack(PnSpaceKind.Application) {
+                            frames.push(ack);
+                            included_ack = true;
+                        }
+                    }
+                    match self.prepare_packet_in_space(PnSpaceKind.Application, frames, now.clone())? {
+                        Result.Ok(wire) => {
+                            if included_ack { self.ack_due[2] = false; }
+                            out_datagrams.push(wire);
+                            stream_pkts = stream_pkts + 1;
+                        },
+                        Result.Err(mut deferred) => {
+                            if included_ack { let _ = deferred.pop(); }
+                            self.pending[2].append(&mut deferred);
+                            break;
+                        },
+                    }
+                }
+            }
+
             i = i + 1;
         }
-        Result.Ok(())
+        Result.Ok(out_datagrams)
     }
 
     fn within_amplification_limit(&self, size: UInt64) -> Bool {
         path_control.gate_outbound(self.paths.active(), size) >= size
     }
 
-    async fn send_packet_in_space<T: UdpTransport>(
+    fn prepare_packet_in_space(
         &mut self,
-        transport: &T,
         space: PnSpaceKind,
         frames: List<QuicFrame>,
         now: Instant,
-    ) -> Result<Maybe<List<QuicFrame>>, PumpError> {
+    ) -> Result<Result<List<Byte>, List<QuicFrame>>, PumpError> {
         let (pn, wire) = match self.connection.protect_outbound(space, &frames) {
             Result.Ok(Maybe.Some(packet)) => packet,
-            Result.Ok(Maybe.None) => return Result.Ok(Maybe.Some(frames)),
+            Result.Ok(Maybe.None) => return Result.Ok(Result.Err(frames)),
             Result.Err(_) => return Result.Err(PumpError.Crypto(Text.from("protect outgoing packet"))),
         };
 
         // Gate outbound against path anti-amplification.
-        if !self.within_amplification_limit(wire.len() as UInt64) { return Result.Ok(Maybe.Some(frames)); }
+        if !self.within_amplification_limit(wire.len() as UInt64) {
+            return Result.Ok(Result.Err(frames));
+        }
 
-        // RFC 9002 §7.7 pacing admission. The Initial PN space is
-        // exempted so the first handshake packet isn't held up by an
-        // empty bucket before cwnd/rate has been measured.
+        // RFC 9002 §7.7 pacing admission. Initial space is exempted.
         let bytes_u64 = wire.len() as UInt64;
-        let allow = !any_ack_eliciting(&frames) || match space {
+        let tx_ack_eliciting = any_ack_eliciting(&frames);
+        let allow = !tx_ack_eliciting || match space {
             PnSpaceKind.Initial => true,
             _ => match self.pacer.check(bytes_u64, now.clone()) {
                 PacerDecision.Send => true,
@@ -471,27 +605,17 @@ implement ConnectionPump {
                 },
             },
         };
-        if !allow { return Result.Ok(Maybe.Some(frames)); }
+        if !allow { return Result.Ok(Result.Err(frames)); }
         self.pacing_next_ok = Maybe.None;
 
-        // Charge recovery, pacing and amplification only after transport acceptance.
-        match transport.send(wire.as_slice(), &self.peer_addr, EcnCodepoint.NotEct).await {
-            Result.Ok(()) => {}, Result.Err(e) => return Result.Err(PumpError.Transport(e)),
-        }
-        let tx_ack_eliciting = any_ack_eliciting(&frames);
-        self.connection.record_outbound(space, pn, now, wire.len() as UInt32, frames);
-        path_control.on_outbound_bytes(&mut self.paths, wire.len() as UInt64);
-        // Drain the token bucket by the actual datagram size.
+        self.connection.record_outbound(space, pn, now.clone(), wire.len() as UInt32, frames);
+        path_control.on_outbound_bytes(&mut self.paths, bytes_u64);
         self.pacer.on_packet_sent(bytes_u64, now.clone());
-        // §10.1.1 — outbound reset only on the first ack-eliciting
-        // send since the last activity; `on_packet_sent` on the
-        // tracker enforces this with its `since_last_send` gate.
         match &mut self.idle {
-            Maybe.Some(t) => t.on_packet_sent(now.clone(), tx_ack_eliciting),
+            Maybe.Some(t) => t.on_packet_sent(now, tx_ack_eliciting),
             Maybe.None => {},
         }
-
-        Result.Ok(Maybe.None)
+        Result.Ok(Result.Ok(wire))
     }
 
     // ==================== phase promotion ====================
@@ -519,11 +643,18 @@ implement ConnectionPump {
             Maybe.None => return Result.Ok(()),
         };
         if let Maybe.Some(raw) = peer_parameters {
-            let timeout = self.connection.accept_client_parameters(raw.as_slice())
-                .map_err(|error| PumpError.Quic(error))?;
-            let local = self.connection.local_idle_timeout_ms();
-            self.arm_idle_timer(local, timeout, Instant.now());
-            self.pending[PnSpaceKind.Application.as_index()].push(QuicFrame.HandshakeDone);
+            if self.connection.is_client() {
+                let timeout = self.connection.accept_server_parameters(raw.as_slice())
+                    .map_err(|error| PumpError.Quic(error))?;
+                let local = self.connection.local_idle_timeout_ms();
+                self.arm_idle_timer(local, timeout, Instant.now());
+            } else {
+                let timeout = self.connection.accept_client_parameters(raw.as_slice())
+                    .map_err(|error| PumpError.Quic(error))?;
+                let local = self.connection.local_idle_timeout_ms();
+                self.arm_idle_timer(local, timeout, Instant.now());
+                self.pending[PnSpaceKind.Application.as_index()].push(QuicFrame.HandshakeDone);
+            }
         }
         self.connection.install_application_keys(tx, rx);
         self.negotiated_hash = Maybe.Some(hash);
@@ -537,6 +668,236 @@ implement ConnectionPump {
     public fn phase(&self) -> PumpPhase { self.phase_tag }
     public fn peer_addr(&self) -> SocketAddr { self.peer_addr }
 
+    pub(in core.net.quic) fn is_established(&self) -> Bool {
+        self.phase_tag is PumpPhase.PumpOneRtt
+    }
+
+    pub(in core.net.quic) fn next_timer_deadline(&self) -> Maybe<Instant> {
+        let mut best: Maybe<Instant> = self.connection.loss_timer_fires_at();
+        if let Maybe.Some(p) = self.pacing_next_ok {
+            best = match best {
+                Maybe.None => Maybe.Some(p),
+                Maybe.Some(cur) => if p < cur { Maybe.Some(p) } else { Maybe.Some(cur) },
+            };
+        }
+        if let Maybe.Some(tracker) = &self.idle {
+            if let Maybe.Some(id) = tracker.deadline() {
+                best = match best {
+                    Maybe.None => Maybe.Some(id),
+                    Maybe.Some(cur) => if id < cur { Maybe.Some(id) } else { Maybe.Some(cur) },
+                };
+            }
+        }
+        best
+    }
+
+    pub(in core.net.quic) fn open_bidi_stream(&mut self) -> Result<UInt64, QuicError> {
+        if !(self.phase_tag is PumpPhase.PumpOneRtt) { return Result.Err(QuicError.Closed); }
+        self.connection.open_bidi_stream()
+    }
+
+    pub(in core.net.quic) fn open_uni_stream(&mut self) -> Result<UInt64, QuicError> {
+        if !(self.phase_tag is PumpPhase.PumpOneRtt) { return Result.Err(QuicError.Closed); }
+        self.connection.open_uni_stream()
+    }
+
+    pub(in core.net.quic) fn write_stream(&mut self, sid: UInt64, bytes: &[Byte]) -> Result<Int, QuicError> {
+        if !(self.phase_tag is PumpPhase.PumpOneRtt) { return Result.Err(QuicError.Closed); }
+        self.connection.write_stream(sid, bytes)
+    }
+
+    pub(in core.net.quic) fn finish_stream(&mut self, sid: UInt64) -> Result<(), QuicError> {
+        if !(self.phase_tag is PumpPhase.PumpOneRtt) { return Result.Err(QuicError.Closed); }
+        self.connection.finish_stream(sid)
+    }
+
+    pub(in core.net.quic) fn read_stream(&mut self, sid: UInt64, max_len: Int) -> Result<(List<Byte>, Bool), QuicError> {
+        self.connection.read_stream(sid, max_len)
+    }
+
+    pub(in core.net.quic) fn reset_stream(&mut self, sid: UInt64, code: UInt64) {
+        if let Maybe.Some(frame) = self.connection.reset_send_stream(sid, code) {
+            self.pending[PnSpaceKind.Application.as_index()].push(frame);
+        }
+    }
+
+    pub(in core.net.quic) fn stop_sending_stream(&mut self, sid: UInt64, code: UInt64) {
+        if let Maybe.Some(frame) = self.connection.stop_sending_stream(sid, code) {
+            self.pending[PnSpaceKind.Application.as_index()].push(frame);
+        }
+    }
+
+    pub(in core.net.quic) fn queue_datagram(&mut self, data: &[Byte]) -> Result<(), QuicError> {
+        if !(self.phase_tag is PumpPhase.PumpOneRtt) { return Result.Err(QuicError.Closed); }
+        let peer_max = match self.connection.peer_max_datagram_size() {
+            Maybe.Some(lim) if lim > 0_u64 => lim,
+            _ => return Result.Err(QuicError.TransportError {
+                code: TransportErrorCode.new(TransportErrorCode.PROTOCOL_VIOLATION),
+                frame_type: 0x30_u64,
+                reason: "peer did not negotiate QUIC datagrams".to_text(),
+            }),
+        };
+        let wire_est = (data.len() + 8) as UInt64;
+        if wire_est > peer_max || data.len() > 1100 {
+            return Result.Err(QuicError.TransportError {
+                code: TransportErrorCode.new(TransportErrorCode.PROTOCOL_VIOLATION),
+                frame_type: 0x30_u64,
+                reason: "datagram payload exceeds negotiated max_datagram_frame_size or MTU".to_text(),
+            });
+        }
+        let payload = List.from_slice(data);
+        self.pending[PnSpaceKind.Application.as_index()].push(QuicFrame.Datagram {
+            data: payload,
+            with_length: true,
+        });
+        Result.Ok(())
+    }
+
+    pub(in core.net.quic) fn close_application_with_reason(&mut self, code: UInt64, reason: List<Byte>)
+        -> Result<Maybe<List<Byte>>, PumpError>
+    {
+        if self.phase_tag is PumpPhase.PumpOneRtt {
+            let frames: List<QuicFrame> = [QuicFrame.ConnectionCloseApplication {
+                error_code: code,
+                reason: reason,
+            }];
+            let built = match self.prepare_packet_in_space(PnSpaceKind.Application, frames, Instant.now())? {
+                Result.Ok(wire) => Maybe.Some(wire),
+                Result.Err(_) => Maybe.None,
+            };
+            self.phase_tag = PumpPhase.PumpDraining;
+            self.connection.start_draining(Instant.now());
+            return Result.Ok(built);
+        }
+        self.phase_tag = PumpPhase.PumpDraining;
+        Result.Ok(Maybe.None)
+    }
+
+    pub(in core.net.quic) fn take_received_datagram(&mut self) -> Maybe<List<Byte>> {
+        self.received_datagrams.pop_front()
+    }
+
+    pub(in core.net.quic) fn take_new_peer_streams(&mut self) -> List<UInt64> {
+        if !(self.phase_tag is PumpPhase.PumpOneRtt) { return []; }
+        self.connection.take_new_peer_streams()
+    }
+
+    pub(in core.net.quic) fn take_peer_close(&mut self) -> Maybe<(UInt64, Text, Bool)> {
+        self.peer_close_info.take()
+    }
+
+    /// Single-call event harvest for runtime callers (avoids sequential field borrows).
+    pub(in core.net.quic) fn drain_pending_events(&mut self)
+        -> (Bool, List<UInt64>, List<List<Byte>>, Maybe<(UInt64, Text, Bool)>)
+    {
+        let est = self.phase_tag is PumpPhase.PumpOneRtt;
+        let new_streams: List<UInt64> = if est {
+            self.connection.take_new_peer_streams()
+        } else {
+            []
+        };
+        let dgs = self.received_datagrams.split_off(0);
+        let peer_close = self.peer_close_info.take();
+        (est, new_streams, dgs, peer_close)
+    }
+
+    /// Single-call datagram ingress + timer/handshake tick + outbound build + event harvest.
+    pub(in core.net.quic) fn step_and_drain(
+        &mut self,
+        dg: Maybe<InboundDatagram>,
+        first: Maybe<InboundPacket>,
+        now: Instant,
+    ) -> Result<(List<List<Byte>>, Bool, Bool, List<UInt64>, List<List<Byte>>, Maybe<(UInt64, Text, Bool)>), PumpError> {
+        if let Maybe.Some(pkt) = dg {
+            let _ = self.process_datagram(pkt, first)?;
+        }
+        let out = self.build_outbound_datagrams(now.clone())?;
+        let done = self.is_drained(now.clone()) || self.expired(now);
+        let (est, new_streams, dgs, peer_close) = self.drain_pending_events();
+        Result.Ok((out, est, done, new_streams, dgs, peer_close))
+    }
+
+    pub(in core.net.quic) fn open_bidi_and_build(&mut self, now: Instant)
+        -> Result<(UInt64, List<List<Byte>>), PumpError>
+    {
+        let sid = match self.open_bidi_stream() {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(PumpError.Quic(e)),
+        };
+        let out = self.build_outbound_datagrams(now)?;
+        Result.Ok((sid, out))
+    }
+
+    pub(in core.net.quic) fn open_uni_and_build(&mut self, now: Instant)
+        -> Result<(UInt64, List<List<Byte>>), PumpError>
+    {
+        let sid = match self.open_uni_stream() {
+            Result.Ok(s) => s,
+            Result.Err(e) => return Result.Err(PumpError.Quic(e)),
+        };
+        let out = self.build_outbound_datagrams(now)?;
+        Result.Ok((sid, out))
+    }
+
+    pub(in core.net.quic) fn write_stream_and_build(&mut self, sid: UInt64, bytes: &[Byte], now: Instant)
+        -> Result<(Int, List<List<Byte>>), PumpError>
+    {
+        let n = match self.write_stream(sid, bytes) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(PumpError.Quic(e)),
+        };
+        let out = self.build_outbound_datagrams(now)?;
+        Result.Ok((n, out))
+    }
+
+    pub(in core.net.quic) fn finish_stream_and_build(&mut self, sid: UInt64, now: Instant)
+        -> Result<List<List<Byte>>, PumpError>
+    {
+        match self.finish_stream(sid) {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(PumpError.Quic(e)),
+        }
+        self.build_outbound_datagrams(now)
+    }
+
+    pub(in core.net.quic) fn reset_stream_and_build(&mut self, sid: UInt64, code: UInt64, now: Instant)
+        -> Result<List<List<Byte>>, PumpError>
+    {
+        self.reset_stream(sid, code);
+        self.build_outbound_datagrams(now)
+    }
+
+    pub(in core.net.quic) fn stop_sending_and_build(&mut self, sid: UInt64, code: UInt64, now: Instant)
+        -> Result<List<List<Byte>>, PumpError>
+    {
+        self.stop_sending_stream(sid, code);
+        self.build_outbound_datagrams(now)
+    }
+
+    pub(in core.net.quic) fn queue_datagram_and_build(&mut self, data: &[Byte], now: Instant)
+        -> Result<List<List<Byte>>, PumpError>
+    {
+        match self.queue_datagram(data) {
+            Result.Ok(()) => {},
+            Result.Err(e) => return Result.Err(PumpError.Quic(e)),
+        }
+        self.build_outbound_datagrams(now)
+    }
+
+    pub(in core.net.quic) fn read_stream_and_build(&mut self, sid: UInt64, max_len: Int, now: Instant)
+        -> Result<(List<Byte>, Bool, List<List<Byte>>), PumpError>
+    {
+        let (bytes, fin) = match self.read_stream(sid, max_len) {
+            Result.Ok(pair) => pair,
+            Result.Err(e) => return Result.Err(PumpError.Quic(e)),
+        };
+        if !bytes.is_empty() || fin {
+            let out = self.build_outbound_datagrams(now)?;
+            return Result.Ok((bytes, fin, out));
+        }
+        Result.Ok((bytes, fin, []))
+    }
+
     pub(in core.net) fn take_stream_input(&mut self) -> Maybe<StreamInput> {
         if self.phase_tag is PumpPhase.PumpOneRtt { return self.connection.take_stream_input(); }
         Maybe.None
@@ -544,10 +905,12 @@ implement ConnectionPump {
 
     pub(in core.net.quic) async fn close_application<T: UdpTransport>(&mut self, transport: &T, code: UInt64)
         -> Result<(), PumpError> {
-        if self.phase_tag is PumpPhase.PumpOneRtt {
-            let frames: List<QuicFrame> = [QuicFrame.ConnectionCloseApplication { error_code: code, reason: [] }];
-            let _ = self.send_packet_in_space(transport, PnSpaceKind.Application, frames, Instant.now()).await?;
-            self.phase_tag = PumpPhase.PumpDraining;
+        let empty: List<Byte> = [];
+        if let Maybe.Some(wire) = self.close_application_with_reason(code, empty)? {
+            match transport.send(wire.as_slice(), &self.peer_addr, EcnCodepoint.NotEct).await {
+                Result.Ok(()) => {},
+                Result.Err(e) => return Result.Err(PumpError.Transport(e)),
+            }
         }
         Result.Ok(())
     }
@@ -582,10 +945,10 @@ implement ConnectionPump {
 
 fn application_parameters(output: &HandshakeOutput)
     -> Result<(HashKind, AeadKind, QuicSpaceKeys, QuicSpaceKeys, Maybe<List<Byte>>), PumpError> {
-    let peer = match output {
+    let peer: Maybe<List<Byte>> = match output {
         HandshakeOutput.ServerHandshakeOutput(server) => Maybe.Some(server.peer_quic_parameters()
             .ok_or(PumpError.Handshake("missing QUIC transport parameters"))?),
-        HandshakeOutput.ClientHandshakeOutput(_) => Maybe.None,
+        HandshakeOutput.ClientHandshakeOutput(client) => client.peer_quic_parameters(),
     };
     let (hash, aead, tx, rx) = application_packet_keys(output)?;
     Result.Ok((hash, aead, tx, rx, peer))
@@ -613,6 +976,39 @@ fn directional_packet_keys(aead: &AeadKind, tx: &TrafficSecret, rx: &TrafficSecr
     let sending = derive_space_keys(tx, aead).map_err(|_| PumpError.Crypto("derive sending keys"))?;
     let receiving = derive_space_keys(rx, aead).map_err(|_| PumpError.Crypto("derive receiving keys"))?;
     Result.Ok((sending, receiving))
+}
+
+fn estimate_frame_wire_len(frame: &QuicFrame) -> Int {
+    match frame {
+        QuicFrame.CryptoFrame { data, .. } => 18 + data.len(),
+        QuicFrame.StreamFrame { data, .. } => 26 + data.len(),
+        QuicFrame.Datagram { data, .. } => 10 + data.len(),
+        QuicFrame.NewToken(tok) => 10 + tok.len(),
+        QuicFrame.ConnectionCloseTransport { reason, .. } => 26 + reason.len(),
+        QuicFrame.ConnectionCloseApplication { reason, .. } => 18 + reason.len(),
+        QuicFrame.AckFrame { ranges, .. } => 32 + ranges.len() * 16,
+        QuicFrame.PaddingRun(n) => *n,
+        _ => 48,
+    }
+}
+
+fn take_mtu_batch(queue: &mut List<QuicFrame>, max_bytes: Int) -> List<QuicFrame> {
+    let mut batch: List<QuicFrame> = [];
+    let mut used = 0;
+    while !queue.is_empty() {
+        let est = estimate_frame_wire_len(&queue[0]);
+        if !batch.is_empty() && used + est > max_bytes {
+            break;
+        }
+        match queue.pop_front() {
+            Maybe.Some(frame) => {
+                used = used + est;
+                batch.push(frame);
+            },
+            Maybe.None => break,
+        }
+    }
+    batch
 }
 
 fn any_ack_eliciting(frames: &List<QuicFrame>) -> Bool {

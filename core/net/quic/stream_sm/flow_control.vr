@@ -66,6 +66,10 @@ public type ConnFlowControl is {
     next_stream_uni_local:   UInt64,
     streams_bidi_remote_opened: UInt64,
     streams_uni_remote_opened:  UInt64,
+
+    // Per-stream initial receive limits from local TransportParams.
+    initial_recv_bidi: UInt64,
+    initial_recv_uni:  UInt64,
 };
 
 implement ConnFlowControl {
@@ -90,7 +94,18 @@ implement ConnFlowControl {
             next_stream_uni_local:   0_u64,
             streams_bidi_remote_opened: 0_u64,
             streams_uni_remote_opened:  0_u64,
+            initial_recv_bidi: 65536_u64,
+            initial_recv_uni:  65536_u64,
         }
+    }
+
+    pub(in core.net.quic) fn set_initial_stream_recv_limits(&mut self, bidi: UInt64, uni: UInt64) {
+        self.initial_recv_bidi = bidi;
+        self.initial_recv_uni = uni;
+    }
+
+    pub(in core.net.quic) fn initial_stream_recv_limit(&self, stream_id: UInt64) -> UInt64 {
+        if (stream_id & 2_u64) != 0_u64 { self.initial_recv_uni } else { self.initial_recv_bidi }
     }
 
     /// Budget remaining for us to send new application data on this

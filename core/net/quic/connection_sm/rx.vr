@@ -141,6 +141,7 @@ implement InboundLongPacket {
     public fn payload(&self) -> &[Byte] { self.payload.as_slice() }
     public fn consumed(&self) -> Int { self.consumed }
     pub(in core.net.quic) fn packet_type(&self) -> &LongPacketType { &self.ptype }
+    pub(in core.net.quic) fn scid(&self) -> ConnectionId { self.scid }
 }
 
 implement InboundShortPacket {

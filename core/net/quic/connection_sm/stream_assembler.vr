@@ -108,25 +108,29 @@ public fn assemble_stream_frames(
     let n = send_streams.len();
     if n == 0 || remaining <= 0 { return (frames, cursor_start); }
 
+    let mut local_send = replace(send_streams, []);
     let mut cursor = (cursor_start % (n as UInt64)) as Int;
     let mut next = cursor;
     let mut visited: Int = 0;
     while visited < n && remaining >= 3 {
-        let slot = &mut send_streams[cursor];
-        let sid = slot.0;
-        match slot.1.take_stream_frame(sid, remaining, credit) {
-            Maybe.Some((frame, wire, payload)) => {
-                frames.push(frame);
-                remaining = remaining - wire;
-                credit = credit - payload;
-                flow.on_bytes_sent(payload);
-                next = (cursor + 1) % n;
-            },
-            Maybe.None => {},
+        {
+            let slot = &mut local_send[cursor];
+            let sid = slot.0;
+            match slot.1.take_stream_frame(sid, remaining, credit) {
+                Maybe.Some((frame, wire, payload)) => {
+                    frames.push(frame);
+                    remaining = remaining - wire;
+                    credit = credit - payload;
+                    flow.on_bytes_sent(payload);
+                    next = (cursor + 1) % n;
+                },
+                Maybe.None => {},
+            }
         }
         cursor = (cursor + 1) % n;
         visited = visited + 1;
     }
+    let _ = replace(send_streams, local_send);
     (frames, next as UInt64)
 }
 
@@ -150,15 +154,19 @@ public fn maybe_emit_flow_control_updates(
     }
 
     // Per-stream MAX_STREAM_DATA.
+    let mut local_recv = replace(recv_streams, []);
     let mut i: Int = 0;
-    while i < recv_streams.len() {
-        let slot = &mut recv_streams[i];
-        let sid = slot.0;
-        if let Maybe.Some(limit) = slot.1.advance_receive_window(window / 8_u64) {
-            out.push(QuicFrame.MaxStreamData { stream_id: sid, limit: limit });
+    while i < local_recv.len() {
+        {
+            let slot = &mut local_recv[i];
+            let sid = slot.0;
+            if let Maybe.Some(limit) = slot.1.advance_receive_window(window / 8_u64) {
+                out.push(QuicFrame.MaxStreamData { stream_id: sid, limit: limit });
+            }
         }
         i = i + 1;
     }
+    let _ = replace(recv_streams, local_recv);
 
     out
 }

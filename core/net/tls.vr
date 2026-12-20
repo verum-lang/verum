@@ -852,6 +852,13 @@ fn signer_from_private_key(key: &PrivateKey) -> Result<Heap<dyn CertSigner>, Leg
     }
 }
 
+pub(in core.net) fn quic_signer_from_private_key(key: &PrivateKey) -> Result<Heap<dyn CertSigner>, Text> {
+    match signer_from_private_key(key) {
+        Result.Ok(s) => Result.Ok(s),
+        Result.Err(e) => Result.Err(f"{e}"),
+    }
+}
+
 // =============================================================================
 // Handshake Helpers & Record Framing
 // =============================================================================
@@ -1221,15 +1228,24 @@ implement HandshakeRecordIo {
 }
 
 fn build_client_trust_store(config: &TlsConfig) -> Result<TrustStore, LegacyTlsError> {
+    match build_trust_store(&config.root_certs, config.use_system_certs) {
+        Result.Ok(trust) => Result.Ok(trust),
+        Result.Err(msg) => Result.Err(LegacyTlsError.InvalidCertificate(msg)),
+    }
+}
+
+pub(in core.net) fn build_trust_store(extra_certs: &List<Certificate>, use_system: Bool) -> Result<TrustStore, Text> {
     let mut trust = TrustStore.empty();
     let mut i: Int = 0;
-    while i < config.root_certs.len() {
-        let cert = parse_certificate(config.root_certs[i].der_bytes())
-            .map_err(|e| LegacyTlsError.InvalidCertificate(f"invalid root certificate: {e}"))?;
+    while i < extra_certs.len() {
+        let cert = match parse_certificate(extra_certs[i].der_bytes()) {
+            Result.Ok(c) => c,
+            Result.Err(e) => return Result.Err(f"invalid root certificate: {e}"),
+        };
         trust.add(cert);
         i = i + 1;
     }
-    if config.use_system_certs {
+    if use_system {
         let sys_certs = SystemCerts.load();
         let mut j: Int = 0;
         while j < sys_certs.len() {

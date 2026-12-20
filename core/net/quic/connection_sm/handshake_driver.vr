@@ -229,6 +229,41 @@ implement HandshakeDriver {
         }
     }
 
+    /// Construct a client HandshakeDriver with its initial ClientHello flight
+    /// already queued (avoids mutating HandshakeDriver before moving into ConnectionPump).
+    pub(in core.net.quic) fn start_client_driver(sm: ClientSm) -> Result<HandshakeDriver, TlsError> {
+        let (next_sm, wire) = sm.start()?;
+        let mut initial = CryptoStream.new();
+        let mut outbound: List<(PnSpaceKind, QuicFrame)> = [];
+        let max_chunk = 1000;
+        let mut pos = 0;
+        while pos < wire.len() {
+            if wire.len() - pos < 4 { return Result.Err(TlsError.DecodeError); }
+            let body_len = ((wire[pos + 1] as Int) << 16) + ((wire[pos + 2] as Int) << 8)
+                           + (wire[pos + 3] as Int);
+            if body_len > wire.len() - pos - 4 { return Result.Err(TlsError.DecodeError); }
+            let end = pos + 4 + body_len;
+            let space = handshake_space(wire[pos])?;
+            let mut cur = pos;
+            while cur < end {
+                let next = if cur + max_chunk < end { cur + max_chunk } else { end };
+                let bytes = List<Byte>.from_slice(&wire.as_slice()[cur..next]);
+                let offset = initial.reserve_outbound(next - cur)?;
+                outbound.push((space, QuicFrame.crypto_at(offset, bytes)));
+                cur = next;
+            }
+            pos = end;
+        }
+        Result.Ok(HandshakeDriver {
+            role: Maybe.Some(HandshakeRole.AsClient(next_sm)),
+            initial: initial,
+            handshake: CryptoStream.new(),
+            application: CryptoStream.new(),
+            outbound: outbound,
+            connected_secrets: Maybe.None,
+        })
+    }
+
     public fn server(sm: ServerSm) -> HandshakeDriver {
         HandshakeDriver {
             role:       Maybe.Some(HandshakeRole.AsServer(sm)),
@@ -333,7 +368,9 @@ implement HandshakeDriver {
     }
 
     /// A TLS flight may contain ServerHello and Handshake-protected messages in one buffer.
+    /// Chunk messages into <= 1000-byte CRYPTO frames so Certificate flights fit within QUIC MTU.
     fn enqueue_flight(&mut self, wire: List<Byte>) -> Result<(), TlsError> {
+        let max_chunk = 1000;
         let mut pos = 0;
         while pos < wire.len() {
             if wire.len() - pos < 4 { return Result.Err(TlsError.DecodeError); }
@@ -342,9 +379,14 @@ implement HandshakeDriver {
             if body_len > wire.len() - pos - 4 { return Result.Err(TlsError.DecodeError); }
             let end = pos + 4 + body_len;
             let space = handshake_space(wire[pos])?;
-            let bytes = List<Byte>.from_slice(wire.as_slice()[pos..end]);
-            let offset = self.stream_for(space).reserve_outbound(end - pos)?;
-            self.outbound.push((space, QuicFrame.crypto_at(offset, bytes)));
+            let mut cur = pos;
+            while cur < end {
+                let next = if cur + max_chunk < end { cur + max_chunk } else { end };
+                let bytes = List<Byte>.from_slice(&wire.as_slice()[cur..next]);
+                let offset = self.stream_for(space).reserve_outbound(next - cur)?;
+                self.outbound.push((space, QuicFrame.crypto_at(offset, bytes)));
+                cur = next;
+            }
             pos = end;
         }
         Result.Ok(())
