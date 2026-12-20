@@ -1,4 +1,3 @@
-use logos::Logos;
 use verum_ast::span::FileId;
 use verum_common::Text;
 use verum_lexer::{Lexer, TokenKind};
@@ -38,7 +37,7 @@ fn repeated_trivia_retains_following_token_and_eof_spans() {
         let trivia = "// λ comment\r\n /* outer /* nested */ end */ \t".repeat(32_768);
         let prefix = "\u{feff}#!/usr/bin/env verum\n";
         let source = format!("{prefix}{trivia}fn");
-        // Both the raw Logos API and the public lexer must skip iteratively.
+        // Both the raw Scanner API and the public lexer must skip iteratively.
         let mut raw = TokenKind::lexer(&source[prefix.len()..]);
         assert_eq!(raw.next(), Some(Ok(TokenKind::Fn)));
         assert_eq!(raw.span(), trivia.len()..trivia.len() + 2);

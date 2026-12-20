@@ -3,7 +3,6 @@
 //! Defines all token types in the Verum language, including keywords, operators,
 //! literals, and delimiters.
 
-use logos::Logos;
 use verum_ast::span::Span;
 use verum_common::{Maybe, Text};
 
@@ -454,15 +453,12 @@ impl Token {
 
 /// Token kinds in the Verum language.
 ///
-/// Uses the `logos` derive macro for fast lexing.
+/// Tokenized by the native zero-dependency [`crate::scanner::Scanner`].
 ///
 
-#[derive(Logos, Debug, Clone, PartialEq)]
-#[logos(skip r"[ \t\r\n]+")] // Skip whitespace
-#[logos(skip(r"//[^\n]*", allow_greedy = true))] // Skip line comments
+#[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     // Block comment (supports nesting) - handled with custom callback
-    #[regex(r"/\*", skip_block_comment)]
     BlockComment,
 
     // ===== Core Reserved Keywords (only 3!) =====
@@ -470,81 +466,58 @@ pub enum TokenKind {
     // They form the absolute core of Verum syntax: bindings (let), functions (fn),
     // and unified type definitions/assertions (is). All other keywords are contextual.
     /// `let` keyword - Reserved
-    #[token("let")]
     Let,
     /// `fn` keyword - Reserved
-    #[token("fn")]
     Fn,
     /// `is` keyword - Reserved (unified type syntax)
-    #[token("is")]
     Is,
 
     // ===== Primary Keywords (contextual) =====
     /// `type` keyword
-    #[token("type")]
     Type,
     /// `match` keyword
-    #[token("match")]
     Match,
     /// `mount` keyword
-    #[token("mount")]
     Mount,
     /// `link` keyword - alias for `mount` (re-export/import within modules)
-    #[token("link")]
     Link,
 
     // ===== Contextual Keywords =====
     /// `where` keyword
-    #[token("where")]
     Where,
     /// `if` keyword
-    #[token("if")]
     If,
     /// `else` keyword
-    #[token("else")]
     Else,
     /// `while` keyword
-    #[token("while")]
     While,
     /// `for` keyword
-    #[token("for")]
     For,
     /// `loop` keyword
-    #[token("loop")]
     Loop,
     /// `break` keyword
-    #[token("break")]
     Break,
     /// `continue` keyword
-    #[token("continue")]
     Continue,
     /// `return` keyword
-    #[token("return")]
     Return,
     /// `yield` keyword
-    #[token("yield")]
     Yield,
     /// `mut` keyword
-    #[token("mut")]
     Mut,
     /// `const` keyword
-    #[token("const")]
     Const,
     /// `volatile` keyword - volatile pointer type modifier for MMIO
     /// Spec: grammar/verum.ebnf - pointer_type
     /// Example: `*volatile UInt32`, `*volatile mut UInt32`
-    #[token("volatile")]
     Volatile,
     /// `static` keyword
-    #[token("static")]
     Static,
     /// `pure` keyword - explicit purity declaration for functions
     /// Spec: grammar/verum.ebnf v2.12 - function_modifiers
     /// Example: `pure fn add(a: Int, b: Int) -> Int`
-    #[token("pure")]
     Pure,
     /// `meta` keyword
-    #[token("meta")]
     Meta,
     /// `quote` keyword - for staged metaprogramming code generation
     /// Creates TokenStream from quasi-quoted code with interpolation support.
@@ -552,45 +525,34 @@ pub enum TokenKind {
     /// Syntax:
     ///  quote { ... } -- Basic quote, lowers stage by 1
     ///  quote(N) { ... } -- Explicit target stage N
-    #[token("quote")]
     QuoteKeyword,
     /// `stage` keyword - for stage escape syntax in quote expressions
     /// Used within quote interpolations to evaluate at specific stage.
     /// Syntax: $(stage N){ expr }
     /// Spec: grammar/verum.ebnf - quote_stage_escape production
-    #[token("stage")]
     Stage,
     /// `lift` keyword - syntactic sugar for stage escape at current stage
     /// Used within quote blocks to lift compile-time values into generated code.
     /// Syntax: lift(expr) is equivalent to $(stage current){ expr }
     /// Spec: grammar/verum.ebnf - quote_lift production
-    #[token("lift")]
     Lift,
     /// `implement` keyword
-    #[token("implement")]
     Implement,
     /// `protocol` keyword
-    #[token("protocol")]
     Protocol,
     /// `extends` keyword (for protocol extension)
-    #[token("extends")]
     Extends,
     /// `module` keyword
-    #[token("module")]
     Module,
     /// `async` keyword
-    #[token("async")]
     Async,
     /// `await` keyword
-    #[token("await")]
     Await,
     /// `spawn` keyword
-    #[token("spawn")]
     Spawn,
     /// `select` keyword - async select expression
     /// Spec: grammar/verum.ebnf - select_expr
     /// Used for multiplexing over multiple async operations
-    #[token("select")]
     Select,
     /// `nursery` keyword - structured concurrency scope
     /// Guarantees all spawned tasks complete before scope exits.
@@ -598,133 +560,99 @@ pub enum TokenKind {
     /// and error recovery via `recover` blocks.
     /// Syntax: `nursery { spawn task1(); spawn task2(); }`
     /// With options: `nursery(timeout: 5000, max_tasks: 100, on_error: cancel_all) { ... }`
-    #[token("nursery")]
     Nursery,
     /// `unsafe` keyword
-    #[token("unsafe")]
     Unsafe,
     /// `ref` keyword
-    #[token("ref")]
     Ref,
     /// `move` keyword
-    #[token("move")]
     Move,
     /// `as` keyword
-    #[token("as")]
     As,
     /// `in` keyword
-    #[token("in")]
     In,
     /// `true` literal
-    #[token("true")]
     True,
     /// `false` literal
-    #[token("false")]
     False,
     /// `None` variant
-    #[token("None")]
     None,
     /// `Some` variant
-    #[token("Some")]
     Some,
     /// `Ok` variant
-    #[token("Ok")]
     Ok,
     /// `Err` variant
-    #[token("Err")]
     Err,
     /// `self` value
-    #[token("self")]
     SelfValue,
     /// `Self` type
-    #[token("Self")]
     SelfType,
     /// `public` visibility
-    #[token("public")]
     Public,
     /// `internal` visibility
-    #[token("internal")]
     Internal,
     /// `protected` visibility
-    #[token("protected")]
     Protected,
     /// `private` visibility (optional, default if not specified)
-    #[token("private")]
     Private,
     /// `stream` keyword - lazy, reusable stream comprehensions and literals
     /// Syntax: `stream[expr for pattern in iter]` produces `Stream<T>`
     /// Supports filter clauses: `stream[x for x in list if predicate(x)]`
-    #[token("stream")]
     Stream,
     /// `set` keyword - set comprehensions: `set{x for x in items}`
     /// Produces `Set<T>`. Supports filter clauses and nested iteration.
-    #[token("set")]
     Set,
     /// `gen` keyword - lazy, single-pass generator expressions: `gen{x for x in items}`
     /// Produces `Iterator<T>`. Computes values on demand. Mirrors `set{...}` syntax.
-    #[token("gen")]
     Gen,
     /// `defer` keyword
-    #[token("defer")]
     Defer,
     /// `errdefer` keyword - error-path-only cleanup (Zig-inspired)
     /// Spec: grammar/verum.ebnf v2.8 - Section 2.13 defer_stmt
     /// Only executes when scope exits via error path
-    #[token("errdefer")]
     Errdefer,
     /// `throw` keyword - throw expression for error values
     /// Spec: grammar/verum.ebnf - throw_expr
     /// Example: throw ValidationError.Empty;
-    #[token("throw")]
     Throw,
     /// `throws` keyword - typed error boundaries (Swift 6-inspired)
     /// Spec: grammar/verum.ebnf v2.8 - Section 2.4 throws_clause
     /// Example: fn parse(input: Text) throws(ParseError) -> AST
-    #[token("throws")]
     Throws,
     /// `using` keyword - declares required runtime contexts (dependency injection)
     /// Functions declare capabilities: `fn process() -> T using [Database, Logger]`
     /// Single context allows omitting brackets: `using Database`
     /// Multiple contexts require brackets: `using [Database, Logger]`
     /// Context groups: `using WebContext = [Database, Logger, Auth]`
-    #[token("using")]
     Using,
     /// `context` keyword - declares context interfaces for dependency injection
     /// Syntax: `context Database { fn query(sql: Text) -> Result<Rows>; }`
     /// Contexts are NOT types -- they are runtime DI interfaces (~5-30ns lookup overhead)
-    #[token("context")]
     Context,
     /// `provide` keyword - installs a context provider in the current scope
     /// Syntax: `provide Database = PostgresDb::new(url);`
     /// Lexically scoped: provider is active for the enclosing block only.
     /// All contexts must be explicitly provided before use.
-    #[token("provide")]
     Provide,
     /// `inject` keyword - Level 1 static dependency injection expression.
     /// Resolves a dependency from the DI container at compile-time.
     /// Syntax: `let db = inject DatabaseService;`
     /// Cost: 0ns for Singleton (field access), ~3ns for Request, ~8ns for Transient.
-    #[token("inject")]
     Inject,
     /// `layer` keyword - composable context layer definitions.
     /// Groups provide statements with dependency resolution for modular DI.
     /// Syntax: `layer AppLayer { provide Ctx = expr; }` or `layer Combined = A + B;`
-    #[token("layer")]
     Layer,
     /// `ffi` keyword - foreign function interface boundary declarations
     /// Only C ABI is supported. FFI boundaries are compile-time specifications, not types.
     /// Syntax: `ffi LibName { @extern("C") fn func(params) -> ret; }`
     /// Values cannot have FFI boundary "types"; boundaries describe cross-language interfaces.
-    #[token("ffi")]
     Ffi,
     /// `try` keyword
-    #[token("try")]
     Try,
     /// `checked` keyword
-    #[token("checked")]
     Checked,
     /// `pub` keyword (preferred over `public`)
-    #[token("pub")]
     Pub,
     // NOTE: 'default' is a CONTEXTUAL keyword, not reserved.
     // It's parsed as an identifier and checked contextually in the parser.
@@ -736,71 +664,55 @@ pub enum TokenKind {
     // provide, finally, recover, invariant, decreases, stream, tensor, affine,
     // linear, public, internal, protected, ensures, requires, result
     /// `super` keyword - parent module reference
-    #[token("super")]
     Super,
 
     /// `cog`/`crate` keyword - cog root reference
-    #[token("cog")]
-    #[token("crate")]
     Cog,
 
     /// `invariant` keyword - loop/type invariants in verification
-    #[token("invariant")]
     Invariant,
 
     /// `decreases` keyword - termination proofs
-    #[token("decreases")]
     Decreases,
 
     /// `tensor` keyword - tensor types and operations
-    #[token("tensor")]
     Tensor,
 
     /// `affine` keyword - affine types (use-once semantics)
-    #[token("affine")]
     Affine,
 
     /// `linear` keyword - linear types (use-exactly-once semantics)
-    #[token("linear")]
     Linear,
 
     /// `cofix` keyword - coinductive fixpoint for infinite recursive definitions
     /// Used with coinductive types (e.g., infinite streams) where a productivity
     /// checker ensures termination by verifying that each recursive call produces
     /// at least one constructor (guarded corecursion). Part of the dependent types extension.
-    #[token("cofix")]
     Cofix,
 
     /// `inductive` keyword - inductive type definition (defined by constructors)
     /// Used for types with well-founded recursion and structural induction.
     /// Syntax: `type Nat is inductive { | Zero | Succ(Nat) };`
-    #[token("inductive")]
     Inductive,
 
     /// `coinductive` keyword - coinductive type definition (defined by destructors/observations)
     /// Used for infinite data structures like streams with productivity checking.
     /// Syntax: `type Stream<A> is coinductive { fn head(&self) -> A; fn tail(&self) -> Stream<A>; };`
-    #[token("coinductive")]
     Coinductive,
 
     /// `finally` keyword - finally blocks in error handling
-    #[token("finally")]
     Finally,
 
     /// `recover` keyword - error recovery
-    #[token("recover")]
     Recover,
 
     /// `ensures` keyword - postconditions in contracts
-    #[token("ensures")]
     Ensures,
 
     /// `requires` keyword - preconditions in contracts
-    #[token("requires")]
     Requires,
 
     /// `result` keyword - function result in postconditions
-    #[token("result")]
     Result,
 
     /// `view` keyword - view pattern declarations for dependent pattern matching
@@ -808,7 +720,6 @@ pub enum TokenKind {
     /// computes a view value that can be pattern matched, enabling custom
     /// decompositions (e.g., `view Parity : Nat -> Type { Even(n), Odd(n) }`).
     /// Part of the dependent types extension.
-    #[token("view")]
     View,
 
     /// `pattern` keyword - active pattern declarations (F#-style)
@@ -816,7 +727,6 @@ pub enum TokenKind {
     /// Supports parameterized patterns: `pattern InRange(lo: Int, hi: Int)(n: Int) -> Bool`
     /// Partial patterns return `Maybe<T>` for value extraction.
     /// Can be combined with `&` (and-patterns) and `|` (or-patterns).
-    #[token("pattern")]
     ActivePattern,
 
     /// `with` keyword - capability-restricted types
@@ -825,7 +735,6 @@ pub enum TokenKind {
     /// capabilities become unavailable. Subtyping rule: `T with [A,B,C] <: T with [A,B]`
     /// (more capabilities = subtype). Automatic attenuation at call sites.
     /// Capabilities include Read, Write, Execute, Admin, Transaction, Network, etc.
-    #[token("with")]
     With,
 
     /// `unknown` keyword - top type for safe dynamic typing
@@ -833,7 +742,6 @@ pub enum TokenKind {
     /// can be done with it without explicit type narrowing via pattern matching or type
     /// guards (`if value is Int { ... }`). Dual of `Never` (bottom type).
     /// Primary use: FFI boundaries and deserialization where the source type is unknown.
-    #[token("unknown")]
     Unknown,
 
     /// `typeof` keyword - runtime type introspection
@@ -841,13 +749,11 @@ pub enum TokenKind {
     /// Used for flow-sensitive type narrowing and error reporting.
     /// Example: `let info: TypeInfo = typeof(value);`
     /// Works with `unknown` type and `is` operator for type guards.
-    #[token("typeof")]
     Typeof,
 
     /// `extern` keyword - FFI function declarations with C ABI linkage
     /// Used inside `ffi` blocks: `@extern("C") fn sqrt(x: f64) -> f64;`
     /// Only C ABI is stable and supported across platforms.
-    #[token("extern")]
     Extern,
 
     // ===== Formal Proofs Keywords =====
@@ -857,126 +763,99 @@ pub enum TokenKind {
     /// `theorem` keyword - declares a theorem with a proof obligation
     /// Syntax: `theorem name(params): proposition { proof_term }`
     /// Example: `theorem plus_comm(m, n: Nat): m + n = n + m { by induction on m { ... } }`
-    #[token("theorem")]
     Theorem,
 
     /// `axiom` keyword - unproven assumptions accepted without proof
-    #[token("axiom")]
     Axiom,
 
     /// `lemma` keyword - helper theorems used as intermediate proof steps
-    #[token("lemma")]
     Lemma,
 
     /// `corollary` keyword - consequences that follow directly from a proven theorem
-    #[token("corollary")]
     Corollary,
 
     /// `proof` keyword - proof blocks containing structured proof terms
     /// Proofs are first-class values of type `Proof<P>` and support forward/backward reasoning
-    #[token("proof")]
     Proof,
 
     /// `calc` keyword - calculation chains for equational reasoning
     /// Enables step-by-step equational proofs: `calc { a = b by lemma1; b = c by lemma2; }`
-    #[token("calc")]
     Calc,
 
     /// `have` keyword - introduces intermediate facts in proofs (forward reasoning)
     /// Example: `have h1: x + 0 = x by simp`
-    #[token("have")]
     Have,
 
     /// `show` keyword - proves a goal in proofs (backward reasoning)
-    #[token("show")]
     Show,
 
     /// `suffices` keyword - suffices-to-show reduction in proofs
     /// Example: `suffices to show P by tactic` reduces the goal to proving P
-    #[token("suffices")]
     Suffices,
 
     /// `obtain` keyword - extracts witnesses from existential proofs
-    #[token("obtain")]
     Obtain,
 
     /// `by` keyword - proof justification, specifies which tactic or lemma to apply
-    #[token("by")]
     By,
 
     /// `induction` keyword - proof by structural/mathematical induction
     /// Automatically generates base case and inductive step obligations
-    #[token("induction")]
     Induction,
 
     /// `cases` keyword - proof by case analysis
     /// Splits the proof goal into exhaustive sub-cases
-    #[token("cases")]
     Cases,
 
     /// `contradiction` keyword - proof by contradiction (assume negation, derive false)
-    #[token("contradiction")]
     Contradiction,
 
     /// `trivial` keyword - tactic that discharges trivially provable goals
-    #[token("trivial")]
     Trivial,
 
     /// `assumption` keyword - tactic that closes a goal matching an existing hypothesis
-    #[token("assumption")]
     Assumption,
 
     /// `simp` keyword - simplification tactic using the lemma database
-    #[token("simp")]
     Simp,
 
     /// `ring` keyword - tactic that normalizes ring arithmetic expressions
     /// Decides equalities in commutative rings (integers, polynomials, etc.)
-    #[token("ring")]
     Ring,
 
     /// `field` keyword - tactic that normalizes field arithmetic expressions
     /// Extends `ring` to handle division in fields (rationals, reals, etc.)
-    #[token("field")]
     Field,
 
     /// `omega` keyword - linear arithmetic solver tactic
     /// Decides equalities and inequalities over integers and naturals
-    #[token("omega")]
     Omega,
 
     /// `auto` keyword - automatic proof search tactic using heuristic strategies
-    #[token("auto")]
     Auto,
 
     /// `blast` keyword - tableau prover tactic for classical first-order logic
-    #[token("blast")]
     Blast,
 
     /// `smt` keyword - tactic that delegates proof obligations to an SMT solver (e.g., Z3)
     /// Used for decidable fragments: `by smt` automatically discharges the goal
-    #[token("smt")]
     Smt,
 
     /// `qed` keyword - marks the end of a proof block (quod erat demonstrandum)
-    #[token("qed")]
     Qed,
 
     /// `forall` keyword - universal quantifier in formal proofs and verification
     /// Syntax: `forall x: T. P(x)` -- asserts P holds for all x of type T
-    #[token("forall")]
     Forall,
 
     /// `exists` keyword - existential quantifier in formal proofs and verification
     /// Syntax: `exists x: T. P(x)` -- asserts there exists an x of type T satisfying P
-    #[token("exists")]
     Exists,
 
     /// `implies` keyword - logical implication operator
     /// Used in formal proofs and verification: P implies Q
     /// Equivalent to P -> Q (material implication)
     /// Lower precedence than && and ||
-    #[token("implies")]
     Implies,
 
     // ===== Identifiers and Paths =====
@@ -984,7 +863,6 @@ pub enum TokenKind {
     /// Must be matched before Ident and Char to avoid ambiguity
     /// Priority 100 to ensure it takes precedence over Char literals
     /// Supports Unicode identifiers using \p{L} (letters), \p{Nl} (letter numbers), \p{Nd} (digits), \p{Mn}/\p{Mc} (marks)
-    #[regex(r"'[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{Nd}\p{Mn}\p{Mc}_]*", |lex| Text::from(&lex.slice()[1..]), priority = 100)]
     Lifetime(Text),
 
     /// Identifier: `foo`, `bar123`, `_internal`, `π`, `café`, `数据`
@@ -996,7 +874,6 @@ pub enum TokenKind {
     /// - \p{Mc}: Spacing marks
     ///
     /// Examples: `α`, `β`, `γ`, `Δ`, `∑`, `∏`, `café`, `naïve`, `数据`, `データ`
-    #[regex(r"[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{Nd}\p{Mn}\p{Mc}_]*", |lex| Text::from(lex.slice()))]
     Ident(Text),
 
     // ===== Literals =====
@@ -1021,100 +898,16 @@ pub enum TokenKind {
 
     // Hexfloat with suffix (highest priority - must come before hex integer)
     // Note: underscore must be at start or end of character class to avoid range interpretation
-    #[regex(
-        r"0[xX][0-9a-fA-F][_0-9a-fA-F]*(\.[0-9a-fA-F][_0-9a-fA-F]*)?[pP][+-]?[0-9][_0-9]*_[a-zA-Z][a-zA-Z0-9_]*",
-        parse_hexfloat_with_suffix,
-        priority = 15
-    )]
     // Hexfloat without suffix
-    #[regex(
-        r"0[xX][0-9a-fA-F][_0-9a-fA-F]*(\.[0-9a-fA-F][_0-9a-fA-F]*)?[pP][+-]?[0-9][_0-9]*",
-        parse_hexfloat_with_suffix,
-        priority = 14
-    )]
     // Decimal float with direct suffix (f32, f64) - highest priority
-    #[regex(
-        r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?(f32|f64)",
-        parse_float_with_suffix,
-        priority = 13
-    )]
-    #[regex(
-        r"[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*(f32|f64)",
-        parse_float_with_suffix,
-        priority = 13
-    )]
     // Decimal float with _suffix
-    #[regex(
-        r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?_[a-zA-Z][a-zA-Z0-9_]*",
-        parse_float_with_suffix,
-        priority = 11
-    )]
-    #[regex(
-        r"[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*_[a-zA-Z][a-zA-Z0-9_]*",
-        parse_float_with_suffix,
-        priority = 11
-    )]
     // Decimal float without suffix
-    #[regex(
-        r"[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?",
-        parse_float_with_suffix,
-        priority = 10
-    )]
-    #[regex(
-        r"[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*",
-        parse_float_with_suffix,
-        priority = 10
-    )]
     Float(FloatLiteral),
 
     /// Integer literal with optional suffix: `42`, `0x2A`, `0o77`, `0b101010`, `1_000_000u64`, `100i32`
     /// Direct suffixes (without _) supported for decimal/binary/octal: i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
     /// For hex, suffix must be preceded by _ to avoid ambiguity (e.g., 0xFF_u8)
     /// Invalid number patterns must come BEFORE valid ones
-    #[regex(r"0b", parse_invalid_binary)] // Binary with no digits
-    #[regex(r"0b[01_]*[2-9a-fA-Z][0-9a-zA-Z_]*", parse_invalid_binary)] // Binary with invalid digit
-    #[regex(
-        r"0b[01][01_]*(i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize)",
-        parse_binary_with_suffix,
-        priority = 15
-    )] // Binary with direct suffix
-    #[regex(
-        r"0b[01][01_]*_[a-zA-Z][a-zA-Z0-9_]*",
-        parse_binary_with_suffix,
-        priority = 12
-    )] // Binary with _suffix
-    #[regex(r"0b[01][01_]*", parse_binary_with_suffix)] // Valid binary
-    #[regex(r"0o", parse_invalid_octal)] // Octal with no digits
-    #[regex(r"0o[0-7_]*[8-9a-zA-Z][0-9a-zA-Z_]*", parse_invalid_octal)] // Octal with invalid digit
-    #[regex(
-        r"0o[0-7][0-7_]*(i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize)",
-        parse_octal_with_suffix,
-        priority = 15
-    )] // Octal with direct suffix
-    #[regex(
-        r"0o[0-7][0-7_]*_[a-zA-Z][a-zA-Z0-9_]*",
-        parse_octal_with_suffix,
-        priority = 12
-    )] // Octal with _suffix
-    #[regex(r"0o[0-7][0-7_]*", parse_octal_with_suffix)] // Valid octal
-    #[regex(r"0x", parse_invalid_hex)] // Hex with no digits
-    #[regex(r"0x[0-9a-fA-F]*[g-zG-Z][0-9a-zA-Z_]*", parse_invalid_hex)] // Hex with invalid char
-    #[regex(
-        r"0x[0-9a-fA-F][0-9a-fA-F_]*_[g-zG-Z][a-zA-Z0-9_]*",
-        parse_hex_with_suffix
-    )] // Valid hex with _suffix (required for hex due to ambiguity)
-    #[regex(r"0x[0-9a-fA-F][0-9a-fA-F_]*", parse_hex_with_suffix)] // Valid hex
-    #[regex(
-        r"[0-9][0-9_]*(i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize)",
-        parse_decimal_with_suffix,
-        priority = 15
-    )] // Decimal with direct suffix
-    #[regex(
-        r"[0-9][0-9_]*_[a-zA-Z][a-zA-Z0-9_]*",
-        parse_decimal_with_suffix,
-        priority = 12
-    )] // Decimal with _suffix
-    #[regex(r"[0-9][0-9_]*", parse_decimal_with_suffix)] // Plain decimal
     Integer(IntegerLiteral),
 
     /// Text literal: `"hello"` or `"""multiline raw"""`
@@ -1124,9 +917,6 @@ pub enum TokenKind {
     /// - `"""..."""` - raw multiline (no escapes, whitespace preserved)
     ///
     /// Accepts any escape sequence - validation happens at parse time
-    #[regex(r#"""""#, parse_multiline_string)]
-    #[regex(r####"r#{1,4}""####, parse_raw_string, priority = 100)]
-    #[regex(r#"""#, parse_string)]
     Text(Text),
 
     /// Interpolated string: `f"..."`, `sh"..."`, `rx"..."`, `sql"..."`, `html"..."`, `url"..."`, `gql"..."`
@@ -1135,15 +925,6 @@ pub enum TokenKind {
     /// where `interpolation = '{' expression '}'`. Safe interpolation with automatic
     /// escaping/parameterization (e.g., sql"..." prevents injection, html"..." auto-escapes)
     /// Accepts any content including unmatched braces - validation happens at parse time
-    #[regex(
-        r#"(f|sh|rx|sql|html|uri|url|json|xml|yaml|gql)""""#,
-        parse_interpolated_multiline_string,
-        priority = 10
-    )]
-    #[regex(
-        r#"(f|sh|rx|sql|html|uri|url|json|xml|yaml|gql)""#,
-        parse_interpolated_string
-    )]
     InterpolatedString(InterpolatedStringLiteral),
 
     /// Contract literal: `contract#"..."` or `contract#"""..."""`
@@ -1159,9 +940,6 @@ pub enum TokenKind {
     ///  ensures result > 0
     /// """
     /// ```
-    #[regex(r#"contract#""""#, parse_contract_multiline_literal)]
-    #[regex(r####"contract#r#""####, parse_contract_raw_literal)]
-    #[regex(r#"contract#""#, parse_contract_literal)]
     ContractLiteral(Text),
 
     /// Tagged literal: `d#"..."`, `sql#"..."`, `rx#"..."`, `gql#"..."`, etc.
@@ -1182,64 +960,13 @@ pub enum TokenKind {
 
     // Multiline tagged literals - highest priority
     // Matches tag#"""...""" syntax for raw multiline content
-    #[regex(
-        r#"(d|sql|rx|re|gql|json|xml|yaml|toml|uri|url|email|sh|interval|mat|vec|chem|music|c|dur|size|ip|cidr|mac|path|ver|geo|tz|mime|b64|hex|pct|ratio|tmpl|query)#""""#,
-        parse_tagged_multiline_literal,
-        priority = 20
-    )]
     // Catch-all multiline for any identifier
-    #[regex(
-        r##"[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{Nd}\p{Mn}\p{Mc}_]*#""""##,
-        parse_tagged_multiline_literal,
-        priority = 12
-    )]
     // Plain tagged literals - specific known tags (higher priority)
-    #[regex(
-        r#"(d|sql|rx|re|gql|json|xml|yaml|toml|uri|url|email|sh|interval|mat|vec|chem|music|c|dur|size|ip|cidr|mac|path|ver|geo|tz|mime|b64|hex|pct|ratio|tmpl|query)#""#,
-        parse_tagged_literal,
-        priority = 10
-    )]
     // Composite delimiters - specific known tags
-    #[regex(
-        r"(d|sql|rx|gql|json|xml|yaml|uri|url|email|sh|interval|mat|vec|chem|music)#\([^)]*\)",
-        parse_composite_paren,
-        priority = 10
-    )]
-    #[regex(
-        r"(d|sql|rx|gql|json|xml|yaml|uri|url|email|sh|interval|mat|vec|chem|music)#\[[^\]]*\]",
-        parse_composite_bracket,
-        priority = 10
-    )]
-    #[regex(
-        r"(d|sql|rx|gql|json|xml|yaml|uri|url|email|sh|interval|mat|vec|chem|music)#\{[^}]*\}",
-        parse_composite_brace,
-        priority = 10
-    )]
     // Catch-all patterns for any identifier (including Unicode) followed by tagged literal syntax (lower priority)
-    #[regex(
-        r#"[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{Nd}\p{Mn}\p{Mc}_]*#""#,
-        parse_tagged_literal,
-        priority = 5
-    )]
-    #[regex(
-        r"[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{Nd}\p{Mn}\p{Mc}_]*#\([^)]*\)",
-        parse_composite_paren,
-        priority = 5
-    )]
-    #[regex(
-        r"[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{Nd}\p{Mn}\p{Mc}_]*#\[[^\]]*\]",
-        parse_composite_bracket,
-        priority = 5
-    )]
-    #[regex(
-        r"[\p{L}\p{Nl}_][\p{L}\p{Nl}\p{Nd}\p{Mn}\p{Mc}_]*#\{[^}]*\}",
-        parse_composite_brace,
-        priority = 5
-    )]
     TaggedLiteral(TaggedLiteralData),
 
     /// Hex context-adaptive literal: `#FF5733`, `#00FF00`
-    #[regex(r"#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?", parse_hex_color)]
     HexColor(Text),
 
     /// Character literal: Single-quoted characters including escape sequences
@@ -1271,28 +998,14 @@ pub enum TokenKind {
     ///
     /// These return None which becomes TokenKind::Error.
     /// Priority 50 ensures these are checked AFTER Lifetime (100) and Char (110) patterns.
-    #[regex(r#"'[^'\\][\w]+'?"#, |_lex| Option::<char>::None, priority = 50)]
-    #[regex(r#"'\\[nrt0abfv\\'"]\\[nrt0abfv\\'"]+'?"#, |_lex| Option::<char>::None, priority = 50)]
-    #[regex(r#"'[^'\\]'"#, parse_char_simple, priority = 110)]
-    #[regex(r#"'\\x[0-9a-fA-F]{2}'"#, parse_char_escape, priority = 110)]
-    #[regex(r#"'\\u\{[0-9a-fA-F]{1,6}\}'"#, parse_char_escape, priority = 110)]
-    #[regex(r#"'\\[nrt0abfv\\'"]'"#, parse_char_escape, priority = 110)]
     Char(char),
 
     /// Byte character literal: b'x', b'\n', b'\x41'
     /// Spec: grammar/verum.ebnf - byte_literal
-    #[regex(r#"b'[^'\\]'"#, parse_byte_char_simple, priority = 120)]
-    #[regex(r#"b'\\x[0-9a-fA-F]{2}'"#, parse_byte_char_escape, priority = 120)]
-    #[regex(r#"b'\\[nrt0abfv\\'"]'"#, parse_byte_char_escape, priority = 120)]
     ByteChar(u8),
 
     /// Byte string literal: b"hello", b"\n", b"\x41\x42"
     /// Spec: grammar/verum.ebnf - byte_string_lit
-    #[regex(
-        r#"b"([^"\\]|\\[nrt0abfv\\'"]|\\x[0-9a-fA-F]{2})*""#,
-        parse_byte_string,
-        priority = 120
-    )]
     ByteString(Vec<u8>),
 
     // ===== Operators =====
@@ -1308,192 +1021,136 @@ pub enum TokenKind {
     // `parser/expressions/arithmetic/invalid_arithmetic.vr` and
     // `parser/edge_cases/parser_recovery.vr` assert.
     /// `+` addition
-    #[token("+")]
     Plus,
     /// `-` subtraction or negation
-    #[token("-")]
     Minus,
     /// `*` multiplication or dereference
-    #[token("*")]
     Star,
     /// `/` division
-    #[token("/")]
     Slash,
     /// `%` modulo or ownership reference
-    #[token("%")]
     Percent,
     /// `**` exponentiation
-    #[token("**")]
     StarStar,
 
     /// `==` equality
-    #[token("==")]
     EqEq,
     /// `!=` inequality
-    #[token("!=")]
     BangEq,
     /// `<` less than
-    #[token("<")]
     Lt,
     /// `>` greater than
-    #[token(">")]
     Gt,
     /// `<=` less than or equal
-    #[token("<=")]
     LtEq,
     /// `>=` greater than or equal
-    #[token(">=")]
     GtEq,
 
     /// `&&` logical AND
-    #[token("&&")]
     AmpersandAmpersand,
     /// `||` logical OR
-    #[token("||")]
     PipePipe,
     /// `!` logical NOT
-    #[token("!")]
     Bang,
 
     /// `&` bitwise AND or reference
-    #[token("&")]
     Ampersand,
     /// `|` bitwise OR or pattern alternative
-    #[token("|")]
     Pipe,
     /// `^` bitwise XOR
-    #[token("^")]
     Caret,
     /// `<<` left shift
-    #[token("<<")]
     LtLt,
     /// `>>` right shift
-    #[token(">>")]
     GtGt,
     /// `~` bitwise NOT
-    #[token("~")]
     Tilde,
 
     /// `=` assignment
-    #[token("=")]
     Eq,
     /// `+=` add-assign
-    #[token("+=")]
     PlusEq,
     /// `-=` subtract-assign
-    #[token("-=")]
     MinusEq,
     /// `*=` multiply-assign
-    #[token("*=")]
     StarEq,
     /// `/=` divide-assign
-    #[token("/=")]
     SlashEq,
     /// `%=` modulo-assign
-    #[token("%=")]
     PercentEq,
     /// `&=` bitwise AND-assign
-    #[token("&=")]
     AmpersandEq,
     /// `|=` bitwise OR-assign
-    #[token("|=")]
     PipeEq,
     /// `^=` bitwise XOR-assign
-    #[token("^=")]
     CaretEq,
     /// `<<=` left shift-assign
-    #[token("<<=")]
     LtLtEq,
     /// `>>=` right shift-assign
-    #[token(">>=")]
     GtGtEq,
 
     /// `...` variadic/ellipsis (for FFI variadic functions)
-    #[token("...")]
     DotDotDot,
     /// `..` range (exclusive)
-    #[token("..")]
     DotDot,
     /// `..=` range (inclusive)
-    #[token("..=")]
     DotDotEq,
     /// `|>` pipeline operator
-    #[token("|>")]
     PipeGt,
     /// `<->` biconditional / if-and-only-if operator for formal proofs
     /// Used in verification and proofs: P <-> Q means (P -> Q) && (Q -> P)
-    #[token("<->")]
     Iff,
     /// `->` function return type or logical implication in proofs
-    #[token("->")]
     RArrow,
     /// `=>` match arm
-    #[token("=>")]
     FatArrow,
     /// `?.` optional chaining
-    #[token("?.")]
     QuestionDot,
     /// `??` null coalescing
-    #[token("??")]
     QuestionQuestion,
     /// `?` error propagation or optional type
-    #[token("?")]
     Question,
 
     // ===== Delimiters =====
     /// `(` left parenthesis
-    #[token("(")]
     LParen,
     /// `)` right parenthesis
-    #[token(")")]
     RParen,
     /// `[` left bracket
-    #[token("[")]
     LBracket,
     /// `]` right bracket
-    #[token("]")]
     RBracket,
     /// `{` left brace
-    #[token("{")]
     LBrace,
     /// `}` right brace
-    #[token("}")]
     RBrace,
 
     // ===== Punctuation =====
     /// `,` comma
-    #[token(",")]
     Comma,
     /// `;` semicolon
-    #[token(";")]
     Semicolon,
     /// `:` colon
-    #[token(":")]
     Colon,
     /// `::` double colon. NOT canonical Verum syntax — Verum uses `.` for
     /// paths (`std.collections.List`) and the spaceless form `foo<T>(args)`
     /// for generic calls. The token is kept in the lexer so the parser can
     /// emit precise diagnostics on Rust-style ports (`foo::<T>()` /
     /// `std::collections::List`) suggesting the canonical Verum spelling.
-    #[token("::")]
     ColonColon,
     /// `.` dot (member access)
-    #[token(".")]
     Dot,
     /// `#` hash sign (meta/quote interpolation)
     /// Used in quote!() macros for interpolation: # name
-    #[token("#")]
     Hash,
 
     /// `@` at-sign (attributes, compile-time constructs, pattern binding)
     /// Used for attributes (`@derive(...)`, `@repr(C)`), compile-time macros (`@const`,
     /// `@cfg`), and context-adaptive at-literals (`@identifier`).
-    #[token("@")]
     At,
     /// `$` dollar sign (context-adaptive literals, quote interpolation)
     /// Part of dollar_literal: `$identifier` (context-adaptive).
     /// Also used in staged metaprogramming for interpolation within quote blocks.
-    #[token("$")]
     Dollar,
 
     // ===== Special =====
@@ -1966,1008 +1623,12 @@ impl TokenKind {
     }
 }
 
-// ===== Helper functions for parsing literals =====
-
-fn parse_binary_with_suffix(lex: &mut logos::Lexer<TokenKind>) -> Option<IntegerLiteral> {
-    let s = lex.slice();
-    let (num_part, suffix) = split_numeric_suffix(s);
-    let num_str = num_part.strip_prefix("0b")?;
-    // Store raw value (without prefix), allow arbitrary precision
-    Some(IntegerLiteral {
-        raw_value: Text::from(num_str),
-        base: 2,
-        suffix,
-    })
-}
-
-fn parse_invalid_binary(_lex: &mut logos::Lexer<TokenKind>) -> Option<IntegerLiteral> {
-    // Return None to signal error - this will be converted to TokenKind::Error
-    None
-}
-
-fn parse_octal_with_suffix(lex: &mut logos::Lexer<TokenKind>) -> Option<IntegerLiteral> {
-    let s = lex.slice();
-    let (num_part, suffix) = split_numeric_suffix(s);
-    let num_str = num_part.strip_prefix("0o")?;
-    // Store raw value (without prefix), allow arbitrary precision
-    Some(IntegerLiteral {
-        raw_value: Text::from(num_str),
-        base: 8,
-        suffix,
-    })
-}
-
-fn parse_invalid_octal(_lex: &mut logos::Lexer<TokenKind>) -> Option<IntegerLiteral> {
-    // Return None to signal error - this will be converted to TokenKind::Error
-    None
-}
-
-fn parse_hex_with_suffix(lex: &mut logos::Lexer<TokenKind>) -> Option<IntegerLiteral> {
-    let s = lex.slice();
-    let (num_part, suffix) = split_numeric_suffix(s);
-    let num_str = num_part.strip_prefix("0x")?;
-    // Store raw value (without prefix), allow arbitrary precision
-    Some(IntegerLiteral {
-        raw_value: Text::from(num_str),
-        base: 16,
-        suffix,
-    })
-}
-
-fn parse_invalid_hex(_lex: &mut logos::Lexer<TokenKind>) -> Option<IntegerLiteral> {
-    // Return None to signal error - this will be converted to TokenKind::Error
-    None
-}
-
-fn parse_decimal_with_suffix(lex: &mut logos::Lexer<TokenKind>) -> Option<IntegerLiteral> {
-    let s = lex.slice();
-    let (num_part, suffix) = split_numeric_suffix(s);
-    // Store raw value, allow arbitrary precision
-    Some(IntegerLiteral {
-        raw_value: Text::from(num_part),
-        base: 10,
-        suffix,
-    })
-}
-
-fn parse_float_with_suffix(lex: &mut logos::Lexer<TokenKind>) -> Option<FloatLiteral> {
-    let s = lex.slice();
-    let (num_part, suffix) = split_numeric_suffix(s);
-    let raw = Text::from(num_part.replace('_', ""));
-    let value = raw.parse().ok()?;
-    Some(FloatLiteral { value, suffix, raw })
-}
-
-/// Parse hexadecimal floating-point literal (IEEE 754 format).
-///
-/// Format: 0x<mantissa>[.<fraction>]p[+-]<exponent>
-///
-/// The value is calculated as: mantissa × 2^exponent
-///
-/// Examples:
-/// - `0x1p0` = 1.0 × 2^0 = 1.0
-/// - `0x1p1` = 1.0 × 2^1 = 2.0
-/// - `0x1.8p0` = 1.5 × 2^0 = 1.5 (0x1.8 = 1 + 8/16 = 1.5)
-/// - `0x1.Fp-3` = 1.9375 × 2^-3 = 0.2421875
-/// - `0x1.921fb54442d18p+1` ≈ π
-fn parse_hexfloat_with_suffix(lex: &mut logos::Lexer<TokenKind>) -> Option<FloatLiteral> {
-    let s = lex.slice();
-    // Use hexfloat-specific suffix splitting that doesn't treat hex letters as suffix start
-    let (num_part, suffix) = split_hexfloat_suffix(s);
-
-    // Remove underscores and prefix
-    let clean = num_part.replace('_', "");
-    let hex_part = clean
-        .strip_prefix("0x")
-        .or_else(|| clean.strip_prefix("0X"))?;
-
-    // Split mantissa and exponent at 'p' or 'P'
-    let p_pos = hex_part.find(['p', 'P'])?;
-    let mantissa_str = &hex_part[..p_pos];
-    let exp_str = &hex_part[p_pos + 1..];
-
-    // Parse mantissa (hex with optional fraction)
-    let mantissa = parse_hex_mantissa(mantissa_str)?;
-
-    // Parse exponent (decimal, possibly negative)
-    let exponent: i32 = exp_str.parse().ok()?;
-
-    // IEEE 754 precision validation: reject exponents that would silently
-    // produce infinity or underflow to zero, losing all precision.
-    // f64 exponent range is -1022..+1023 for normals, -1074 for subnormals.
-    // With mantissa bits, effective range is approximately -1075..+1023.
-    if !(-1075..=1023).contains(&exponent) {
-        let value = mantissa * (2.0_f64).powi(exponent);
-        if value.is_infinite() || (mantissa != 0.0 && value == 0.0) {
-            return None;
-        }
+impl TokenKind {
+    /// Create a native zero-copy scanner for `source`.
+    #[inline]
+    pub fn lexer(source: &str) -> crate::scanner::Scanner<'_> {
+        crate::scanner::Scanner::new(source)
     }
-
-    // Calculate final value: mantissa x 2^exponent
-    let value = mantissa * (2.0_f64).powi(exponent);
-
-    // Final precision check: catch edge cases not caught by range check
-    if value.is_infinite() || (mantissa != 0.0 && value == 0.0) {
-        return None;
-    }
-
-    let raw = Text::from(num_part.replace('_', ""));
-    Some(FloatLiteral { value, suffix, raw })
-}
-
-/// Split hexfloat literal into numeric part and optional suffix.
-///
-/// Unlike `split_numeric_suffix`, this function handles the complexity of hexfloats
-/// where a-f/A-F are valid hex digits in the mantissa but can also be suffix starts
-/// after the exponent.
-///
-/// Valid suffix examples: `0x1p0_f32`, `0x1.8p10_f64`
-/// Not a suffix: `0xAB_CDp0` (C and D are hex digits in the mantissa before 'p')
-fn split_hexfloat_suffix(s: &str) -> (&str, Maybe<Text>) {
-    // Find the exponent marker (p or P) first
-    if let Some(p_pos) = s.find(['p', 'P']) {
-        // Look for suffix only AFTER the exponent marker and its digits
-        let exp_start = p_pos + 1;
-        let after_exp = &s[exp_start..];
-
-        // Skip the sign if present
-        let after_sign = if after_exp.starts_with('+') || after_exp.starts_with('-') {
-            &after_exp[1..]
-        } else {
-            after_exp
-        };
-
-        // Skip the exponent digits, then look for _<letter>
-        // Exponent digits are decimal (0-9) and underscores
-        for (i, c) in after_sign.char_indices() {
-            if c.is_ascii_digit() || c == '_' {
-                // Continue scanning exponent digits
-            } else if c.is_alphabetic() && i > 0 {
-                // Found a letter after digits - check if preceded by underscore
-                if i > 0 && after_sign.as_bytes()[i - 1] == b'_' {
-                    // This is a suffix: everything before the underscore is the number
-                    let underscore_pos = exp_start
-                        + (if after_exp.starts_with('+') || after_exp.starts_with('-') {
-                            1
-                        } else {
-                            0
-                        })
-                        + i
-                        - 1;
-                    let num_part = &s[..underscore_pos];
-                    let suffix = Text::from(&s[underscore_pos + 1..]);
-                    return (num_part, Some(suffix));
-                }
-                break;
-            } else {
-                break;
-            }
-        }
-    }
-    (s, None)
-}
-
-/// Parse hex mantissa with optional fractional part.
-///
-/// Examples:
-/// - "1" → 1.0
-/// - "1.8" → 1.5 (1 + 8/16)
-/// - "1.Cp0" would have mantissa "1.C" → 1.75 (1 + 12/16)
-fn parse_hex_mantissa(s: &str) -> Option<f64> {
-    if let Some(dot_pos) = s.find('.') {
-        // Has fractional part
-        let int_part = &s[..dot_pos];
-        let frac_part = &s[dot_pos + 1..];
-
-        let int_value = if int_part.is_empty() {
-            0.0
-        } else {
-            u64::from_str_radix(int_part, 16).ok()? as f64
-        };
-
-        let frac_value = parse_hex_fraction(frac_part)?;
-
-        Some(int_value + frac_value)
-    } else {
-        // No fractional part
-        let int_value = u64::from_str_radix(s, 16).ok()? as f64;
-        Some(int_value)
-    }
-}
-
-/// Parse hex fractional digits.
-///
-/// Each hex digit after the decimal point represents 1/16, 1/256, etc.
-/// Example: ".8" = 8/16 = 0.5
-///  ".C" = 12/16 = 0.75
-///  ".80" = 8/16 + 0/256 = 0.5
-fn parse_hex_fraction(s: &str) -> Option<f64> {
-    let mut value = 0.0;
-    let mut divisor = 16.0;
-
-    for c in s.chars() {
-        let digit = c.to_digit(16)? as f64;
-        value += digit / divisor;
-        divisor *= 16.0;
-    }
-
-    Some(value)
-}
-
-/// Known type suffixes for numeric literals
-const INT_SUFFIXES: &[&str] = &[
-    "i128", "i64", "i32", "i16", "i8", "isize", "u128", "u64", "u32", "u16", "u8", "usize",
-];
-const FLOAT_SUFFIXES: &[&str] = &["f64", "f32"];
-
-fn split_numeric_suffix(s: &str) -> (&str, Maybe<Text>) {
-    // Detect if this is a hex literal (starts with 0x or 0X)
-    let is_hex = s.starts_with("0x") || s.starts_with("0X");
-
-    // First, try to find an underscore-prefixed suffix
-    let mut pos = s.len();
-    while let Some(idx) = s[..pos].rfind('_') {
-        pos = idx;
-        if pos + 1 < s.len() {
-            let next_char = match s[pos + 1..].chars().next() {
-                Some(c) => c,
-                None => break,
-            };
-            // Check if this character starts a valid suffix
-            let is_suffix_start = if is_hex {
-                // For hex: suffix must start with non-hex letter (not 0-9, a-f, A-F)
-                next_char.is_alphabetic() && !next_char.is_ascii_hexdigit()
-            } else {
-                // For other bases: any letter starts a suffix
-                next_char.is_alphabetic()
-            };
-
-            if is_suffix_start {
-                let num_part = &s[..pos];
-                let suffix = Text::from(&s[pos + 1..]);
-                return (num_part, Some(suffix));
-            }
-        }
-    }
-
-    // For non-hex literals, try to find a direct suffix (without underscore)
-    // Check longest suffixes first to avoid partial matches
-    if !is_hex {
-        for suffix in INT_SUFFIXES.iter().chain(FLOAT_SUFFIXES.iter()) {
-            if let Some(num_part) = s.strip_suffix(suffix) {
-                // Ensure we have at least one digit before the suffix
-                if !num_part.is_empty()
-                    && num_part.chars().last().is_some_and(|c| c.is_ascii_digit())
-                {
-                    return (num_part, Some(Text::from(*suffix)));
-                }
-            }
-        }
-    }
-
-    (s, None)
-}
-
-fn parse_string(lex: &mut logos::Lexer<TokenKind>) -> Option<Text> {
-    // At this point, we've matched the opening quote "
-    // Now manually parse until we find the closing quote, respecting escapes
-    let remainder = lex.remainder();
-    let mut i = 0;
-    let bytes = remainder.as_bytes();
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                // Found closing quote
-                let content = &remainder[..i];
-                // Bump past the content and closing quote
-                lex.bump(i + 1);
-                return Some(unescape_string(content));
-            }
-            b'\\' => {
-                // Escape sequence - skip according to escape type
-                // Grammar: escape_seq = '\' , ( 'n' | 'r' | 't' | '\' | '"' | "'"
-                //  | 'x' , hex_digit , hex_digit
-                //  | 'u' , '{' , hex_sequence , '}' )
-                i += 1; // Skip the backslash
-                if i >= bytes.len() {
-                    return None; // Unterminated escape
-                }
-                match bytes[i] {
-                    b'x' => {
-                        // \xNN - hex escape (2 hex digits required)
-                        if i + 3 <= bytes.len()
-                            && bytes[i + 1].is_ascii_hexdigit()
-                            && bytes[i + 2].is_ascii_hexdigit()
-                        {
-                            i += 3; // 'x' + 2 hex digits
-                        } else {
-                            // Invalid or incomplete hex escape - reject
-                            return None;
-                        }
-                    }
-                    b'u' => {
-                        // \u{NNNNNN} - unicode escape (1-6 hex digits, valid code point)
-                        i += 1; // Skip 'u'
-                        if i >= bytes.len() || bytes[i] != b'{' {
-                            return None; // Missing opening brace
-                        }
-                        i += 1; // Skip '{'
-                        let hex_start = i;
-                        // Collect hex digits
-                        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                            i += 1;
-                        }
-                        let hex_len = i - hex_start;
-                        // Must have 1-6 hex digits
-                        if hex_len == 0 || hex_len > 6 {
-                            return None; // Invalid number of hex digits
-                        }
-                        // Check closing brace
-                        if i >= bytes.len() || bytes[i] != b'}' {
-                            return None; // Missing closing brace or invalid char
-                        }
-                        // Validate unicode code point (must be < 0x110000)
-                        let hex_str = std::str::from_utf8(&bytes[hex_start..i]).ok()?;
-                        let code_point = u32::from_str_radix(hex_str, 16).ok()?;
-                        if code_point > 0x10FFFF {
-                            return None; // Invalid unicode code point
-                        }
-                        i += 1; // Skip '}'
-                    }
-                    // Valid simple escape sequences: \n, \r, \t, \0, \a, \b, \f, \v, \\, \", \'
-                    b'n' | b'r' | b't' | b'0' | b'a' | b'b' | b'f' | b'v' | b'\\' | b'"'
-                    | b'\'' => {
-                        i += 1;
-                    }
-                    // Line continuation: `\<newline>` (LF) or
-                    // `\<CR><LF>`. Consumes the backslash + newline
-                    // sequence; `unescape_string` collapses it plus
-                    // any following whitespace into nothing (Python /
-                    // shell-style continued line). Pre-fix the lexer
-                    // rejected `\<newline>` as an unknown escape,
-                    // forcing stdlib code to use either single-line
-                    // strings or string concatenation. Reject pattern
-                    // surfaced in `core/verify/kernel_soundness/
-                    // theorems.vr` (48 line-continuation strings) and
-                    // is a standard escape every C-family language
-                    // supports.
-                    b'\n' => {
-                        i += 1;
-                    }
-                    b'\r' => {
-                        i += 1;
-                        // Optional LF after CR (Windows line endings)
-                        if i < bytes.len() && bytes[i] == b'\n' {
-                            i += 1;
-                        }
-                    }
-                    // Preserved-whitespace escape: `\<space>` and `\<tab>`
-                    // emit just the space/tab character (the backslash is
-                    // dropped). Used inside continued multi-line strings
-                    // to opt OUT of the `\<newline>` consumer's leading-
-                    // whitespace eating — `\<EOL><spaces>\<spaces><text>`
-                    // produces the spaces verbatim instead of collapsing
-                    // them. Surfaces in `core/verify/kernel_soundness/
-                    // theorems.vr` for Coq-style proof texts where each
-                    // continued line needs explicit indentation.
-                    b' ' | b'\t' => {
-                        i += 1;
-                    }
-                    _ => {
-                        // Invalid escape sequence - reject the string
-                        return None;
-                    }
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    // No closing quote found - unterminated string
-    None
-}
-
-/// Find closing `"""` in a string, handling quote doubling.
-///
-/// When N >= 3 consecutive quotes are found, the last 3 close the string
-/// and any preceding (N-3) quotes are literal content. Returns
-/// `(content_end_byte, total_bytes_consumed)` or None if no closing `"""`.
-fn find_closing_triple_quote(remainder: &str) -> Option<(usize, usize)> {
-    let bytes = remainder.as_bytes();
-    let len = bytes.len();
-    let mut pos = 0;
-
-    while pos < len {
-        if bytes[pos] == b'"' {
-            let start = pos;
-            while pos < len && bytes[pos] == b'"' {
-                pos += 1;
-            }
-            let quote_count = pos - start;
-
-            if quote_count >= 3 {
-                let literal_quotes = quote_count - 3;
-                return Some((start + literal_quotes, pos));
-            }
-            // 1-2 quotes: just content, keep scanning
-        } else {
-            pos += 1;
-        }
-    }
-
-    None
-}
-
-fn parse_multiline_string(lex: &mut logos::Lexer<TokenKind>) -> Option<Text> {
-    let remainder = lex.remainder();
-
-    if let Some((content_end, consumed)) = find_closing_triple_quote(remainder) {
-        let content = &remainder[..content_end];
-        lex.bump(consumed);
-        Some(Text::from(content))
-    } else {
-        None
-    }
-}
-
-/// Parse raw string: r#"..."#, r##"..."##, etc.
-/// The regex matches `r` followed by 1-4 `#` chars followed by `"`.
-/// We count the # chars and scan for the matching closing `"` + same number of `#`.
-fn parse_raw_string(lex: &mut logos::Lexer<TokenKind>) -> Option<Text> {
-    let matched = lex.slice();
-    // Count the # chars (between 'r' and '"')
-    let hash_count = matched.len() - 2; // subtract 'r' and '"'
-    let remainder = lex.remainder();
-    let closing = format!("\"{}", "#".repeat(hash_count));
-
-    if let Some(pos) = remainder.find(&closing) {
-        let content = &remainder[..pos];
-        lex.bump(pos + closing.len());
-        Some(Text::from(content))
-    } else {
-        None
-    }
-}
-
-fn parse_interpolated_string(
-    lex: &mut logos::Lexer<TokenKind>,
-) -> Option<InterpolatedStringLiteral> {
-    let s = lex.slice();
-    // Extract prefix (everything before the quote)
-    let prefix = Text::from(&s[..s.len() - 1]); // Remove the trailing "
-
-    // Now manually parse the string content from remainder
-    // CRITICAL: We need to track brace depth because interpolated expressions
-    // like {if x { "a" } else { "b" }} contain nested string literals.
-    // We only end on a " when brace_depth == 0.
-    let remainder = lex.remainder();
-    let mut i = 0;
-    let bytes = remainder.as_bytes();
-    let mut brace_depth = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                if brace_depth == 0 {
-                    // Found closing quote of the interpolated string
-                    let content = Text::from(&remainder[..i]);
-                    // Bump past the content and closing quote
-                    lex.bump(i + 1);
-                    // Single-quoted `f"…"`: literal parts decode escapes.
-                    return Some(InterpolatedStringLiteral {
-                        prefix,
-                        content,
-                        raw: false,
-                    });
-                } else {
-                    // We're inside an interpolation expression - this is a nested string literal
-                    // Skip this string literal entirely
-                    i += 1;
-                    while i < bytes.len() {
-                        match bytes[i] {
-                            b'"' => {
-                                // End of nested string
-                                i += 1;
-                                break;
-                            }
-                            b'\\' => {
-                                // Escape in nested string - skip next char
-                                i += 2;
-                            }
-                            _ => {
-                                i += 1;
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            b'{' => {
-                // Opening brace - could be interpolation or escaped
-                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    // Escaped brace {{ - skip both
-                    i += 2;
-                } else {
-                    // Start of interpolation
-                    brace_depth += 1;
-                    i += 1;
-                }
-            }
-            b'}' => {
-                // Closing brace - could be end of interpolation or escaped
-                if i + 1 < bytes.len() && bytes[i + 1] == b'}' && brace_depth == 0 {
-                    // Escaped brace }} outside of interpolation - skip both
-                    i += 2;
-                } else if brace_depth > 0 {
-                    // End of interpolation or nested brace
-                    brace_depth -= 1;
-                    i += 1;
-                } else {
-                    // Unmatched closing brace - just skip it
-                    i += 1;
-                }
-            }
-            b'\\' => {
-                // Escape sequence - skip according to escape type
-                i += 1; // Skip backslash
-                if i >= bytes.len() {
-                    return None;
-                }
-                match bytes[i] {
-                    b'x' => {
-                        // \xNN - only skip if valid
-                        if i + 3 <= bytes.len()
-                            && bytes[i + 1].is_ascii_hexdigit()
-                            && bytes[i + 2].is_ascii_hexdigit()
-                        {
-                            i += 3;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    b'u' => {
-                        // \u{...}
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == b'{' {
-                            i += 1;
-                            while i < bytes.len() && bytes[i] != b'}' {
-                                i += 1;
-                            }
-                            if i < bytes.len() {
-                                i += 1;
-                            }
-                        }
-                    }
-                    _ => i += 1,
-                }
-            }
-            b'\'' if brace_depth > 0 => {
-                // Character literal inside interpolation - skip it
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\'' => {
-                            i += 1;
-                            break;
-                        }
-                        b'\\' => {
-                            i += 2;
-                        }
-                        _ => {
-                            i += 1;
-                        }
-                    }
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    // No closing quote found - unterminated string
-    None
-}
-
-/// Parse a triple-quoted interpolated string like `f"""..."""`
-fn parse_interpolated_multiline_string(
-    lex: &mut logos::Lexer<TokenKind>,
-) -> Option<InterpolatedStringLiteral> {
-    let s = lex.slice();
-    // Extract prefix (everything before the """)
-    // s ends with """ so we need to remove 3 chars
-    let prefix = Text::from(&s[..s.len() - 3]);
-
-    // Now manually parse the string content from remainder until we find """
-    // Similar to parse_interpolated_string but looks for """ instead of "
-    // We still need to track brace depth for nested expressions with string literals
-    let remainder = lex.remainder();
-    let mut i = 0;
-    let bytes = remainder.as_bytes();
-    let mut brace_depth = 0;
-
-    while i < bytes.len() {
-        // Check for closing """ (but only at brace_depth 0) with quote doubling
-        if brace_depth == 0 && bytes[i] == b'"' {
-            let start = i;
-            let mut count = 0;
-            while i < bytes.len() && bytes[i] == b'"' {
-                count += 1;
-                i += 1;
-            }
-            if count >= 3 {
-                // Last 3 quotes close; preceding N-3 are literal content
-                let literal_quotes = count - 3;
-                let content = Text::from(&remainder[..start + literal_quotes]);
-                lex.bump(i);
-                // Triple-quoted `f"""…"""`: RAW literal segments,
-                // symmetric with the plain `"""…"""` raw string.
-                return Some(InterpolatedStringLiteral {
-                    prefix,
-                    content,
-                    raw: true,
-                });
-            }
-            // 1-2 quotes at brace_depth 0: just content, continue
-            continue;
-        }
-
-        match bytes[i] {
-            b'"' => {
-                if brace_depth > 0 {
-                    // We're inside an interpolation expression - this is a nested string literal
-                    // Skip this string literal entirely (single-quoted)
-                    i += 1;
-                    while i < bytes.len() {
-                        match bytes[i] {
-                            b'"' => {
-                                // End of nested string
-                                i += 1;
-                                break;
-                            }
-                            b'\\' => {
-                                // Escape in nested string - skip next char
-                                i += 2;
-                            }
-                            _ => {
-                                i += 1;
-                            }
-                        }
-                    }
-                    continue;
-                } else {
-                    // Single quote at brace_depth 0 - not a closing """ (checked above)
-                    i += 1;
-                }
-            }
-            b'{' => {
-                // Opening brace - could be interpolation or escaped
-                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    // Escaped brace {{ - skip both
-                    i += 2;
-                } else {
-                    // Start of interpolation
-                    brace_depth += 1;
-                    i += 1;
-                }
-            }
-            b'}' => {
-                // Closing brace - could be end of interpolation or escaped
-                if i + 1 < bytes.len() && bytes[i + 1] == b'}' && brace_depth == 0 {
-                    // Escaped brace }} outside of interpolation - skip both
-                    i += 2;
-                } else if brace_depth > 0 {
-                    // End of interpolation or nested brace
-                    brace_depth -= 1;
-                    i += 1;
-                } else {
-                    // Unmatched closing brace - just skip it
-                    i += 1;
-                }
-            }
-            b'\\' => {
-                // Escape sequence - skip next char
-                i += 2;
-            }
-            b'\'' if brace_depth > 0 => {
-                // Character literal inside interpolation - skip it
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\'' => {
-                            i += 1;
-                            break;
-                        }
-                        b'\\' => {
-                            i += 2;
-                        }
-                        _ => {
-                            i += 1;
-                        }
-                    }
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    // No closing """ found - unterminated string
-    None
-}
-
-fn parse_contract_literal(lex: &mut logos::Lexer<TokenKind>) -> Option<Text> {
-    // At this point, we've matched contract#"
-    // Now manually parse until we find the closing quote
-    let remainder = lex.remainder();
-    let mut i = 0;
-    let bytes = remainder.as_bytes();
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                // Found closing quote
-                let content = &remainder[..i];
-                // Bump past the content and closing quote
-                lex.bump(i + 1);
-                return Some(unescape_string(content));
-            }
-            b'\\' => {
-                // Escape sequence - skip according to escape type
-                i += 1; // Skip backslash
-                if i >= bytes.len() {
-                    return None;
-                }
-                // Don't process newlines as part of escape in contract literals
-                if bytes[i] == b'\n' {
-                    continue; // Don't skip, just continue
-                }
-                match bytes[i] {
-                    b'x' => {
-                        // \xNN - only skip if valid
-                        if i + 3 <= bytes.len()
-                            && bytes[i + 1].is_ascii_hexdigit()
-                            && bytes[i + 2].is_ascii_hexdigit()
-                        {
-                            i += 3;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    b'u' => {
-                        // \u{...}
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == b'{' {
-                            i += 1;
-                            while i < bytes.len() && bytes[i] != b'}' {
-                                i += 1;
-                            }
-                            if i < bytes.len() {
-                                i += 1;
-                            }
-                        }
-                    }
-                    _ => i += 1,
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    // No closing quote found - unterminated contract literal
-    None
-}
-
-/// Parse raw contract literal: `contract#r#"..."#`
-/// For formal verification annotations that need raw string content (no escape processing)
-fn parse_contract_raw_literal(lex: &mut logos::Lexer<TokenKind>) -> Option<Text> {
-    // At this point, we've matched contract#r#"
-    // Now manually parse until we find the closing "#
-    let remainder = lex.remainder();
-    let bytes = remainder.as_bytes();
-    let mut i = 0;
-
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'"' && bytes[i + 1] == b'#' {
-            // Found closing "#
-            let content = &remainder[..i];
-            lex.bump(i + 2); // Skip past "#
-            return Some(Text::from(content));
-        }
-        i += 1;
-    }
-
-    // No closing "# found - unterminated raw contract literal
-    None
-}
-
-/// Parse multiline contract literal: `contract#"""..."""`
-/// For formal verification annotations using raw multiline syntax
-fn parse_contract_multiline_literal(lex: &mut logos::Lexer<TokenKind>) -> Option<Text> {
-    let remainder = lex.remainder();
-
-    if let Some((content_end, consumed)) = find_closing_triple_quote(remainder) {
-        let content = Text::from(&remainder[..content_end]);
-        lex.bump(consumed);
-        Some(content)
-    } else {
-        None
-    }
-}
-
-/// Parse multiline tagged literal: `tag#"""..."""`
-/// Supports multiline content with triple-quoted strings
-fn parse_tagged_multiline_literal(lex: &mut logos::Lexer<TokenKind>) -> Option<TaggedLiteralData> {
-    let s = lex.slice();
-    // Extract tag (everything before #""")
-    let tag = Text::from(&s[..s.len() - 4]); // Remove the trailing #"""
-
-    // Find the closing """ in the remainder
-    let remainder = lex.remainder();
-
-    if let Some((content_end, consumed)) = find_closing_triple_quote(remainder) {
-        let content = Text::from(&remainder[..content_end]);
-        lex.bump(consumed);
-        Some(TaggedLiteralData {
-            tag,
-            content,
-            delimiter: TaggedLiteralDelimiter::TripleQuote,
-        })
-    } else {
-        None
-    }
-}
-
-/// Parse plain tagged literal: `tag#"..."`
-/// Content is parsed with escape sequence processing
-fn parse_tagged_literal(lex: &mut logos::Lexer<TokenKind>) -> Option<TaggedLiteralData> {
-    let s = lex.slice();
-    // Extract tag (everything before #")
-    let tag = Text::from(&s[..s.len() - 2]); // Remove the trailing #"
-
-    // Parse the string content from remainder with escape handling
-    let remainder = lex.remainder();
-    let mut i = 0;
-    let bytes = remainder.as_bytes();
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                // Found closing quote
-                let content = unescape_string(&remainder[..i]);
-                // Bump past the content and closing quote
-                lex.bump(i + 1);
-                return Some(TaggedLiteralData {
-                    tag,
-                    content,
-                    delimiter: TaggedLiteralDelimiter::Quote,
-                });
-            }
-            b'\\' => {
-                // Escape sequence - skip according to escape type
-                i += 1; // Skip backslash
-                if i >= bytes.len() {
-                    return None;
-                }
-                // Don't process newlines as part of escape in tagged literals
-                if bytes[i] == b'\n' {
-                    continue;
-                }
-                match bytes[i] {
-                    b'x' => {
-                        // \xNN - only skip if valid
-                        if i + 3 <= bytes.len()
-                            && bytes[i + 1].is_ascii_hexdigit()
-                            && bytes[i + 2].is_ascii_hexdigit()
-                        {
-                            i += 3;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    b'u' => {
-                        // \u{...}
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == b'{' {
-                            i += 1;
-                            while i < bytes.len() && bytes[i] != b'}' {
-                                i += 1;
-                            }
-                            if i < bytes.len() {
-                                i += 1;
-                            }
-                        }
-                    }
-                    _ => i += 1,
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    // No closing quote found - unterminated tagged literal
-    None
-}
-
-// REMOVED: parse_tagged_raw_literal - tag#r#"..."# syntax no longer supported
-// REMOVED: parse_tagged_raw_style_literal - tag#"..."# syntax no longer supported
-// Use tag#"""...""" for raw content instead
-
-/// Parse composite literal with parentheses: `tag#(...)`
-/// Grammar: `composite_paren = '(' { composite_char } ')'`
-/// Domain-specific structured data with parenthesis delimiters.
-/// Examples: `vec#(1, 2, 3)`, `complex#(3 + 4i)`
-fn parse_composite_paren(lex: &mut logos::Lexer<TokenKind>) -> Option<TaggedLiteralData> {
-    let s = lex.slice();
-    // Find the #( sequence
-    let hash_paren_pos = s.find("#(")?;
-    let tag = Text::from(&s[..hash_paren_pos]);
-    // Extract content between parentheses (excluding the #( and final ))
-    let content = Text::from(&s[hash_paren_pos + 2..s.len() - 1]);
-    Some(TaggedLiteralData {
-        tag,
-        content,
-        delimiter: TaggedLiteralDelimiter::Paren,
-    })
-}
-
-/// Parse composite literal with brackets: `tag#[...]`
-/// Grammar: `composite_bracket = '[' { composite_char } ']'`
-/// Domain-specific structured data with bracket delimiters.
-/// Examples: `interval#[0, 100]`, `mat#[1, 2, 3, 4]`
-///
-/// The body is a FLAT character run: `composite_char` excludes `]`, and the
-/// `#[regex(...)]` that routes here matches `#\[[^\]]*\]` accordingly, so the
-/// literal ends at the first `]`. Neither `interval#[0, 100)` nor
-/// `mat#[[1,2],[3,4]]` — both previously advertised here — is a bracket
-/// composite: the first never matches at all (no closing `]`), and the
-/// second matches only through `mat#[[1,2]`, leaving `,[3,4]]` behind as
-/// separate tokens. Nested rows use the quote delimiter:
-/// `mat#"[[1,2],[3,4]]"`.
-fn parse_composite_bracket(lex: &mut logos::Lexer<TokenKind>) -> Option<TaggedLiteralData> {
-    let s = lex.slice();
-    // Find the #[ sequence
-    let hash_bracket_pos = s.find("#[")?;
-    let tag = Text::from(&s[..hash_bracket_pos]);
-    // Extract content between brackets (excluding the #[ and final ])
-    let content = Text::from(&s[hash_bracket_pos + 2..s.len() - 1]);
-    Some(TaggedLiteralData {
-        tag,
-        content,
-        delimiter: TaggedLiteralDelimiter::Bracket,
-    })
-}
-
-/// Parse composite literal with braces: `tag#{...}`
-/// Grammar: `composite_brace = '{' { composite_char } '}'`
-/// Domain-specific structured data with brace delimiters.
-/// Examples: `music#{notes: [C, D, E]}`, `chem#{formula: H2O}`
-fn parse_composite_brace(lex: &mut logos::Lexer<TokenKind>) -> Option<TaggedLiteralData> {
-    let s = lex.slice();
-    // Find the #{ sequence
-    let hash_brace_pos = s.find("#{")?;
-    let tag = Text::from(&s[..hash_brace_pos]);
-    // Extract content between braces (excluding the #{ and final })
-    let content = Text::from(&s[hash_brace_pos + 2..s.len() - 1]);
-    Some(TaggedLiteralData {
-        tag,
-        content,
-        delimiter: TaggedLiteralDelimiter::Brace,
-    })
-}
-
-fn parse_hex_color(lex: &mut logos::Lexer<TokenKind>) -> Option<Text> {
-    let s = lex.slice();
-    // Remove the # prefix and return the hex color
-    Some(Text::from(&s[1..]))
 }
 
 /// Unescape a string literal, handling escape sequences.
@@ -3061,284 +1722,11 @@ pub fn unescape_string(s: &str) -> Text {
     Text::from(result.as_str())
 }
 
-/// Skip a block comment, handling nested block comments.
-/// This is a custom callback for logos that manually tracks nesting depth.
-/// Returns `logos::Skip` to indicate the token should be skipped.
-///
-/// Example:
-/// ```verum
-/// /* outer /* inner */ still outer */
-/// ```
-fn skip_block_comment(lex: &mut logos::Lexer<TokenKind>) -> logos::Skip {
-    let remainder = lex.remainder();
-    let bytes = remainder.as_bytes();
-    let mut depth = 1; // We've already matched the opening /*
-    let mut i = 0;
-
-    while i < bytes.len() && depth > 0 {
-        if i + 1 < bytes.len() {
-            match (bytes[i], bytes[i + 1]) {
-                (b'/', b'*') => {
-                    // Found opening comment - increase depth
-                    depth += 1;
-                    i += 2;
-                }
-                (b'*', b'/') => {
-                    // Found closing comment - decrease depth
-                    depth -= 1;
-                    i += 2;
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    // Bump the lexer by the number of bytes we consumed
-    lex.bump(i);
-
-    // Return Skip to tell logos to skip this token
-    logos::Skip
-}
-
-/// Parse a simple character literal (no escape sequences): 'a', 'b', '世', etc.
-/// Uses char-boundary-safe string operations to avoid panics on multi-byte UTF-8
-fn parse_char_simple(lex: &mut logos::Lexer<TokenKind>) -> Option<char> {
-    let s = lex.slice();
-    // Use char iterator to safely extract the character between quotes
-    // Format: 'X' where X is a single UTF-8 character
-    let mut chars = s.chars();
-
-    // Skip opening quote
-    chars.next()?;
-
-    // Get the actual character
-    let ch = chars.next()?;
-
-    // Verify closing quote exists
-    if chars.next() != Some('\'') {
-        return None;
-    }
-
-    Some(ch)
-}
-
-/// Parse an escaped character literal: '\n', '\t', '\x41', '\u{1F600}', etc.
-/// Handles all escape sequences and returns the unescaped character
-fn parse_char_escape(lex: &mut logos::Lexer<TokenKind>) -> Option<char> {
-    let s = lex.slice();
-
-    // Use char iterator to safely navigate the string
-    let mut chars = s.chars();
-
-    // Skip opening quote
-    chars.next()?; // '
-
-    // Verify escape backslash
-    if chars.next()? != '\\' {
-        return None;
-    }
-
-    // Get the escape sequence character
-    let escape_char = chars.next()?;
-
-    match escape_char {
-        'n' => Some('\n'),
-        'r' => Some('\r'),
-        't' => Some('\t'),
-        '0' => Some('\0'),
-        'a' => Some('\x07'), // Bell/Alert
-        'b' => Some('\x08'), // Backspace
-        'f' => Some('\x0C'), // Form feed
-        'v' => Some('\x0B'), // Vertical tab
-        '\\' => Some('\\'),
-        '\'' => Some('\''),
-        '"' => Some('"'),
-        'x' => {
-            // Hex escape: \xNN
-            let hex_str: String = chars.by_ref().take(2).collect();
-            if hex_str.len() != 2 {
-                return None;
-            }
-            let byte = u8::from_str_radix(&hex_str, 16).ok()?;
-            // Verify closing quote
-            if chars.next() != Some('\'') {
-                return None;
-            }
-            Some(byte as char)
-        }
-        'u' => {
-            // Unicode escape: \u{NNNNNN}
-            // Expect opening brace
-            if chars.next()? != '{' {
-                return None;
-            }
-
-            // Collect hex digits until closing brace
-            let hex_str: String = chars.by_ref().take_while(|&c| c != '}').collect();
-
-            if hex_str.is_empty() || hex_str.len() > 6 {
-                return None;
-            }
-
-            let code = u32::from_str_radix(&hex_str, 16).ok()?;
-            let unicode_char = char::from_u32(code)?;
-
-            // Verify closing quote (brace was already consumed by take_while)
-            if chars.next() != Some('\'') {
-                return None;
-            }
-
-            Some(unicode_char)
-        }
-        _ => None,
-    }
-}
-
-/// Parse a simple byte character literal (no escape sequences): b'x', b'0', etc.
-/// Only accepts ASCII characters (0-127).
-fn parse_byte_char_simple(lex: &mut logos::Lexer<TokenKind>) -> Option<u8> {
-    let s = lex.slice();
-    // Format: b'X' where X is a single ASCII character
-    let mut chars = s.chars();
-
-    // Skip 'b'
-    chars.next()?;
-    // Skip opening quote
-    chars.next()?;
-
-    // Get the actual character
-    let ch = chars.next()?;
-
-    // Verify it's ASCII
-    if !ch.is_ascii() {
-        return None;
-    }
-
-    // Verify closing quote exists
-    if chars.next() != Some('\'') {
-        return None;
-    }
-
-    Some(ch as u8)
-}
-
-/// Parse an escaped byte character literal: b'\n', b'\t', b'\x41', etc.
-/// Handles escape sequences and returns the byte value.
-fn parse_byte_char_escape(lex: &mut logos::Lexer<TokenKind>) -> Option<u8> {
-    let s = lex.slice();
-    let mut chars = s.chars();
-
-    // Skip 'b'
-    chars.next()?;
-    // Skip opening quote
-    chars.next()?;
-
-    // Verify escape backslash
-    if chars.next()? != '\\' {
-        return None;
-    }
-
-    // Get the escape sequence character
-    let escape_char = chars.next()?;
-
-    match escape_char {
-        'n' => Some(b'\n'),
-        'r' => Some(b'\r'),
-        't' => Some(b'\t'),
-        '0' => Some(b'\0'),
-        'a' => Some(0x07), // Bell/Alert
-        'b' => Some(0x08), // Backspace
-        'f' => Some(0x0C), // Form feed
-        'v' => Some(0x0B), // Vertical tab
-        '\\' => Some(b'\\'),
-        '\'' => Some(b'\''),
-        '"' => Some(b'"'),
-        'x' => {
-            // Hex escape: \xNN
-            let hex_str: String = chars.by_ref().take(2).collect();
-
-            if hex_str.len() != 2 {
-                return None;
-            }
-
-            let byte = u8::from_str_radix(&hex_str, 16).ok()?;
-
-            // Verify closing quote
-            if chars.next() != Some('\'') {
-                return None;
-            }
-            Some(byte)
-        }
-        _ => None,
-    }
-}
-
-/// Parse a byte string literal: b"hello", b"\n\t", b"\x00\xFF", etc.
-/// Returns the parsed bytes as Vec<u8>.
-fn parse_byte_string(lex: &mut logos::Lexer<TokenKind>) -> Option<Vec<u8>> {
-    let s = lex.slice();
-    let mut chars = s.chars().peekable();
-    let mut bytes = Vec::new();
-
-    // Skip 'b'
-    chars.next()?;
-    // Skip opening quote
-    if chars.next()? != '"' {
-        return None;
-    }
-
-    loop {
-        match chars.next() {
-            Some('"') => break, // End of string
-            Some('\\') => {
-                // Escape sequence
-                let escape_char = chars.next()?;
-                let byte = match escape_char {
-                    'n' => b'\n',
-                    'r' => b'\r',
-                    't' => b'\t',
-                    '0' => b'\0',
-                    'a' => 0x07, // Bell/Alert
-                    'b' => 0x08, // Backspace
-                    'f' => 0x0C, // Form feed
-                    'v' => 0x0B, // Vertical tab
-                    '\\' => b'\\',
-                    '\'' => b'\'',
-                    '"' => b'"',
-                    'x' => {
-                        // Hex escape: \xNN
-                        let h1 = chars.next()?;
-                        let h2 = chars.next()?;
-                        let hex_str: String = [h1, h2].iter().collect();
-                        u8::from_str_radix(&hex_str, 16).ok()?
-                    }
-                    _ => return None,
-                };
-                bytes.push(byte);
-            }
-            Some(ch) => {
-                // Regular ASCII character
-                if !ch.is_ascii() {
-                    return None;
-                }
-                bytes.push(ch as u8);
-            }
-            None => return None, // Unexpected end
-        }
-    }
-
-    Some(bytes)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logos::Logos;
-
+    
     #[test]
     fn test_unicode_identifiers() {
         let input = "π α café 数据 함수 変数";

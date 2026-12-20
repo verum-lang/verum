@@ -9,9 +9,6 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-logos = "=0.16.0"
-logos-derive = "=0.16.0"
-logos-codegen = "=0.16.0"
 verum_fast_parser = { path = ".." }
 verum_lexer = { path = "../../verum_lexer" }
 verum_common = { path = "../../verum_common" }

@@ -1,8 +1,8 @@
 #![allow(unexpected_cfgs)]
 //! Lexer for the Verum programming language.
 //!
-//! This crate provides a high-performance lexer built on top of the `logos` crate,
-//! which uses code generation to produce fast, zero-allocation tokenization.
+//! This crate provides a native, zero-dependency, hand-written Verum lexer
+//! with bounded O(1) stack usage and zero-copy tokenization.
 //!
 //! # Overview
 //!
@@ -18,7 +18,7 @@
 //! # Features
 //!
 //! - **Zero-copy**: The lexer operates directly on the source string slice
-//! - **Fast**: Uses logos for optimized DFA-based lexing
+//! - **Fast**: Native hand-written byte scanner with O(1) bounded stack frames
 //! - **Complete**: Supports all Verum syntax including:
 //!  - Keywords (`fn`, `type`, `let`, `match`, `import`, etc.)
 //!  - Operators (`|>`, `?.`, `??`, `&`, `%`, etc.)
@@ -68,11 +68,14 @@
 pub mod error;
 pub mod lexer;
 pub mod lossless;
+pub mod scanner;
 pub mod token;
+mod unicode_tables;
 
 pub use error::{LexResult, VerumError};
 pub use lexer::{Lexer, LookaheadLexer, UTF8_BOM, strip_shebang, strip_utf8_bom};
 pub use lossless::{LosslessLexer, RichToken, Trivia, TriviaItem, TriviaKind};
+pub use scanner::Scanner;
 pub use token::{
     FloatLiteral, IntegerLiteral, InterpolatedStringLiteral, TaggedLiteralData,
     TaggedLiteralDelimiter, Token, TokenKind,

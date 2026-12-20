@@ -1,8 +1,8 @@
 //! Main lexer implementation.
 
 use crate::error::{LexResult, invalid_token};
+use crate::scanner::Scanner;
 use crate::token::{Token, TokenKind};
-use logos::Logos;
 use verum_ast::span::{FileId, Span};
 use verum_common::List;
 
@@ -28,7 +28,7 @@ impl LexerError {
 /// The main lexer for Verum source code.
 ///
 /// The lexer operates on a source string slice and produces tokens lazily.
-/// It wraps the `logos`-generated lexer with error handling and span tracking.
+/// It wraps the native hand-written [`Scanner`] with error handling and span tracking.
 ///
 /// # Example
 ///
@@ -45,16 +45,16 @@ impl LexerError {
 /// }
 /// ```
 pub struct Lexer<'source> {
-    /// The underlying logos lexer
-    inner: logos::Lexer<'source, TokenKind>,
+    /// The underlying native Verum scanner
+    inner: Scanner<'source>,
     /// The file ID for span creation
     file_id: FileId,
     /// Whether we've reached EOF
     eof_reached: bool,
     /// Last error span (preserved for parser use)
     last_error_span: Option<Span>,
-    /// Byte offset added to all logos spans. Non-zero when a UTF-8 BOM and/or
-    /// a shebang line was stripped from the input before being passed to logos.
+    /// Byte offset added to all scanner spans. Non-zero when a UTF-8 BOM and/or
+    /// a shebang line was stripped from the input before scanning.
     /// Keeps diagnostics pointing at original-source byte positions.
     shebang_offset: u32,
     /// The original shebang text, including the leading `#!` and trailing
@@ -182,13 +182,12 @@ impl<'source> Lexer<'source> {
         self.collect::<LexResult<List<_>>>()
     }
 
-    /// Skip whitespace and comments (already handled by logos).
+    /// Skip whitespace and comments (already handled by the scanner).
     ///
-    /// This method exists for API completeness but is a no-op since logos
-    /// automatically skips whitespace and comments based on the `#[logos(skip)]`
-    /// attributes in the TokenKind definition.
+    /// This method exists for API completeness but is a no-op since
+    /// [`Scanner`] automatically skips whitespace and comments iteratively.
     pub fn skip_trivia(&mut self) {
-        // No-op: logos handles this automatically
+        // No-op: Scanner handles this automatically
     }
 
     /// Get the current span.
@@ -201,7 +200,7 @@ impl<'source> Lexer<'source> {
         )
     }
 
-    /// Convert a logos lexer result into our token type.
+    /// Convert a scanner result into our token type.
     fn convert_token(&mut self, kind: Result<TokenKind, ()>) -> LexResult<Token> {
         match kind {
             Ok(kind) => {

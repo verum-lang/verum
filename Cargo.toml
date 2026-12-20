@@ -66,12 +66,7 @@ members = [
 # migration: random_range, RngExt).  Until that lands, the crate runs
 # standalone via `cd vcs/fuzz && cargo test --lib` after its own
 # `Cargo.toml` is set to a non-inherited version block.
-exclude = ["vcs/fuzz", "vendor/logos-codegen"]
-
-[patch.crates-io]
-# Share immutable DFA tables and terminal storage across generated states.
-# See vendor/logos-codegen/VERUM-PATCH.md; keep lexical transitions unchanged.
-logos-codegen = { path = "vendor/logos-codegen" }
+exclude = ["vcs/fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -128,9 +123,6 @@ parking_lot = "0.12.5"
 smallvec = "1.15.1"
 indexmap = "2.14.0"
 petgraph = "0.8.3"
-
-# Parsing and lexing
-logos = "0.16.0"
 
 # Serialization
 serde = { version = "1.0.228", features = ["derive"] }

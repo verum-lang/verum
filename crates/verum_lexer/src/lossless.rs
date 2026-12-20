@@ -504,15 +504,13 @@ impl<'source> LosslessLexer<'source> {
         trivia
     }
 
-    /// Scan the next token using logos.
+    /// Scan the next token using the native scanner.
     fn scan_token(&mut self) -> Option<Token> {
-        use logos::Logos;
-
         if self.at_end() {
             return None;
         }
 
-        // Use logos to scan the next token
+        // Use the native scanner to scan the next token
         let remaining = &self.source[self.pos..];
         let mut lexer = TokenKind::lexer(remaining);
 

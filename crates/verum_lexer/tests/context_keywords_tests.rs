@@ -25,7 +25,6 @@
 // 3. Context keywords work correctly in their specific contexts
 // 4. All additional keywords from the specification are implemented
 
-use logos::Logos;
 use verum_common::Text;
 use verum_lexer::token::TokenKind;
 
