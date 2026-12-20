@@ -128,17 +128,6 @@ impl InstantiationKey {
 
 pub use crate::types::MAX_TYPE_REF_DEPTH;
 
-/// Computes the maximum nesting depth using the same child relation as substitution.
-pub fn type_ref_depth(type_ref: &TypeRef) -> usize {
-    let mut pending = verum_common::List::from_iter([(type_ref, 1usize)]);
-    let mut maximum = 0;
-    while let Some((ty, depth)) = pending.pop() {
-        maximum = maximum.max(depth);
-        ty.for_each_child(|child| pending.push((child, depth + 1)));
-    }
-    maximum
-}
-
 fn hash_type_ref<H: Hasher>(type_ref: &TypeRef, hasher: &mut H) {
     // Tag byte to distinguish variants
     match type_ref {
@@ -582,6 +571,17 @@ pub struct CallSite {
 mod tests {
     use super::*;
     use crate::types::TypeId;
+
+    /// Computes the maximum nesting depth using the same child relation as substitution.
+    fn type_ref_depth(type_ref: &TypeRef) -> usize {
+        let mut pending = verum_common::List::from_iter([(type_ref, 1usize)]);
+        let mut maximum = 0;
+        while let Some((ty, depth)) = pending.pop() {
+            maximum = maximum.max(depth);
+            ty.for_each_child(|child| pending.push((child, depth + 1)));
+        }
+        maximum
+    }
 
     #[test]
     fn record_projection_hash_preserves_owner_ordinal_and_kind() {

@@ -13,12 +13,13 @@ fn recycled_temporary_cannot_inherit_departed_source_binding() {
         ResourceDiscipline::Unrestricted,
     );
     let temporary = registers.alloc_temp();
-    registers.value_uses.observe(
+    registers.value_uses.observe_with_role(
         &Instruction::Mov {
             dst: temporary,
             src: old,
         },
         0,
+        OperandRole::Ordinary,
     );
     assert!(registers.value_uses.fact(temporary).is_some());
     registers.free_temp(temporary);
@@ -31,12 +32,13 @@ fn recycled_temporary_cannot_inherit_departed_source_binding() {
     assert_eq!(reused, old);
     assert!(registers.value_uses.fact(reused).is_none());
     let new = registers.alloc_local("new", false);
-    registers.value_uses.observe(
+    registers.value_uses.observe_with_role(
         &Instruction::Mov {
             dst: new,
             src: reused,
         },
         1,
+        OperandRole::Ordinary,
     );
     assert!(registers.value_uses.uses.is_empty());
 }
@@ -46,10 +48,10 @@ fn use_budget_exhaustion_discards_the_whole_plan() {
     let mut recorder = ValueUseRecorder::default();
     recorder.allocate(Reg(0));
     for index in 0..=MAX_VALUE_USES {
-        recorder.observe(&Instruction::Ret { value: Reg(0) }, index);
+        recorder.observe_with_role(&Instruction::Ret { value: Reg(0) }, index, OperandRole::Ordinary);
     }
     assert!(recorder.uses.is_empty());
-    recorder.observe(&Instruction::Ret { value: Reg(0) }, MAX_VALUE_USES + 1);
+    recorder.observe_with_role(&Instruction::Ret { value: Reg(0) }, MAX_VALUE_USES + 1, OperandRole::Ordinary);
     assert!(recorder.uses.is_empty());
 }
 
@@ -63,16 +65,17 @@ fn mandatory_return_guard_survives_optional_receipt_exhaustion() {
         ResourceDiscipline::Affine,
     );
     for index in 0..=MAX_VALUE_USES {
-        recorder.observe(&Instruction::Ret { value: Reg(0) }, index);
+        recorder.observe_with_role(&Instruction::Ret { value: Reg(0) }, index, OperandRole::Ordinary);
     }
     assert!(recorder.exhausted);
     assert!(recorder.begin_return_use_capture());
-    recorder.observe(
+    recorder.observe_with_role(
         &Instruction::Mov {
             dst: Reg(1),
             src: Reg(0),
         },
         MAX_VALUE_USES + 1,
+        OperandRole::Ordinary,
     );
     assert!(recorder.finish_return_use_capture().unhandled);
     assert!(recorder.uses.is_empty());
@@ -98,12 +101,13 @@ fn return_capture_bound_and_recycled_binding_cannot_reuse_affine_identity() {
         TypeRef::Concrete(crate::types::TypeId::INT),
         ResourceDiscipline::Unrestricted,
     );
-    recorder.observe(
+    recorder.observe_with_role(
         &Instruction::Mov {
             dst: Reg(1),
             src: Reg(0),
         },
         0,
+        OperandRole::Ordinary,
     );
     for _ in 0..128 {
         assert!(!recorder.finish_return_use_capture().unhandled);
@@ -128,12 +132,13 @@ fn nested_function_capture_is_separate_and_outer_capture_is_restored() {
     assert!(registers.value_uses.return_use_capture.is_empty());
     registers.restore_reg(&saved);
     let temporary = registers.alloc_temp();
-    registers.value_uses.observe(
+    registers.value_uses.observe_with_role(
         &Instruction::Mov {
             dst: temporary,
             src: source,
         },
         0,
+        OperandRole::Ordinary,
     );
     assert!(registers.value_uses.finish_return_use_capture().unhandled);
 }

@@ -332,7 +332,7 @@ impl TensorData {
     }
 
     fn try_incref(&self) -> bool {
-        self.refcount.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        self.refcount.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             if count == 0 { None } else { count.checked_add(1) }
         }).is_ok()
     }

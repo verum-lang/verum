@@ -41,7 +41,6 @@ interpreter_flags! {
     DebugFs => "VERUM_DEBUG_FS",
     DisableUnitDynDispatch => "VERUM_DISABLE_UNIT_DYN_DISPATCH",
     SuffixCompatLegacy => "VERUM_SUFFIX_COMPAT_LEGACY",
-    TraceAsptr => "VERUM_TRACE_ASPTR",
     TraceCallmEq => "VERUM_TRACE_CALLM_EQ",
     TraceCallmFail => "VERUM_TRACE_CALLM_FAIL",
     TraceCallmFlow => "VERUM_TRACE_CALLM_FLOW",

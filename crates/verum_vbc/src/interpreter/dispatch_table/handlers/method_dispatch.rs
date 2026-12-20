@@ -32,7 +32,7 @@ use super::string_helpers::{
 // Re-import CBGR helper functions
 use super::cbgr_helpers::{
     decode_cbgr_ref, is_cbgr_ref, is_cbgr_ref_mutable, resolve_arg_value,
-    resolve_receiver_place, write_through_ref,
+    resolve_receiver_place,
 };
 
 /// FATREF-RECV-CLASSIFY-1: a FatRef viewing exactly ONE NaN-boxed Value

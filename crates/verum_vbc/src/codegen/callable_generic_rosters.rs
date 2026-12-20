@@ -12,8 +12,8 @@ use crate::{
 use std::borrow::Cow;
 use verum_common::Set;
 use verum_ast::{
-    Expr, ExprKind, FunctionDecl,
-    ty::{GenericArg, GenericParamKind, TypeKind},
+    ExprKind, FunctionDecl,
+    ty::{GenericArg, GenericParamKind},
 };
 
 /// A spawned body has ordinary argument registers for captures, not a closure

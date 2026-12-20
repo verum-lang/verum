@@ -64,8 +64,6 @@ use crate::archive::VbcArchive;
 mod ffi;
 
 use crate::bytecode::decode_instruction;
-#[cfg(test)]
-use crate::bytecode::encode_instructions;
 use crate::cfg_key::CfgKey;
 use crate::module::{
     ConstId, Constant, FunctionDescriptor, FunctionId, FunctionVariantSet, SpecializationEntry,

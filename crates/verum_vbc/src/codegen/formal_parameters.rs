@@ -1141,7 +1141,6 @@ impl VbcCodegen {
         fn parameter_path<'a>(
             ty: &verum_ast::Type,
             scope: &std::collections::HashMap<String, u16>,
-            cg: &'a VbcCodegen,
             declaration: &DeclarationTypeScope<'a>,
             declared_ids: &[TypeParamId],
             binders: u32,
@@ -1177,7 +1176,7 @@ impl VbcCodegen {
         ) -> bool {
             if depth > 64 { return false; }
             match &ty.kind {
-                TypeKind::Path(_) => parameter_path(ty, scope, cg, declaration, declared_ids, binders, retained)
+                TypeKind::Path(_) => parameter_path(ty, scope, declaration, declared_ids, binders, retained)
                     .unwrap_or_else(|| cg.nominal_path_is_declared_in_scope(ty, declaration.owner)),
                 TypeKind::AssociatedType { base, .. } => declared_projection_base(base, scope, depth + 1, cg, declaration, declared_ids, binders, retained),
                 TypeKind::Qualified { self_ty, trait_ref, .. } => trait_ref.segments.is_empty()
@@ -1208,7 +1207,7 @@ impl VbcCodegen {
                 | TypeKind::Char
                 | TypeKind::Unit
                 | TypeKind::Never => true,
-                TypeKind::Path(_) => parameter_path(ty, scope, cg, declaration, declared_ids, binders, retained)
+                TypeKind::Path(_) => parameter_path(ty, scope, declaration, declared_ids, binders, retained)
                     .unwrap_or_else(|| cg.nominal_path_is_declared_in_scope(ty, declaration.owner)),
                 TypeKind::AssociatedType { base, .. } => declared_projection_base(base, scope, depth + 1, cg, declaration, declared_ids, binders, retained),
                 TypeKind::Qualified { self_ty, trait_ref, .. } => trait_ref.segments.is_empty()

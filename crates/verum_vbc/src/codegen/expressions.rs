@@ -33497,10 +33497,6 @@ impl VbcCodegen {
     /// constituents with positional placeholders. Field-name rendering omits
     /// function shapes and erases managed references, so it is only the nominal
     /// leaf authority here.
-    fn callable_type_name(&self, ty: &crate::types::TypeRef) -> Option<verum_common::Text> {
-        self.scoped_callable_type_name(ty, None)
-    }
-
     pub(super) fn scoped_callable_type_name(
         &self,
         ty: &crate::types::TypeRef,
@@ -38174,14 +38170,6 @@ impl VbcCodegen {
             }
         }
         Err(CodegenError::unsupported_expr(format!("expected {owner} or an integer operation code")))
-    }
-
-    /// Leaf identifier of a possibly-qualified call name — both
-    /// `core::intrinsics::memory::ptr_offset` and the dotted spelling
-    /// yield `ptr_offset`.
-    fn call_leaf_name(func_name: &str) -> &str {
-        let after_colons = func_name.rsplit("::").next().unwrap_or(func_name);
-        after_colons.rsplit('.').next().unwrap_or(after_colons)
     }
 
     fn intrinsic_result_declaration(

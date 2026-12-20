@@ -376,9 +376,6 @@ impl ValueUseRecorder {
             declaration_type: fact.declaration_type,
         });
     }
-    pub fn observe(&mut self, instruction: &Instruction, index: usize) {
-        self.observe_with_role(instruction, index, OperandRole::Ordinary);
-    }
     pub(super) fn observe_with_role(
         &mut self, instruction: &Instruction, index: usize, role: OperandRole,
     ) {

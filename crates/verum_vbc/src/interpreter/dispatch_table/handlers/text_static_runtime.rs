@@ -4,7 +4,6 @@
 //! Capacity constructors and ownership copies execute their stdlib bodies.
 
 use super::super::super::error::InterpreterResult;
-use super::super::super::heap;
 use super::super::super::state::InterpreterState;
 use super::cbgr_helpers::{resolve_arg_value, resolve_receiver_place};
 use super::heap_helpers::{extract_byte_slice, wrap_in_variant};
