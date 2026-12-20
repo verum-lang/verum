@@ -1754,3 +1754,296 @@ fn t5515_scalar_system_queries_preserve_other_words_and_replace_their_destinatio
         assert_eq!(opaque.parameter_uses.as_slice(), [8]);
     }
 }
+
+#[test]
+fn t4800_unmodified_heap_slot_survives_recovering_callback_and_nested_cleanup() {
+    use verum_vbc::instruction::HeapSlotAction;
+
+    let ast = verum_fast_parser::Parser::new("fn enter(raw: Int, cb: Int, out: Int) {}")
+        .parse_module()
+        .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("enter").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let fd = module.functions.iter_mut().find(|f| f.id == id).unwrap();
+    fd.register_count = 8;
+    // 0: r3 = HeapSlot(Borrow, raw)  -> R::Slot
+    // 1: TryBegin -> handler 6
+    // 2: CallClosure r4 = cb()       -> may_write, r3 untouched
+    // 3: HeapSlot(Init, out, r4)     -> may_write, r3 untouched
+    // 4: TryEnd
+    // 5: Jmp -> 7 (merge)
+    // 6: DiscardException r5         -> recover path
+    // 7: GetF r6 = r3.field0         -> post-merge read on r3 (MUST retain R::Slot!)
+    // 8: RetV
+    fd.instructions = Some(vec![
+        I::HeapSlot {
+            dst: Reg(3),
+            address: Reg(0),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            action: HeapSlotAction::Borrow { mutable: false },
+        },
+        I::TryBegin { handler_offset: 5 },
+        I::CallClosure {
+            dst: Reg(4),
+            closure: Reg(1),
+            args: verum_vbc::instruction::RegRange::new(Reg(0), 0),
+        },
+        I::HeapSlot {
+            dst: Reg(4),
+            address: Reg(2),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            action: HeapSlotAction::Init(Reg(4)),
+        },
+        I::TryEnd,
+        I::Jmp { offset: 2 },
+        I::DiscardException { dst: Reg(5) },
+        I::GetF {
+            dst: Reg(6),
+            obj: Reg(3),
+            field_idx: 0,
+        },
+        I::RetV,
+    ]);
+    let sites = Map::from_iter([(
+        id.0,
+        List::from_iter([
+            ReferenceSite {
+                instruction: 0,
+                kind: ReferenceSiteKind::SlotOutput(3),
+                anchor: None,
+            },
+            ReferenceSite {
+                instruction: 7,
+                kind: ReferenceSiteKind::ValueInput(3),
+                anchor: None,
+            },
+        ]),
+    )]);
+    let facts = Analysis::new(&module, &calls, &sites).body(id);
+    assert_eq!(
+        facts.value_inputs.get(&7).and_then(|m| m.get(&3)),
+        Some(&false),
+        "unmodified HeapSlot(Borrow) must survive try/recover merge as proven R::Slot (indexed=false)"
+    );
+
+    // Negative control 1: reassigning r3 to a conflicting R::Value inside `try`
+    // MUST collapse both the recover handler and the post-merge convention to None.
+    let mut reassigned = module.clone();
+    reassigned
+        .functions
+        .iter_mut()
+        .find(|f| f.id == id)
+        .unwrap()
+        .instructions = Some(vec![
+        I::HeapSlot {
+            dst: Reg(3),
+            address: Reg(0),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            action: HeapSlotAction::Borrow { mutable: false },
+        },
+        I::TryBegin { handler_offset: 5 },
+        I::LoadI { dst: Reg(3), value: 99 },
+        I::CallClosure {
+            dst: Reg(4),
+            closure: Reg(1),
+            args: verum_vbc::instruction::RegRange::new(Reg(0), 0),
+        },
+        I::TryEnd,
+        I::Jmp { offset: 2 },
+        I::DiscardException { dst: Reg(5) },
+        I::GetF {
+            dst: Reg(6),
+            obj: Reg(3),
+            field_idx: 0,
+        },
+        I::RetV,
+    ]);
+    let bad_facts = Analysis::new(&reassigned, &calls, &sites).body(id);
+    assert_eq!(
+        bad_facts.value_inputs.get(&7).and_then(|m| m.get(&3)),
+        None,
+        "conflicting reassignment of r3 inside try must not preserve R::Slot"
+    );
+
+    // Negative control 2: taking a mutable address of r3 (`RefLocal` -> r7 = &mut r3)
+    // MUST invalidate r3 across `may_write` and recovery boundaries.
+    let mut addr_taken = module.clone();
+    addr_taken
+        .functions
+        .iter_mut()
+        .find(|f| f.id == id)
+        .unwrap()
+        .instructions = Some(vec![
+        I::HeapSlot {
+            dst: Reg(3),
+            address: Reg(0),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            action: HeapSlotAction::Borrow { mutable: false },
+        },
+        I::RefLocal {
+            dst: Reg(7),
+            src: Reg(3),
+        },
+        I::TryBegin { handler_offset: 4 },
+        I::CallClosure {
+            dst: Reg(4),
+            closure: Reg(1),
+            args: verum_vbc::instruction::RegRange::new(Reg(0), 0),
+        },
+        I::TryEnd,
+        I::Jmp { offset: 2 },
+        I::DiscardException { dst: Reg(5) },
+        I::GetF {
+            dst: Reg(6),
+            obj: Reg(3),
+            field_idx: 0,
+        },
+        I::RetV,
+    ]);
+    let addr_facts = Analysis::new(&addr_taken, &calls, &sites).body(id);
+    assert_eq!(
+        addr_facts.value_inputs.get(&7).and_then(|m| m.get(&3)),
+        None,
+        "address-taken mutable local r3 must not retain R::Slot across recovery"
+    );
+
+    // Negative control 3: an opaque instruction inside `try` must fail closed
+    // on the recovery handler edge and collapse the post-merge read.
+    let mut opaque_try = module.clone();
+    opaque_try
+        .functions
+        .iter_mut()
+        .find(|f| f.id == id)
+        .unwrap()
+        .instructions = Some(vec![
+        I::HeapSlot {
+            dst: Reg(3),
+            address: Reg(0),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            action: HeapSlotAction::Borrow { mutable: false },
+        },
+        I::TryBegin { handler_offset: 5 },
+        I::CallClosure {
+            dst: Reg(4),
+            closure: Reg(1),
+            args: verum_vbc::instruction::RegRange::new(Reg(0), 0),
+        },
+        I::Nop,
+        I::TryEnd,
+        I::Jmp { offset: 2 },
+        I::DiscardException { dst: Reg(5) },
+        I::GetF {
+            dst: Reg(6),
+            obj: Reg(3),
+            field_idx: 0,
+        },
+        I::RetV,
+    ]);
+    // Replace PC 3 with an unhandled opaque opcode (CtxGet).
+    opaque_try
+        .functions
+        .iter_mut()
+        .find(|f| f.id == id)
+        .unwrap()
+        .instructions
+        .as_mut()
+        .unwrap()[3] = I::CtxGet {
+        dst: Reg(4),
+        ctx_type: 1,
+    };
+    let opaque_facts = Analysis::new(&opaque_try, &calls, &sites).body(id);
+    assert_eq!(
+        opaque_facts.value_inputs.get(&7).and_then(|m| m.get(&3)),
+        None,
+        "opaque opcode inside try must fail closed and drop R::Slot across recovery"
+    );
+
+    // Positive control 2: nested inner unwind cleanup (TryBegin -> RethrowException)
+    // inside an outer try/recover preserves unmodified r3 on both cleanup and merge.
+    // Layout:
+    // 0: HeapSlot(Borrow) -> r3
+    // 1: TryBegin(+9 -> 10)  outer recover
+    // 2: TryBegin(+5 -> 7)   inner cleanup
+    // 3: CallClosure -> r4
+    // 4: TryEnd (inner)
+    // 5: TryEnd (outer)
+    // 6: Jmp(+5 -> 11)       normal merge
+    // 7: GetF r6 = r3.field0 (inside inner cleanup)
+    // 8: RethrowException    (unwinds to outer recover 10)
+    // 9: Nop
+    // 10: DiscardException r5
+    // 11: GetF r6 = r3.field0 (post-merge)
+    // 12: RetV
+    let mut nested = module.clone();
+    nested
+        .functions
+        .iter_mut()
+        .find(|f| f.id == id)
+        .unwrap()
+        .instructions = Some(vec![
+        I::HeapSlot {
+            dst: Reg(3),
+            address: Reg(0),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            action: HeapSlotAction::Borrow { mutable: false },
+        },
+        I::TryBegin { handler_offset: 9 },
+        I::TryBegin { handler_offset: 5 },
+        I::CallClosure {
+            dst: Reg(4),
+            closure: Reg(1),
+            args: verum_vbc::instruction::RegRange::new(Reg(0), 0),
+        },
+        I::TryEnd,
+        I::TryEnd,
+        I::Jmp { offset: 5 },
+        I::GetF {
+            dst: Reg(6),
+            obj: Reg(3),
+            field_idx: 0,
+        },
+        I::RethrowException,
+        I::Nop,
+        I::DiscardException { dst: Reg(5) },
+        I::GetF {
+            dst: Reg(6),
+            obj: Reg(3),
+            field_idx: 0,
+        },
+        I::RetV,
+    ]);
+    let nested_sites = Map::from_iter([(
+        id.0,
+        List::from_iter([
+            ReferenceSite {
+                instruction: 0,
+                kind: ReferenceSiteKind::SlotOutput(3),
+                anchor: None,
+            },
+            ReferenceSite {
+                instruction: 7,
+                kind: ReferenceSiteKind::ValueInput(3),
+                anchor: None,
+            },
+            ReferenceSite {
+                instruction: 11,
+                kind: ReferenceSiteKind::ValueInput(3),
+                anchor: None,
+            },
+        ]),
+    )]);
+    let nested_facts = Analysis::new(&nested, &calls, &nested_sites).body(id);
+    assert_eq!(
+        nested_facts.value_inputs.get(&7).and_then(|m| m.get(&3)),
+        Some(&false),
+        "nested cleanup handler must preserve unmodified HeapSlot(Borrow) as R::Slot"
+    );
+    assert_eq!(
+        nested_facts.value_inputs.get(&11).and_then(|m| m.get(&3)),
+        Some(&false),
+        "post-merge read after nested cleanup + outer try/recover must preserve R::Slot"
+    );
+}

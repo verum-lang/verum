@@ -66,6 +66,22 @@ impl R {
         matches!(self, Self::Slot | Self::IndexedSlot | Self::ObjectFieldSlot | Self::MutableLocalSlot)
     }
 
+    /// Carrier conventions that depend only on the unmodified register word and
+    /// therefore survive an exceptional unwind/recovery boundary when the
+    /// register itself is neither overwritten nor address-taken.
+    fn survives_recovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Value
+                | Self::Slot
+                | Self::IndexedSlot
+                | Self::ObjectFieldSlot
+                | Self::ReadOnlyFieldSlot
+                | Self::MutableLocalSlot
+                | Self::SharedLocalSlot
+        )
+    }
+
     fn incoming_place(&self) -> Option<mixed_inputs::Incoming> {
         if self.permits_object_view() {
             Some(mixed_inputs::Incoming::Cell { indexed: matches!(self, Self::IndexedSlot) })
@@ -467,6 +483,28 @@ impl State {
         self.objects.clear();
         self.guards.clear();
     }
+    fn recovery_view(&self, addressed: &Set<u16>, keep_loaded: bool, force_after_write: bool) -> Self {
+        let mut registers = Map::new();
+        let mut cells = Map::new();
+        for (&reg, fact) in &self.registers {
+            if addressed.contains(&reg) {
+                continue;
+            }
+            if fact.survives_recovery() || (keep_loaded && *fact == R::LoadedElement) {
+                registers.insert(reg, fact.clone());
+                if let Some(&cell) = self.cells.get(&reg) {
+                    cells.insert(reg, cell);
+                }
+            }
+        }
+        Self {
+            after_write: force_after_write || self.after_write,
+            parameter_origins: self.parameter_origins.clone(),
+            registers,
+            cells,
+            ..Self::default()
+        }
+    }
     fn join(&self, other: &Self) -> Self {
         let mut result = Self {
             after_write: self.after_write || other.after_write,
@@ -629,6 +667,94 @@ fn single_protected_call(
         }
     }
     None
+}
+
+/// Bounded CFG walk computing the active innermost enclosing `TryBegin` handler
+/// at every reachable instruction. Fails closed (`None`) on mismatched handler
+/// stacks, underflow, unsupported multi-way transfers, or budget exhaustion.
+fn enclosing_try_handlers(body: &[I]) -> Option<List<Option<usize>>> {
+    if body.is_empty() {
+        return Some(List::new());
+    }
+    let mut stacks: List<Option<List<usize>>> = List::from_elem(None, body.len());
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    stacks[0] = Some(List::new());
+    queue.push_back(0);
+    let mut steps = 0usize;
+    let push_edge = |target: usize,
+                     next_stack: List<usize>,
+                     stacks: &mut List<Option<List<usize>>>,
+                     queue: &mut std::collections::VecDeque<usize>|
+     -> Option<()> {
+        if target >= body.len() || next_stack.len() > 32 {
+            return None;
+        }
+        match &stacks[target] {
+            Some(existing) if existing == &next_stack => Some(()),
+            Some(_) => None,
+            None => {
+                stacks[target] = Some(next_stack);
+                queue.push_back(target);
+                Some(())
+            }
+        }
+    };
+    while let Some(pc) = queue.pop_front() {
+        steps += 1;
+        if steps > 65_536 {
+            return None;
+        }
+        let current = stacks[pc].clone()?;
+        match &body[pc] {
+            I::TryBegin { handler_offset } => {
+                let handler = pc.checked_add_signed(*handler_offset as isize)?;
+                // Entering the handler pops itself (runs under the outer stack).
+                push_edge(handler, current.clone(), &mut stacks, &mut queue)?;
+                if pc + 1 < body.len() {
+                    let mut inner = current;
+                    inner.push(handler);
+                    push_edge(pc + 1, inner, &mut stacks, &mut queue)?;
+                }
+            }
+            I::TryEnd => {
+                let mut outer = current;
+                outer.pop()?;
+                if pc + 1 < body.len() {
+                    push_edge(pc + 1, outer, &mut stacks, &mut queue)?;
+                }
+            }
+            I::Jmp { offset } => {
+                let target = pc.checked_add_signed(*offset as isize)?;
+                push_edge(target, current, &mut stacks, &mut queue)?;
+            }
+            I::JmpIf { offset, .. } | I::JmpNot { offset, .. } | I::JmpCmp { offset, .. } => {
+                let target = pc.checked_add_signed(*offset as isize)?;
+                push_edge(target, current.clone(), &mut stacks, &mut queue)?;
+                if pc + 1 < body.len() {
+                    push_edge(pc + 1, current, &mut stacks, &mut queue)?;
+                }
+            }
+            I::Ret { .. }
+            | I::RetV
+            | I::Panic { .. }
+            | I::PanicValue { .. }
+            | I::Throw { .. }
+            | I::RethrowException
+            | I::Unreachable => {}
+            I::TailCall { .. } | I::Switch { .. } | I::CtxProvide { .. } => return None,
+            _ => {
+                if pc + 1 < body.len() {
+                    push_edge(pc + 1, current, &mut stacks, &mut queue)?;
+                }
+            }
+        }
+    }
+    Some(
+        stacks
+            .into_iter()
+            .map(|stack| stack.and_then(|s| s.last().copied()))
+            .collect(),
+    )
 }
 
 /// A read-only identity call does not publish its argument. Its caller
@@ -889,6 +1015,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             Some((pc, single_protected_call(instructions, pc, handler, &branch_targets)?))
         }).collect();
         let mut readonly_recoveries = Map::new();
+        let mut readonly_handler_targets = Set::new();
         for (id, call) in self.calls.get(&instance).into_iter().flatten() {
             if sites.get(&call.instruction).is_some_and(|markers|
                 markers.iter().any(|marker| matches!(marker, ReferenceSiteKind::ObjectMethodArms { .. }))) {
@@ -897,6 +1024,45 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 multiple_calls.insert(call.instruction);
             }
         }
+        // Frame registers whose stack-slot address can be exposed mutably. Any
+        // write or recovery boundary must clear their carrier conventions.
+        let mut addressed: Set<u16> = Set::new();
+        for (pc, op) in instructions.iter().enumerate() {
+            match op {
+                I::LocalStorage { local, .. } => {
+                    addressed.insert(local.0);
+                }
+                I::RefLocal { src, .. }
+                | I::RefChecked { src, mutable: true, .. }
+                | I::RefUnsafe { src, .. } => {
+                    addressed.insert(src.0);
+                }
+                I::RefMut { dst, src } | I::RefObj { dst, src } => {
+                    let passthrough = sites.get(&pc).is_some_and(|markers| {
+                        markers.contains(&ReferenceSiteKind::PassthroughOutput {
+                            register: dst.0,
+                            source: src.0,
+                        })
+                    });
+                    if !passthrough {
+                        addressed.insert(src.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (&begin, &call) in &protected_calls {
+            if let I::TryBegin { handler_offset } = instructions[begin]
+                && let Some(handler) = begin.checked_add_signed(handler_offset as isize)
+                && !cleanups.contains_key(&handler)
+                && let Some((target, _)) = calls.get(&call)
+                && !self.emitted_body(*target).may_write
+            {
+                readonly_recoveries.insert(call, handler);
+                readonly_handler_targets.insert(handler);
+            }
+        }
+        let enclosing_handlers = enclosing_try_handlers(instructions);
         while let Some((pc, mut state)) = pending.pop_first() {
             self.work += 1;
             if !state.bounded()
@@ -930,16 +1096,19 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             if let Some(&handler) = readonly_recoveries.get(&pc) {
                 // The selected callee cannot write through an alias. The
                 // exceptional edge precedes its result assignment. Carry only
-                // possible input identities and completed element reads. Heap
-                // and variant facts do not cross this exceptional edge.
-                edges.push((handler, State {
-                    after_write: state.after_write,
-                    parameter_origins: state.parameter_origins.clone(),
-                    registers: state.registers.iter().filter_map(|(&reg, fact)|
-                        (*fact == R::LoadedElement).then_some((reg, R::LoadedElement))
-                    ).collect(),
-                    ..State::default()
-                }));
+                // possible input identities, completed element reads, and
+                // unaddressed carrier conventions. Heap and variant facts do
+                // not cross this exceptional edge.
+                edges.push((handler, state.recovery_view(&addressed, true, false)));
+            } else if let Some(Some(handler)) =
+                enclosing_handlers.as_ref().and_then(|active| active.get(pc).copied())
+                && !readonly_handler_targets.contains(&handler)
+            {
+                // Any throwing or unwinding instruction inside a protected
+                // region may transfer to its enclosing handler/cleanup with
+                // the pre-instruction carrier state of unmodified, unaddressed
+                // registers. Conflicting reassignments collapse at `handler`.
+                edges.push((handler, state.recovery_view(&addressed, false, true)));
             }
             let mut next = true;
             let mut may_write = false;
@@ -1569,13 +1738,15 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::Panic { .. } | I::Unreachable => next = false,
                 I::TryBegin { handler_offset } => {
                     let handler = (pc as i64 + i64::from(*handler_offset)) as usize;
-                    if cleanups.contains_key(&handler) {
+                    if readonly_handler_targets.contains(&handler) {
+                        // Edge is emitted precisely at the protected read-only call.
+                    } else if let Some(ref _active) = enclosing_handlers {
+                        if !cleanups.contains_key(&handler) {
+                            for uses in &mut parameter_uses { *uses |= 8; }
+                        }
+                        edges.push((handler, state.recovery_view(&addressed, false, true)));
+                    } else if cleanups.contains_key(&handler) {
                         edges.push((handler, State::default()));
-                    } else if let Some(&call) = protected_calls.get(&pc)
-                        && let Some((target, _)) = calls.get(&call)
-                        && !self.emitted_body(*target).may_write
-                    {
-                        readonly_recoveries.insert(call, handler);
                     } else {
                         for uses in &mut parameter_uses { *uses |= 8; }
                         edges.push((handler, State::default()));
@@ -2187,10 +2358,21 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     }
                     may_write = true;
                     state = State::default();
+                    if let Some(Some(handler)) =
+                        enclosing_handlers.as_ref().and_then(|active| active.get(pc).copied())
+                    {
+                        edges.push((handler, State::default()));
+                    }
                 }
             }
             any_write |= may_write;
             state.after_write |= may_write;
+            if may_write && !addressed.is_empty() {
+                for &reg in &addressed {
+                    state.registers.remove(&reg);
+                    state.cells.remove(&reg);
+                }
+            }
             if let Some((dst, mut value)) = write {
                 if !value.bounded() {
                     value = R::Unknown;
