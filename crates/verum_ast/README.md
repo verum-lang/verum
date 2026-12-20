@@ -371,7 +371,6 @@ cargo test -p verum_ast
 [dependencies]
 verum_common = { workspace = true }  # List, Text, Map, Maybe, Heap
 serde = { workspace = true }         # Serialization
-logos = { workspace = true }         # Span integration
 
 [dev-dependencies]
 proptest = { workspace = true }      # Property-based testing

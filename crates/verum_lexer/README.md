@@ -1,13 +1,13 @@
 # Verum Lexer
 
-High-performance lexer for the Verum programming language, built on the `logos` crate.
+High-performance native pure-Rust lexer for the Verum programming language (zero third-party lexer dependencies).
 
 ## Overview
 
 The Verum lexer transforms source code into a stream of tokens for parsing. It provides:
 
 - **Zero-copy operation**: Operates directly on source string slices without allocation
-- **Fast DFA-based lexing**: Uses `logos` for optimized tokenization
+- **Native iterative scanner**: Zero-dependency byte-level scanner (`scanner.rs`) with bounded stack frames (~112–240 B in unoptimized builds) and static Unicode 16.0 identifier tables (`unicode_tables.rs`)
 - **Complete Verum v6 syntax**: All keywords, operators, and literals
 - **Lossless lexing**: Preserves trivia (whitespace, comments) for IDE support
 - **Error recovery**: Gracefully handles invalid tokens and continues lexing
@@ -36,24 +36,26 @@ The Verum lexer transforms source code into a stream of tokens for parsing. It p
                                     │
                           ┌─────────┴─────────┐
                           ▼                   ▼
-                  ┌───────────────┐   ┌───────────────┐
-                  │ error.rs      │   │ logos (DFA)   │
-                  │ 65 lines      │   │               │
-                  │               │   │ - Fast lexing │
-                  │ - LexError    │   │ - Regex rules │
-                  │ - Error types │   │ - Priorities  │
-                  └───────────────┘   └───────────────┘
+                  ┌───────────────┐   ┌───────────────────────┐
+                  │ error.rs      │   │ scanner.rs            │
+                  │               │   │ unicode_tables.rs     │
+                  │ - LexError    │   │ - Iterative scanning  │
+                  │ - Error types │   │ - Bounded stack       │
+                  │               │   │ - Unicode 16.0 tables │
+                  └───────────────┘   └───────────────────────┘
 ```
 
 ### Module Summary
 
 | Module | Lines | Responsibility |
 |--------|-------|----------------|
-| `token.rs` | 3759 | Token definitions, literals, regex patterns |
-| `lossless.rs` | 495 | Lossless lexer with trivia preservation |
-| `lexer.rs` | 218 | Core lexer and lookahead lexer |
-| `lib.rs` | 157 | Public API exports |
-| `error.rs` | 65 | Error types and diagnostics |
+| `scanner.rs` | — | Native zero-copy iterative Verum scanner |
+| `unicode_tables.rs` | — | Static `.rodata` Unicode 16.0 identifier range tables |
+| `token.rs` | — | Token definitions, literals, and callbacks |
+| `lossless.rs` | — | Lossless lexer with trivia preservation |
+| `lexer.rs` | — | Core lexer and lookahead lexer |
+| `lib.rs` | — | Public API exports |
+| `error.rs` | — | Error types and diagnostics |
 
 ## Usage
 
@@ -363,7 +365,6 @@ cargo test -p verum_lexer
 
 ```toml
 [dependencies]
-logos = { workspace = true }           # DFA-based lexer generator
 verum_ast = { workspace = true }       # AST types (Span, FileId)
 verum_common = { workspace = true }    # Common types (Text, Maybe)
 ```
