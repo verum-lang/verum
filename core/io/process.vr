@@ -34,10 +34,11 @@ module core.io.process;
 /// POSIX and Windows drain loops cannot drift on each other.
 const PIPE_CHUNK_SIZE: Int = 4096;
 
-// Windows-native process creation via kernel32.dll
+// Windows-native process creation via kernel32.dll + ntdll Handle
+@cfg(target_os = "windows")
+mount core.sys.windows.ntdll.{Handle};
 @cfg(target_os = "windows")
 mount sys.windows.kernel32.{
-    Handle,
     SecurityAttributes,
     StartupInfoA,
     ProcessInformation,
@@ -504,7 +505,7 @@ fn write_all_to_fd(fd: Int, data: &[Byte]) -> Result<Int, Text> {
 
 @cfg(target_os = "windows")
 fn write_all_to_fd(handle_raw: Int, data: &[Byte]) -> Result<Int, Text> {
-    let handle = Handle.from_raw(handle_raw as UInt64);
+    let handle = Handle(handle_raw);
     let mut total: Int = 0;
     let mut i = 0;
     let len = data.len();
@@ -520,7 +521,7 @@ fn write_all_to_fd(handle_raw: Int, data: &[Byte]) -> Result<Int, Text> {
             chunk.as_ptr() as &unsafe Byte,
             chunk_len as UInt32,
             &mut bytes_written,
-            0 as &unsafe Byte,
+            0 as &unsafe mut core.sys.windows.kernel32.Overlapped,
         );
         if ok == 0 || bytes_written == 0 { return Result.Err(f"WriteFile failed (error {GetLastError()})"); }
         total = total + bytes_written as Int;
@@ -566,7 +567,7 @@ fn read_ready_chunk(fd: Int, max: Int) -> Result<Maybe<List<Byte>>, Text> {
 
 @cfg(target_os = "windows")
 fn read_ready_chunk(fd: Int, max: Int) -> Result<Maybe<List<Byte>>, Text> {
-    let handle = Handle.from_raw(fd as UInt64);
+    let handle = Handle(fd);
     let mut available: UInt32 = 0;
     if PeekNamedPipe(handle, 0 as &unsafe mut Byte, 0, 0 as &unsafe mut UInt32,
                      &mut available, 0 as &unsafe mut UInt32) == 0 {
@@ -612,7 +613,7 @@ fn try_wait_for_child(pid: Int) -> Result<Maybe<ExitStatus>, Text> {
 
 @cfg(target_os = "windows")
 fn try_wait_for_child(pid: Int) -> Result<Maybe<ExitStatus>, Text> {
-    let handle = Handle.from_raw(pid as UInt64);
+    let handle = Handle(pid);
     let ready = WaitForSingleObject(handle, 0);
     if ready == WAIT_TIMEOUT { return Result.Ok(Maybe.None); }
     if ready == WAIT_FAILED { return Result.Err(f"WaitForSingleObject failed (error {GetLastError()})"); }
@@ -712,7 +713,7 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
     let mut stdout_read = Handle.NULL;
     let mut stdout_write = Handle.NULL;
     if capture_stdout {
-        if !CreatePipe(&mut stdout_read, &mut stdout_write, &sa, 0) {
+        if CreatePipe(&mut stdout_read, &mut stdout_write, &sa, 0) == 0 {
             return Result.Err(f"CreatePipe for stdout failed (error {GetLastError()})");
         }
         // Ensure the read end is NOT inherited by child
@@ -723,7 +724,7 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
     let mut stderr_read = Handle.NULL;
     let mut stderr_write = Handle.NULL;
     if capture_stderr {
-        if !CreatePipe(&mut stderr_read, &mut stderr_write, &sa, 0) {
+        if CreatePipe(&mut stderr_read, &mut stderr_write, &sa, 0) == 0 {
             if capture_stdout { CloseHandle(stdout_read); CloseHandle(stdout_write); }
             return Result.Err(f"CreatePipe for stderr failed (error {GetLastError()})");
         }
@@ -751,7 +752,7 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
         cmd_bytes.as_ptr() as &unsafe Byte,   // Command line
         0 as &unsafe Byte,                    // Process security attributes
         0 as &unsafe Byte,                    // Thread security attributes
-        true,                                  // Inherit handles (for pipes)
+        1,                                     // Inherit handles (for pipes)
         CREATE_NO_WINDOW,                      // Don't create console window
         0 as &unsafe Byte,                    // Inherit environment
         match &cmd.working_dir {               // Working directory
@@ -776,9 +777,9 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
     CloseHandle(pi.thread);
 
     Result.Ok(Child {
-        pid: pi.process.as_raw() as Int,
-        stdout_fd: if capture_stdout { Maybe.Some(stdout_read.as_raw() as Int) } else { Maybe.None },
-        stderr_fd: if capture_stderr { Maybe.Some(stderr_read.as_raw() as Int) } else { Maybe.None },
+        pid: pi.process.raw(),
+        stdout_fd: if capture_stdout { Maybe.Some(stdout_read.raw()) } else { Maybe.None },
+        stderr_fd: if capture_stderr { Maybe.Some(stderr_read.raw()) } else { Maybe.None },
         stdin_fd: Maybe.None,
     })
 }
@@ -827,7 +828,7 @@ fn spawn_child_with_output(cmd: &Command) -> Result<Output, Text> {
 
 @cfg(target_os = "windows")
 fn wait_for_child(process_handle_raw: Int) -> Result<ExitStatus, Text> {
-    let handle = Handle.from_raw(process_handle_raw as UInt64);
+    let handle = Handle(process_handle_raw);
 
     let wait_result = WaitForSingleObject(handle, INFINITE);
     if wait_result == WAIT_FAILED {
@@ -847,7 +848,7 @@ fn wait_for_child(process_handle_raw: Int) -> Result<ExitStatus, Text> {
 
 @cfg(target_os = "windows")
 fn read_all_from_fd(handle_raw: Int) -> List<Byte> {
-    let handle = Handle.from_raw(handle_raw as UInt64);
+    let handle = Handle(handle_raw);
     let mut result = List.new();
     let mut buf = List.with_capacity(PIPE_CHUNK_SIZE);
     buf.resize(PIPE_CHUNK_SIZE, 0);
@@ -856,13 +857,13 @@ fn read_all_from_fd(handle_raw: Int) -> List<Byte> {
         let mut bytes_read: UInt32 = 0;
         let ok = ReadFile(
             handle,
-            buf.as_mut_ptr() as &unsafe Byte,
+            buf.as_mut_ptr() as &unsafe mut Byte,
             PIPE_CHUNK_SIZE as UInt32,
             &mut bytes_read,
-            0 as &unsafe Byte,  // No overlapped I/O
+            0 as &unsafe mut core.sys.windows.kernel32.Overlapped,  // No overlapped I/O
         );
 
-        if !ok || bytes_read == 0 {
+        if ok == 0 || bytes_read == 0 {
             break;
         }
 
@@ -877,7 +878,7 @@ fn read_all_from_fd(handle_raw: Int) -> List<Byte> {
 
 @cfg(target_os = "windows")
 fn close_fd(handle_raw: Int) {
-    let handle = Handle.from_raw(handle_raw as UInt64);
+    let handle = Handle(handle_raw);
     CloseHandle(handle);
 }
 
@@ -887,7 +888,7 @@ fn close_fd(handle_raw: Int) {
 // process signals from outside the target process.
 @cfg(target_os = "windows")
 fn __process_kill_raw_impl(handle_raw: Int, sig: Int) -> Int {
-    let handle = Handle.from_raw(handle_raw as UInt64);
+    let handle = Handle(handle_raw);
     // Map signal → exit code so the target's wait() reflects the cause.
     let exit_code = (128 + sig) as UInt32;
     if TerminateProcess(handle, exit_code) != 0 { 0 } else { 1 }

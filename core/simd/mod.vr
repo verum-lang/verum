@@ -369,32 +369,32 @@ implement<T: SimdElement + Numeric, N: meta USize> Vec<T, N> {
 implement<T: SimdElement + Ord, N: meta USize> Vec<T, N> {
     /// Lane-wise less-than comparison.
     @inline(always)
-    @intrinsic("simd_lt")
+    @intrinsic("simd_cmp_lt")
     public fn cmp_lt(self, other: Vec<T, N>) -> Mask<N>;
 
     /// Lane-wise less-than-or-equal comparison.
     @inline(always)
-    @intrinsic("simd_le")
+    @intrinsic("simd_cmp_le")
     public fn cmp_le(self, other: Vec<T, N>) -> Mask<N>;
 
     /// Lane-wise greater-than comparison.
     @inline(always)
-    @intrinsic("simd_gt")
+    @intrinsic("simd_cmp_gt")
     public fn cmp_gt(self, other: Vec<T, N>) -> Mask<N>;
 
     /// Lane-wise greater-than-or-equal comparison.
     @inline(always)
-    @intrinsic("simd_ge")
+    @intrinsic("simd_cmp_ge")
     public fn cmp_ge(self, other: Vec<T, N>) -> Mask<N>;
 
     /// Lane-wise equality comparison.
     @inline(always)
-    @intrinsic("simd_eq")
+    @intrinsic("simd_cmp_eq")
     public fn cmp_eq(self, other: Vec<T, N>) -> Mask<N>;
 
     /// Lane-wise not-equal comparison.
     @inline(always)
-    @intrinsic("simd_ne")
+    @intrinsic("simd_cmp_ne")
     public fn cmp_ne(self, other: Vec<T, N>) -> Mask<N>;
 }
 

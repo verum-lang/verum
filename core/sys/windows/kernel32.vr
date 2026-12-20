@@ -1080,25 +1080,26 @@ public fn GetExitCodeProcess(process: Handle, exit_code: &mut UInt32) -> Int32;
 // =============================================================================
 
 /// Startup info for CreateProcess (ANSI version, 104 bytes on x64)
+@repr(C)
 public type StartupInfoA is {
-    cb: UInt32,
-    reserved: &unsafe Byte,
-    desktop: &unsafe Byte,
-    title: &unsafe Byte,
-    x: UInt32,
-    y: UInt32,
-    x_size: UInt32,
-    y_size: UInt32,
-    x_count_chars: UInt32,
-    y_count_chars: UInt32,
-    fill_attribute: UInt32,
-    flags: UInt32,
-    show_window: UInt16,
-    cb_reserved2: UInt16,
-    reserved2: &unsafe Byte,
-    std_input: Handle,
-    std_output: Handle,
-    std_error: Handle,
+    public cb: UInt32,
+    public reserved: &unsafe Byte,
+    public desktop: &unsafe Byte,
+    public title: &unsafe Byte,
+    public x: UInt32,
+    public y: UInt32,
+    public x_size: UInt32,
+    public y_size: UInt32,
+    public x_count_chars: UInt32,
+    public y_count_chars: UInt32,
+    public fill_attribute: UInt32,
+    public flags: UInt32,
+    public show_window: UInt16,
+    public cb_reserved2: UInt16,
+    public reserved2: &unsafe Byte,
+    public std_input: Handle,
+    public std_output: Handle,
+    public std_error: Handle,
 };
 
 implement StartupInfoA {
@@ -1128,11 +1129,12 @@ implement StartupInfoA {
 }
 
 /// Process information returned by CreateProcess
+@repr(C)
 public type ProcessInformation is {
-    process: Handle,
-    thread: Handle,
-    process_id: UInt32,
-    thread_id: UInt32,
+    public process: Handle,
+    public thread: Handle,
+    public process_id: UInt32,
+    public thread_id: UInt32,
 };
 
 /// Create a new process (ANSI version)

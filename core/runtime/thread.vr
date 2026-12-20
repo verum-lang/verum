@@ -68,6 +68,8 @@ mount core.sys.darwin.thread.{
 mount core.sys.windows.thread.{
     WindowsThread as PlatformThread,
     yield_now as platform_yield,
+    futex_wait as windows_futex_wait,
+    futex_wake as windows_futex_wake,
 };
 
 // =============================================================================
@@ -434,6 +436,11 @@ implement Thread {
             // immediately and every caller spun.
             sys.darwin.thread.futex_wait(&PARK_FLAG, 0, Maybe.None);
         }
+
+        @cfg(target_os = "windows")
+        {
+            windows_futex_wait(&PARK_FLAG, 0, Maybe.None);
+        }
     }
 
     /// Unpark a parked thread.
@@ -450,6 +457,11 @@ implement Thread {
             // The thread id is not a parameter of the futex protocol —
             // the wake is addressed by the flag both sides share.
             sys.darwin.thread.futex_wake(&PARK_FLAG, 1);
+        }
+
+        @cfg(target_os = "windows")
+        {
+            windows_futex_wake(&PARK_FLAG, 1);
         }
     }
 }
