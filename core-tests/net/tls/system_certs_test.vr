@@ -1,0 +1,95 @@
+// =============================================================================
+// core-tests/net/tls/system_certs_test.vr
+// =============================================================================
+//
+// T4939 acceptance client: verifies `SystemCerts` certificate-chain loading
+// through `core.io.file.read_to_string` + `Certificate.from_pem_chain` on
+// ordinary, malformed, and absent PEM files via `SSL_CERT_FILE`.
+//
+// PEM fixtures are deterministic test-only certificates matching
+// `core-tests/security/x509/credential/unit_test.vr` (not live credentials).
+// =============================================================================
+
+module test.net.tls.system_certs;
+
+mount core.base.env.{var_opt, set_var, remove_var};
+mount core.io.file.{read_to_string, write};
+mount core.io.fs.{remove_file};
+mount core.io.path.Path;
+mount core.net.tls.SystemCerts;
+mount core.security.x509.credential.{Certificate, CredentialError};
+
+fn root_certificate_pem() -> Text {
+    "-----BEGIN CERTIFICATE-----\nMIIBJDCB16ADAgECAgEBMAUGAytlcDAaMRgwFgYDVQQDDA9WZXJ1bSBUZXN0IFJv\nb3QwHhcNMjYxMTAzMjEyNzI4WhcNMjYxMjAzMjEyNzI4WjAaMRgwFgYDVQQDDA9W\nZXJ1bSBUZXN0IFJvb3QwKjAFBgMrZXADIQC9kwkM7NS1fNIHT7+Z3n5V5VyrWl3H\n0UAu251nNEHvHqNCMEAwHQYDVR0OBBYEFArq9FRwwRJb/uwpUFaiYLTOmNjgMA8G\nA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAUGAytlcANBACprbqytBojE\n+/kZwlR32pCO7QmTcXXIh5fvGB5RJfgcqsZAWJfCyoBv0/cFlKwz2uGHoTScQnZX\n1GXcMxwkEQk=\n-----END CERTIFICATE-----\n"
+}
+
+fn leaf_certificate_pem() -> Text {
+    "-----BEGIN CERTIFICATE-----\nMIIBLzCB4qADAgECAgECMAUGAytlcDAaMRgwFgYDVQQDDA9WZXJ1bSBUZXN0IFJv\nb3QwHhcNMjYxMTAzMjEyNzI4WhcNMjYxMTA1MjEyNzI4WjAYMRYwFAYDVQQDDA12\nZXJ1bS5pbnZhbGlkMCowBQYDK2VwAyEAg3q+9yNJk1bHxZIdfw5veheTVuBUZp4W\nYXADw7ecBKajTzBNMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1Ud\nJQQMMAoGCCsGAQUFBwMBMBgGA1UdEQQRMA+CDXZlcnVtLmludmFsaWQwBQYDK2Vw\nA0EA/zcVlie8boXjnNJhD19wmG0jZoxIkxDryNn/UmgDtp88aZefy0nZWZASyNGu\n7oz9u4Y2aiIjVf2x62yBX/yGAA==\n-----END CERTIFICATE-----\n"
+}
+
+fn restore_ssl_cert_file(previous: &Maybe<Text>) {
+    let key = "SSL_CERT_FILE";
+    match previous {
+        Maybe.Some(v) => set_var(&key, v),
+        Maybe.None => remove_var(&key),
+    };
+}
+
+@test
+fn system_certs_loads_ordinary_pem_chain_via_ssl_cert_file() {
+    let key = "SSL_CERT_FILE";
+    let previous = var_opt(&key);
+    let path = "/tmp/verum_t4939_ordinary_chain.pem";
+    let leaf = leaf_certificate_pem();
+    let root = root_certificate_pem();
+    let bundle = f"{leaf}{root}";
+    assert(write(&path, &bundle).is_ok());
+
+    set_var(&key, &path);
+    let certs = SystemCerts.load();
+    restore_ssl_cert_file(&previous);
+    let p = Path.new(&path);
+    let _ = remove_file(&p);
+
+    assert_eq(certs.len(), 2);
+    let expected_leaf = Certificate.from_pem(&leaf).unwrap();
+    let expected_root = Certificate.from_pem(&root).unwrap();
+    assert_eq(certs[0].size(), expected_leaf.size());
+    assert_eq(certs[1].size(), expected_root.size());
+}
+
+@test
+fn system_certs_rejects_malformed_pem_chain_and_falls_back_safely() {
+    let key = "SSL_CERT_FILE";
+    let previous = var_opt(&key);
+    let path = "/tmp/verum_t4939_malformed_chain.pem";
+    let bad_pem = "-----BEGIN CERTIFICATE-----\n%%%%\n-----END CERTIFICATE-----\n";
+    assert(write(&path, &bad_pem).is_ok());
+
+    let raw = read_to_string(&path).unwrap();
+    assert(match Certificate.from_pem_chain(&raw) {
+        Result.Err(CredentialError.InvalidCertificate(_)) => true,
+        _ => false,
+    });
+
+    set_var(&key, &path);
+    let _certs = SystemCerts.load();
+    restore_ssl_cert_file(&previous);
+    let p = Path.new(&path);
+    let _ = remove_file(&p);
+}
+
+@test
+fn system_certs_handles_absent_pem_file_without_panicking() {
+    let key = "SSL_CERT_FILE";
+    let previous = var_opt(&key);
+    let absent = "/tmp/verum_t4939_definitely_absent_cert_bundle.pem";
+    let p = Path.new(&absent);
+    let _ = remove_file(&p);
+
+    assert(read_to_string(&absent).is_err());
+
+    set_var(&key, &absent);
+    let _certs = SystemCerts.load();
+    restore_ssl_cert_file(&previous);
+}
