@@ -269,10 +269,10 @@ use std::collections::*;  // Use Map/Set
 | **verum_codegen** | VBC→LLVM (AOT path) | `llvm/`, VBC lowering to LLVM IR |
 | **verum_verification** | Gradual verification | `level.rs`, `vcgen.rs`, `passes/` |
 | **verum_modules** | Module resolution | `loader.rs`, `resolver.rs` |
-| **verum_compiler** | Compilation pipeline | `pipeline.rs`, `session.rs`, `phases/` |
-| **verum_lsp** | IDE support, script parsing | `backend.rs`, `completion.rs`, `script/` |
+| **verum_compiler** | Compilation pipeline & interactive REPL | `pipeline.rs`, `session.rs`, `phases/`, `repl.rs` |
+| **verum_lsp** | IDE support, script frontmatter & source parsing | `backend.rs`, `completion.rs`, `source_parsing.rs`, `project_context.rs` |
 | **verum_workbench** | Studio workspace, agent tools and browser UI | `src/`, `ui/` |
-| **verum_cli** | CLI toolchain | `commands/` (build, run, test, studio, repl) |
+| **verum_cli** | CLI toolchain | `commands/` (build, run, test, studio, watch) |
 | **verum_kernel** | Proof kernel (trusted core) | `proof_tree.rs` (KernelRule) |
 | **verum_syntax** | Lossless red-green tree parser infra | grammar-facing surface |
 | **verum_dap** | Debug Adapter Protocol | debugger integration |

@@ -754,6 +754,21 @@ impl<'s> CompilationPipeline<'s> {
             }
         }
 
+        // Optional REPL `:type` expression probe evaluated in the fully
+        // populated module + stdlib type environment.
+        if let Some(probe_expr) = self.repl_type_probe.take() {
+            match checker.synth_expr(&probe_expr) {
+                Ok(result) => {
+                    let resolved = checker.substitute_placeholders(&result.ty);
+                    self.repl_type_probe_result = Some(format!("{}", resolved).into());
+                }
+                Err(type_error) => {
+                    let diag = type_error_to_diagnostic(&type_error, Some(self.session));
+                    self.session.emit_diagnostic(diag);
+                }
+            }
+        }
+
         self.emit_checker_diagnostics(&mut checker);
 
         // Drain deferred verification goals from the type-checker.

@@ -168,6 +168,38 @@ impl<'s> CompilationPipeline<'s> {
         Ok(vbc)
     }
 
+    /// Infer the type of `probe_expr` in the context of `source` (used by the
+    /// interactive REPL's `:type` command) using the full scoped stdlib +
+    /// `TypeChecker` frontend without generating bytecode.
+    pub fn infer_script_expr_type(
+        &mut self,
+        source: &str,
+        probe_expr: verum_ast::Expr,
+    ) -> Result<verum_common::Text> {
+        let temp_path = PathBuf::from("<repl>");
+        let file_id = self
+            .session
+            .load_source_string(source, temp_path)
+            .context("Failed to load REPL source")?;
+        let module = self.phase_parse(file_id)?;
+        let reachable = if std::env::var("VERUM_FULL_STDLIB").is_ok() {
+            None
+        } else {
+            crate::stdlib_reachability::compute_reachable_stdlib_modules(&module)
+        };
+        self.load_stdlib_modules_scoped(reachable.as_ref())?;
+        if std::env::var("VERUM_FULL_STDLIB").is_err() {
+            self.clear_non_compilable_stdlib_modules(Some(&module));
+        }
+        self.phase_safety_gate(&module)?;
+        self.repl_type_probe = Some(probe_expr);
+        self.repl_type_probe_result = None;
+        self.phase_type_check(&module)?;
+        self.repl_type_probe_result
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("type inference did not produce a result"))
+    }
+
     // compile_core + parse_stdlib_module_files + register_stdlib_types_globally
     // + compile_core_module_from_ast + is_forward_reference_to_later_module
     // + merge_stdlib_vbc_modules + build_stdlib_archive extracted to

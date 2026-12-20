@@ -65,6 +65,9 @@ zstd = "0.13"
 filetime = "0.2"
 tempfile = "3.14"
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }

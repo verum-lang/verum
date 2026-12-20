@@ -35,7 +35,6 @@ mod config;
 mod error;
 mod feature_overrides;
 pub mod registry;
-mod repl;
 mod runtime_diagnostics;
 mod script;
 mod templates;
@@ -777,13 +776,21 @@ enum Commands {
     #[command(display_order = 600)]
     Doctor(commands::doctor::DoctorArgs),
 
-    /// Watch for changes and rebuild
+    /// Watch for changes and rebuild or re-run a standalone script
     #[command(display_order = 105)]
     Watch {
+        /// Command (`build`, `test`, `run`) for a project, or path to a `.vr` script
         #[clap(default_value = "build")]
         command: Text,
+        /// Clear screen before each run
         #[clap(long)]
         clear: bool,
+        /// Compile and run watched script with Tier-1 AOT instead of interpreter
+        #[clap(long)]
+        aot: bool,
+        /// Arguments forwarded to the watched script (after `--`)
+        #[clap(last = true)]
+        args: Vec<String>,
     },
 
     /// Manage git hooks for the current project
@@ -2812,6 +2819,7 @@ fn command_may_use_llvm(command: Option<&Commands>) -> bool {
         None => false,
         Some(Commands::Build { .. })
         | Some(Commands::Test { interp: false, .. })
+        | Some(Commands::Watch { aot: true, .. })
         | Some(Commands::Bench { .. })
         | Some(Commands::Benchmark { .. })
         | Some(Commands::Export { .. })
@@ -3730,7 +3738,15 @@ fn run_command(cli: Cli) -> Result<()> {
         Commands::Diagnose(cmd) => commands::diagnose::execute(cmd),
         Commands::Cache(cmd) => commands::cache::execute(cmd),
         Commands::Doctor(args) => commands::doctor::execute(args),
-        Commands::Watch { command, clear } => commands::watch::execute(command.as_str(), clear),
+        Commands::Watch {
+            command,
+            clear,
+            aot,
+            args,
+        } => {
+            let args_list: List<Text> = args.into_iter().map(Text::from).collect();
+            commands::watch::execute_with_options(command.as_str(), clear, aot, args_list)
+        }
         Commands::Hooks(cmd) => match cmd {
             HooksCommands::Install { force } => commands::hooks::install(force),
             HooksCommands::Uninstall => commands::hooks::uninstall(),

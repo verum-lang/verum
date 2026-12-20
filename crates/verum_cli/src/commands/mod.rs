@@ -92,7 +92,6 @@ pub mod proof_repair;
 /// for the proof REPL state machine. Apply tactics, undo / redo,
 /// hint, visualise the proof tree.
 pub mod proof_repl;
-pub mod repl;
 pub mod run;
 /// `verum tactic` subcommand — surfaces
 /// `verum_verification::tactic_combinator::DefaultTacticCatalog` so

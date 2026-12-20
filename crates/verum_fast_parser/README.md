@@ -406,22 +406,9 @@ criterion = { workspace = true }       # Benchmarking
 
 ## Migration Notes
 
-### Script Modules Moved to verum_lsp
+### Script Mode Parsing
 
-The interactive script parsing modules have been moved to `verum_lsp`:
-
-```rust
-// Old (deprecated)
-// use verum_parser::{ScriptParser, ScriptContext, ScriptRecovery};
-
-// New
-use verum_lsp::script::{
-    ScriptParser,
-    ScriptContext,
-    ScriptRecovery,
-    IncrementalScriptParser,
-};
-```
+Single-file scripts (`#!/usr/bin/env verum` or `// /// script` frontmatter) are parsed directly by `verum_fast_parser` (`parse_script_module`) and routed through `verum_lsp::source_parsing::parse_source_for_lsp` in the IDE server.
 
 ### Keyword Changes (v5.1 → v6)
 

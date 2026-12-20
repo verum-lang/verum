@@ -30,11 +30,15 @@
 (* 1. LEXICAL GRAMMAR                                                           *)
 (* ============================================================================ *)
 
-(* 1.1 Whitespace and Comments *)
-whitespace      = ' ' | '\t' | '\r' | '\n' ;
-line_comment    = '//' , { char_except_newline } , '\n' ;
-block_comment   = '/*' , { char_except_star_slash } , '*/' ;
-comment         = line_comment | block_comment ;
+(* 1.1 Whitespace, Shebang, Frontmatter, and Comments *)
+whitespace         = ' ' | '\t' | '\r' | '\n' ;
+shebang            = [ '\uFEFF' ] , '#!' , { char_except_newline } , '\n' ;
+script_frontmatter = '// /// script' , '\n'
+                   , { '//' , { char_except_newline } , '\n' }
+                   , '// ///' , '\n' ;
+line_comment       = '//' , { char_except_newline } , '\n' ;
+block_comment      = '/*' , { char_except_star_slash } , '*/' ;
+comment            = line_comment | block_comment ;
 
 (* 1.2 Character Classes - Fully Specified *)
 (* Unicode categories as per Unicode Standard *)
@@ -442,9 +446,16 @@ punctuation     = '(' | ')' | '[' | ']' | '{' | '}'
 (* ============================================================================ *)
 
 (* 2.1 Program Structure *)
+(* Regular library/binary modules consist of top-level declarations (`item`).
+ * Single-file scripts begin with a `#!` shebang or a PEP-723-style
+ * `// /// script` ... `// ///` frontmatter block and may mix declarations
+ * with top-level statements (`script_item`), which the parser folds in
+ * source order into a synthesized `__verum_script_main` entry function. *)
 program         = { program_item } ;
+script_program  = [ shebang ] , [ script_frontmatter ] , { script_item } ;
 
 program_item    = item | statement ;
+script_item     = item | statement ;
 
 item            = function_def
                 | type_def

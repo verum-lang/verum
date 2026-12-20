@@ -84,7 +84,6 @@ pub mod quick_fixes; // Comprehensive refinement violation quick fixes
 pub mod references;
 pub mod refinement_validation;
 pub mod rename;
-pub mod script; // Script/REPL parsing with incremental caching
 mod source_parsing;
 pub mod selection_range;
 pub mod semantic_tokens;
@@ -113,12 +112,6 @@ pub use refinement_validation::{
     RefinementValidator, ValidateRefinementParams, ValidateRefinementResult,
 };
 pub use rename::SyntaxTreeRenameProvider;
-pub use script::{
-    CachedLine, DependencyGraph, IncrementalScriptParser, IncrementalStats, ParseMode,
-    RecoveryResult, ScriptContext, ScriptParseResult, ScriptParser, ScriptRecovery,
-    detect_dependencies, explain_error, needs_continuation, suggest_autocompletion,
-    suggest_completion,
-};
 pub use semantic_tokens::SemanticTokenProvider;
 
 mod project_context;

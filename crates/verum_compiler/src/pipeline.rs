@@ -832,6 +832,10 @@ pub struct CompilationPipeline<'s> {
     /// fine-grained cache invalidation (signature vs body changes),
     /// dependency tracking, and cascade invalidation.
     staged_pipeline: StagedPipeline,
+    /// Optional expression synthesized by `phase_type_check` for REPL `:type`.
+    repl_type_probe: Option<verum_ast::Expr>,
+    /// Formatted inferred type produced when `repl_type_probe` succeeds.
+    repl_type_probe_result: Option<Text>,
 }
 
 /// Context for building CFG blocks in escape analysis.
@@ -1065,6 +1069,8 @@ impl<'s> CompilationPipeline<'s> {
                 suggest_stage_downgrade: true,
                 lint_config: Default::default(),
             }),
+            repl_type_probe: None,
+            repl_type_probe_result: None,
         }
     }
 
@@ -1187,6 +1193,8 @@ impl<'s> CompilationPipeline<'s> {
                 suggest_stage_downgrade: false,
                 lint_config: Default::default(),
             }),
+            repl_type_probe: None,
+            repl_type_probe_result: None,
         }
     }
 

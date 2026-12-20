@@ -4446,6 +4446,7 @@ dependencies = [
  "hex",
  "indexmap",
  "is-terminal",
+ "libc",
  "num_cpus",
  "parking_lot",
  "proptest",

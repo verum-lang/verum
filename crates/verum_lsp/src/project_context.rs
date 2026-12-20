@@ -431,6 +431,28 @@ impl ProjectContext {
                 .unwrap_or_default()
         });
         open.sort_by(|a, b| a.0.cmp(&b.0));
+        // Resolve inline `// /// script` frontmatter path dependencies from open
+        // standalone scripts so hover, go-to-definition, completion, and
+        // diagnostics work across local path deps without a `verum.toml`.
+        for (doc_path, doc_text, ..) in &open {
+            if let Some(script_dir) = doc_path.parent() {
+                for (dep_name, dep_path) in extract_script_frontmatter_path_deps(doc_text.as_str()) {
+                    let resolved_root = script_dir.join(&dep_path);
+                    if let Ok(canonical_root) = resolved_root.canonicalize() {
+                        let location = verum_modules::cog_resolver::CogLocation {
+                            name: dep_name.clone().into(),
+                            version: Text::new(),
+                            root_path: canonical_root,
+                            artifact_kind: verum_modules::cog_resolver::CogArtifactKind::Source,
+                        };
+                        let pair = (Text::from(dep_name), location.source_root());
+                        if !roots.contains(&pair) {
+                            roots.push(pair);
+                        }
+                    }
+                }
+            }
+        }
         let open_paths: Set<PathBuf> = open.iter().map(|(p, ..)| p.clone()).collect();
         let mut captured: Map<PathBuf, (Text, [u8; 32])> = Map::new();
         let mut owners = Map::new();
@@ -1315,4 +1337,109 @@ fn definition_location(
         name = next.original_name;
     }
     None
+}
+
+/// Extract local path dependencies declared inside a PEP-723-style
+/// `// /// script` ... `// ///` frontmatter block.
+///
+/// Supports both array-of-tables syntax:
+/// `dependencies = [{ name = "helper", path = "./helper" }]`
+/// and table syntax:
+/// `[dependencies]` / `helper = { path = "./helper" }`.
+pub(crate) fn extract_script_frontmatter_path_deps(source: &str) -> Vec<(String, String)> {
+    let stripped = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let mut lines = stripped.lines();
+    let mut in_block = false;
+    let mut toml_body = String::new();
+
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if !in_block {
+            if trimmed.is_empty() || trimmed.starts_with("#!") {
+                continue;
+            }
+            if trimmed == "// /// script" {
+                in_block = true;
+                continue;
+            }
+            return Vec::new();
+        }
+        if trimmed == "// ///" {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("//") {
+            toml_body.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            toml_body.push('\n');
+        } else {
+            return Vec::new();
+        }
+    }
+
+    if !in_block || toml_body.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(val) = toml::from_str::<toml::Value>(&toml_body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match val.get("dependencies") {
+        Some(toml::Value::Array(items)) => {
+            for item in items {
+                if let Some(table) = item.as_table()
+                    && let Some(name) = table.get("name").and_then(|v| v.as_str())
+                    && let Some(path) = table.get("path").and_then(|v| v.as_str())
+                {
+                    out.push((name.replace('-', "_"), path.to_string()));
+                }
+            }
+        }
+        Some(toml::Value::Table(table)) => {
+            for (name, spec) in table {
+                if let Some(path) = spec.get("path").and_then(|v| v.as_str()) {
+                    out.push((name.replace('-', "_"), path.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+#[cfg(test)]
+mod script_frontmatter_tests {
+    use super::extract_script_frontmatter_path_deps;
+
+    #[test]
+    fn extracts_array_and_table_path_deps() {
+        let array_src = r#"#!/usr/bin/env verum
+// /// script
+// dependencies = [
+//   "json@1",
+//   { name = "my-helper", path = "./local/helper" }
+// ]
+// ///
+print("ok");
+"#;
+        assert_eq!(
+            extract_script_frontmatter_path_deps(array_src),
+            vec![("my_helper".to_string(), "./local/helper".to_string())]
+        );
+
+        let table_src = r#"// /// script
+// [dependencies]
+// utils = { path = "../utils" }
+// ///
+print("ok");
+"#;
+        assert_eq!(
+            extract_script_frontmatter_path_deps(table_src),
+            vec![("utils".to_string(), "../utils".to_string())]
+        );
+    }
+
+    #[test]
+    fn non_script_files_return_empty() {
+        assert!(extract_script_frontmatter_path_deps("fn main() {}\n").is_empty());
+    }
 }
