@@ -120,6 +120,70 @@ fn local_api_rejects_cross_origin_and_dns_rebinding() {
         "secret"
     ));
 }
+
+#[test]
+fn t5641_remote_studio_access_policy_supports_lan_wildcard_and_https_proxy_securely() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use verum_common::Text;
+    use verum_workbench::server::AccessPolicy;
+
+    let tok = "a0123456789abcdef0123456789abcde";
+
+    // 1. Specific remote LAN / Tailscale IP accepts matching HTTP & HTTPS origins and blocks foreign origins.
+    let lan_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 7)), 7788);
+    let lan = AccessPolicy::from_listener(lan_addr, "10.42.0.7", &[]).unwrap();
+    assert!(!lan.is_loopback());
+    assert!(lan.authorized(Some("http://10.42.0.7:7788"), Some("10.42.0.7:7788"), Some(&format!("Bearer {tok}")), tok));
+    assert!(lan.authorized(Some("https://10.42.0.7:7788"), Some("10.42.0.7:7788"), Some(&format!("Bearer {tok}")), tok));
+    assert!(!lan.authorized(Some("https://evil.invalid"), Some("10.42.0.7:7788"), Some(&format!("Bearer {tok}")), tok));
+    assert!(!lan.authorized(Some("http://10.42.0.7:7788"), Some("evil.invalid:7788"), Some(&format!("Bearer {tok}")), tok));
+    assert!(!lan.authorized(Some("http://10.42.0.7:7788"), Some("10.42.0.7:7788"), Some("Bearer wrong"), tok));
+
+    // 2. Wildcard 0.0.0.0 bind without explicit public origins enforces same-host Origin + Bearer token.
+    let any_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7788);
+    let any = AccessPolicy::from_listener(any_addr, "0.0.0.0", &[]).unwrap();
+    assert!(any.authorized(Some("http://gpu-node-1.local:7788"), Some("gpu-node-1.local:7788"), Some(&format!("Bearer {tok}")), tok));
+    assert!(any.authorized(Some("https://studio.internal"), Some("studio.internal"), Some(&format!("Bearer {tok}")), tok));
+    assert!(!any.authorized(Some("https://evil.invalid"), Some("studio.internal"), Some(&format!("Bearer {tok}")), tok));
+    assert!(!any.authorized(Some("https://studio.internal"), Some("studio.internal"), None, tok));
+
+    // 3. Explicit --public-origin pins both Host and Origin strictly for TLS reverse-proxy hosting.
+    let proxy = AccessPolicy::from_listener(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7788),
+        "127.0.0.1",
+        &[Text::from("https://studio.node1.example.com/")],
+    )
+    .unwrap();
+    assert!(proxy.authorized(
+        Some("https://studio.node1.example.com"),
+        Some("studio.node1.example.com"),
+        Some(&format!("Bearer {tok}")),
+        tok
+    ));
+    // Direct loopback still works on the non-wildcard loopback socket.
+    assert!(proxy.authorized(
+        Some("http://127.0.0.1:7788"),
+        Some("127.0.0.1:7788"),
+        Some(&format!("Bearer {tok}")),
+        tok
+    ));
+    // Mismatched scheme or foreign host is rejected.
+    assert!(!proxy.authorized(
+        Some("http://studio.node1.example.com"),
+        Some("studio.node1.example.com"),
+        Some(&format!("Bearer {tok}")),
+        tok
+    ));
+    assert!(!proxy.authorized(
+        Some("https://other.example.com"),
+        Some("other.example.com"),
+        Some(&format!("Bearer {tok}")),
+        tok
+    ));
+
+    // Invalid public origin rejected at startup.
+    assert!(AccessPolicy::from_listener(any_addr, "0.0.0.0", &[Text::from("ftp://bad")]).is_err());
+}
 #[tokio::test]
 async fn client_cannot_omit_compare_and_swap_or_invent_a_tool() {
     let directory = tempfile::tempdir().unwrap();

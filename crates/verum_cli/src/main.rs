@@ -809,15 +809,24 @@ enum Commands {
         feature_overrides: feature_overrides::LanguageFeatureOverrides,
     },
 
-    /// Open Verum Studio, the local graphical language workspace
+    /// Open Verum Studio (local or remote-node graphical language workspace)
     #[command(display_order = 700, visible_alias = "playground")]
     Studio {
         /// Workspace directory
         #[clap(default_value = ".")]
         workspace: PathBuf,
-        /// Local port (zero selects an available port)
+        /// Bind interface IP or hostname (default: 127.0.0.1; use 0.0.0.0, ::, or a LAN/VPN IP for remote nodes)
+        #[clap(long, env = "VERUM_STUDIO_HOST", default_value = "127.0.0.1")]
+        host: String,
+        /// Listen port (zero selects an available port)
         #[clap(long, default_value_t = 0)]
         port: u16,
+        /// Explicit public origin(s) for remote-node or HTTPS reverse-proxy hosting (e.g. https://studio.node1.example.com)
+        #[clap(long = "public-origin", env = "VERUM_STUDIO_PUBLIC_ORIGIN", value_delimiter = ',')]
+        public_origins: Vec<String>,
+        /// Optional pre-shared session token (>= 24 chars; generates a 256-bit token if omitted)
+        #[clap(long, env = "VERUM_STUDIO_TOKEN")]
+        token: Option<String>,
         /// Codex CLI with app-server support
         #[clap(long, default_value = "codex")]
         codex: PathBuf,
@@ -3603,12 +3612,23 @@ fn run_command(cli: Cli) -> Result<()> {
             feature_overrides::install(feature_overrides);
             commands::file::repl(preload.as_ref().map(|s| s.as_str()), skip_verify)
         }
-        Commands::Studio { workspace, port, codex, agy, proof } => {
+        Commands::Studio { workspace, host, port, public_origins, token, codex, agy, proof } => {
             let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Custom(e.to_string()))?;
             let verum = std::env::current_exe().map_err(|e| CliError::Custom(e.to_string()))?;
-            runtime.block_on(verum_workbench::server::serve_with_providers(verum_workbench::Config {
+            let options = verum_workbench::server::ServeOptions {
+                host: verum_common::Text::from(host),
+                public_origins: public_origins
+                    .into_iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(verum_common::Text::from)
+                    .collect(),
+                token: token
+                    .filter(|s| !s.trim().is_empty())
+                    .map(verum_common::Text::from),
+            };
+            runtime.block_on(verum_workbench::server::serve_with_options(verum_workbench::Config {
                 workspace, port, codex, proof, verum,
-            }, commands::lsp::release_library()?, agy)).map_err(|e| CliError::Custom(e.to_string()))
+            }, commands::lsp::release_library()?, agy, options)).map_err(|e| CliError::Custom(e.to_string()))
         },
         Commands::Version { verbose } => commands::version::execute(verbose),
         Commands::VbcVersion { archive, raw, dump_fn, string, find_strings } => match (dump_fn, string, find_strings) {
