@@ -1,0 +1,54 @@
+// H4 fires exactly on two marks. If one pair is split, both must be.
+fn middle(a:Bool,b:Bool,c:Bool,d:Bool)->Bool {
+    if a!=b { c!=d } else { (c==d) && (a!=c) }
+}
+
+fn capable(a:Bool,b:Bool,c:Bool,d:Bool,e:Bool)->Bool {
+    let two = (a && b) || ((a || b) && (c || d || e)) ||
+              (c && d) || ((c || d) && e);
+    two && !(a && b && c && d && e)
+}
+
+fn dev_orbit(a0:Bool,b0:Bool,c0:Bool,d0:Bool,e0:Bool,q:Bool)->Bool
+    ensures result
+{
+    let hit0 = middle(a0,c0,e0,q);
+    let u0 = middle(a0,b0,c0,e0);
+    let v0 = middle(a0!=u0,c0!=u0,d0,e0!=u0);
+    let w0 = u0!=v0;
+    let a1 = a0!=w0;
+    let b1 = c0!=w0;
+    let c1 = e0!=w0;
+    let d1 = b0!=u0;
+    let e1 = d0!=v0;
+    let hit1 = middle(a1,c1,e1,q);
+    let u1 = middle(a1,b1,c1,e1);
+    let v1 = middle(a1!=u1,c1!=u1,d1,e1!=u1);
+    let w1 = u1!=v1;
+    let a2 = a1!=w1;
+    let b2 = c1!=w1;
+    let c2 = e1!=w1;
+    let d2 = b1!=u1;
+    let e2 = d1!=v1;
+    let hit2 = middle(a2,c2,e2,q);
+    let u2 = middle(a2,b2,c2,e2);
+    let v2 = middle(a2!=u2,c2!=u2,d2,e2!=u2);
+    let w2 = u2!=v2;
+    let a3 = a2!=w2;
+    let b3 = c2!=w2;
+    let c3 = e2!=w2;
+    let d3 = b2!=u2;
+    let e3 = d2!=v2;
+    let hit3 = middle(a3,c3,e3,q);
+    let u3 = middle(a3,b3,c3,e3);
+    let v3 = middle(a3!=u3,c3!=u3,d3,e3!=u3);
+    let w3 = u3!=v3;
+    let a4 = a3!=w3;
+    let b4 = c3!=w3;
+    let c4 = e3!=w3;
+    let d4 = b3!=u3;
+    let e4 = d3!=v3;
+    let reset = (a4==a0) && (b4==b0) && (c4==c0) && (d4==d0) && (e4==e0);
+    let any = hit0 || hit1 || hit2 || hit3;
+    reset && (any==capable(a0!=q,b0!=q,c0!=q,d0!=q,e0!=q))
+}

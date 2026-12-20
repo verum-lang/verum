@@ -140,6 +140,7 @@ pub fn checker_identity() -> String {
         include_str!("main.rs"),
         include_str!("derivation.rs"),
         include_str!("proof_checker.rs"),
+        include_str!("proof_checker/head.rs"),
         include_str!("proof_checker/universe_offset.rs"),
         include_str!("proof_checker_nbe.rs"),
     ] {
@@ -373,9 +374,15 @@ pub fn replay_with_foundation(bytes: &[u8], foundation: Foundation) -> Report {
 }
 
 /// Parse one exact, well-scoped judgment. Structural admission does not establish its theorem.
-pub(crate) fn decode_judgment(bytes: &[u8], foundation: Foundation, limits: AdmissionLimits) -> Result<Judgment, Report> {
+pub(crate) fn decode_judgment(
+    bytes: &[u8],
+    foundation: Foundation,
+    limits: AdmissionLimits,
+) -> Result<Judgment, Report> {
     let refusal = |outcome: ReplayOutcome, stage: &str, code: &str, message: &str| {
-        Err(Report::refusal(foundation, limits, outcome, stage, code, message))
+        Err(Report::refusal(
+            foundation, limits, outcome, stage, code, message,
+        ))
     };
     if !limits.is_valid() {
         return refusal(

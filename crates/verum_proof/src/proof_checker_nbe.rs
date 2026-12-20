@@ -73,6 +73,19 @@ pub struct Closure {
 }
 
 impl Closure {
+    // Opening identical closures is redundant. Comparing independent
+    // environments with derived equality would traverse shared neutral
+    // computations once per path, before conversion can deduplicate them.
+    fn same_capture(&self, other: &Self) -> bool {
+        self.env.len() == other.env.len()
+            && self
+                .env
+                .iter()
+                .zip(&other.env)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+            && self.body == other.body
+    }
+
     /// Capture only referenced environment slots, preserving their order and
     /// rebasing free indices. Local field/index telescopes remain untouched.
     /// Unused enclosing proofs must not make two identical closures different
@@ -100,7 +113,8 @@ impl Closure {
                     let retained = positions
                         .binary_search(&position)
                         .expect("collected free variable");
-                    let index = binding_slot(positions.len(), retained).expect("retained environment slot");
+                    let index =
+                        binding_slot(positions.len(), retained).expect("retained environment slot");
                     Term::var(depth + index)
                 })
         };
@@ -768,12 +782,6 @@ fn quote_neutral(neutral: &Neutral, level: usize) -> Term {
 /// to the same term.  NbE collapses α/β/η equivalence into pure
 /// syntactic comparison after normalisation.
 pub fn def_eq(a: &Value, b: &Value, level: usize) -> bool {
-    // Equal semantic representations already denote the same value. Arc's
-    // equality preserves shared environments; in particular, do not repeatedly
-    // reopen identical proof closures merely to rediscover reflexivity.
-    if a == b {
-        return true;
-    }
     match (a, b) {
         (
             Value::VData {
@@ -869,6 +877,9 @@ pub fn def_eq(a: &Value, b: &Value, level: usize) -> bool {
             if !def_eq(d1, d2, level) {
                 return false;
             }
+            if c1.same_capture(c2) {
+                return true;
+            }
             // Open both codomains with the same fresh level.
             let fresh = Value::VNeutral(Neutral::NVar(level));
             let b1 = c1.apply(fresh.clone());
@@ -888,6 +899,9 @@ pub fn def_eq(a: &Value, b: &Value, level: usize) -> bool {
         ) => {
             if !def_eq(d1, d2, level) {
                 return false;
+            }
+            if b1.same_capture(b2) {
+                return true;
             }
             let fresh = Value::VNeutral(Neutral::NVar(level));
             let body1 = b1.apply(fresh.clone());
@@ -916,6 +930,9 @@ pub fn def_eq(a: &Value, b: &Value, level: usize) -> bool {
         ) => {
             if !def_eq(d1, d2, level) {
                 return false;
+            }
+            if c1.same_capture(c2) {
+                return true;
             }
             let fresh = Value::VNeutral(Neutral::NVar(level));
             let b1 = c1.apply(fresh.clone());
@@ -960,78 +977,111 @@ fn eta_match(body: &Closure, other: &Value, level: usize) -> bool {
     def_eq(&body_val, &other_app, level + 1)
 }
 
-fn def_eq_neutral(a: &Neutral, b: &Neutral, level: usize) -> bool {
-    match (a, b) {
-        (
-            Neutral::NFunExt {
-                function_type: a,
-                lhs: b,
-                rhs: c,
-                pointwise: d,
-            },
-            Neutral::NFunExt {
-                function_type: e,
-                lhs: f,
-                rhs: g,
-                pointwise: h,
-            },
-        ) => {
-            def_eq(a, e, level) && def_eq(b, f, level) && def_eq(c, g, level) && def_eq(d, h, level)
-        }
-        (
-            Neutral::NInduct {
-                scrutinee: a,
-                motive: am,
-                cases: ac,
-            },
-            Neutral::NInduct {
-                scrutinee: b,
-                motive: bm,
-                cases: bc,
-            },
-        ) => {
-            def_eq(a, b, level)
-                && def_eq(am, bm, level)
-                && ac.len() == bc.len()
-                && ac.iter().zip(bc.iter()).all(|(a, b)| def_eq(a, b, level))
-        }
-
-        (Neutral::NVar(i), Neutral::NVar(j)) => i == j,
-        (Neutral::NApp(f1, x1), Neutral::NApp(f2, x2)) => {
-            def_eq_neutral(f1, f2, level) && def_eq(x1, x2, level)
-        }
-        (Neutral::NFst(n1), Neutral::NFst(n2)) => def_eq_neutral(n1, n2, level),
-        (Neutral::NSnd(n1), Neutral::NSnd(n2)) => def_eq_neutral(n1, n2, level),
-        (
-            Neutral::NJ {
-                motive: m1,
-                base: b1,
-                scrutinee: s1,
-            },
-            Neutral::NJ {
-                motive: m2,
-                base: b2,
-                scrutinee: s2,
-            },
-        ) => def_eq(m1, m2, level) && def_eq(b1, b2, level) && def_eq_neutral(s1, s2, level),
-        (
-            Neutral::NIdElim {
-                motive: m1,
-                base: b1,
-                scrutinee: s1,
-            },
-            Neutral::NIdElim {
-                motive: m2,
-                base: b2,
-                scrutinee: s2,
-            },
-        ) => def_eq(m1, m2, level) && def_eq(b1, b2, level) && def_eq_neutral(s1, s2, level),
-        // Two stuck heads are equal iff their wrapped values are
-        // equal — preserves structural distinctness w.r.t. bare
-        // values (which compare via their own arms in `def_eq`).
-        (Neutral::NStuck(v1), Neutral::NStuck(v2)) => def_eq(v1, v2, level),
-        _ => false,
+// A stuck computation can be a DAG even when its syntax was a short sequence
+// of local definitions. Compare each pair of neutral nodes once. All operands
+// stay borrowed from the two roots, at the same level, for this entire walk.
+// Pointer pairs only deduplicate work. Each distinct pair must still pass the
+// corresponding conversion rule. At most |left nodes| × |right nodes| pairs
+// can enter the work list. Opening a closure starts a separate walk.
+fn def_eq_neutral<'a>(a: &'a Neutral, b: &'a Neutral, level: usize) -> bool {
+    use Neutral::*;
+    use std::ptr::from_ref;
+    if let (NVar(i), NVar(j)) = (a, b) {
+        return i == j;
     }
+    let mut pending = vec![(a, b)];
+    let mut seen = std::collections::BTreeSet::from([(from_ref(a), from_ref(b))]);
+    while let Some((left, right)) = pending.pop() {
+        let mut enqueue = |x: &'a Neutral, y: &'a Neutral| {
+            if seen.insert((from_ref(x), from_ref(y))) {
+                pending.push((x, y));
+            }
+        };
+        let mut compare = |x: &'a Value, y: &'a Value| match (x, y) {
+            (Value::VNeutral(l), Value::VNeutral(r)) => {
+                enqueue(l, r);
+                true
+            }
+            _ => def_eq(x, y, level),
+        };
+        let equal = match (left, right) {
+            (NVar(i), NVar(j)) => i == j,
+            (
+                NInduct {
+                    scrutinee: a,
+                    motive: am,
+                    cases: ac,
+                },
+                NInduct {
+                    scrutinee: b,
+                    motive: bm,
+                    cases: bc,
+                },
+            ) => {
+                ac.len() == bc.len()
+                    && compare(a, b)
+                    && compare(am, bm)
+                    && ac.iter().zip(bc.iter()).all(|(x, y)| compare(x, y))
+            }
+            (NApp(f1, x1), NApp(f2, x2)) => {
+                let same = compare(x1, x2);
+                enqueue(f1, f2);
+                same
+            }
+            (NFst(n1), NFst(n2)) | (NSnd(n1), NSnd(n2)) => {
+                enqueue(n1, n2);
+                true
+            }
+            (
+                NJ {
+                    motive: m1,
+                    base: b1,
+                    scrutinee: s1,
+                },
+                NJ {
+                    motive: m2,
+                    base: b2,
+                    scrutinee: s2,
+                },
+            )
+            | (
+                NIdElim {
+                    motive: m1,
+                    base: b1,
+                    scrutinee: s1,
+                },
+                NIdElim {
+                    motive: m2,
+                    base: b2,
+                    scrutinee: s2,
+                },
+            ) => {
+                let same = compare(m1, m2) && compare(b1, b2);
+                enqueue(s1, s2);
+                same
+            }
+            (
+                NFunExt {
+                    function_type: a,
+                    lhs: b,
+                    rhs: c,
+                    pointwise: d,
+                },
+                NFunExt {
+                    function_type: e,
+                    lhs: f,
+                    rhs: g,
+                    pointwise: h,
+                },
+            ) => compare(a, e) && compare(b, f) && compare(c, g) && compare(d, h),
+            (NStuck(x), NStuck(y)) => compare(x, y),
+            _ => false,
+        };
+        if !equal {
+            return false;
+        }
+    }
+    true
 }
 
 // =============================================================================

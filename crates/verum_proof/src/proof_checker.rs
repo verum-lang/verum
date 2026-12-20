@@ -16,6 +16,7 @@ use crate::derivation::{Children, Input, WorkStack, copy_child};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, future::Future, rc::Rc};
 
+mod head;
 mod universe_offset;
 use universe_offset::level_with_offset;
 pub(crate) use universe_offset::universe_successor;
@@ -1112,176 +1113,6 @@ impl Conversion<'_> {
         Ok(self.whnf_fuel(term, WHNF_FUEL_CEILING)?.0)
     }
 
-    /// Inner whnf with explicit fuel.  Returns `(reduced, fuel_remaining)`.
-    /// Exhaustion is operational failure. A partially reduced term must never
-    /// become a negative conversion or type-checking verdict.
-    fn whnf_fuel(&self, mut term: Term, mut fuel: usize) -> Result<(Term, usize), CheckError> {
-        loop {
-            if fuel == 0 {
-                return Err(CheckError::FuelExhausted);
-            }
-            fuel -= 1;
-            match term {
-                Term::Var(index) => {
-                    let definition = index
-                        .checked_sub(self.binders)
-                        .and_then(|relative| self.context.definition_under(relative, self.binders));
-                    match definition {
-                        Some(value) => term = value,
-                        None => return Ok((Term::Var(index), fuel)),
-                    }
-                }
-                Term::Let { value, body } => {
-                    term = subst(*body, 0, &value);
-                }
-
-                Term::Induct {
-                    scrutinee,
-                    motive,
-                    cases,
-                } => {
-                    let (head, remaining) = self.whnf_fuel(*scrutinee, fuel)?;
-                    fuel = remaining;
-                    if let Term::Construct {
-                        data,
-                        constructor,
-                        args,
-                    } = &head
-                    {
-                        let (declaration, remaining) = self.whnf_fuel((**data).clone(), fuel)?;
-                        fuel = remaining;
-                        if let Term::Data { constructors, .. } = declaration {
-                            if let (Some(fields), Some(case)) =
-                                (constructors.get(*constructor), cases.get(*constructor))
-                            {
-                                if fields.len() == args.len() {
-                                    let mut result = case.clone();
-                                    for (field, argument) in fields.iter().zip(args.iter()) {
-                                        result = Term::app(result, argument.clone());
-                                        if matches!(
-                                            field,
-                                            DataField::Recursive | DataField::RecursiveAt(_)
-                                        ) {
-                                            result = Term::app(
-                                                result,
-                                                Term::Induct {
-                                                    scrutinee: Box::new(argument.clone()),
-                                                    motive: motive.clone(),
-                                                    cases: cases.clone(),
-                                                },
-                                            );
-                                        }
-                                    }
-                                    term = result;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    return Ok((
-                        Term::Induct {
-                            scrutinee: Box::new(head),
-                            motive,
-                            cases,
-                        },
-                        fuel,
-                    ));
-                }
-
-                Term::App(f, x) => {
-                    let (f_whnf, fuel_after) = self.whnf_fuel(*f, fuel)?;
-                    fuel = fuel_after;
-                    match f_whnf {
-                        Term::Lam(_, body) => {
-                            term = subst(*body, 0, &x);
-                        }
-                        other => return Ok((Term::App(Box::new(other), x), fuel)),
-                    }
-                }
-
-                // Σ-projection: Fst(Pair(a, _)) → a;
-                // Snd(Pair(_, b)) → b.  Stuck on non-pair head.
-                Term::Fst(p) => {
-                    let (p_whnf, fuel_after) = self.whnf_fuel(*p, fuel)?;
-                    fuel = fuel_after;
-                    match p_whnf {
-                        Term::Pair(a, _) => {
-                            // Continue reducing the projected component
-                            // (it may itself contain head redexes).
-                            term = *a;
-                        }
-                        other => return Ok((Term::Fst(Box::new(other)), fuel)),
-                    }
-                }
-                Term::Snd(p) => {
-                    let (p_whnf, fuel_after) = self.whnf_fuel(*p, fuel)?;
-                    fuel = fuel_after;
-                    match p_whnf {
-                        Term::Pair(_, b) => {
-                            term = *b;
-                        }
-                        other => return Ok((Term::Snd(Box::new(other)), fuel)),
-                    }
-                }
-
-                // J β-rule: J(motive, base, Refl(_)) → base.
-                // Path induction collapses immediately when the path is
-                // refl — the only canonical inhabitant of `Id(A, a, a)`.
-                // For any other (open / neutral) scrutinee J stays stuck.
-                Term::J {
-                    motive,
-                    base,
-                    scrutinee,
-                } => {
-                    let (s_whnf, fuel_after) = self.whnf_fuel(*scrutinee, fuel)?;
-                    fuel = fuel_after;
-                    match s_whnf {
-                        Term::Refl(_) => {
-                            // Continue reducing the base term.
-                            term = *base;
-                        }
-                        other => {
-                            return Ok((
-                                Term::J {
-                                    motive,
-                                    base,
-                                    scrutinee: Box::new(other),
-                                },
-                                fuel,
-                            ));
-                        }
-                    }
-                }
-                Term::IdElim {
-                    motive,
-                    base,
-                    scrutinee,
-                } => {
-                    let (s_whnf, fuel_after) = self.whnf_fuel(*scrutinee, fuel)?;
-                    fuel = fuel_after;
-                    match s_whnf {
-                        Term::Refl(_) => {
-                            // Continue reducing the base term.
-                            term = *base;
-                        }
-                        other => {
-                            return Ok((
-                                Term::IdElim {
-                                    motive,
-                                    base,
-                                    scrutinee: Box::new(other),
-                                },
-                                fuel,
-                            ));
-                        }
-                    }
-                }
-
-                _ => return Ok((term, fuel)),
-            }
-        }
-    }
-
     /// α-equivalence + β-equality + η-equivalence (definitional equality
     /// at the level the checker decides). Both sides are reduced to
     /// WHNF and then compared structurally; under binders, α-equivalence
@@ -1506,13 +1337,22 @@ fn def_eq(a: &Term, b: &Term) -> bool {
 
 /// Visit ambient variable indices until the predicate succeeds.
 pub(crate) fn contains_free_by(term: &Term, depth: usize, wanted: &impl Fn(usize) -> bool) -> bool {
-    let here = |term| contains_free_by(term, depth, wanted);
+    any_subterm(term, depth, &|node, binders| match node {
+        Term::Var(index) => index.checked_sub(binders).is_some_and(wanted),
+        _ => false,
+    })
+}
+
+fn any_subterm(term: &Term, depth: usize, wanted: &impl Fn(&Term, usize) -> bool) -> bool {
+    if wanted(term, depth) {
+        return true;
+    }
+    let here = |term| any_subterm(term, depth, wanted);
     match term {
-        Term::Var(index) => index.checked_sub(depth).is_some_and(|index| wanted(index)),
-        Term::Universe(_) => false,
-        Term::Let { value, body } => here(value) || contains_free_by(body, depth + 1, wanted),
+        Term::Var(_) | Term::Universe(_) => false,
+        Term::Let { value, body } => here(value) || any_subterm(body, depth + 1, wanted),
         Term::Pi(a, b) | Term::Lam(a, b) | Term::Sigma(a, b) => {
-            here(a) || contains_free_by(b, depth + 1, wanted)
+            here(a) || any_subterm(b, depth + 1, wanted)
         }
         Term::App(a, b) | Term::Pair(a, b) => here(a) || here(b),
         Term::Fst(term) | Term::Snd(term) | Term::Refl(term) => here(term),
@@ -1541,22 +1381,24 @@ pub(crate) fn contains_free_by(term: &Term, depth: usize, wanted: &impl Fn(usize
             indices
                 .iter()
                 .enumerate()
-                .any(|(index, ty)| contains_free_by(ty, depth + index, wanted))
+                .any(|(index, ty)| any_subterm(ty, depth + index, wanted))
                 || constructors.iter().any(|constructor| {
-                    constructor.indices.iter().any(|term| {
-                        contains_free_by(term, depth + constructor.fields.len(), wanted)
-                    }) || constructor
-                        .fields
+                    constructor
+                        .indices
                         .iter()
-                        .enumerate()
-                        .any(|(index, field)| match field {
-                            DataField::Value(ty) => here(ty),
-                            DataField::Dependent(ty) => contains_free_by(ty, depth + index, wanted),
-                            DataField::Recursive => false,
-                            DataField::RecursiveAt(indices) => indices
-                                .iter()
-                                .any(|term| contains_free_by(term, depth + index, wanted)),
-                        })
+                        .any(|term| any_subterm(term, depth + constructor.fields.len(), wanted))
+                        || constructor
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .any(|(index, field)| match field {
+                                DataField::Value(ty) => here(ty),
+                                DataField::Dependent(ty) => any_subterm(ty, depth + index, wanted),
+                                DataField::Recursive => false,
+                                DataField::RecursiveAt(indices) => indices
+                                    .iter()
+                                    .any(|term| any_subterm(term, depth + index, wanted)),
+                            })
                 })
         }
         Term::Construct { data, args, .. } => here(data) || args.iter().any(here),
@@ -1791,7 +1633,17 @@ async fn infer_term<'a, 'source>(
         Term::Let { value, body } => {
             let ty = request_infer(&work, ctx.clone(), child(value)).await?;
             let result = request_infer(&work, Rc::new(ctx.define(ty, value)), child(body)).await?;
-            Ok(subst(result, 0, value))
+            // An eliminator can synthesize motive(scrutinee) even for a
+            // constant motive. Preserve the checked binding until conversion
+            // has determined which parts of the result type are demanded.
+            if contains_free_by(&result, 0, &|index| index == 0) {
+                Ok(Term::Let {
+                    value: value.clone(),
+                    body: Box::new(result),
+                })
+            } else {
+                Ok(subst(result, 0, value))
+            }
         }
 
         Term::Data {
@@ -2377,11 +2229,22 @@ async fn check_term<'a, 'source>(
 ) -> Result<(), CheckError> {
     if let Term::Let { value, body } = term {
         let ty = request_infer(&work, ctx.clone(), child(value)).await?;
+        // A common checked definition introduces the same binder in both
+        // scopes. Keep that binder aligned instead of expanding the expected
+        // side and normalizing both applications on still-abstract inputs.
+        let weakened;
+        let expected_body = match expected {
+            Term::Let { value: other, body } if other == value => body.as_ref(),
+            _ => {
+                weakened = shift_up(expected.clone(), 1, 0);
+                &weakened
+            }
+        };
         return request_check(
             &work,
             Rc::new(ctx.define(ty, value)),
             child(body),
-            &shift_up(expected.clone(), 1, 0),
+            expected_body,
         )
         .await;
     }
