@@ -112,7 +112,7 @@ public type ThreadControlBlock is {
     stack_guard: USize,
 
     /// Linux thread ID (from gettid())
-    tid: Int32,
+    public(cog) tid: Int32,
 
     /// Per-thread errno storage
     errno: Int32,

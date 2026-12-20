@@ -137,9 +137,9 @@ public type Clone3Args is {
 /// LinuxThread handle.
 public type LinuxThread is {
     tid: Int,
-    stack_base: &unsafe Byte,
+    stack_base: *mut Byte,
     stack_size: USize,
-    tls: &unsafe ThreadControlBlock,
+    tls: *mut ThreadControlBlock,
     joined: Bool,
 };
 
@@ -271,36 +271,37 @@ public fn spawn(entry: LinuxThreadFn, arg: &unsafe Byte, stack_size: USize) -> R
         }
     };
 
-    // Prepare clone3 arguments
-    let mut parent_tid: Int = 0;
-    let mut child_tid: Int = 0;
-
-    let args = Clone3Args {
-        flags: CLONE_THREAD_FLAGS as UInt64,
-        pidfd: 0,
-        child_tid: &mut child_tid as UInt64,
-        parent_tid: &mut parent_tid as UInt64,
-        exit_signal: 0,  // SIGCHLD not needed for threads
-        stack: stack_base as UInt64 + STACK_GUARD_SIZE as UInt64,
-        stack_size: actual_stack_size as UInt64,
-        tls: tls as UInt64,
-        set_tid: 0,
-        set_tid_size: 0,
-        cgroup: 0,
-    };
-
     // Setup stack for thread entry
     // Push entry point and argument onto stack
     let stack_ptr = setup_thread_stack(stack_top, entry, arg);
 
-    // Clone with clone3
-    let result = unsafe {
-        syscall_raw(
-            SYS_CLONE3,
-            &args as Int,
-            Clone3Args.size as Int,
-            0, 0, 0, 0
-        )
+    // Prepare clone3 arguments and run clone3 in a tight block so the mutable
+    // borrows of `parent_tid`/`child_tid` end before `clone_fallback`.
+    let mut parent_tid: Int = 0;
+    let mut child_tid: Int = 0;
+
+    let result = {
+        let args = Clone3Args {
+            flags: CLONE_THREAD_FLAGS as UInt64,
+            pidfd: 0,
+            child_tid: &mut child_tid as UInt64,
+            parent_tid: &mut parent_tid as UInt64,
+            exit_signal: 0,  // SIGCHLD not needed for threads
+            stack: stack_base as UInt64 + STACK_GUARD_SIZE as UInt64,
+            stack_size: actual_stack_size as UInt64,
+            tls: tls as UInt64,
+            set_tid: 0,
+            set_tid_size: 0,
+            cgroup: 0,
+        };
+        unsafe {
+            syscall_raw(
+                SYS_CLONE3,
+                &args as Int,
+                Clone3Args.size as Int,
+                0, 0, 0, 0,
+            )
+        }
     };
 
     if result < 0 {
@@ -324,9 +325,9 @@ public fn spawn(entry: LinuxThreadFn, arg: &unsafe Byte, stack_size: USize) -> R
 
     Result.Ok(LinuxThread {
         tid: if result >= 0 { result } else { parent_tid },
-        stack_base: stack_base as &unsafe Byte,
+        stack_base: stack_base as *mut Byte,
         stack_size: total_size,
-        tls: tls,
+        tls: tls as *mut ThreadControlBlock,
         joined: false,
     })
 }
@@ -373,16 +374,16 @@ implement LinuxThread {
 
         // Use futex to wait for thread exit
         // child_tid is cleared and futex woken on exit due to CLONE_CHILD_CLEARTID
-        let tid_ptr = unsafe { &(*self.tls).tid };
+        let tid_ptr: *const Int32 = unsafe { &(*self.tls).tid as *const Int32 };
         loop {
-            // Load tid atomically (tid is Int/64-bit in the TCB on Linux)
-            let tid = atomic_load_u64(tid_ptr as *const UInt64, ORDERING_ACQUIRE) as Int;
+            // Load the 32-bit Linux tid atomically (matches CLONE_CHILD_CLEARTID pid_t).
+            let tid = atomic_load_u32(tid_ptr as *const UInt32, ORDERING_ACQUIRE) as Int;
             if tid == 0 {
                 break;
             }
 
             // Wait for TID to be cleared
-            let result = futex_wait(tid_ptr as &Int, tid as Int, Maybe.None);
+            let result = futex_wait(unsafe { &*(tid_ptr as *const Int) }, tid, Maybe.None);
             match result {
                 Result.Ok(_) => continue,
                 Result.Err(OSError { code }) if code == EAGAIN => continue,
