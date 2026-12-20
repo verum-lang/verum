@@ -659,37 +659,43 @@ impl<'s> CompilationPipeline<'s> {
             return Ok(CheckResult::success(0, 0, start.elapsed()));
         }
 
-        // STDLIB-LOAD-COST (T0827): prescan for the mount closure so
-        // the stdlib load below materialises the reachable slice, not
-        // all ~2300 modules — see compile_project for the full note.
+        // STDLIB-LOAD-COST (T0827): collect external sources + project files first so
+        // warm persistent CLI CheckCache hits (T5637 / M4C) can return before paying
+        // stdlib prescan and archive loading costs.
         let external_sources = self.external_cog_sources()?;
         let mut prescan_files = project_files.clone();
         prescan_files.extend(external_sources.iter().map(|(_, path)| path.clone()));
         self.session.finish_phase("Project discovery", &mut phase);
-        let prescan_scope = prescan_stdlib_scope(&prescan_files);
-        self.load_stdlib_modules_scoped(prescan_scope.as_ref())?;
-        self.session.finish_phase("Stdlib Loading", &mut phase);
-
-        info!("Found {} .vr file(s) to check", project_files.len());
 
         // The project root is the directory holding `verum.toml`, which
         // is what the module-path derivation measures paths against. The
         // loader's root may already point INTO `src/`, so walk up from a
         // discovered file until the manifest is found and fall back to
         // the loader's root when there is none.
-        let project_root: PathBuf = project_files
-            .first()
-            .and_then(|f| {
-                let mut dir = f.parent();
-                while let Some(d) = dir {
-                    if Self::project_manifest_path(d).is_some() {
-                        return Some(d.to_path_buf());
-                    }
-                    dir = d.parent();
+        let manifest_dir: Option<PathBuf> = project_files.first().and_then(|f| {
+            let mut dir = f.parent();
+            while let Some(d) = dir {
+                if Self::project_manifest_path(d).is_some() {
+                    return Some(d.to_path_buf());
                 }
-                None
-            })
+                dir = d.parent();
+            }
+            None
+        });
+        let project_root: PathBuf = manifest_dir
+            .clone()
             .unwrap_or_else(|| self.module_loader.root_path().to_path_buf());
+        let cache_root: PathBuf = manifest_dir
+            .clone()
+            .or_else(|| {
+                project_files
+                    .first()
+                    .and_then(|f| f.parent().map(|p| p.to_path_buf()))
+            })
+            .unwrap_or_else(|| project_root.clone());
+        let manifest_path = manifest_dir
+            .as_deref()
+            .and_then(Self::project_manifest_path);
         let project_prefix = Self::project_prefix_for(&project_root);
         let project_root = project_root.as_path();
 
@@ -703,6 +709,7 @@ impl<'s> CompilationPipeline<'s> {
         // declarations unreachable.
         let mut path_to_source: std::collections::BTreeMap<String, PathBuf> =
             std::collections::BTreeMap::new();
+        let mut had_collision = false;
 
         for file_path in &project_files {
             debug!("Loading module: {}", file_path.display());
@@ -729,6 +736,7 @@ impl<'s> CompilationPipeline<'s> {
             );
 
             if let Some(prev) = path_to_source.get(&module_path_str) {
+                had_collision = true;
                 eprintln!(
                     "error<E_MODULE_PATH_COLLISION>: module path '{}' resolves to two source files",
                     if module_path_str.is_empty() {
@@ -775,9 +783,62 @@ impl<'s> CompilationPipeline<'s> {
             sources.insert(module_path, source.into());
         }
 
-        // Track the initial diagnostic count
+        // M4C / T5637: Persistent CLI CheckCache — probe BEFORE loading stdlib.
+        // Only probe when the session has no pre-existing errors and no module path
+        // collisions. Note that `initial_error_count` / `initial_warning_count` for
+        // user-project accounting MUST still be captured AFTER `load_stdlib_modules_scoped`
+        // so source-only stdlib bootstrap diagnostics are never misattributed to user code.
+        let pre_probe_error_count = self.session.error_count();
+        let pre_probe_warning_count = self.session.warning_count();
+        let check_cache_key = if self.mode == CompilationMode::Check
+            && !had_collision
+            && pre_probe_error_count == 0
+        {
+            super::check_cache::compute_check_cache_key(
+                &sources,
+                &path_to_source,
+                self.session,
+                &self.build_mode,
+                manifest_path.as_deref(),
+            )
+        } else {
+            None
+        };
+        if let Some(ref key) = check_cache_key
+            && let Some(cached) = super::check_cache::load_check_cache(&cache_root, key)
+        {
+            for warning in cached.warnings {
+                self.session.emit_diagnostic(warning);
+            }
+            let new_warnings = self.session.warning_count() - pre_probe_warning_count;
+            let elapsed = start.elapsed();
+            info!(
+                "Type checking cache hit: {} file(s), {} type(s) in {:.2}ms",
+                cached.files_checked,
+                cached.types_inferred,
+                elapsed.as_secs_f64() * 1e3
+            );
+            return Ok(CheckResult {
+                files_checked: cached.files_checked,
+                types_inferred: cached.types_inferred,
+                warnings: new_warnings,
+                errors: 0,
+                user_errors: 0,
+                elapsed,
+            });
+        }
+
+        let prescan_scope = prescan_stdlib_scope(&prescan_files);
+        self.load_stdlib_modules_scoped(prescan_scope.as_ref())?;
+        self.session.finish_phase("Stdlib Loading", &mut phase);
+
+        // Track the initial diagnostic count AFTER stdlib loading so user
+        // error/warning counts exclude stdlib bootstrap diagnostics.
         let initial_error_count = self.session.error_count();
         let initial_warning_count = self.session.warning_count();
+        let initial_diag_len = self.session.diagnostics().len();
+
+        info!("Found {} .vr file(s) to check", project_files.len());
 
         // 3. PHASE 0: stdlib Compilation & Preparation
         // CRITICAL: Skip stdlib compilation for check-only mode.
@@ -1443,6 +1504,27 @@ impl<'s> CompilationPipeline<'s> {
             warn!("Type checking found {} error(s)", result.errors);
         } else {
             info!("Type checking succeeded with no errors");
+            // M4C / T5637: Persist clean outcome (including any emitted warnings)
+            // for subsequent warm `verum check` invocations. Errors are never cached.
+            if let Some(key) = check_cache_key
+                && result.user_errors == 0
+                && !had_collision
+            {
+                let warnings: Vec<verum_diagnostics::Diagnostic> = self
+                    .session
+                    .diagnostics()
+                    .into_iter()
+                    .skip(initial_diag_len)
+                    .filter(|d| !d.is_error())
+                    .collect();
+                let entry = super::check_cache::CachedCheckEntry::new(
+                    key,
+                    result.files_checked,
+                    result.types_inferred,
+                    warnings,
+                );
+                super::check_cache::store_check_cache(&cache_root, &entry);
+            }
         }
 
         Ok(result)

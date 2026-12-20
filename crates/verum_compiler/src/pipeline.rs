@@ -82,6 +82,7 @@ pub use ats_v_phase::{declared_arch_shape_of_module, infer_summaries_for_query};
 mod audit;
 mod bounds_stats;
 mod cbgr;
+mod check_cache;
 mod coherence;
 mod compile_orchestration;
 mod cross_file;
