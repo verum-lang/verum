@@ -15,13 +15,20 @@ pub(super) fn lower<'ctx>(
     let vbc_mod = ctx.vbc_module().ok_or_else(|| {
         LlvmLoweringError::unsupported("InitMemory requires a VBC module type table")
     })?;
-    let layout = storage_init_layout(vbc_mod, type_ref)
+    let Some(layout) = storage_init_layout(vbc_mod, type_ref)
         .map_err(|reason| LlvmLoweringError::TypeLowering(reason.into()))?
-        .ok_or_else(|| {
-            LlvmLoweringError::unsupported(
-                "InitMemory requires a concrete type in Tier-1 lowering",
-            )
-        })?;
+    else {
+        if type_ref.is_generic() {
+            // Unspecialized generic templates (`core.intrinsics.memory.{zeroed,uninit}`)
+            // can coexist with their monomorphized specializations when reached via
+            // mount aliases. Refuse any unspecialized call at runtime just like
+            // `ScalarBitcast`, `TypeIdentity`, `TypeLayout`, and `LoadT` (T5654).
+            return refuse_unresolved_witness(ctx, dst);
+        }
+        return Err(LlvmLoweringError::unsupported(
+            "InitMemory requires a concrete type in Tier-1 lowering",
+        ));
+    };
     let value = emit_layout(ctx, &layout, zeroed, 0)?;
     match &layout {
         StorageInitLayout::Scalar(ZeroScalar::Unit) => {

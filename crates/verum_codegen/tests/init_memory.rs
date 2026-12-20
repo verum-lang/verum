@@ -120,3 +120,48 @@ fn forged_unsupported_init_memory_layout_is_refused_in_tier1() {
         );
     }
 }
+
+#[test]
+fn generic_init_memory_template_lowers_to_runtime_witness_refusal_stub() {
+    let source = r#"
+        fn generic_zeroed<T>() -> T { unsafe { @intrinsic("zeroed") } }
+        fn generic_uninit<T>() -> T { unsafe { @intrinsic("uninit") } }
+        fn concrete_bytes() -> [Byte; 2] { unsafe { @intrinsic("zeroed") } }
+    "#;
+    let image = build_wire_module(source);
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("generic_init_memory")
+                .with_debug_info(false)
+                .with_target(target),
+        );
+        lowering.lower_module(&image).unwrap();
+        lowering.module().verify().unwrap();
+
+        for name in ["generic_zeroed", "generic_uninit"] {
+            let ir = lowering
+                .module()
+                .get_function(name)
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            assert!(
+                ir.contains("unreachable") && ir.contains("verum_panic"),
+                "{target}/{name} must lower generic template to runtime witness-refusal abort:\n{ir}"
+            );
+        }
+        let concrete_ir = lowering
+            .module()
+            .get_function("concrete_bytes")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        assert!(
+            concrete_ir.contains("@verum_cbgr_allocate")
+                && concrete_ir.contains("@llvm.memset.p0.i64"),
+            "{target}/concrete_bytes must still lower concrete packed allocation:\n{concrete_ir}"
+        );
+    }
+}
