@@ -94,7 +94,7 @@ MOUNT_LIST = re.compile(
 DECL = re.compile(
     r"^\s*(?:public\s+|pub\s+)?"
     r"(?:pure\s+)?(?:meta\s+)?(?:async\s+)?(?:cofix\s+)?(?:unsafe\s+)?"
-    r"(?:fn\*?|type|const|context)\s+"
+    r"(?:fn\*?|type|const|let|context(?:\s+(?:protocol|type))?)\s+"
     r"(?:(?:affine|linear|unique|shared|mut)\s+)*([A-Za-z_][A-Za-z0-9_]*)",
     re.M,
 )
@@ -140,18 +140,7 @@ IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # the page honest, not correct, so they stay here until the declarations
 # exist.
 KNOWN: dict[str, list[str]] = {
-    # `core/security/x509/` has neither a `parse` nor a `sign` submodule.
-    "core.security.x509.parse": ["parse_cert_chain_pem"],
-    "core.security.x509.sign": ["FileSigner"],
-    # `core.signal.ctrl_c` LEFT this roster on 2026-09-12, and it was never
-    # a real row: `core/signal.vr` declares `public async fn ctrl_c()` at
-    # line 103, and this gate could not see it because `DECL` accepted
-    # `unsafe` but not `async`. The row's own note — "declares no such
-    # function" — was that blindness written down as a fact. Worth keeping
-    # as a warning: a roster entry inherits whatever the detector believed,
-    # so a wrong detector produces accepted debt that reads like a finding.
-    # The tour's framework-axiom example. `Site` is real; the axiom is not.
-    "core.math.frameworks.lurie_htt": ["sheafification_is_infinity_topos"],
+    # Empty: all documented mount paths and dotted calls now resolve cleanly.
 }
 
 
@@ -176,7 +165,8 @@ def exported(path: str) -> tuple[set[str], bool] | None:
             if "|" in body or "(" in body:
                 names |= set(VNAME.findall(body))
         for m in REEXPORT_LIST.finditer(text):
-            for item in m.group(1).split(","):
+            body = re.sub(r"//[^\n]*", "", m.group(1))
+            for item in body.split(","):
                 item = item.strip()
                 if item:
                     names.add(item.split(" as ")[-1].strip())
@@ -231,12 +221,29 @@ def self_test() -> int:
          "public pure async unsafe fn raw() -> Int { 0 }\n"
          "public async fn* ticks() { }\n",
          {"ctrl_c", "raw", "ticks"}),
+        ("context protocol/type and public let",
+         "public context protocol ComputeDevice { fn device() -> U16; }\n"
+         "public context type Logger is protocol { fn log(); }\n"
+         "public let i0: I = @builtin_i0;\n",
+         {"ComputeDevice", "Logger", "i0"}),
+        ("commented re-export list",
+         "public mount .circuit.{\n"
+         "    // Constraints\n"
+         "    GateConstraint, Gate as G,\n"
+         "};\n",
+         {"GateConstraint", "G"}),
     ]
     for label, src, want in cases:
         got = set(DECL.findall(src))
         for m in VARIANTS.finditer(src):
             if "|" in m.group(1) or "(" in m.group(1):
                 got |= set(VNAME.findall(m.group(1)))
+        for m in REEXPORT_LIST.finditer(src):
+            body = re.sub(r"//[^\n]*", "", m.group(1))
+            for item in body.split(","):
+                item = item.strip()
+                if item:
+                    got.add(item.split(" as ")[-1].strip())
         for m in REEXPORT_ONE.finditer(src):
             got.add(m.group(2) or m.group(1))
         if not want <= got:
