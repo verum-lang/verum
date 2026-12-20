@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -152,14 +152,10 @@ jobs:
 
       - name: Select Xcode 16 (macOS only)
         if: runner.os == 'macOS'
-        # The bundled z3-src C++ build fails under the macos-14 image's
-        # default Xcode 15 clang ('no matching constructor for
-        # initialization of key_data' in obj_hashtable.h); clang 16+
-        # compiles the same source cleanly (verified on a local
-        # Darwin 25 toolchain). Pick the newest Xcode 16 on the image.
+        # Keep the compiler for bundled z3-src independent of the image default.
         run: |
-          XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
-          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
+          sudo xcode-select --switch /Applications/Xcode_16.4.app
+          xcodebuild -version
           clang++ --version
 
       - name: Install Rust toolchain (pinned via rust-toolchain.toml)
@@ -194,7 +190,7 @@ jobs:
       - name: Run unit tests (library + binaries)
         # tee + failure artifact: runner log blobs vanish on failures
         # (Azure-side), leaving red steps with zero diagnostics.
-        run: cargo test --workspace --lib --bins --locked 2>&1 | tee unit-tests.log; exit ${PIPESTATUS[0]}
+        run: cargo test --workspace --lib --bins --locked 2>&1 | tee unit-tests.log; exit "${PIPESTATUS[0]}"
 
       - name: Upload unit test log
         if: failure()
@@ -559,7 +555,7 @@ jobs:
         # tee into a file + artifact on failure: the runner's log blobs
         # for this job have vanished on every failure (Azure-side), so
         # the artifact is the only surviving diagnostic channel.
-        run: cargo test --locked --tests -p verum_vbc 2>&1 | tee vbc-tests.log; exit ${PIPESTATUS[0]}
+        run: cargo test --locked --tests -p verum_vbc 2>&1 | tee vbc-tests.log; exit "${PIPESTATUS[0]}"
 
       # These source-to-bytecode tests require the optional codegen feature.
       - name: Declaration and target query execution
@@ -627,7 +623,7 @@ jobs:
         run: |
           ulimit -c unlimited
           sudo sysctl -w kernel.core_pattern="$PWD/core.%e.%p" >/dev/null
-          make test-l0 PARALLEL=4 2>&1 | tee l0.log; exit ${PIPESTATUS[0]}
+          make test-l0 PARALLEL=4 2>&1 | tee l0.log; exit "${PIPESTATUS[0]}"
 
       - name: Backtrace any L0 core dump (T0837)
         if: failure()
@@ -648,7 +644,7 @@ jobs:
 
       - name: Run L1-core (100% required)
         working-directory: vcs
-        run: make test-l1 PARALLEL=4 2>&1 | tee l1.log; exit ${PIPESTATUS[0]}
+        run: make test-l1 PARALLEL=4 2>&1 | tee l1.log; exit "${PIPESTATUS[0]}"
 
       - name: Upload VCS run logs
         if: failure()
@@ -1449,7 +1445,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1457,14 +1453,10 @@ jobs:
 
       - name: Select Xcode 16 (macOS only)
         if: runner.os == 'macOS'
-        # The bundled z3-src C++ build fails under the macos-14 image's
-        # default Xcode 15 clang ('no matching constructor for
-        # initialization of key_data' in obj_hashtable.h); clang 16+
-        # compiles the same source cleanly (verified on a local
-        # Darwin 25 toolchain). Pick the newest Xcode 16 on the image.
+        # Keep the compiler for bundled z3-src independent of the image default.
         run: |
-          XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
-          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
+          sudo xcode-select --switch /Applications/Xcode_16.4.app
+          xcodebuild -version
           clang++ --version
 
       - name: Install Rust toolchain
@@ -1533,7 +1525,7 @@ jobs:
         # tee + failure artifact: this step failed on ubuntu with its
         # log blob vanished on every run since the tests-gate went
         # live; the artifact is the surviving diagnostic channel.
-        run: ./scripts/ci/check_no_libc_link.sh target/debug/verum 2>&1 | tee no-libc-smoke.log; exit ${PIPESTATUS[0]}
+        run: ./scripts/ci/check_no_libc_link.sh target/debug/verum 2>&1 | tee no-libc-smoke.log; exit "${PIPESTATUS[0]}"
 
       - name: Upload no-libc smoke log
         if: failure()
