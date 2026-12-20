@@ -2022,3 +2022,95 @@ fn t5515_native_list_argument_survives_scalar_system_queries() {
     fd.instructions = Some(prefix);
     assert_list_arguments(&module, target, 0, 1);
 }
+
+#[test]
+fn t5655_local_fixed_byte_array_clone_into_record_lowers_and_runs() {
+    let program = image(
+        r#"
+        type G1Point is { bytes: [Byte; 48] };
+
+        fn identity() -> G1Point {
+            let mut b: [Byte; 48] = [0; 48];
+            b[0] = 0xC0 as Byte;
+            G1Point { bytes: b }
+        }
+
+        fn main() -> Int {
+            let p = identity();
+            if p.bytes[0] == (0xC0 as Byte) && p.bytes[47] == (0 as Byte) {
+                73
+            } else {
+                1
+            }
+        }
+        "#,
+    );
+    lower(&program).expect("proven local [Byte; 48] CloneTyped into G1Point must lower");
+    source_image::run_module(program, |_| {});
+
+    let unproven = image(
+        r#"
+        type G1Point is { bytes: [Byte; 48] };
+        fn wrap(b: [Byte; 48]) -> G1Point { G1Point { bytes: b } }
+        "#,
+    );
+    let err = lower(&unproven).expect_err("unproven [Byte; 48] parameter must still fail");
+    assert!(
+        matches!(err, LlvmLoweringError::UnprovenArrayStorage(_)),
+        "expected UnprovenArrayStorage, got {err}"
+    );
+}
+
+#[test]
+fn t5655_private_byte_table_with_generic_list_loop_clones_into_record_and_runs() {
+    let program = image(
+        r#"
+        type Inner is { v: Int };
+        type Outer is { c0: Inner };
+        type GTElement is { bytes: [Byte; 16] };
+
+        fn write_some(buf: &mut List<Byte>, x: &Inner) {
+            let mut k = 0;
+            while k < 16 {
+                buf.push((x.v + k) as Byte);
+                k = k + 1;
+            }
+        }
+
+        fn fp12_to_gt_like(a: &Outer) -> GTElement {
+            let mut buf: List<Byte> = List.with_capacity(16);
+            write_some(&mut buf, &a.c0);
+            let mut out: [Byte; 16] = [0; 16];
+            let mut i = 0;
+            while i < 16 {
+                out[i] = buf[i];
+                i = i + 1;
+            }
+            GTElement { bytes: out }
+        }
+
+        fn main() -> Int {
+            let o = Outer { c0: Inner { v: 10 } };
+            let gt = fp12_to_gt_like(&o);
+            if gt.bytes[0] == (10 as Byte) && gt.bytes[15] == (25 as Byte) {
+                73
+            } else {
+                1
+            }
+        }
+        "#,
+    );
+    if let Err(err) = lower(&program) {
+        let fd = program
+            .functions
+            .iter()
+            .find(|f| program.get_string(f.name) == Some("fp12_to_gt_like"))
+            .unwrap();
+        let mut dump = String::new();
+        for (pc, op) in fd.instructions.as_ref().unwrap().iter().enumerate() {
+            dump.push_str(&format!("{pc:02}: {op:?}\n"));
+        }
+        panic!("fp12_to_gt_like failed: {err}\nVBC:\n{dump}");
+    }
+    source_image::run_module(program, |_| {});
+}

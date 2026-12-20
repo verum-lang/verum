@@ -28128,7 +28128,11 @@ fn lower_mem_extended<'ctx>(
             let packed = packed_operands()?;
             let dst_reg = packed.regs[0].0;
             let base_ptr = as_ptr(ctx, ctx.get_register(packed.regs[1].0)?, "ba_base")?;
-            let index = ctx.get_register(packed.regs[2].0)?;
+            let index = if ctx.array_storage.table_bounds.contains_key(&ctx.current_vbc_instr_idx()) {
+                typed_array_index(ctx, packed.regs[2], "bal_idx")?.into()
+            } else {
+                ctx.get_register(packed.regs[2].0)?
+            };
             let i8_ty = ctx.llvm_context().i8_type();
             // SAFETY: GEP into a byte array at the given index to load a single byte; bounds checking is caller's responsibility
             let elem_ptr = unsafe {

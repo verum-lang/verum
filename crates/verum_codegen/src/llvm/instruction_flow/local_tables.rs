@@ -45,11 +45,16 @@ impl Table {
     // Return the index, the other operand (load destination or stored
     // value), and the physical format. Neither operand may alias the table.
     fn access(&self, op: &I) -> Maybe<(Reg, Reg, u8)> {
-        if let Some(load) = memory(op, M::TypedArrayLoad) {
+        let (load_kind, store_kind) = if self.width == 1 {
+            (M::ByteArrayLoad, M::ByteArrayStore)
+        } else {
+            (M::TypedArrayLoad, M::TypedArrayStore)
+        };
+        if let Some(load) = memory(op, load_kind) {
             let [dst, base, index] = load.regs;
             return (base == self.owner).then_some((index, dst, load.format));
         }
-        let store = memory(op, M::TypedArrayStore)?;
+        let store = memory(op, store_kind)?;
         let [base, index, value] = store.regs;
         (base == self.owner).then_some((index, value, store.format))
     }
@@ -114,6 +119,11 @@ impl Table {
         if let Some(ArrayResultFact::Integer(seed)) = facts.get(fill) {
             literals.insert(fill, seed);
         }
+        let store_kind = if kind == M::NewByteArray {
+            M::ByteArrayStore
+        } else {
+            M::TypedArrayStore
+        };
         let mut pc = site + 1;
         loop {
             if flow.starts.binary_search(&pc).is_ok() {
@@ -131,7 +141,7 @@ impl Table {
                         || owner == fill
                         || body[site + 1..pc].iter().any(|op| match op {
                             I::LoadI { dst, .. } => *dst == owner,
-                            _ => memory(op, M::TypedArrayStore)
+                            _ => memory(op, store_kind)
                                 .is_none_or(|m| m.regs.contains(&owner)),
                         })
                     {
@@ -148,7 +158,7 @@ impl Table {
                     });
                 }
                 op => {
-                    let store = memory(op, M::TypedArrayStore)?;
+                    let store = memory(op, store_kind)?;
                     let index = u64::try_from(*literals.get(&store.regs[1])?).ok()?;
                     if index >= length
                         || !literals.contains_key(&store.regs[2])
@@ -180,11 +190,26 @@ fn independent(op: &I, protected: &Set<Reg>, private: &Set<Reg>) -> bool {
         I::TryEnd | I::RethrowException => return true,
         I::BindMethodReceiver { .. }
         | I::BindProtocolReceiver { .. }
-        | I::CbgrExtended { .. }
         | I::LocalStorage { .. }
         | I::AsyncYield
         | I::Panic { .. } => return false,
-        I::MemExtended { sub_op, .. } if PackedArrayLayout::for_subopcode(*sub_op).is_none() => {
+        I::CbgrExtended { sub_op, .. } => {
+            use verum_vbc::instruction::CbgrSubOpcode as C;
+            if !matches!(
+                C::from_byte(*sub_op),
+                Some(C::RefField | C::RefSlice | C::CapAttenuate)
+            ) {
+                return false;
+            }
+            return Operands::for_packed_result(op).is_some_and(|roles| {
+                roles.preserves_slice_parameters(protected)
+                    && !(roles.takes_places && roles.escapes.iter().any(|r| private.contains(r)))
+            });
+        }
+        I::MemExtended { sub_op, .. }
+            if PackedArrayLayout::for_subopcode(*sub_op).is_none()
+                && *sub_op != M::NewByteList.to_byte() =>
+        {
             return false;
         }
         _ => {}
@@ -217,15 +242,12 @@ impl InstructionFlow {
             return Ok(allowed);
         }
         let mut unique = Set::new();
-        let mut handlers = 0;
         for op in body {
-            if matches!(op, I::TryBegin { .. }) {
-                handlers += 1;
-            }
             if let I::MemExtended { sub_op, .. } = op
-                && *sub_op == M::NewTypedArray.to_byte()
+                && let Some(kind) = M::from_byte(*sub_op)
+                    .filter(|k| matches!(k, M::NewTypedArray | M::NewByteArray))
             {
-                let Some(alloc) = memory(op, M::NewTypedArray) else {
+                let Some(alloc) = memory(op, kind) else {
                     return Ok(allowed);
                 };
                 if unique.len() >= 16 || !unique.insert(alloc.regs[0]) {
@@ -237,13 +259,45 @@ impl InstructionFlow {
             return Ok(allowed);
         }
         let cleanup = super::unwind_cleanup_ranges(body);
+        let cleanup_end_to_start: Map<usize, usize> =
+            cleanup.iter().map(|(&start, &end)| (end, start)).collect();
         for pc in 0..body.len() {
             if !self.reachable[pc] {
                 continue;
             }
-            let Some(t) = Table::initializer(body, self, pc, params, M::NewTypedArray) else {
+            let kind = match &body[pc] {
+                I::MemExtended { sub_op, .. } if *sub_op == M::NewTypedArray.to_byte() => {
+                    M::NewTypedArray
+                }
+                I::MemExtended { sub_op, .. } if *sub_op == M::NewByteArray.to_byte() => {
+                    M::NewByteArray
+                }
+                _ => continue,
+            };
+            let Some(t) = Table::initializer(body, self, pc, params, kind) else {
                 continue;
             };
+            let releases_owner: Set<_> = cleanup
+                .iter()
+                .filter_map(|(&start, &end)| {
+                    body[start..end]
+                        .iter()
+                        .any(|op| matches!(op, I::DropTyped { src, .. } if *src == t.owner))
+                        .then_some(start)
+                })
+                .collect();
+            // Outer cleanups for earlier locals (e.g. a List<Byte> allocated
+            // before this table) may coexist only when the table's own cleanup
+            // is installed immediately after its handoff move, leaving zero
+            // window where a live table can unwind directly into an outer block.
+            let has_immediate_guard = releases_owner.len() == 1
+                && matches!(
+                    body.get(t.moved + 1),
+                    Some(I::TryBegin { handler_offset })
+                        if (t.moved + 1)
+                            .checked_add_signed(*handler_offset as isize)
+                            .is_some_and(|target| releases_owner.contains(&target))
+                );
             let reserved = Set::from_iter([t.owner]);
             let both = Set::from_iter([t.owner, t.temp]);
             let setup = Set::from_iter([t.temp, t.inputs[0], t.inputs[1]]);
@@ -293,8 +347,17 @@ impl InstructionFlow {
                         if *state & LIVE != 0
                             && matches!(op, I::Ret { .. } | I::RetV | I::RethrowException)
                         {
-                            valid = false;
-                            return;
+                            let outer_rethrow = matches!(op, I::RethrowException)
+                                && *state == CLEANUP
+                                && has_immediate_guard
+                                && cleanup_end_to_start
+                                    .get(&i)
+                                    .is_some_and(|start| !releases_owner.contains(start));
+                            if !outer_rethrow {
+                                valid = false;
+                                return;
+                            }
+                            continue;
                         }
                         valid = match op {
                             I::LoadUnit { dst } if *dst == t.owner && *state == BEFORE => {
@@ -306,18 +369,47 @@ impl InstructionFlow {
                                 // from CLEANUP, including release type and size.
                                 // Never merge a live and uninitialized owner or
                                 // infer the active handler for nested scopes.
-                                i.checked_add_signed(*handler_offset as isize).is_some_and(
-                                    |target| target != i + 1 && cleanup.contains_key(&target),
-                                ) && match *state {
-                                    UNIT => true,
-                                    OWNED if handlers == 1 => {
+                                i.checked_add_signed(*handler_offset as isize).is_some_and(|target| {
+                                    target != i + 1
+                                        && cleanup.contains_key(&target)
+                                        && match *state {
+                                            BEFORE => {
+                                                has_immediate_guard
+                                                    && !releases_owner.contains(&target)
+                                            }
+                                            UNIT => {
+                                                releases_owner.contains(&target)
+                                                    || (has_immediate_guard
+                                                        && !releases_owner.contains(&target))
+                                            }
+                                            OWNED => {
+                                                releases_owner.len() == 1
+                                                    && releases_owner.contains(&target)
+                                            }
+                                            _ => false,
+                                        }
+                                }) && {
+                                    if *state == OWNED {
                                         *state = GUARDED;
-                                        true
                                     }
-                                    _ => false,
+                                    true
                                 }
                             }
                             I::TryEnd if *state & GUARDED != 0 => false,
+                            I::CloneTyped {
+                                dst,
+                                src,
+                                type_ref: TypeRef::Array { element, length },
+                            } if *src == t.owner => {
+                                matches!(*state, OWNED | GUARDED)
+                                    && !both.contains(dst)
+                                    && *length == t.length
+                                    && PackedElement::for_element(element)
+                                        == Some(PackedElement {
+                                            width: usize::from(t.width),
+                                            float: false,
+                                        })
+                            }
                             I::DropTyped {
                                 src,
                                 type_ref: TypeRef::Array { element, length },

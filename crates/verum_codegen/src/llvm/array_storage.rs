@@ -772,7 +772,8 @@ impl ArrayStorage {
         {
             if self.has_generic_access && !self.straight_line
                 && !(packed.width > 1 && self.private_typed.contains(dst))
-                && !(packed.width == 1 && self.private_byte_output == Some(*dst))
+                && !(packed.width == 1
+                    && (self.private_byte_output == Some(*dst) || self.private_typed.contains(dst)))
             {
                 return Err(LlvmLoweringError::UnprovenArrayStorage(
                     format!("InitMemory produces r{} with no proof of separate storage for packed arrays and generic container accesses across control flow", dst.0).into(),
@@ -790,7 +791,9 @@ impl ArrayStorage {
         })?;
         if self.has_generic_access && !self.straight_line
             && !(kind == MemSubOpcode::NewTypedArray && self.private_typed.contains(&destination))
-            && !(kind == MemSubOpcode::NewByteArray && self.private_byte_output == Some(destination))
+            && !(kind == MemSubOpcode::NewByteArray
+                && (self.private_byte_output == Some(destination)
+                    || self.private_typed.contains(&destination)))
         {
             return Err(LlvmLoweringError::UnprovenArrayStorage(
                 format!("{kind:?} produces r{} with no proof of separate storage for packed arrays and generic container accesses across control flow", destination.0).into(),

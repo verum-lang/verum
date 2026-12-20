@@ -120,14 +120,20 @@ impl InstructionFlow {
         if body.len() > 4096 || body.is_empty() {
             return Ok(trace);
         }
-        if !include_calls && (!body.iter().any(|op| matches!(op, I::CbgrExtended { sub_op, .. }
-            if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice)))
-            || field_inputs.is_none_or(|inputs| inputs.is_empty())
-                && !body.iter().any(|op| matches!(op,
-                    I::MemExtended { sub_op, .. }
-                        if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray)))
-                    || matches!(op, I::InitMemory { type_ref: verum_vbc::types::TypeRef::Array { element, .. }, .. }
-                        if verum_vbc::array_storage::PackedElement::for_element(element).is_some()))) {
+        if !include_calls
+            && (!body.iter().any(|op| {
+                matches!(op, I::CbgrExtended { sub_op, .. }
+                    if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice))
+                    || matches!(op, I::CloneTyped { type_ref: verum_vbc::types::TypeRef::Array { .. }, .. })
+            }) || field_inputs.is_none_or(|inputs| inputs.is_empty())
+                && !body.iter().any(|op| {
+                    matches!(op,
+                        I::MemExtended { sub_op, .. }
+                            if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray)))
+                        || matches!(op, I::InitMemory { type_ref: verum_vbc::types::TypeRef::Array { element, .. }, .. }
+                            if verum_vbc::array_storage::PackedElement::for_element(element).is_some())
+                }))
+        {
             return Ok(trace);
         }
         // Refuse fallthrough, mixed exits, and any recovery return. This
@@ -180,10 +186,8 @@ impl InstructionFlow {
                 Some(Operands::default())
             } else if check_reads {
                 Operands::for_returned_projection(op)
-            } else if include_calls {
-                Operands::for_packed_result(op)
             } else {
-                Operands::decode(op)
+                Operands::for_packed_result(op)
             }) else {
                 // An opaque instruction may expose any place. Its successors
                 // cannot acquire new authority, even from a fresh allocation.
@@ -302,6 +306,25 @@ impl InstructionFlow {
                                 obligations.insert(pc, slot);
                             }
                             inputs.insert(pc, (source, shape));
+                        } else {
+                            inputs.remove(&pc);
+                        }
+                    } else if kind == TraceKind::Local
+                        && let I::CloneTyped {
+                            src,
+                            type_ref: verum_vbc::types::TypeRef::Array { .. },
+                            ..
+                        } = &body[pc]
+                        && field_inputs.is_none_or(|f| !f.contains_key(&pc))
+                    {
+                        obligations.remove(&pc);
+                        if let Some(origin) = slots.get(src) {
+                            let selected = origin.exact.checked_ilog2().map(|site| shapes[site as usize]);
+                            let (shape, prior, _) = selected.unwrap_or_default();
+                            if shape.is_some() && let Some(slot) = prior {
+                                obligations.insert(pc, slot);
+                            }
+                            inputs.insert(pc, (*src, shape));
                         } else {
                             inputs.remove(&pc);
                         }
