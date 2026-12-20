@@ -943,3 +943,36 @@ fn probe() {
         assert!(error.to_string().contains("mutable"), "{bad}: {error}");
     }
 }
+
+#[test]
+fn t5629_exclusive_mut_ref_guard_grants_exclusive_list_element_borrow() {
+    // Regression test for T5629: a MutexGuard-shaped wrapper holding `&LockCell<T>`
+    // uses `@intrinsic("exclusive_mut_ref", &self.cell.data)` in `deref_mut` so
+    // passing `&mut (*guard).items` into a helper that takes `&mut xs[i]` carries
+    // READ | WRITE | EXCLUSIVE (0x13) instead of failing CapabilityDenied (0x13 vs 0x3).
+    let body = r#"
+type Bucket is { items: List<Int> };
+type LockCell<T> is { data: T };
+type LockGuard<T> is { cell: &LockCell<T> };
+implement<T> Deref for LockGuard<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.cell.data }
+}
+implement<T> DerefMut for LockGuard<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { @intrinsic("exclusive_mut_ref", &self.cell.data) }
+    }
+}
+fn bump_elem(xs: &mut List<Int>, idx: Int, delta: Int) {
+    let slot = &mut xs[idx];
+    *slot = *slot + delta;
+}
+fn probe() -> Int {
+    let cell = LockCell { data: Bucket { items: [10, 20, 30] } };
+    let mut guard = LockGuard { cell: &cell };
+    bump_elem(&mut (*guard).items, 1, 22);
+    (*guard).items[1]
+}
+"#;
+    value(body, 42);
+}

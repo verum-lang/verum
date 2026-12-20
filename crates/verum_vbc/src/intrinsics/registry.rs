@@ -1302,6 +1302,9 @@ pub enum InlineSequenceId {
     PanicAt,
     /// ptr_to_ref: convert raw pointer to reference
     PtrToRef,
+    /// exclusive_mut_ref: promote an interior-mutability reference (e.g. MutexGuard)
+    /// to an exclusive mutable reference carrying READ|WRITE|EXCLUSIVE capabilities.
+    ExclusiveMutRef,
 
     // =========================================================================
     // Time Operations (Duration, Instant, system time, sleep)
@@ -2046,6 +2049,7 @@ impl Intrinsic {
                 | MlSubOpcode::GradScopePush | MlSubOpcode::GradScopeInference | MlSubOpcode::GradScopePop
                 | MlSubOpcode::HessianBegin | MlSubOpcode::HessianFinish | MlSubOpcode::HessianProduct)
             | CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::ModuleBackward)
+            | CodegenStrategy::InlineSequence(InlineSequenceId::ExclusiveMutRef)
             | CodegenStrategy::Rdtscp
             | CodegenStrategy::DirectOpcode(Opcode::Panic | Opcode::AtomicFence) => IntrinsicCallBound::Synchronous,
             _ => IntrinsicCallBound::Unknown,
@@ -14644,6 +14648,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::PtrToRef),
         mlir_op: None,
         doc: "Convert raw pointer to mutable reference",
+    },
+    Intrinsic {
+        name: "exclusive_mut_ref",
+        category: IntrinsicCategory::Platform,
+        hints: &[IntrinsicHint::Unsafe, IntrinsicHint::Inline],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::ExclusiveMutRef),
+        mlir_op: None,
+        doc: "Promote a live interior-mutability reference (e.g. MutexGuard) to an exclusive &mut T",
     },
     Intrinsic {
         name: "spin_loop_hint",

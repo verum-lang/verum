@@ -3327,6 +3327,13 @@ impl IntrinsicLowering {
                 operands: operands.to_vec(),
                 region: None,
             }),
+            InlineSequenceId::ExclusiveMutRef => self.emit(MlirOp {
+                name: "verum.make_exclusive".to_string(),
+                attrs: vec![],
+                result_types: vec![MlirType::Ptr],
+                operands: operands.to_vec(),
+                region: None,
+            }),
 
             // Note: F32 math intrinsics are handled earlier in this match using C library calls
             // via LLVM IR (sqrtf, sinf, cosf, etc.). MLIR math dialect would be used for GPU targets

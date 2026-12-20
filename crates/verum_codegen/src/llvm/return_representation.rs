@@ -1300,6 +1300,40 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     write = Some((dst, value));
                 }
                 I::CbgrExtended { sub_op, operands }
+                    if *sub_op == verum_vbc::instruction::CbgrSubOpcode::MakeExclusive.to_byte() =>
+                {
+                    let mut cursor = 0;
+                    let mut reg = || verum_vbc::encoding::decode_reg(operands, &mut cursor);
+                    let (Ok(dst), Ok(src)) = (reg(), reg()) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if cursor != operands.len() {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    let retained = sites.get(&pc).is_some_and(|markers| {
+                        markers.contains(&ReferenceSiteKind::PassthroughOutput {
+                            register: dst.0,
+                            source: src.0,
+                        })
+                    });
+                    let value = if retained {
+                        match state.raw(src) {
+                            R::ReadOnlyFieldSlot | R::ObjectFieldSlot => R::ObjectFieldSlot,
+                            R::SharedLocalSlot | R::MutableLocalSlot => R::MutableLocalSlot,
+                            layout @ R::InlineRecord { .. } => layout,
+                            _ => R::Unknown,
+                        }
+                    } else {
+                        R::Unknown
+                    };
+                    written_cell = if retained {
+                        state.cells.get(&src.0).copied()
+                    } else {
+                        None
+                    };
+                    write = Some((dst, value));
+                }
+                I::CbgrExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::CbgrSubOpcode::ToRawPtr.to_byte() =>
                 {
                     let Ok((dst, src, layout)) = verum_vbc::encoding::decode_raw_pointer_operands(operands) else {

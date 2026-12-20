@@ -24,6 +24,7 @@ pub(super) struct LocalBorrowGrants<'ctx> {
 #[derive(Clone, Copy)]
 enum Grant {
     ReadOnly,
+    Writable,
     From(Reg),
 }
 
@@ -52,7 +53,9 @@ fn transfer(instruction: &Instruction) -> Option<(Reg, Grant)> {
             let mut pos = 0;
             let dst = decode_reg(operands, &mut pos).ok()?;
             let source = decode_reg(operands, &mut pos).ok()?;
-            let grant = if op == Cbgr::MakeShared || op == Cbgr::CapAttenuate
+            let grant = if op == Cbgr::MakeExclusive {
+                Grant::Writable
+            } else if op == Cbgr::MakeShared || op == Cbgr::CapAttenuate
                 && u16::from_le_bytes(operands.get(pos..)?.try_into().ok()?) & Capabilities::WRITE
                     == 0
             {
@@ -133,7 +136,7 @@ impl<'ctx> LocalBorrowGrants<'ctx> {
                     aliases.entry(src).or_default().push(dst);
                 }
                 Some((dst, Grant::ReadOnly)) => shared.push(dst),
-                None => {}
+                Some((_, Grant::Writable)) | None => {}
             }
         }
         let mut observed = Set::new();
@@ -230,6 +233,7 @@ pub(super) fn before<'ctx>(
     }
     let flag = match grant {
         Grant::ReadOnly => Some(ctx.llvm_context().bool_type().const_int(1, false)),
+        Grant::Writable => Some(ctx.llvm_context().bool_type().const_zero()),
         Grant::From(reg) => ctx.local_borrow_grants.flag(ctx, reg)?,
     };
     Ok(flag.map(|value| (dst, value)))

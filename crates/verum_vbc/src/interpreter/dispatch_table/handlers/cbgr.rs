@@ -3594,7 +3594,7 @@ fn cbgr_extended_body(
         }
 
         Some(CbgrSubOpcode::MakeExclusive) => {
-            // Create exclusive reference (ensure no aliasing, add WRITE)
+            // Create exclusive reference (ensure liveness, grant READ|WRITE|EXCLUSIVE)
             // Format: dst:reg, src:reg
             let dst = read_reg(state)?;
             let src_reg = read_reg(state)?;
@@ -3606,6 +3606,24 @@ fn cbgr_extended_body(
                 let (abs_index, generation) = decode_cbgr_ref(src);
                 let exclusive = encode_cbgr_ref_mut(abs_index, generation);
                 state.set_reg(dst, exclusive);
+            } else if src.is_thin_ref() {
+                // Covers both projected object/list field handles and direct ThinRefs.
+                let promoted = state.heap.promote_exclusive_reference(src)?;
+                state.set_reg(dst, promoted);
+            } else if let Some(fat_ref) = src.try_as_fat_ref() {
+                state.heap.readable_slice_access(fat_ref)?;
+                let promoted = FatRef {
+                    thin: crate::value::ThinRef::new(
+                        fat_ref.thin.ptr,
+                        fat_ref.thin.generation,
+                        fat_ref.thin.epoch(),
+                        Capabilities::MUT_EXCLUSIVE,
+                    ),
+                    metadata: fat_ref.metadata,
+                    offset: fat_ref.offset,
+                    reserved: fat_ref.reserved,
+                };
+                state.set_reg(dst, Value::from_fat_ref(promoted));
             } else if src.is_regular_ptr() {
                 // Add to mutable set to mark as exclusive
                 let ptr_addr = src.as_ptr::<u8>() as usize;

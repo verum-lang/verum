@@ -453,6 +453,30 @@ impl Heap {
         }
     }
 
+    /// Promote a live interior-mutability reference (e.g. `MutexGuard.data_mut`)
+    /// to an exclusive mutable reference (`READ | WRITE | EXCLUSIVE`) while
+    /// preserving owner liveness, generation/epoch checks, and backing storage
+    /// restrictions enforced by `resolve_slot`.
+    pub(crate) fn promote_exclusive_reference(
+        &mut self,
+        value: Value,
+    ) -> InterpreterResult<Value> {
+        if let Some(id) = value.projection_id() {
+            let mut target = self.projection_target(id)?;
+            self.resolve_slot(target)?;
+            target.caps = Capabilities::MUT_EXCLUSIVE;
+            self.cache_projection(target)
+        } else {
+            let tr = self.thin_ref(value)?;
+            Ok(Value::from_thin_ref(ThinRef::new(
+                tr.ptr,
+                tr.generation,
+                tr.epoch(),
+                Capabilities::MUT_EXCLUSIVE,
+            )))
+        }
+    }
+
     pub(crate) fn revoke_projections(&mut self, owner: usize) {
         if let Some(slots) = self.projections.owners.remove(&owner) {
             for (target, grants) in slots.slots {

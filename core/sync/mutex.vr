@@ -234,9 +234,10 @@ implement<T> MutexGuard<T> {
         &self.mutex.data
     }
 
-    // Get mutable reference to protected data.
+    // Get mutable reference to protected data with full exclusive CBGR
+    // capability (READ | WRITE | EXCLUSIVE) while retaining owner liveness.
     fn data_mut(&mut self) -> &mut T {
-        unsafe { &mut *(&self.mutex.data as *const T as *mut T) }
+        unsafe { @intrinsic("exclusive_mut_ref", &self.mutex.data) }
     }
 }
 

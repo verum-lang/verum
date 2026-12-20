@@ -41677,6 +41677,22 @@ impl VbcCodegen {
                     self.ctx.emit(Instruction::LoadNil { dst: dest });
                 }
             }
+            InlineSequenceId::ExclusiveMutRef => {
+                // Sanctioned interior-mutability promotion (e.g., MutexGuard.data_mut):
+                // lowers to CbgrSubOpcode::MakeExclusive so live projected/thin/fat refs
+                // gain READ|WRITE|EXCLUSIVE without weakening raw-pointer expose_object_field.
+                if !args.is_empty() {
+                    let mut operands = Vec::with_capacity(4);
+                    Self::write_reg(&mut operands, dest.0);
+                    Self::write_reg(&mut operands, args[0].0);
+                    self.ctx.emit(Instruction::CbgrExtended {
+                        sub_op: crate::instruction::CbgrSubOpcode::MakeExclusive.to_byte(),
+                        operands,
+                    });
+                } else {
+                    self.ctx.emit(Instruction::LoadNil { dst: dest });
+                }
+            }
 
             // ==================================================================
             // Duration intrinsics (pure arithmetic on UInt64 nanoseconds)
