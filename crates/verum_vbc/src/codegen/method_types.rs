@@ -656,13 +656,8 @@ impl VbcCodegen {
                     && let Some(ref ret_type_name) = func_info.return_type_name
                 {
                     // Resolve generic return types (e.g., "V" → "Node" from Map<Int, Node>)
-                    if ret_type_name.len() <= 2
-                        && ret_type_name.chars().all(|c| c.is_ascii_uppercase())
-                        && let Some(resolved) = self.resolve_generic_return_type(
-                            receiver_type,
-                            base_type,
-                            ret_type_name,
-                        )
+                    if let Some(resolved) =
+                        self.resolve_generic_return_type(receiver_type, base_type, ret_type_name)
                     {
                         return Some(resolved);
                     }
@@ -733,10 +728,8 @@ impl VbcCodegen {
                     && let Some(ref ret_type_name) = func_info.return_type_name
                 {
                     // Resolve generic return types for non-Path receivers too
-                    if ret_type_name.len() <= 2
-                        && ret_type_name.chars().all(|c| c.is_ascii_uppercase())
-                        && let Some(resolved) =
-                            self.resolve_generic_return_type(rt, base_type, ret_type_name)
+                    if let Some(resolved) =
+                        self.resolve_generic_return_type(rt, base_type, ret_type_name)
                     {
                         return Some(resolved);
                     }

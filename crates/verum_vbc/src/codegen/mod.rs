@@ -2386,31 +2386,22 @@ impl VbcCodegen {
         base_type: &str,
         generic_name: &str,
     ) -> Option<String> {
-        // Look up generic param names from the data-driven collection_type_params registry
-        let params = self.collection_type_params.get(base_type)?;
-        let param_names: Vec<&str> = params.iter().map(|s| s.as_str()).collect();
-        let param_idx = param_names.iter().position(|&p| p == generic_name)?;
-        // Extract type args from receiver_type (e.g., "Map<Int, Node>" → ["Int", "Node"])
-        let start = receiver_type.find('<')?;
-        let end = receiver_type.rfind('>')?;
-        let inner = &receiver_type[start + 1..end];
-        // Split by commas respecting nested generics
-        let mut args = Vec::new();
-        let mut depth = 0;
-        let mut arg_start = 0;
-        for (i, c) in inner.char_indices() {
-            match c {
-                '<' => depth += 1,
-                '>' => depth -= 1,
-                ',' if depth == 0 => {
-                    args.push(inner[arg_start..i].trim().to_string());
-                    arg_start = i + 1;
-                }
-                _ => {}
-            }
+        // A source declaration owns its slots, including an empty roster.
+        // The collection registry supplies names only for undeclared builtins.
+        let params = self
+            .ctx
+            .type_generic_params
+            .get(base_type)
+            .or_else(|| self.collection_type_params.get(base_type))?;
+        let position = params.iter().position(|param| param == generic_name)?;
+        if Self::strip_generic_args(receiver_type) != base_type {
+            return None;
         }
-        args.push(inner[arg_start..].trim().to_string());
-        args.get(param_idx).cloned().filter(|s| !s.is_empty())
+        let args = Self::split_generic_args(receiver_type);
+        if args.len() != params.len() {
+            return None;
+        }
+        args.into_iter().nth(position)
     }
 
     /// Extracts the element type from a generic collection type string.
@@ -28246,6 +28237,10 @@ pub struct VariantTagAnomaly {
 #[cfg(test)]
 #[path = "../../tests/codegen/owned_source_scope.rs"]
 mod owned_source_scope_tests;
+
+#[cfg(test)]
+#[path = "../../tests/codegen/receiver_return.rs"]
+mod receiver_return_tests;
 
 #[cfg(test)]
 mod tests {

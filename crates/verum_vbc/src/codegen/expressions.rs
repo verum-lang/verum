@@ -32570,10 +32570,8 @@ impl VbcCodegen {
                         // Resolve generic return types from receiver's type args.
                         // E.g., Map<Int, Node>.get() returns "V" → resolve to "Node"
                         // by matching V to the Map's second type parameter.
-                        if ret.len() <= 2
-                            && ret.chars().all(|c| c.is_ascii_uppercase())
-                            && let Some(resolved) =
-                                self.resolve_generic_return_type(&receiver_type, base_type, &ret)
+                        if let Some(resolved) =
+                            self.resolve_generic_return_type(&receiver_type, base_type, &ret)
                         {
                             return Some(resolved);
                         }
