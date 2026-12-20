@@ -12,12 +12,26 @@ import { renderDiagnosticTooltip, languageRequest, sameRevision, positionAt, ran
 import { editFileText } from './source.ts';
 import { renderHoverContent } from './hover-content.ts';
 import type { CbgrGutterBadge } from './debug-view.ts';
+import {
+  formatSignatureParts,
+  indexFoldingRanges,
+  type LspFoldingRange,
+  type SemanticTokenSpan,
+  type SignatureInfo,
+} from './semantic-tokens.ts';
 
 const setBreakpointsEffect = StateEffect.define<number[]>();
 const setDebugLineEffect = StateEffect.define<number | null>();
 const setCbgrBadgesEffect = StateEffect.define<CbgrGutterBadge[]>();
 const setInlayHintsEffect = StateEffect.define<InlayHintBadge[]>();
+const setSemanticTokensEffect = StateEffect.define<SemanticTokenSpan[]>();
+const setFoldingRangesEffect = StateEffect.define<Map<number, number>>();
 const setSignatureTooltipEffect = StateEffect.define<Tooltip | null>();
+
+export type EditorTypography = {
+  fontSize: number;
+  ligatures: boolean;
+};
 
 export type InlayHintBadge = {
   offset: number;
@@ -70,6 +84,36 @@ const inlayHintField = StateField.define<DecorationSet>({
   provide: field => EditorView.decorations.from(field),
 });
 
+const semanticTokensField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setSemanticTokensEffect)) {
+        const len = tr.state.doc.length;
+        const marks = effect.value
+          .filter(s => s.from >= 0 && s.to > s.from && s.to <= len)
+          .sort((a, b) => a.from - b.from || a.to - b.to)
+          .map(s => Decoration.mark({ class: s.className }).range(s.from, s.to));
+        next = Decoration.set(marks, true);
+      }
+    }
+    return next;
+  },
+  provide: field => EditorView.decorations.from(field),
+});
+
+const lspFoldingField = StateField.define<Map<number, number>>({
+  create: () => new Map(),
+  update(current, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setFoldingRangesEffect)) return effect.value;
+    }
+    if (tr.docChanged) return new Map();
+    return current;
+  },
+});
+
 const signatureTooltipField = StateField.define<Tooltip | null>({
   create: () => null,
   update(current, tr) {
@@ -82,8 +126,18 @@ const signatureTooltipField = StateField.define<Tooltip | null>({
   provide: field => showTooltip.from(field),
 });
 
-// Structural brace-block folding for Verum declarations (`fn`, `type`, `implement`, `proof`, `match`).
+// Prefer LSP AST folding ranges (imports, multi-line comments, match arms, proofs),
+// falling back cleanly to structural brace-block folding.
 const verumFoldService = foldService.of((state, lineStart, lineEnd) => {
+  const lspFolds = state.field(lspFoldingField);
+  if (lspFolds.size > 0) {
+    const startLineNo = state.doc.lineAt(lineStart).number;
+    const endLineNo = lspFolds.get(startLineNo);
+    if (endLineNo && endLineNo > startLineNo && endLineNo <= state.doc.lines) {
+      const to = state.doc.line(endLineNo).to;
+      if (to > lineEnd) return { from: lineEnd, to };
+    }
+  }
   const text = state.doc.sliceString(lineStart, lineEnd);
   const openIdx = text.lastIndexOf('{');
   if (openIdx === -1) return null;
@@ -278,6 +332,16 @@ const verum = StreamLanguage.define({
 
 const theme = new Compartment();
 const language = new Compartment();
+const typography = new Compartment();
+function typographyExtension(opts: EditorTypography) {
+  const size = Math.max(11, Math.min(22, Math.round(opts.fontSize)));
+  return EditorView.theme({
+    '&': { fontSize: `${size}px` },
+    '.cm-content, .cm-gutter': {
+      fontVariantLigatures: opts.ligatures ? 'contextual' : 'none',
+    },
+  });
+}
 function editorLanguage(verumEnabled = true) {
   const phrases = currentLocale() === 'ru' ? {
     ...translations,
@@ -317,6 +381,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
   let breakpointToggle: ((line: number) => void) | null = null;
   let originalSeparators = source.includes('\r') ? source : null;
   let verumEnabled = true;
+  let currentTypography: EditorTypography = { fontSize: 13, ligatures: true };
   let hoverGeneration = 0, pendingHovers = 0;
   const syntax = new Compartment();
   // These bindings belong to Studio's editable registry, including their removal.
@@ -355,6 +420,22 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     if (!hooks || !verumEnabled) return;
     const revision = hooks.revision(), selection = view.state.selection;
     const reply = await languageRequest<Location | Location[] | null>(revision, 'textDocument/definition', positionAt(revision.source, selection.main.head));
+    if (!sameRevision(revision, hooks.revision()) || !selection.eq(view.state.selection)) return;
+    const location = Array.isArray(reply.result) ? reply.result[0] : reply.result;
+    if (location) await hooks.navigate(location);
+  }
+  async function typeDefinition() {
+    if (!hooks || !verumEnabled) return;
+    const revision = hooks.revision(), selection = view.state.selection;
+    const reply = await languageRequest<Location | Location[] | null>(revision, 'textDocument/typeDefinition', positionAt(revision.source, selection.main.head));
+    if (!sameRevision(revision, hooks.revision()) || !selection.eq(view.state.selection)) return;
+    const location = Array.isArray(reply.result) ? reply.result[0] : reply.result;
+    if (location) await hooks.navigate(location);
+  }
+  async function implementation() {
+    if (!hooks || !verumEnabled) return;
+    const revision = hooks.revision(), selection = view.state.selection;
+    const reply = await languageRequest<Location | Location[] | null>(revision, 'textDocument/implementation', positionAt(revision.source, selection.main.head));
     if (!sameRevision(revision, hooks.revision()) || !selection.eq(view.state.selection)) return;
     const location = Array.isArray(reply.result) ? reply.result[0] : reply.result;
     if (location) await hooks.navigate(location);
@@ -401,7 +482,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     markers: v => v.state.field(cbgrGutterField),
   });
   const stateFor = (source: string) => EditorState.create({ doc: source, extensions: [
-      breakpointField, cbgrGutterField, debugLineField, inlayHintField, signatureTooltipField, bpGutter, cbgrGutter,
+      breakpointField, cbgrGutterField, debugLineField, inlayHintField, semanticTokensField, lspFoldingField, signatureTooltipField, bpGutter, cbgrGutter,
       lineNumbers(), foldGutter(), verumFoldService, lintGutter(), highlightActiveLineGutter(), history(), drawSelection(), rectangularSelection(),
       highlightActiveLine(), highlightSelectionMatches(), bracketMatching(), indentOnInput(), syntax.of(verumEnabled ? verum : []),
       autocompletion({ defaultKeymap: false, override: [async context => {
@@ -439,6 +520,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
       EditorState.tabSize.of(4),
       language.of(editorLanguage(verumEnabled)),
       theme.of(editorTheme(document.documentElement.dataset.theme === 'dark')),
+      typography.of(typographyExtension(currentTypography)),
       EditorView.updateListener.of(update => {
         if (update.docChanged) {
           if (originalSeparators !== null) {
@@ -480,13 +562,25 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     setInlayHints(hints: InlayHintBadge[]) {
       view.dispatch({ effects: setInlayHintsEffect.of(hints) });
     },
+    setSemanticTokens(spans: SemanticTokenSpan[]) {
+      view.dispatch({ effects: setSemanticTokensEffect.of(spans) });
+    },
+    setFoldingRanges(ranges: readonly LspFoldingRange[] | null | undefined) {
+      view.dispatch({ effects: setFoldingRangesEffect.of(indexFoldingRanges(ranges)) });
+    },
+    setTypography(next: Partial<EditorTypography>) {
+      currentTypography = { ...currentTypography, ...next };
+      view.dispatch({ effects: typography.reconfigure(typographyExtension(currentTypography)) });
+      return currentTypography;
+    },
+    typography: () => ({ ...currentTypography }),
     async refreshSignatureHelp() {
       if (!hooks || !verumEnabled) return;
       const revision = hooks.revision();
       const head = view.state.selection.main.head;
       try {
         const reply = await languageRequest<{
-          signatures?: Array<{ label: string; documentation?: string | { value: string }; parameters?: Array<{ label: string | [number, number] }> }>;
+          signatures?: SignatureInfo[];
           activeSignature?: number;
           activeParameter?: number;
         } | null>(revision, 'textDocument/signatureHelp', positionAt(revision.source, head));
@@ -497,6 +591,10 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
           return;
         }
         const active = sigs[reply.result?.activeSignature ?? 0] ?? sigs[0];
+        const parts = formatSignatureParts(active, reply.result?.activeParameter);
+        const sigDoc = typeof active.documentation === 'string'
+          ? active.documentation
+          : active.documentation?.value ?? null;
         const tip: Tooltip = {
           pos: head,
           above: true,
@@ -504,8 +602,24 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
             const dom = document.createElement('div');
             dom.className = 'cm-signature-tooltip';
             const label = document.createElement('code');
-            label.textContent = active.label;
+            if (parts.active) {
+              if (parts.before) label.append(document.createTextNode(parts.before));
+              const hi = document.createElement('strong');
+              hi.className = 'cm-sig-active-param';
+              hi.textContent = parts.active;
+              label.append(hi);
+              if (parts.after) label.append(document.createTextNode(parts.after));
+            } else {
+              label.textContent = active.label;
+            }
             dom.append(label);
+            const docText = parts.paramDoc ?? sigDoc;
+            if (docText) {
+              const p = document.createElement('div');
+              p.className = 'cm-sig-doc';
+              p.textContent = docText;
+              dom.append(p);
+            }
             return { dom };
           },
         };
@@ -516,6 +630,8 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     },
     document(path: string) { verumEnabled = path.endsWith('.vr'); view.dispatch({ effects: [syntax.reconfigure(verumEnabled ? verum : []), language.reconfigure(editorLanguage(verumEnabled))] }); },
     definition,
+    typeDefinition,
+    implementation,
     format,
     applyLintFix(changes: { from: number; to: number; insert: string }[]) {
       view.dispatch({ changes, annotations: isolateHistory.of('full'), userEvent: 'input.lint' });

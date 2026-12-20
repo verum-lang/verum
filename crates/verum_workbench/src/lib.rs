@@ -107,10 +107,11 @@ impl Studio {
         jobs.restore()?;
         Ok(Self {
             handoffs: handoffs::Handoffs::for_workspace(&config.workspace),
-            language: language::Language::start_with_library(
+            language: language::Language::start_with_library_and_events(
                 workspace.root.clone(),
                 library,
                 Some(config.verum.clone()),
+                Some(events.clone()),
             )?,
             workspace: Mutex::new(workspace),
             jobs: Mutex::new(jobs),
@@ -149,6 +150,11 @@ impl Studio {
                     *slot = Some(Arc::new(codex::Codex::connect(&self.config.codex, &self.config.workspace).await?));
                 }
                 let provider = slot.as_ref().context("Codex unavailable")?;
+                provider
+                    .events
+                    .lock()
+                    .await
+                    .attach_hub(self.events.clone(), "codex");
                 (provider.request("account/read", json!({"refreshToken":false})).await?, provider.events.clone())
             }
             providers::Driver::Antigravity => {
@@ -157,6 +163,11 @@ impl Studio {
                     *slot = Some(Arc::new(acp::Acp::connect(&self.agy_executable).await?));
                 }
                 let provider = slot.as_ref().context("Antigravity unavailable")?;
+                provider
+                    .events
+                    .lock()
+                    .await
+                    .attach_hub(self.events.clone(), "antigravity");
                 (provider.account().await?, provider.events.clone())
             }
         };
@@ -653,6 +664,12 @@ impl Studio {
                 let list = checkpoints::list(&root)?;
                 Ok(serde_json::to_value(list)?)
             }
+            "checkpoint.diff" => {
+                let id = field(&params, "id")?;
+                let workspace = self.workspace.lock().await;
+                let diff = checkpoints::diff(&workspace, id)?;
+                Ok(serde_json::to_value(diff)?)
+            }
             "checkpoint.restore" => {
                 ensure!(owner.is_none(), "Restoring checkpoints requires direct user action");
                 let id = field(&params, "id")?;
@@ -803,6 +820,19 @@ impl Studio {
             "debug.state" => {
                 let frame_id = params.get("frame_id").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let snap = self.debugger.snapshot(frame_id).await?;
+                Ok(serde_json::to_value(snap)?)
+            }
+            "debug.evaluate" => {
+                let expression = field(&params, "expression")?;
+                let frame_id = params.get("frame_id").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let result = self.debugger.evaluate(expression, frame_id).await?;
+                Ok(serde_json::to_value(result)?)
+            }
+            "debug.pause" => {
+                ensure!(owner.is_none(), "Pausing the debugger requires direct user action");
+                let frame_id = params.get("frame_id").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let snap = self.debugger.pause(frame_id).await?;
+                self.events.emit_debug_updated(snap.status);
                 Ok(serde_json::to_value(snap)?)
             }
             "debug.stop" => {

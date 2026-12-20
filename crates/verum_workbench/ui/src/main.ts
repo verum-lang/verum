@@ -15,6 +15,7 @@ import { sourceHash as sha256, sourceRevision } from './source';
 import { runtimeView } from './runtime-view';
 import { executionPreviewView, onlyLaunchStatus, operationLabel, permissionLabel, type ExecutionPreview } from './execution-view';
 import { makeEditor, type EditorSnapshot, type InlayHintBadge } from './editor';
+import { decodeSemanticTokens, type LspFoldingRange } from './semantic-tokens';
 import { StudioEventStream, type StudioPushEvent } from './events';
 import { TabManager } from './tabs';
 import { computeLineDiff, renderUnifiedDiff } from './diff';
@@ -893,6 +894,8 @@ function scheduleAnalysis() {
   if (!currentPath.endsWith('.vr')) {
     analysisPending = false;
     editor.setInlayHints([]);
+    editor.setSemanticTokens([]);
+    editor.setFoldingRanges([]);
     setText($('language-status'), m('Plain text · no Verum analysis'));
     updateFindingCount('0');
     $('diagnostics-list').replaceChildren(node('p', 'muted', m('Plain text · no Verum analysis')));
@@ -919,6 +922,7 @@ async function analyzeSource() {
         next.source_hash !== currentAnalysis.source_hash || next.analysis_scope !== currentAnalysis.analysis_scope ||
         next.library_metadata?.sha256 !== currentAnalysis.library_metadata?.sha256) renderAnalysis(next);
     void refreshInlayHints(revision, generation);
+    void refreshSemanticTokensAndFolding(revision, generation);
   } catch (error) {
     if (generation === analysisGeneration && sameRevision(revision, languageRevision())) {
       currentAnalysis = null; moduleFilters.invalidate(); editor.clearDiagnostics();
@@ -964,6 +968,24 @@ async function refreshInlayHints(revision: DocumentRevision, generation: number)
     editor.setInlayHints(badges);
   } catch {
     // Inlay hints are best-effort; never interrupt active diagnostics.
+  }
+}
+async function refreshSemanticTokensAndFolding(revision: DocumentRevision, generation: number) {
+  if (!isConnected() || !revision.path.endsWith('.vr')) return;
+  try {
+    const [semReply, foldReply] = await Promise.all([
+      languageRequest<{ data?: number[] } | null>(revision, 'textDocument/semanticTokens/full').catch(() => null),
+      languageRequest<LspFoldingRange[] | null>(revision, 'textDocument/foldingRange').catch(() => null),
+    ]);
+    if (generation !== analysisGeneration || !sameRevision(revision, languageRevision())) return;
+    if (semReply?.result?.data) {
+      editor.setSemanticTokens(decodeSemanticTokens(revision.source, semReply.result.data));
+    }
+    if (foldReply && Array.isArray(foldReply.result)) {
+      editor.setFoldingRanges(foldReply.result);
+    }
+  } catch {
+    // Best-effort semantic highlighting and folding; never disrupt diagnostics.
   }
 }
 type EvidencePacket = {
@@ -2392,6 +2414,85 @@ async function showReferences() {
   const res = await dialog(m('References ({count})', { count: refs.length }), box, [{ value: 'cancel', label: m('Close') }]);
   if (res === 'go' && chosen) await navigateDefinition(chosen);
 }
+type HierarchyItem = { name: string; detail?: string; uri: string; range: Range; selectionRange: Range };
+async function showCallHierarchy() {
+  if (!currentPath.endsWith('.vr')) return;
+  const revision = languageRevision();
+  const pos = positionAt(revision.source, editor.selection().head);
+  const prep = await languageRequest<HierarchyItem[] | null>(revision, 'textDocument/prepareCallHierarchy', pos);
+  if (!sameRevision(revision, languageRevision())) return;
+  const roots = Array.isArray(prep.result) ? prep.result : [];
+  if (!roots.length) { announce(m('No callable symbol found at cursor.')); return; }
+  const item = roots[0];
+  const [inc, out] = await Promise.all([
+    languageRequest<Array<{ from: HierarchyItem; fromRanges: Range[] }> | null>(revision, 'callHierarchy/incomingCalls', { item }).catch(() => null),
+    languageRequest<Array<{ to: HierarchyItem; fromRanges: Range[] }> | null>(revision, 'callHierarchy/outgoingCalls', { item }).catch(() => null),
+  ]);
+  if (!sameRevision(revision, languageRevision())) return;
+  const box = node('div', 'studio-picker');
+  const list = node('div', 'studio-picker-list');
+  let chosen: { uri: string; range: Range } | null = null;
+  const root = $('workspace-root').dataset.root || '';
+  const appendSection = (heading: string, entries: HierarchyItem[]) => {
+    const h = document.createElement('p'); h.className = 'muted'; h.textContent = heading; list.append(h);
+    if (!entries.length) { list.append(node('p', 'muted', m('None.'))); return; }
+    for (const entry of entries) {
+      const row = document.createElement('button');
+      row.type = 'button'; row.className = 'studio-picker-item';
+      const title = document.createElement('span'); title.textContent = entry.name;
+      const meta = document.createElement('span'); meta.className = 'studio-picker-meta';
+      const rel = workspaceFilePath(entry.uri, root) ?? entry.uri;
+      meta.textContent = `${rel}:${entry.selectionRange.start.line + 1}`;
+      row.append(title, meta);
+      row.addEventListener('click', () => { chosen = { uri: entry.uri, range: entry.selectionRange }; $<HTMLDialogElement>('dialog').close('go'); });
+      list.append(row);
+    }
+  };
+  appendSection(t(m('Incoming callers')), (Array.isArray(inc?.result) ? inc.result : []).map(c => c.from));
+  appendSection(t(m('Outgoing callees')), (Array.isArray(out?.result) ? out.result : []).map(c => c.to));
+  box.append(list);
+  const res = await dialog(m('Call hierarchy: {name}', { name: item.name }), box, [{ value: 'cancel', label: m('Close') }]);
+  if (res === 'go' && chosen) await navigateDefinition(chosen);
+}
+async function showTypeHierarchy() {
+  if (!currentPath.endsWith('.vr')) return;
+  const revision = languageRevision();
+  const pos = positionAt(revision.source, editor.selection().head);
+  const prep = await languageRequest<HierarchyItem[] | null>(revision, 'textDocument/prepareTypeHierarchy', pos);
+  if (!sameRevision(revision, languageRevision())) return;
+  const roots = Array.isArray(prep.result) ? prep.result : [];
+  if (!roots.length) { announce(m('No type or protocol found at cursor.')); return; }
+  const item = roots[0];
+  const [supers, subs] = await Promise.all([
+    languageRequest<HierarchyItem[] | null>(revision, 'typeHierarchy/supertypes', { item }).catch(() => null),
+    languageRequest<HierarchyItem[] | null>(revision, 'typeHierarchy/subtypes', { item }).catch(() => null),
+  ]);
+  if (!sameRevision(revision, languageRevision())) return;
+  const box = node('div', 'studio-picker');
+  const list = node('div', 'studio-picker-list');
+  let chosen: { uri: string; range: Range } | null = null;
+  const root = $('workspace-root').dataset.root || '';
+  const appendSection = (heading: string, entries: HierarchyItem[]) => {
+    const h = document.createElement('p'); h.className = 'muted'; h.textContent = heading; list.append(h);
+    if (!entries.length) { list.append(node('p', 'muted', m('None.'))); return; }
+    for (const entry of entries) {
+      const row = document.createElement('button');
+      row.type = 'button'; row.className = 'studio-picker-item';
+      const title = document.createElement('span'); title.textContent = entry.name;
+      const meta = document.createElement('span'); meta.className = 'studio-picker-meta';
+      const rel = workspaceFilePath(entry.uri, root) ?? entry.uri;
+      meta.textContent = `${rel}:${entry.selectionRange.start.line + 1}`;
+      row.append(title, meta);
+      row.addEventListener('click', () => { chosen = { uri: entry.uri, range: entry.selectionRange }; $<HTMLDialogElement>('dialog').close('go'); });
+      list.append(row);
+    }
+  };
+  appendSection(t(m('Supertypes / Protocols')), Array.isArray(supers?.result) ? supers.result : []);
+  appendSection(t(m('Subtypes / Implementors')), Array.isArray(subs?.result) ? subs.result : []);
+  box.append(list);
+  const res = await dialog(m('Type hierarchy: {name}', { name: item.name }), box, [{ value: 'cancel', label: m('Close') }]);
+  if (res === 'go' && chosen) await navigateDefinition(chosen);
+}
 async function renameSymbol() {
   if (!currentPath.endsWith('.vr')) return;
   const session = editSession(), { revision } = session;
@@ -2776,6 +2877,8 @@ async function restoreCheckpointDialog() {
   const box = node('div', 'studio-picker');
   const container = node('div', 'studio-picker-list');
   const picked: { value: CpSummary | null } = { value: null };
+  const preview = document.createElement('div');
+  preview.className = 'source-review';
   if (!list.length) {
     container.append(node('p', 'muted', m('No checkpoints retained yet.')));
   } else {
@@ -2787,21 +2890,64 @@ async function restoreCheckpointDialog() {
       const ts = new Date(cp.created_unix_ms).toLocaleTimeString();
       meta.textContent = `${cp.paths.join(', ')} · ${ts}`;
       row.append(title, meta);
-      row.addEventListener('click', () => { picked.value = cp; $<HTMLDialogElement>('dialog').close('restore'); });
+      row.addEventListener('click', () => {
+        picked.value = cp;
+        preview.replaceChildren(node('p', 'muted', m('Loading diff preview…')));
+        void api<{ files: Array<{ path: string; checkpoint_source: string | null; current_source: string | null; changed: boolean }> }>('checkpoint.diff', { id: cp.id })
+          .then(diff => {
+            if (picked.value?.id !== cp.id) return;
+            preview.replaceChildren();
+            const changedFiles = diff.files.filter(f => f.changed);
+            if (!changedFiles.length) {
+              preview.append(node('p', 'muted', m('Workspace already matches this checkpoint.')));
+              return;
+            }
+            for (const f of changedFiles.slice(0, 6)) {
+              const heading = document.createElement('strong');
+              heading.textContent = f.path;
+              const hunks = computeLineDiff(f.current_source ?? '', f.checkpoint_source ?? '');
+              preview.append(heading, renderUnifiedDiff(hunks, document));
+            }
+          })
+          .catch(() => { preview.replaceChildren(); });
+      });
       container.append(row);
     }
   }
-  box.append(container);
-  const res = await dialog(m('Restore checkpoint'), box, [{ value: 'cancel', label: m('Cancel') }]);
+  box.append(container, preview);
+  const res = await dialog(m('Restore checkpoint'), box, [
+    { value: 'cancel', label: m('Cancel') },
+    { value: 'restore', label: m('Restore selected'), primary: true },
+  ]);
   const chosen = picked.value;
   if (res !== 'restore' || !chosen) return;
   await api('checkpoint.restore', { id: chosen.id });
   invalidateSavedLint(chosen.paths);
   await refreshFiles();
-  if (chosen.paths.includes(currentPath)) {
-    const file = await api<SourceFile>('document.read', { path: currentPath });
-    loadDocument(file.path, file.source, file.hash);
+  // Studio Wave 3 fix: reload EVERY open tab snapshot touched by the checkpoint,
+  // not just `currentPath`, so background tabs never retain stale pre-restore buffers.
+  for (const restoredPath of chosen.paths) {
+    if (restoredPath === currentPath) {
+      try {
+        const file = await api<SourceFile>('document.read', { path: currentPath });
+        loadDocument(file.path, file.source, file.hash);
+      } catch {
+        closeTab(currentPath);
+      }
+    } else if (tabs.has(restoredPath)) {
+      try {
+        const file = await api<SourceFile>('document.read', { path: restoredPath });
+        const tab = tabs.get(restoredPath);
+        if (tab) {
+          tab.snapshot = null;
+          tabs.markSaved(file.path, file.source, file.hash);
+        }
+      } catch {
+        tabs.close(restoredPath);
+      }
+    }
   }
+  renderTabs();
   announce(m('Restored checkpoint: {label}', { label: chosen.label }));
 }
 // ── Studio S3: Interactive VBC Debugger ─────────────────────────────────────
@@ -2843,11 +2989,15 @@ function renderDebugPanel(snap: DebugSnapshot | null) {
   $<HTMLButtonElement>('dbg-in').disabled = !stopped;
   $<HTMLButtonElement>('dbg-out').disabled = !stopped;
   $<HTMLButtonElement>('dbg-stop').disabled = !active;
+  $<HTMLInputElement>('dbg-eval-input').disabled = !stopped;
+  $<HTMLButtonElement>('dbg-eval-run').disabled = !stopped;
   setText($('debug-status-badge'), !snap || snap.status === 'idle' ? m('Idle') : snap.status);
 
   if (!snap || snap.status === 'idle') {
     setText($('dbg-summary'), m('Click the editor gutter to set breakpoints, then press Start.'));
     $('dbg-cbgr-bar').hidden = true;
+    $('dbg-console').hidden = true;
+    $('dbg-eval-result').textContent = '';
     $('dbg-frames').replaceChildren(Object.assign(document.createElement('p'), { className: 'muted', textContent: t(m('No active stack frames.')) }));
     $('dbg-vars').replaceChildren(Object.assign(document.createElement('p'), { className: 'muted', textContent: t(m('No local variables or active registers in this frame.')) }));
     editor.setDebugLine(null);
@@ -2919,12 +3069,55 @@ function renderDebugPanel(snap: DebugSnapshot | null) {
       const valEl = document.createElement('code');
       valEl.textContent = variable.value;
       row.append(nameEl, typeEl, valEl);
+      if (variable.cbgr) {
+        const pill = document.createElement('span');
+        const cls = ['dbg-cbgr-pill'];
+        if (variable.cbgr.valid === false) cls.push('invalid');
+        if (variable.cbgr.tier === 2) cls.push('tier2');
+        pill.className = cls.join(' ');
+        const parts = [`T${variable.cbgr.tier}`, variable.cbgr.kind];
+        if (variable.cbgr.generation != null) parts.push(`gen=${variable.cbgr.generation}`);
+        if (variable.cbgr.epoch != null) parts.push(`ep=${variable.cbgr.epoch}`);
+        if (variable.cbgr.capabilities) parts.push(variable.cbgr.capabilities);
+        if (variable.cbgr.valid === false) parts.push('INVALID');
+        pill.textContent = parts.join(' · ');
+        row.append(pill);
+      }
       varsEl.append(row);
     }
   }
 
+  const consoleEl = $('dbg-console');
+  const outParts = [
+    snap.stdout ? snap.stdout : '',
+    snap.stderr ? `[stderr]\n${snap.stderr}` : '',
+  ].filter(Boolean);
+  if (outParts.length) {
+    consoleEl.hidden = false;
+    consoleEl.textContent = outParts.join('\n');
+  } else {
+    consoleEl.hidden = true;
+    consoleEl.textContent = '';
+  }
+
   if (snap.status === 'stopped' && snap.path === currentPath) editor.setDebugLine(snap.line);
   else editor.setDebugLine(null);
+}
+async function evaluateDebugExpression() {
+  if (!isConnected() || debugSnapshot?.status !== 'stopped') return;
+  const expr = $<HTMLInputElement>('dbg-eval-input').value.trim();
+  if (!expr) return;
+  const out = $('dbg-eval-result');
+  try {
+    const res = await api<{ expression: string; value: string; ty: string; cbgr?: { tier: number; kind: string; generation?: number; valid?: boolean } | null }>('debug.evaluate', {
+      expression: expr,
+      frame_id: debugSelectedFrame,
+    });
+    const cbgrSuffix = res.cbgr ? ` [T${res.cbgr.tier} ${res.cbgr.kind}${res.cbgr.valid === false ? ' INVALID' : ''}]` : '';
+    out.textContent = `${res.value} : ${res.ty}${cbgrSuffix}`;
+  } catch (error) {
+    out.textContent = errorText(error);
+  }
 }
 
 async function startDebugger() {
@@ -2963,6 +3156,10 @@ bind('dbg-next', () => void stepDebugger('next').catch(fail));
 bind('dbg-in', () => void stepDebugger('step_in').catch(fail));
 bind('dbg-out', () => void stepDebugger('step_out').catch(fail));
 bind('dbg-stop', () => void stopDebugger().catch(fail));
+bind('dbg-eval-run', () => void evaluateDebugExpression().catch(fail));
+$('dbg-eval-input').addEventListener('keydown', event => {
+  if (event.key === 'Enter') { event.preventDefault(); void evaluateDebugExpression().catch(fail); }
+});
 
 // ── Studio S4: Live Proof Infoview & CBGR Reference Heatmap ─────────────────
 let latestCbgrReport: CbgrHeatmapReport | null = null;
@@ -3374,6 +3571,22 @@ const commandRegistry = new CommandRegistry([
   command('editor.nextDiagnostic', m('Next diagnostic'), 'F8', editorAction(() => navigateEditor(editor.actions.nextDiagnostic)), ['editor'], editor.hasDiagnostics),
   command('editor.previousDiagnostic', m('Previous diagnostic'), 'Shift+F8', editorAction(() => navigateEditor(editor.actions.previousDiagnostic)), ['editor'], editor.hasDiagnostics),
   command('editor.definition', m('Go to definition'), 'F12', editorAction(editor.definition), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.typeDefinition', m('Go to type definition'), '', editorAction(editor.typeDefinition), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.implementation', m('Go to implementation'), 'Alt+F12', editorAction(editor.implementation), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.callHierarchy', m('Show call hierarchy'), 'Alt+Shift+H', editorAction(showCallHierarchy), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.typeHierarchy', m('Show type hierarchy'), '', editorAction(showTypeHierarchy), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.fontIncrease', m('Editor: Increase font size'), '', () => {
+    const next = editor.setTypography({ fontSize: editor.typography().fontSize + 1 });
+    announce(m('Editor font size: {size}px', { size: next.fontSize }));
+  }),
+  command('editor.fontDecrease', m('Editor: Decrease font size'), '', () => {
+    const next = editor.setTypography({ fontSize: editor.typography().fontSize - 1 });
+    announce(m('Editor font size: {size}px', { size: next.fontSize }));
+  }),
+  command('editor.toggleLigatures', m('Editor: Toggle font ligatures'), '', () => {
+    const next = editor.setTypography({ ligatures: !editor.typography().ligatures });
+    announce(next.ligatures ? m('Editor font ligatures enabled') : m('Editor font ligatures disabled'));
+  }),
   command('editor.hover', m('Show type and documentation'), 'Mod+Shift+Space', editorAction(editor.actions.hover), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.format', m('Format document'), 'Alt+Shift+F', editorAction(editor.format), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.find', m('Find in source'), 'Mod+F', editorAction(editor.actions.find), ['editor']),
@@ -3523,16 +3736,14 @@ async function connectWorkspace() {
 }
 $('session-form').addEventListener('submit', event => { event.preventDefault(); void connectWorkspace(); });
 if (initialToken) { input('session-token').value = initialToken; void connectWorkspace(); }
-// Real-time SSE (`GET /events`) drives file/operation/agent updates with <10ms push.
-// Only poll external agent stdio turns while a turn is actively running, or fallback if SSE drops.
+// Real-time SSE (`GET /events`) pushes file, operation, agent (Codex + ACP), and debug updates in <10ms.
+// Poll only as a fallback if the SSE stream drops.
 window.setInterval(() => {
-  if (!isConnected()) return;
-  if (selected.turn !== null || !sseLive) {
-    pollEvents().catch(error => {
-      if (sessionFailure(error)) return;
-      const text = errorText(error); if (text !== lastPollError) { lastPollError = text; notice(m('Agent event stream: {error}', { error: text })); }
-    });
-  }
+  if (!isConnected() || sseLive) return;
+  pollEvents().catch(error => {
+    if (sessionFailure(error)) return;
+    const text = errorText(error); if (text !== lastPollError) { lastPollError = text; notice(m('Agent event stream: {error}', { error: text })); }
+  });
 }, 900);
 window.setInterval(() => {
   if (!isConnected() || sseLive) return;

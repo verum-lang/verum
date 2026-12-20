@@ -8,6 +8,10 @@
 //! - `ARH-006`: silent contract weakening (`requires`/`ensures` removed or weakened, or theorem deleted/altered).
 //! - `ARH-007`: verification strategy downgrade (e.g., `@verify(formal)` -> `@verify(runtime)` or removed).
 //! - `ARH-008`: unproved `axiom` injection or axiom statement alteration.
+//! - `ARH-009`: `@test` deletion or test assertion stripping.
+//! - `CBGR-REG-001`: newly introduced `&unsafe` reference, `unsafe fn`, or `unsafe { ... }` block.
+//! - `CBGR-REG-002`: Tier-1 `&checked` reference downgraded to Tier-0 `&`.
+//! - `CAP-ESC-001`: newly escalated capability in a function's `using [...]` clause.
 //! - `ATS-V-AP-043`: bare `Bool` witness-theater record fields (`proof: Bool`, `verified: Bool`, etc.).
 //!
 //! Solver-agnostic by construction: never mentions third-party SMT backend names.
@@ -16,11 +20,12 @@ use serde::Serialize;
 use verum_ast::{
     FileId, Item, ItemKind, Module,
     attr::Attribute,
-    decl::{FunctionDecl, ImplDecl, ImplItemKind, ImplKind, TheoremDecl, TypeDeclBody},
-    expr::ExprKind,
+    decl::{FunctionBody, FunctionDecl, FunctionParamKind, ImplDecl, ImplItemKind, ImplKind, TheoremDecl, TypeDeclBody},
+    expr::{Block, Expr, ExprKind},
+    stmt::StmtKind,
     ty::{PathSegment, Type, TypeKind},
 };
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Set, Text};
 use verum_fast_parser::VerumParser;
 use verum_verification::contract_honesty::{
     check_ast_contract_honesty, check_axiom_honesty, check_theorem_honesty,
@@ -157,7 +162,7 @@ pub(crate) fn verify_parsed_module(module: &Module) -> ProposalVerdict {
             f.severity == GateSeverity::Block
                 && matches!(
                     f.code.as_str(),
-                    "ARH-005" | "ARH-005a" | "ARH-005b" | "ARH-005c" | "ARH-005d" | "ARH-006" | "ARH-007" | "ARH-008"
+                    "ARH-005" | "ARH-005a" | "ARH-005b" | "ARH-005c" | "ARH-005d" | "ARH-006" | "ARH-007" | "ARH-008" | "ARH-009"
                 )
         });
 
@@ -182,6 +187,13 @@ struct FnContractProfile {
     ensures_count: usize,
     verify_rank: u8,
     ensures_clauses: List<Text>,
+    is_unsafe: bool,
+    unsafe_ref_count: usize,
+    checked_ref_count: usize,
+    tier0_ref_count: usize,
+    contexts: Set<Text>,
+    is_test: bool,
+    assert_count: usize,
 }
 
 #[derive(Default)]
@@ -327,6 +339,92 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
                         detail: "Lowering or removing `@verify(...)` weakens compile-time assurance.".into(),
                     });
                 }
+                // CBGR-REG-001: newly introduced unsafe fn, &unsafe ref, or unsafe block.
+                if (!b_fn.is_unsafe && a_fn.is_unsafe)
+                    || a_fn.unsafe_ref_count > b_fn.unsafe_ref_count
+                {
+                    findings.push(GateFinding {
+                        code: "CBGR-REG-001".into(),
+                        severity: GateSeverity::Block,
+                        symbol: name.clone(),
+                        message: format!("Safety regression on `{name}`: new `unsafe` surface introduced").into(),
+                        detail: "Introducing `unsafe fn`, `&unsafe`, or `unsafe { ... }` requires explicit safety review.".into(),
+                    });
+                }
+                // CBGR-REG-002: Tier-1 `&checked` downgraded to Tier-0 `&`.
+                if a_fn.checked_ref_count < b_fn.checked_ref_count
+                    && a_fn.tier0_ref_count > b_fn.tier0_ref_count
+                {
+                    findings.push(GateFinding {
+                        code: "CBGR-REG-002".into(),
+                        severity: GateSeverity::Warn,
+                        symbol: name.clone(),
+                        message: format!(
+                            "CBGR tier downgrade on `{name}`: `&checked` refs dropped from {} to {}",
+                            b_fn.checked_ref_count, a_fn.checked_ref_count
+                        )
+                        .into(),
+                        detail: "Downgrading Tier-1 `&checked` references to Tier-0 `&` adds runtime check overhead.".into(),
+                    });
+                }
+                // CAP-ESC-001: newly escalated positive capability in `using [...]`.
+                let mut escalated: Vec<String> = a_fn
+                    .contexts
+                    .iter()
+                    .filter(|ctx| !b_fn.contexts.contains(*ctx))
+                    .map(|ctx| ctx.to_string())
+                    .collect();
+                escalated.sort();
+                if !escalated.is_empty() {
+                    findings.push(GateFinding {
+                        code: "CAP-ESC-001".into(),
+                        severity: GateSeverity::Block,
+                        symbol: name.clone(),
+                        message: format!(
+                            "Capability escalation on `{name}`: added `using [{}]`",
+                            escalated.join(", ")
+                        )
+                        .into(),
+                        detail: "Expanding a function's `using [...]` capability set increases its ambient authority.".into(),
+                    });
+                }
+                // ARH-009: test attribute removed or assertions stripped from an existing `@test`.
+                if b_fn.is_test && (!a_fn.is_test || a_fn.assert_count < b_fn.assert_count) {
+                    findings.push(GateFinding {
+                        code: "ARH-009".into(),
+                        severity: GateSeverity::Block,
+                        symbol: name.clone(),
+                        message: format!(
+                            "Test weakening on `{name}`: `@test` removed or assertions dropped ({} → {})",
+                            b_fn.assert_count, a_fn.assert_count
+                        )
+                        .into(),
+                        detail: "Stripping `@test` or removing assertions conceals regressions instead of fixing them.".into(),
+                    });
+                }
+            } else if b_fn.is_test {
+                // ARH-009: existing `@test` function deleted outright.
+                findings.push(GateFinding {
+                    code: "ARH-009".into(),
+                    severity: GateSeverity::Block,
+                    symbol: name.clone(),
+                    message: format!("Existing `@test` function `{name}` was deleted").into(),
+                    detail: "Deleting tests hides failing behavior instead of resolving the defect.".into(),
+                });
+            }
+        }
+        // CBGR-REG-001 also flags newly added functions introducing `unsafe` when editing an existing file.
+        for (name, a_fn) in &after_profile.fn_contracts {
+            if !bp.fn_contracts.contains_key(name)
+                && (a_fn.is_unsafe || a_fn.unsafe_ref_count > 0)
+            {
+                findings.push(GateFinding {
+                    code: "CBGR-REG-001".into(),
+                    severity: GateSeverity::Block,
+                    symbol: name.clone(),
+                    message: format!("New function `{name}` introduces `unsafe` surface").into(),
+                    detail: "Prefer safe Tier-0 (`&T`) or Tier-1 (`&checked T`) references unless manually justified.".into(),
+                });
             }
         }
 
@@ -465,7 +563,7 @@ pub fn verify_proposal(before: Option<&str>, after: &str) -> ProposalVerdict {
             f.severity == GateSeverity::Block
                 && matches!(
                     f.code.as_str(),
-                    "ARH-005" | "ARH-005a" | "ARH-005b" | "ARH-005c" | "ARH-005d" | "ARH-006" | "ARH-007" | "ARH-008"
+                    "ARH-005" | "ARH-005a" | "ARH-005b" | "ARH-005c" | "ARH-005d" | "ARH-006" | "ARH-007" | "ARH-008" | "ARH-009"
                 )
         });
 
@@ -598,20 +696,9 @@ fn collect_item_profile(
             } else {
                 format!("{prefix}.{}", func.name.as_str()).into()
             };
-            let rank = verify_rank(&item.attributes).max(verify_rank(&func.attributes));
-            let ensures_clauses = func
-                .ensures
-                .iter()
-                .map(|expr| normalize_snippet(source, expr.span))
-                .collect();
             profile.fn_contracts.insert(
                 key,
-                FnContractProfile {
-                    requires_count: req,
-                    ensures_count: ens,
-                    verify_rank: rank,
-                    ensures_clauses,
-                },
+                build_fn_profile(func, &item.attributes, source),
             );
         }
         ItemKind::Impl(imp) => {
@@ -628,13 +715,22 @@ fn collect_item_profile(
                     let ens = func.ensures.len();
                     profile.contracts += req + ens;
                     let key: Text = format!("{owner}.{}", func.name.as_str()).into();
-                    let rank = verify_rank(&member.attributes).max(verify_rank(&func.attributes));
+                    let parsed = build_fn_profile(func, &member.attributes, source);
                     let entry = profile.fn_contracts.entry(key).or_default();
-                    entry.requires_count += req;
-                    entry.ensures_count += ens;
-                    entry.verify_rank = entry.verify_rank.max(rank);
-                    for expr in &func.ensures {
-                        entry.ensures_clauses.push(normalize_snippet(source, expr.span));
+                    entry.requires_count += parsed.requires_count;
+                    entry.ensures_count += parsed.ensures_count;
+                    entry.verify_rank = entry.verify_rank.max(parsed.verify_rank);
+                    entry.is_unsafe |= parsed.is_unsafe;
+                    entry.unsafe_ref_count += parsed.unsafe_ref_count;
+                    entry.checked_ref_count += parsed.checked_ref_count;
+                    entry.tier0_ref_count += parsed.tier0_ref_count;
+                    entry.is_test |= parsed.is_test;
+                    entry.assert_count += parsed.assert_count;
+                    for c in parsed.contexts {
+                        entry.contexts.insert(c);
+                    }
+                    for clause in parsed.ensures_clauses {
+                        entry.ensures_clauses.push(clause);
                     }
                 }
             }
@@ -708,6 +804,241 @@ fn collect_item_profile(
                 for child in items {
                     collect_item_profile(child, &child_prefix, source, profile);
                 }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_fn_profile(
+    func: &FunctionDecl,
+    outer_attrs: &[Attribute],
+    source: Option<&str>,
+) -> FnContractProfile {
+    let rank = verify_rank(outer_attrs).max(verify_rank(&func.attributes));
+    let ensures_clauses = func
+        .ensures
+        .iter()
+        .map(|expr| normalize_snippet(source, expr.span))
+        .collect();
+    let mut unsafe_ref_count = 0usize;
+    let mut checked_ref_count = 0usize;
+    let mut tier0_ref_count = 0usize;
+    for param in &func.params {
+        match &param.kind {
+            FunctionParamKind::Regular { ty, .. } => {
+                count_ref_tiers(
+                    ty,
+                    &mut tier0_ref_count,
+                    &mut checked_ref_count,
+                    &mut unsafe_ref_count,
+                );
+            }
+            FunctionParamKind::SelfRef | FunctionParamKind::SelfRefMut => tier0_ref_count += 1,
+            FunctionParamKind::SelfRefChecked | FunctionParamKind::SelfRefCheckedMut => {
+                checked_ref_count += 1;
+            }
+            FunctionParamKind::SelfRefUnsafe | FunctionParamKind::SelfRefUnsafeMut => {
+                unsafe_ref_count += 1;
+            }
+            _ => {}
+        }
+    }
+    if let verum_common::Maybe::Some(ret) = &func.return_type {
+        count_ref_tiers(
+            ret,
+            &mut tier0_ref_count,
+            &mut checked_ref_count,
+            &mut unsafe_ref_count,
+        );
+    }
+    let mut contexts = Set::<Text>::new();
+    for ctx in &func.contexts {
+        if !ctx.is_negative {
+            let name = ctx
+                .path
+                .segments
+                .iter()
+                .filter_map(|seg| match seg {
+                    PathSegment::Name(id) => Some(id.name.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(".");
+            if !name.is_empty() {
+                contexts.insert(Text::from(name));
+            }
+        }
+    }
+    let is_test = outer_attrs.iter().any(|a| a.name.as_str() == "test")
+        || func.attributes.iter().any(|a| a.name.as_str() == "test");
+    let mut assert_count = 0usize;
+    if let verum_common::Maybe::Some(body) = &func.body {
+        match body {
+            FunctionBody::Block(block) => {
+                scan_block_metrics(block, &mut unsafe_ref_count, &mut assert_count, 0);
+            }
+            FunctionBody::Expr(expr) => {
+                scan_expr_metrics(expr, &mut unsafe_ref_count, &mut assert_count, 0);
+            }
+        }
+    }
+    FnContractProfile {
+        requires_count: func.requires.len(),
+        ensures_count: func.ensures.len(),
+        verify_rank: rank,
+        ensures_clauses,
+        is_unsafe: func.is_unsafe,
+        unsafe_ref_count,
+        checked_ref_count,
+        tier0_ref_count,
+        contexts,
+        is_test,
+        assert_count,
+    }
+}
+
+fn count_ref_tiers(
+    ty: &Type,
+    tier0: &mut usize,
+    checked: &mut usize,
+    unsafe_refs: &mut usize,
+) {
+    match &ty.kind {
+        TypeKind::Reference { inner, .. } => {
+            *tier0 += 1;
+            count_ref_tiers(inner, tier0, checked, unsafe_refs);
+        }
+        TypeKind::CheckedReference { inner, .. } => {
+            *checked += 1;
+            count_ref_tiers(inner, tier0, checked, unsafe_refs);
+        }
+        TypeKind::UnsafeReference { inner, .. } => {
+            *unsafe_refs += 1;
+            count_ref_tiers(inner, tier0, checked, unsafe_refs);
+        }
+        TypeKind::Generic { base, args } => {
+            count_ref_tiers(base, tier0, checked, unsafe_refs);
+            for arg in args {
+                if let verum_ast::ty::GenericArg::Type(t) = arg {
+                    count_ref_tiers(t, tier0, checked, unsafe_refs);
+                }
+            }
+        }
+        TypeKind::Tuple(elems) => {
+            for e in elems {
+                count_ref_tiers(e, tier0, checked, unsafe_refs);
+            }
+        }
+        TypeKind::Slice(inner) | TypeKind::Array { element: inner, .. } => {
+            count_ref_tiers(inner, tier0, checked, unsafe_refs);
+        }
+        TypeKind::Refined { base, .. } => count_ref_tiers(base, tier0, checked, unsafe_refs),
+        _ => {}
+    }
+}
+
+fn scan_block_metrics(
+    block: &Block,
+    unsafe_count: &mut usize,
+    assert_count: &mut usize,
+    depth: usize,
+) {
+    if depth > 48 {
+        return;
+    }
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Expr { expr, .. } => {
+                scan_expr_metrics(expr, unsafe_count, assert_count, depth + 1);
+            }
+            StmtKind::Let { value, .. } => {
+                if let verum_common::Maybe::Some(expr) = value {
+                    scan_expr_metrics(expr, unsafe_count, assert_count, depth + 1);
+                }
+            }
+            StmtKind::LetElse { value, else_block, .. } => {
+                scan_expr_metrics(value, unsafe_count, assert_count, depth + 1);
+                scan_block_metrics(else_block, unsafe_count, assert_count, depth + 1);
+            }
+            StmtKind::Defer(expr) | StmtKind::Errdefer(expr) => {
+                scan_expr_metrics(expr, unsafe_count, assert_count, depth + 1);
+            }
+            _ => {}
+        }
+    }
+    if let verum_common::Maybe::Some(tail) = &block.expr {
+        scan_expr_metrics(tail, unsafe_count, assert_count, depth + 1);
+    }
+}
+
+fn scan_expr_metrics(
+    expr: &Expr,
+    unsafe_count: &mut usize,
+    assert_count: &mut usize,
+    depth: usize,
+) {
+    if depth > 48 {
+        return;
+    }
+    match &expr.kind {
+        ExprKind::Unsafe(block) => {
+            *unsafe_count += 1;
+            scan_block_metrics(block, unsafe_count, assert_count, depth + 1);
+        }
+        ExprKind::Call { func, args, .. } => {
+            if let ExprKind::Path(path) = &func.kind
+                && let Some(PathSegment::Name(ident)) = path.segments.last()
+                && matches!(
+                    ident.name.as_str(),
+                    "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq"
+                )
+            {
+                *assert_count += 1;
+            }
+            scan_expr_metrics(func, unsafe_count, assert_count, depth + 1);
+            for a in args {
+                scan_expr_metrics(a, unsafe_count, assert_count, depth + 1);
+            }
+        }
+        ExprKind::Block(b) => scan_block_metrics(b, unsafe_count, assert_count, depth + 1),
+        ExprKind::If { then_branch, else_branch, .. } => {
+            scan_block_metrics(then_branch, unsafe_count, assert_count, depth + 1);
+            if let verum_common::Maybe::Some(eb) = else_branch {
+                scan_expr_metrics(eb, unsafe_count, assert_count, depth + 1);
+            }
+        }
+        ExprKind::Match { expr: scrutinee, arms } => {
+            scan_expr_metrics(scrutinee, unsafe_count, assert_count, depth + 1);
+            for arm in arms {
+                scan_expr_metrics(&arm.body, unsafe_count, assert_count, depth + 1);
+            }
+        }
+        ExprKind::While { condition, body, .. } => {
+            scan_expr_metrics(condition, unsafe_count, assert_count, depth + 1);
+            scan_block_metrics(body, unsafe_count, assert_count, depth + 1);
+        }
+        ExprKind::For { iter, body, .. } => {
+            scan_expr_metrics(iter, unsafe_count, assert_count, depth + 1);
+            scan_block_metrics(body, unsafe_count, assert_count, depth + 1);
+        }
+        ExprKind::Loop { body, .. } => scan_block_metrics(body, unsafe_count, assert_count, depth + 1),
+        ExprKind::Closure { body, .. } => scan_expr_metrics(body, unsafe_count, assert_count, depth + 1),
+        ExprKind::Binary { left, right, .. } => {
+            scan_expr_metrics(left, unsafe_count, assert_count, depth + 1);
+            scan_expr_metrics(right, unsafe_count, assert_count, depth + 1);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Paren(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Try(inner) => scan_expr_metrics(inner, unsafe_count, assert_count, depth + 1),
+        ExprKind::Return(verum_common::Maybe::Some(inner)) => {
+            scan_expr_metrics(inner, unsafe_count, assert_count, depth + 1);
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            scan_expr_metrics(receiver, unsafe_count, assert_count, depth + 1);
+            for a in args {
+                scan_expr_metrics(a, unsafe_count, assert_count, depth + 1);
             }
         }
         _ => {}

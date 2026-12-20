@@ -233,7 +233,7 @@ impl RefinementError {
         if let Some(trace) = &self.trace
             && !trace.succeeded
         {
-            builder = builder.add_note("SMT verification trace:");
+            builder = builder.add_note("Verification trace:");
             for step in &trace.steps {
                 builder = builder.add_note(format!(
                     "  [{}] {}: {}",

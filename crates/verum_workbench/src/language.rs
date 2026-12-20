@@ -70,18 +70,57 @@ impl Drop for CancelOnDrop {
 
 #[derive(Clone)]
 pub struct Language {
-    requests: mpsc::Sender<Command>,
+    fast: mpsc::Sender<Command>,
+    slow: mpsc::Sender<Command>,
+    watched: mpsc::Sender<Vec<PathBuf>>,
 }
+
+fn is_fast_method(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/hover"
+            | "textDocument/definition"
+            | "textDocument/typeDefinition"
+            | "textDocument/implementation"
+            | "textDocument/completion"
+            | "textDocument/signatureHelp"
+            | "textDocument/semanticTokens/full"
+            | "textDocument/foldingRange"
+            | "textDocument/documentSymbol"
+            | "textDocument/references"
+            | "textDocument/codeAction"
+            | "textDocument/prepareCallHierarchy"
+            | "callHierarchy/incomingCalls"
+            | "callHierarchy/outgoingCalls"
+            | "textDocument/prepareTypeHierarchy"
+            | "typeHierarchy/supertypes"
+            | "typeHierarchy/subtypes"
+            | "workspace/symbol"
+    )
+}
+
 impl Language {
     pub fn start(root: PathBuf) -> Result<Self> {
-        Self::start_with_library(root, None, None)
+        Self::start_with_library_and_events(root, None, None, None)
     }
     pub fn start_with_library(
         root: PathBuf,
         library: Option<std::sync::Arc<verum_lsp::library_metadata::LibraryMetadata>>,
         formatter: Option<PathBuf>,
     ) -> Result<Self> {
-        let (requests, mut receiver) = mpsc::channel::<Command>(8);
+        Self::start_with_library_and_events(root, library, formatter, None)
+    }
+    pub fn start_with_library_and_events(
+        root: PathBuf,
+        library: Option<std::sync::Arc<verum_lsp::library_metadata::LibraryMetadata>>,
+        formatter: Option<PathBuf>,
+        events: Option<std::sync::Arc<crate::events::EventHub>>,
+    ) -> Result<Self> {
+        let (fast, mut fast_rx) = mpsc::channel::<Command>(32);
+        let (slow, mut slow_rx) = mpsc::channel::<Command>(8);
+        let (watched, mut watched_rx) = mpsc::channel::<Vec<PathBuf>>(32);
+        let watched_for_hub = watched.clone();
+        let root_for_hub = root.clone();
         std::thread::Builder::new()
             .name("studio-language".into())
             .spawn(move || {
@@ -92,12 +131,30 @@ impl Language {
                     return;
                 };
                 runtime.block_on(async move {
+                    if let Some(hub) = events {
+                        let mut rx = hub.subscribe();
+                        tokio::spawn(async move {
+                            while let Ok(seq_event) = rx.recv().await {
+                                if let crate::events::StudioEvent::FilesChanged { paths } =
+                                    seq_event.event
+                                {
+                                    let abs: Vec<PathBuf> = paths
+                                        .iter()
+                                        .map(|rel| root_for_hub.join(rel.as_str()))
+                                        .collect();
+                                    if !abs.is_empty() {
+                                        let _ = watched_for_hub.try_send(abs);
+                                    }
+                                }
+                            }
+                        });
+                    }
                     let mut session = Session::new(root, library, formatter).await;
-                    while let Some(command) = receiver.recv().await {
+                    let handle_cmd = async |session: &mut Result<Session>, command: Command| {
                         if command.reply.is_closed() || command.control.is_cancelled() {
-                            continue;
+                            return;
                         }
-                        let result = match &mut session {
+                        let result = match session {
                             Ok(session) => {
                                 session
                                     .service
@@ -112,10 +169,38 @@ impl Language {
                             }
                         };
                         let _ = command.reply.send(result);
+                    };
+                    loop {
+                        tokio::select! {
+                            biased;
+                            Some(paths) = watched_rx.recv() => {
+                                if let Ok(sess) = &mut session {
+                                    sess.notify_watched_files(&paths).await;
+                                }
+                            }
+                            Some(command) = fast_rx.recv() => {
+                                handle_cmd(&mut session, command).await;
+                            }
+                            Some(command) = slow_rx.recv() => {
+                                handle_cmd(&mut session, command).await;
+                            }
+                            else => break,
+                        }
                     }
                 });
             })?;
-        Ok(Self { requests })
+        Ok(Self {
+            fast,
+            slow,
+            watched,
+        })
+    }
+    /// Forward external filesystem changes to the embedded LSP server
+    /// (`workspace/didChangeWatchedFiles`) without blocking the caller.
+    pub fn notify_watched_files(&self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            let _ = self.watched.try_send(paths);
+        }
     }
     pub async fn request(
         &self,
@@ -178,21 +263,25 @@ impl Language {
             verum_lsp::AnalysisControl::with_deadline(std::time::Instant::now() + timeout);
         let _cancel_on_drop = CancelOnDrop(control.clone());
         let (reply, response) = oneshot::channel();
-        self.requests
-            .try_send(Command {
-                source_mode,
-                control,
-                path,
-                source,
-                method: method.into(),
-                argument,
-                reply,
-            })
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "Language service busy or unavailable; retry after the current analysis"
-                )
-            })?;
+        let lane = if is_fast_method(method) {
+            &self.fast
+        } else {
+            &self.slow
+        };
+        lane.try_send(Command {
+            source_mode,
+            control,
+            path,
+            source,
+            method: method.into(),
+            argument,
+            reply,
+        })
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Language service busy or unavailable; retry after the current analysis"
+            )
+        })?;
         tokio::time::timeout(timeout, response)
             .await
             .context("Language analysis timed out")?
@@ -262,6 +351,19 @@ impl Session {
     async fn open_document(&mut self, uri: &Url, source: &str, source_mode: SourceMode) -> Result<()> {
         self.rpc("textDocument/didOpen", json!({"textDocument":{"uri":uri,"languageId":source_mode.language_id(),"version":1,"text":source}}), false).await?;
         Ok(())
+    }
+
+    async fn notify_watched_files(&mut self, paths: &[PathBuf]) {
+        let changes: Vec<Value> = paths
+            .iter()
+            .filter_map(|p| Url::from_file_path(p).ok())
+            .map(|uri| json!({ "uri": uri, "type": 2 }))
+            .collect();
+        if !changes.is_empty() {
+            let _ = self
+                .rpc("workspace/didChangeWatchedFiles", json!({ "changes": changes }), false)
+                .await;
+        }
     }
 
     async fn evidence(&mut self, command: &Command, uri: &Url, hash: &Text, active: Option<(Text, i32, SourceMode)>) -> Result<Value> {

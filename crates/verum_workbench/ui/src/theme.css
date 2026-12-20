@@ -32,6 +32,11 @@
   --syntax-number: #984513;
   --syntax-type: #006179;
   --syntax-operator: #2b56a1;
+  --syntax-function: #0e5484;
+  --syntax-parameter: #5d3f8f;
+  --syntax-property: #1e6262;
+  --syntax-namespace: #3b5878;
+  --syntax-macro: #8c3d72;
   --spectrum: linear-gradient(100deg, #078d9f, #336fce 54%, #8251ca);
 }
 :root[data-theme=dark] {
@@ -67,5 +72,10 @@
   --syntax-number: #ffc18b;
   --syntax-type: #77d8e6;
   --syntax-operator: #95bfff;
+  --syntax-function: #82cfff;
+  --syntax-parameter: #d7baff;
+  --syntax-property: #8be0d4;
+  --syntax-namespace: #a7c5e8;
+  --syntax-macro: #f2a7d2;
   --spectrum: linear-gradient(100deg, #55d8df, #69a4ff 54%, #ad8bf8);
 }

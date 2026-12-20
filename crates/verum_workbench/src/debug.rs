@@ -74,12 +74,34 @@ pub struct StackFrameInfo {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct CbgrRefMeta {
+    pub tier: u8,
+    pub kind: &'static str,
+    pub generation: Option<u32>,
+    pub epoch: Option<u16>,
+    pub capabilities: Option<Text>,
+    pub valid: Option<bool>,
+    pub mutable: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct VariableInfo {
     pub name: Text,
     pub value: Text,
     pub ty: Text,
     pub is_parameter: bool,
     pub register: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cbgr: Option<CbgrRefMeta>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EvalResult {
+    pub expression: Text,
+    pub value: Text,
+    pub ty: Text,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cbgr: Option<CbgrRefMeta>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -107,6 +129,8 @@ pub struct DebugSnapshot {
     pub selected_frame: usize,
     pub cbgr: CbgrRuntimeCounters,
     pub breakpoints: List<BreakpointInfo>,
+    pub stdout: Text,
+    pub stderr: Text,
 }
 
 struct ResolvedBp {
@@ -152,6 +176,15 @@ enum DebugCommand {
         reply: oneshot::Sender<Result<DebugSnapshot>>,
     },
     Snapshot {
+        frame_id: usize,
+        reply: oneshot::Sender<DebugSnapshot>,
+    },
+    Evaluate {
+        expression: Text,
+        frame_id: usize,
+        reply: oneshot::Sender<Result<EvalResult>>,
+    },
+    Pause {
         frame_id: usize,
         reply: oneshot::Sender<DebugSnapshot>,
     },
@@ -210,6 +243,16 @@ impl DebugService {
                         DebugCommand::Snapshot { frame_id, reply } => {
                             let _ = reply.send(controller.snapshot(frame_id));
                         }
+                        DebugCommand::Evaluate {
+                            expression,
+                            frame_id,
+                            reply,
+                        } => {
+                            let _ = reply.send(controller.evaluate(expression.as_str(), frame_id));
+                        }
+                        DebugCommand::Pause { frame_id, reply } => {
+                            let _ = reply.send(controller.pause(frame_id));
+                        }
                         DebugCommand::Stop { reply } => {
                             let _ = reply.send(controller.stop());
                         }
@@ -267,6 +310,26 @@ impl DebugService {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DebugCommand::Snapshot { frame_id, reply })
+            .map_err(|_| anyhow::anyhow!("Debugger worker stopped"))?;
+        rx.await.context("Debugger worker dropped reply")
+    }
+
+    pub async fn evaluate(&self, expression: &str, frame_id: usize) -> Result<EvalResult> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DebugCommand::Evaluate {
+                expression: Text::from(expression),
+                frame_id,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("Debugger worker stopped"))?;
+        rx.await.context("Debugger worker dropped reply")?
+    }
+
+    pub async fn pause(&self, frame_id: usize) -> Result<DebugSnapshot> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DebugCommand::Pause { frame_id, reply })
             .map_err(|_| anyhow::anyhow!("Debugger worker stopped"))?;
         rx.await.context("Debugger worker dropped reply")
     }
@@ -365,6 +428,7 @@ impl DebugController {
             ..InterpreterConfig::default()
         };
         let mut state = InterpreterState::with_config(module.clone(), interp_cfg);
+        state.capture_output = true;
         let reg_base = state.registers.push_frame(reg_count);
         state
             .call_stack
@@ -525,6 +589,109 @@ impl DebugController {
         self.snapshot(0)
     }
 
+    pub fn pause(&mut self, frame_id: usize) -> DebugSnapshot {
+        if let Some(session) = &mut self.session
+            && session.status == "stopped"
+        {
+            session.stop_reason = Some("pause");
+        }
+        self.snapshot(frame_id)
+    }
+
+    /// Inspect a local variable, register (`r0`), dereferenced CBGR register-ref (`*x`),
+    /// or indexed tuple/object field (`x.0`) in the selected stack frame.
+    pub fn evaluate(&self, expression: &str, frame_id: usize) -> Result<EvalResult> {
+        let expr = expression.trim();
+        if expr.is_empty() {
+            bail!("Expression cannot be empty");
+        }
+        let session = self
+            .session
+            .as_ref()
+            .context("No active debug session; start debugging first")?;
+        let frame = session
+            .state
+            .call_stack
+            .iter_rev()
+            .nth(frame_id)
+            .or_else(|| session.state.call_stack.current())
+            .context("No active stack frame")?;
+        let desc = session
+            .module
+            .get_function(frame.function)
+            .context("Active function descriptor missing")?;
+
+        let (deref, base_expr) = match expr.strip_prefix('*') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, expr),
+        };
+        let (root_name, field_idx) = match base_expr.split_once('.') {
+            Some((lhs, rhs)) => {
+                let idx = rhs
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("Unsupported field selector `{rhs}` (use numeric index)"))?;
+                (lhs.trim(), Some(idx))
+            }
+            None => (base_expr, None),
+        };
+
+        let reg_index = if let Some(rest) = root_name.strip_prefix('r')
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            let r = rest.parse::<u16>().context("Invalid register number")?;
+            if r >= desc.register_count {
+                bail!("Register r{r} out of range for frame (count={})", desc.register_count);
+            }
+            r
+        } else {
+            desc.debug_variables
+                .iter()
+                .find(|v| session.module.get_string(v.name) == Some(root_name))
+                .map(|v| v.register)
+                .with_context(|| format!("Unknown local or register `{root_name}` in current frame"))?
+        };
+
+        let mut value = session
+            .state
+            .registers
+            .get_absolute(frame.reg_base + u32::from(reg_index));
+        if deref {
+            if value.is_cbgr_regref() {
+                let abs = value.cbgr_regref_abs();
+                value = session.state.registers.get_absolute(abs);
+            } else {
+                bail!("Value `{root_name}` is not a dereferenceable register reference");
+            }
+        }
+        if let Some(idx) = field_idx {
+            if value.is_regular_ptr() && !value.is_nil() {
+                let ptr = value.as_ptr::<u8>();
+                if let Some(obj) = session.state.heap.get_object(ptr) {
+                    let word_count = (obj.size() as usize) / std::mem::size_of::<Value>();
+                    if idx >= word_count {
+                        bail!("Field index {idx} out of range (size={} words)", word_count);
+                    }
+                    // SAFETY: `get_object` verified `ptr` belongs to a live VBC heap allocation
+                    // of at least `obj.size()` bytes, and `idx < word_count`.
+                    value = unsafe { *obj.data_ptr().cast::<Value>().add(idx) };
+                } else {
+                    bail!("Pointer `{root_name}` is not a tracked heap object");
+                }
+            } else {
+                bail!("Cannot index field .{idx} on non-object value `{root_name}`");
+            }
+        }
+        let cbgr = inspect_cbgr_meta(&session.state, value);
+        Ok(EvalResult {
+            expression: Text::from(expr),
+            value: format_value_with_state(&session.state, value),
+            ty: infer_value_type(value),
+            cbgr,
+        })
+    }
+
     pub fn snapshot(&self, frame_id: usize) -> DebugSnapshot {
         let Some(session) = &self.session else {
             return DebugSnapshot {
@@ -542,6 +709,8 @@ impl DebugController {
                 selected_frame: 0,
                 cbgr: CbgrRuntimeCounters::default(),
                 breakpoints: List::new(),
+                stdout: Text::new(),
+                stderr: Text::new(),
             };
         };
 
@@ -615,6 +784,8 @@ impl DebugController {
                 cbgr_violations: stats.cbgr_violations,
             },
             breakpoints: export_breakpoints(&session.breakpoints),
+            stdout: Text::from(session.state.stdout_buffer.as_str()),
+            stderr: Text::from(session.state.stderr_buffer.as_str()),
         }
     }
 }
@@ -873,10 +1044,11 @@ fn collect_frame_variables(
             let value = state.registers.get_absolute(abs);
             vars.push(VariableInfo {
                 name: Text::from(name),
-                value: format_value(value),
+                value: format_value_with_state(state, value),
                 ty: infer_value_type(value),
                 is_parameter: info.is_parameter,
                 register: info.register,
+                cbgr: inspect_cbgr_meta(state, value),
             });
         }
         return vars;
@@ -891,13 +1063,106 @@ fn collect_frame_variables(
         }
         vars.push(VariableInfo {
             name: Text::from(format!("r{reg}")),
-            value: format_value(value),
+            value: format_value_with_state(state, value),
             ty: infer_value_type(value),
             is_parameter: reg < desc.params.len(),
             register: reg as u16,
+            cbgr: inspect_cbgr_meta(state, value),
         });
     }
     vars
+}
+
+fn format_caps(bits: u16) -> Text {
+    use verum_vbc::value::Capabilities;
+    let mut parts = Vec::new();
+    if bits & Capabilities::READ != 0 {
+        parts.push("R");
+    }
+    if bits & Capabilities::WRITE != 0 {
+        parts.push("W");
+    }
+    if bits & Capabilities::EXCLUSIVE != 0 {
+        parts.push("EXCL");
+    }
+    if parts.is_empty() {
+        Text::from(format!("0x{bits:x}"))
+    } else {
+        Text::from(parts.join("|"))
+    }
+}
+
+fn inspect_cbgr_meta(state: &InterpreterState, value: Value) -> Option<CbgrRefMeta> {
+    use verum_vbc::value::Capabilities;
+    if value.is_cbgr_regref() {
+        let abs = value.cbgr_regref_abs();
+        let generation = value.cbgr_regref_generation();
+        let is_mut = value.cbgr_regref_is_mut();
+        let valid = (abs as usize) < state.registers.top()
+            && state.registers.get_generation(abs) == generation;
+        return Some(CbgrRefMeta {
+            tier: 0,
+            kind: "RegRef",
+            generation: Some(generation),
+            epoch: None,
+            capabilities: Some(Text::from(if is_mut { "R|W" } else { "R" })),
+            valid: Some(valid),
+            mutable: Some(is_mut),
+        });
+    }
+    if let Some(fat) = value.try_as_fat_ref() {
+        let caps = fat.thin.capabilities().0;
+        let valid = !fat.thin.is_null();
+        return Some(CbgrRefMeta {
+            tier: 0,
+            kind: "FatRef",
+            generation: Some(fat.thin.generation),
+            epoch: Some(fat.thin.epoch()),
+            capabilities: Some(format_caps(caps)),
+            valid: Some(valid),
+            mutable: Some(caps & Capabilities::WRITE != 0),
+        });
+    }
+    if let Some(thin) = value.try_as_thin_ref() {
+        let caps = thin.capabilities().0;
+        let valid = !thin.is_null();
+        return Some(CbgrRefMeta {
+            tier: 0,
+            kind: "ThinRef",
+            generation: Some(thin.generation),
+            epoch: Some(thin.epoch()),
+            capabilities: Some(format_caps(caps)),
+            valid: Some(valid),
+            mutable: Some(caps & Capabilities::WRITE != 0),
+        });
+    }
+    None
+}
+
+fn format_value_with_state(state: &InterpreterState, value: Value) -> Text {
+    if value.is_cbgr_regref() {
+        let abs = value.cbgr_regref_abs();
+        let target = if (abs as usize) < state.registers.top() {
+            format!(" → {}", format_value(state.registers.get_absolute(abs)))
+        } else {
+            String::new()
+        };
+        let sigil = if value.cbgr_regref_is_mut() { "&mut" } else { "&" };
+        return Text::from(format!(
+            "{sigil}r{abs} (gen={}){target}",
+            value.cbgr_regref_generation()
+        ));
+    }
+    if value.is_regular_ptr() && !value.is_nil() {
+        let ptr = value.as_ptr::<u8>();
+        if let Some(obj) = state.heap.get_object(ptr) {
+            return Text::from(format!(
+                "obj(type#{}, {}B @ 0x{:x})",
+                obj.type_id().0, obj.size(), ptr as usize
+            ));
+        }
+    }
+    format_value(value)
 }
 
 fn format_value(value: Value) -> Text {
@@ -909,11 +1174,33 @@ fn format_value(value: Value) -> Text {
         Text::from(if value.as_bool() { "true" } else { "false" })
     } else if value.is_nil() {
         Text::from("None")
+    } else if value.is_cbgr_regref() {
+        let sigil = if value.cbgr_regref_is_mut() { "&mut" } else { "&" };
+        Text::from(format!(
+            "{sigil}r{} (gen={})",
+            value.cbgr_regref_abs(),
+            value.cbgr_regref_generation()
+        ))
     } else if value.is_unit() {
         Text::from("()")
     } else if value.is_small_string() {
         let ss = value.as_small_string();
         Text::from(format!("\"{}\"", ss.as_str()))
+    } else if let Some(fat) = value.try_as_fat_ref() {
+        Text::from(format!(
+            "&FatRef(0x{:x}, meta={}, gen={}, ep={})",
+            fat.thin.ptr as usize,
+            fat.metadata,
+            fat.thin.generation,
+            fat.thin.epoch()
+        ))
+    } else if let Some(thin) = value.try_as_thin_ref() {
+        Text::from(format!(
+            "&ThinRef(0x{:x}, gen={}, ep={})",
+            thin.ptr as usize,
+            thin.generation,
+            thin.epoch()
+        ))
     } else if value.is_ptr() {
         Text::from(format!("ptr(0x{:x})", value.as_ptr::<u8>() as usize))
     } else {
@@ -930,10 +1217,16 @@ fn infer_value_type(value: Value) -> Text {
         Text::from("Bool")
     } else if value.is_nil() {
         Text::from("Maybe")
+    } else if value.is_cbgr_regref() {
+        Text::from(if value.cbgr_regref_is_mut() { "&mut RegRef" } else { "&RegRef" })
     } else if value.is_unit() {
         Text::from("()")
     } else if value.is_small_string() {
         Text::from("Text")
+    } else if value.is_fat_ref() {
+        Text::from("FatRef")
+    } else if value.is_thin_ref() {
+        Text::from("ThinRef")
     } else if value.is_ptr() {
         Text::from("Ref")
     } else {

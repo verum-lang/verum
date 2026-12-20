@@ -381,7 +381,7 @@ impl RepairEngine for DefaultRepairEngine {
                 ),
                 RepairSuggestion::simple(
                     "apply auto;".to_string(),
-                    "fall back to the auto tactic — portfolio SMT search may discharge the goal automatically",
+                    "fall back to the auto tactic — automated proof search may discharge the goal automatically",
                     RepairApplicability::MaybeIncorrect,
                     0.35,
                 ),

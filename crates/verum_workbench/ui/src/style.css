@@ -2292,6 +2292,65 @@ a {
   padding: 4px 0;
   border-top: 1px solid var(--subtle-border);
 }
+/* Studio Wave 3: Semantic tokens, active signature parameter, CBGR debugger pills & console */
+.cm-sem-function, .cm-sem-method { color: var(--syntax-function); }
+.cm-sem-type, .cm-sem-struct, .cm-sem-class, .cm-sem-enum, .cm-sem-interface, .cm-sem-typeParameter { color: var(--syntax-type); }
+.cm-sem-parameter { color: var(--syntax-parameter); }
+.cm-sem-property, .cm-sem-enumMember { color: var(--syntax-property); }
+.cm-sem-namespace { color: var(--syntax-namespace); }
+.cm-sem-macro, .cm-sem-decorator { color: var(--syntax-macro); }
+.cm-sem-mod-checked { text-decoration: underline dotted var(--success); text-underline-offset: 2px; }
+.cm-sem-mod-unsafe { text-decoration: underline wavy var(--warning); text-underline-offset: 2px; }
+.cm-sem-mod-deprecated { text-decoration: line-through; opacity: 0.72; }
+.cm-sem-mod-async { font-style: italic; }
+.cm-sig-active-param { color: var(--accent-text); font-weight: 700; text-decoration: underline; }
+.cm-sig-doc { margin-top: 4px; font-size: 11px; color: var(--muted); white-space: pre-wrap; max-width: 420px; }
+.dbg-cbgr-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-family: var(--font-code);
+  border: 1px solid var(--border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.dbg-cbgr-pill.invalid {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.dbg-cbgr-pill.tier2 {
+  background: var(--warning-bg);
+  color: var(--warning);
+  border-color: var(--warning-border);
+}
+.dbg-console {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--editor);
+  font-family: var(--font-code);
+  font-size: 11px;
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.dbg-eval-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 6px;
+}
+.dbg-eval-row input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-code);
+  font-size: 11px;
+  padding: 3px 6px;
+}
 @media (max-width: 720px) {
   .debug-grid, .inspect-grid { grid-template-columns: minmax(0, 1fr); }
 }

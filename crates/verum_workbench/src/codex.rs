@@ -37,6 +37,8 @@ pub struct Events {
     scopes: Map<Text, Scope>,
     executing: Map<Text, Scope>,
     turns: Turns,
+    /// Optional Studio SSE event hub for <10ms push notifications on both Codex & ACP.
+    hub: Option<(Arc<crate::events::EventHub>, &'static str)>,
 }
 impl Default for Events {
     fn default() -> Self {
@@ -50,12 +52,17 @@ impl Default for Events {
             scopes: Map::new(),
             executing: Map::new(),
             turns: Turns::new(connection),
+            hub: None,
         }
     }
 }
 impl Events {
     pub fn connection(&self) -> uuid::Uuid {
         self.connection
+    }
+
+    pub(crate) fn attach_hub(&mut self, hub: Arc<crate::events::EventHub>, provider: &'static str) {
+        self.hub = Some((hub, provider));
     }
 
     pub(crate) fn can_start_thread(&self) -> Result<()> {
@@ -203,6 +210,9 @@ impl Events {
             self.messages.pop_front();
         }
         self.messages.push_back(entry);
+        if let Some((hub, provider)) = &self.hub {
+            hub.emit_agent_updated(provider);
+        }
         Ok(())
     }
 

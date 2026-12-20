@@ -2,8 +2,10 @@ use super::*;
 
 #[tokio::test]
 async fn abandoned_request_cancels_queued_or_active_work_without_poisoning_the_next_request() {
-    let (requests, mut receiver) = mpsc::channel(8);
-    let language = Language { requests };
+    let (fast, _fast_rx) = mpsc::channel(32);
+    let (slow, mut receiver) = mpsc::channel(8);
+    let (watched, _watched_rx) = mpsc::channel(32);
+    let language = Language { fast, slow, watched };
     let abandoned;
     {
         let request = language.request("draft.vr".into(), "fn first() {}".into(), "analyze", Value::Null);

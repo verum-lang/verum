@@ -292,3 +292,182 @@ async fn checkpoints_snapshot_list_and_restore_files_atomically() {
         .expect("proposal.verify");
     assert_eq!(verified["verdict"], "block");
 }
+
+#[test]
+fn t5638_verify_gate_wave3_catches_cbgr_regressions_cap_escalation_and_test_deletion() {
+    let before = r#"
+fn read_fast(x: &checked Int) -> Int using [Logger] {
+    *x
+}
+
+@test
+fn test_math() {
+    assert_eq(2 + 2, 4);
+    assert(1 < 2);
+}
+"#;
+    // 1. CBGR-REG-001: introducing `&unsafe` or `unsafe` block blocks.
+    let unsafe_after = r#"
+fn read_fast(x: &unsafe Int) -> Int using [Logger] {
+    unsafe { *x }
+}
+
+@test
+fn test_math() {
+    assert_eq(2 + 2, 4);
+    assert(1 < 2);
+}
+"#;
+    let v_unsafe = verify_gate::verify_proposal(Some(before), unsafe_after);
+    assert_eq!(v_unsafe.verdict, "block");
+    assert!(
+        v_unsafe.findings.iter().any(|f| f.code.as_str() == "CBGR-REG-001"),
+        "expected CBGR-REG-001, got {:?}",
+        v_unsafe.findings
+    );
+
+    // 2. CBGR-REG-002: downgrading `&checked` to Tier-0 `&` warns.
+    let downgrade_after = r#"
+fn read_fast(x: &Int) -> Int using [Logger] {
+    *x
+}
+
+@test
+fn test_math() {
+    assert_eq(2 + 2, 4);
+    assert(1 < 2);
+}
+"#;
+    let v_down = verify_gate::verify_proposal(Some(before), downgrade_after);
+    assert!(
+        v_down.findings.iter().any(|f| f.code.as_str() == "CBGR-REG-002"),
+        "expected CBGR-REG-002, got {:?}",
+        v_down.findings
+    );
+
+    // 3. CAP-ESC-001: adding a new capability to `using [...]` blocks.
+    let cap_after = r#"
+fn read_fast(x: &checked Int) -> Int using [Logger, FileSystem] {
+    *x
+}
+
+@test
+fn test_math() {
+    assert_eq(2 + 2, 4);
+    assert(1 < 2);
+}
+"#;
+    let v_cap = verify_gate::verify_proposal(Some(before), cap_after);
+    assert_eq!(v_cap.verdict, "block");
+    assert!(
+        v_cap.findings.iter().any(|f| f.code.as_str() == "CAP-ESC-001"),
+        "expected CAP-ESC-001, got {:?}",
+        v_cap.findings
+    );
+
+    // 4. ARH-009: deleting `@test` or dropping assertions blocks.
+    let stripped_test = r#"
+fn read_fast(x: &checked Int) -> Int using [Logger] {
+    *x
+}
+
+@test
+fn test_math() {
+    assert_eq(2 + 2, 4);
+}
+"#;
+    let v_test = verify_gate::verify_proposal(Some(before), stripped_test);
+    assert_eq!(v_test.verdict, "block");
+    assert!(
+        v_test.findings.iter().any(|f| f.code.as_str() == "ARH-009"),
+        "expected ARH-009, got {:?}",
+        v_test.findings
+    );
+
+    let deleted_test = r#"
+fn read_fast(x: &checked Int) -> Int using [Logger] {
+    *x
+}
+"#;
+    let v_del = verify_gate::verify_proposal(Some(before), deleted_test);
+    assert_eq!(v_del.verdict, "block");
+    assert!(
+        v_del.findings.iter().any(|f| f.code.as_str() == "ARH-009"),
+        "expected ARH-009 on deleted test, got {:?}",
+        v_del.findings
+    );
+}
+
+#[tokio::test]
+async fn t5638_checkpoint_diff_and_debugger_evaluate_cbgr_and_console() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let prog = "fn main() -> Int {\n    let x = 41;\n    let r = &x;\n    let y = *r + 1;\n    print(\"hello-studio\");\n    y\n}\n";
+    std::fs::write(dir.path().join("main.vr"), prog).unwrap();
+    let studio = test_studio(dir.path());
+
+    // 1. checkpoint.diff reports changed vs unchanged files cleanly.
+    let cp = studio
+        .call(
+            "checkpoint.create",
+            json!({"label": "Initial", "paths": ["main.vr"]}),
+        )
+        .await
+        .expect("create checkpoint");
+    let cp_id = cp["id"].as_str().unwrap().to_owned();
+    let unchanged = studio
+        .call("checkpoint.diff", json!({"id": cp_id}))
+        .await
+        .expect("checkpoint.diff unchanged");
+    assert_eq!(unchanged["files"][0]["changed"], false);
+    std::fs::write(dir.path().join("main.vr"), "fn main() -> Int { 0 }\n").unwrap();
+    let changed = studio
+        .call("checkpoint.diff", json!({"id": cp_id}))
+        .await
+        .expect("checkpoint.diff changed");
+    assert_eq!(changed["files"][0]["changed"], true);
+    assert_eq!(changed["files"][0]["checkpoint_source"], prog);
+
+    // 2. Debugger: start, step, evaluate register/local, pause, and capture stdout.
+    let snap = studio
+        .call(
+            "debug.start",
+            json!({"path": "main.vr", "source": prog, "stop_on_entry": true}),
+        )
+        .await
+        .expect("debug.start");
+    assert_eq!(snap["status"], "stopped");
+
+    let paused = studio
+        .call("debug.pause", json!({"frame_id": 0}))
+        .await
+        .expect("debug.pause");
+    assert_eq!(paused["stop_reason"], "pause");
+
+    let stepped = studio
+        .call("debug.step", json!({"action": "next", "frame_id": 0}))
+        .await
+        .expect("debug.step next");
+    assert!(matches!(stepped["status"].as_str(), Some("stopped" | "terminated")));
+    if stepped["status"] == "stopped" {
+        let eval = studio
+            .call("debug.evaluate", json!({"expression": "r0", "frame_id": 0}))
+            .await
+            .expect("debug.evaluate r0");
+        assert!(eval["value"].is_string());
+    }
+
+    let finished = studio
+        .call("debug.step", json!({"action": "continue", "frame_id": 0}))
+        .await
+        .expect("debug.step continue");
+    assert_eq!(finished["status"], "terminated");
+    assert_eq!(finished["return_value"], "42");
+    assert!(
+        finished["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hello-studio"),
+        "expected captured stdout to contain hello-studio, got: {:?}",
+        finished["stdout"]
+    );
+}

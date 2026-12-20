@@ -59,12 +59,12 @@ pub static ERROR_EXPLANATIONS: Lazy<Map<Text, ErrorExplanation>> = Lazy::new(|| 
             description: r#"A value does not satisfy the refinement predicate required by its type.
 
 Refinement types in Verum allow you to express constraints on values using
-logical predicates. The compiler uses SMT solvers to verify these constraints
+logical predicates. The compiler's formal verifier checks these constraints
 at compile-time whenever possible.
 
 This error occurs when:
 1. A literal value obviously violates the constraint (e.g., -5 for Positive)
-2. The SMT solver proves a value cannot satisfy the constraint
+2. The verifier proves a value cannot satisfy the constraint
 3. A function argument doesn't meet the required refinement"#
                 .into(),
             examples: vec![
@@ -357,7 +357,7 @@ installed via a 'provide' statement."#
 Verum requires array accesses to be provably safe at compile-time, or checked
 at runtime. This prevents out-of-bounds access errors.
 
-The compiler uses SMT solving to verify that indices are within bounds based on:
+The compiler uses formal verification to prove that indices are within bounds based on:
 - Literal values
 - Refinement types on indices
 - Control flow analysis"#
@@ -425,7 +425,7 @@ let value = arr.get(idx).ok_or("Index out of bounds")?;"#
             ].into(),
             see_also: vec![
                 "Array safety: Verum requires compile-time proof or runtime check that indices are within bounds; use refinement types, .get(), or explicit bounds checks".into(),
-                "Refinement types: constrain index parameters with predicates like idx: Int{>= 0, < arr.len()} to prove bounds at compile-time via SMT".into(),
+                "Refinement types: constrain index parameters with predicates like idx: Int{>= 0, < arr.len()} to prove bounds at compile-time".into(),
             ].into(),
         },
     );
@@ -767,7 +767,7 @@ fn get_positive(flag: Bool) -> Int{> 0} {
             },
         ].into(),
         see_also: vec![
-            "Branch verification: all branches in a function must satisfy the declared postcondition (ensures clause); the SMT solver checks each path independently".into(),
+            "Branch verification: all branches in a function must satisfy the declared postcondition (ensures clause); the verifier checks each path independently".into(),
             "Note: in the compiler error-code registry, E0309 is also assigned to protocol coherence violations (overlapping implementations) and partial context implementation warnings".into(),
         ].into(),
     });
@@ -1265,26 +1265,26 @@ process(copy);"#
         },
     );
 
-    // E0311: SMT verification timeout
+    // E0311: Verification timeout
     map.insert(
         "E0311".into(),
         ErrorExplanation {
             code: "E0311".into(),
-            title: "SMT verification timeout".into(),
+            title: "Verification timeout".into(),
             description:
-                r#"The SMT solver exceeded the time limit while trying to verify a constraint.
+                r#"The formal verifier exceeded the time limit while trying to prove a constraint.
 
 This can happen when:
 - The constraint is very complex
 - The verification involves unbounded recursion
-- The predicates are too intricate for the solver
+- The predicates are too intricate for automated proof search
 
 The default timeout can be adjusted in project settings."#
                     .into(),
             examples: vec![Example {
                 description: "Complex constraint causing timeout".into(),
                 code: r#"fn complex(n: Int{> 0 && is_prime(n) && n < 1000000}) {
-    // SMT may timeout on complex predicates
+    // Verification may timeout on complex predicates
 }"#
                 .into(),
                 correct: Some(
@@ -1304,7 +1304,7 @@ fn complex(n: PositiveUnderMillion) {
                 },
                 Solution {
                     title: "Add verification hints".into(),
-                    description: "Help the SMT solver with assertions".into(),
+                    description: "Guide the verifier with intermediate assertions or proof hints".into(),
                     code: Some(
                         r#"@verify(hint: "use_induction")
 fn recursive_proof(n: Int{>= 0}) { ... }"#
@@ -1313,18 +1313,18 @@ fn recursive_proof(n: Int{>= 0}) { ... }"#
                 },
                 Solution {
                     title: "Increase timeout".into(),
-                    description: "Adjust SMT timeout in project settings".into(),
+                    description: "Adjust verification timeout in project settings".into(),
                     code: Some(
                         r#"// In Verum.toml:
-[verification]
-smt_timeout_ms = 60000"#
+[verify]
+solver_timeout_ms = 60000"#
                             .into(),
                     ),
                 },
             ].into(),
             see_also: vec![
-                "Verification system: the SMT verifier checks refinement types and contracts; default timeout configurable via [verification] smt_timeout_ms in Verum.toml".into(),
-                "SMT integration: simplify predicates, add @verify hints (e.g., use_induction), or increase timeout for complex proofs".into(),
+                "Verification system: the formal verifier checks refinement types and contracts; default timeout configurable via [verify] solver_timeout_ms in Verum.toml".into(),
+                "Verification hints: simplify predicates, add @verify hints (e.g., use_induction), or increase timeout for complex proofs".into(),
             ].into(),
         },
     );
@@ -1339,7 +1339,7 @@ smt_timeout_ms = 60000"#
                 r#"The function's return value does not satisfy the declared postcondition.
 
 Postconditions (ensures clauses) declare what must be true about the function's
-return value. The compiler verifies these at compile-time using SMT solving."#
+return value. The compiler checks these at compile-time via formal verification."#
                     .into(),
             examples: vec![Example {
                 description: "Postcondition violation".into(),
@@ -1376,8 +1376,8 @@ return value. The compiler verifies these at compile-time using SMT solving."#
                 },
             ].into(),
             see_also: vec![
-                "Verification system: postconditions (ensures clauses) are checked at compile-time via SMT; all return paths must satisfy the declared constraint".into(),
-                "Contracts: 'ensures result >= 0' declares postconditions; 'requires x > 0' declares preconditions; both verified by the SMT verifier".into(),
+                "Verification system: postconditions (ensures clauses) are checked at compile-time by the formal verifier; all return paths must satisfy the declared constraint".into(),
+                "Contracts: 'ensures result >= 0' declares postconditions; 'requires x > 0' declares preconditions; both checked by the formal verifier".into(),
             ].into(),
         },
     );
@@ -1430,7 +1430,7 @@ fn caller() {
                 },
             ].into(),
             see_also: vec![
-                "Verification system: preconditions (requires clauses) must be proven by the caller; the SMT solver checks that arguments satisfy the constraint at the call site".into(),
+                "Verification system: preconditions (requires clauses) must be proven by the caller; the formal verifier checks that arguments satisfy the constraint at the call site".into(),
                 "Contracts: use 'requires condition' to declare preconditions; callers must prove the condition via refinement types or control flow guards".into(),
             ].into(),
         },

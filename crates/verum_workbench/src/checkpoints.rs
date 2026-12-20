@@ -163,6 +163,70 @@ pub fn list(root: &Path) -> Result<List<CheckpointSummary>> {
     Ok(all.iter().map(CheckpointSummary::from).collect())
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct CheckpointFileDiff {
+    pub path: Text,
+    pub existed_in_checkpoint: bool,
+    pub exists_now: bool,
+    pub checkpoint_source: Option<Text>,
+    pub current_source: Option<Text>,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CheckpointDiff {
+    pub id: Text,
+    pub label: Text,
+    pub created_unix_ms: u64,
+    pub files: List<CheckpointFileDiff>,
+}
+
+/// Compare checkpoint `id` against current workspace files without mutating disk.
+pub fn diff(workspace: &Workspace, id: &str) -> Result<CheckpointDiff> {
+    ensure!(valid_id(id), "Invalid checkpoint ID");
+    let path = workspace
+        .root
+        .join(".verum-studio")
+        .join("checkpoints")
+        .join(format!("{id}.json"));
+    let meta = std::fs::symlink_metadata(&path).context("Checkpoint not found")?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "Invalid checkpoint file"
+    );
+    let bytes = std::fs::read(&path).context("Read checkpoint")?;
+    let checkpoint: Checkpoint = serde_json::from_slice(&bytes).context("Parse checkpoint")?;
+    let mut files = List::new();
+    for entry in &checkpoint.files {
+        ensure!(
+            exposed(entry.path.as_str()),
+            "Checkpoint contains non-exposed path"
+        );
+        let abs = workspace.document_path(entry.path.as_str())?;
+        let (exists_now, current_source) = if abs.is_file() {
+            let cur = std::fs::read_to_string(&abs).ok().map(Text::from);
+            (true, cur)
+        } else {
+            (false, None)
+        };
+        let changed = entry.existed != exists_now || entry.source != current_source;
+        files.push(CheckpointFileDiff {
+            path: entry.path.clone(),
+            existed_in_checkpoint: entry.existed,
+            exists_now,
+            checkpoint_source: entry.source.clone(),
+            current_source,
+            changed,
+        });
+    }
+    Ok(CheckpointDiff {
+        id: checkpoint.id,
+        label: checkpoint.label,
+        created_unix_ms: checkpoint.created_unix_ms,
+        files,
+    })
+}
+
 /// Atomically restore every file recorded in checkpoint `id`.
 pub fn restore(workspace: &Workspace, id: &str) -> Result<CheckpointSummary> {
     ensure!(valid_id(id), "Invalid checkpoint ID");

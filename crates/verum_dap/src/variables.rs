@@ -103,7 +103,7 @@ fn read_registers_fallback(
     variables
 }
 
-/// Formats a VBC Value for display.
+/// Formats a VBC Value for display, decoding CBGR references before raw pointers.
 fn format_value(value: Value) -> String {
     if value.is_int() {
         format!("{}", value.as_i64())
@@ -113,11 +113,35 @@ fn format_value(value: Value) -> String {
         format!("{}", value.as_bool())
     } else if value.is_nil() {
         "None".to_string()
+    } else if value.is_cbgr_regref() {
+        let mut_tag = if value.cbgr_regref_is_mut() { "&mut" } else { "&" };
+        format!(
+            "{mut_tag}reg(r{}, gen={})",
+            value.cbgr_regref_abs(),
+            value.cbgr_regref_generation()
+        )
     } else if value.is_unit() {
         "()".to_string()
     } else if value.is_small_string() {
         let ss = value.as_small_string();
         format!("\"{}\"", ss.as_str())
+    } else if let Some(fat) = value.try_as_fat_ref() {
+        format!(
+            "&FatRef(0x{:x}, meta={}, gen={}, ep={}, caps=0x{:x})",
+            fat.thin.ptr as usize,
+            fat.metadata,
+            fat.thin.generation,
+            fat.thin.epoch(),
+            fat.thin.capabilities().0
+        )
+    } else if let Some(thin) = value.try_as_thin_ref() {
+        format!(
+            "&ThinRef(0x{:x}, gen={}, ep={}, caps=0x{:x})",
+            thin.ptr as usize,
+            thin.generation,
+            thin.epoch(),
+            thin.capabilities().0
+        )
     } else if value.is_ptr() {
         format!("ptr(0x{:x})", value.as_ptr::<u8>() as usize)
     } else {
@@ -135,10 +159,20 @@ fn infer_value_type(value: Value) -> String {
         "Bool".to_string()
     } else if value.is_nil() {
         "None".to_string()
+    } else if value.is_cbgr_regref() {
+        if value.cbgr_regref_is_mut() {
+            "&mut RegRef".to_string()
+        } else {
+            "&RegRef".to_string()
+        }
     } else if value.is_unit() {
         "Unit".to_string()
     } else if value.is_small_string() {
         "Text".to_string()
+    } else if value.is_fat_ref() {
+        "FatRef".to_string()
+    } else if value.is_thin_ref() {
+        "ThinRef".to_string()
     } else if value.is_ptr() {
         "Pointer".to_string()
     } else {

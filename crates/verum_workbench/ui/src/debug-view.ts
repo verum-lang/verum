@@ -21,12 +21,23 @@ export type StackFrameInfo = {
   is_current: boolean;
 };
 
+export type CbgrRefMeta = {
+  tier: number;
+  kind: string;
+  generation?: number | null;
+  epoch?: number | null;
+  capabilities?: string | null;
+  valid?: boolean | null;
+  mutable?: boolean | null;
+};
+
 export type VariableInfo = {
   name: string;
   value: string;
   ty: string;
   is_parameter: boolean;
   register: number;
+  cbgr?: CbgrRefMeta | null;
 };
 
 export type CbgrRuntimeCounters = {
@@ -52,6 +63,8 @@ export type DebugSnapshot = {
   selected_frame: number;
   cbgr: CbgrRuntimeCounters;
   breakpoints: BreakpointInfo[];
+  stdout?: string;
+  stderr?: string;
 };
 
 export type CbgrRefEntry = {
