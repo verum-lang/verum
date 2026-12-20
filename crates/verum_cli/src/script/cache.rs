@@ -349,6 +349,58 @@ fn io_err<'a>(op: &'static str, path: &'a Path) -> impl FnOnce(io::Error) -> Cac
 
 pub type CacheResult<T> = Result<T, CacheError>;
 
+/// Magic prefix for whole-blob LZ4-framed cached VBC payloads (`cog.vbc`).
+/// Layout: `b"VBCZ"` (4 bytes) + `uncompressed_len: u32 LE` (4 bytes) + LZ4 block.
+/// Uncompressed legacy `b"VBC1"` payloads continue to decode transparently.
+const LZ4_CACHE_MAGIC: &[u8; 4] = b"VBCZ";
+
+/// Minimum age (seconds) before a cache hit updates `meta.toml`'s
+/// `last_accessed_at`. Avoids disk writes on hot repeated script runs while
+/// preserving LRU ordering across sessions and satisfying refresh checks.
+const ACCESS_REFRESH_INTERVAL_SECS: u64 = 60;
+
+/// Default automatic LRU budget for `ScriptCache` (512 MiB). Overrideable via
+/// `VERUM_SCRIPT_CACHE_MAX_BYTES` (`0` disables auto-GC).
+const DEFAULT_MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn auto_gc_max_bytes() -> Option<u64> {
+    if let Ok(raw) = std::env::var("VERUM_SCRIPT_CACHE_MAX_BYTES") {
+        let parsed = raw.trim().parse::<u64>().ok()?;
+        return (parsed > 0).then_some(parsed);
+    }
+    Some(DEFAULT_MAX_CACHE_BYTES)
+}
+
+fn encode_cache_blob(vbc: &[u8]) -> Vec<u8> {
+    if let Ok(orig_len) = u32::try_from(vbc.len())
+        && let Ok(Some((compressed, _))) = verum_vbc::compression::compress(
+            vbc,
+            &verum_vbc::compression::CompressionOptions::lz4(),
+        )
+        && compressed.len().saturating_add(8) < vbc.len()
+    {
+        let mut framed = Vec::with_capacity(8 + compressed.len());
+        framed.extend_from_slice(LZ4_CACHE_MAGIC);
+        framed.extend_from_slice(&orig_len.to_le_bytes());
+        framed.extend_from_slice(&compressed);
+        return framed;
+    }
+    vbc.to_vec()
+}
+
+fn decode_cache_blob(raw: Vec<u8>) -> Option<Vec<u8>> {
+    if raw.len() >= 8 && &raw[..4] == LZ4_CACHE_MAGIC {
+        let orig_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        return verum_vbc::compression::decompress(
+            &raw[8..],
+            verum_vbc::format::CompressionAlgorithm::Lz4,
+            orig_len,
+        )
+        .ok();
+    }
+    Some(raw)
+}
+
 /// Content-addressed cache rooted at a directory.
 ///
 /// Cheap to clone — internally just a `PathBuf`.
@@ -427,12 +479,19 @@ impl ScriptCache {
             let _ = fs::remove_dir_all(&dir);
             return Ok(None);
         }
-        let vbc = fs::read(&vbc_path).map_err(io_err("read cog.vbc", &vbc_path))?;
-        // Refresh access time. Best-effort — a write failure here MUST
-        // NOT mask a successful hit.
-        meta.last_accessed_at = CacheMeta::now_secs();
-        if let Ok(s) = toml::to_string(&meta) {
-            let _ = atomic_write_string(&meta_path, &s);
+        let raw_vbc = fs::read(&vbc_path).map_err(io_err("read cog.vbc", &vbc_path))?;
+        let Some(vbc) = decode_cache_blob(raw_vbc) else {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(None);
+        };
+        // Throttled, non-fsync access-time refresh: hot repeated script runs
+        // perform zero disk writes while coarse LRU ordering is preserved.
+        let now = CacheMeta::now_secs();
+        if now.saturating_sub(meta.last_accessed_at) >= ACCESS_REFRESH_INTERVAL_SECS {
+            meta.last_accessed_at = now;
+            if let Ok(s) = toml::to_string(&meta) {
+                let _ = atomic_write_string_no_sync(&meta_path, &s);
+            }
         }
         Ok(Some(CacheEntry { vbc, meta }))
     }
@@ -463,8 +522,9 @@ impl ScriptCache {
         // Write bytecode first so meta is the last thing committed —
         // lookup() validates both, and meta presence implies vbc presence
         // for any non-truncated tempdir.
+        let encoded = encode_cache_blob(vbc);
         let vbc_path = tmp.join("cog.vbc");
-        atomic_write_bytes(&vbc_path, vbc).map_err(io_err("write cog.vbc", &vbc_path))?;
+        atomic_write_bytes(&vbc_path, &encoded).map_err(io_err("write cog.vbc", &vbc_path))?;
 
         let now = CacheMeta::now_secs();
         let meta = CacheMeta {
@@ -474,7 +534,7 @@ impl ScriptCache {
             compiler_version: compiler_version.into(),
             created_at: now,
             last_accessed_at: now,
-            vbc_len: vbc.len() as u64,
+            vbc_len: encoded.len() as u64,
             deps,
         };
         let meta_str =
@@ -492,7 +552,7 @@ impl ScriptCache {
         // loser's bytes), so the lock is intentionally process-local.
         let _guard = self.store_lock.lock().unwrap_or_else(|p| p.into_inner());
         let _ = fs::remove_dir_all(&dir);
-        match fs::rename(&tmp, &dir) {
+        let result = match fs::rename(&tmp, &dir) {
             Ok(()) => Ok(()),
             Err(e) => {
                 let _ = fs::remove_dir_all(&tmp);
@@ -510,7 +570,17 @@ impl ScriptCache {
                     })
                 }
             }
+        };
+        drop(_guard);
+        // Best-effort bounded LRU eviction on cold stores only (never on hot lookups).
+        if result.is_ok()
+            && let Some(max_bytes) = auto_gc_max_bytes()
+            && let Ok(total) = self.total_size()
+            && total > max_bytes
+        {
+            let _ = self.gc_to_size(max_bytes);
         }
+        result
     }
 
     /// Evict a single entry by key.
@@ -645,6 +715,21 @@ fn atomic_write_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 fn atomic_write_string(path: &Path, contents: &str) -> io::Result<()> {
     atomic_write_bytes(path, contents.as_bytes())
+}
+
+/// Atomic rename write without `fsync` — used for best-effort `last_accessed_at`
+/// refreshes where losing a timestamp update on sudden power loss is harmless.
+fn atomic_write_string_no_sync(path: &Path, contents: &str) -> io::Result<()> {
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        CacheMeta::now_secs()
+    ));
+    fs::write(&tmp, contents.as_bytes())?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e
+    })
 }
 
 /// Open a file for read with platform-appropriate buffering. Used by

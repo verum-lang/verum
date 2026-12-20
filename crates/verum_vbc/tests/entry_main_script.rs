@@ -48,3 +48,21 @@ fn entry_main_reports_duplicate_script_main_as_ambiguous() {
         "duplicate __verum_script_main definitions must be reported as ambiguous"
     );
 }
+
+#[test]
+fn strip_compile_only_metadata_roundtrips_cleanly() {
+    let mut module = VbcModule::new("strip_test".to_string());
+    let idx = add_zero_arg_fn(&mut module, "__verum_script_main");
+    module.functions[idx].optimization_hints.is_pure = true;
+    module.strip_compile_only_metadata();
+    assert!(!module.functions[idx].optimization_hints.is_pure);
+    assert!(module.functions[idx].source_signature.is_none());
+    let bytes = verum_vbc::serialize::serialize_module_compressed(
+        &module,
+        verum_vbc::compression::CompressionOptions::lz4(),
+    )
+    .expect("stripped module must serialize");
+    let decoded = verum_vbc::deserialize::deserialize_module(&bytes)
+        .expect("stripped module must deserialize cleanly");
+    assert_eq!(decoded.entry_main(), EntryMain::Unique { index: idx });
+}

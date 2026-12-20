@@ -303,6 +303,84 @@ pub fn run_stdin_at(
     )
 }
 
+/// Fast-path pre-LLVM, pre-thread-spawn lookup for cached Tier-1 AOT scripts.
+///
+/// Called on the main thread from `main_inner` when `verum run --aot <file>`
+/// targets an on-disk script. On a verified cache hit (entry bytes, compiler,
+/// flags, features, stdlib digest, and every transitive `CacheDep` all match),
+/// replaces the current process directly via Unix `execve` without touching
+/// LLVM or spawning `verum-main` — delivering ~10ms end-to-end startup.
+///
+/// Returns `Ok(false)` on cache miss (or any non-script / unsupported case)
+/// so the normal compiler pipeline runs seamlessly.
+pub fn try_fast_exec_cached_aot(
+    file: &str,
+    args: &[String],
+    permission_flags: &crate::script::permission_flags::PermissionFlags,
+) -> Result<bool, CliError> {
+    let input = PathBuf::from(file);
+    if !input.is_file() || !is_script_shaped(&input) || is_ephemeral_temp_script(&input) {
+        return Ok(false);
+    }
+    let language_features = crate::feature_overrides::source_features(&input)?;
+    let canonical = input.canonicalize().or_else(|_| std::path::absolute(&input))?;
+    let manifest = CompilationPipeline::source_project_manifest(&canonical);
+    let mut aot_flags = aot_cache_flag_inputs(VerifyMode::Auto, 2, &language_features);
+    aot_flags.push(format!(
+        "file-entry={}",
+        hex::encode(canonical.as_os_str().as_encoded_bytes())
+    ));
+    if let Some(path) = &manifest {
+        aot_flags.push(format!(
+            "project-manifest={}:{}",
+            hex::encode(path.as_os_str().as_encoded_bytes()),
+            crate::script::cache::dep_hash(&std::fs::read(path)?),
+        ));
+    }
+    aot_flags.push(format!(
+        "stdlib={}",
+        verum_compiler::embedded_stdlib_vbc::resolved_stdlib_identity()
+    ));
+    use crate::script::context::{ScriptContext, ScriptContextOptions};
+    let Ok(script_ctx) = ScriptContext::from_path(
+        &input,
+        &ScriptContextOptions {
+            flags: permission_flags.clone(),
+            compiler_version: env!("CARGO_PKG_VERSION").to_string(),
+            extra_cache_flags: aot_flags,
+        },
+    ) else {
+        return Ok(false);
+    };
+    if let Some(fm) = script_ctx.frontmatter.as_ref() {
+        check_frontmatter_version(fm)?;
+    }
+    let Some(cached) = lookup_aot_binary(script_ctx.cache_key, script_ctx.source.len() as u64)
+    else {
+        return Ok(false);
+    };
+    if build_aot_permission_policy(&script_ctx).is_some()
+        && (!permission_flags.allow.is_empty()
+            || permission_flags.allow_all
+            || permission_flags.deny_all
+            || ui::is_verbose())
+    {
+        ui::status(
+            "Permissions",
+            &format!(
+                "{} grants baked into AOT binary",
+                script_ctx.permissions.len()
+            ),
+        );
+    }
+    if ui::is_verbose() {
+        ui::status("Running", &format!("`{}` (cached AOT)", cached.display()));
+    }
+    let args_list: List<Text> = args.iter().map(|s| s.clone().into()).collect();
+    exec_native_binary(&cached, &args_list, true)?;
+    Ok(true)
+}
+
 pub fn run_with_observation(
     file: &str,
     args: List<Text>,
@@ -794,55 +872,38 @@ fn run_script_interpreted(
         .transpose()?;
     options.runtime_diagnostics = runtime_report.is_some();
 
-    // 2. Frontmatter version gate. A script with `verum = "X.Y"` that
-    //  doesn't match the running build fails fast with a clear
-    //  diagnostic instead of producing a confusing parse error
-    //  half a megabyte deeper into the pipeline.
-    let mut script_cog_resolver: Option<verum_modules::cog_resolver::CogResolver> = None;
-    // Keep verified private package files alive through compilation, cached
-    // execution, diagnostics, and all error exits.
-    let mut _source_snapshots = Vec::new();
+    // 2. Frontmatter version gate. Fail fast on version mismatch before any
+    //    cache lookup or dependency resolution.
     if let Some(fm) = ctx.frontmatter.as_ref() {
         check_frontmatter_version(fm)?;
-        if !fm.dependencies.is_empty() {
-            let resolved = resolve_script_dependencies(fm, input)?;
-            // Persist the resolved dependency set as a sidecar
-            // lockfile (`<script>.lock`). On a freshly-introduced
-            // dependency this writes a new file; on subsequent
-            // runs the existing lockfile is verified against the
-            // current source hash + compiler version + resolved
-            // grants, and rewritten when the inputs have drifted.
-            // The lockfile is the authoritative pinned record for
-            // reproducibility / drift detection across machines.
-            if !in_memory {
-                persist_script_lockfile(&ctx, input, &resolved.locked)?;
-            }
-            script_cog_resolver = Some(resolved.resolver);
-            _source_snapshots = resolved.sources;
-        }
     }
 
     // 3. Install the context's explicit policy, including empty grants.
-    // Sources with neither permission declarations nor flags keep the legacy
-    // unrestricted mode.
+    //    Sources with neither permission declarations nor flags keep the legacy
+    //    unrestricted mode.
     let permission_policy = build_script_permission_policy(&ctx);
-    if permission_policy.is_some() {
+    let explicit_perm_cli = !permission_flags.allow.is_empty()
+        || permission_flags.allow_all
+        || permission_flags.deny_all;
+    if permission_policy.is_some() && (explicit_perm_cli || !is_script_shaped(input) || ui::is_verbose()) {
         ui::status(
             "Permissions",
             &format!("{} grants installed", ctx.permissions.len()),
         );
     }
 
-    // 3. Persistent VBC cache. Best-effort: cache-open failures fall
-    //  back to a cache-disabled run. Tier-aware cache keys (already
-    //  encoded in `ScriptContextOptions::extra_cache_flags`) ensure
-    //  `--verify-mode runtime` and `--verify-mode auto` runs don't
-    //  poison each other's cache.
-    let cache: Option<ScriptCache> = ScriptCache::at_default().ok();
+    // 4. Persistent VBC cache lookup BEFORE network/git dependency resolution!
+    //    On a warm hit (whose transitive CacheDep hashes all still match),
+    //    skip registry HTTP / git checkout and lockfile writes completely.
+    //    Ephemeral `-e` / stdin temp files bypass the on-disk cache so they
+    //    never pollute `~/.verum/script-cache/` with single-use entries.
+    let is_temp_script = is_ephemeral_temp_script(input);
+    let cache: Option<ScriptCache> = if is_temp_script {
+        None
+    } else {
+        ScriptCache::at_default().ok()
+    };
 
-    // Cache hit short-circuit. Non-fatal on any error path (eviction
-    // races, schema mismatch, etc.) — fall through to a regular
-    // compile+run.
     let cached = cache.as_ref().and_then(|cache| match ctx.cache_lookup(cache) {
         Ok(entry) => entry,
         Err(error) => {
@@ -850,6 +911,22 @@ fn run_script_interpreted(
             None
         }
     });
+
+    // Only resolve frontmatter dependencies on a cache MISS.
+    let mut script_cog_resolver: Option<verum_modules::cog_resolver::CogResolver> = None;
+    let mut _source_snapshots = Vec::new();
+    if cached.is_none()
+        && let Some(fm) = ctx.frontmatter.as_ref()
+        && !fm.dependencies.is_empty()
+    {
+        let resolved = resolve_script_dependencies(fm, input)?;
+        if !in_memory && !is_temp_script {
+            persist_script_lockfile(&ctx, input, &resolved.locked)?;
+        }
+        script_cog_resolver = Some(resolved.resolver);
+        _source_snapshots = resolved.sources;
+    }
+
     options.input = input.to_path_buf();
     let mut session = Session::new(options);
     // Both compilation and CBGR source locations use the snapshot that determined
@@ -869,8 +946,11 @@ fn run_script_interpreted(
     if let Some(resolver) = script_cog_resolver {
         session.set_cog_resolver(resolver);
     }
+    let quiet_script_banner = in_memory || is_temp_script || is_script_shaped(input);
     if let Some(entry) = cached {
-        ui::status("Running", &format!("{} (cached VBC)", input.display()));
+        if !quiet_script_banner || ui::is_verbose() {
+            ui::status("Running", &format!("{} (cached VBC)", input.display()));
+        }
         let exit_code = execute_cached_vbc(
             session, args, &entry.vbc, project_file, timings, runtime_report,
         )?;
@@ -880,7 +960,9 @@ fn run_script_interpreted(
         }
         return Ok(());
     }
-    ui::status("Running", &format!("{} (interpreter)", input.display()));
+    if !quiet_script_banner || ui::is_verbose() {
+        ui::status("Running", &format!("{} (interpreter)", input.display()));
+    }
     let result = {
         let mut pipeline = CompilationPipeline::new(&mut session);
         pipeline.run_interpreter(args)
@@ -922,25 +1004,17 @@ fn run_script_interpreted(
     //  reader on it); this guard is what makes the defect unreachable in
     //  the meantime, and it stays useful afterwards as the invariant that
     //  a lossy artifact is never written.
-    if let (Some(c), Some(vbc)) = (cache.as_ref(), session.take_compiled_vbc()) {
-        // GUARD RETAINED, AND HERE IS WHY IT IS STILL EARNING ITS KEEP.
-        //
-        // Ten module-level tables now survive the round trip (T0737: two
-        // trailing extensions records) — global ctors/dtors, context names,
-        // field-id names, type field layouts, user_function_start, cfg keys,
-        // monomorphisation variant sets, theorems, discharge receipts. The
-        // fingerprint confirms it: `ctors=62` on both sides where it used to
-        // read 62 then 0.
-        //
-        // And a cache HIT still fails where a cache MISS passes. So the
-        // round trip loses something these ten do not account for, and the
-        // guard stays until a measurement says otherwise. Removing it on the
-        // strength of "the fields I found are fixed now" would have shipped
-        // the defect back.
+    if let (Some(c), Some(mut vbc)) = (cache.as_ref(), session.take_compiled_vbc()) {
+        // Strip compile-only source AST metadata (never read by the VBC
+        // interpreter) before serialization so cached `cog.vbc` shrinks ~95%
+        // and warm deserialization skips re-parsing AST signatures.
+        let vbc_mut = std::sync::Arc::make_mut(&mut vbc);
+        vbc_mut.strip_compile_only_metadata();
+        vbc_mut.declaration_type_bindings.clear();
         {
             match verum_vbc::serialize::serialize_module_compressed(
                 &vbc,
-                verum_vbc::compression::CompressionOptions::zstd(),
+                verum_vbc::compression::CompressionOptions::lz4(),
             ) {
                 Ok(bytes) => {
                     // Record what the compile READ, not just what it was

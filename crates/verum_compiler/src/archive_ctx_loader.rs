@@ -2806,7 +2806,7 @@ impl<'a> ArchiveCtxCache<'a> {
         if std::env::var_os("VERUM_NO_FMT_SEED").is_none()
             && formatted_call_names_and_flag(user_module).1
         {
-            wanted.insert("fmt".to_string());
+            seed_targeted_fmt_methods(&mut wanted);
         }
         let mut wanted_module_prefixes = build_wanted_module_prefixes(&wanted);
         // T1468: a mounted TYPE has no call edges, so nothing
@@ -2906,7 +2906,7 @@ impl<'a> ArchiveCtxCache<'a> {
         if std::env::var_os("VERUM_NO_FMT_SEED").is_none()
             && formatted_call_names_and_flag(user_module).1
         {
-            wanted.insert("fmt".to_string());
+            seed_targeted_fmt_methods(&mut wanted);
         }
         let mut wanted_module_prefixes = build_wanted_module_prefixes(&wanted);
         // T1468: a mounted TYPE has no call edges, so nothing
@@ -3206,7 +3206,7 @@ impl<'a> ArchiveCtxCache<'a> {
         if std::env::var_os("VERUM_NO_FMT_SEED").is_none()
             && formatted_call_names_and_flag(user_module).1
         {
-            wanted.insert("fmt".to_string());
+            seed_targeted_fmt_methods(&mut wanted);
         }
         let mut wanted_module_prefixes = build_wanted_module_prefixes(&wanted);
         // T1468: a mounted TYPE has no call edges, so nothing
@@ -6740,7 +6740,17 @@ fn register_module_filtered(
         //       OR `core.sys.bitfield` (the literal mount path —
         //       checked via `module_name.<simple>.starts_with(W)`
         //       for completeness).
-        let is_method_of_wanted_type = {
+        let parent_type_wanted = fn_desc
+            .parent_type
+            .and_then(|tid| type_id_to_name.get(&tid))
+            .is_some_and(|parent| {
+                wanted.contains(parent.as_str())
+                    || parent
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|leaf| wanted.contains(leaf))
+            });
+        let is_method_of_wanted_type = parent_type_wanted || {
             let first_dot = simple_name_str.find('.').map(|i| &simple_name_str[..i]);
             let last_dot = simple_name_str.rfind('.').map(|i| &simple_name_str[..i]);
             // Second-to-last segment — handles deep-nested promoted
@@ -7800,6 +7810,53 @@ impl verum_ast::visitor::Visitor for FormattedCallHarvest {
 /// the point: such a program pays nothing for this.
 fn formatted_call_names(user_module: &verum_ast::Module) -> HashSet<String> {
     formatted_call_names_and_flag(user_module).0
+}
+
+/// Targeted `Display.fmt` seeding for format sites (replaces T1487's global
+/// bare `"fmt"` seed, which exploded `graph.reachable` from ~6 to 111 stdlib
+/// modules / 27,792 functions / 14.8s on every f-string script).
+///
+/// Seeds `<Type>.fmt` only for:
+/// 1. Every type-like name (uppercase-initial bare name or last `.` segment)
+///    already referenced in `wanted` (e.g. `WindowsTlsError` ->
+///    `WindowsTlsError.fmt`, preserving T1487's custom Display impls).
+/// 2. Core prelude displayable primitives/containers (`Int`, `Float`, `Bool`,
+///    `Char`, `Text`, `Ordering`, `Maybe`, `Result`, `List`, `Map`, `Set`,
+///    `Formatter`, `FormatError`).
+fn seed_targeted_fmt_methods(wanted: &mut HashSet<String>) {
+    const CORE_FMT_TYPES: &[&str] = &[
+        "Int",
+        "Float",
+        "Bool",
+        "Char",
+        "Text",
+        "Ordering",
+        "Maybe",
+        "Result",
+        "List",
+        "Map",
+        "Set",
+        "Formatter",
+        "FormatError",
+    ];
+    let mut additions: Vec<String> = Vec::with_capacity(CORE_FMT_TYPES.len() + 8);
+    for ty in CORE_FMT_TYPES {
+        additions.push(format!("{ty}.fmt"));
+    }
+    for name in wanted.iter() {
+        let leaf = name.rsplit('.').next().unwrap_or(name.as_str());
+        if leaf
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+        {
+            additions.push(format!("{leaf}.fmt"));
+            if leaf.len() < name.len() {
+                additions.push(format!("{name}.fmt"));
+            }
+        }
+    }
+    wanted.extend(additions);
 }
 
 /// The same walk, also reporting whether the module formats ANYTHING

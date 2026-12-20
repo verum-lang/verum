@@ -561,6 +561,7 @@ pub(crate) fn main() {
             fs::write(destination, []).unwrap_or_else(|e| panic!("clear {}: {e}", destination.display()));
             println!("cargo:rustc-env={variable}={}", destination.display());
         }
+        println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_BLAKE3=");
         println!("cargo:warning=Source-only stdlib bootstrap: automatic refresh disabled and no matching stdlib receipt and checksum");
         return;
     }
@@ -613,6 +614,7 @@ pub(crate) fn main() {
     assert_embedded_budget(vbc_len, embed_meta_len, sym_len);
     println!("{}", availability_warning(&precompile_archive, &verified, summary_published));
     println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_PATH={}", runtime_vbc_path.display());
+    println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_BLAKE3={}", verified.archive.to_hex());
     println!("cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}", embed_meta_path.display());
     println!("cargo:rustc-env=STDLIB_SYMBOL_GRAPH_PATH={}", runtime_symbol_graph_path.display());
     println!(

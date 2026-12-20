@@ -2789,56 +2789,66 @@ enum WorkspaceCommands {
 }
 
 fn main() {
- // Industrial crash reporter: panic hook + fatal-signal handlers +
- // breadcrumb-enriched structured reports to `~/.verum/crashes/`.
+    // Industrial crash reporter: panic hook + fatal-signal handlers +
+    // breadcrumb-enriched structured reports to `~/.verum/crashes/`.
     verum_error::crash::install(verum_error::crash::CrashReporterConfig {
         app_version: env!("CARGO_PKG_VERSION").into(),
         build: build_identity::BUILD_IDENTITY,
         ..Default::default()
     });
 
- // Eagerly initialise the LLVM native target on the main thread,
- // before any rayon worker or Z3 context exists.
- //
-
- // WHY: phase_generate_native was hitting a ~70% SIGSEGV on arm64
- // macOS. The crash always landed in LLVM pass-registry init
- // (TargetLibraryInfoWrapperPass / CFIFixup / CallBase) under
- // __cxa_guard_acquire → __os_semaphore_wait. The cxa guards behind
- // LLVM's first-use pass-constructor registration are not robust
- // against other threads' TLS teardown running in parallel. By
- // registering the native target here — ~zero work, one call, no
- // rayon workers alive yet — the guards are fully released before
- // any stdlib parse spawns rayon workers or verify spawns Z3.
- //
-
- // The underlying `Target::initialize_native` is idempotent via an
- // internal `Once`; the later call inside `VbcToLlvmLowering::new`
- // becomes a no-op.
- //
-
- // Diagnosed by running `./target/release/verum build
- // ./examples/cbgr_demo.vr` 20 times: 14/20 segfaults, all in
- // phase=compiler.phase.generate_native at 307–350ms, always on
- // verum-main, all stacks top-heavy with LLVM pass constructors.
-    let _ = verum_llvm::targets::Target::initialize_native(
-        &verum_llvm::targets::InitializationConfig::default(),
-    );
-
     main_inner();
 }
 
+/// True iff this CLI command may invoke LLVM native codegen (`VbcToLlvmLowering`).
+///
+/// Skipping `Target::initialize_native` for non-LLVM commands (`--version`,
+/// `cache`, `check`, `fmt`, `lint`, `repl`, `lsp`, `studio`, Tier-0 scripts,
+/// and cached AOT execve hits) eliminates ~10-15ms of eager startup cost
+/// while still running LLVM init strictly on the main thread BEFORE spawning
+/// `verum-main`, rayon workers, or verification threads whenever LLVM is used.
+fn command_may_use_llvm(command: Option<&Commands>) -> bool {
+    match command {
+        None => false,
+        Some(Commands::Build { .. })
+        | Some(Commands::Test { interp: false, .. })
+        | Some(Commands::Bench { .. })
+        | Some(Commands::Benchmark { .. })
+        | Some(Commands::Export { .. })
+        | Some(Commands::Profile { .. }) => true,
+        Some(Commands::Run {
+            file,
+            eval,
+            interp,
+            aot,
+            feature_overrides,
+            ..
+        }) => {
+            if *interp {
+                return false;
+            }
+            if *aot || feature_overrides.tier.as_deref() == Some("aot") {
+                return true;
+            }
+            // Single-file / eval / stdin runs default to Tier-0 interpreter;
+            // only directory/project runs may resolve an AOT manifest tier.
+            if eval.is_some() {
+                return false;
+            }
+            match file.as_deref() {
+                Some("-") => false,
+                Some(path) => std::path::Path::new(path).is_dir(),
+                None => true,
+            }
+        }
+        _ => false,
+    }
+}
+
 fn main_inner() {
- // Script-mode dispatch: rewrite `verum path/to/file.vr [args…]` into
- // `verum run path/to/file.vr [args…]` BEFORE clap sees the argv. See
- // crate::script for the full rationale and invariants. The rewrite is
- // a no-op for any normal subcommand invocation.
+    // Script-mode dispatch: rewrite `verum path/to/file.vr [args…]` into
+    // `verum run path/to/file.vr [args…]` BEFORE clap sees the argv.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
- // Productivity advisory: catch the `verum file.vr` (no `run`) form
- // when `file.vr` lacks the mandatory shebang and surface a precise,
- // actionable error before clap's generic "unknown subcommand" fires.
- // The Verum execution-mode contract reserves the no-`run` shorthand
- // for shebang scripts; non-script `.vr` files must use `verum run`.
     if let Some(msg) = script::missing_shebang_advisory(&argv) {
         eprintln!("error: {}", msg);
         process::exit(2);
@@ -2846,11 +2856,6 @@ fn main_inner() {
     let argv = script::rewrite_argv_for_script_mode(argv);
     let cli = Cli::parse_from(argv);
 
- // B14 --vva-version short-circuit. Print the kernel
- // version stamp and exit cleanly without dispatching a
- // subcommand. Tooling integrations (CI, certificate emitters,
- // cross-tool replay matrix) read this single line as their
- // verification-architecture version source of truth.
     if cli.vva_version {
         println!("{}", verum_kernel::VVA_VERSION);
         process::exit(0);
@@ -2861,8 +2866,6 @@ fn main_inner() {
         process::exit(1);
     }
 
- // Set VERUM_VERBOSE environment variable based on CLI flags
- // 0 = quiet, 1 = normal (default), 2 = verbose (debug output enabled)
     let verbose_level = if cli.quiet {
         0
     } else if cli.verbose {
@@ -2870,9 +2873,47 @@ fn main_inner() {
     } else {
         1
     };
- // SAFETY: Setting environment variable at program startup before any threads are spawned
+    // SAFETY: Setting environment variable at program startup before any threads are spawned
     unsafe {
         std::env::set_var("VERUM_VERBOSE", verbose_level.to_string());
+    }
+
+    // Ultra-fast cached AOT script path: on `verum run --aot script.vr` with a
+    // warm verified native binary in `~/.verum/script-aot-cache/`, execve right
+    // on the main thread without initializing LLVM or spawning `verum-main`.
+    if let Some(Commands::Run {
+        file: Some(ref path),
+        eval: None,
+        stdin_filepath: None,
+        interp: false,
+        aot: true,
+        timings: false,
+        ref args,
+        ref feature_overrides,
+        ref permission_flags,
+        ref runtime_report,
+        ..
+    }) = cli.command
+        && path.as_str() != "-"
+        && runtime_report.runtime_report.is_none()
+    {
+        feature_overrides::install(feature_overrides.clone());
+        match commands::file::try_fast_exec_cached_aot(path.as_str(), args, permission_flags) {
+            Ok(true) => process::exit(0),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("{} {}", "error:".red().bold(), e);
+                process::exit(1);
+            }
+        }
+    }
+
+    // Initialize LLVM native targets strictly on the main thread before any
+    // worker/rayon/verification thread exists, ONLY for commands that use LLVM.
+    if command_may_use_llvm(cli.command.as_ref()) {
+        let _ = verum_llvm::targets::Target::initialize_native(
+            &verum_llvm::targets::InitializationConfig::default(),
+        );
     }
 
     let verbose = cli.verbose;
@@ -3223,7 +3264,9 @@ fn run_command(cli: Cli) -> Result<()> {
                 let report = runtime_report.request(source.as_bytes(), true)?;
                 let tmp = commands::file::synthesize_script_temp(&source, "eval")
                     .map_err(|e| CliError::Custom(format!("synthesize -e: {e}")))?;
-                ui::status("Running", &format!("-e ({})", tier_label));
+                if ui::is_verbose() {
+                    ui::status("Running", &format!("-e ({})", tier_label));
+                }
                 let result = commands::file::run_with_observation(
                     tmp.path().to_str().expect("temp path is utf-8"),
                     args_list,
@@ -3252,7 +3295,9 @@ fn run_command(cli: Cli) -> Result<()> {
                 let report = runtime_report.request(buf.as_bytes(), true)?;
                 let tmp = commands::file::synthesize_script_temp(&buf, "stdin")
                     .map_err(|e| CliError::Custom(format!("synthesize stdin: {e}")))?;
-                ui::status("Running", &format!("- ({})", tier_label));
+                if ui::is_verbose() {
+                    ui::status("Running", &format!("- ({})", tier_label));
+                }
                 let result = commands::file::run_with_observation(
                     tmp.path().to_str().expect("temp path is utf-8"),
                     args_list,

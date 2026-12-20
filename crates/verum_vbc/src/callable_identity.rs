@@ -6,48 +6,59 @@ use verum_common::{Map, Text};
 /// not acquire source identity from their linkage spelling. Parent IDs are
 /// absolute IDs in the containing module, never relative to `func_id_base`.
 pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
-    let mut pure_outputs = verum_ast::source_signature::NominalPureOutputs::new(&module.declaration_type_bindings, false);
-    for descriptor in &module.types {
-        let owner = crate::module::declaration_origin(&module.name, descriptor.origin_module, |id| module.strings.get(id))?;
-        if let Some(declaration) = &descriptor.source_declaration {
-            let key = verum_common::qualified_name::qualify_module_name(owner, declaration.name.as_str());
-            pure_outputs.add(key, declaration);
-        } else {
-            use crate::types::{TypeKind, TypeRef};
-            let Some(name) = module.strings.get(descriptor.name) else { continue; };
-            let mut fields = verum_common::List::new();
-            let mut complete = true;
-            let mut add = |source: Option<&str>, storage: Option<&TypeRef>| {
-                // Generic arguments have already been visited at the application.
-                if matches!(storage, Some(TypeRef::Generic(_))) { return; }
-                let recovered;
-                let spelling = match source.filter(|s| !s.is_empty()) {
-                    Some(source) => source,
-                    None => {
-                        let Some(ty) = storage else { complete = false; return; };
-                        recovered = module.display_type_ref(ty);
-                        &recovered
+    // Only construct `pure_outputs` (which re-parses archived type spellings)
+    // when at least one function retains a `source_signature` to validate
+    // against it. Runtime-stripped script-cache modules carry no source
+    // signatures and skip this work in O(1).
+    let need_pure_outputs = module
+        .functions
+        .iter()
+        .any(|f| f.source_signature.is_some());
+    let mut pure_outputs =
+        verum_ast::source_signature::NominalPureOutputs::new(&module.declaration_type_bindings, false);
+    if need_pure_outputs {
+        for descriptor in &module.types {
+            let owner = crate::module::declaration_origin(&module.name, descriptor.origin_module, |id| module.strings.get(id))?;
+            if let Some(declaration) = &descriptor.source_declaration {
+                let key = verum_common::qualified_name::qualify_module_name(owner, declaration.name.as_str());
+                pure_outputs.add(key, declaration);
+            } else {
+                use crate::types::{TypeKind, TypeRef};
+                let Some(name) = module.strings.get(descriptor.name) else { continue; };
+                let mut fields = verum_common::List::new();
+                let mut complete = true;
+                let mut add = |source: Option<&str>, storage: Option<&TypeRef>| {
+                    // Generic arguments have already been visited at the application.
+                    if matches!(storage, Some(TypeRef::Generic(_))) { return; }
+                    let recovered;
+                    let spelling = match source.filter(|s| !s.is_empty()) {
+                        Some(source) => source,
+                        None => {
+                            let Some(ty) = storage else { complete = false; return; };
+                            recovered = module.display_type_ref(ty);
+                            &recovered
+                        }
+                    };
+                    match verum_fast_parser::FastParser::new().parse_descriptor_type_str(spelling, verum_ast::FileId::new(0)) {
+                        Ok(ty) => fields.push(ty),
+                        Err(_) => complete = false,
                     }
                 };
-                match verum_fast_parser::FastParser::new().parse_descriptor_type_str(spelling, verum_ast::FileId::new(0)) {
-                    Ok(ty) => fields.push(ty),
-                    Err(_) => complete = false,
-                }
-            };
-            match descriptor.kind {
-                TypeKind::Alias => add(descriptor.alias_target_name.and_then(|id| module.strings.get(id)), descriptor.alias_target.as_ref()),
-                TypeKind::Sum => {
-                    for variant in &descriptor.variants {
-                        if variant.fields.is_empty() && variant.kind != crate::types::VariantKind::Unit { add(None, variant.payload.as_ref()); }
-                        for field in &variant.fields {
-                            add(module.strings.get(field.type_name), field.declaration_type.as_ref().or(Some(&field.type_ref)));
+                match descriptor.kind {
+                    TypeKind::Alias => add(descriptor.alias_target_name.and_then(|id| module.strings.get(id)), descriptor.alias_target.as_ref()),
+                    TypeKind::Sum => {
+                        for variant in &descriptor.variants {
+                            if variant.fields.is_empty() && variant.kind != crate::types::VariantKind::Unit { add(None, variant.payload.as_ref()); }
+                            for field in &variant.fields {
+                                add(module.strings.get(field.type_name), field.declaration_type.as_ref().or(Some(&field.type_ref)));
+                            }
                         }
                     }
+                    _ => continue,
                 }
-                _ => continue,
+                pure_outputs.add_archived_storage(verum_common::qualified_name::qualify_module_name(owner, name), fields,
+                    descriptor.type_params.iter().filter_map(|p| module.strings.get(p.name).map(Text::from)).collect(), complete);
             }
-            pure_outputs.add_archived_storage(verum_common::qualified_name::qualify_module_name(owner, name), fields,
-                descriptor.type_params.iter().filter_map(|p| module.strings.get(p.name).map(Text::from)).collect(), complete);
         }
     }
     let mut functions: Map<u32, &FunctionDescriptor> = Map::new();

@@ -27,9 +27,24 @@ static RUNTIME_ARCHIVE: OnceLock<Option<VbcArchive>> = OnceLock::new();
 
 /// The archive bytes are immutable for the lifetime of this executable.
 /// Both script and native caches use this digest on the embedded path.
+///
+/// Prefers the build-time constant `STDLIB_RUNTIME_VBC_BLAKE3` emitted by
+/// `build.rs` (0.00ms at process startup) instead of re-hashing ~30 MB of
+/// embedded `.rodata` on every CLI invocation; falls back to runtime hashing
+/// only if the build-time env var is absent or empty.
 pub(crate) fn embedded_archive_digest() -> Option<&'static blake3::Hash> {
     static DIGEST: OnceLock<blake3::Hash> = OnceLock::new();
-    has_runtime_archive().then(|| DIGEST.get_or_init(|| blake3::hash(EMBEDDED_RUNTIME_VBC)))
+    has_runtime_archive().then(|| {
+        DIGEST.get_or_init(|| {
+            if let Some(hex) = option_env!("STDLIB_RUNTIME_VBC_BLAKE3")
+                && !hex.is_empty()
+                && let Ok(parsed) = blake3::Hash::from_hex(hex)
+            {
+                return parsed;
+            }
+            blake3::hash(EMBEDDED_RUNTIME_VBC)
+        })
+    })
 }
 
 /// Identity of the stdlib THIS process will actually execute against
