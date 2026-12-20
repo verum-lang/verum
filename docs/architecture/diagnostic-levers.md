@@ -1,9 +1,8 @@
 # Diagnostic levers: the ones whose VALUE is a pattern
 
-Most `VERUM_*` environment levers in this tree are presence flags — the
-code asks `is_some()` or `is_ok()`, and any value at all turns them on.
-Twenty-two are not: their value is matched against a name, and what
-`=1` does to them ranges from "nothing" to "somebody else's trace".
+Most `VERUM_*` environment variables enable a diagnostic whenever they
+are present. The variables below also use their value to select names.
+For some filters, `=1` selects only names containing the digit one.
 
 ```
 VERUM_DUMP_VBC=1      # functions whose name contains "1" — usually none
@@ -11,18 +10,8 @@ VERUM_DUMP_VBC=       # EVERY function
 VERUM_DUMP_VBC=make_  # the ones you meant
 ```
 
-## There is no single rule — look the lever up
-
-An earlier version of this page claimed one: "an empty value shows
-everything, because `name.contains("")` is true for every name". It
-held for most of the table and inverts for a third of it, which is the
-worst shape a rule can have — it is right often enough to be trusted
-and wrong often enough to mislead. Measured, the tree carries four
-conventions, and **seven levers have no value at all that shows
-everything**.
-
-The column below is the answer. Read it before concluding a lever is
-inert.
+An empty substring matches every name, but some diagnostics explicitly
+reject empty filters. Check the table before interpreting an empty trace.
 
 ## Why the silence is the expensive part
 
@@ -42,38 +31,48 @@ no output as a way to lose an afternoon.
 
 | lever | match | shows everything | filters on |
 |---|---|---|---|
-| `VERUM_DUMP_FN` | substring | **nothing does** | function name |
-| `VERUM_DUMP_VBC` | substring | `` (empty) or `*` | function name |
+| `VERUM_DUMP_FN` | comma-separated substrings | empty | function name in the adapter descriptor test |
+| `VERUM_DUMP_VBC` | substring | empty or `*` | function name |
+| `VERUM_REPORT_AMBIENT` | substring | empty or `1` | module path |
+| `VERUM_TRACE_ASSOC_WHERE` | substring | empty | receiver type text |
 | `VERUM_TRACE_BARE_VARIANT` | substring | **nothing does** | variant name |
-| `VERUM_TRACE_CALLBIND` | substring | `` (empty) | callee name |
+| `VERUM_TRACE_CALLBIND` | substring | empty | callee name |
 | `VERUM_TRACE_CALLRES` | substring | **nothing does** | callee name |
-| `VERUM_TRACE_CANON` | substring | `` , `*`, `1`, `true`, `all` | canonical path |
-| `VERUM_TRACE_CONST_RESOLVE` | substring | `` (empty) or `*` | function name |
+| `VERUM_TRACE_CANON` | substring | empty, `*`, `1`, `true`, `all` | canonical path |
+| `VERUM_TRACE_CONST_RESOLVE` | substring | empty or `*` | function name |
 | `VERUM_TRACE_DEFTYPE` | **exact** | `1` | type key being defined |
-| `VERUM_TRACE_DEREF` | substring | `` (empty) or `1` | value/type shape |
-| `VERUM_TRACE_FFI_WRITEBACK` | **exact** | `` (empty) or `1` | FFI symbol index |
-| `VERUM_TRACE_GETFIELD` | substring | `` (empty) or `1` | function name |
-| `VERUM_TRACE_REF` | substring | `` (empty) or `1` | function name |
-| `VERUM_TRACE_FNREG` | substring | `` (empty) | function name |
-| `VERUM_TRACE_FNTABLE` | substring | `` (empty) | function name |
-| `VERUM_TRACE_FN_RESOLVE` | substring | `` (empty) or `1` | function name |
-| `VERUM_TRACE_INSTANTIATE` | substring | **nothing does** | type name |
-| `VERUM_TRACE_INTERNAL_ERR` | substring | `` (empty) | error text |
+| `VERUM_TRACE_DEREF` | substring | empty or `1` | value/type shape |
+| `VERUM_TRACE_EXPORTS` | substring | empty | submodule path |
+| `VERUM_TRACE_FFI_WRITEBACK` | **exact** | empty or `1` | FFI symbol index |
+| `VERUM_TRACE_GETFIELD` | substring | empty or `1` | function name |
+| `VERUM_TRACE_FNREG` | substring | empty | function name |
+| `VERUM_TRACE_FNSCHEME` | substring | empty | declared function name |
+| `VERUM_TRACE_FNTABLE` | substring | empty | function name |
+| `VERUM_TRACE_FN_RESOLVE` | substring | empty or `1` | function name |
+| `VERUM_TRACE_INSTANTIATE` | substring | **nothing does** | method name |
+| `VERUM_TRACE_INTERNAL_ERR` | substring | empty | error text |
 | `VERUM_TRACE_MOUNT_AUTH` | **exact** | `1` | bare type name |
 | `VERUM_TRACE_MOUNT_SCOPED` | **exact** | `1` | bare type name |
+| `VERUM_TRACE_NAMEDNORM` | substring | empty | type name or rendered type arguments |
 | `VERUM_TRACE_OBJSAFE` | **exact** | `1` | protocol name |
-| `VERUM_TRACE_PARAMMARK` | substring | `` (empty) or `1` | function name |
-| `VERUM_TRACE_QCALL` | substring | `` (empty) or `1` | dotted call path |
+| `VERUM_TRACE_PARAMMARK` | substring | empty or `1` | function name |
+| `VERUM_TRACE_QCALL` | substring | empty or `1` | dotted call path |
+| `VERUM_TRACE_PROTOCOL_DISPATCH` | substring | empty | base type name in the detailed dump (`1` selects only the summary) |
+| `VERUM_TRACE_REACH_PATH` | substring | **one chain only** | first matching reachable function in name order |
+| `VERUM_TRACE_REF` | substring | empty or `1` | function name |
+| `VERUM_TRACE_REGISTER` | substring | empty or `1` | base or qualified function name |
+| `VERUM_TRACE_RETNAME` | substring | empty | function name in the loaded archive |
+| `VERUM_TRACE_SELFMUT` | substring | empty | resolved method name |
 | `VERUM_TRACE_STATIC_ALIAS` | substring | **nothing does** | alias name |
 | `VERUM_TRACE_STRDICE` | substring | **nothing does** | string content |
-| `VERUM_TRACE_STUB` | substring | `` (empty) | type name |
+| `VERUM_TRACE_STUB` | substring | empty | type name |
 | `VERUM_TRACE_TYPE_CLAIM` | **exact** | `*` only | type name |
-| `VERUM_TRACE_UNDEF_FN` | substring | `` (empty) | function name |
+| `VERUM_TRACE_UNDEF_FN` | substring | empty | function name |
 | `VERUM_TRACE_UNDEF_VAR` | substring | **nothing does** | variable name |
-| `VERUM_TRACE_UNIFY` | substring | `` (empty) | either type's shape |
-| `VERUM_TRACE_UNIFY_ENTRY` | substring | `` (empty) | either type's shape |
-| `VERUM_TRACE_VARIADIC_ARITY` | substring | `` (empty) or `1` | callee name |
-| `VERUM_TRACE_WANTED` | substring | `` (empty) | wanted name |
+| `VERUM_TRACE_UNIFY` | substring | empty | either type's shape |
+| `VERUM_TRACE_UNIFY_ENTRY` | substring | empty | either type's shape |
+| `VERUM_TRACE_VARIADIC_ARITY` | substring | empty or `1` | callee name |
+| `VERUM_TRACE_WANTED` | substring | empty | wanted name |
 
 Two further notes the column cannot carry:
 
@@ -96,33 +95,14 @@ v == "*" || v == name          // exact; empty matches nothing
 !v.is_empty() && name.contains(&v)   // substring, and empty is REFUSED
 ```
 
-## Keeping this list true
+## Checking the list
 
-`make check-diagnostic-levers` compares the table against the tree in
-both directions: a lever whose value reaches a `contains` /
-`starts_with` / `split` / equality-against-a-name must appear here, and
-a row here must still be pattern-shaped in the code. Both fail, because
-a reference that silently loses an entry is worse than no reference —
-the reader who checks it and finds nothing concludes the lever is a
-flag.
+Run `make check-diagnostic-levers` after changing a filter. The check
+reports missing entries and stale rows separately.
 
-The detector knows four binding forms:
-
-```rust
-let v = env::var("L")              let-binding
-if let Ok(v) = env::var("L")       the form that carried VERUM_DUMP_VBC
-let Ok(v) = env::var("L") else     let-else
-match env::var("L") { Ok(v) => …   the form that carried TYPE_CLAIM,
-                                   BARE_VARIANT and CANON
-```
-
-Each was added after a census that looked complete without it. The
-first knew only the let-binding and reported ONE pattern-shaped lever
-in the whole tree; the third knew three and reported eighteen, missing
-three more. A detector that cannot find a case whose answer you already
-know has not measured anything yet — check it against a known lever
-before believing a population.
-
-Presence-flag levers are deliberately NOT listed. There are over two
-hundred of them, they behave the way a reader expects, and enumerating
-them would bury the twenty-two that do not.
+The scanner looks for direct environment reads and `env_var_cached!`.
+It follows local bindings, match arms and closure parameters, including
+borrowed strings and comma-separated lists tested with `iter().any()`.
+Its search window is limited to 60 lines after the read. When a filter
+passes through another function or uses a new pattern, inspect the
+comparison itself and add a regression case to the scanner.

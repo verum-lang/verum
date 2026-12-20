@@ -4,7 +4,7 @@
 WHY THIS EXISTS
 ---------------
 Most `VERUM_*` levers are presence flags — any value turns them on.
-Twenty-two match their value against a name, so `LEVER=1` selects names
+Some match their value against a name, so `LEVER=1` selects names
 containing the digit one, which is usually none, and prints nothing.
 An empty trace is indistinguishable from a code path that never ran.
 
@@ -65,22 +65,22 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 CRATES = REPO / "crates"
 PAGE = REPO / "docs" / "architecture" / "diagnostic-levers.md"
 
+CALL = re.compile(r'(?:env::var(?:_os)?|env_var_cached!)\("(VERUM_[A-Z0-9_]+)"\)')
 BIND = re.compile(
     r"(?:if\s+let\s+(?:Ok|Some)\(([a-z_][a-z0-9_]*)\)|"
     r"let\s+(?:Ok|Some)\(([a-z_][a-z0-9_]*)\)|"
     r"let\s+(?:mut\s+)?([a-z_][a-z0-9_]*))\s*=\s*[^;]*"
-    r'env::var(?:_os)?\("(VERUM_[A-Z0-9_]+)"\)'
+    + CALL.pattern
 )
 # The FOURTH form, and the one that carried three levers past a census
 # that looked complete: `match env::var("L") { Ok(v) => … }`.  The name
 # is bound in an ARM, on a later line than the call.
-CALL = re.compile(r'env::var(?:_os)?\("(VERUM_[A-Z0-9_]+)"\)')
 ARM = re.compile(r"(?:Ok|Some)\(([a-z_][a-z0-9_]*)\)\s*=>")
 # The FIFTH form: the name arrives as a CLOSURE PARAMETER —
 # `env::var("L").map(|w| name.contains(&w))`.  Nothing is bound with
 # `let`, nothing is matched with an arm, so the four earlier forms walk
 # straight past it.
-CLOSURE = re.compile(r"\.(?:map|map_or|map_or_else|is_ok_and|and_then)\s*\(\s*\|"
+CLOSURE = re.compile(r"\.(?:map|map_or|map_or_else|is_ok_and|is_some_and|and_then)\s*\(\s*\|"
                      r"([a-z_][a-z0-9_]*)\|")
 ROW = re.compile(r"^\|\s*`(VERUM_[A-Z0-9_]+)`\s*\|", re.M)
 WINDOW = 60
@@ -106,6 +106,22 @@ def _candidates(lines: list[str], i: int) -> list[str]:
     return [c for c in cands if c]
 
 
+def _list_filter(window: str, var: str) -> bool:
+    """Follow a split value through a collected list to its actual comparison."""
+    for split in re.finditer(
+        rf"\blet\s+(\w+)\s*(?::[^;=]+)?=\s*{var}\.split\([^;]+\)\.collect\(\)\s*;",
+        window,
+    ):
+        name = re.escape(split[1])
+        if re.search(
+            rf"\b{name}\.iter\(\)\.any\(\|(\w+)\|\s*[\w.]+\."
+            r"(?:contains|starts_with|ends_with)\(\*?\1\)\)",
+            window[split.end():],
+        ):
+            return True
+    return False
+
+
 def _pattern_use(window: str, var: str) -> bool:
     """Is `var`'s VALUE used as a PATTERN in this window, not as a switch?
 
@@ -117,10 +133,10 @@ def _pattern_use(window: str, var: str) -> bool:
     v = re.escape(var)
     acc = r"(?:\.as_str\(\)|\.as_ref\(\)|\.trim\(\))*"
     if re.search(
-        rf"\.contains\(&?{v}\)|starts_with\(&?{v}\)|"
-        rf"ends_with\(&?{v}\)|split\(&?{v}\)|{v}\s*!=\s*\"\*\"",
+        rf"\.(?:contains|starts_with|ends_with|split)\(&?{v}{acc}\)|"
+        rf'{v}\s*!=\s*"\*"',
         window,
-    ):
+    ) or _list_filter(window, v):
         return True
     # `w == "*" || w == name` — equality against a NAME, not a literal.
     # The wildcard half confirms the value is a pattern rather than a
@@ -142,6 +158,16 @@ def _pattern_use(window: str, var: str) -> bool:
     return bool(named and wild)
 
 
+def _filter_at(lines: list[str], i: int) -> str | None:
+    call = CALL.search(lines[i])
+    if not call or lines[i].lstrip().startswith("//"):
+        return None
+    window = "\n".join(lines[i: i + 1 + WINDOW])
+    if any(_pattern_use(window, name) for name in _candidates(lines, i)):
+        return call[1]
+    return None
+
+
 def filter_shaped() -> dict[str, str]:
     """lever -> the first site where its value is used as a pattern."""
     out: dict[str, str] = {}
@@ -151,17 +177,10 @@ def filter_shaped() -> dict[str, str]:
         except OSError:
             continue
         for i, line in enumerate(lines):
-            c = CALL.search(line)
-            if not c or line.lstrip().startswith("//"):
+            if "VERUM_" not in line:
                 continue
-            lever = c.group(1)
-            if lever in out:
-                continue
-            cands = _candidates(lines, i)
-            if not cands:
-                continue
-            window = "\n".join(lines[i: i + 1 + WINDOW])
-            if any(_pattern_use(window, c) for c in cands):
+            lever = _filter_at(lines, i)
+            if lever and lever not in out:
                 out[lever] = f"{f.relative_to(REPO)}:{i + 1}"
     return out
 
@@ -175,6 +194,19 @@ def documented() -> set[str]:
 def self_test() -> int:
     bad = 0
     cases = {
+        "cached filter":
+            'if let Some(key) = crate::env_var_cached!("VERUM_A")\n'
+            '    && (key == "1" || key == name.as_str()) {}',
+        "cached optional closure":
+            'if crate::env_var_cached!("VERUM_A")\n'
+            '    .is_some_and(|key| key == "1" || key == name) {}',
+        "borrowed substring":
+            'if let Ok(key) = std::env::var("VERUM_A")\n'
+            '    && name.contains(key.as_str()) {}',
+        "list of substrings":
+            'let key = std::env::var("VERUM_A").unwrap_or_default();\n'
+            "let parts: Vec<&str> = key.split(',').collect();\n"
+            'if parts.iter().any(|piece| name.contains(piece)) {}',
         "closure parameter (carried CONST_RESOLVE)":
             'if std::env::var("VERUM_F").is_ok()\n'
             '    && std::env::var("VERUM_F")\n'
@@ -207,33 +239,20 @@ def self_test() -> int:
             'let Ok(pat) = std::env::var("VERUM_C") else { return; };\n'
             '    if n.starts_with(&pat) { eprintln!("y"); }\n',
     }
-    # The self-test used to REIMPLEMENT the detection inline, so it could
-    # not fail when the production path was wrong — and it did not, for
-    # three forms and six levers. It now calls the same two helpers
-    # `filter_shaped` calls, which is the only way a case here is evidence
-    # about the code that runs.
-    for label, src in cases.items():
-        lines = src.split("\n")
-        found = False
-        for i, line in enumerate(lines):
-            if not CALL.search(line):
-                continue
-            window = "\n".join(lines[i:])
-            if any(_pattern_use(window, c) for c in _candidates(lines, i)):
-                found = True
-        if not found:
-            print(f"self-test: {label} not recognised", file=sys.stderr)
-            bad += 1
-
-    flag = 'if std::env::var_os("VERUM_D").is_some() {\n    eprintln!("on");\n}\n'
-    lines = flag.split("\n")
-    for i, line in enumerate(lines):
-        m = BIND.search(line)
-        if m:
-            var = m.group(1) or m.group(2) or m.group(3)
-            v = re.escape(var)
-            if re.search(rf"\.contains\(&?{v}\)", "\n".join(lines[i + 1:])):
-                print("self-test: a presence flag was read as a filter", file=sys.stderr)
+    flags = {
+        "presence flag": 'if std::env::var_os("VERUM_D").is_some() {}',
+        "cached flag": 'if crate::env_var_cached!("VERUM_D").is_some_and(|v| v == "1") {}',
+        "unrelated list":
+            'let key = std::env::var("VERUM_D").unwrap_or_default();\n'
+            "let parts: Vec<_> = key.split(',').collect();\n"
+            'if others.iter().any(|piece| name.contains(piece)) {}',
+        "comment": '// let v = env::var("VERUM_D"); if name.contains(v) {}',
+    }
+    for fixtures, expected in ((cases, True), (flags, False)):
+        for label, src in fixtures.items():
+            lines = src.splitlines()
+            if any(_filter_at(lines, i) for i in range(len(lines))) != expected:
+                print(f"self-test: misclassified {label}", file=sys.stderr)
                 bad += 1
 
     if not documented():
@@ -253,7 +272,7 @@ def self_test() -> int:
         print(f"self-test: {bad} FAILED", file=sys.stderr)
         return 1
     print(f"[ok] self-test: {len(cases)} binding form(s) recognised, "
-          f"1 presence flag rejected, {len(documented())} row(s) parsed, "
+          f"{len(flags)} negative controls rejected, {len(documented())} row(s) parsed, "
           f"{anchor} present")
     return 0
 
