@@ -62,7 +62,7 @@ DOCS = pathlib.Path(_DOCS_ROOT) if _DOCS_ROOT else REPO.parent / "website" / "do
 
 OWNER = re.compile(
     r"^\s*(?:public\s+)?(?:type\s+([A-Z][A-Za-z0-9_]*)[^\n]*\bis\s+protocol"
-    r"|implement(?:\s*<[^>]*>)?\s+(?:([A-Z][A-Za-z0-9_]*)\s+for\s+([A-Z][A-Za-z0-9_]*)"
+    r"|implement(?:\s*<[^>]*>)?\s+(?:([A-Z][A-Za-z0-9_]*)(?:\s*<[^>]*>)?\s+for\s+([A-Z][A-Za-z0-9_]*)"
     r"|([A-Z][A-Za-z0-9_]*)))"
 )
 # THE MODIFIERS COME FROM `verum.ebnf`, NOT FROM WHAT TURNED UP FIRST:
@@ -249,6 +249,18 @@ def self_test() -> int:
     if set(ends) != {("A", "f"), ("B", "g")}:
         print(f"self-test: the owner outlived its block: {sorted(ends)}",
               file=sys.stderr)
+        bad += 1
+
+    generic_proto = harvest(
+        "implement Service<Int, Int> for Counter {\n"
+        "    async fn call(&mut self, amount: Int) -> Result<Int, Int> {\n"
+        "        Ok(amount)\n"
+        "    }\n"
+        "}\n"
+    )
+    if set(generic_proto) != {("Counter", "call")}:
+        print(f"self-test: generic protocol impl attributed method to protocol instead of concrete type: "
+              f"{sorted(generic_proto)}", file=sys.stderr)
         bad += 1
 
     for label, src, want in (

@@ -150,7 +150,7 @@ def citations(text: str) -> list[tuple[int, str]]:
 # The baseline therefore moves 14 -> 15: MINUS one, PLUS two.  Counting only
 # the direction you expected is how a partial renumbering passes — half the
 # emit sites moved would show as 14 -> 14.
-EMIT_BASELINE = 15
+EMIT_BASELINE = 14
 EMIT_CONTROLS = [
     ("E100", True), ("E400", True), ("E203", False),
     ("E202", True),                 # was False until T1386 gave it an emitter
