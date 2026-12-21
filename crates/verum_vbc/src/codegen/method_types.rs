@@ -650,14 +650,15 @@ impl VbcCodegen {
                 _ => receiver_type.map(str::to_owned),
             };
             if let Some(ref receiver_type) = receiver_type {
-                let base_type = VbcCodegen::strip_generic_args(receiver_type);
+                let normalized_receiver = VbcCodegen::normalize_slice_receiver_type_name(receiver_type);
+                let base_type = VbcCodegen::strip_generic_args(&normalized_receiver);
                 let qualified_method = format!("{}.{}", base_type, method.name);
                 if let Some(func_info) = self.ctx.lookup_function(&qualified_method)
                     && let Some(ref ret_type_name) = func_info.return_type_name
                 {
                     // Resolve generic return types (e.g., "V" → "Node" from Map<Int, Node>)
                     if let Some(resolved) =
-                        self.resolve_generic_return_type(receiver_type, base_type, ret_type_name)
+                        self.resolve_generic_return_type(&normalized_receiver, base_type, ret_type_name)
                     {
                         return Some(resolved);
                     }
@@ -669,7 +670,7 @@ impl VbcCodegen {
                     // receiver type here.  Mirrors the same fix
                     // in `infer_expr_type_name`'s MethodCall arm.
                     let after_self =
-                        VbcCodegen::substitute_self_in_type_name(ret_type_name, receiver_type);
+                        VbcCodegen::substitute_self_in_type_name(ret_type_name, &normalized_receiver);
                     // **Generic-param → concrete substitution**
                     // (task #12 §B): when the callee's
                     // `return_type_name` contains a generic
@@ -688,7 +689,7 @@ impl VbcCodegen {
                         .map(|_| ())
                         .and_then(|_| self.collection_type_params.get(base_type).cloned())
                         .unwrap_or_default();
-                    let args = VbcCodegen::split_generic_args(receiver_type);
+                    let args = VbcCodegen::split_generic_args(&normalized_receiver);
                     if !params.is_empty() && !args.is_empty() {
                         return Some(VbcCodegen::substitute_generic_params_in_type_name(
                             &after_self,
@@ -722,21 +723,23 @@ impl VbcCodegen {
         {
             let receiver_type = receiver_type.map(str::to_owned);
             if let Some(ref rt) = receiver_type {
-                let base_type = VbcCodegen::strip_generic_args(rt);
+                let normalized_rt = VbcCodegen::normalize_slice_receiver_type_name(rt);
+                let base_type = VbcCodegen::strip_generic_args(&normalized_rt);
                 let qualified_method = format!("{}.{}", base_type, method.name);
                 if let Some(func_info) = self.ctx.lookup_function(&qualified_method)
                     && let Some(ref ret_type_name) = func_info.return_type_name
                 {
                     // Resolve generic return types for non-Path receivers too
                     if let Some(resolved) =
-                        self.resolve_generic_return_type(rt, base_type, ret_type_name)
+                        self.resolve_generic_return_type(&normalized_rt, base_type, ret_type_name)
                     {
                         return Some(resolved);
                     }
                     // Same defensive `Self` substitution as
                     // above — applies to non-Path receivers
                     // (chained method calls, field-receivers).
-                    let after_self = VbcCodegen::substitute_self_in_type_name(ret_type_name, rt);
+                    let after_self =
+                        VbcCodegen::substitute_self_in_type_name(ret_type_name, &normalized_rt);
                     // Mirror the Path-receiver arm's generic-
                     // param substitution (task #12 §B): when
                     // the callee's ret_type_name contains a

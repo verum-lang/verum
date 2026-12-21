@@ -39794,6 +39794,24 @@ fn mark_register_from_return_type<'ctx>(
                 ) {
                     mark_register_from_return_type(ctx, reg, &target);
                 }
+            } else if let Some(scalar_name) = match *tid {
+                TypeId::U8 => Some("Byte"),
+                TypeId::I8 => Some("Int8"),
+                TypeId::I16 => Some("Int16"),
+                TypeId::U16 => Some("UInt16"),
+                TypeId::I32 => Some("Int32"),
+                TypeId::U32 => Some("UInt32"),
+                TypeId::U64 => Some("UInt64"),
+                TypeId::I128 => Some("Int128"),
+                TypeId::U128 => Some("UInt128"),
+                TypeId::INT => Some("Int"),
+                TypeId::CHAR => Some("Char"),
+                _ => None,
+            } {
+                // T1454: preserve sized integer and char scalar register identity
+                // from return/element types so CallM dispatch on a scalar element
+                // never degrades to the pointer-only runtime type switch.
+                ctx.set_scalar_register_type(reg, scalar_name.to_string());
             } else if let Some(vbc_mod) = ctx.vbc_module()
                 && let Some(type_name) = vbc_mod.get_type_name(*tid)
                 && !is_primitive_type_name(&type_name)

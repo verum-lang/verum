@@ -16416,7 +16416,8 @@ impl VbcCodegen {
                                     // its target. The same strip-then-resolve discipline is
                                     // applied at the inferred-type fallback path
                                     // (`infer_expr_type_name(receiver)` site below).
-                                    let bare_name = VbcCodegen::strip_generic_args(type_name);
+                                    let normalized = VbcCodegen::normalize_slice_receiver_type_name(type_name);
+                                    let bare_name = VbcCodegen::strip_generic_args(&normalized);
                                     let resolved_type = self.resolve_type_alias(bare_name);
                                     let base_type = VbcCodegen::strip_generic_args(&resolved_type);
                                     // NEWTYPE-METHOD-DISPATCH-QUALIFIED-1: when
@@ -16742,8 +16743,12 @@ impl VbcCodegen {
                     // nominal named U is still a nominal, regardless of spelling.
                     if self.ctx.generic_type_params.contains(base_type) {
                         method.name.to_string()
+                    } else if let Some(width) =
+                        crate::prim_mangle::PrimWidth::from_type_name(base_type)
+                    {
+                        crate::prim_mangle::dispatch_name(width, method.name.as_str())
                     } else {
-                        self.qualify_method_with_module_authority(&base_type, method.name.as_str())
+                        self.qualify_method_with_module_authority(base_type, method.name.as_str())
                             .unwrap_or_else(|| format!("{}.{}", base_type, method.name))
                     }
                 } else {
@@ -16863,8 +16868,12 @@ impl VbcCodegen {
                             let base_type = VbcCodegen::strip_generic_args(&derefed_type);
                             if self.ctx.generic_type_params.contains(base_type) {
                                 method.name.to_string()
+                            } else if let Some(width) =
+                                crate::prim_mangle::PrimWidth::from_type_name(base_type)
+                            {
+                                crate::prim_mangle::dispatch_name(width, method.name.as_str())
                             } else {
-                                self.qualify_method_with_module_authority(&base_type, method.name.as_str())
+                                self.qualify_method_with_module_authority(base_type, method.name.as_str())
                                     .unwrap_or_else(|| format!("{}.{}", base_type, method.name))
                             }
                         } else {
@@ -18277,12 +18286,60 @@ impl VbcCodegen {
         Some((return_type, substitution))
     }
 
+    /// Normalize rendered slice/array receiver type spellings (`[T]`, `[T; N]`,
+    /// `&[T]`, `&mut [T]`) to canonical `Slice<T>` so method-table lookup finds
+    /// `Slice.iter` / `Slice.iter_mut` and preserves the element type argument
+    /// (T1454).
+    pub(super) fn normalize_slice_receiver_type_name(ty: &str) -> std::borrow::Cow<'_, str> {
+        let mut s = ty.trim();
+        loop {
+            if let Some(rest) = s.strip_prefix("&mut ") {
+                s = rest.trim_start();
+            } else if let Some(rest) = s.strip_prefix("&checked mut ") {
+                s = rest.trim_start();
+            } else if let Some(rest) = s.strip_prefix("&checked ") {
+                s = rest.trim_start();
+            } else if let Some(rest) = s.strip_prefix("&unsafe mut ") {
+                s = rest.trim_start();
+            } else if let Some(rest) = s.strip_prefix("&unsafe ") {
+                s = rest.trim_start();
+            } else if let Some(rest) = s.strip_prefix('&') {
+                s = rest.trim_start();
+            } else {
+                break;
+            }
+        }
+        if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            // Split top-level `;` for fixed arrays `[T; N]`, respecting nested brackets/angles.
+            let mut depth = 0usize;
+            let mut split_at = None;
+            for (idx, ch) in inner.char_indices() {
+                match ch {
+                    '[' | '<' | '(' => depth += 1,
+                    ']' | '>' | ')' => depth = depth.saturating_sub(1),
+                    ';' if depth == 0 => {
+                        split_at = Some(idx);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let elem = split_at.map(|i| &inner[..i]).unwrap_or(inner).trim();
+            if !elem.is_empty() {
+                return std::borrow::Cow::Owned(format!("Slice<{elem}>"));
+            }
+        }
+        std::borrow::Cow::Borrowed(s)
+    }
+
     fn resolved_method_return_type_name(
         &self,
         receiver: &str,
         method: &str,
         explicit: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> Option<String> {
+        let normalized = Self::normalize_slice_receiver_type_name(receiver);
+        let receiver = normalized.as_ref();
         if let Some(result) = self.declared_method_result_type(receiver, method, explicit) {
             if let Some(name) = self.scoped_callable_type_name(&result, Some(&self.ctx.current_generic_param_ids)) {
                 return Some(name.to_string());
@@ -20104,7 +20161,11 @@ impl VbcCodegen {
                 self.bind_owned_iteration_item(pattern, elem_reg, &item)?
             }
             Some(item) => { self.bind_typed_pattern(pattern, elem_reg, &item, None)?; None }
-            None => { self.compile_pattern_bind(pattern, elem_reg)?; None }
+            None => {
+                self.compile_pattern_bind(pattern, elem_reg)?;
+                self.bind_for_loop_fallback_types(pattern, iter, None);
+                None
+            }
         };
 
         Ok(ActiveIteration {
@@ -20362,78 +20423,8 @@ impl VbcCodegen {
                 self.ctx.register_variable_type(&binder, var_type);
             }
         }
-        if item_type.is_none()
-            && let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind
-            && let Some(iter_ty) =
-                self.extract_expr_type_name(container_for_element.unwrap_or(iter))
-        {
-            let first_inner = self.extract_inner_types(&iter_ty);
-            let elem_ty = if iter_ty.starts_with("List<")
-                || iter_ty.starts_with("Set<")
-                || iter_ty.starts_with("Deque<")
-                || iter_ty.starts_with("BinaryHeap<")
-                || iter_ty.starts_with("BTreeSet<")
-                || iter_ty.starts_with("Range<")
-                || iter_ty.starts_with("RangeInclusive<")
-            {
-                first_inner.first().cloned()
-            } else {
-                None
-            };
-            // ITER-BINDER-CHAR-1: Text's iterator factories yield KNOWN
-            // element types the container branch above can't see (their
-            // receiver is a Text, not a generic container). Without the
-            // binder type, `ch.to_ascii_uppercase()` inside
-            // `for ch in s.chars()` mis-dispatched through the RTS
-            // switch — a Char is a NaN-boxed SCALAR at runtime, the
-            // pointer-plausibility guard sent it to the 0-returning
-            // default, and every to_ascii_* built NUL-filled strings at
-            // Tier-1 (interp dispatches on the value model and was
-            // fine). The factory method IS the carried fact.
-            let elem_ty = elem_ty.or_else(|| {
-                if let verum_ast::ExprKind::MethodCall { method, .. } = &iter.kind {
-                    if std::env::var("VERUM_TRACE_BINDER").is_ok() {
-                        eprintln!(
-                            "[binder] for-loop factory method='{}' binder='{}'",
-                            method.name, name.name
-                        );
-                    }
-                    match method.name.as_str() {
-                        "chars" | "char_indices" => Some("Char".to_string()),
-                        "bytes" => Some("Byte".to_string()),
-                        "lines" | "split_whitespace" | "words" => Some("Text".to_string()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-            if let Some(t) = elem_ty {
-                let binder = name.name.to_string();
-                self.ctx
-                    .variable_type_names
-                    .insert(binder.clone(), t.clone());
-                let var_type = self.type_name_to_var_type(&t);
-                self.ctx.register_variable_type(&binder, var_type);
-            }
-            // ITER-BINDER-IS-REF-1 (#44-B): `iter()`/`iter_mut()` yield
-            // Item = &T — the loop binder is a REFERENCE. Record the
-            // carried fact in `reference_bindings` (the marker
-            // TYPE-DEREF-4 consults) so `*m` inside the body lowers to
-            // the built-in reference deref, NOT the pointee type's
-            // `Deref` impl — `*m == *m` over `cases.iter()` on
-            // Maybe.None called `Maybe.deref()` and panicked
-            // ("called deref() on None"; law_eq_reflexive_on_maybe).
-            // `into_iter`/plain-container iteration binds by VALUE and
-            // stays unmarked.
-            if let verum_ast::ExprKind::MethodCall { method, .. } = &iter.kind
-                && matches!(method.name.as_str(), "iter" | "iter_mut")
-                && let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind
-            {
-                self.ctx
-                    .reference_bindings
-                    .insert(name.name.to_string());
-            }
+        if item_type.is_none() {
+            self.bind_for_loop_fallback_types(pattern, iter, container_for_element);
         }
 
         Ok(ActiveIteration {
@@ -20441,6 +20432,114 @@ impl VbcCodegen {
             element: elem_reg,
             cursor: IterationCursor::Native { iterable: iter_reg, cursor, limit },
         })
+    }
+
+    /// Fallback binder typing for `for x in <iter>` when declaration-owned
+    /// `Iterator::Item` / `IntoIterator::Item` is absent (e.g. slice iterators
+    /// `bs.iter()` over `&[Byte]`, fixed arrays `[T; N]`, or stdlib factories).
+    /// Shared across both `begin_iteration` and `begin_protocol_iteration` so
+    /// element receivers like `(*b).to_int()` never degrade to bare `to_int`
+    /// (T1454).
+    fn bind_for_loop_fallback_types(
+        &mut self,
+        pattern: &verum_ast::Pattern,
+        iter: &Expr,
+        container_for_element: Option<&Expr>,
+    ) {
+        let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind else {
+            return;
+        };
+        let target_expr = container_for_element.unwrap_or_else(|| match &iter.kind {
+            ExprKind::MethodCall { receiver, method, .. }
+                if matches!(method.name.as_str(), "iter" | "iter_mut" | "into_iter") =>
+            {
+                receiver.as_ref()
+            }
+            _ => iter,
+        });
+        let raw_ty = self
+            .extract_expr_type_name(target_expr)
+            .or_else(|| self.infer_expr_type_name(target_expr))
+            .or_else(|| {
+                if !std::ptr::eq(target_expr, iter) {
+                    self.extract_expr_type_name(iter)
+                        .or_else(|| self.infer_expr_type_name(iter))
+                } else {
+                    None
+                }
+            });
+
+        let mut yields_reference = matches!(
+            &iter.kind,
+            ExprKind::MethodCall { method, .. } if matches!(method.name.as_str(), "iter" | "iter_mut")
+        );
+
+        let elem_ty = raw_ty.as_deref().and_then(|raw| {
+            let normalized = Self::normalize_slice_receiver_type_name(raw);
+            let s = normalized.as_ref();
+            if s.starts_with("SliceIter<")
+                || s.starts_with("SliceIterMut<")
+                || s.starts_with("ListIter<")
+                || s.starts_with("ListIterMut<")
+            {
+                yields_reference = true;
+            }
+            if s.starts_with("Slice<")
+                || s.starts_with("SliceIter<")
+                || s.starts_with("SliceIterMut<")
+                || s.starts_with("ListIter<")
+                || s.starts_with("ListIterMut<")
+                || s.starts_with("List<")
+                || s.starts_with("Set<")
+                || s.starts_with("Deque<")
+                || s.starts_with("BinaryHeap<")
+                || s.starts_with("BTreeSet<")
+                || s.starts_with("Range<")
+                || s.starts_with("RangeInclusive<")
+            {
+                self.extract_inner_types(s).first().cloned()
+            } else {
+                None
+            }
+        });
+
+        let elem_ty = elem_ty.or_else(|| {
+            if let ExprKind::MethodCall { method, .. } = &iter.kind {
+                if std::env::var("VERUM_TRACE_BINDER").is_ok() {
+                    eprintln!(
+                        "[binder] for-loop factory method='{}' binder='{}'",
+                        method.name, name.name
+                    );
+                }
+                match method.name.as_str() {
+                    "chars" | "char_indices" => Some("Char".to_string()),
+                    "bytes" => Some("Byte".to_string()),
+                    "lines" | "split_whitespace" | "words" => Some("Text".to_string()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+
+        if let Some(t) = elem_ty {
+            let binder = name.name.to_string();
+            self.ctx
+                .variable_type_names
+                .insert(binder.clone(), t.clone());
+            let var_type = self.type_name_to_var_type(&t);
+            self.ctx.register_variable_type(&binder, var_type);
+        }
+
+        // ITER-BINDER-IS-REF-1 (#44-B): `iter()`/`iter_mut()` and `SliceIter` /
+        // `ListIter` yield Item = &T — mark the binder in `reference_bindings`
+        // so `*b` lowers to built-in reference deref rather than the pointee's
+        // `Deref` impl.
+        if yields_reference {
+            self.ctx
+                .reference_bindings
+                .insert(name.name.to_string());
+        }
     }
 
     fn finish_iteration(&mut self, mut iteration: ActiveIteration) -> CodegenResult<()> {
