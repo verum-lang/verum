@@ -2441,7 +2441,8 @@ impl TypeChecker {
                 .register_type_alias(alias_key.clone(), target_ty.clone());
             if !parameters.is_empty() {
                 self.unifier
-                    .register_type_alias_params(alias_key, parameters.clone());
+                    .register_type_alias_params(alias_key.clone(), parameters.clone());
+                self.register_metadata_alias_type_params(&alias_key, parameters.as_slice());
             }
         };
         publish(registration_key.clone());
@@ -2862,7 +2863,8 @@ impl TypeChecker {
                 .register_type_alias(alias_key.clone(), target_ty.clone());
             if !parameters.is_empty() {
                 self.unifier
-                    .register_type_alias_params(alias_key, parameters.clone());
+                    .register_type_alias_params(alias_key.clone(), parameters.clone());
+                self.register_metadata_alias_type_params(&alias_key, parameters.as_slice());
             }
         };
         publish(registration_key.clone());
@@ -2874,6 +2876,77 @@ impl TypeChecker {
             publish(canonical_key);
         }
         Some(target.clone())
+    }
+
+    pub(super) fn register_metadata_alias_type_params(&mut self, alias_key: &Text, parameters: &[Text]) {
+        if parameters.is_empty()
+            || (!alias_key.contains(".")
+                && self.current_module_declared_types.contains(alias_key.as_str()))
+        {
+            return;
+        }
+        let parameters_key = format!("__type_params_{alias_key}");
+        if self.ctx.lookup_type(&parameters_key).is_some() {
+            return;
+        }
+        let params_record = parameters
+            .iter()
+            .map(|parameter| {
+                let slot = Type::Named {
+                    path: Path::single(Ident::new(parameter.as_str(), Span::default())),
+                    args: List::new(),
+                };
+                (parameter.clone(), slot)
+            })
+            .collect();
+        self.ctx
+            .define_type(parameters_key, Type::Record(params_record));
+    }
+
+    pub(super) fn push_metadata_member_type_names(
+        raw: &str,
+        type_desc: &crate::core_metadata::TypeDescriptor,
+        metadata: Option<&crate::core_metadata_index::CoreMetadataIndex>,
+        pending: &mut Vec<Text>,
+    ) {
+        let parsed = super::helpers::parse_metadata_member_type(raw, type_desc, metadata);
+        let start = pending.len();
+        Self::push_referenced_type_names(&parsed, pending);
+        let Some(metadata) = metadata else {
+            return;
+        };
+        let owner = type_desc
+            .origin_module_path
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&type_desc.module_path);
+        if owner.is_empty() {
+            return;
+        }
+        let end = pending.len();
+        for idx in start..end {
+            let entry = pending[idx].clone();
+            if entry.contains(".")
+                || type_desc
+                    .generic_params
+                    .iter()
+                    .any(|gp| gp.name.as_str() == entry.as_str())
+            {
+                continue;
+            }
+            let sibling: Text = format!("{owner}.{entry}").into();
+            if metadata.contains_type(sibling.as_str()) {
+                pending.push(sibling);
+            } else if let Some(target) = metadata
+                .get_declaration_type_bindings(owner.as_str())
+                .and_then(|bindings| bindings.get(&entry))
+                .and_then(|target| target.as_ref())
+            {
+                if metadata.contains_type(target.as_str()) {
+                    pending.push(target.clone());
+                }
+            }
+        }
     }
 
     pub(super) fn register_metadata_resource_discipline(&mut self, descriptor: &crate::core_metadata::TypeDescriptor) {
@@ -3149,18 +3222,30 @@ impl TypeChecker {
             if let crate::core_metadata::TypeDescriptorKind::Variant { cases } = &type_desc.kind {
                 register_variant_signature_for_lazy(self, name, &type_desc, cases, pending);
             }
-            // Record fields — push field type names into `pending`.
+            // Record fields — parse field type strings and push referenced type names into `pending`.
             if let crate::core_metadata::TypeDescriptorKind::Record { fields } = &type_desc.kind {
                 for f in fields.iter() {
                     if !f.ty.is_empty() {
-                        pending.push(f.ty.clone());
+                        Self::push_metadata_member_type_names(
+                            f.ty.as_str(),
+                            type_desc,
+                            Some(metadata.as_ref()),
+                            pending,
+                        );
                     }
                 }
             }
             // Generic param defaults — also dependencies.
             for gp in type_desc.generic_params.iter() {
                 if let Maybe::Some(default_text) = &gp.default {
-                    pending.push(default_text.clone());
+                    if !default_text.is_empty() {
+                        Self::push_metadata_member_type_names(
+                            default_text.as_str(),
+                            type_desc,
+                            Some(metadata.as_ref()),
+                            pending,
+                        );
+                    }
                 }
             }
         }

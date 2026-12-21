@@ -475,3 +475,71 @@ fn storage_authority_requires_the_complete_type_parameter_roster() {
         assert!(checker.declared_runtime_storage_carrier(&"core.base.memory.Shared".into()).is_none());
     }
 }
+
+#[test]
+fn mounted_generic_sum_redirects_and_metadata_aliases_preserve_owned_loan_shapes() {
+    use verum_ast::{Ident, Span, ty::Path};
+
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path("core.base.result");
+    let result_module = verum_fast_parser::Parser::new(
+        "public type Result<T, E> is Ok(T) | Err(E);",
+    )
+    .parse_module()
+    .unwrap();
+    assert!(checker.prepare_module_declarations(&result_module).is_empty());
+
+    checker.set_current_module_path("core.io.protocols");
+    let err_module = verum_fast_parser::Parser::new(
+        "public type IoErrorKind is WriteZero | Other;
+         public type StreamError is { kind: IoErrorKind, code: Int };",
+    )
+    .parse_module()
+    .unwrap();
+    assert!(checker.prepare_module_declarations(&err_module).is_empty());
+
+    // Simulate prelude/mounted argless redirects (`Result` and renamed `Res`)
+    // plus an unexpanded generic metadata alias (`IoResult<T>`).
+    checker.set_current_module_path("client");
+    let redirect = Type::Named {
+        path: TypeChecker::text_to_path(&verum_common::Text::from("core.base.result.Result")),
+        args: List::new(),
+    };
+    checker.ctx.define_type("Result", redirect.clone());
+    checker.ctx.define_type("Res", redirect);
+
+    let stream_err = owned_container_type("core.io.protocols.StreamError", List::new());
+    let io_target = Type::Named {
+        path: Path::single(Ident::new("Result", Span::default())),
+        args: List::from_iter([
+            Type::Named {
+                path: Path::single(Ident::new("T", Span::default())),
+                args: List::new(),
+            },
+            stream_err.clone(),
+        ]),
+    };
+    checker.ctx.define_alias("IoResult", io_target.clone());
+    checker.unifier.register_type_alias("IoResult".into(), io_target);
+    checker.unifier.register_type_alias_params("IoResult".into(), List::from_single("T".into()));
+    checker.register_metadata_alias_type_params(&"IoResult".into(), &["T".into()]);
+
+    for name in ["Result", "Res"] {
+        let owned = owned_container_type(name, List::from_iter([Type::Int, stream_err.clone()]));
+        let borrowed = owned_container_type(
+            name,
+            List::from_iter([Type::reference(false, Type::Int), stream_err.clone()]),
+        );
+        assert!(!checker.carries_stored_loan(&owned), "{name}<Int, StreamError> must be owned");
+        assert!(checker.carries_stored_loan(&borrowed), "{name}<&Int, StreamError> must carry a loan");
+    }
+
+    let alias_owned = owned_container_type("IoResult", List::from_single(Type::Int));
+    let alias_borrowed = owned_container_type(
+        "IoResult",
+        List::from_single(Type::reference(false, Type::Int)),
+    );
+    assert!(!checker.carries_stored_loan(&alias_owned), "IoResult<Int> must be owned");
+    assert!(checker.carries_stored_loan(&alias_borrowed), "IoResult<&Int> must carry a loan");
+}

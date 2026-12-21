@@ -176,3 +176,121 @@ incremental = false
         }
     }
 }
+
+#[test]
+fn write_future_application_client_checks_and_runs_while_borrowing_futures_still_fail_e312() {
+    let manifest = r#"[cog]
+name = "wfclient"
+version = "0.1.0"
+[language]
+profile = "application"
+[dependencies]
+stdlib = "0.1"
+[build]
+incremental = false
+"#;
+
+    // Positive: application client awaiting owned WriteFuture<TcpStream>.
+    let positive_source = r#"
+mount core.async.io_protocols.WriteFuture;
+mount core.net.addr.{Ipv4Addr, SocketAddr, SocketAddrV4};
+mount core.net.tcp.{TcpListener, TcpStream};
+
+async fn send_six() -> Int {
+    let listener = TcpListener.bind(SocketAddr.V4(SocketAddrV4.new(Ipv4Addr.localhost(), 0))).unwrap();
+    let mut client = TcpStream.connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept_async().await.unwrap();
+    let msg = "abcdef";
+    let write: WriteFuture<TcpStream> = WriteFuture.new(server, msg.into_bytes());
+    let count = write.await.unwrap();
+    let mut got: List<Byte> = [];
+    while got.len() < count {
+        let mut chunk: List<Byte> = List.with_capacity(16);
+        let n = client.read_async(&mut chunk).await.unwrap();
+        assert(n > 0);
+        for b in chunk { got.push(b); }
+    }
+    assert_eq(got.len(), 6);
+    assert_eq(got[0], 'a' as Byte);
+    assert_eq(got[5], 'f' as Byte);
+    count
+}
+
+async fn main() {
+    let count = send_six().await;
+    print(f"wrote={count}");
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("verum.toml"), manifest).unwrap();
+    fs::write(root.join("src/main.vr"), positive_source).unwrap();
+    invoke(root, &["check"], true);
+    let (out, err) = invoke(root, &["run", "--tier", "interpret"], true);
+    assert_eq!(out.trim(), "wrote=6", "{err}");
+
+    // Negative controls: ephemeral futures returning references (directly or
+    // inside Result<&Int, StreamError>) MUST still be rejected with E312.
+    for (label, negative_source) in [
+        (
+            "ephemeral_direct_ref",
+            r#"
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type BadRefFuture is { value: Int };
+implement Future for BadRefFuture {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> {
+        Poll.Ready(&self.value)
+    }
+}
+
+async fn escape() -> &Int {
+    let f = BadRefFuture { value: 7 };
+    f.await
+}
+
+fn main() {}
+"#,
+        ),
+        (
+            "ephemeral_result_ref",
+            r#"
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.io.protocols.StreamError;
+
+type BadResultFuture is { value: Int };
+implement Future for BadResultFuture {
+    type Output = Result<&Int, StreamError>;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Result<&Int, StreamError>> {
+        Poll.Ready(Result.Ok(&self.value))
+    }
+}
+
+async fn escape() -> Result<&Int, StreamError> {
+    let f = BadResultFuture { value: 7 };
+    f.await
+}
+
+fn main() {}
+"#,
+        ),
+    ] {
+        let neg = tempfile::tempdir().unwrap();
+        let neg_root = neg.path();
+        fs::create_dir(neg_root.join("src")).unwrap();
+        fs::write(neg_root.join("verum.toml"), manifest).unwrap();
+        fs::write(neg_root.join("src/main.vr"), negative_source).unwrap();
+        let (out, err) = invoke(neg_root, &["check"], false);
+        let diag = format!("{out}\n{err}");
+        assert!(
+            diag.contains("E312"),
+            "{label}: expected E312 rejection, got:\n{diag}"
+        );
+    }
+}

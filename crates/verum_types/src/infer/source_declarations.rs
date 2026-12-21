@@ -1307,6 +1307,38 @@ impl TypeChecker {
     }
 
     /// A concrete poll can return an earlier loan held by the Future or an
+    /// Demand-load any archived stdlib layouts and aliases reachable from `ty`
+    /// so `carries_stored_loan` inspects real declarations instead of hitting
+    /// conservative `None` fallbacks under sharded `VRMETA2\0` loading.
+    fn ensure_stored_loan_layouts_loaded(&mut self, ty: &Type) {
+        let Some(metadata) = self.core_metadata.clone() else {
+            return;
+        };
+        self.ensure_aliases_in_type_loaded(ty);
+        let normalized = self.unifier.normalize_aliases(ty);
+        let mut names = Vec::new();
+        Self::push_referenced_type_names(ty, &mut names);
+        Self::push_referenced_type_names(&normalized, &mut names);
+        for name in names {
+            if name.contains(".") {
+                if metadata.contains_type(name.as_str()) {
+                    self.ensure_stdlib_type_loaded_transitive(&name);
+                }
+                continue;
+            }
+            if self.current_module_declared_types.contains(name.as_str()) {
+                continue;
+            }
+            let has_layout = self.ctx.lookup_type(&format!("__struct_fields_{name}")).is_some()
+                || self.ctx.lookup_type(&format!("__newtype_inner_{name}")).is_some()
+                || self.ctx.lookup_type(&format!("__tuple_fields_{name}")).is_some()
+                || self.ctx.type_aliases.contains_key(&name);
+            if !has_layout && metadata.contains_type(name.as_str()) {
+                self.ensure_stdlib_type_loaded_transitive(&name);
+            }
+        }
+    }
+
     /// address inside the Future itself. Its implicit polling Context is
     /// retired before the await expression returns to its caller.
     pub(super) fn observe_concrete_await_result(
@@ -1330,6 +1362,7 @@ impl TypeChecker {
             self.check_instantiated_receiver_conditions(receiver, std::slice::from_ref(&bound), site)?;
         }
 
+        self.ensure_stored_loan_layouts_loaded(output);
         let result_may_borrow = self.carries_stored_loan(output);
         if matches!(receiver, Type::Var(_)) && result_may_borrow {
             let origins = self.awaited_parameter_payload(operand, receiver)

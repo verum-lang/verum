@@ -2068,22 +2068,33 @@ pub(crate) fn register_variant_signature_for_lazy(
             parents.push(name.clone());
         }
     }
-    // Push payload type names → pending so the lazy loader
-    // closure picks them up.
+    // Push referenced payload type names → pending so the lazy loader
+    // closure picks up parameterized types like `Maybe<Text>` as well.
+    let metadata = checker.core_metadata.as_deref();
     for case in cases.iter() {
         if let Maybe::Some(payload) = &case.payload {
             match payload {
                 crate::core_metadata::VariantPayload::Tuple(types) => {
                     for t in types.iter() {
                         if !t.is_empty() {
-                            pending.push(t.clone());
+                            TypeChecker::push_metadata_member_type_names(
+                                t.as_str(),
+                                type_desc,
+                                metadata,
+                                pending,
+                            );
                         }
                     }
                 }
                 crate::core_metadata::VariantPayload::Record(fields) => {
                     for f in fields.iter() {
                         if !f.ty.is_empty() {
-                            pending.push(f.ty.clone());
+                            TypeChecker::push_metadata_member_type_names(
+                                f.ty.as_str(),
+                                type_desc,
+                                metadata,
+                                pending,
+                            );
                         }
                     }
                 }

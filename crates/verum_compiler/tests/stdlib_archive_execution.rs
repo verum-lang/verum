@@ -971,3 +971,118 @@ fn scalar_static_calls_keep_their_archive_method_owners() {
     );
     assert_eq!(execute_main(module), 42);
 }
+
+#[test]
+fn write_future_handles_tcp_await_direct_poll_short_writes_empty_and_write_zero() {
+    let source = r#"
+        module app;
+        mount core.async.future.Future;
+        mount core.async.io_protocols.{AsyncWrite, WriteFuture};
+        mount core.async.poll.Poll;
+        mount core.async.waker.{Context, noop_waker};
+        mount core.collections.list.List;
+        mount core.io.protocols.{IoErrorKind, IoResult};
+        mount core.net.addr.{Ipv4Addr, SocketAddr, SocketAddrV4};
+        mount core.net.tcp.{TcpListener, TcpStream};
+
+        type ChunkWriter is {
+            max_chunk: Int,
+            received: List<Byte>,
+            calls: Int,
+        };
+
+        implement AsyncWrite for ChunkWriter {
+            fn poll_write(&mut self, _cx: &mut Context, buf: List<Byte>) -> Poll<IoResult<Int>> {
+                self.calls = self.calls + 1;
+                let n = if buf.len() > self.max_chunk { self.max_chunk } else { buf.len() };
+                let mut i = 0;
+                while i < n {
+                    self.received.push(buf[i]);
+                    i = i + 1;
+                }
+                Poll.Ready(Result.Ok(n))
+            }
+            fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+            fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+        }
+
+        type ZeroWriter is {};
+        implement AsyncWrite for ZeroWriter {
+            fn poll_write(&mut self, _cx: &mut Context, _buf: List<Byte>) -> Poll<IoResult<Int>> {
+                Poll.Ready(Result.Ok(0))
+            }
+            fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+            fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+        }
+
+        async fn run_checks() -> Int {
+            // 1. Direct polls: empty buffer resolves immediately to Ok(0).
+            let waker = noop_waker();
+            let mut cx = Context.from_waker(&waker);
+            let mut empty_wf = WriteFuture.new(
+                ChunkWriter { max_chunk: 2, received: [], calls: 0 },
+                [],
+            );
+            let empty_res = match empty_wf.poll(&mut cx) {
+                Poll.Ready(Result.Ok(n)) => n,
+                _ => return -1,
+            };
+            if empty_res != 0 { return -2; }
+
+            // 2. Direct polls: short writes (2 bytes/poll for 6 bytes -> Pending, Pending, Ready(6)).
+            let mut short_wf = WriteFuture.new(
+                ChunkWriter { max_chunk: 2, received: [], calls: 0 },
+                "abcdef".into_bytes(),
+            );
+            if !(short_wf.poll(&mut cx) is Poll.Pending) { return -3; }
+            if !(short_wf.poll(&mut cx) is Poll.Pending) { return -4; }
+            let short_total = match short_wf.poll(&mut cx) {
+                Poll.Ready(Result.Ok(n)) => n,
+                _ => return -5,
+            };
+            if short_total != 6 { return -6; }
+
+            // 3. Direct poll: zero write on non-empty buffer returns IoErrorKind.WriteZero.
+            let mut zero_wf = WriteFuture.new(ZeroWriter {}, "x".into_bytes());
+            let got_write_zero = match zero_wf.poll(&mut cx) {
+                Poll.Ready(Result.Err(err)) => err.kind() is IoErrorKind.WriteZero,
+                _ => false,
+            };
+            if !got_write_zero { return -7; }
+
+            // 4. Awaited short-write WriteFuture drives to completion.
+            let awaited_short = WriteFuture.new(
+                ChunkWriter { max_chunk: 2, received: [], calls: 0 },
+                "abcdef".into_bytes(),
+            ).await.unwrap();
+            if awaited_short != 6 { return -8; }
+
+            // 5. Public TCP loopback awaiting WriteFuture<TcpStream> and verifying exact peer bytes.
+            let listener = TcpListener.bind(SocketAddr.V4(SocketAddrV4.new(Ipv4Addr.localhost(), 0))).unwrap();
+            let mut client = TcpStream.connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept_async().await.unwrap();
+            let msg = "abcdef";
+            let write: WriteFuture<TcpStream> = WriteFuture.new(server, msg.into_bytes());
+            let count = write.await.unwrap();
+            if count != 6 { return -9; }
+            let expected = "abcdef".into_bytes();
+            let mut got: List<Byte> = [];
+            while got.len() < 6 {
+                let mut chunk: List<Byte> = List.with_capacity(16);
+                let n = client.read_async(&mut chunk).await.unwrap();
+                if n <= 0 { return -10; }
+                for b in chunk { got.push(b); }
+            }
+            if got.len() != 6 { return -11; }
+            let mut idx = 0;
+            while idx < 6 {
+                if got[idx] != expected[idx] { return -12; }
+                idx = idx + 1;
+            }
+            73
+        }
+
+        async fn main() -> Int { run_checks().await }
+    "#;
+    assert_eq!(execute_from_archive(source), 73);
+}

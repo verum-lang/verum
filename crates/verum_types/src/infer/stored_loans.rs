@@ -338,7 +338,9 @@ impl TypeChecker {
             (body, slots.as_slice(), None, true)
         } else {
             let body = fields.or_else(|| self.ctx.lookup_type(name))?;
-            if self.conversion_nominal_head(body).is_some_and(|(owner, _)| owner == *name) {
+            if self.conversion_nominal_head(body).is_some_and(|(owner, body_args)| {
+                owner == *name || (fields.is_none() && arity > 0 && body_args.is_empty())
+            }) {
                 return None;
             }
             let parameters = match self.ctx.lookup_type(&format!("__type_params_{name}")) {
@@ -551,6 +553,27 @@ impl TypeChecker {
                         }
                     } else if self.has_registered_scalar_storage(node.ty) {
                         continue;
+                    }
+                    if scopes[node.scope].namespace.is_none() && !name.contains(".") {
+                        // A mounted or renamed sum/record (e.g. prelude `Result` or
+                        // `mount core.base.result.Result as Res`) is stored in `ctx`
+                        // as an argless nominal redirect (`Named("core.base.result.Result", [])`).
+                        // Follow the redirect chain while retaining the caller's type arguments.
+                        while self.ctx.lookup_type(&format!("__struct_fields_{name}")).is_none()
+                            && self.ctx.lookup_type(&format!("__newtype_inner_{name}")).is_none()
+                            && self.ctx.lookup_type(&format!("__tuple_fields_{name}")).is_none()
+                            && !self.ctx.type_aliases.contains_key(&name)
+                            && let Some(redirect) = self.ctx.lookup_type(&name)
+                            && let Some((target, redirect_args)) = self.conversion_nominal_head(redirect)
+                            && redirect_args.is_empty()
+                            && target != name
+                        {
+                            remaining = remaining.checked_sub(1)?;
+                            name = target;
+                            if name.contains(".") {
+                                break;
+                            }
+                        }
                     }
                     if linear && !name.contains(".") {
                         if let Some((declaration, owner)) = self.declaring_source_type_declaration(&name) {
