@@ -568,8 +568,10 @@ impl Unifier {
 
     fn resolve_aliased_head_name(&self, name: &str) -> Option<String> {
         let mut current = Text::from(name);
+        let mut visited = verum_common::Set::new();
+        visited.insert(current.clone());
         let mut step = false;
-        loop {
+        for _ in 0..64 {
             let target = match self.type_aliases.get(&current) {
                 Some(t) => t,
                 None => return if step { Some(current.to_string()) } else { None },
@@ -613,13 +615,17 @@ impl Unifier {
                 _ => None,
             };
             match head {
-                Some(h) if h.as_str() != current.as_str() => {
+                Some(h) if visited.insert(h.clone()) => {
                     current = h;
                     step = true;
                 }
-                _ => return if step { Some(current.to_string()) } else { None },
+                // Cyclic alias chain (1-cycle, 2-cycle, or lasso): never loop
+                // and never claim a terminal nominal head.
+                Some(_) => return None,
+                None => return if step { Some(current.to_string()) } else { None },
             }
         }
+        None
     }
 
     /// Helper: check `name` against `set`, falling back to the
