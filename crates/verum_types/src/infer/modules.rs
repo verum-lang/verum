@@ -17827,18 +17827,20 @@ impl TypeChecker {
                     }
                 }
             }
-            let consumed_for_cleanup = (tc.type_registry.explicit_input_target(span).is_none()
-                && kind == Some(crate::core_metadata::ReceiverKind::SelfValue))
-                .then_some((receiver, receiver_type.as_ref()));
-            tc.retain_returned_cleanup_writes(
-                &result.ty,
-                args,
-                parameters,
-                borrow,
-                consumed_for_cleanup,
-                preserves_input_payloads,
-                span,
-            )?;
+            if preserves_input_payloads || preserves_conditional_self {
+                let consumed_for_cleanup = (tc.type_registry.explicit_input_target(span).is_none()
+                    && kind == Some(crate::core_metadata::ReceiverKind::SelfValue))
+                    .then_some((receiver, receiver_type.as_ref()));
+                tc.retain_returned_cleanup_writes(
+                    &result.ty,
+                    args,
+                    parameters,
+                    borrow,
+                    consumed_for_cleanup,
+                    preserves_input_payloads,
+                    span,
+                )?;
+            }
             Ok(result)
         })
     }

@@ -977,28 +977,177 @@ impl TypeChecker {
         ty: &Type,
         span: Span,
     ) -> DropWriteFootprint {
-        let ty = self.unifier.apply(ty);
-        if !self.may_store_writable_reference(&ty) {
+        let root = self.unifier.apply(ty);
+        if !self.may_store_writable_reference(&root) {
             return DropWriteFootprint::NoLoanWrites;
         }
-        if self.return_value_has_trivial_cleanup(&ty) || self.has_builtin_cleanup(&ty) {
+        if self.return_value_has_trivial_cleanup(&root) || self.has_builtin_cleanup(&root) {
             return DropWriteFootprint::NoLoanWrites;
         }
-        let mut drop_calls = List::new();
-        if !self.storage_cleanup(&ty, span, Some(&mut drop_calls)) {
-            return DropWriteFootprint::MayWriteLoans;
-        }
-        if drop_calls.is_empty() {
-            return DropWriteFootprint::NoLoanWrites;
-        }
+        let mut pending = List::from_single(root);
+        let mut visited: Set<Text> = Set::new();
         let mut remaining = MAX_SOURCE_CALL_STEPS;
-        for obligation in &drop_calls {
-            let (declaration, receiver_ty) = obligation.drop_target();
-            let Some(receiver_ty) = receiver_ty else {
+        while let Some(raw) = pending.pop() {
+            let Some(next) = remaining.checked_sub(1) else {
                 return DropWriteFootprint::MayWriteLoans;
             };
-            let receiver_inner = self.unwrap_reference_type(receiver_ty).clone();
-            if !self.drop_body_is_loan_write_free(&receiver_inner, declaration, &mut remaining) {
+            remaining = next;
+            let node = self.unifier.apply(&raw);
+            if !self.may_store_writable_reference(&node)
+                || self.return_value_has_trivial_cleanup(&node)
+                || self.has_builtin_cleanup(&node)
+            {
+                continue;
+            }
+            if super::associated_family_applications::checked_projection_parts(&node).is_some() {
+                if let Ok(selected) = self.resolve_checked_family_application(&node, span)
+                    && selected != node
+                {
+                    pending.push(selected);
+                }
+                continue;
+            }
+            match &node {
+                Type::Unit
+                | Type::Bool
+                | Type::Int
+                | Type::Float
+                | Type::Char
+                | Type::Text
+                | Type::Never
+                | Type::Var(_)
+                | Type::Reference { .. }
+                | Type::CheckedReference { .. }
+                | Type::UnsafeReference { .. }
+                | Type::Pointer { .. }
+                | Type::VolatilePointer { .. }
+                | Type::Function { .. } => continue,
+                Type::Generic { name, .. } if name.starts_with("::") => continue,
+                Type::DynProtocol { .. } => return DropWriteFootprint::MayWriteLoans,
+                Type::Tuple(elems) => {
+                    if elems.len() > remaining {
+                        return DropWriteFootprint::MayWriteLoans;
+                    }
+                    pending.extend(elems.iter().cloned());
+                }
+                Type::Array { element, .. }
+                | Type::Slice { element }
+                | Type::Tensor { element, .. } => pending.push(element.as_ref().clone()),
+                Type::Refined { base, .. }
+                | Type::CapabilityRestricted { base, .. }
+                | Type::Ownership { inner: base, .. }
+                | Type::Quantified { inner: base, .. }
+                | Type::Exists { body: base, .. }
+                | Type::Forall { body: base, .. } => pending.push(base.as_ref().clone()),
+                Type::Record(fields) | Type::Variant(fields) => {
+                    if fields.len() > remaining {
+                        return DropWriteFootprint::MayWriteLoans;
+                    }
+                    pending.extend(fields.values().cloned());
+                }
+                Type::Named { .. } | Type::Generic { .. } => {
+                    let Some((name, arguments)) = self.conversion_nominal_head(&node) else {
+                        return DropWriteFootprint::MayWriteLoans;
+                    };
+                    let owner = if name.contains(".") {
+                        name.clone()
+                    } else if let Some((declaration, module)) =
+                        self.declaring_source_type_declaration(&name)
+                    {
+                        Self::source_type_declaration_key(&module, &declaration.name.name)
+                    } else {
+                        name.clone()
+                    };
+                    let key = if arguments.is_empty() {
+                        owner.clone()
+                    } else {
+                        node.to_text()
+                    };
+                    if !visited.insert(key) {
+                        continue;
+                    }
+                    // Built-in runtime storage containers (List, Map, Set, Deque,
+                    // Heap, Shared, Weak, ...) only release their own backing
+                    // allocation and drop each owned element independently. They
+                    // never cross-write sibling loans through another field.
+                    if let Some(storage) = self.declared_runtime_storage_carrier(&owner) {
+                        if storage != verum_common::well_known_types::WellKnownType::Weak {
+                            if arguments.len() > remaining {
+                                return DropWriteFootprint::MayWriteLoans;
+                            }
+                            pending.extend(arguments.iter().cloned());
+                        }
+                        continue;
+                    }
+                    if self
+                        .source_type_registration
+                        .completed_declaration(&owner)
+                        .is_some_and(|decl| matches!(decl.body, TypeDeclBody::Alias(_)))
+                        && let Some(target) = self.expand_type_alias(&node)
+                        && target != node
+                    {
+                        pending.push(target);
+                        continue;
+                    }
+                    if !self.write_value_has_no_selected_drop(&node, span) {
+                        let Some(drop) = self.implicit_protocol_call(
+                            verum_common::well_known_types::WellKnownProtocol::Drop,
+                            "drop",
+                            &node,
+                            span,
+                        ) else {
+                            return DropWriteFootprint::MayWriteLoans;
+                        };
+                        let (declaration, receiver_ty) = drop.drop_target();
+                        let Some(receiver_ty) = receiver_ty else {
+                            return DropWriteFootprint::MayWriteLoans;
+                        };
+                        let receiver_inner = self.unwrap_reference_type(receiver_ty).clone();
+                        if !self.drop_body_is_loan_write_free(
+                            &receiver_inner,
+                            declaration,
+                            &mut remaining,
+                        ) {
+                            return DropWriteFootprint::MayWriteLoans;
+                        }
+                    }
+                    if let Some(Type::Record(fields)) = self.expand_generic_to_record(&node) {
+                        if fields.len() > remaining {
+                            return DropWriteFootprint::MayWriteLoans;
+                        }
+                        pending.extend(fields.into_values());
+                    } else if let Ok(Type::Variant(cases)) = self.expand_generic_to_variant(&node) {
+                        if cases.len() > remaining {
+                            return DropWriteFootprint::MayWriteLoans;
+                        }
+                        pending.extend(cases.into_values());
+                    } else if let Some(Type::Tuple(fields)) =
+                        self.ctx.lookup_type(&format!("__tuple_fields_{name}")).cloned()
+                    {
+                        if fields.len() > remaining {
+                            return DropWriteFootprint::MayWriteLoans;
+                        }
+                        pending.extend(
+                            fields
+                                .iter()
+                                .map(|field| self.substitute_with_params(&name, field, arguments)),
+                        );
+                    } else if let Some(inner) = self
+                        .ctx
+                        .lookup_type(&format!("__newtype_inner_{name}"))
+                        .cloned()
+                    {
+                        pending.push(self.substitute_with_params(&name, &inner, arguments));
+                    } else {
+                        if arguments.len() > remaining {
+                            return DropWriteFootprint::MayWriteLoans;
+                        }
+                        pending.extend(arguments.iter().cloned());
+                    }
+                }
+                _ => continue,
+            }
+            if pending.len() > remaining {
                 return DropWriteFootprint::MayWriteLoans;
             }
         }

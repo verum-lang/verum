@@ -1725,12 +1725,10 @@ impl TypeChecker {
                     complete &= self.operand_has_complete_payload(value);
                     self.collect_evaluated_operand_origins(value, &mut origins);
                 }
-                opaque_cleanup = self.drop_may_write_loans(ty, value.span);
             }
             ExprKind::Array(verum_ast::ArrayExpr::Repeat { value: elem, .. }) => {
                 complete = self.operand_has_complete_payload(elem);
                 self.collect_evaluated_operand_origins(elem, &mut origins);
-                opaque_cleanup = self.drop_may_write_loans(ty, value.span);
             }
             ExprKind::Record { fields, base, .. } => {
                 complete = true;
@@ -4901,7 +4899,7 @@ impl TypeChecker {
                 let param = params.and_then(|ps| ps.get(idx));
                 inspect_operand(self, arg, None, param)?;
             }
-            if all_known && !targets.is_empty() {
+            if all_known {
                 for target in &targets {
                     let loans: List<RecordReceiver> = incoming
                         .iter()

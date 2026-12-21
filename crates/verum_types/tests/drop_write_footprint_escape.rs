@@ -430,3 +430,64 @@ fn ok_long_lived_outer_local() -> Int {{
         "loan-writing Drop storing an independently long-lived loan must remain accepted: {long_errors:?}"
     );
 }
+
+#[test]
+fn generic_fold_result_and_empty_containers_do_not_trigger_false_drop_writes_while_wrapped_guard_still_rejects() {
+    let generic_ok_src = format!(
+        r#"{PRELUDE}
+type Maybe<T> is None | Some(T);
+type Result<T, E> is Ok(T) | Err(E);
+
+type BoxedIter is protocol {{
+    type Item;
+    fn next(&mut self) -> Maybe<Self.Item>;
+    fn fold_acc<B, F: fn(B, Self.Item) -> B>(mut self, init: B, f: F) -> Result<B, Int> {{
+        let mut acc = init;
+        while let Maybe.Some(x) = self.next() {{
+            acc = f(acc, x);
+        }}
+        Result.Ok(acc)
+    }}
+}};
+"#
+    );
+    let generic_errors = check_source(&generic_ok_src);
+    assert!(
+        generic_errors.is_empty(),
+        "generic fold/Result.Ok must not trigger false E312 unverified payload writes: {generic_errors:?}"
+    );
+
+    let wrapped_guard_src = format!(
+        r#"{PRELUDE}
+type Maybe<T> is None | Some(T);
+type affine Guard is {{
+    target: &mut Cell,
+    input: &Int,
+}};
+
+implement Drop for Guard {{
+    fn drop(&mut self) {{
+        self.target.slot = Slot.Full(self.input);
+    }}
+}}
+
+fn make_maybe_guard(target: &mut Cell, input: &Int) -> Maybe<Guard> {{
+    Maybe.Some(Guard {{ target: target, input: input }})
+}}
+
+fn leak_via_wrapped_guard() -> Cell {{
+    let mut cell = Cell {{ slot: Slot.Empty, count: 0 }};
+    {{
+        let local = 55;
+        let _g = make_maybe_guard(&mut cell, &local);
+    }}
+    cell
+}}
+"#
+    );
+    let wrapped_errors = check_source(&wrapped_guard_src);
+    assert!(
+        has_lifetime_rejection(&wrapped_errors),
+        "Maybe<Guard> wrapping a loan-writing Guard must still be rejected: {wrapped_errors:?}"
+    );
+}
