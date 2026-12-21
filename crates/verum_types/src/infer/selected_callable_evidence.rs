@@ -2498,7 +2498,7 @@ impl TypeChecker {
         fresh
     }
 
-    pub(super) fn prepare_callable_evidence(
+    pub(in crate::infer) fn prepare_callable_evidence(
         &self,
         owner: &Text,
         source: &verum_ast::Module,
@@ -2613,7 +2613,7 @@ impl TypeChecker {
         Some(checker)
     }
 
-    pub(super) fn callable_source_module(&self, owner: &Text) -> Option<CallableSource> {
+    pub(in crate::infer) fn callable_source_module(&self, owner: &Text) -> Option<CallableSource> {
         self
             .source_type_registration
             .local_declarations

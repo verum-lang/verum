@@ -27,6 +27,8 @@ mod method_callback_projections;
 mod reborrowed_field_calls;
 #[path = "fixtures/shared_receiver_results.rs"]
 mod shared_receiver_results;
+#[path = "fixtures/indexed_mapper_origins.rs"]
+mod indexed_mapper_origins;
 #[path = "fixtures/accumulator_mutators.rs"]
 mod accumulator_mutators;
 #[path = "fixtures/borrowed_input_results.rs"]

@@ -1,6 +1,7 @@
 //! Source-owned result derivations for direct values and structural projections.
 mod static_callback;
 mod selected_shared_origin;
+mod shared_receiver_mappers;
 mod retained_factory;
 use super::TypeChecker;
 use super::callable_properties::CheckedProjection;
@@ -1328,6 +1329,28 @@ impl TypeChecker {
                 if self.ctx.env.binding_place_is_mutable(&name) { return proven; }
                 let Some(scheme) = self.callee_scheme_with_mount_authority(&name) else { return proven };
                 if !scheme.payload_only_callback_inputs.is_empty() { return scheme.payload_only_callback_inputs; }
+                if let Some((_, decl)) = &scheme.callable_source {
+                    if let Some(inputs) = verum_ast::source_signature::checked_payload_only_inputs(decl) {
+                        return inputs.iter().copied().filter(|&idx| {
+                            matches!(parameter_types.get(usize::from(idx)), Some(Type::Reference { mutable: false, .. }))
+                        }).collect();
+                    }
+                    if let Some(inputs) = self.type_registry.payload_only_inputs(decl.span) {
+                        return inputs.iter().copied().filter(|&idx| {
+                            matches!(parameter_types.get(usize::from(idx)), Some(Type::Reference { mutable: false, .. }))
+                        }).collect();
+                    }
+                    if decl.body.is_none()
+                        && let Ok(scoped) = verum_ast::source_signature::scoped_borrow_operands(decl)
+                        && !scoped.arguments.is_empty()
+                    {
+                        return scoped.arguments.iter().filter_map(|&idx| {
+                            (matches!(parameter_types.get(idx), Some(Type::Reference { mutable: false, .. })))
+                                .then(|| u16::try_from(idx).ok())
+                                .flatten()
+                        }).collect();
+                    }
+                }
                 if let Some(body) = scheme.returned_value {
                     body
                 } else {

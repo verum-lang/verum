@@ -46,6 +46,12 @@ pub use receiver_origin::{
     SharedReceiverOrigin, can_publish_shared_receiver_origin, checked_shared_receiver_origin,
     set_checked_shared_receiver_origin,
 };
+mod shared_receiver_mappers;
+pub use shared_receiver_mappers::{
+    SharedReceiverMapper, can_publish_payload_only_inputs, can_publish_shared_receiver_mappers,
+    checked_payload_only_inputs, checked_shared_receiver_mappers, set_checked_payload_only_inputs,
+    set_checked_shared_receiver_mappers,
+};
 mod receiver_writes;
 mod result_factory;
 pub use consumed_applications::{application_builtin, checked_consumed_applications, set_checked_consumed_applications};
@@ -107,6 +113,8 @@ pub struct SourceConstraintFeatures {
     pub static_borrowed_parameter_results: bool,
     pub implementation_parameter_results: bool,
     pub shared_receiver_origin: bool,
+    pub shared_receiver_mappers: bool,
+    pub payload_only_inputs: bool,
     pub forwarded_borrowed_call: bool,
     pub reborrowed_field_call: bool,
     pub consumed_receiver_borrows: bool,
@@ -239,6 +247,8 @@ fn is_checked_evidence_predicate(kind: &WherePredicateKind) -> bool {
         | WherePredicateKind::ConsumedFactoryResult(_)
         | WherePredicateKind::ReceiverWrites(_)
         | WherePredicateKind::SharedReceiverOrigin(_)
+        | WherePredicateKind::SharedReceiverMappers(_)
+        | WherePredicateKind::PayloadOnlyInputs(_)
         | WherePredicateKind::ReborrowedFieldCall(_)
         | WherePredicateKind::ConsumedReceiverBorrows
         | WherePredicateKind::DelegatedReceiverResults(_)
@@ -739,6 +749,8 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
         && !needs.uses_tuple_inputs && !needs.uses_callable_inputs && !needs.uses_pure_callables && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_captured_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
         && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
         && !needs.uses_shared_receiver_origin
+        && !needs.uses_shared_receiver_mappers
+        && !needs.uses_payload_only_inputs
     {
         return Ok(None);
     }
@@ -820,6 +832,12 @@ fn supported(scan: &SignatureScan, is_method: bool) -> Result<()> {
     if !is_method && scan.uses_shared_receiver_origin {
         return Err("a shared receiver origin needs a selected implementation method".into());
     }
+    if !is_method && scan.uses_shared_receiver_mappers {
+        return Err("shared receiver mappers need a selected implementation method".into());
+    }
+    if is_method && scan.uses_payload_only_inputs {
+        return Err("payload-only inputs belong to free function declarations".into());
+    }
     if !is_method && scan.uses_forwarded_borrowed_call {
         return Err("a forwarded borrowed call needs a declaring protocol implementation".into());
     }
@@ -859,6 +877,8 @@ struct SignatureScan {
     uses_static_borrowed_parameter_results: bool,
     uses_implementation_parameter_results: bool,
     uses_shared_receiver_origin: bool,
+    uses_shared_receiver_mappers: bool,
+    uses_payload_only_inputs: bool,
     uses_forwarded_borrowed_call: bool,
     uses_reborrowed_field_call: bool,
     uses_consumed_receiver_borrows: bool,
@@ -906,6 +926,8 @@ impl SignatureScan {
             static_borrowed_parameter_results: self.uses_static_borrowed_parameter_results,
             implementation_parameter_results: self.uses_implementation_parameter_results,
             shared_receiver_origin: self.uses_shared_receiver_origin,
+            shared_receiver_mappers: self.uses_shared_receiver_mappers,
+            payload_only_inputs: self.uses_payload_only_inputs,
             forwarded_borrowed_call: self.uses_forwarded_borrowed_call,
             reborrowed_field_call: self.uses_reborrowed_field_call,
             consumed_receiver_borrows: self.uses_consumed_receiver_borrows,
@@ -951,6 +973,8 @@ impl SignatureScan {
             uses_static_borrowed_parameter_results: false,
             uses_implementation_parameter_results: false,
             uses_shared_receiver_origin: false,
+            uses_shared_receiver_mappers: false,
+            uses_payload_only_inputs: false,
             uses_forwarded_borrowed_call: false,
             uses_reborrowed_field_call: false,
             uses_consumed_receiver_borrows: false,
@@ -1233,6 +1257,12 @@ impl Visitor for SignatureScan {
             WherePredicateKind::SharedReceiverOrigin(_) => {
                 self.fail("shared receiver origin belongs to the method generic where clause");
             }
+            WherePredicateKind::SharedReceiverMappers(_) => {
+                self.fail("shared receiver mappers belong to the method generic where clause");
+            }
+            WherePredicateKind::PayloadOnlyInputs(_) => {
+                self.fail("payload-only inputs belong to the function generic where clause");
+            }
             WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ConsumedReceiverBorrows | WherePredicateKind::ReborrowedFieldCall(_) => {
                 self.fail("a forwarded borrowed call belongs to the method's generic where clause");
             }
@@ -1373,6 +1403,8 @@ impl Visitor for SignatureScan {
         let mut saw_receiver_writes = false;
             let mut saw_borrowed_parameter_results = false;
             let mut saw_shared_receiver_origin = false;
+            let mut saw_shared_receiver_mappers = false;
+            let mut saw_payload_only_inputs = false;
         let mut saw_forwarded_borrowed_call = false;
             for predicate in &clause.predicates {
                 if let WherePredicateKind::ReceiverResults(requirements) = &predicate.kind {
@@ -1469,6 +1501,22 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate shared receiver result origin");
                     }
                     saw_shared_receiver_origin = true;
+                } else if let WherePredicateKind::SharedReceiverMappers(mappers) = &predicate.kind {
+                    self.uses_shared_receiver_mappers = true;
+                    if self.validate && (self.nominal_depth != 0 || saw_shared_receiver_mappers
+                        || !shared_receiver_mappers::valid_shared_receiver_mappers(function, mappers))
+                    {
+                        self.fail("invalid or duplicate shared receiver mapper contract");
+                    }
+                    saw_shared_receiver_mappers = true;
+                } else if let WherePredicateKind::PayloadOnlyInputs(inputs) = &predicate.kind {
+                    self.uses_payload_only_inputs = true;
+                    if self.validate && (self.nominal_depth != 0 || saw_payload_only_inputs
+                        || !shared_receiver_mappers::valid_payload_only_inputs(function, inputs))
+                    {
+                        self.fail("invalid or duplicate payload-only input contract");
+                    }
+                    saw_payload_only_inputs = true;
                 } else if let WherePredicateKind::ForwardedBorrowedCall(call)
                     | WherePredicateKind::ReborrowedFieldCall(call) = &predicate.kind {
                     let dereferenced = matches!(predicate.kind, WherePredicateKind::ReborrowedFieldCall(_));
@@ -2151,6 +2199,13 @@ fn scan_source_associated_implementation(
                 }
                 let forwarded = checked_forwarded_borrowed_call(function).is_some();
                 let shared_origin = checked_shared_receiver_origin(function).is_some();
+                let shared_mappers = checked_shared_receiver_mappers(function).is_some();
+                if checked_payload_only_inputs(function).is_some() {
+                    return Err("payload-only inputs belong to free function declarations".into());
+                }
+                if shared_mappers && declaration.is_unsafe {
+                    return Err("shared receiver mappers require a safe implementation".into());
+                }
                 if shared_origin && (inherent || !declaration.generics.is_empty() || declaration.is_unsafe) {
                     return Err("shared receiver origin requires a concrete protocol implementation".into());
                 }
@@ -2166,7 +2221,7 @@ fn scan_source_associated_implementation(
                 if selected && inherent && !needs_checked_parameter_writes(function) || !inherent && checked_static_borrowed_parameter_results(function).is_some() {
                     return Err("borrowed parameter-result requirement belongs to a different implementation".into());
                 }
-                if inherent || selected {
+                if inherent || selected || shared_mappers {
                     if checked_borrowed_parameter_results(function).is_some() && !(inherent && function.is_method() && has_checked_parameter_await(function)) {
                         return Err("an implementation member cannot publish a free borrowed parameter-result requirement".into());
                     }

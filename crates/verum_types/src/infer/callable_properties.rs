@@ -1271,6 +1271,10 @@ impl TypeChecker {
                 }
             }
         }
+        if declaration.body.is_some() && implementation.is_unsafe {
+            self.type_registry
+                .set_shared_receiver_mappers(declaration.span, None);
+        }
         if matches!(implementation.kind, verum_ast::decl::ImplKind::Protocol { .. }) {
             if declaration.body.is_some() {
                 if implementation.generics.is_empty() && !implementation.is_unsafe {

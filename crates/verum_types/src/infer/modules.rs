@@ -9621,6 +9621,7 @@ impl TypeChecker {
         let result_mutator =
             !verum_ast::source_signature::result_mutator_parameters(func).is_empty();
         let mut pending_mutator_contract = None;
+        let mut pending_shared_mappers = None;
         if func.body.is_some() && (unary_mutator || result_mutator) {
             self.type_registry.finish_receiver_writes(&func.name, None);
         }
@@ -9676,7 +9677,13 @@ impl TypeChecker {
                             pending_mutator_contract = Some(verum_ast::source_signature::ReceiverWriteContract {input_bounded,required});
                         }
                         checker.source_type_registration.result_mutators = previous_mutators;
-                        if result.is_ok() {
+                        if let Ok(ref checked_ty) = result {
+                            if checker.in_impl_block
+                                && func.body.is_some()
+                                && verum_ast::source_signature::can_publish_shared_receiver_mappers(func)
+                            {
+                                pending_shared_mappers = checker.prove_shared_receiver_mappers(func, checked_ty);
+                            }
                             checker.finish_accumulated_result();
                         }
                         checker.source_type_registration.applied_consumption = applied;
@@ -9716,6 +9723,12 @@ impl TypeChecker {
             if unary_mutator || result_mutator {
                 self.type_registry.finish_receiver_writes(&func.name, pending_mutator_contract.filter(|_|complete));
             }
+            if self.in_impl_block && verum_ast::source_signature::can_publish_shared_receiver_mappers(func) {
+                self.type_registry.set_shared_receiver_mappers(
+                    func.span,
+                    pending_shared_mappers.filter(|_| complete),
+                );
+            }
             if verum_ast::source_signature::needs_checked_receiver_results(func) {
                 self.type_registry.complete_receiver_result_check(func.span, complete);
             }
@@ -9724,6 +9737,12 @@ impl TypeChecker {
             }
             if verum_ast::source_signature::needs_checked_callable_results(func) {
                 self.type_registry.complete_callable_result_check(func.span, complete);
+            }
+            if !self.in_impl_block && complete && verum_ast::source_signature::can_publish_payload_only_inputs(func) {
+                if let Some(scheme) = self.ctx.env.lookup(&func.name.name).cloned() {
+                    let inputs = self.prove_payload_only_inputs(func, &scheme.ty);
+                    self.type_registry.set_payload_only_inputs(func.span, inputs);
+                }
             }
             let owner_params = self.impl_owner_type_params(func);
             if !verum_ast::source_signature::borrowed_callback_parameters_with_owner(func, owner_params.iter()).is_empty() {

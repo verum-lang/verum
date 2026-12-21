@@ -643,6 +643,8 @@ impl Visitor for Paths {
             | WherePredicateKind::StaticBorrowedParameterResults(_)
             | WherePredicateKind::ImplementationParameterResults(_)
             | WherePredicateKind::SharedReceiverOrigin(_)
+            | WherePredicateKind::SharedReceiverMappers(_)
+            | WherePredicateKind::PayloadOnlyInputs(_)
             | WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ReborrowedFieldCall(_) | WherePredicateKind::ConsumedReceiverBorrows => {}
         }
     }

@@ -166,6 +166,8 @@ pub struct TypeRegistry {
     checked_awaited_parameter_bodies: Map<Span, bool>,
     awaited_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
     shared_receiver_origins: Map<Span, verum_ast::source_signature::SharedReceiverOrigin>,
+    shared_receiver_mappers: Map<Span, Option<List<verum_ast::source_signature::SharedReceiverMapper>>>,
+    payload_only_inputs: Map<Span, List<u16>>,
     forwarded_borrowed_calls: Map<Span, (ForwardedBorrowedCall, ForwardedReceiver)>,
 }
 
@@ -184,6 +186,46 @@ impl TypeRegistry {
         &self, method: Span,
     ) -> Option<&verum_ast::source_signature::SharedReceiverOrigin> {
         self.shared_receiver_origins.get(&method)
+    }
+
+    pub(crate) fn set_shared_receiver_mappers(
+        &mut self,
+        method: Span,
+        mappers: Option<List<verum_ast::source_signature::SharedReceiverMapper>>,
+    ) {
+        self.shared_receiver_mappers.insert(method, mappers);
+    }
+
+    pub(crate) fn shared_receiver_mappers(
+        &self,
+        method: Span,
+    ) -> Option<&[verum_ast::source_signature::SharedReceiverMapper]> {
+        self.shared_receiver_mappers
+            .get(&method)
+            .and_then(|entry| entry.as_deref())
+    }
+
+    /// Returns `Some(entry)` if `method` was already checked (with `entry == None`
+    /// acting as a negative cache entry), or `None` if not yet checked.
+    pub(crate) fn checked_shared_receiver_mappers(
+        &self,
+        method: Span,
+    ) -> Option<Option<&[verum_ast::source_signature::SharedReceiverMapper]>> {
+        self.shared_receiver_mappers
+            .get(&method)
+            .map(|entry| entry.as_deref())
+    }
+
+    pub(crate) fn set_payload_only_inputs(&mut self, function: Span, inputs: Option<List<u16>>) {
+        if let Some(inputs) = inputs {
+            self.payload_only_inputs.insert(function, inputs);
+        } else {
+            self.payload_only_inputs.remove(&function);
+        }
+    }
+
+    pub(crate) fn payload_only_inputs(&self, function: Span) -> Option<&[u16]> {
+        self.payload_only_inputs.get(&function).map(List::as_slice)
     }
 
     pub(crate) fn set_forwarded_borrowed_call(
@@ -669,7 +711,8 @@ impl TypeRegistry {
         let declared_receiver = scheme.callable_source.as_ref().and_then(|(_, source)| {
             if !source.contexts.is_empty() || source.is_unsafe || source.extern_abi.is_some()
                 || source.is_variadic || (source.body.is_none()
-                    && verum_ast::source_signature::checked_shared_receiver_origin(source).is_none()) { return None; }
+                    && verum_ast::source_signature::checked_shared_receiver_origin(source).is_none()
+                    && verum_ast::source_signature::checked_shared_receiver_mappers(source).is_none()) { return None; }
             if scheme.receiver_kind != Some(crate::core_metadata::ReceiverKind::from_declaration(source)) {
                 return None;
             }

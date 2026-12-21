@@ -159,6 +159,16 @@ pub(crate) fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(
                 return Err("a shared receiver result has no declaring implementation".into());
             }
             if descriptor.parent_type.is_none()
+                && verum_ast::source_signature::checked_shared_receiver_mappers(signature).is_some()
+            {
+                return Err("shared receiver mappers have no declaring implementation".into());
+            }
+            if descriptor.parent_type.is_some()
+                && verum_ast::source_signature::checked_payload_only_inputs(signature).is_some()
+            {
+                return Err("payload-only inputs belong to free function declarations".into());
+            }
+            if descriptor.parent_type.is_none()
                 && verum_ast::source_signature::checked_forwarded_borrowed_call(signature).is_some()
             {
                 return Err("a forwarded borrowed call has no declaring implementation".into());

@@ -8759,9 +8759,25 @@ impl TypeChecker {
                     // Get the variable being referenced
                     let (var_opt, _) = self.extract_capture_target(inner);
                     if let Some(var_name) = var_opt {
+                        // Inside a closure, projecting through an incoming reference
+                        // parameter (e.g. `|s: &State| &s.value`) borrows `*s` (the
+                        // caller's referent), not the closure's local parameter slot.
+                        // Borrowing the slot itself (`|s: &State| &s`) or a by-value
+                        // parameter (`|s: State| &s.value`) still dangles.
+                        let mut peeled = inner.as_ref();
+                        while let ExprKind::Paren(p) = &peeled.kind {
+                            peeled = p;
+                        }
+                        let borrows_through_closure_ref_param = self.closure_return_depth().is_some()
+                            && !matches!(peeled.kind, ExprKind::Path(_))
+                            && self
+                                .ctx
+                                .env
+                                .record_source(&var_name, true)
+                                .is_some_and(|origin| self.ctx.env.is_incoming_referent(origin.binding));
                         // Check if this is a local variable (not a parameter or captured)
                         // Local variables are created in the current scope
-                        if self.is_local_variable(&var_name) {
+                        if !borrows_through_closure_ref_param && self.is_local_variable(&var_name) {
                             return Err(TypeError::DanglingReference {
                                 var: var_name,
                                 ref_span: return_span,
@@ -8825,7 +8841,13 @@ impl TypeChecker {
                 // Get the base variable being called on
                 let (var_opt, _) = self.extract_capture_target(receiver);
                 if let Some(var_name) = var_opt {
-                    if self.is_local_variable(&var_name) {
+                    let borrows_through_closure_ref_param = self.closure_return_depth().is_some()
+                        && self
+                            .ctx
+                            .env
+                            .record_source(&var_name, true)
+                            .is_some_and(|origin| self.ctx.env.is_incoming_referent(origin.binding));
+                    if !borrows_through_closure_ref_param && self.is_local_variable(&var_name) {
                         // Returning a reference from a method on a local variable
                         // The returned reference is tied to the local's lifetime
                         return Err(TypeError::DanglingReference {
@@ -8833,6 +8855,49 @@ impl TypeChecker {
                             ref_span: return_span,
                             drop_span: None,
                         });
+                    }
+                }
+            }
+            // Index expression returning a reference:
+            // - Range slicing (`arr[a..b]`) borrows the container directly.
+            // - Non-range indexing on a built-in sequence (`List<T>`, `[T; N]`, `[T]`)
+            //   copies a stored element whose loans are already verified by
+            //   `check_aggregate_escape`.
+            // - Non-range indexing on a custom `Index` container may borrow the
+            //   container itself (just like `ExprKind::MethodCall`).
+            ExprKind::Index { expr: container, index } => {
+                if matches!(index.kind, ExprKind::Range { .. }) {
+                    let (var_opt, _) = self.extract_capture_target(container);
+                    if let Some(var_name) = var_opt {
+                        if self.is_local_variable(&var_name) {
+                            return Err(TypeError::DanglingReference {
+                                var: var_name,
+                                ref_span: return_span,
+                                drop_span: None,
+                            });
+                        }
+                    }
+                } else {
+                    let is_sequence = self
+                        .observed_operand_type(container)
+                        .or_else(|| self.type_registry.lookup_expr(container.span).cloned())
+                        .and_then(|ty| self.place_reference_head(&ty, container.span).ok())
+                        .is_some_and(|head| {
+                            let storage = head.reference_parts().map_or(&head, |(inner, _, _)| inner);
+                            self.declared_list_element(storage).is_some()
+                                || storage.sequence_domain().is_some()
+                        });
+                    if !is_sequence {
+                        let (var_opt, _) = self.extract_capture_target(container);
+                        if let Some(var_name) = var_opt {
+                            if self.is_local_variable(&var_name) {
+                                return Err(TypeError::DanglingReference {
+                                    var: var_name,
+                                    ref_span: return_span,
+                                    drop_span: None,
+                                });
+                            }
+                        }
                     }
                 }
             }

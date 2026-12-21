@@ -9850,6 +9850,23 @@ impl TypeChecker {
         } else { (None, None) };
         let slot = list_element.as_ref().filter(|element| usage == IndexUse::Value && self.carries_stored_loan(element))
             .and_then(|element| self.index_slot_snapshot(backing.as_ref()?, element, arr.span));
+        let fallback_slot = if list_element.as_ref().is_some_and(|element| usage == IndexUse::Value && self.carries_stored_loan(element))
+            && slot.is_none()
+        {
+            if let Some(place) = &backing {
+                Some((
+                    self.ctx.env.collection_element_origins(place).unwrap_or_default(),
+                    false,
+                ))
+            } else {
+                let complete = self.complete_slot_value_origins(arr);
+                let mut candidates = List::new();
+                self.collect_evaluated_operand_origins(arr, &mut candidates);
+                Some((candidates, complete))
+            }
+        } else {
+            None
+        };
 
         // Synthesize index type to determine if this is indexing or slicing
         let index_result = self.synth_expr(index)?;
@@ -9983,7 +10000,7 @@ impl TypeChecker {
         if let Some(element) = list_element {
             self.unifier.unify(&index_ty, &Type::Int, index.span)?;
             if usage == IndexUse::Value && self.carries_stored_loan(&element) {
-                self.observe_indexed_slot(expr.span, &element, slot);
+                self.observe_indexed_slot(expr.span, &element, slot, backing.as_ref(), fallback_slot);
             }
             return Ok(InferResult::new(element));
         }

@@ -1544,7 +1544,7 @@ impl TypeChecker {
         self.record_owned_value_origins(field.span, Some(origins), complete);
     }
 
-    fn operand_has_complete_payload(&mut self, value: &Expr) -> bool {
+    pub(in crate::infer) fn operand_has_complete_payload(&mut self, value: &Expr) -> bool {
         self.observed_operand_type(value).is_some_and(|ty|
             !self.carries_stored_loan(&ty) || self.observed_known_owned_payload(value))
     }
@@ -2078,6 +2078,15 @@ impl TypeChecker {
             return Ok(());
         }
         if callable.is_none()
+            && let Some((receiver, true)) = receiver
+            && let Some(parameters) = params
+            && let Some((origins, complete)) =
+                self.apply_shared_receiver_mapper_origins(span, receiver, args, parameters, result)
+        {
+            self.record_owned_value_origins(span, Some(origins), complete);
+            return Ok(());
+        }
+        if callable.is_none()
             && args.is_empty()
             && let Some((receiver, true)) = receiver
             && let Some(bounds) = self.incoming_receiver_sum_bounds(span, receiver, result)
@@ -2589,7 +2598,7 @@ impl TypeChecker {
         self.shared_input_origins(input, owner, span, true)
     }
 
-    fn shared_input_origins(
+    pub(in crate::infer) fn shared_input_origins(
         &mut self, input: &Expr, owner: &Type, span: verum_ast::Span, include_storage: bool,
     ) -> Option<List<RecordReceiver>> {
         if self.deref_adjustments.contains_key(&input.span) { return None; }
@@ -2598,6 +2607,8 @@ impl TypeChecker {
             Type::Reference { mutable: false, inner } if self.types_equivalent(&inner, owner) => {
                 if let Some(place) = self.reference_result_origin(input) {
                     List::from_single(place)
+                } else if let Some(places) = self.interior_storage_origins_of_reference(input) {
+                    places
                 } else if self.observed_known_owned_payload(input) {
                     let origins = self.observed_operand_origins(input)?;
                     // Incoming stored references can have no loans local to this call.
@@ -2876,7 +2887,7 @@ impl TypeChecker {
         self.record_owned_value_origins(span, Some(origins), complete);
     }
 
-    fn evaluated_result_origins(&self, value: &Expr) -> Option<&List<RecordReceiver>> {
+    pub(in crate::infer) fn evaluated_result_origins(&self, value: &Expr) -> Option<&List<RecordReceiver>> {
         let value = unparen(value);
         match &value.kind {
             ExprKind::Field { .. }
@@ -3104,6 +3115,36 @@ impl TypeChecker {
             }
             ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }) => {
                 self.collect_borrowed_place_candidates(value, found);
+            }
+            ExprKind::Index { expr, .. } => {
+                // Non-range indexing reads an element out of its container.
+                // Built-in sequences copy stored element loans from the container
+                // (or its referent when indexed through a reference); user-defined
+                // `Index` containers may also lend the receiver itself (T4579).
+                let ty = self.observed_operand_type(expr)
+                    .or_else(|| self.type_registry.lookup_expr(expr.span).cloned());
+                let mut origins = List::new();
+                self.collect_reference_candidates(expr, &mut origins);
+                if let Some(ty) = ty {
+                    let head = self.place_reference_head(&ty, expr.span).ok();
+                    let storage = head.as_ref().map(|h| h.reference_parts().map_or(h, |(inner, _, _)| inner));
+                    let is_sequence = storage.is_some_and(|s| {
+                        self.declared_list_element(s).is_some() || s.sequence_domain().is_some()
+                    });
+                    if ty.reference_parts().is_some()
+                        && let Some((_, payloads)) = self.read_value_origins(ty, origins.clone(), value.span, true)
+                    {
+                        origins = payloads;
+                    }
+                    if !is_sequence
+                        && let Some(owner_origins) = self.borrowed_call_input_origins(expr, AutoBorrowRoot::IncludeExclusive)
+                    {
+                        for origin in owner_origins {
+                            if !origins.contains(&origin) { origins.push(origin); }
+                        }
+                    }
+                }
+                for origin in origins { add(found, origin); }
             }
             ExprKind::Block(block) | ExprKind::Async(block) | ExprKind::Unsafe(block) => {
                 self.collect_block_candidates(block, found)
@@ -3836,11 +3877,29 @@ impl TypeChecker {
     }
 
     pub(super) fn observe_indexed_slot(
-        &mut self, span: verum_ast::Span, element: &Type,
+        &mut self,
+        span: verum_ast::Span,
+        element: &Type,
         snapshot: Option<(RecordReceiver, List<RecordReceiver>)>,
+        backing: Option<&RecordReceiver>,
+        fallback: Option<(List<RecordReceiver>, bool)>,
     ) {
         let Some((backing, mut origins)) = snapshot else {
-            self.record_owned_value_origins(span, None, false);
+            let (mut candidates, complete) = fallback.unwrap_or_else(|| (List::new(), false));
+            if let Some(place) = backing
+                && let Some(after) = self.ctx.env.collection_element_origins(place)
+            {
+                for origin in after {
+                    if !candidates.contains(&origin) {
+                        candidates.push(origin);
+                    }
+                }
+            }
+            if complete || !candidates.is_empty() {
+                self.record_owned_value_origins(span, Some(candidates), complete);
+            } else {
+                self.record_owned_value_origins(span, None, false);
+            }
             return;
         };
         // The pre-key snapshot and the post-key check are one source read.
@@ -5254,34 +5313,73 @@ impl TypeChecker {
         }
     }
 
-    /// Follow a built-in element borrow and its inline fields. Loading a
-    /// stored reference changes referent and needs separate payload evidence.
-    fn interior_storage_of_place(&mut self, place: &Expr) -> Option<RecordReceiver> {
+    fn interior_storage_origins_of_reference(&mut self, value: &Expr) -> Option<List<RecordReceiver>> {
+        let value = unparen(value);
+        match &value.kind {
+            ExprKind::Unary { op: UnOp::Ref | UnOp::RefChecked, expr } => {
+                self.interior_storage_origins_of_place(expr)
+            }
+            _ => self.interior_storage_of_reference(value).map(List::from_single),
+        }
+    }
+
+    /// Follow a built-in element borrow and its inline fields, including through
+    /// a local shared slice binding (`let handles = self.handles.as_slice();
+    /// &handles[i].state`). Loading a stored reference changes referent and
+    /// needs separate payload evidence.
+    fn interior_storage_origins_of_place(&mut self, place: &Expr) -> Option<List<RecordReceiver>> {
         let (root, fields) = field_root(place);
-        let (storage, element) = match &root.kind {
+        let (storages, element) = match &root.kind {
             ExprKind::Index { expr: owner, index } if !matches!(unparen(index).kind, ExprKind::Range { .. }) => {
-                let (mut storage, ty) = self.call_input_place(owner)?;
+                let (mut storages, ty) = if let Some((storage, ty)) = self.call_input_place(owner) {
+                    (List::from_single(storage), ty)
+                } else {
+                    let name = lexical_place_root(unparen(owner))?;
+                    let ty = self.ctx.env.lookup(name)?.ty.clone();
+                    let head = self.place_reference_head(&ty, owner.span).ok()?;
+                    let Type::Reference { mutable: false, .. } = head else { return None };
+                    let origins = if let Some(storage) = self.ctx.env.interior_borrow_storage(name) {
+                        List::from_single(storage)
+                    } else if self.ctx.env.binding_has_payload_origins(name) {
+                        let candidates = self.ctx.env.reference_candidates(name);
+                        if candidates.is_empty() { return None; }
+                        candidates
+                    } else {
+                        return None;
+                    };
+                    (origins, ty)
+                };
                 let head = self.place_reference_head(&ty, owner.span).ok()?;
                 let container = head.reference_parts().map_or(&head, |(inner, _, _)| inner);
                 // The retained loan must cover the same place as the
                 // acquisition. A dynamic key still borrows the container.
                 if let Some(index) = self.type_registry.array_element(root.span) {
-                    storage.fields.push(format!("[{index}]").into());
+                    let key: verum_common::Text = format!("[{index}]").into();
+                    for storage in &mut storages {
+                        storage.fields.push(key.clone());
+                    }
                 }
-                (storage, self.inline_sequence_element(container)?)
+                (storages, self.inline_sequence_element(container)?)
             }
             ExprKind::Path(_) if !fields.is_empty() => {
                 let name = lexical_place_root(root)?;
                 let storage = self.ctx.env.interior_borrow_storage(name)?;
                 let head = self.place_reference_head(&self.ctx.env.lookup(name)?.ty, root.span).ok()?;
                 let (element, _, _) = head.reference_parts()?;
-                (storage, element.clone())
+                (List::from_single(storage), element.clone())
             }
             _ => return None,
         };
         if self.reference_mode(&element, root.span).ok()?.is_some() { return None; }
         self.project_inline_fields(element, fields, &mut [], FieldProjection::Value)?;
-        Some(storage)
+        Some(storages)
+    }
+
+    /// Follow a built-in element borrow and its inline fields. Loading a
+    /// stored reference changes referent and needs separate payload evidence.
+    fn interior_storage_of_place(&mut self, place: &Expr) -> Option<RecordReceiver> {
+        let mut origins = self.interior_storage_origins_of_place(place)?;
+        (origins.len() == 1).then(|| origins.pop()).flatten()
     }
 
     fn inline_sequence_element(&self, storage: &Type) -> Option<Type> {

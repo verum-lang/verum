@@ -54,10 +54,18 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::CHECKED_PURE_WRITES_VERSION {
+    if minor >= crate::format::SHARED_RECEIVER_MAPPERS_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
+    if features.shared_receiver_mappers || features.payload_only_inputs {
+        return Err(VbcError::Deserialization(
+            "shared receiver mapper and payload-only input contracts require VBC 2.150; rebuild from source".into(),
+        ));
+    }
+    if minor >= crate::format::CHECKED_PURE_WRITES_VERSION {
+        return Ok(());
+    }
     if minor < crate::format::PURE_CALLABLE_RESULTS_VERSION && features.pure_callable_results {
         return Err(VbcError::Deserialization(
             "pure callable result requirements require VBC 2.134; rebuild from source".into(),

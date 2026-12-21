@@ -1552,6 +1552,14 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// passed to its callback satisfies the declared pure function domain.
     /// The provider's own body can perform observable operations.
     CheckedPureOutput,
+    /// A checked shared-receiver method collects results produced by invoking
+    /// callback parameter(s) on shared interior borrows of `&self`, without
+    /// directly lending `&self` outside those callbacks (T4579).
+    SharedReceiverMappers(List<crate::source_signature::SharedReceiverMapper>),
+    /// Shared reference inputs of a checked free function whose returned loans
+    /// come only from stored payloads or immutable statics, never from the
+    /// address of the listed parameter itself (T4579).
+    PayloadOnlyInputs(List<u16>),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

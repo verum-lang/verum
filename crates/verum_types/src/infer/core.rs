@@ -944,6 +944,12 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                 {
                     verum_ast::source_signature::set_checked_receiver_results(func, conditions);
                 }
+                if let Some((registry, _)) = table.inferred
+                    && let Some(inputs) = registry.payload_only_inputs(func.span)
+                    && verum_ast::source_signature::can_publish_payload_only_inputs(func)
+                {
+                    verum_ast::source_signature::set_checked_payload_only_inputs(func, inputs);
+                }
                 if let Maybe::Some(body) = &mut func.body {
                     commit_resolved_in_function_body(body, table);
                 }
@@ -966,6 +972,13 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                             && let Some(conditions) = registry.checked_callable_results(func.span)
                         {
                             verum_ast::source_signature::set_checked_callable_results(func, conditions);
+                        }
+                        if let Some((registry, _)) = table.inferred
+                            && let Some(mappers) = registry.shared_receiver_mappers(func.span)
+                            && !impl_decl.is_unsafe
+                            && verum_ast::source_signature::can_publish_shared_receiver_mappers(func)
+                        {
+                            verum_ast::source_signature::set_checked_shared_receiver_mappers(func, mappers);
                         }
                         if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Protocol { .. })
                             && let Some((registry, _)) = table.inferred

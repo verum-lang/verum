@@ -243,7 +243,10 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.147 carries a fixed-width declaration on checked and saturating integer operations.
 /// VBC 2.148 distinguishes a present context word of zero from a cleared raw pointer.
 /// VBC 2.149 carries the declared storage type on zeroed/uninit memory initialization.
-pub const VERSION_MINOR: u16 = 149;
+/// VBC 2.150 carries checked shared-receiver collection mapper and payload-only input summaries.
+pub const VERSION_MINOR: u16 = 150;
+/// Checked shared-receiver collection mapper and payload-only input contracts.
+pub const SHARED_RECEIVER_MAPPERS_VERSION: u16 = 150;
 /// `InitMemory` carries the storage type for both zeroed and uninitialized values.
 pub const TYPED_STORAGE_INIT_VERSION: u16 = 149;
 /// Dynamic context slots distinguish a stored zero word from a cleared pointer.
