@@ -40,7 +40,7 @@ impl DeclarationEqualities {
 
     pub(super) fn normalize(&self, codegen: &VbcCodegen, ty: &TypeRef) -> CodegenResult<TypeRef> {
         Normalizer {
-            codegen, equalities: Some(self), active: List::new(), matching: List::new(), remaining: MAX_TYPE_REF_NODES,
+            codegen, equalities: Some(self), expand_unrefined_aliases: false, active: List::new(), matching: List::new(), remaining: MAX_TYPE_REF_NODES,
         }.resolve(ty, 0, 0)
     }
 
@@ -110,6 +110,7 @@ impl DeclarationEqualities {
 struct Normalizer<'a> {
     codegen: &'a VbcCodegen,
     equalities: Option<&'a DeclarationEqualities>,
+    expand_unrefined_aliases: bool,
     active: List<(TypeRef, u32)>,
     matching: List<&'a TypeRef>,
     remaining: usize,
@@ -128,11 +129,15 @@ impl<'a> Normalizer<'a> {
         if matches!(&ty, TypeRef::Concrete(_) | TypeRef::Instantiated { .. })
             && ty.base_type_id().and_then(|id| self.codegen.type_by_id(id))
                 .is_some_and(|declaration| {
-                    declaration.is_transparent_identity_alias(
-                        self.codegen
-                            .pending_implementation_attachments
-                            .contains_key(&declaration.id),
-                    )
+                    if self.expand_unrefined_aliases {
+                        declaration.is_unrefined_type_alias()
+                    } else {
+                        declaration.is_transparent_identity_alias(
+                            self.codegen
+                                .pending_implementation_attachments
+                                .contains_key(&declaration.id),
+                        )
+                    }
                 })
         {
             let expanded = ty
@@ -575,7 +580,7 @@ impl VbcCodegen {
     /// A callee's open telescope can expand its nominal aliases. Caller
     /// equalities and associated projections cannot reinterpret its binders.
     pub(super) fn expand_signature_aliases(&self, ty: &TypeRef) -> Maybe<TypeRef> {
-        Normalizer { codegen: self, equalities: None, active: List::new(),
+        Normalizer { codegen: self, equalities: None, expand_unrefined_aliases: false, active: List::new(),
             matching: List::new(), remaining: MAX_TYPE_REF_NODES }.resolve(ty, 0, 0).ok()
     }
 
@@ -583,5 +588,41 @@ impl VbcCodegen {
     /// Published parameters and results retain their original source telescope.
     pub(super) fn body_declaration_type(&self, ty: &TypeRef) -> Maybe<TypeRef> {
         self.current_type_equalities.normalize(self, ty).ok()
+    }
+
+    /// Normalize a body declaration while also expanding unrefined type aliases
+    /// (including aliases carrying inherent or protocol blocks). Used only for
+    /// checking equivalence of already-bound declarations, never for binding
+    /// free generic witnesses (T2676).
+    pub(super) fn body_declaration_type_erasing_unrefined_aliases(&self, ty: &TypeRef) -> Maybe<TypeRef> {
+        Normalizer {
+            codegen: self,
+            equalities: Some(&self.current_type_equalities),
+            expand_unrefined_aliases: true,
+            active: List::new(),
+            matching: List::new(),
+            remaining: MAX_TYPE_REF_NODES,
+        }
+        .resolve(ty, 0, 0)
+        .ok()
+    }
+
+    /// Whether two declarations denote the same body type after applying body
+    /// equalities and, if needed, unrefined type aliases. Refined aliases and
+    /// opaque storage aliases remain distinct.
+    pub(super) fn same_body_declaration_type(&self, left: &TypeRef, right: &TypeRef) -> bool {
+        let (Some(left), Some(right)) = (self.body_declaration_type(left), self.body_declaration_type(right)) else {
+            return false;
+        };
+        if left == right {
+            return true;
+        }
+        let (Some(left_unrefined), Some(right_unrefined)) = (
+            self.body_declaration_type_erasing_unrefined_aliases(&left),
+            self.body_declaration_type_erasing_unrefined_aliases(&right),
+        ) else {
+            return false;
+        };
+        left_unrefined == right_unrefined
     }
 }

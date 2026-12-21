@@ -192,3 +192,89 @@ fn undeclared_protocol_on_refined_alias_does_not_hijack_inherent_or_other_protoc
         "undeclared Observe on Unobserved must fail dispatch instead of running inherent/Other observe, got {result:?}"
     );
 }
+
+#[test]
+fn unrefined_impl_bearing_alias_in_generic_container_matches_contextual_target_without_widening_refined_aliases() {
+    let list_mod = Parser::new(r#"
+        module core.collections.list;
+        public type IntoList<T> is { items: List<T> };
+        public type IntoIterator is protocol {
+            type Item;
+            type IntoIter;
+            fn into_iter(self) -> Self.IntoIter;
+        };
+        public type List<T> is { len: Int };
+        implement<T> IntoIterator for List<T> {
+            type Item = T;
+            type IntoIter = IntoList<T>;
+            fn into_iter(self) -> IntoList<T> { IntoList { items: self } }
+        }
+        implement<T> IntoList<T> {
+            public fn next(&mut self) -> Maybe<T> { Maybe.None }
+        }
+    "#).parse_module().unwrap();
+    let map_mod = Parser::new(r#"
+        module core.collections.map;
+        public type Map<K, V> is { len: Int };
+    "#).parse_module().unwrap();
+    let agent_mod = Parser::new(r#"
+        module core.math.agent;
+        mount core.collections.list.{List, IntoList, IntoIterator};
+        mount core.collections.map.Map;
+        mount core.math.internal.Value;
+        public type Store is { count: Int };
+        implement Store {
+            public fn add(&mut self, metadata: Map<Text, Value>) { let _ = metadata; }
+            public fn add_batch(&mut self, metadata_list: List<Map<Text, Value>>) {
+                let mut metadata: IntoList<Map<Text, U64>> = metadata_list.into_iter();
+                let _ = metadata.next();
+            }
+            public fn add_batch_aliased(&mut self, metadata_list: List<Map<Text, Value>>) {
+                let mut metadata: IntoList<Map<Text, Value>> = metadata_list.into_iter();
+                let _ = metadata.next();
+            }
+        }
+    "#).parse_module().unwrap();
+    let internal_mod = Parser::new(r#"
+        module core.math.internal;
+        public type Value is U64;
+        implement Value {
+            public fn from_int(i: Int) -> Self { i as U64 }
+        }
+    "#).parse_module().unwrap();
+
+    for modules in [
+        vec![&list_mod, &map_mod, &agent_mod, &internal_mod],
+        vec![&list_mod, &map_mod, &internal_mod, &agent_mod],
+    ] {
+        let mut compiler = VbcCodegen::with_config(CodegenConfig::new("core.math"));
+        compiler.collect_unit_declarations(&modules).unwrap();
+        compiler
+            .compile_unit_items(&modules, ItemFailurePolicy::Strict)
+            .unwrap();
+        compiler.finalize_module_from_state().unwrap();
+    }
+
+    // Negative control: a refined alias nested inside a generic container
+    // MUST NOT silently equate to its base type under contextual matching.
+    let refined_bad = Parser::new(r#"
+        module core.math.bad_refined;
+        mount core.collections.list.{List, IntoList, IntoIterator};
+        public type Label is Text { true };
+        public fn reject_widening(labels: List<Label>) {
+            let mut it: IntoList<Text> = labels.into_iter();
+            let _ = it.next();
+        }
+    "#).parse_module().unwrap();
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("core.math.bad_refined"));
+    compiler
+        .collect_unit_declarations(&[&list_mod, &refined_bad])
+        .unwrap();
+    let err = compiler
+        .compile_unit_items(&[&list_mod, &refined_bad], ItemFailurePolicy::Strict)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("conflicting source argument evidence"),
+        "expected refined alias container widening to be rejected, got: {err}"
+    );
+}

@@ -465,10 +465,29 @@ impl VbcCodegen {
             // Reuse structural compatibility (including the two declared
             // array carriers), with every caller parameter fixed to itself.
             if crate::mono::match_declared_types(&expected, &actual, &mut rigid) { return true; }
+            if !self.current_protocol_bounds.is_empty()
+                && let (Some(expected_q), Some(actual_q)) = (
+                    self.qualify_bound_projections(&expected, &self.current_protocol_bounds),
+                    self.qualify_bound_projections(&actual, &self.current_protocol_bounds),
+                )
+                && crate::mono::match_declared_types(&expected_q, &actual_q, &mut rigid)
+            {
+                return true;
+            }
+            // Unrefined type aliases (`type Value is U64; implement Value { ... }`)
+            // retain their nominal head in `body_declaration_type` for direct method
+            // lookup and free-witness binding (T2676), but remain type-equivalent to
+            // their target when checking already-bound compatibility (including inside
+            // generic containers). Refined aliases (`type Label is Text { ... }`) and
+            // opaque storage aliases (`Interval`) are never expanded here.
+            let Some(expected_unrefined) = self.body_declaration_type_erasing_unrefined_aliases(&expected) else { return false };
+            let Some(actual_unrefined) = self.body_declaration_type_erasing_unrefined_aliases(&actual) else { return false };
+            if expected_unrefined == expected && actual_unrefined == actual { return false; }
+            if crate::mono::match_declared_types(&expected_unrefined, &actual_unrefined, &mut rigid) { return true; }
             if self.current_protocol_bounds.is_empty() { return false; }
-            let Some(expected) = self.qualify_bound_projections(&expected, &self.current_protocol_bounds) else { return false };
-            let Some(actual) = self.qualify_bound_projections(&actual, &self.current_protocol_bounds) else { return false };
-            crate::mono::match_declared_types(&expected, &actual, &mut rigid)
+            let Some(expected_unrefined) = self.qualify_bound_projections(&expected_unrefined, &self.current_protocol_bounds) else { return false };
+            let Some(actual_unrefined) = self.qualify_bound_projections(&actual_unrefined, &self.current_protocol_bounds) else { return false };
+            crate::mono::match_declared_types(&expected_unrefined, &actual_unrefined, &mut rigid)
         };
         if fully_bound(pattern, bindings) {
             return compare_bound(pattern, bindings);
@@ -824,7 +843,7 @@ impl VbcCodegen {
                     if let Some(ty) = param.ty.as_ref() {
                         let actual_param = self.source_type_in_current_scope(ty)
                             .or_else(|| self.resolve_signature_type_ref(ty, &self.ctx.current_generic_param_ids).ok())?;
-                        if self.body_declaration_type(&actual_param) != self.body_declaration_type(expected_param) {
+                        if !self.same_body_declaration_type(&actual_param, expected_param) {
                             return None;
                         }
                     }
@@ -832,7 +851,7 @@ impl VbcCodegen {
                 if let Some(ret) = return_type.as_ref() {
                     let actual_ret = self.source_type_in_current_scope(ret)
                         .or_else(|| self.resolve_signature_type_ref(ret, &self.ctx.current_generic_param_ids).ok())?;
-                    if self.body_declaration_type(&actual_ret) != self.body_declaration_type(expected_return) {
+                    if !self.same_body_declaration_type(&actual_ret, expected_return) {
                         return None;
                     }
                 }
@@ -888,7 +907,7 @@ impl VbcCodegen {
             {
                 *is_async = true;
             }
-            if actual == expected {
+            if actual == expected || self.same_body_declaration_type(&actual, &expected) {
                 return Ok(());
             }
         }

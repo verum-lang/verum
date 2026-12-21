@@ -1625,17 +1625,25 @@ impl TypeDescriptor {
             })
     }
 
+    /// Whether this descriptor declares an unrefined type alias (`type Value is U64;`)
+    /// with an explicit target — type-equivalent to its target even when it carries
+    /// inherent or protocol blocks, unlike refined aliases (`type Label is Text { ... };`)
+    /// or opaque storage aliases (`Interval`).
+    pub fn is_unrefined_type_alias(&self) -> bool {
+        self.kind == TypeKind::Alias
+            && !self.is_refined_alias()
+            && !(self.alias_target.is_none() && self.alias_storage_target().is_some())
+    }
+
     /// Whether an alias carries no refinement and no own/pending implementations,
     /// so normalizing it directly to its target cannot erase a nominal receiver
     /// witness (T2676).
     pub fn is_transparent_identity_alias(&self, has_pending_impls: bool) -> bool {
-        self.kind == TypeKind::Alias
-            && !self.is_refined_alias()
+        self.is_unrefined_type_alias()
             && self.protocols.is_empty()
             && self.blanket_implementations.is_empty()
             && self.source_inherent_implementations.is_empty()
             && !has_pending_impls
-            && !(self.alias_target.is_none() && self.alias_storage_target().is_some())
     }
 
     /// The cubical interval retains its declared type identity on the wire.
