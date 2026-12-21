@@ -39961,21 +39961,13 @@ fn lower_tensor_extended<'ctx>(
     }
 
     // AOT-TENSOREXT-ENVELOPE-1 (task #46): `TensorExtended { sub_op: 0xFF,
-    // operands: [ext_sub_op, dst, args…] }` is the interpreter's ext-op
-    // ENVELOPE for every intrinsic whose `TensorExtSubOpcode` value would
-    // collide with a `TensorSubOpcode` byte (regex_find/replace/captures =
-    // 0x0A-0x0C, random_u64 = 0x05, …) — see
-    // `interpreter/dispatch_table/handlers/tensor_extended.rs:42`.  The
-    // pre-fix lowering decoded the 0xFF marker as
-    // `TensorSubOpcode::BatchNorm` and compiled every enveloped intrinsic
-    // into a batch-norm runtime call — SILENT wrong values on Tier-1
-    // (`regex_find` answered None for present matches while `is_match`
-    // agreed, so callers None-destructured wrongly).  Until each ext op
-    // grows a real Tier-1 story (the regex trio is retired entirely by the
-    // pure-Verum engine — task #47), an enveloped op that reaches AOT
-    // lowers to a LOUD `verum_panic` naming the op — a diagnosable failure
-    // instead of a silent wrong answer (DYN-MISS-LOUD discipline).
-    if sub_op == 0xFF {
+    // operands: [ext_sub_op, dst, args…] }` is the reserved `TENSOR_EXT_ESCAPE_SUB_OP`
+    // envelope for `TensorExtSubOpcode` intrinsics (`TensorSubOpcode::BatchNorm`
+    // lives at `0xB9` so it dispatches to its own arm below without colliding).
+    // Until each enveloped ext op grows a real Tier-1 story, an enveloped op
+    // that reaches AOT lowers to a LOUD `verum_panic` naming the op — a
+    // diagnosable failure instead of a silent wrong answer.
+    if sub_op == verum_vbc::instruction::TENSOR_EXT_ESCAPE_SUB_OP {
         let ext_op = operands[0];
         let panic_text = format!(
             "Tier-1 unimplemented ext-op intrinsic 0x{:02X} (TensorExtSubOpcode envelope) — \

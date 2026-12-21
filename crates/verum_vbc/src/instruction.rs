@@ -2734,6 +2734,15 @@ pub enum TensorSubOpcode {
     /// Format: `dst:reg, response:reg`
     ParseFunctionCalls = 0xB8,
 
+    /// Batch normalization.
+    ///
+    /// Format: `dst:reg, src:reg, running_mean:reg, running_var:reg, weight:reg, bias:reg`
+    ///
+    /// Placed at `0xB9` (relocated from `0xFF`) so `0xFF` remains exclusively
+    /// reserved as [`TENSOR_EXT_ESCAPE_SUB_OP`] for `TensorExtSubOpcode`
+    /// escape envelopes without colliding with `BatchNorm` operands.
+    BatchNorm = 0xB9,
+
     // ========================================================================
     // Distributed/Collective Operations (0xC0-0xCF)
     // ========================================================================
@@ -3102,12 +3111,16 @@ pub enum TensorSubOpcode {
     ///
     /// Format: `dst:reg, src:reg, normalized_shape:reg, weight:reg, bias:reg, eps:f64`
     LayerNorm = 0xFE,
-
-    /// Batch normalization.
-    ///
-    /// Format: `dst:reg, src:reg, weight:reg, bias:reg, running_mean:reg, running_var:reg`
-    BatchNorm = 0xFF,
 }
+
+/// Reserved `Opcode::TensorExtended` sub-opcode byte (`0xFF`) marking a
+/// length-prefixed `TensorExtSubOpcode` escape envelope:
+/// `[0xFC, 0xFF, varint(1 + payload_len), ext_sub_op, payload...]`.
+///
+/// No `TensorSubOpcode` variant may use `0xFF` (`TensorSubOpcode::from_byte(0xFF)`
+/// is permanently `None`), eliminating the historical `BatchNorm`/`0xFF`
+/// wire and dispatch collision.
+pub const TENSOR_EXT_ESCAPE_SUB_OP: u8 = 0xFF;
 
 /// Additional tensor sub-opcodes that overflow the u8 range.
 /// These use a two-byte encoding: [0xFC] [0x00] [ext_opcode:u8] [operands...]
@@ -3555,6 +3568,7 @@ impl TensorSubOpcode {
             0xB6 => Some(Self::JsonSchemaToJson),
             0xB7 => Some(Self::FunctionSchemaToJson),
             0xB8 => Some(Self::ParseFunctionCalls),
+            0xB9 => Some(Self::BatchNorm),
             // Distributed/Collective Operations
             0xC0 => Some(Self::AllReduce),
             0xC1 => Some(Self::AllGather),
@@ -3628,7 +3642,6 @@ impl TensorSubOpcode {
             0xFC => Some(Self::Cumulative),
             0xFD => Some(Self::Softmax),
             0xFE => Some(Self::LayerNorm),
-            0xFF => Some(Self::BatchNorm),
             _ => None,
         }
     }
@@ -3790,6 +3803,7 @@ impl TensorSubOpcode {
             Self::JsonSchemaToJson      => m!("JSON_SCHEMA_TO_JSON",       InferenceUtility,         multi=false, square=false),
             Self::FunctionSchemaToJson  => m!("FUNCTION_SCHEMA_TO_JSON",   InferenceUtility,         multi=false, square=false),
             Self::ParseFunctionCalls    => m!("PARSE_FUNCTION_CALLS",      InferenceUtility,         multi=false, square=false),
+            Self::BatchNorm             => m!("TENSOR_BATCH_NORM",         InferenceUtility,         multi=false, square=false),
 
             // ===== Distributed/Collective (0xC0-0xCF) =====
             Self::AllReduce             => m!("COLLECTIVE_ALL_REDUCE",     DistributedCollective,    multi=false, square=false),
@@ -3864,7 +3878,6 @@ impl TensorSubOpcode {
             Self::Cumulative            => m!("TENSOR_CUMULATIVE",         TensorCreationUtility,    multi=false, square=false),
             Self::Softmax               => m!("TENSOR_SOFTMAX",            TensorCreationUtility,    multi=false, square=false),
             Self::LayerNorm             => m!("TENSOR_LAYER_NORM",         TensorCreationUtility,    multi=false, square=false),
-            Self::BatchNorm             => m!("TENSOR_BATCH_NORM",         TensorCreationUtility,    multi=false, square=false),
         }
     }
 
@@ -17647,14 +17660,20 @@ mod tests {
             TensorSubOpcode::from_byte,
             TensorSubOpcode::to_byte,
             |byte| matches!(byte, 0x00 | 0x0D..=0x1B | 0x20..=0x27 | 0x30..=0x32 | 0x40..=0x45
-                | 0x60..=0x64 | 0x70..=0x96 | 0xA0..=0xA2 | 0xB0..=0xB8 | 0xC0..=0xFF),
+                | 0x60..=0x64 | 0x70..=0x96 | 0xA0..=0xA2 | 0xB0..=0xB9 | 0xC0..=0xFE),
             TENSOR_OPCODE_COUNT,
+        );
+        assert_eq!(
+            TensorSubOpcode::from_byte(TENSOR_EXT_ESCAPE_SUB_OP),
+            None,
+            "0xFF must stay permanently reserved for TensorExtSubOpcode escape envelopes"
         );
         for (byte, op, mnemonic) in [
             (0x24, TensorSubOpcode::IndexValue, "TENSOR_INDEX_VALUE"),
             (0x25, TensorSubOpcode::StorageGeometry, "TENSOR_STORAGE_GEOMETRY"),
             (0x26, TensorSubOpcode::Complex128FromComponents, "TENSOR_COMPLEX128_FROM_COMPONENTS"),
             (0x27, TensorSubOpcode::Complex128Components, "TENSOR_COMPLEX128_COMPONENTS"),
+            (0xB9, TensorSubOpcode::BatchNorm, "TENSOR_BATCH_NORM"),
         ] {
             assert_eq!(TensorSubOpcode::from_byte(byte), Some(op));
             assert_eq!(op.mnemonic(), mnemonic);
@@ -17685,7 +17704,10 @@ mod tests {
                 0xC0..=0xCF => TensorCategory::DistributedCollective,
                 0xD0..=0xDF => TensorCategory::GradientRdma,
                 0xE0..=0xE3 => TensorCategory::Regex,
-                0xE4..=0xFF => TensorCategory::TensorCreationUtility,
+                0xE4..=0xFE => TensorCategory::TensorCreationUtility,
+                TENSOR_EXT_ESCAPE_SUB_OP => {
+                    panic!("0xFF is reserved as TensorExtSubOpcode escape marker")
+                }
             };
             assert_eq!(op.meta().category, expected,
                 "{:?} (byte {:#04x}): meta category {:?} disagrees with byte-range band {:?}",

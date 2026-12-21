@@ -3298,7 +3298,7 @@ fn encode_escaped_tensor_header(
     output: &mut Vec<u8>,
 ) {
     output.push(Opcode::TensorExtended.to_byte());
-    output.push(0xFF);
+    output.push(crate::instruction::TENSOR_EXT_ESCAPE_SUB_OP);
     encode_varint((1 + operand_size) as u64, output);
     output.push(sub_op.to_byte());
 }
@@ -4646,14 +4646,15 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
             // single source, no drift) UNION the legacy hand table
             // (still covers InlineSequence-routed sub-ops that do
             // not appear as registry strategies).
-            if crate::intrinsics::registry::tensor_carrier_sub_ops().contains(&sub_opcode_byte)
+            if sub_opcode_byte == crate::instruction::TENSOR_EXT_ESCAPE_SUB_OP
+                || crate::intrinsics::registry::tensor_carrier_sub_ops().contains(&sub_opcode_byte)
                 || registry_driven_tensor_arity(sub_opcode_byte).is_some()
             {
                 let operands = decode_bytes(data, offset)?;
                 if sub_opcode == Some(TensorSubOpcode::StorageGeometry) {
                     decode_tensor_geometry_operands(&operands)?;
                 }
-                if sub_opcode_byte == 0xFF
+                if sub_opcode_byte == crate::instruction::TENSOR_EXT_ESCAPE_SUB_OP
                     && let Some(&extended) = operands.first()
                 {
                     let mut operand_offset = 1;
@@ -5286,7 +5287,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 // `crates/verum_vbc/src/codegen/`).  Real bytecode for
                 // the BatchNorm intrinsic (registry strategy
                 // `TensorExtendedOpcode(TensorSubOpcode::BatchNorm)`,
-                // sub_op = 0xFF) flows through
+                // sub_op = 0xB9) flows through
                 // `emit_intrinsic_tensor_extended`, which packs the
                 // operands as `[dst][args:5]` register-encoded bytes —
                 // not the `[dst][input][4× optional_reg][training_byte]
@@ -5295,9 +5296,9 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 // caused the linker round-trip to read past the actual
                 // operand bytes and bail with TruncatedBytecode.
                 //
-                // Sub_op 0xFF is now handled by the register-based arm
-                // below (TensorSubOpcode::BatchNorm is listed there
-                // with `param_count = 6` = dst + 5 args).
+                // Sub_op 0xB9 is handled by the length-prefixed carrier
+                // arm above (and listed below with `param_count = 6` for
+                // historical bare bytecode compatibility).
 
                 // Try TensorExtSubOpcode for overflow operations
                 None => {

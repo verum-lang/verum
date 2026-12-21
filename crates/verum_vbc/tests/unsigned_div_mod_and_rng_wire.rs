@@ -5,7 +5,10 @@ use verum_vbc::{
     FunctionId,
     bytecode::{decode_instruction, encode_instruction},
     deserialize::deserialize_module_validated,
-    instruction::{BinaryIntOp, Instruction, Opcode, Reg, TensorExtSubOpcode},
+    instruction::{
+        BinaryIntOp, Instruction, Opcode, Reg, TENSOR_EXT_ESCAPE_SUB_OP, TensorExtSubOpcode,
+        TensorSubOpcode,
+    },
     interpreter::{Interpreter, InterpreterError},
     module::{ConstId, Constant, FunctionDescriptor, VbcModule},
     serialize::serialize_module,
@@ -471,5 +474,55 @@ fn udiv_and_umod_reject_zero_divisor_and_non_integer_operands_cleanly() {
                 "{label} {op:?}: expected TypeMismatch, got {err:?}"
             );
         }
+    }
+}
+
+#[test]
+fn tensor_batch_norm_does_not_collide_with_escaped_rng_or_permission_envelope() {
+    assert_eq!(
+        TensorSubOpcode::from_byte(TENSOR_EXT_ESCAPE_SUB_OP),
+        None,
+        "0xFF escape marker must not map to any TensorSubOpcode"
+    );
+    assert_ne!(
+        TensorSubOpcode::BatchNorm.to_byte(),
+        TENSOR_EXT_ESCAPE_SUB_OP,
+        "BatchNorm must not share the 0xFF TensorExtSubOpcode escape byte"
+    );
+
+    // `core/intrinsics/tensor.vr::tensor_batch_norm` takes 5 arguments (r0..r4)
+    // and allocates dst = r5 (0x05 == TensorExtSubOpcode::RandomU64). Verify
+    // every colliding destination register byte round-trips intact through the
+    // bytecode codec and module serializer/validator.
+    for dst_byte in [0x05u8, 0x06, 0x1C, 0x1D, 0x1E, 0x1F] {
+        let instr = Instruction::TensorExtended {
+            sub_op: TensorSubOpcode::BatchNorm.to_byte(),
+            operands: vec![dst_byte, 0, 1, 2, 3, 4],
+        };
+        let mut wire = Vec::new();
+        encode_instruction(&instr, &mut wire);
+        let mut offset = 0;
+        let decoded = decode_instruction(&wire, &mut offset)
+            .expect("BatchNorm with colliding dst register byte must decode cleanly");
+        assert_eq!(offset, wire.len());
+        assert_eq!(decoded, instr);
+
+        let module = build_single_fn_module(
+            "batch_norm_wire",
+            (dst_byte as u16) + 1,
+            vec![],
+            vec![instr, Instruction::Ret { value: Reg(dst_byte as u16) }],
+        );
+        let bytes = serialize_module(&module).expect("serialize BatchNorm module");
+        let validated =
+            deserialize_module_validated(&bytes).expect("validate BatchNorm wire module");
+        let mut vm = Interpreter::new(Arc::new(validated));
+        // Passing nil tensor handles exercises the BatchNorm handler without
+        // colliding with RandomU64 (which would overwrite r5 with a random u64).
+        let out = vm.execute_function(FunctionId(0)).expect("exec BatchNorm");
+        assert!(
+            out.is_nil(),
+            "dst=r{dst_byte}: BatchNorm on nil tensor must not misdispatch to RandomU64/etc., got {out:?}"
+        );
     }
 }

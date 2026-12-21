@@ -9,7 +9,8 @@ use super::envelope::dispatch_enveloped;
 use super::method_dispatch::{make_none_value, make_some_value};
 use super::string_helpers::{alloc_string_value, extract_string};
 use crate::instruction::{
-    Opcode, TensorBinaryOp, TensorExtSubOpcode, TensorReduceOp, TensorSubOpcode, TensorUnaryOp,
+    Opcode, TENSOR_EXT_ESCAPE_SUB_OP, TensorBinaryOp, TensorExtSubOpcode, TensorReduceOp,
+    TensorSubOpcode, TensorUnaryOp,
 };
 use crate::value::Value;
 
@@ -93,27 +94,18 @@ fn tensor_extended_body(
     state: &mut InterpreterState,
     sub_op_byte: u8,
 ) -> InterpreterResult<DispatchResult> {
-    // `0xFF`-marker dispatch: `emit_intrinsic_tensor_ext_extended` emits
+    // `0xFF`-marker dispatch (`TENSOR_EXT_ESCAPE_SUB_OP`):
+    // `emit_intrinsic_tensor_ext_extended` and the escaped wire encoder emit
     // `TensorExtended { sub_op: 0xFF, operands: [ext_sub_op, dst, ...] }`
-    // for entry-point intrinsics (regex_find / regex_replace /
-    // regex_captures) and any future intrinsic whose `TensorExtSubOpcode`
-    // value would collide with a `TensorSubOpcode` value at the primary-
-    // dispatch byte.
+    // for extended intrinsics (regex_find / regex_replace / regex_captures /
+    // random_u64 / random_float / permission_*) so their `TensorExtSubOpcode`
+    // byte never collides with primary `TensorSubOpcode` values.
     //
-    // The marker `0xFF` itself collides with `TensorSubOpcode::BatchNorm
-    // = 0xFF`. Without this short-circuit the primary `from_byte` match
-    // takes the BatchNorm arm and the dispatcher never reaches the
-    // ext-op handler — every regex_find / regex_replace /
-    // regex_captures call silently no-op'd, callers then None-
-    // destructured wrongly (text/regex audit §D). Pre-fix sweep
-    // reported 8/31 unit tests; this short-circuit unblocks the
-    // remaining 23 (full regex query API surface).
-    //
-    // The marker collision is documented at
-    // `verum_vbc::instruction::TensorSubOpcode::BatchNorm`. Long-term
-    // fix is to reserve a never-used `TensorSubOpcode` byte for the
-    // marker; this short-circuit guarantees correct dispatch today.
-    let sub_op_byte_effective = if sub_op_byte == 0xFF {
+    // `0xFF` is permanently reserved as `TENSOR_EXT_ESCAPE_SUB_OP`
+    // (`TensorSubOpcode::BatchNorm` lives at `0xB9`, so `BatchNorm` now
+    // dispatches cleanly to its primary handler without colliding with `0xFF`).
+    let is_ext_escape = sub_op_byte == TENSOR_EXT_ESCAPE_SUB_OP;
+    let sub_op_byte_effective = if is_ext_escape {
         read_u8(state)?
     } else {
         sub_op_byte
@@ -123,7 +115,7 @@ fn tensor_extended_body(
     // ext-op values that fall inside the TensorSubOpcode range
     // (RegexFind = 0x0A overlaps Nop = 0x0A; RegexReplace = 0x0B
     // overlaps CvtIF; etc.).
-    let sub_op = if sub_op_byte == 0xFF {
+    let sub_op = if is_ext_escape {
         None
     } else {
         TensorSubOpcode::from_byte(sub_op_byte_effective)
