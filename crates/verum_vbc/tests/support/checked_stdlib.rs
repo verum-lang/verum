@@ -38,6 +38,7 @@ pub(super) fn check_pure_declarations_for_target(
             "core.text.text" => &["Text"],
             "core.intrinsics.runtime.text" => &[],
             "core.collections.list" => &["List"],
+            "core.collections.deque" => &["Deque"],
             "core.sys.common" => &["OSError"],
             "core.sys.error" => &["OSErrorKind"],
             "core.sys.darwin.errno" | "core.sys.windows.winerror" | "core.intrinsics.platform" => &[],

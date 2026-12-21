@@ -65,8 +65,9 @@ fn try_execute_with_method_names(
         .find(|f| vbc.get_string(f.name) == Some("probe"))
         .unwrap()
         .id;
-    verum_vbc::interpreter::Interpreter::new(verum_common::Shared::new(vbc).into_arc())
-        .execute_function(entry)
+    let mut vm = verum_vbc::interpreter::Interpreter::new(verum_common::Shared::new(vbc).into_arc());
+    vm.run_global_ctors()?;
+    vm.execute_function(entry)
 }
 
 #[test]
@@ -590,4 +591,34 @@ fn retained_owners_survive_serialization_with_their_declared_cleanup() {
             vm.execute_function(entry).unwrap_or_else(|error| panic!("{name}: {error}"));
         }
     }
+}
+
+#[test]
+fn stripping_checked_pure_writes_from_list_len_is_rejected_at_serialization() {
+    let mut module = list_storage::compile("fn probe() -> Int { let xs: List<Int> = [1, 2]; xs.len() }", false);
+    verum_vbc::serialize::serialize_module(&module).expect("checked pure module serializes");
+    let index = module
+        .functions
+        .iter()
+        .position(|f| {
+            module
+                .get_string(f.name)
+                .is_some_and(|name| name.ends_with(".List.len"))
+                && f.source_signature.is_some()
+        })
+        .expect("List.len descriptor with source_signature");
+    let func = &mut module.functions[index];
+    if let Some(sig) = func.source_signature.as_mut() {
+        if let Some(where_clause) = sig.generic_where_clause.as_mut() {
+            where_clause.predicates.retain(|predicate| {
+                !matches!(predicate.kind, verum_ast::WherePredicateKind::CheckedPureWrites)
+            });
+        }
+    }
+    let error = verum_vbc::serialize::serialize_module(&module)
+        .expect_err("unchecked pure List.len must be rejected at serialization");
+    assert!(
+        error.to_string().contains("lacks checked pure write evidence"),
+        "{error}"
+    );
 }

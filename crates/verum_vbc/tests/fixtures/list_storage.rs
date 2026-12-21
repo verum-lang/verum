@@ -6,6 +6,9 @@ use verum_ast::{
 };
 use verum_fast_parser::FastParser;
 
+#[allow(dead_code)]
+#[path = "../support/checked_stdlib.rs"]
+mod checked_stdlib;
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
 
@@ -324,24 +327,26 @@ pub fn source_module_with_dependencies(
     let dependencies: verum_common::List<_> = dependencies.iter().map(|(path, symbols)| {
         selected_stdlib::source_unit(path, symbols, files.next().unwrap() as usize)
     }).collect();
-    let units: verum_common::List<_> = [
-        &root,
-        &collections,
-        &protocols,
-        &result_owner,
-        &maybe_owner,
-        &allocation,
-        &memory,
-        &platform,
-        &arithmetic,
-        &primitives,
-        &core,
+    let mut owned_units: verum_common::List<_> = [
+        root,
+        collections,
+        protocols,
+        result_owner,
+        maybe_owner,
+        allocation,
+        memory,
+        platform,
+        arithmetic,
+        primitives,
+        core,
     ]
     .into_iter()
-    .chain(range_units.iter().flatten())
-    .chain(dependencies.iter())
-    .chain(std::iter::once(&ast))
+    .chain(range_units.into_iter().flatten())
+    .chain(dependencies.into_iter())
+    .chain(std::iter::once(ast))
     .collect();
+    checked_stdlib::check_pure_declarations(&mut owned_units);
+    let units: verum_common::List<_> = owned_units.iter().collect();
     let mut codegen = VbcCodegen::new();
     codegen.register_builtin_variants();
     codegen.register_stdlib_constants();
