@@ -591,18 +591,9 @@ public module prelude {
 
     public mount super.text.text.Text;
 
-    // From text.format — the LANGUAGE inserts these names: `f"{x:?}"`
-    // desugars to a bare `format_debug(&x)` call (see
-    // `format_debug_call` in `verum_fast_parser/src/safe_interpolation.rs`),
-    // and the TEXT-DEBUG-STATIC-1 codegen rewrite substitutes
-    // `format_debug_text` for the concrete-Text receiver IN PLACE, so
-    // it must resolve exactly where `format_debug` does.  Under the
-    // inclusion law these are the `panic`/`assert` family's kin — a
-    // name the grammar itself emits must be in scope everywhere.
-    // (`f"{x}"` display needs no name: the interpolation machinery
-    // reaches the formatter without one — measured with the prelude
-    // off.  Only the Debug arm rides a bare call.)
-    public mount super.text.format.{format_debug, format_debug_text};
+    // `format_debug` and `format_debug_text` (emitted by `f"{x:?}"`) live in
+    // `core.base.protocols` (Ring 0) and are already published via
+    // `public mount super.base.protocols.*;` above.
 
     // From collections (common types)
     // The DEFINING modules, not the `collections` umbrella.

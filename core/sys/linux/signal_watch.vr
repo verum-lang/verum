@@ -1,9 +1,8 @@
 @arch_module(lifecycle = Lifecycle.Definition)
 module core.sys.linux.signal_watch;
 
-mount core.sys.common.OSError;
+mount core.sys.common.{OSError, reserve_disposition, release_disposition};
 mount core.sys.linux.errno.{EBADF, EBUSY, EINVAL};
-mount core.sys.signal.{reserve_disposition, release_disposition};
 
 @intrinsic("linux_signal_install") unsafe fn reserve(number: Int) -> Int;
 @intrinsic("linux_signal_take") unsafe fn drain(ticket: Int) -> Int;

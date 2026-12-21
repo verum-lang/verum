@@ -942,3 +942,42 @@ implement Display for AddrParseError {
         }
     }
 }
+
+/// Check if a string looks like an IP address (not a hostname).
+public fn is_ip_address(s: &Text) -> Bool {
+    Ipv4Addr.parse(s).is_ok() || Ipv6Addr.parse(s).is_ok()
+}
+
+/// Validate a domain name format.
+///
+/// Checks that the domain name follows DNS naming rules:
+/// - Labels are 1-63 characters
+/// - Total length is 1-253 characters
+/// - Labels contain only alphanumeric characters and hyphens
+/// - Labels don't start or end with hyphens
+public fn is_valid_domain(domain: &Text) -> Bool {
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+
+    let labels = domain.split(".");
+    for label in labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+
+        // Check first and last characters are not hyphens.
+        if label.starts_with("-") || label.ends_with("-") {
+            return false;
+        }
+
+        // Check all characters are valid.
+        for ch in label.chars() {
+            if !ch.is_alphanumeric() && ch != '-' {
+                return false;
+            }
+        }
+    }
+
+    true
+}

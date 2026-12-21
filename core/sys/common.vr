@@ -8,6 +8,7 @@ module core.sys.common;
 mount core.base.coercion.{IntCoercible};
 public mount core.sys.error.OSErrorKind;
 mount core.sys.error.{native_error_kind, native_error_message};
+mount core.sync.atomic.{AtomicU64, MemoryOrdering};
 
 // =============================================================================
 // common.vr - Common low-level system types
@@ -1951,4 +1952,23 @@ public fn unset_env(name: &[Byte]) -> Result<(), OSError> {
             return Result.Err(OSError.new(-1, "SetEnvironmentVariableA(null) failed"));
         }
     }
+}
+
+// =============================================================================
+// Signal Disposition Ownership (Ring-1 primitive shared by signal_watch & signal)
+// =============================================================================
+
+// An installed watch owns the previous disposition until it restores it.
+// One-shot raw exchanges acquire the same bit for the duration of sigaction.
+static OWNED_DISPOSITIONS: AtomicU64 = AtomicU64.new(0);
+
+pub(in core) fn reserve_disposition(number: Int) -> Bool {
+    if number < 1 || number > 64 { return false; }
+    let bit = 1_u64 << ((number - 1) as UInt64);
+    (OWNED_DISPOSITIONS.fetch_or(bit, MemoryOrdering.AcqRel) & bit) == 0
+}
+
+pub(in core) fn release_disposition(number: Int) {
+    let bit = 1_u64 << ((number - 1) as UInt64);
+    let _ = OWNED_DISPOSITIONS.fetch_and(!bit, MemoryOrdering.Release);
 }

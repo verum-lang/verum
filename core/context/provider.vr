@@ -14,8 +14,7 @@
 module core.context.provider;
 
 mount super.scope.Scope;
-mount super.super.runtime.ctx_bridge.env_ctx_get;
-mount core.sys.common.{ctx_push_frame, ctx_pop_frame};
+mount core.sys.common.{ctx_push_frame, ctx_pop_frame, ctx_slot_word};
 // The slot bridge carries an Int. Only values with a matching numeric
 // representation can cross this boundary. Object transport needs its own
 // ownership and lifetime protocol.
@@ -239,7 +238,7 @@ implement ScopedProvider<T> {
 
 /// Returns Maybe.None if the context is not currently provided.
 public fn get_context<T>(slot_id: Int) -> Maybe<T> {
-    let raw = env_ctx_get(slot_id);
+    let raw = ctx_slot_word(slot_id);
     if raw == 0 && !has_context(slot_id) {
         Maybe.None
     } else {

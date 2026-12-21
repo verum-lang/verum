@@ -517,22 +517,22 @@ const IPV6_TCLASS: Int = 39;
 const IPV6_RECVTCLASS: Int = 40;
 
 /// Set the IPv4 TOS byte and propagate any OS refusal.
-public fn set_ip_tos(fd: FileDesc, tos: Int) -> Result<(), OSError> {
+public fn winsock_set_ip_tos(fd: FileDesc, tos: Int) -> Result<(), OSError> {
     setsockopt_int(fd, IPPROTO_IP, IP_TOS, tos)
 }
 
 /// Request the IPv4 TOS value in received ancillary data.
-public fn set_ip_recvtos(fd: FileDesc, enable: Bool) -> Result<(), OSError> {
+public fn winsock_set_ip_recvtos(fd: FileDesc, enable: Bool) -> Result<(), OSError> {
     setsockopt_int(fd, IPPROTO_IP, IP_RECVTOS, if enable { 1 } else { 0 })
 }
 
 /// Set the outgoing IPv6 traffic class.
-public fn set_ipv6_tclass(fd: FileDesc, tc: Int) -> Result<(), OSError> {
+public fn winsock_set_ipv6_tclass(fd: FileDesc, tc: Int) -> Result<(), OSError> {
     setsockopt_int(fd, IPPROTO_IPV6, IPV6_TCLASS, tc)
 }
 
 /// Request the incoming IPv6 traffic class in ancillary data.
-public fn set_ipv6_recvtclass(fd: FileDesc, enable: Bool) -> Result<(), OSError> {
+public fn winsock_set_ipv6_recvtclass(fd: FileDesc, enable: Bool) -> Result<(), OSError> {
     setsockopt_int(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, if enable { 1 } else { 0 })
 }
 
@@ -582,12 +582,12 @@ const IP_MULTICAST_LOOP: Int = 11;
 const IPPROTO_IP: Int = 0;
 
 /// Join the group on the interface encoded by the second IPv4 address.
-public fn join_multicast_v4(fd: FileDesc, request: &[Byte]) -> Result<(), OSError> {
+public fn winsock_join_multicast_v4(fd: FileDesc, request: &[Byte]) -> Result<(), OSError> {
     set_ipv4_membership(fd, IP_ADD_MEMBERSHIP, request)
 }
 
 /// Drop the membership encoded by the pair of network-order IPv4 addresses.
-public fn leave_multicast_v4(fd: FileDesc, request: &[Byte]) -> Result<(), OSError> {
+public fn winsock_leave_multicast_v4(fd: FileDesc, request: &[Byte]) -> Result<(), OSError> {
     set_ipv4_membership(fd, IP_DROP_MEMBERSHIP, request)
 }
 

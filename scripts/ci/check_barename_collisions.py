@@ -61,7 +61,14 @@ PRELUDE_SOURCE = CORE / "mod.vr"
 # intrinsic itself, whose codegen strategy was an `llvm.bitcast` between two record
 # layouts that do not correspond. One collision removed by deleting the thing, which is
 # the only way this number goes down that also removes a hazard.
-BASELINE_ALL = 612
+# 606 since T5745: renamed six non-platform collisions (`decode_pg_entry`,
+# `step_inverse`, `json_to_config_value`, `json_from_config_value`,
+# `register_json_format`, `msfs_stratum_tag`) and prefixed six Windows
+# winsock2 socket options (`winsock_set_ip_tos`, `winsock_set_ip_recvtos`,
+# `winsock_set_ipv6_tclass`, `winsock_set_ipv6_recvtclass`,
+# `winsock_join_multicast_v4`, `winsock_leave_multicast_v4`) matching the
+# existing `winsock_*` alias pattern in `core/net/udp.vr` and `core/sys/windows/mod.vr`.
+BASELINE_ALL = 606
 BASELINE_SQLITE = 84
 # The PRELUDE scope — the subset a user meets without importing anything.
 # This is not a stylistic count: for these names the ambiguity DECIDES which
@@ -81,7 +88,7 @@ BASELINE_SQLITE = 84
 BASELINE_PRELUDE = 17
 # Same populations under the (name, arity, first-param type) key — the
 # REUSE question. Duplicated WORK, not merely a shared verb.
-BASELINE_ALL_TYPED = 293
+BASELINE_ALL_TYPED = 289
 # `--kind types`: two TOP-LEVEL type declarations — public OR private —
 # sharing a SIMPLE NAME in different modules. Frozen at the measured count.
 #
@@ -91,7 +98,7 @@ BASELINE_ALL_TYPED = 293
 # `Modifier` sum — so `write_modifiers` shipped as a panic stub until the
 # SQLite type was renamed `DateModifier`. Every remaining pair is the same
 # shape, waiting for a resolution order to shift under it.
-BASELINE_TYPES = 124
+BASELINE_TYPES = 109
 # The subset of BASELINE_TYPES whose declarations disagree about the type's
 # SHAPE — record vs newtype vs sum vs unit vs protocol. Measured 2026-09-12.
 # This is the ratchet that matters: a shape disagreement is what makes
@@ -127,7 +134,7 @@ BASELINE_TYPES = 124
 # `Layout is TensorLayout`, `Tensor is SimpleTensor`, … Most are
 # `@cfg(target_os)` platform twins that never coexist in one build, which
 # is why they cost nothing measurable; the rest are one rename each.
-BASELINE_TYPES_SHAPE = 40
+BASELINE_TYPES_SHAPE = 33
 BASELINE_SQLITE_TYPED = 15
 
 # `public fn name(args)` at column 0 — the free-function surface. Methods

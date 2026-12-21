@@ -74,7 +74,8 @@ modules = [
     # using it — for them the edge is lateral. This also removes the
     # one-hop indirection through a re-export, which hides which module
     # a dependency actually comes from.
-    "collections.list", "collections.map", "collections.set", "text.text",
+    "collections.list", "collections.map", "collections.set", "collections.slice",
+    "text.text", "text.char", "text.binary64",
 ]
 
 # =============================================================================
@@ -212,7 +213,7 @@ cohesive = true
 # a platform service, and placing `mem` above `sys` would invert the
 # real, correct direction of that dependency.
 modules = [
-    "sys", "mem", "target", "sync.atomic", "intrinsics.lowlevel",
+    "sys", "mem", "target", "sync.atomic", "intrinsics.lowlevel", "simd",
     # An IP address is a VALUE, not a networking capability. `net.addr`
     # now mounts nothing but the prelude — hostname RESOLUTION moved to
     # `net.resolve`, which is where the DNS round-trip belongs. Until
@@ -297,8 +298,8 @@ name = "data"
 # Container and value algorithms. May use the platform (allocation,
 # clocks) but nothing above it.
 modules = [
-    "collections", "text", "encoding", "math", "simd", "logic", "io",
-    "time", "sync",
+    "collections", "text", "encoding", "math", "simd.bytes", "logic", "io",
+    "time", "sync", "net.url", "sys.interrupt",
     # `configuration` parses TOML into a value tree and converts it. Its
     # mounts are `base`, `collections` and `time` — nothing above ring 2.
     # Ring 5 was a topical placement ("configuration sounds like an
@@ -356,7 +357,7 @@ name = "runtime"
 # Execution services built on the system layer.
 modules = [
     "async", "concurrency", "runtime", "context", "control",
-    "tracing", "metrics", "signal", "cache", "action", "eval",
+    "tracing", "metrics", "signal", "sys.signal", "cache", "action", "eval",
     # These two are applied, not algebraic: `distributed` mounts
     # `async.channel`, `stack_model` mounts `action.articulation`. They
     # sit in `math/` by topic and belong to the runtime layer by

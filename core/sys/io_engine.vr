@@ -1107,3 +1107,54 @@ implement OpBatch {
         engine.submit(self.ops.as_mut_slice())
     }
 }
+
+/// Ring-1 FIFO queue for platform I/O drivers (avoids Ring-2 `collections.deque`).
+pub(in core.sys) type ReadyQueue<T> is {
+    items: List<T>,
+    head: Int,
+};
+
+implement<T> ReadyQueue<T> {
+    pub(in core.sys) fn new() -> ReadyQueue<T> {
+        ReadyQueue { items: List.new(), head: 0 }
+    }
+
+    pub(in core.sys) pure fn len(&self) -> Int {
+        self.items.len() - self.head
+    }
+
+    pub(in core.sys) pure fn is_empty(&self) -> Bool {
+        self.head >= self.items.len()
+    }
+
+    pub(in core.sys) fn clear(&mut self) {
+        self.items.clear();
+        self.head = 0;
+    }
+
+    pub(in core.sys) fn push_back(&mut self, value: T) {
+        self.items.push(value);
+    }
+
+    pub(in core.sys) fn pop_front(&mut self) -> Maybe<T> {
+        if self.head >= self.items.len() {
+            return Maybe.None;
+        }
+        let item = self.items[self.head];
+        self.head = self.head + 1;
+        if self.head >= self.items.len() {
+            self.items.clear();
+            self.head = 0;
+        } else if self.head >= 64 && self.head * 2 >= self.items.len() {
+            let mut rest = List.with_capacity(self.items.len() - self.head);
+            let mut i = self.head;
+            while i < self.items.len() {
+                rest.push(self.items[i]);
+                i = i + 1;
+            }
+            self.items = rest;
+            self.head = 0;
+        }
+        Maybe.Some(item)
+    }
+}

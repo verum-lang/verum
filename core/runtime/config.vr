@@ -71,7 +71,7 @@ mount core.sys.common.{FileDesc, OSError, pread, pwrite};
 @cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
 mount core.sys.error.OSErrorKind;
 @cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
-mount core.net.tcp.connect_descriptor;
+mount core.sys.net_ops.connect_descriptor;
 @cfg(any(runtime = "full", runtime = "single_thread", runtime = "no_async"))
 mount core.mem.allocator.AllocationProvider;
 @cfg(all(any(runtime = "full", runtime = "single_thread", runtime = "no_async"), target_os = "macos"))

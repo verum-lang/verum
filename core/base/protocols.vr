@@ -1866,3 +1866,31 @@ public fn len<T: Length>(container: &T) -> Int {
 public fn is_empty<T: Length>(container: &T) -> Bool {
     container.len() == 0
 }
+
+// =============================================================================
+// Formatting Entry Points (Ring-0 language formatting helpers)
+// =============================================================================
+
+/// Format a Debug value to Text using the canonical Formatter.
+public fn format_debug<T: Debug>(value: &T) -> Text {
+    let mut buf = Text.new();
+    let mut f = Formatter.new(&mut buf);
+    value.fmt_debug(&mut f);
+    buf
+}
+
+/// Concrete-Text twin of `format_debug<T>` (TEXT-DEBUG-STATIC-1).
+public fn format_debug_text(value: &Text) -> Text {
+    let mut buf = Text.new();
+    let mut f = Formatter.new(&mut buf);
+    value.fmt_debug(&mut f);
+    buf
+}
+
+/// Format a Display value to Text using the canonical Formatter.
+public fn format_display<T: Display>(value: &T) -> Text {
+    let mut buf = Text.new();
+    let mut f = Formatter.new(&mut buf);
+    value.fmt(&mut f);
+    buf
+}

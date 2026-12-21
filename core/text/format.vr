@@ -39,7 +39,7 @@ mount core.collections.slice.*;
 mount core.sys.common.FileDesc;
 // TWIN-TYPE MERGE (task #48): the alias target must be locally
 // visible (braced) for the ALIAS-VS-MARKER scope gate.
-public mount core.base.protocols.{Formatter, TextFormatter, FormatSpec, TextAlignment, Sign, FmtResult, DebugStruct, DebugTuple, DebugList, DebugMap, int_to_string, float_to_string};
+public mount core.base.protocols.{Formatter, TextFormatter, FormatSpec, TextAlignment, Sign, FmtResult, DebugStruct, DebugTuple, DebugList, DebugMap, int_to_string, float_to_string, format_debug, format_debug_text, format_display};
 
 // =============================================================================
 // V-LLSI Native I/O Imports
@@ -227,52 +227,8 @@ public fn eprintln(s: &Text) {
 // dispatch time the type mismatch silently routed the call away
 // from the user-defined Debug.fmt_debug body (the formatter
 // receiver-kind classification fell back to a ToString-shape path
-// that just emitted the underlying value), so
-// `format_debug(&"hi")` produced `hi` instead of `"\"hi\""`.
-//
-// Using `Formatter.new(&mut buf)` matches the protocol contract
-// exactly: the resolver sees `(&self, &mut Formatter)` on both the
-// trait-method side and the argument side, and the Debug.fmt_debug
-// body runs with `f.write_char('"')` actually writing into `buf`.
-//
-// Pinned by `regression_j_debug_format_quotes_pinned` +
-// `regression_j_debug_format_newline_escape_pinned` in
-// `core-tests/text/text/regression_test.vr`.
-public fn format_debug<T: Debug>(value: &T) -> Text {
-    let mut buf = Text.new();
-    let mut f = Formatter.new(&mut buf);
-    value.fmt_debug(&mut f);
-    buf
-}
-
-// TEXT-DEBUG-STATIC-1: concrete-Text twin of `format_debug<T>`.
-// Tier-1 cannot recover "this is a Text" at runtime — Text is a
-// headerless flat record (no NaN tag, no header stamp), so the generic
-// body's `value.fmt_debug(f)` dyn-dispatch falls through the RTID
-// switch to the empty default for every Text receiver (`f"{t:?}"`
-// printed nothing; quotes/escape suites all red at Tier-1 only). The
-// VBC codegen rewrites `format_debug(&x)` to this twin whenever `x`'s
-// STATIC type is Text; the concrete receiver resolves `Text.fmt_debug`
-// at compile time — identical emission on BOTH tiers, no runtime
-// shape guessing.
-public fn format_debug_text(value: &Text) -> Text {
-    let mut buf = Text.new();
-    let mut f = Formatter.new(&mut buf);
-    value.fmt_debug(&mut f);
-    buf
-}
-
-// Format a Display value to Text.
-//
-// Same type-match rule as `format_debug` — `Display` protocol takes
-// `&mut Formatter`, so we construct the canonical `Formatter` here
-// rather than `Formatter`.
-public fn format_display<T: Display>(value: &T) -> Text {
-    let mut buf = Text.new();
-    let mut f = Formatter.new(&mut buf);
-    value.fmt(&mut f);
-    buf
-}
+// `format_debug`, `format_debug_text`, and `format_display` are defined
+// in `core.base.protocols` (Ring 0) and re-exported above.
 
 // Debug print with file/line info (for debugging).
 public fn dbg<T: Debug>(value: T) -> T {

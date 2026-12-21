@@ -1329,7 +1329,7 @@ fn tier_eq(a: Tier, b: Tier) -> Bool {
 
 // ----- MsfsStratum -----
 
-public fn stratum_tag(s: MsfsStratum) -> Text {
+public fn msfs_stratum_tag(s: MsfsStratum) -> Text {
     match s {
         LFnd    => "l_fnd",
         LCls    => "l_cls",

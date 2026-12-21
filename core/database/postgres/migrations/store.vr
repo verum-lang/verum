@@ -29,7 +29,7 @@ mount core.database.postgres.connection.{PgConnection, PgTypedQueryResult};
 mount core.database.postgres.transaction.{PgTransaction, begin_tx, begin_tx_read_only, commit_tx, rollback_tx};
 mount core.database.postgres.wire.backend.{TxIdle, TxInTransaction};
 mount core.database.postgres.wire.typed.TypedValue;
-mount core.database.postgres.migrations.journal_codec.{decode_entry, entry_parameters, quote_tracking_table, transactional_sql};
+mount core.database.postgres.migrations.journal_codec.{decode_pg_entry, entry_parameters, quote_tracking_table, transactional_sql};
 
 /// Owns one session: advisory locks and each migration transaction stay on it.
 public type PostgresMigrationStore is {
@@ -225,7 +225,7 @@ fn read_locked(conn: &mut PgConnection, table: &Text, expected: Int) -> Result<M
             Maybe.Some(TypedValue.TvBool(true)) => {},
             _ => return Result.Err(state_error("invalid journal presence response")),
         }
-        let entry = decode_entry(&row)?;
+        let entry = decode_pg_entry(&row)?;
         if let Maybe.Some(version) = previous {
             if entry.version <= version { return Result.Err(state_error("duplicate or unordered journal versions")); }
         }

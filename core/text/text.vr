@@ -37,13 +37,12 @@ module core.text.text;
 
 // Allocator primitives for typed-OOM (#65, #68). See list.vr for
 // rationale on the explicit mount.
-mount core.base.memory.{try_alloc, try_realloc};
+mount core.base.memory.{AllocError, try_alloc, try_realloc};
 mount core.base.iterator.{FromIterator, Extend};
 mount core.base.protocols.{int_to_string, Unpin};
 mount core.collections.slice.*;
 mount core.text.char.*;
 mount core.text.binary64.extended_decimal_magnitude;
-mount core.mem.allocator.AllocError;
 mount core.intrinsics.runtime.mem_raw.{memcpy_addr, memset_addr};
 
 // Import intrinsics as functions

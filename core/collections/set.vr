@@ -27,7 +27,7 @@
 module core.collections.set;
 
 mount core.base.iterator.{FromIterator, Extend};
-mount core.mem.allocator.AllocError;
+mount core.base.memory.AllocError;
 mount super.map.*;
 
 // =============================================================================

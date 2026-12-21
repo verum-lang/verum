@@ -35,14 +35,13 @@
 )
 module core.collections.map;
 
-mount core.mem.allocator.AllocError;
 mount core.base.iterator.{FromIterator, Extend};
 mount core.base.maybe.Maybe;
 mount core.base.protocols.Default;
 // Allocator primitives for typed-OOM (#65, #68). See list.vr for
 // rationale — `mount core.*` doesn't surface these via the re-export
 // chain in `core/base/mod.vr` for unqualified function references.
-mount core.base.memory.{alloc, try_alloc, dealloc, replace, take};
+mount core.base.memory.{AllocError, alloc, try_alloc, dealloc, replace, take};
 mount core.intrinsics.memory.null_ptr_mut;
 
 // =============================================================================

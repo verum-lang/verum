@@ -1,5 +1,5 @@
 mount core.database.postgres.migrations.journal_codec.{
-    decode_entry, entry_parameters, quote_tracking_table, transactional_sql,
+    decode_pg_entry, entry_parameters, quote_tracking_table, transactional_sql,
 };
 mount core.database.postgres.wire.typed.TypedValue;
 mount core.database.common.migrations.journal.JournalEntry;
@@ -11,7 +11,7 @@ fn pending_row() -> List<TypedValue> {
 }
 
 fn refused(row: &List<TypedValue>) {
-    match decode_entry(row) {
+    match decode_pg_entry(row) {
         Result.Err(_) => {},
         Result.Ok(_) => panic("invalid journal row accepted"),
     }
@@ -37,7 +37,7 @@ fn roundtrip(expected: &JournalEntry) {
         TypedValue.TvInt8(value) => assert_eq(*value as Int64, expected.checksum),
         _ => panic("checksum parameter is not int8"),
     }
-    let actual = decode_entry(&row).unwrap();
+    let actual = decode_pg_entry(&row).unwrap();
     assert_eq(actual.version, expected.version);
     assert_eq(actual.name, expected.name);
     assert_eq(actual.checksum, expected.checksum);

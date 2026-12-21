@@ -1,9 +1,8 @@
 @arch_module(lifecycle = Lifecycle.Definition)
 module core.sys.darwin.signal_watch;
 
-mount core.sys.common.OSError;
+mount core.sys.common.{OSError, reserve_disposition, release_disposition};
 mount core.sys.darwin.errno.{EBADF, EBUSY, EINVAL, EIO};
-mount core.sys.signal.{reserve_disposition, release_disposition};
 mount core.sys.darwin.libsystem.{
     DarwinTimespec, KEvent, Sigaction,
     EV_ADD, EV_CLEAR, EV_ERROR, EVFILT_SIGNAL,

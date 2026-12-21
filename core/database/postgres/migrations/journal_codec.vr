@@ -15,7 +15,7 @@ fn invalid(detail: &Text) -> DbError {
 }
 
 /// Decode exactly the selected journal columns, retaining SQL NULL as absence.
-public fn decode_entry(row: &List<TypedValue>) -> Result<JournalEntry, DbError> {
+public fn decode_pg_entry(row: &List<TypedValue>) -> Result<JournalEntry, DbError> {
     if row.len() != 6 { return Result.Err(invalid(&"expected six journal columns")); }
     let version = match &row[0] {
         TypedValue.TvInt8(value) => *value,

@@ -117,10 +117,13 @@ mount core.sys.windows.winsock2.{
     set_nonblocking, set_reuseaddr, set_broadcast,
     set_send_buffer_size, set_recv_buffer_size,
     set_socket_timeout,
-    set_ip_tos, set_ip_recvtos, set_ipv6_tclass, set_ipv6_recvtclass,
+    winsock_set_ip_tos as set_ip_tos,
+    winsock_set_ip_recvtos as set_ip_recvtos,
+    winsock_set_ipv6_tclass as set_ipv6_tclass,
+    winsock_set_ipv6_recvtclass as set_ipv6_recvtclass,
     // Multicast
-    join_multicast_v4 as sys_join_multicast_v4,
-    leave_multicast_v4 as sys_leave_multicast_v4,
+    winsock_join_multicast_v4 as sys_join_multicast_v4,
+    winsock_leave_multicast_v4 as sys_leave_multicast_v4,
     set_multicast_ttl_v4, set_multicast_loop_v4,
     // Peek and non-blocking
     peek, recv_nonblock, send_nonblock,

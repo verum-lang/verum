@@ -18,7 +18,7 @@ implement Sync for JsonFormat {}
 public fn json_format() -> JsonFormat { JsonFormat {} }
 
 /// Embed every JSON value without coercing integers, strings or null.
-public fn to_config_value(value: &JsonValue) -> ConfigValue {
+public fn json_to_config_value(value: &JsonValue) -> ConfigValue {
     match value {
         JsonValue.JsonNull => ConfigValue.ConfigNull,
         JsonValue.JsonBool(value) => ConfigValue.ConfigBool(*value),
@@ -29,7 +29,7 @@ public fn to_config_value(value: &JsonValue) -> ConfigValue {
             let mut converted: List<ConfigValue> = List.new();
             let mut i = 0;
             while i < values.len() {
-                converted.push(to_config_value(&values.get(i).unwrap()));
+                converted.push(json_to_config_value(&values.get(i).unwrap()));
                 i = i + 1;
             }
             ConfigValue.ConfigArray(converted)
@@ -37,7 +37,7 @@ public fn to_config_value(value: &JsonValue) -> ConfigValue {
         JsonValue.JsonObject(values) => {
             let mut converted: Map<Text, ConfigValue> = Map.new();
             for (key, item) in values.iter() {
-                converted.insert(key.clone(), to_config_value(item));
+                converted.insert(key.clone(), json_to_config_value(item));
             }
             ConfigValue.ConfigTable(converted)
         }
@@ -45,7 +45,7 @@ public fn to_config_value(value: &JsonValue) -> ConfigValue {
 }
 
 /// Reject configuration values that JSON cannot represent faithfully.
-public fn from_config_value(value: &ConfigValue) -> Result<JsonValue, ConfigError> {
+public fn json_from_config_value(value: &ConfigValue) -> Result<JsonValue, ConfigError> {
     match value {
         ConfigValue.ConfigNull => Result.Ok(JsonValue.JsonNull),
         ConfigValue.ConfigBool(value) => Result.Ok(JsonValue.JsonBool(*value)),
@@ -63,7 +63,7 @@ public fn from_config_value(value: &ConfigValue) -> Result<JsonValue, ConfigErro
             let mut converted: List<JsonValue> = List.new();
             let mut i = 0;
             while i < values.len() {
-                converted.push(from_config_value(&values.get(i).unwrap())?);
+                converted.push(json_from_config_value(&values.get(i).unwrap())?);
                 i = i + 1;
             }
             Result.Ok(JsonValue.JsonArray(converted))
@@ -71,7 +71,7 @@ public fn from_config_value(value: &ConfigValue) -> Result<JsonValue, ConfigErro
         ConfigValue.ConfigTable(values) => {
             let mut converted: Map<Text, JsonValue> = Map.new();
             for (key, item) in values.iter() {
-                converted.insert(key.clone(), from_config_value(item)?);
+                converted.insert(key.clone(), json_from_config_value(item)?);
             }
             Result.Ok(JsonValue.JsonObject(converted))
         }
@@ -100,7 +100,7 @@ implement ConfigFormat for JsonFormat {
 
     fn parse(&self, source: &Text) -> Result<ConfigValue, ConfigError> {
         match json_parse(source) {
-            Result.Ok(parsed) => Result.Ok(to_config_value(&parsed)),
+            Result.Ok(parsed) => Result.Ok(json_to_config_value(&parsed)),
             Result.Err(error) => Result.Err(from_json_error(error)),
         }
     }
@@ -111,7 +111,7 @@ implement ConfigFormat for JsonFormat {
     }
 
     fn stringify(&self, value: &ConfigValue) -> Result<Text, ConfigError> {
-        let converted = from_config_value(value)?;
+        let converted = json_from_config_value(value)?;
         Result.Ok(json_stringify(&converted))
     }
 
@@ -141,6 +141,6 @@ public fn from_json_error(error: JsonError) -> ConfigError {
     config_err(format_id_json(), kind, error.line, error.column, error.byte_offset, error.message)
 }
 
-public fn register(registry: &FormatRegistry) -> Result<(), Text> {
+public fn register_json_format(registry: &FormatRegistry) -> Result<(), Text> {
     register_format(registry, Shared.new(json_format()) as Shared<dyn ConfigFormat>)
 }

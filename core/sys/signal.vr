@@ -7,7 +7,8 @@
 )
 module core.sys.signal;
 
-mount core.sync.atomic.{AtomicBool, AtomicU64, MemoryOrdering};
+mount core.sync.atomic.{AtomicBool, MemoryOrdering};
+mount core.sys.common.{reserve_disposition, release_disposition};
 @cfg(any(target_os = "linux", target_os = "macos"))
 mount core.sync.mutex.{Mutex, MutexGuard};
 @cfg(any(target_os = "linux", target_os = "macos"))
@@ -469,21 +470,6 @@ public fn reset_signal(sig: Signal) -> Result<(), SignalError> {
 /// ```
 public fn ignore_signal(sig: Signal) -> Result<(), SignalError> {
     set_disposition(sig, true)
-}
-
-// An installed watch owns the previous disposition until it restores it.
-// One-shot raw exchanges acquire the same bit for the duration of sigaction.
-static OWNED_DISPOSITIONS: AtomicU64 = AtomicU64.new(0);
-
-pub(in core) fn reserve_disposition(number: Int) -> Bool {
-    if number < 1 || number > 64 { return false; }
-    let bit = 1_u64 << ((number - 1) as UInt64);
-    (OWNED_DISPOSITIONS.fetch_or(bit, MemoryOrdering.AcqRel) & bit) == 0
-}
-
-pub(in core) fn release_disposition(number: Int) {
-    let bit = 1_u64 << ((number - 1) as UInt64);
-    let _ = OWNED_DISPOSITIONS.fetch_and(!bit, MemoryOrdering.Release);
 }
 
 fn set_disposition(sig: Signal, ignored: Bool) -> Result<(), SignalError> {

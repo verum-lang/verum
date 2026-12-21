@@ -174,6 +174,7 @@ mount sys.darwin.libsystem.{
 };
 
 mount core.sys.common.{FileDesc, OSError};
+mount core.sys.net_ops.{connect_descriptor, serialize_socket_addr};
 mount core.io.{IoError, IoErrorKind};
 mount core.io.protocols.{io_error_kind_from_os_code};
 
@@ -291,27 +292,6 @@ implement Drop for TcpReadInterrupt {
 
 implement Drop for TcpReadLease {
     fn drop(&mut self) { drop(self.state.get().replace_recover(Retired)); }
-}
-
-/// Connect an existing descriptor. The caller retains ownership on every path.
-public(in core) fn connect_descriptor(fd: FileDesc, addr: &SocketAddr) -> Result<(), OSError> {
-    // Serialize + pack the sockaddr in-scope (FFI-BYTE-BUFFER-STRIDE-1):
-    // `&sa[0]` is contiguous ABI bytes; a NaN-boxed `List.as_ptr()`
-    // is 8-byte-strided.
-    let addr_bytes = serialize_socket_addr(addr);
-    let addr_n = addr_bytes.len();
-    let mut sa: [Byte; 28] = [0; 28];
-    let mut pi = 0;
-    while pi < addr_n { sa[pi] = addr_bytes[pi]; pi = pi + 1; }
-    let addr_ptr = &sa[0] as &unsafe Byte;
-
-    // Connect to remote host
-    @cfg(any(target_os = "linux", target_os = "windows"))
-    let connect_result = connect(fd, addr_ptr, addr_n as Int);
-
-    @cfg(target_os = "macos")
-    let connect_result = sys_connect(fd, addr_ptr, addr_n as Int);
-    connect_result
 }
 
 implement TcpStream {
@@ -1614,100 +1594,7 @@ const SOCKADDR_IN6_SIZE: Int = 28;
 /// (truncates) and `sin_family=0=AF_UNSPEC`, so `bind` returns
 /// EINVAL/EAFNOSUPPORT. Discovered while bisecting AOT
 /// `TcpListener.bind("127.0.0.1:0")` failures (task #5).
-// Builds platform-native `sockaddr` byte VALUES as a `List<Byte>`.
-// Callers pack it into an in-scope `[Byte; 28]` before the FFI call
-// (FFI-BYTE-BUFFER-STRIDE-1) — a `List<Byte>.as_ptr()` is NaN-boxed
-// 8-byte-strided storage, not contiguous ABI bytes. Mirror of
-// core/net/udp.vr.serialize_socket_addr.
-fn serialize_socket_addr(addr: &SocketAddr) -> List<Byte> {
-    match *addr {
-        SocketAddr.V4(v4) => {
-            let mut buf = List.with_capacity(SOCKADDR_IN_SIZE);
-
-            // sin_family / sin_len header, platform-specific.
-            @cfg(target_os = "macos")
-            {
-                // BSD: [sin_len=16, sin_family=AF_INET]
-                buf.push(SOCKADDR_IN_SIZE as Byte);
-                buf.push(AF_INET as Byte);
-            }
-            @cfg(any(target_os = "linux", target_os = "windows"))
-            {
-                // POSIX: sin_family is uint16_t in native byte order
-                // (little-endian on every supported target).
-                buf.push(AF_INET as Byte);
-                buf.push(0);
-            }
-
-            // sin_port: network byte order (big-endian)
-            let port = v4.port();
-            buf.push(((port >> 8) & 0xFF) as Byte);
-            buf.push((port & 0xFF) as Byte);
-
-            // sin_addr: network byte order (already in correct format).
-            // The field name on SocketAddrV4 is `ip`, not `addr` — the
-            // typechecker accepts the wrong name silently (#75) and the
-            // mismatch surfaces at runtime as NullPointer.
-            let (a, b, c, d) = v4.ip().octets();
-            buf.push(a);
-            buf.push(b);
-            buf.push(c);
-            buf.push(d);
-
-            // sin_zero: 8 bytes padding
-            buf.push(0); buf.push(0); buf.push(0); buf.push(0);
-            buf.push(0); buf.push(0); buf.push(0); buf.push(0);
-
-            buf
-        }
-        SocketAddr.V6(v6) => {
-            let mut buf = List.with_capacity(SOCKADDR_IN6_SIZE);
-
-            // sin6_family / sin6_len header, platform-specific
-            // (same Linux-vs-BSD divergence as the V4 path above).
-            @cfg(target_os = "macos")
-            {
-                buf.push(SOCKADDR_IN6_SIZE as Byte);
-                buf.push(AF_INET6 as Byte);
-            }
-            @cfg(any(target_os = "linux", target_os = "windows"))
-            {
-                buf.push(AF_INET6 as Byte);
-                buf.push(0);
-            }
-
-            // sin6_port (big-endian)
-            let port = v6.port();
-            buf.push(((port >> 8) & 0xFF) as Byte);
-            buf.push((port & 0xFF) as Byte);
-
-            // sin6_flowinfo (4 bytes, usually 0)
-            buf.push(0); buf.push(0); buf.push(0); buf.push(0);
-
-            // sin6_addr (16 bytes). Ipv6Addr stores the address as
-            // eight 16-bit segments; serialize each segment as two
-            // big-endian bytes. Field is `ip`, not `addr`.
-            let (s0, s1, s2, s3, s4, s5, s6, s7) = v6.ip().segments();
-            buf.push(((s0 >> 8) & 0xFF) as Byte); buf.push((s0 & 0xFF) as Byte);
-            buf.push(((s1 >> 8) & 0xFF) as Byte); buf.push((s1 & 0xFF) as Byte);
-            buf.push(((s2 >> 8) & 0xFF) as Byte); buf.push((s2 & 0xFF) as Byte);
-            buf.push(((s3 >> 8) & 0xFF) as Byte); buf.push((s3 & 0xFF) as Byte);
-            buf.push(((s4 >> 8) & 0xFF) as Byte); buf.push((s4 & 0xFF) as Byte);
-            buf.push(((s5 >> 8) & 0xFF) as Byte); buf.push((s5 & 0xFF) as Byte);
-            buf.push(((s6 >> 8) & 0xFF) as Byte); buf.push((s6 & 0xFF) as Byte);
-            buf.push(((s7 >> 8) & 0xFF) as Byte); buf.push((s7 & 0xFF) as Byte);
-
-            // sin6_scope_id (4 bytes)
-            let scope = v6.scope_id();
-            buf.push((scope & 0xFF) as Byte);
-            buf.push(((scope >> 8) & 0xFF) as Byte);
-            buf.push(((scope >> 16) & 0xFF) as Byte);
-            buf.push(((scope >> 24) & 0xFF) as Byte);
-
-            buf
-        }
-    }
-}
+// `serialize_socket_addr` is defined in Ring-1 `core.sys.net_ops` and mounted above.
 
 /// Deserialize a socket address from kernel sockaddr bytes.
 fn deserialize_socket_addr(buf: &[Byte]) -> Result<SocketAddr, IoError> {

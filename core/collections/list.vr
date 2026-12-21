@@ -32,9 +32,7 @@ module core.collections.list;
 mount core.collections.slice.*;
 
 mount core.base.iterator.{ConsumingIterator, FromIterator, Extend};
-mount core.base.protocols.{Add, Mul, Zero, One};
-mount core.text.format.format_display;
-mount core.mem.allocator.AllocError;
+mount core.base.protocols.{Add, Mul, Zero, One, format_display};
 mount core.base.coercion.{IntCoercible, Indexable, ArrayCoercible};
 // Allocator primitives for typed-OOM (#65, #68). `mount core.*`
 // alone doesn't surface these because the glob expansion currently
@@ -42,7 +40,7 @@ mount core.base.coercion.{IntCoercible, Indexable, ArrayCoercible};
 // `core/base/mod.vr` for unqualified function references. Direct
 // mount keeps `try_alloc` / `try_realloc` resolvable in
 // `try_with_capacity` and friends.
-mount core.base.memory.{try_alloc, try_realloc};
+mount core.base.memory.{AllocError, try_alloc, try_realloc};
 mount core.intrinsics.runtime.mem_raw.{memmove_addr};
 mount core.intrinsics.arithmetic.{ilog2};
 

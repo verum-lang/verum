@@ -21,8 +21,75 @@ module core.base.panic;
 mount core.intrinsics.platform.{spin_hint};
 mount core.intrinsics.runtime.os.{exit_process};
 mount core.intrinsics.control.{panic_impl as raise_panic};
+mount core.base.maybe.Maybe;
+mount core.base.memory.{Shared, replace, drop};
 mount core.base.result.{Result, Ok, Err};
-mount core.sys.init.{SysInitPanicInfo, notify_panic_handler};
+
+/// Panic information passed to handler.
+public type SysInitPanicInfo is {
+    /// Panic message.
+    public message: Text,
+    /// Source file where panic occurred.
+    public file: Text,
+    /// Line number in source file.
+    public line: Int,
+    /// Column number in source file.
+    public column: Int,
+};
+
+@sync_cleanup
+pub(in core) type PanicHandler is fn(&SysInitPanicInfo);
+
+// Each notification takes its own strong reference while the registry is
+// locked. Never invoke a callback or retire the previous owner under this lock.
+static mut PANIC_HANDLER: Maybe<Shared<PanicHandler>> = Maybe.None;
+static mut PANIC_HANDLER_LOCK: UInt32 = 0;
+
+/// Write the default diagnostic at the point where the panic begins.
+fn default_panic_handler(info: &SysInitPanicInfo) {
+    let message = if info.file.len() == 0 {
+        f"panic: {info.message}\n"
+    } else {
+        f"panic: {info.message} at {info.file}:{info.line}:{info.column}\n"
+    };
+    core.io.stdio.eprint(&message);
+}
+
+pub(in core) fn lock_panic_handler() -> () {
+    unsafe { @intrinsic("spinlock_lock", &mut PANIC_HANDLER_LOCK as *mut UInt32) }
+}
+
+pub(in core) fn unlock_panic_handler() -> () {
+    unsafe { @intrinsic("spinlock_unlock", &mut PANIC_HANDLER_LOCK as *mut UInt32) }
+}
+
+pub(in core) fn replace_panic_handler(next: Maybe<Shared<PanicHandler>>) {
+    lock_panic_handler();
+    let previous = unsafe { replace(&mut PANIC_HANDLER, next) };
+    unlock_panic_handler();
+    drop(previous);
+}
+
+pub(in core) unsafe fn take_panic_handler_locked() -> Maybe<Shared<PanicHandler>> {
+    unsafe { replace(&mut PANIC_HANDLER, Maybe.None) }
+}
+
+pub(in core) fn notify_panic_handler(info: &SysInitPanicInfo) -> Bool {
+    lock_panic_handler();
+    let snapshot: Maybe<Shared<PanicHandler>> = unsafe { PANIC_HANDLER };
+    unlock_panic_handler();
+    match snapshot {
+        Maybe.Some(owner) => {
+            let handler: &PanicHandler = owner.borrow();
+            (*handler)(info);
+            true
+        },
+        Maybe.None => {
+            default_panic_handler(info);
+            false
+        },
+    }
+}
 
 /// Unconditionally panic with the given message.
 /// This function never returns.

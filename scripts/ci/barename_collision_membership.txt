@@ -22,7 +22,7 @@ any/1	database/common/check_codegen.vr,math/tensor.vr
 append/2	database/sqlite/native/sqlite3_str_builder_api/builder.vr,shell/builtins.vr
 apply/2	database/sqlite/native/session_attach_api/session.vr,encoding/json_patch.vr
 arg/1	base/env.vr,cli/parser.vr,shell/script.vr
-args/0	base/env.vr,shell/script.vr,sys/process_ops.vr
+args/0	base/env.vr,shell/script.vr
 args_count/0	base/env.vr,shell/script.vr,sys/darwin/libsystem.vr
 arity/1	database/sqlite/native/cte_api/definition.vr,database/sqlite/native/expr_index_api/spec.vr,database/sqlite/native/null_op_api/ops.vr,database/sqlite/native/partial_index_api/spec.vr,database/sqlite/native/random_vtab_api/fn_.vr,database/sqlite/native/upsert_api/target.vr
 arity_consistent/1	database/sqlite/native/exec_row_callback/row.vr,database/sqlite/native/rtree_index_info/bbox.vr,database/sqlite/native/stat4_sample_api/sample.vr
@@ -47,7 +47,7 @@ bit_name/1	database/sqlite/native/open_v2_flags_api/flags.vr,database/sqlite/nat
 byte_length/1	database/sqlite/native/token_kind_api/properties.vr,database/sqlite/native/zeroblob_fill_api/region.vr
 can_read/1	database/sqlite/native/pager_state_machine/state.vr,logic/separation.vr
 can_write/1	database/sqlite/native/pager_state_machine/state.vr,logic/separation.vr
-canonicalize/1	encoding/jcs.vr,io/fs.vr,net/ipv6_canonical.vr
+canonicalize/1	encoding/jcs.vr,io/fs.vr,net/ipv6_canonical.vr,theory_interop/bridges/oc_dc_bridge.vr
 category_name/1	database/sqlite/native/compile_option_detail/category.vr,database/sqlite/native/compile_options_pragma/flags.vr,database/sqlite/native/limits_api/category.vr,database/sqlite/native/pragma_op_list/category.vr,database/sqlite/native/set_authorizer_codes/codes.vr
 cbrt/1	math/elementary.vr,math/ieee754_deterministic.vr,math/libm.vr
 ceil/1	database/sqlite/native/builtins/math_fns.vr,math/elementary.vr,math/libm.vr
@@ -183,7 +183,6 @@ file_size/1	sys/common.vr,sys/file_ops.vr
 finalize/1	database/sqlite/native/json_group_array_fn/agg.vr,database/sqlite/native/json_group_object_fn/agg.vr,database/sqlite/native/l6_session/statement_lifecycle.vr,database/sqlite/native/stmt_aggregate_api/lifecycle.vr,database/sqlite/native/string_agg_fn/agg.vr
 find/1	database/sqlite/native/compile_option_detail/flags.vr,database/sqlite/native/json1_fn_taxonomy/entry.vr,database/sqlite/native/keyword_conflict_table/entry.vr,database/sqlite/native/math_fn_package/registry.vr,database/sqlite/native/pragma_op_list/names.vr
 find/2	database/sqlite/native/autoincrement_register_api/register_.vr,database/sqlite/native/cte_api/clause.vr,net/h3/qpack/static_table.vr
-fingerprint/1	database/mysql/stmt_cache.vr,database/postgres/pg_stmt_cache.vr
 flags_default/0	database/sqlite/native/ext/fn_flags.vr,database/sqlite/native/l0_vfs/vfs_protocol.vr
 flags_numeric/1	database/sqlite/native/changeset_iter/apply.vr,database/sqlite/native/sync_flags/mod.vr
 floor/1	database/sqlite/native/builtins/math_fns.vr,math/elementary.vr,math/libm.vr
@@ -207,7 +206,7 @@ futex_wait/3	intrinsics/runtime/sync.vr,sys/darwin/thread.vr,sys/linux/syscall.v
 futex_wake/2	intrinsics/runtime/sync.vr,sys/darwin/thread.vr,sys/linux/syscall.vr,sys/linux/thread.vr,sys/windows/thread.vr
 future_poll_sync/1	intrinsics/runtime/async_ops.vr,runtime/async_ops.vr
 gamma/1	math/examples.vr,math/special.vr
-gcd/2	math/integers.vr,math/number_theory.vr,text/numeric/modular.vr
+gcd/2	math/integers.vr,text/numeric/modular.vr
 gelu/1	math/libm.vr,math/nn.vr
 generate/0	id/nanoid.vr,id/ulid.vr
 get_context_slots/0	sys/darwin/tls.vr,sys/linux/tls.vr,sys/windows/tls.vr
@@ -232,7 +231,6 @@ infer_schema/2	database/sqlite/native/csv_vtab_api/schema.vr,database/sqlite/nat
 infinity/0	intrinsics/float.vr,math/ieee754.vr
 info/1	base/log.vr,math/simple.vr
 init_main_thread_tls/0	sys/darwin/tls.vr,sys/linux/tls.vr,sys/windows/tls.vr
-init_process_args/2	base/env.vr,sys/common.vr
 input/1	shell/interactive.vr,term/app/prompt.vr
 input_default/2	security/x509/path_validation.vr,shell/interactive.vr
 int64_max/0	database/sqlite/native/integer_overflow_api/policy.vr,database/sqlite/native/limit_clause_validator/clause.vr,database/sqlite/native/text_to_int_strict_api/parse_.vr
@@ -320,7 +318,7 @@ is_terminal/1	database/sqlite/native/backup_api/outcome.vr,database/sqlite/nativ
 is_tls_initialized/0	sys/darwin/tls.vr,sys/windows/tls.vr
 is_unbounded/1	database/sqlite/native/limit_clause_validator/clause.vr,database/sqlite/native/mmap_size_pragma/size.vr
 is_unique/1	database/sqlite/native/index_scan_hint_api/flag.vr,database/sqlite/native/index_variants/kind.vr
-is_unset/1	database/sqlite/native/application_id_pragma/field.vr,database/sqlite/native/client_data/slot.vr,database/sqlite/native/user_version_pragma/field.vr
+is_unset/1	database/sqlite/native/application_id_pragma/field.vr,database/sqlite/native/user_version_pragma/field.vr
 is_update/1	database/sqlite/native/trigger_action_api/event.vr,database/sqlite/native/update_hook_payload/event.vr,database/sqlite/native/vtab_update_api/op.vr
 is_valid/1	cli/sat.vr,database/sqlite/native/bind_blob_v2/spec.vr,database/sqlite/native/bind_text_v2/spec.vr,database/sqlite/native/bind_zeroblob/spec.vr,database/sqlite/native/fts5_ranking_api/params.vr,database/sqlite/native/numeric_literal_parser_api/literal.vr,database/sqlite/native/open_v2/flags.vr,database/sqlite/native/subjournal_api/record.vr,database/sqlite/native/utf8_validator/validator.vr
 is_valid_page_size/1	database/sqlite/native/journal_header_api/header.vr,database/sqlite/native/wal_frame_layout/constants.vr
@@ -339,7 +337,7 @@ keyword_count/0	database/sqlite/native/keyword_api/table.vr,database/sqlite/nati
 kind_label/1	database/sqlite/native/column_count_api/count.vr,database/sqlite/native/column_type_api/type_.vr
 kind_name/1	database/sqlite/native/bind_parameter_count_api/count.vr,database/sqlite/native/bitvec_api/node.vr,database/sqlite/native/btree_cell_parse_api/cell_kind.vr,database/sqlite/native/busy_timeout/handler.vr,database/sqlite/native/cache_size_pragma/size.vr,database/sqlite/native/create_function/kind.vr,database/sqlite/native/expr_collation_carry/rule.vr,database/sqlite/native/freelist_api/kind.vr,database/sqlite/native/full_outer_join_api/join_kind.vr,database/sqlite/native/having_clause_api/reference.vr,database/sqlite/native/hooks_api/registration.vr,database/sqlite/native/index_variants/kind.vr,database/sqlite/native/integrity_walker_api/finding.vr,database/sqlite/native/json1_fn_taxonomy/kind.vr,database/sqlite/native/json_subtype/tag.vr,database/sqlite/native/l4_vdbe/ssa/value.vr,database/sqlite/native/master_btree_meta/row.vr,database/sqlite/native/math_fn_package/kind.vr,database/sqlite/native/mutex_class_api/classes.vr,database/sqlite/native/printf_api/conv.vr,database/sqlite/native/result_api/payload.vr,database/sqlite/native/result_codes/changeset.vr,database/sqlite/native/rowid_api/kind.vr,database/sqlite/native/rtree_geom/registration.vr,database/sqlite/native/trace_v1_legacy/kind.vr,database/sqlite/native/unique_constraint_api/kind.vr,database/sqlite/native/vdbe_register_model/kind.vr,database/sqlite/native/virtual_column_api/kind.vr,database/sqlite/native/win32_vfs_paths/kind.vr
 kind_numeric/1	database/sqlite/native/json_subtype/tag.vr,database/sqlite/native/result_codes/changeset.vr
-lcm/2	math/integers.vr,math/number_theory.vr,text/numeric/modular.vr
+lcm/2	math/integers.vr,text/numeric/modular.vr
 len/1	database/sqlite/native/cte_api/clause.vr,database/sqlite/native/json_path_api/path.vr,database/sqlite/native/returning_clause_shape/output.vr,database/sqlite/native/where_clause_term_api/clause.vr
 length/1	database/sqlite/native/builtins/string_fns.vr,database/sqlite/native/checkpoint_frame_range/range.vr,database/sqlite/native/sqlite3_str_builder_api/builder.vr
 level_name/1	database/sqlite/native/expr_const_folding/level.vr,database/sqlite/native/log/level.vr,database/sqlite/native/snapshot_isolation_api/level.vr,database/sqlite/native/synchronous_pragma/level.vr
@@ -367,7 +365,7 @@ mode_name/1	database/sqlite/native/access_flags/mod.vr,database/sqlite/native/au
 mode_numeric/1	database/sqlite/native/access_flags/mod.vr,database/sqlite/native/lock_modes/mod.vr,database/sqlite/native/result_codes/checkpoint.vr,database/sqlite/native/sync_flags/mod.vr,database/sqlite/native/threadsafe/mode.vr
 monotonic_micros/0	sys/darwin/libsystem.vr,sys/darwin/time.vr,sys/linux/time.vr,sys/windows/time.vr
 monotonic_millis/0	sys/darwin/libsystem.vr,sys/darwin/time.vr,sys/linux/time.vr,sys/mod.vr,sys/windows/time.vr
-monotonic_nanos/0	intrinsics/runtime/time.vr,sys/darwin/libsystem.vr,sys/darwin/mach.vr,sys/darwin/time.vr,sys/linux/time.vr,sys/mod.vr,sys/windows/time.vr
+monotonic_nanos/0	intrinsics/runtime/time.vr,sys/darwin/libsystem.vr,sys/linux/time.vr,sys/mod.vr,sys/windows/time.vr
 monotonic_raw_nanos/0	sys/darwin/time.vr,sys/linux/time.vr
 mul/2	database/sqlite/native/where_loop_cost_model/logest.vr,math/big_uint.vr
 multi_select/2	shell/interactive.vr,term/app/prompt.vr
@@ -420,7 +418,6 @@ outcome_reason/1	database/sqlite/native/finalize/outcome.vr,database/sqlite/nati
 page_size/0	sys/linux/auxv.vr,sys/mod.vr
 panic/1	base/panic.vr,intrinsics/control.vr,intrinsics/runtime/text.vr
 panic_impl/4	intrinsics/control.vr,sys/init.vr
-param_bindings_new/0	database/sqlite/native/l4_vdbe/bindings.vr,database/sqlite/native/l6_session/statement.vr
 parse/1	base/semver_constraint.vr,cli/frontmatter.vr,configuration/toml.vr,database/sqlite/native/datetime/iso.vr,database/sqlite/native/datetime/modifier.vr,database/sqlite/native/declared_type_parser_api/parsed.vr,database/sqlite/native/fts5/query/parser.vr,database/sqlite/native/text_to_int_strict_api/parse_.vr,database/sqlite/native/unixepoch_fn/fn_.vr,database/sqlite/native/uri/parser.vr,database/sqlite/native/vtabs/fts5/query.vr,encoding/json.vr,encoding/json_patch.vr,encoding/json_pointer.vr,id/ulid.vr,id/uuid.vr,net/cidr.vr,net/http_cache.vr,net/ipv6_canonical.vr,net/link_header.vr,security/x509/ext/basic_constraints.vr,security/x509/ext/ext_key_usage.vr,security/x509/ext/key_usage.vr,security/x509/ext/name_constraints.vr,security/x509/ext/subject_alt_name.vr,time/duration_parse.vr,time/rfc3339.vr
 parse_header/1	database/sqlite/native/l1_pager/db_header.vr,net/h3/priority.vr
 parse_json/1	base/data.vr,database/sqlite/native/builtins/json_fns.vr
@@ -491,7 +488,6 @@ returns_text/1	database/sqlite/native/char_fn_api/fn_.vr,database/sqlite/native/
 role_name/1	database/sqlite/native/replication/role.vr,database/sqlite/native/wal2_mode_api/slot.vr
 rollback_to_savepoint/2	database/mysql/transaction.vr,database/postgres/transaction.vr
 round/1	math/elementary.vr,math/libm.vr
-row_byte_count/1	database/sqlite/native/dbpage_vtab_api/row.vr,database/sqlite/native/returning_clause_api/row.vr
 rowid_max/0	database/sqlite/native/autoincrement_register_api/register_.vr,database/sqlite/native/rowid_api/policy.vr
 run/2	cli/repl.vr,io/process.vr,sys/process_ops.vr
 safe_close/1	sys/darwin/libsystem.vr,sys/windows/kernel32.vr,sys/windows/ntdll.vr
@@ -522,7 +518,6 @@ set_tcp_nodelay/2	sys/linux/syscall.vr,sys/windows/winsock2.vr
 set_user_data/1	sys/darwin/tls.vr,sys/windows/tls.vr
 setsockopt_int/4	sys/linux/syscall.vr,sys/windows/winsock2.vr
 shape_name/1	database/sqlite/native/case_when_api/shape.vr,database/sqlite/native/json_patch_merge_api/rule.vr,database/sqlite/native/stmt_readonly_api/classify.vr
-shared_registry_global/0	intrinsics/runtime/async_ops.vr,runtime/async_ops.vr
 sigmoid/1	math/libm.vr,math/nn.vr
 sign/1	database/sqlite/native/builtins/numeric_fns.vr,math/libm.vr
 silu/1	math/libm.vr,math/nn.vr
@@ -537,7 +532,6 @@ sleep_ms/1	async/timer.vr,intrinsics/runtime/time.vr,sys/darwin/time.vr,sys/linu
 sleep_secs/1	async/timer.vr,sys/time_ops.vr
 sleep_until/1	async/timer.vr,sys/darwin/mach.vr,sys/darwin/time.vr,sys/linux/time.vr,sys/windows/time.vr
 sleep_us/1	sys/darwin/time.vr,sys/linux/time.vr,sys/windows/time.vr
-slice_one/2	database/mysql/typed_row.vr,database/postgres/typed_row.vr
 slot_count/1	database/sqlite/native/lookaside_two_size_api/pool.vr,database/sqlite/native/stmt_param_mapping/mapping.vr
 slot_name/1	database/sqlite/native/lookaside_two_size_api/pool.vr,database/sqlite/native/master_btree_meta/meta.vr,database/sqlite/native/stmt_aggregate_api/callback.vr,database/sqlite/native/wal2_mode_api/slot.vr
 snapshot_text/1	database/sqlite/native/freelist_count_pragma/reading.vr,database/sqlite/native/total_changes64_api/counters.vr

@@ -488,7 +488,8 @@ public mount .winsock2.{
     set_socket_timeout,
 
     // Multicast
-    join_multicast_v4, leave_multicast_v4,
+    winsock_join_multicast_v4 as join_multicast_v4,
+    winsock_leave_multicast_v4 as leave_multicast_v4,
     set_multicast_ttl_v4, set_multicast_loop_v4,
 
     // Peek / non-blocking

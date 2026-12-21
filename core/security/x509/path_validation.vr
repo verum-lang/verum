@@ -86,7 +86,7 @@
 )
 module core.security.x509.path_validation;
 mount core.net.url.Url;
-mount core.net.dns.{is_ip_address, is_valid_domain};
+mount core.net.addr.{is_ip_address, is_valid_domain};
 
 mount core.collections.{List, Set};
 mount core.security.x509.certificate.{X509Certificate};

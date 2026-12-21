@@ -23,6 +23,15 @@ module core.sys.net_ops;
 // at a `core/sys/raw.vr` file that no longer exists — declarations
 // migrated to `core/intrinsics/runtime/os.vr`. Same architectural fix
 // as the one already landed for time_ops.vr.
+mount core.net.addr.SocketAddr;
+mount core.sys.common.{FileDesc, OSError};
+@cfg(target_os = "linux")
+mount super.linux.syscall.{connect, AF_INET, AF_INET6};
+@cfg(target_os = "windows")
+mount super.windows.winsock2.{winsock_connect as connect, AF_INET, AF_INET6};
+@cfg(target_os = "macos")
+mount super.darwin.libsystem.{safe_connect as sys_connect, AF_INET, AF_INET6};
+
 mount core.intrinsics.runtime.os.{
     __tcp_connect_raw,
     __tcp_listen_raw,
@@ -183,4 +192,90 @@ implement RawUdpSocket {
     public fn close(&self) {
         __udp_close_raw(self.fd);
     }
+}
+
+// =============================================================================
+// Ring-1 Descriptor Connect & Sockaddr Serialization
+// =============================================================================
+
+const SOCKADDR_IN_SIZE: Int = 16;
+const SOCKADDR_IN6_SIZE: Int = 28;
+
+/// Build platform-native `sockaddr` byte values as a `List<Byte>`.
+public(in core) fn serialize_socket_addr(addr: &SocketAddr) -> List<Byte> {
+    match *addr {
+        SocketAddr.V4(v4) => {
+            let mut buf = List.with_capacity(SOCKADDR_IN_SIZE);
+            @cfg(target_os = "macos")
+            {
+                buf.push(SOCKADDR_IN_SIZE as Byte);
+                buf.push(AF_INET as Byte);
+            }
+            @cfg(any(target_os = "linux", target_os = "windows"))
+            {
+                buf.push(AF_INET as Byte);
+                buf.push(0);
+            }
+            let port = v4.port();
+            buf.push(((port >> 8) & 0xFF) as Byte);
+            buf.push((port & 0xFF) as Byte);
+            let (a, b, c, d) = v4.ip().octets();
+            buf.push(a);
+            buf.push(b);
+            buf.push(c);
+            buf.push(d);
+            buf.push(0); buf.push(0); buf.push(0); buf.push(0);
+            buf.push(0); buf.push(0); buf.push(0); buf.push(0);
+            buf
+        }
+        SocketAddr.V6(v6) => {
+            let mut buf = List.with_capacity(SOCKADDR_IN6_SIZE);
+            @cfg(target_os = "macos")
+            {
+                buf.push(SOCKADDR_IN6_SIZE as Byte);
+                buf.push(AF_INET6 as Byte);
+            }
+            @cfg(any(target_os = "linux", target_os = "windows"))
+            {
+                buf.push(AF_INET6 as Byte);
+                buf.push(0);
+            }
+            let port = v6.port();
+            buf.push(((port >> 8) & 0xFF) as Byte);
+            buf.push((port & 0xFF) as Byte);
+            buf.push(0); buf.push(0); buf.push(0); buf.push(0);
+            let (s0, s1, s2, s3, s4, s5, s6, s7) = v6.ip().segments();
+            buf.push(((s0 >> 8) & 0xFF) as Byte); buf.push((s0 & 0xFF) as Byte);
+            buf.push(((s1 >> 8) & 0xFF) as Byte); buf.push((s1 & 0xFF) as Byte);
+            buf.push(((s2 >> 8) & 0xFF) as Byte); buf.push((s2 & 0xFF) as Byte);
+            buf.push(((s3 >> 8) & 0xFF) as Byte); buf.push((s3 & 0xFF) as Byte);
+            buf.push(((s4 >> 8) & 0xFF) as Byte); buf.push((s4 & 0xFF) as Byte);
+            buf.push(((s5 >> 8) & 0xFF) as Byte); buf.push((s5 & 0xFF) as Byte);
+            buf.push(((s6 >> 8) & 0xFF) as Byte); buf.push((s6 & 0xFF) as Byte);
+            buf.push(((s7 >> 8) & 0xFF) as Byte); buf.push((s7 & 0xFF) as Byte);
+            let scope = v6.scope_id();
+            buf.push((scope & 0xFF) as Byte);
+            buf.push(((scope >> 8) & 0xFF) as Byte);
+            buf.push(((scope >> 16) & 0xFF) as Byte);
+            buf.push(((scope >> 24) & 0xFF) as Byte);
+            buf
+        }
+    }
+}
+
+/// Connect an existing descriptor. The caller retains ownership on every path.
+public(in core) fn connect_descriptor(fd: FileDesc, addr: &SocketAddr) -> Result<(), OSError> {
+    let addr_bytes = serialize_socket_addr(addr);
+    let addr_n = addr_bytes.len();
+    let mut sa: [Byte; 28] = [0; 28];
+    let mut pi = 0;
+    while pi < addr_n { sa[pi] = addr_bytes[pi]; pi = pi + 1; }
+    let addr_ptr = &sa[0] as &unsafe Byte;
+
+    @cfg(any(target_os = "linux", target_os = "windows"))
+    let connect_result = connect(fd, addr_ptr, addr_n as Int);
+
+    @cfg(target_os = "macos")
+    let connect_result = sys_connect(fd, addr_ptr, addr_n as Int);
+    connect_result
 }

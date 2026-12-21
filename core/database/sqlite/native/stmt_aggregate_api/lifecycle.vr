@@ -51,7 +51,7 @@ public fn step(mut s: AggState) -> AggState {
     s
 }
 
-public fn inverse(mut s: AggState) -> AggState {
+public fn step_inverse(mut s: AggState) -> AggState {
     s.rows_inverted = s.rows_inverted + 1_i64;
     s
 }

@@ -14,7 +14,7 @@ mount core.database.sqlite.native.stmt_aggregate_api.lifecycle.{
     AggregatePhase, PaIdle, PaAccumulating, PaFinalizing, PaDone,
     phase_name,
     AggState,
-    fresh, begin, step, inverse, emit_value, finalize, complete,
+    fresh, begin, step, step_inverse, emit_value, finalize, complete,
     live_row_count, is_window_use, is_plain_aggregate_use,
 };
 mount base.{Bool, Int64};
@@ -77,7 +77,7 @@ fn test_window_use_flag_when_inverse_called() {
     let mut s = begin(fresh());
     s = step(step(step(s)));
     s = emit_value(s);
-    s = inverse(s);
+    s = step_inverse(s);
     assert_eq(live_row_count(&s), 2 as Int64);
     assert(is_window_use(&s));
     assert(!is_plain_aggregate_use(&s));

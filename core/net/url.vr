@@ -37,7 +37,7 @@
 module core.net.url;
 
 mount base.{Result, Ok, Err, Maybe, Some, None, Text};
-mount collections.List;
+mount collections.list.List;
 
 // Parsed URL. Empty/absent components are Maybe.None; present-but-empty
 // components (e.g. `"http:///path"` has empty host) are Maybe.Some("").

@@ -28,7 +28,6 @@ module core.sys.linux.io;
 // Spec: new-arch-spec.md §5.5 (Cross-Platform IOEngine)
 // =============================================================================
 
-mount core.collections.deque.Deque;
 mount core.intrinsics.memory.{ptr_offset, slice_from_raw_parts, slice_from_raw_parts_mut};
 mount sys.common.{OSError, FileDesc, IOVec};
 mount core.intrinsics.{
@@ -38,7 +37,7 @@ mount core.intrinsics.{
 mount sys.io_engine.{
     IOEngine, CompletionOp, CompletionResult, EngineDuration,
     ValidFd, Fd, RawSocketAddr, TimeSpec, MsgHdr,
-    EngineIoError,
+    EngineIoError, ReadyQueue,
 };
 mount core.sys.linux.syscall.{syscall_raw, read, write};
 mount core.sys.linux.arch.{
@@ -1185,7 +1184,7 @@ public type EpollDriver is {
     pending_ops: Map<UInt64, PendingOp>,
     next_registration: UInt64,
     outstanding: UInt32,
-    ready: Deque<CompletionResult>,
+    ready: ReadyQueue<CompletionResult>,
 };
 
 /// Pending operation waiting for readiness
@@ -1250,7 +1249,7 @@ implement EpollDriver {
             pending_ops: Map.new(),
             next_registration: 1,
             outstanding: 0,
-            ready: Deque.new(),
+            ready: ReadyQueue.new(),
         })
     }
 

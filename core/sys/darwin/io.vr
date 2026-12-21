@@ -30,12 +30,11 @@ module core.sys.darwin.io;
 // =============================================================================
 
 mount sys.common.{OSError, FileDesc};
-mount core.collections.deque.Deque;
 mount core.intrinsics.runtime.time.monotonic_nanos;
 mount sys.io_engine.{
     IOEngine, CompletionOp, CompletionResult, EngineDuration,
     ValidFd, Fd, RawSocketAddr, TimeSpec as EngineTimeSpec, MsgHdr,
-    EngineIoError,
+    EngineIoError, ReadyQueue,
 };
 mount super.libsystem.{
     kqueue as raw_kqueue, kevent, kevent64, close as raw_close, read, write,
@@ -234,7 +233,7 @@ public type affine KqueueDriver is {
     open: Bool,
     /// Number of completions available from the last successful poll.
     completed: Int,
-    ready: Deque<CompletionResult>,
+    ready: ReadyQueue<CompletionResult>,
     /// A drain failure observed after at least one successful event delivery.
     deferred_errno: Int,
     /// Event buffer for kevent calls
@@ -260,7 +259,7 @@ implement KqueueDriver {
             kq: kq_fd,
             open: true,
             completed: 0,
-            ready: Deque.new(),
+            ready: ReadyQueue.new(),
             deferred_errno: 0,
             // `kevent_zeroed()`, not `@zero<KEvent>()`: the latter is not a
             // meta-function, so both arrays used to hold 256 `Unit`s (T1352).
