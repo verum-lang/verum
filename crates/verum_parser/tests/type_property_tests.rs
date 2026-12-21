@@ -1,266 +1,331 @@
-#![allow(
-    dead_code,
-    unused_imports,
-    unused_variables,
-    unused_mut,
-    unused_must_use,
-    unused_unsafe,
-    deprecated,
-    unexpected_cfgs,
-    unused_comparisons,
-    forgetting_copy_types,
-    useless_ptr_null_checks,
-    unused_assignments
-)]
-//! Tests for type property expression parsing.
-//!
-//! Tests for type property annotations on declarations
-//!
-//! Type properties provide compile-time access to type metadata:
-//! - size: Size in bytes
-//! - alignment: Alignment requirement in bytes
-//! - stride: Memory stride for arrays/iteration
-//! - min: Minimum value (for numeric types)
-//! - max: Maximum value (for numeric types)
-//! - bits: Bit width (for numeric types)
-//! - name: Type name as string
-//!
-//! Examples:
-//! - `Int.size` returns the size of Int in bytes
-//! - `Float.alignment` returns the alignment of Float
-//! - `T.name` returns the type name as a string
-
-use verum_ast::{Expr, ExprKind, FileId, TypeKind, expr::TypeProperty};
-use verum_parser::VerumParser;
+//! A name in expression position can refer to a lexical binding even when
+//! spelled like a primitive type. Preserve its identity until name resolution.
+//! Explicit type operands still use the dedicated property expression.
+use verum_ast::{
+    BinOp, Expr, ExprKind, FileId, FunctionBody, ItemKind, StmtKind, TypeKind, expr::TypeProperty,
+};
+use verum_parser::{LosslessParser, VerumParser};
 
 fn parse_expr(source: &str) -> Expr {
-    let file_id = FileId::new(0);
-    let parser = VerumParser::new();
-    parser
-        .parse_expr_str(source, file_id)
-        .unwrap_or_else(|_| panic!("Failed to parse expression: {}", source))
+    VerumParser::new()
+        .parse_expr_str(source, FileId::new(7))
+        .unwrap_or_else(|errors| panic!("{source}: {errors:?}"))
 }
 
-// === TYPE PROPERTY TESTS ===
+fn assert_named_member(access: &Expr, receiver: &str, member: &str) {
+    let ExprKind::Field { expr, field } = &access.kind else {
+        panic!("expected a deferred member: {access:?}");
+    };
+    let ExprKind::Path(path) = &expr.kind else {
+        panic!("expected the original binding: {expr:?}");
+    };
+    let name = path.as_ident().expect("single receiver name");
+    assert_eq!(name.name.as_str(), receiver);
+    assert_eq!(field.name.as_str(), member);
+    assert_eq!(access.span.file_id, FileId::new(7));
+    assert_eq!(name.span.start, access.span.start);
+    assert_eq!(name.span.end - name.span.start, receiver.len() as u32);
+    assert_eq!(field.span.start, name.span.end + 1);
+    assert_eq!(field.span.end, access.span.end);
+    assert_eq!(field.span.end - field.span.start, member.len() as u32);
+}
+
+fn assert_primitive_member(source: &str, expected_type: TypeKind, property: TypeProperty) {
+    let (name, member) = source.split_once('.').unwrap();
+    let access = parse_expr(source);
+    assert_named_member(&access, name, member);
+    assert_eq!(TypeProperty::from_str(member), Some(property));
+
+    // The same spelling has a definite meaning in type position.
+    let ty = VerumParser::new()
+        .parse_type_str(name, FileId::new(7))
+        .unwrap();
+    assert_eq!(ty.kind, expected_type);
+}
 
 #[test]
 fn test_parse_int_size() {
-    let expr = parse_expr("Int.size");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            assert!(matches!(ty.kind, TypeKind::Int));
-            assert_eq!(*property, TypeProperty::Size);
-        }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
-    }
+    assert_primitive_member("Int.size", TypeKind::Int, TypeProperty::Size);
 }
 
 #[test]
 fn test_parse_float_alignment() {
-    let expr = parse_expr("Float.alignment");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            assert!(matches!(ty.kind, TypeKind::Float));
-            assert_eq!(*property, TypeProperty::Alignment);
-        }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
-    }
+    assert_primitive_member("Float.alignment", TypeKind::Float, TypeProperty::Alignment);
 }
 
 #[test]
 fn test_parse_bool_stride() {
-    let expr = parse_expr("Bool.stride");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            assert!(matches!(ty.kind, TypeKind::Bool));
-            assert_eq!(*property, TypeProperty::Stride);
-        }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
-    }
+    assert_primitive_member("Bool.stride", TypeKind::Bool, TypeProperty::Stride);
 }
 
 #[test]
 fn test_parse_int_min() {
-    let expr = parse_expr("Int.min");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            assert!(matches!(ty.kind, TypeKind::Int));
-            assert_eq!(*property, TypeProperty::Min);
-        }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
-    }
+    assert_primitive_member("Int.min", TypeKind::Int, TypeProperty::Min);
 }
 
 #[test]
 fn test_parse_int_max() {
-    let expr = parse_expr("Int.max");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            assert!(matches!(ty.kind, TypeKind::Int));
-            assert_eq!(*property, TypeProperty::Max);
-        }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
-    }
+    assert_primitive_member("Int.max", TypeKind::Int, TypeProperty::Max);
 }
 
 #[test]
 fn test_parse_int_bits() {
-    let expr = parse_expr("Int.bits");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            assert!(matches!(ty.kind, TypeKind::Int));
-            assert_eq!(*property, TypeProperty::Bits);
-        }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
-    }
+    assert_primitive_member("Int.bits", TypeKind::Int, TypeProperty::Bits);
 }
 
 #[test]
 fn test_parse_text_name() {
-    let expr = parse_expr("Text.name");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            assert!(matches!(ty.kind, TypeKind::Text));
-            assert_eq!(*property, TypeProperty::Name);
-        }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
-    }
+    assert_primitive_member("Text.name", TypeKind::Text, TypeProperty::Name);
 }
 
 #[test]
 fn test_parse_char_size() {
-    let expr = parse_expr("Char.size");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            assert!(matches!(ty.kind, TypeKind::Char));
-            assert_eq!(*property, TypeProperty::Size);
-        }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
-    }
+    assert_primitive_member("Char.size", TypeKind::Char, TypeProperty::Size);
 }
-
-// === CUSTOM TYPE PROPERTY TESTS ===
 
 #[test]
 fn test_parse_custom_type_size() {
-    let expr = parse_expr("MyType.size");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            // Custom types are parsed as Path types
-            assert!(matches!(ty.kind, TypeKind::Path(_)));
-            assert_eq!(*property, TypeProperty::Size);
-        }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
-    }
+    assert_named_member(&parse_expr("MyType.size"), "MyType", "size");
+    let ty = VerumParser::new()
+        .parse_type_str("MyType", FileId::new(7))
+        .unwrap();
+    let TypeKind::Path(path) = ty.kind else {
+        panic!("expected custom type")
+    };
+    assert_eq!(path.as_ident().unwrap().name.as_str(), "MyType");
 }
 
 #[test]
 fn test_parse_qualified_type_alignment() {
-    // Note: Qualified paths starting with lowercase identifiers (like `std.collections.List`)
-    // are parsed as field access chains at parse time because the parser cannot distinguish
-    // between value paths and type paths without name resolution.
-    // Type checking will resolve `std.collections.List.alignment` as a type property later.
-    let expr = parse_expr("std.collections.List.alignment");
-    match &expr.kind {
-        ExprKind::Field { field, .. } => {
-            // At parse time, this is a chain of field accesses
-            assert_eq!(field.name.as_str(), "alignment");
-        }
-        _ => panic!(
-            "Expected Field expression for lowercase-starting path, got {:?}",
-            expr.kind
-        ),
-    }
+    let access = parse_expr("std.collections.List.alignment");
+    let ExprKind::Field {
+        expr: list,
+        field: alignment,
+    } = &access.kind
+    else {
+        panic!("alignment")
+    };
+    assert_eq!(alignment.name.as_str(), "alignment");
+    let ExprKind::Field { expr, field } = &list.kind else {
+        panic!("List")
+    };
+    assert_eq!(field.name.as_str(), "List");
+    assert_named_member(expr, "std", "collections");
 }
-
-// === FIELD ACCESS FALLBACK TESTS ===
-// These tests verify that regular field access still works for non-type-property names
 
 #[test]
 fn test_parse_regular_field_access() {
-    // 'length' is not a type property, so this should be regular field access
-    let expr = parse_expr("x.length");
-    match &expr.kind {
-        ExprKind::Field { expr: _, field } => {
-            assert_eq!(field.name.as_str(), "length");
-        }
-        _ => panic!("Expected Field expression, got {:?}", expr.kind),
-    }
+    assert_named_member(&parse_expr("x.length"), "x", "length");
+    assert_eq!(TypeProperty::from_str("length"), None);
 }
 
 #[test]
 fn test_parse_value_size_field() {
-    // When the receiver is a lowercase identifier, it's a value, not a type
-    // So 'value.size' should still be a field access (the 'size' field of 'value')
-    let expr = parse_expr("value.size");
-    // Note: This currently parses as TypeProperty because we can't distinguish
-    // at parse time between a type and a value with the same name.
-    // Type checking will handle this correctly.
-    match &expr.kind {
-        ExprKind::TypeProperty { .. } => {
-            // For now, path expressions that could be types get converted to TypeProperty
-            // This is correct for type-first-class semantics
-        }
-        ExprKind::Field { expr: _, field } => {
-            // This would also be acceptable
-            assert_eq!(field.name.as_str(), "size");
-        }
-        _ => panic!(
-            "Expected TypeProperty or Field expression, got {:?}",
-            expr.kind
-        ),
+    for name in ["value", "Value", "Int", "T"] {
+        assert_named_member(&parse_expr(&format!("{name}.size")), name, "size");
     }
 }
 
-// === TYPE PROPERTY IN EXPRESSIONS ===
-
 #[test]
 fn test_type_property_in_let() {
-    // Parse an expression that would be the RHS of a let statement
-    // (We test just the expression since parse_stmt_str is not exposed)
-    let expr = parse_expr("Int.size");
-    match &expr.kind {
-        ExprKind::TypeProperty { ty, property } => {
-            assert!(matches!(ty.kind, TypeKind::Int));
-            assert_eq!(*property, TypeProperty::Size);
+    // The parameter shadows the primitive only in the second declaration.
+    // Both initializers must reach the type checker with the same syntax.
+    let source = "type Cell is { size: Bool };
+        fn reflected() -> Int { let n = Int.size; n }
+        fn shadowed(Int: Cell) -> Bool { let n = Int.size; n }";
+    let file = FileId::new(7);
+    let canonical = VerumParser::new().parse_module_str(source, file).unwrap();
+    let lossless = LosslessParser::new().parse(source, file);
+    assert!(lossless.ok(), "{:?}", lossless.errors);
+    assert_eq!(lossless.text(), source);
+    for module in [&canonical, &lossless.module] {
+        assert_eq!(module.items.len(), 3);
+        for item in module.items.iter().skip(1) {
+            let ItemKind::Function(function) = &item.kind else {
+                panic!("function")
+            };
+            let Some(FunctionBody::Block(block)) = &function.body else {
+                panic!("block")
+            };
+            let StmtKind::Let {
+                value: Some(value), ..
+            } = &block.stmts[0].kind
+            else {
+                panic!("initializer")
+            };
+            assert_named_member(value, "Int", "size");
+            assert_eq!(
+                &source[value.span.start as usize..value.span.end as usize],
+                "Int.size"
+            );
         }
-        _ => panic!("Expected TypeProperty expression, got {:?}", expr.kind),
     }
 }
 
 #[test]
 fn test_type_property_in_comparison() {
-    // Int.size should be usable in expressions
     let expr = parse_expr("Int.size == 8");
-    match &expr.kind {
-        ExprKind::Binary { op, left, right: _ } => {
-            assert_eq!(*op, verum_ast::BinOp::Eq);
-            match &left.kind {
-                ExprKind::TypeProperty { ty, property } => {
-                    assert!(matches!(ty.kind, TypeKind::Int));
-                    assert_eq!(*property, TypeProperty::Size);
-                }
-                _ => panic!("Expected TypeProperty on left side"),
-            }
-        }
-        _ => panic!("Expected Binary expression, got {:?}", expr.kind),
-    }
+    let ExprKind::Binary { op, left, right } = &expr.kind else {
+        panic!("comparison")
+    };
+    assert_eq!(*op, BinOp::Eq);
+    assert_named_member(left, "Int", "size");
+    assert!(matches!(right.kind, ExprKind::Literal(_)));
 }
 
 #[test]
 fn test_type_property_as_function_arg() {
     let expr = parse_expr("allocate(MyStruct.size)");
-    match &expr.kind {
-        ExprKind::Call { func: _, args, .. } => {
-            assert_eq!(args.len(), 1);
-            match &args[0].kind {
-                ExprKind::TypeProperty { ty, property } => {
-                    assert!(matches!(ty.kind, TypeKind::Path(_)));
-                    assert_eq!(*property, TypeProperty::Size);
-                }
-                _ => panic!("Expected TypeProperty as argument"),
+    let ExprKind::Call { args, .. } = &expr.kind else {
+        panic!("call")
+    };
+    assert_eq!(args.len(), 1);
+    assert_named_member(&args[0], "MyStruct", "size");
+}
+
+#[test]
+fn explicit_type_operands_are_distinct_from_deferred_members() {
+    let ExprKind::TypeProperty { ty, property } = parse_expr("().size").kind else {
+        panic!("expected explicit unit property");
+    };
+    assert_eq!(ty.kind, TypeKind::Unit);
+    assert_eq!(property, TypeProperty::Size);
+    let ExprKind::TypeProperty { ty, property } = parse_expr("List<Int>.alignment").kind else {
+        panic!("expected explicit generic type property");
+    };
+    assert!(matches!(ty.kind, TypeKind::Generic { .. }));
+    assert_eq!(property, TypeProperty::Alignment);
+}
+
+fn initializer(module: &verum_ast::Module) -> &Expr {
+    let ItemKind::Function(function) = &module.items[0].kind else {
+        panic!("function")
+    };
+    let Some(FunctionBody::Block(block)) = &function.body else {
+        panic!("body")
+    };
+    assert_eq!(
+        block.stmts.len(),
+        1,
+        "member must remain inside the initializer"
+    );
+    let StmtKind::Let {
+        value: Some(expr), ..
+    } = &block.stmts[0].kind
+    else {
+        panic!("initializer")
+    };
+    expr
+}
+
+#[test]
+fn lossless_access_matches_the_compiler_including_method_arguments() {
+    use verum_syntax::SyntaxKind;
+    for (rhs, methods) in [
+        ("row.caption", 0),
+        ("row.field", 0),
+        ("row.group.owner.display", 0),
+        ("row.left == other.right", 0),
+        ("().size", 0),
+        ("row.size(1, other.height)", 1),
+        ("row.m(foo(x))", 1),
+        ("foo(x).size", 0),
+        ("foo().lookup(row.field, bar(x, 2)).size", 1),
+        ("row.group.fetch(1, other.id).entry.label", 1),
+        ("row.first(1).second(other.fetch(2), 3).count", 3),
+    ] {
+        let source = format!("fn probe() {{ let n = {rhs}; n }}");
+        let file = FileId::new(7);
+        let canonical = VerumParser::new().parse_module_str(&source, file).unwrap();
+        let parsed = LosslessParser::new().parse(&source, file);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors);
+        assert_eq!(parsed.text(), source);
+        assert_eq!(
+            initializer(&parsed.module),
+            initializer(&canonical),
+            "{rhs}"
+        );
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendant_nodes()
+                .filter(|n| n.kind() == SyntaxKind::METHOD_CALL_EXPR)
+                .count(),
+            methods,
+            "{rhs}"
+        );
+    }
+}
+
+#[test]
+fn method_call_nesting_is_bounded_and_incomplete_input_stays_lossless() {
+    let file = FileId::new(7);
+    for (depth, accepted) in [(64, true), (65, false), (4096, false)] {
+        let source = format!(
+            "fn probe() {{ let n = {}x{}; n }}\nfn after() {{}}",
+            "row.m(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let parsed = LosslessParser::new().parse(&source, file);
+        assert_eq!(parsed.ok(), accepted, "{depth}: {:?}", parsed.errors);
+        assert_eq!(parsed.text(), source);
+        assert_eq!(parsed.module.items.len(), 2);
+        if accepted {
+            let mut value = initializer(&parsed.module);
+            for _ in 0..depth {
+                let ExprKind::MethodCall { method, args, .. } = &value.kind else {
+                    panic!("nested call")
+                };
+                assert_eq!(method.name.as_str(), "m");
+                assert_eq!(args.len(), 1);
+                value = &args[0];
             }
+            assert!(matches!(value.kind, ExprKind::Path(_)));
         }
-        _ => panic!("Expected Call expression, got {:?}", expr.kind),
+    }
+    for source in [
+        "fn probe() { let n = row.m(",
+        "fn probe() { let n = row.m(row.m(1); }\nfn after() {}",
+    ] {
+        let parsed = LosslessParser::new().parse(source, file);
+        assert_eq!(parsed.text(), source);
+        assert!(!parsed.ok());
+        if source.contains("after") {
+            assert_eq!(parsed.module.items.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn argument_recovery_distinguishes_unhandled_starters_from_unclosed_calls() {
+    for rhs in ["f(&x)", "f([1, 2])", "row.m(&x)", "row.m([1, 2])"] {
+        let source = format!("fn probe() {{ let n = {rhs}; n }}");
+        VerumParser::new()
+            .parse_module_str(&source, FileId::new(7))
+            .unwrap();
+        let parsed = verum_parser::EventBasedParser::parse_source(&source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors);
+        assert_eq!(parsed.text(), source);
+    }
+}
+
+#[test]
+fn parentheses_and_mixed_calls_share_the_nesting_budget() {
+    for prefix in ["(", "row.m((", "f(row.m(("] {
+        let n = 2048;
+        let source = format!(
+            "fn probe() {{ let n = {}x{}; n }}\nfn after() {{}}",
+            prefix.repeat(n),
+            ")".repeat(n * prefix.matches('(').count())
+        );
+        let parsed = LosslessParser::new().parse(&source, FileId::new(7));
+        assert_eq!(parsed.text(), source);
+        assert_eq!(parsed.module.items.len(), 2);
+        assert!(
+            parsed
+                .errors
+                .iter()
+                .any(|err| err.to_string().contains("expression nesting"))
+        );
     }
 }

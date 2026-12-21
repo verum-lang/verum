@@ -345,11 +345,13 @@ jobs:
 
       # Comparing reconstructed text alone misses shifted token kinds and
       # extra file roots that accumulate across successive editor changes.
-      - name: Verify lossless proof tokens and incremental editor revisions
+      # Compare member expressions with the compiler AST as well.
+      - name: Verify lossless proof tokens, member access and incremental edits
         timeout-minutes: 5
         run: >
           cargo test --locked -p verum_parser
           --test proof_declaration_events --test incremental_proof_replay
+          --test type_property_tests --test contextual_bindings
 
       - name: Run tests/ for verum_lsp
         timeout-minutes: 15

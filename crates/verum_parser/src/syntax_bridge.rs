@@ -24,7 +24,7 @@
 //! syntax tree (AST) representations while preserving all source information.
 
 use verum_ast::{FileId, FunctionParamKind, Item, ItemKind, Module, PatternKind, Span, TypeKind};
-use verum_common::List;
+use verum_common::{List, Shared};
 use verum_lexer::lossless::{LosslessLexer, RichToken, TriviaKind as LexerTriviaKind};
 use verum_lexer::{Token, TokenKind};
 use verum_syntax::event::process;
@@ -263,7 +263,8 @@ impl Default for IncrementalParser {
 /// ```
 pub struct EventBasedParser {
     // One immutable canonical token buffer per parsing session.
-    tokens: List<Token>,
+    tokens: Shared<List<Token>>,
+    expression_depth: usize,
 }
 
 /// Result of event-based parsing.
@@ -297,11 +298,17 @@ impl EventBasedParse {
 impl EventBasedParser {
     /// Create a new event-based parser.
     pub fn new() -> Self {
-        Self { tokens: List::new() }
+        Self {
+            tokens: Shared::new(List::new()),
+            expression_depth: 0,
+        }
     }
 
     fn with_tokens(tokens: &List<RichToken>) -> Self {
-        Self { tokens: tokens.iter().map(|token| token.token.clone()).collect() }
+        Self {
+            tokens: Shared::new(tokens.iter().map(|token| token.token.clone()).collect()),
+            expression_depth: 0,
+        }
     }
 
     /// Parse source code using the event-based infrastructure.
@@ -1745,6 +1752,28 @@ impl EventBasedParser {
         (pos, true)
     }
 
+    // Contextual keywords may be names in patterns but not in every
+    // expression position. Ask the compiler about a single word only.
+    // In particular, never feed the rest of a nested expression back
+    // through the recursive parser.
+    fn binding_name(token: &Token) -> bool {
+        if matches!(token.kind, TokenKind::Ident(_)) {
+            return true;
+        }
+        token.kind.is_keyword_like()
+            && RecursiveParser::new(std::slice::from_ref(token), token.span.file_id)
+                .parse_pattern_no_or()
+                .is_ok_and(|pat| matches!(pat.kind, PatternKind::Ident { .. }))
+    }
+
+    fn contextual_path_name(token: &Token) -> bool {
+        token.kind.is_keyword_like()
+            && RecursiveParser::new(std::slice::from_ref(token), token.span.file_id)
+                .parse_expr()
+                .is_ok_and(|expr| matches!(expr.kind, verum_ast::ExprKind::Path(ref path)
+                    if path.as_ident().is_some()))
+    }
+
     /// The identifier and its modifiers belong to the same pattern. On a
     /// failed match the caller may retry from the original input position.
     fn identifier_pattern(
@@ -1759,13 +1788,14 @@ impl EventBasedParser {
                 pos += 1;
             }
         }
-        if !tokens.get(pos).is_some_and(|t| matches!(t.token.kind, TokenKind::Ident(_))) {
+        if !tokens.get(pos).is_some_and(|t| Self::binding_name(&t.token)) {
             return None;
         }
         let pattern = builder.start();
-        for token in &tokens[start..=pos] {
+        for token in &tokens[start..pos] {
             builder.token(token_kind_to_syntax_kind(&token.token.kind));
         }
+        builder.token(SyntaxKind::IDENT);
         pattern.complete(builder, SyntaxKind::IDENT_PAT);
         Some(pos + 1)
     }
@@ -2587,13 +2617,54 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        // Every recursive expression path shares a single depth budget,
+        // including parenthesized arguments, blocks and ordinary calls.
+        const MAX_EXPRESSION_NESTING: usize = 64;
+        if self.expression_depth > MAX_EXPRESSION_NESTING {
+            let error = builder.start();
+            builder.error("Maximum expression nesting (64) exceeded");
+            let mut pos = start_pos;
+            let mut depth = 0;
+            while let Some(token) = tokens.get(pos) {
+                match token.token.kind {
+                    TokenKind::Eof | TokenKind::Semicolon => break,
+                    TokenKind::Comma if depth == 0 => break,
+                    TokenKind::LParen | TokenKind::LBrace | TokenKind::LBracket => depth += 1,
+                    TokenKind::RParen | TokenKind::RBrace | TokenKind::RBracket => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+                builder.token(token_kind_to_syntax_kind(&token.token.kind));
+                pos += 1;
+            }
+            error.complete(builder, SyntaxKind::ERROR);
+            return (pos, pos > start_pos);
+        }
+        let nested = Self {
+            tokens: self.tokens.clone(),
+            expression_depth: self.expression_depth + 1,
+        };
+        nested.parse_expr_inner(source, tokens, start_pos, builder)
+    }
+
+    fn parse_expr_inner(
+        &self,
+        source: &str,
+        tokens: &[&RichToken],
+        start_pos: usize,
+        builder: &mut EventBuilder,
+    ) -> (usize, bool) {
         if tokens.get(start_pos).is_some_and(|token| matches!(token.token.kind, TokenKind::Yield)) {
             return self.canonical_events(tokens, start_pos, builder, SyntaxKind::YIELD_EXPR,
                 |parser| parser.parse_expr());
         }
-        // Parse primary expression first
+        // Member access binds on both sides before a binary operator.
         let (mut pos, lhs_marker) =
-            self.parse_primary_expr_events(source, tokens, start_pos, builder);
+            self.parse_member_expr_events(source, tokens, start_pos, builder);
         let Some(mut lhs) = lhs_marker else {
             return (start_pos, false);
         };
@@ -2622,7 +2693,7 @@ impl EventBasedParser {
                     pos += 1;
 
                     // Parse right operand
-                    let (new_pos, _) = self.parse_primary_expr_events(source, tokens, pos, builder);
+                    let (new_pos, _) = self.parse_member_expr_events(source, tokens, pos, builder);
                     pos = new_pos;
                     lhs = bin_marker.complete(builder, SyntaxKind::BINARY_EXPR);
                 }
@@ -2631,6 +2702,56 @@ impl EventBasedParser {
         }
 
         (pos, true)
+    }
+
+    /// A chain of field reads has one receiver and a flat sequence of members.
+    /// A method owns its arguments and starts a new receiver for the next read.
+    fn parse_member_expr_events(
+        &self,
+        source: &str,
+        tokens: &[&RichToken],
+        start_pos: usize,
+        builder: &mut EventBuilder,
+    ) -> (usize, Option<CompletedMarker>) {
+        let (mut pos, primary) =
+            self.parse_primary_expr_events(source, tokens, start_pos, builder);
+        let Some(mut receiver) = primary else {
+            return (start_pos, None);
+        };
+        let member_at = |at: usize| {
+            tokens.get(at).is_some_and(|t| matches!(t.token.kind, TokenKind::Dot))
+                && tokens.get(at + 1).is_some_and(|t| {
+                    matches!(t.token.kind, TokenKind::Ident(_)) || t.token.kind.is_keyword_like()
+                })
+        };
+        let method_at = |at: usize| {
+            tokens.get(at + 2).is_some_and(|t| matches!(t.token.kind, TokenKind::LParen))
+        };
+        let mut members = 0;
+        while member_at(pos) {
+            if members == 128 {
+                builder.error("Maximum member chain length (128) exceeded");
+                break;
+            }
+            let marker = receiver.precede(builder);
+            let call = method_at(pos);
+            loop {
+                builder.token(SyntaxKind::DOT);
+                builder.token(token_kind_to_syntax_kind(&tokens[pos + 1].token.kind));
+                pos += 2;
+                members += 1;
+                if call || members == 128 || !member_at(pos) || method_at(pos) {
+                    break;
+                }
+            }
+            if call {
+                (pos, _) = self.parse_arg_list_events(source, tokens, pos, builder);
+                receiver = marker.complete(builder, SyntaxKind::METHOD_CALL_EXPR);
+            } else {
+                receiver = marker.complete(builder, SyntaxKind::FIELD_EXPR);
+            }
+        }
+        (pos, Some(receiver))
     }
 
     /// Parse a primary expression using events, returning its completed marker.
@@ -2680,8 +2801,12 @@ impl EventBasedParser {
                 let completed = expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
                 (pos, Some(completed))
             }
-            // Identifiers (paths)
-            TokenKind::Ident(_) => {
+            // Contextual names use the same path and call nodes as ordinary
+            // identifiers. A block or comprehension keeps its introducer.
+            _ if matches!(tokens[pos].token.kind, TokenKind::Ident(_))
+                || (!tokens.get(pos + 1).is_some_and(|t|
+                    matches!(t.token.kind, TokenKind::LBrace | TokenKind::LBracket))
+                    && Self::contextual_path_name(&tokens[pos].token)) => {
                 builder.token(SyntaxKind::IDENT);
                 pos += 1;
 
@@ -2764,6 +2889,11 @@ impl EventBasedParser {
         if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::RParen) {
             builder.token(SyntaxKind::R_PAREN);
             pos += 1;
+        } else if tokens.get(pos).is_none_or(|t| {
+            matches!(t.token.kind, TokenKind::Eof | TokenKind::Semicolon | TokenKind::RBrace)
+        }) {
+            // An unsupported argument starter alone does not imply a missing ')'.
+            builder.error("Expected ')' after call arguments");
         }
 
         args_marker.complete(builder, SyntaxKind::ARG_LIST);

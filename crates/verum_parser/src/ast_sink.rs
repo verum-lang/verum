@@ -449,11 +449,16 @@ impl AstSink {
         let kind = match node.kind() {
             SyntaxKind::LITERAL_EXPR => {
                 let lit = self.convert_literal(node)?;
-                ExprKind::Literal(lit)
+                let span = lit.span;
+                return Some(Expr::new(ExprKind::Literal(lit), span));
             }
             SyntaxKind::PATH_EXPR => {
-                let path = self.convert_path(node)?;
-                ExprKind::Path(path)
+                let mut path = self.convert_path(node)?;
+                if let Some(name) = path.as_ident() {
+                    path.span = name.span;
+                }
+                let span = path.span;
+                return Some(Expr::new(ExprKind::Path(path), span));
             }
             SyntaxKind::YIELD_EXPR => {
                 return self.canonical_node(node, |parser| parser.parse_expr());
@@ -577,66 +582,49 @@ impl AstSink {
         ))
     }
 
-    /// Convert a call expression.
+    /// The callee is a direct token of CALL_EXPR. ARG_LIST contains only
+    /// arguments, so its first expression can never be the callee.
     fn convert_call_expr(&mut self, node: &SyntaxNode) -> Option<Expr> {
-        let span = self.range_to_span(node.text_range());
-        let mut callee = None;
-        let mut args = List::new();
-
-        for child in node.child_nodes() {
-            if callee.is_none() {
-                callee = self.convert_expr(&child);
-            } else if child.kind() == SyntaxKind::ARG_LIST {
-                for arg in child.child_nodes() {
-                    if let Some(expr) = self.convert_expr(&arg) {
-                        args.push(expr);
-                    }
-                }
-            }
-        }
-
+        let name = self.token_to_ident(&node.child_token_by_kind(SyntaxKind::IDENT)?);
+        let start = name.span;
+        let callee = Expr::new(ExprKind::Path(Path::single(name)), start);
+        let (args, closing) = self.convert_call_arguments(node)?;
         Some(Expr::new(
             ExprKind::Call {
-                func: Heap::new(callee?),
+                func: Heap::new(callee),
                 type_args: List::new(),
                 args,
             },
-            span,
+            start.merge(closing),
         ))
     }
 
-    /// Convert a method call expression.
-    fn convert_method_call_expr(&mut self, node: &SyntaxNode) -> Option<Expr> {
-        let span = self.range_to_span(node.text_range());
-        let mut receiver = None;
-        let mut method = None;
+    fn convert_call_arguments(&mut self, node: &SyntaxNode) -> Option<(List<Expr>, Span)> {
+        let list = node.child_node_by_kind(SyntaxKind::ARG_LIST)?;
+        let closing = list.child_token_by_kind(SyntaxKind::R_PAREN)?;
         let mut args = List::new();
-
-        for child in node.children() {
-            match child {
-                SyntaxElement::Token(token) => {
-                    if token.kind() == SyntaxKind::IDENT && receiver.is_some() && method.is_none() {
-                        method = Some(self.token_to_ident(&token));
-                    }
-                }
-                SyntaxElement::Node(child_node) => {
-                    if receiver.is_none() {
-                        receiver = self.convert_expr(&child_node);
-                    } else if child_node.kind() == SyntaxKind::ARG_LIST {
-                        for arg in child_node.child_nodes() {
-                            if let Some(expr) = self.convert_expr(&arg) {
-                                args.push(expr);
-                            }
-                        }
-                    }
-                }
-            }
+        for child in list.child_nodes() {
+            args.push(self.convert_expr(&child)?);
         }
+        Some((args, self.range_to_span(closing.text_range())))
+    }
 
+    /// Select a member by position: the compiler also permits keyword names
+    /// after the dot. Keep the lexer token kind for lossless consumers.
+    fn member_names(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> {
+        node.child_tokens()
+            .filter(|t| !t.is_trivia() && t.kind() != SyntaxKind::DOT)
+    }
+
+    fn convert_method_call_expr(&mut self, node: &SyntaxNode) -> Option<Expr> {
+        let receiver = self.convert_expr(&node.first_child_node()?)?;
+        let method = self.token_to_ident(&Self::member_names(node).next()?);
+        let (args, closing) = self.convert_call_arguments(node)?;
+        let span = receiver.span.merge(closing);
         Some(Expr::new(
             ExprKind::MethodCall {
-                receiver: Heap::new(receiver?),
-                method: method?,
+                receiver: Heap::new(receiver),
+                method,
                 type_args: List::new(),
                 args,
             },
@@ -644,34 +632,25 @@ impl AstSink {
         ))
     }
 
-    /// Convert a field expression.
     fn convert_field_expr(&mut self, node: &SyntaxNode) -> Option<Expr> {
-        let span = self.range_to_span(node.text_range());
-        let mut receiver = None;
-        let mut field = None;
-
-        for child in node.children() {
-            match child {
-                SyntaxElement::Token(token) => {
-                    if token.kind() == SyntaxKind::IDENT && receiver.is_some() {
-                        field = Some(self.token_to_ident(&token));
-                    }
-                }
-                SyntaxElement::Node(child_node) => {
-                    if receiver.is_none() {
-                        receiver = self.convert_expr(&child_node);
-                    }
-                }
-            }
+        let base = node.first_child_node()?;
+        if base.kind() == SyntaxKind::PAREN_EXPR && base.first_child_node().is_none() {
+            // The explicit unit type is distinct from an ambiguous path.
+            return self.canonical_node(node, |parser| parser.parse_expr());
         }
-
-        Some(Expr::new(
-            ExprKind::Field {
-                expr: Heap::new(receiver?),
-                field: field?,
-            },
-            span,
-        ))
+        let mut value = self.convert_expr(&base)?;
+        for token in Self::member_names(node) {
+            let field = self.token_to_ident(&token);
+            let span = value.span.merge(field.span);
+            value = Expr::new(
+                ExprKind::Field {
+                    expr: Heap::new(value),
+                    field,
+                },
+                span,
+            );
+        }
+        Some(value)
     }
 
     /// Convert an index expression.
@@ -815,9 +794,8 @@ impl AstSink {
 
     /// Convert a literal.
     fn convert_literal(&mut self, node: &SyntaxNode) -> Option<Literal> {
-        let span = self.range_to_span(node.text_range());
-
         for child in node.child_tokens() {
+            let span = self.range_to_span(child.text_range());
             match child.kind() {
                 SyntaxKind::INT_LITERAL => {
                     let text = child.text();
@@ -1024,8 +1002,16 @@ impl AstSink {
                         stmts.push(stmt);
                     }
                 }
-                kind if kind.can_start_expr()
-                    || matches!(kind, SyntaxKind::YIELD_EXPR | SyntaxKind::BINARY_EXPR) => {
+                // These are completed nodes. can_start_expr classifies
+                // lexer tokens and would discard a trailing local reference.
+                SyntaxKind::PATH_EXPR
+                | SyntaxKind::LITERAL_EXPR
+                | SyntaxKind::PAREN_EXPR
+                | SyntaxKind::CALL_EXPR
+                | SyntaxKind::METHOD_CALL_EXPR
+                | SyntaxKind::FIELD_EXPR
+                | SyntaxKind::YIELD_EXPR
+                | SyntaxKind::BINARY_EXPR => {
                     if let Some(e) = self.convert_expr(&child) {
                         if is_last && !self.has_trailing_semi(&child) {
                             expr = Maybe::Some(Heap::new(e));
@@ -1093,12 +1079,15 @@ impl AstSink {
 
     /// Convert a pattern node to Pattern.
     fn convert_pattern(&mut self, node: &SyntaxNode) -> Option<Pattern> {
-        let span = self.range_to_span(node.text_range());
+        let mut span = self.range_to_span(node.text_range());
 
         let kind = match node.kind() {
             SyntaxKind::WILDCARD_PAT => PatternKind::Wildcard,
             SyntaxKind::IDENT_PAT => {
                 let name = self.find_ident_in_node(node)?;
+                // The CST includes trailing trivia. Keep modifiers in the
+                // pattern span, but end the binding at its name.
+                span.end = name.span.end;
                 let is_mut = self.has_token(node, SyntaxKind::MUT_KW);
                 let by_ref = self.has_token(node, SyntaxKind::REF_KW);
                 PatternKind::Ident {
