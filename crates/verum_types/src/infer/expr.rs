@@ -1750,6 +1750,27 @@ impl TypeChecker {
             head: crate::ty::NeutralHead::Parameter { owner: owner.clone(), slot },
             operands: List::new(), sort: sort.clone(),
         }))))?;
+        let closure_param_names: Map<usize, Text> = params
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, p)| {
+                if let verum_ast::pattern::PatternKind::Ident { name, .. } = &p.pattern.kind {
+                    Some((slot, name.name.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !closure_param_names.is_empty()
+            && opened.contains_type(|t| matches!(t, Type::Eq { .. }))
+        {
+            Self::open_callable_eq_parameters(&mut opened, false, |slot| {
+                closure_param_names
+                    .get(&slot)
+                    .cloned()
+                    .map(crate::ty::EqTerm::Var)
+            });
+        }
         let Type::Function { params: inputs, return_type: output, contexts, type_params, .. } = &opened else {
             unreachable!("contextual checking requires a callable contract")
         };
@@ -1835,6 +1856,13 @@ impl TypeChecker {
             }
             if let Type::Function {params, return_type, ..} = &mut actual {
                 Self::close_callable_parameters(params, return_type, &owner)?;
+                if !closure_param_names.is_empty() {
+                    let closure_param_slots: Map<Text, usize> = closure_param_names
+                        .iter()
+                        .map(|(slot, name)| (name.clone(), *slot))
+                        .collect();
+                    Self::close_callable_eq_parameters(params, return_type, &closure_param_slots);
+                }
             }
             Ok(actual)
         })
@@ -2155,6 +2183,7 @@ impl TypeChecker {
                     }
 
                     // Check each field against the resolved expected types
+                    let mut eq_field_subst: List<(Text, crate::ty::EqTerm)> = List::new();
                     for field_init in fields {
                         let field_name: Text = field_init.name.name.as_str().into();
 
@@ -2167,9 +2196,28 @@ impl TypeChecker {
                             }
                         };
 
+                        let substituted_field_ty = if !eq_field_subst.is_empty()
+                            && expected_field_ty.contains_type(|t| matches!(t, Type::Eq { .. }))
+                        {
+                            let mut ty = expected_field_ty.clone();
+                            for (prev_name, prev_term) in &eq_field_subst {
+                                ty = self.substitute_term_in_type(&ty, prev_name, prev_term);
+                            }
+                            ty
+                        } else {
+                            expected_field_ty.clone()
+                        };
+
                         self.check_record_field_value(
-                            field_init, expected_field_ty, type_name.as_str(),
+                            field_init, &substituted_field_ty, type_name.as_str(),
                         )?;
+
+                        let field_term = if let Some(val) = &field_init.value {
+                            self.expr_to_eq_term_in_scope(val)
+                        } else {
+                            self.resolve_eq_term_var(&field_name)
+                        };
+                        eq_field_subst.push((field_name, field_term));
                     }
 
                     // MISSING-FIELD-CHECK-PARITY-1 (T1367): every field the type
@@ -5850,6 +5898,56 @@ impl TypeChecker {
         errors
     }
 
+    /// Refine `Type::Eq` endpoints in an arm's expected type using matched
+    /// literal/tuple patterns (e.g. `match (x, y) { (true, true) => ... }`).
+    /// Bounded iterative walk over paired scrutinee/pattern nodes.
+    fn refine_expected_eq_from_pattern(
+        &self,
+        scrutinee: &Expr,
+        pattern: &verum_ast::pattern::Pattern,
+        expected: &Type,
+    ) -> Type {
+        let applied = self.unifier.apply(expected);
+        if !applied.contains_type(|t| matches!(t, Type::Eq { .. })) {
+            return applied;
+        }
+        let mut pairs: Vec<(&Expr, &verum_ast::pattern::Pattern)> = vec![(scrutinee, pattern)];
+        let mut refined = applied;
+        let mut budget = 64usize;
+        while let Some((expr, pat)) = pairs.pop() {
+            let Some(next) = budget.checked_sub(1) else {
+                break;
+            };
+            budget = next;
+            let mut e = expr;
+            while let ExprKind::Paren(inner) = &e.kind {
+                e = inner;
+            }
+            let mut p = pat;
+            while let verum_ast::pattern::PatternKind::Paren(inner) = &p.kind {
+                p = inner;
+            }
+            match (&e.kind, &p.kind) {
+                (ExprKind::Tuple(es), verum_ast::pattern::PatternKind::Tuple(ps))
+                    if es.len() == ps.len() =>
+                {
+                    for (sub_e, sub_p) in es.iter().zip(ps.iter()).rev() {
+                        pairs.push((sub_e, sub_p));
+                    }
+                }
+                (ExprKind::Path(path), verum_ast::pattern::PatternKind::Literal(lit)) => {
+                    if let Some(ident) = path.as_ident() {
+                        let lit_expr = Expr::new(ExprKind::Literal(lit.clone()), lit.span);
+                        let term = crate::expr_to_eqterm::expr_to_eq_term(&lit_expr);
+                        refined = self.substitute_term_in_type(&refined, &ident.name, &term);
+                    }
+                }
+                _ => {}
+            }
+        }
+        refined
+    }
+
     fn infer_scoped_match_arm(
         &mut self,
         match_span: Span,
@@ -5884,7 +5982,10 @@ impl TypeChecker {
                 self.borrow_tracker.end_unheld_loans(&loans, region);
             }
             match expected {
-                Some(ty) => self.check_expr(&arm.body, ty),
+                Some(ty) => {
+                    let refined = self.refine_expected_eq_from_pattern(scrutinee, &arm.pattern, ty);
+                    self.check_expr(&arm.body, &refined)
+                }
                 None => self.synth_expr(&arm.body),
             }
         })();
@@ -8176,7 +8277,7 @@ impl TypeChecker {
         // The base type and any wrapping refinement structure
         // is otherwise preserved, so this only ever tightens
         // the predicate with more information.
-        let check_ty = if let Type::Refined { base, predicate } = &resolved_param {
+        let mut check_ty = if let Type::Refined { base, predicate } = &resolved_param {
             if !dep_param_names.is_empty() && i > 0 {
                 let mut replacements = List::new();
                 for j in 0..i {
@@ -8222,6 +8323,25 @@ impl TypeChecker {
         } else {
             resolved_param
         };
+
+        if !dep_param_names.is_empty()
+            && i > 0
+            && check_ty.contains_type(|t| matches!(t, Type::Eq { .. }))
+        {
+            for j in 0..i {
+                let Some(earlier_name) = dep_param_names.get(j) else {
+                    continue;
+                };
+                if earlier_name.is_empty() {
+                    continue;
+                }
+                let Some(arg_expr) = args.get(j) else {
+                    continue;
+                };
+                let arg_term = self.expr_to_eq_term_in_scope(arg_expr);
+                check_ty = self.substitute_term_in_type(&check_ty, earlier_name, &arg_term);
+            }
+        }
 
         Ok(check_ty)
     }
@@ -8290,7 +8410,20 @@ impl TypeChecker {
         // return of `future_poll_sync<F: Future>() -> Maybe<F.Output>`
         // was left unresolved by the old top-level-only check and
         // defaulted to Int.
-        let resolved_return = self.resolve_assoc_projections_deep(&resolved_return);
+        let mut resolved_return = self.resolve_assoc_projections_deep(&resolved_return);
+        if let Some(ref name) = callee_name
+            && let Some(dep_param_names) = self.function_param_names.get(name).cloned()
+            && resolved_return.contains_type(|t| matches!(t, Type::Eq { .. }))
+        {
+            for (param_name, arg_expr) in dep_param_names.iter().zip(args.iter()) {
+                if param_name.is_empty() {
+                    continue;
+                }
+                let arg_term = self.expr_to_eq_term_in_scope(arg_expr);
+                resolved_return =
+                    self.substitute_term_in_type(&resolved_return, param_name, &arg_term);
+            }
+        }
         if self.is_reference_type(&resolved_return) {
             for arg in args.iter() {
                 // Check if the argument is a &checked reference to a local
@@ -9424,10 +9557,19 @@ impl TypeChecker {
         match &normalized_ty {
             Type::Record(fields) => {
                 // Regular record field access
-                if let Some(field_ty) =
-                    fields.get(&verum_common::Text::from(field.name.as_str()))
-                {
-                    Ok(InferResult::new(field_ty.clone()))
+                let field_name = verum_common::Text::from(field.name.as_str());
+                if let Some(field_ty) = fields.get(&field_name) {
+                    let earlier: List<Text> = fields
+                        .keys()
+                        .take_while(|k| *k != &field_name)
+                        .cloned()
+                        .collect();
+                    let resolved_ty = self.substitute_record_sibling_fields(
+                        obj,
+                        earlier.as_slice(),
+                        field_ty.clone(),
+                    );
+                    Ok(InferResult::new(resolved_ty))
                 } else {
                     // Better error: include field list
                     let available_fields: Vec<&str> =
@@ -9479,30 +9621,50 @@ impl TypeChecker {
                 }
 
                 // First try to find the field in the struct definition
-                if let Option::Some(Type::Record(fields)) =
+                if let Option::Some(Type::Record(all_fields)) =
                     self.ctx.lookup_type(struct_key.as_str())
-                    && let Some(field_ty) = fields.get(&field_name)
+                    && let Some(field_ty) = all_fields.get(&field_name)
                 {
                     // Apply type parameter substitution to get concrete field type
                     let field_ty = field_ty.clone();
-                    let fields = indexmap::IndexMap::from_iter([(field_name.clone(), field_ty)]);
+                    let earlier: List<Text> = all_fields
+                        .keys()
+                        .take_while(|k| *k != &field_name)
+                        .cloned()
+                        .collect();
+                    let single = indexmap::IndexMap::from_iter([(field_name.clone(), field_ty)]);
                     let resolved_ty = self.instantiate_nominal_record_fields(
-                        type_name.as_str(), &fields, Some(args.as_slice()), expr.span,
+                        type_name.as_str(), &single, Some(args.as_slice()), expr.span,
                     )?.0.swap_remove(&field_name).expect("selected field");
+                    let resolved_ty = self.substitute_record_sibling_fields(
+                        obj,
+                        earlier.as_slice(),
+                        resolved_ty,
+                    );
                     return Ok(InferResult::new(resolved_ty));
                 }
 
                 // Also try looking up the type directly (backward compat)
-                if let Option::Some(Type::Record(fields)) =
+                if let Option::Some(Type::Record(all_fields)) =
                     self.ctx.lookup_type(type_name.as_str())
-                    && let Some(field_ty) = fields.get(&field_name)
+                    && let Some(field_ty) = all_fields.get(&field_name)
                 {
                     // Apply type parameter substitution to get concrete field type
                     let field_ty = field_ty.clone();
-                    let fields = indexmap::IndexMap::from_iter([(field_name.clone(), field_ty)]);
+                    let earlier: List<Text> = all_fields
+                        .keys()
+                        .take_while(|k| *k != &field_name)
+                        .cloned()
+                        .collect();
+                    let single = indexmap::IndexMap::from_iter([(field_name.clone(), field_ty)]);
                     let resolved_ty = self.instantiate_nominal_record_fields(
-                        type_name.as_str(), &fields, Some(args.as_slice()), expr.span,
+                        type_name.as_str(), &single, Some(args.as_slice()), expr.span,
                     )?.0.swap_remove(&field_name).expect("selected field");
+                    let resolved_ty = self.substitute_record_sibling_fields(
+                        obj,
+                        earlier.as_slice(),
+                        resolved_ty,
+                    );
                     return Ok(InferResult::new(resolved_ty));
                 }
 
@@ -9550,8 +9712,18 @@ impl TypeChecker {
                         self.ctx.lookup_type(leaf_key.as_str())
                         && let Some(field_ty) = fields.get(&field_name)
                     {
+                        let earlier: List<Text> = fields
+                            .keys()
+                            .take_while(|k| *k != &field_name)
+                            .cloned()
+                            .collect();
                         let resolved_ty =
                             self.substitute_type_params(field_ty, &leaf_subst);
+                        let resolved_ty = self.substitute_record_sibling_fields(
+                            obj,
+                            earlier.as_slice(),
+                            resolved_ty,
+                        );
                         return Ok(InferResult::new(resolved_ty));
                     }
                 }
@@ -10713,6 +10885,7 @@ impl TypeChecker {
             }
 
             // Step 4: Type check each provided field and validate against expected
+            let mut eq_field_subst: List<(Text, crate::ty::EqTerm)> = List::new();
             for field_init in fields {
                 let field_name = field_init.name.name.as_str();
 
@@ -10726,8 +10899,27 @@ impl TypeChecker {
                     }
                 };
 
-                self.check_record_field_value(field_init, expected_field_ty, type_name.as_str())?;
-                provided_fields.insert(field_name.into(), expected_field_ty.clone());
+                let substituted_field_ty = if !eq_field_subst.is_empty()
+                    && expected_field_ty.contains_type(|t| matches!(t, Type::Eq { .. }))
+                {
+                    let mut ty = expected_field_ty.clone();
+                    for (prev_name, prev_term) in &eq_field_subst {
+                        ty = self.substitute_term_in_type(&ty, prev_name, prev_term);
+                    }
+                    ty
+                } else {
+                    expected_field_ty.clone()
+                };
+
+                self.check_record_field_value(field_init, &substituted_field_ty, type_name.as_str())?;
+                provided_fields.insert(field_name.into(), substituted_field_ty);
+
+                let field_term = if let Some(val) = &field_init.value {
+                    self.expr_to_eq_term_in_scope(val)
+                } else {
+                    self.resolve_eq_term_var(&field_name.into())
+                };
+                eq_field_subst.push((field_name.into(), field_term));
             }
 
             // Step 5: Validate all required fields are present
@@ -12978,6 +13170,72 @@ impl TypeChecker {
                 base_ty
             }
 
+            // Heterogeneous Kan composition: `@builtin_comp(a_line, phi, walls, base)`
+            // checks `a_line : fn(I) -> Type`, `phi : I`, `walls : fn(I) -> A(i1)`,
+            // and `base : A(i0)`, returning the checked `i1` fiber type of `walls`.
+            "builtin_comp" => {
+                let [a_line, phi, walls, base] = args.as_slice() else {
+                    return Err(TypeError::wrong_arg_count(
+                        "@builtin_comp".into(),
+                        4,
+                        args.len(),
+                        expr.span,
+                    ));
+                };
+                let line_ty = self.synth_expr(a_line)?.ty;
+                let line_domain = self
+                    .unifier
+                    .normalize_aliases(&self.unifier.apply(&line_ty));
+                match line_domain {
+                    Type::Function { params, .. } if params.len() == 1 => {
+                        self.unifier.unify(&params[0], &Type::Interval, a_line.span)?;
+                    }
+                    _ => {
+                        let expected_line = Type::function_with_requirement(
+                            List::from_single(Type::Interval),
+                            Type::Universe {
+                                level: crate::ty::UniverseLevel::TYPE,
+                            },
+                            crate::computational_properties::PropertyRequirement::source_callable(
+                                false,
+                            ),
+                        );
+                        self.unifier
+                            .unify(&line_ty, &expected_line, a_line.span)?;
+                    }
+                }
+                let phi_ty = self.synth_expr(phi)?.ty;
+                self.unifier.unify(&phi_ty, &Type::Interval, phi.span)?;
+                let _base_ty = self.synth_expr(base)?.ty;
+                let walls_ty = self.synth_expr(walls)?.ty;
+                let walls_domain = self
+                    .unifier
+                    .normalize_aliases(&self.unifier.apply(&walls_ty));
+                match walls_domain {
+                    Type::Function {
+                        params,
+                        return_type,
+                        ..
+                    } if params.len() == 1 => {
+                        self.unifier.unify(&params[0], &Type::Interval, walls.span)?;
+                        self.unifier.apply(&return_type)
+                    }
+                    _ => {
+                        let result_ty = Type::Var(TypeVar::fresh());
+                        let expected_walls = Type::function_with_requirement(
+                            List::from_single(Type::Interval),
+                            result_ty.clone(),
+                            crate::computational_properties::PropertyRequirement::source_callable(
+                                false,
+                            ),
+                        );
+                        self.unifier
+                            .unify(&walls_ty, &expected_walls, walls.span)?;
+                        self.unifier.apply(&result_ty)
+                    }
+                }
+            }
+
             // Path application extracts the carrier of a checked path at an
             // interval point. An open contextual path still discharges through
             // contextual result checking so it cannot forge Glue or rigid T.
@@ -13081,7 +13339,7 @@ impl TypeChecker {
                     ));
                 };
                 let witness_ty = self.synth_expr(witness_arg)?.ty;
-                let term = crate::expr_to_eqterm::expr_to_eq_term(witness_arg);
+                let term = self.expr_to_eq_term_in_scope(witness_arg);
                 Type::Eq {
                     ty: Box::new(witness_ty),
                     lhs: Box::new(term.clone()),
@@ -13245,7 +13503,7 @@ impl TypeChecker {
                     });
                 }
                 self.unifier.unify(&params[0], &dom_ty, f_arg.span)?;
-                let f_term = crate::expr_to_eqterm::expr_to_eq_term(f_arg);
+                let f_term = self.expr_to_eq_term_in_scope(f_arg);
                 let out_lhs = crate::expr_to_eqterm::beta_apply_eq_term(&f_term, &lhs);
                 let out_rhs = crate::expr_to_eqterm::beta_apply_eq_term(&f_term, &rhs);
                 Type::Eq {

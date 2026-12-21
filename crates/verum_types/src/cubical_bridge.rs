@@ -79,6 +79,11 @@ pub fn eq_to_cubical(term: &EqTerm) -> CubicalTerm {
             format_eq_term(motive),
             format_eq_term(base)
         ))),
+
+        EqTerm::Type(ty) => CubicalTerm::Value(Text::from(format!("{ty}"))),
+        EqTerm::Param { depth, slot } => {
+            CubicalTerm::Value(Text::from(format!("#param_{depth}_{slot}")))
+        }
     }
 }
 
@@ -180,7 +185,7 @@ fn const_to_text(c: &EqConst) -> Text {
     }
 }
 
-fn format_eq_term(term: &EqTerm) -> String {
+pub(crate) fn format_eq_term(term: &EqTerm) -> String {
     match term {
         EqTerm::Var(v) => v.as_str().to_string(),
         EqTerm::Const(c) => const_to_text(c).as_str().to_string(),
@@ -217,6 +222,8 @@ fn format_eq_term(term: &EqTerm) -> String {
             format_eq_term(motive),
             format_eq_term(base)
         ),
+        EqTerm::Type(ty) => format!("{ty}"),
+        EqTerm::Param { depth, slot } => format!("#param_{depth}_{slot}"),
     }
 }
 

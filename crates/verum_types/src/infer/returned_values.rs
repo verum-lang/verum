@@ -3246,6 +3246,7 @@ impl TypeChecker {
                 | Type::Char
                 | Type::Interval
                 | Type::PathType { .. }
+                | Type::Eq { .. }
                 | Type::Reference { .. }
                 | Type::CheckedReference { .. }
                 | Type::UnsafeReference { .. }

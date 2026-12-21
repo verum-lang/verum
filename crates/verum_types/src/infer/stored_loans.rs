@@ -134,6 +134,7 @@ fn immediate(ty: &Type, inspection: StorageInspection) -> Option<bool> {
         | Type::Prop
         | Type::Interval
         | Type::PathType { .. }
+        | Type::Eq { .. }
         | Type::Lifetime { .. } => Some(false),
         Type::Named { path, args }
             if args.is_empty()

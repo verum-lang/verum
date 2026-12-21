@@ -155,8 +155,27 @@ impl TypeChecker {
                     _ => Type::Var(crate::ty::TypeVar::fresh()),
                 },
             };
-            let lhs_eq = crate::expr_to_eqterm::expr_to_eq_term(&value_args[0]);
-            let rhs_eq = crate::expr_to_eqterm::expr_to_eq_term(&value_args[1]);
+            let is_universe_carrier = self.unifier.apply(&space_ty).is_universe();
+            let elaborate_endpoint = |checker: &mut Self, arg: &verum_ast::Expr| -> crate::ty::EqTerm {
+                if is_universe_carrier {
+                    let mut inner = arg;
+                    while let verum_ast::ExprKind::Paren(p) = &inner.kind {
+                        inner = p;
+                    }
+                    if let verum_ast::ExprKind::Path(path) = &inner.kind {
+                        let ast_ty = verum_ast::Type::new(
+                            verum_ast::ty::TypeKind::Path(path.clone()),
+                            inner.span,
+                        );
+                        if let Ok(resolved) = checker.ast_to_type(&ast_ty) {
+                            return crate::ty::EqTerm::Type(Box::new(resolved));
+                        }
+                    }
+                }
+                crate::expr_to_eqterm::expr_to_eq_term(arg)
+            };
+            let lhs_eq = elaborate_endpoint(self, &value_args[0]);
+            let rhs_eq = elaborate_endpoint(self, &value_args[1]);
             return Ok(Type::Eq {
                 ty: Box::new(space_ty),
                 lhs: Box::new(lhs_eq),

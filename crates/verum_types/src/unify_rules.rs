@@ -1605,36 +1605,73 @@ impl Unifier {
         };
 
         // Unify the carrier types
-        let subst = self.unify_inner(t1, t2, span)?;
+        let mut subst = self.unify_inner(t1, t2, span)?;
 
-        // Check definitional equality of terms. Fast path is
-        // syntactic equality on EqTerm; fallback routes through
-        // the cubical normalizer so identities like
-        // `transport Refl x ≡ x` and `sym(refl(x)) ≡ refl(x)`
-        // are accepted.
-        // Fast path: syntactic equality. Cubical-normalized
-        // equality is only consulted when the feature is on
-        // (cost: a whnf reduction per comparison).
-        let l_eq = Self::eq_terms_equal(l1, l2)
-            || (self.cubical_enabled
-                && crate::cubical_bridge::definitionally_equal_cubical(l1, l2));
-        if !l_eq {
-            return Err(TypeError::Mismatch {
-                expected: "Eq type with matching left-hand side".into(),
-                actual: "Eq type with different left-hand side".into(),
-                span,
-            });
+        // Unit-eta: any two values in `Unit` (`()`) are definitionally equal.
+        let carrier = self.apply(t1);
+        if carrier == Type::Unit {
+            return Ok(subst);
         }
 
-        let r_eq = Self::eq_terms_equal(r1, r2)
-            || (self.cubical_enabled
-                && crate::cubical_bridge::definitionally_equal_cubical(r1, r2));
-        if !r_eq {
-            return Err(TypeError::Mismatch {
-                expected: "Eq type with matching right-hand side".into(),
-                actual: "Eq type with different right-hand side".into(),
-                span,
-            });
+        // Check definitional equality of endpoints. For type-level endpoints
+        // (`HottPath<Type>(A, B)`), unify the embedded types directly so generic
+        // type parameters unify across `sym_type`, `transport`, `ua`, and `propext`.
+        match (l1.as_ref(), l2.as_ref()) {
+            (crate::ty::EqTerm::Type(ta), crate::ty::EqTerm::Type(tb)) => {
+                let s = self.unify_inner(ta, tb, span)?;
+                subst = subst
+                    .compose(&s)
+                    .map_err(|message| TypeError::UniverseBinding { message, span })?;
+            }
+            _ => {
+                let l_eq = Self::eq_terms_equal(l1, l2)
+                    || (self.cubical_enabled
+                        && crate::cubical_bridge::definitionally_equal_cubical(l1, l2));
+                if !l_eq {
+                    return Err(TypeError::Mismatch {
+                        expected: format!(
+                            "Eq type with left-hand side `{}`",
+                            crate::cubical_bridge::format_eq_term(l1)
+                        )
+                        .into(),
+                        actual: format!(
+                            "Eq type with left-hand side `{}`",
+                            crate::cubical_bridge::format_eq_term(l2)
+                        )
+                        .into(),
+                        span,
+                    });
+                }
+            }
+        }
+
+        match (r1.as_ref(), r2.as_ref()) {
+            (crate::ty::EqTerm::Type(ta), crate::ty::EqTerm::Type(tb)) => {
+                let s = self.unify_inner(ta, tb, span)?;
+                subst = subst
+                    .compose(&s)
+                    .map_err(|message| TypeError::UniverseBinding { message, span })?;
+            }
+            _ => {
+                let r_eq = Self::eq_terms_equal(r1, r2)
+                    || (self.cubical_enabled
+                        && crate::cubical_bridge::definitionally_equal_cubical(r1, r2));
+                if !r_eq {
+                    return Err(TypeError::Mismatch {
+                        expected: format!(
+                            "Eq type with right-hand side `{}`",
+                            crate::cubical_bridge::format_eq_term(r1)
+                        )
+                        .into(),
+                        actual: format!(
+                            "Eq type with right-hand side `{}`",
+                            crate::cubical_bridge::format_eq_term(r2)
+                        )
+                        .into(),
+                        span,
+                    });
+                }
+            }
         }
 
         Ok(subst)

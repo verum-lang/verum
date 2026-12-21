@@ -741,6 +741,15 @@ impl TypeTranslator {
                 let bool_val = Bool::from_bool(true);
                 Ok(Dynamic::from_ast(&bool_val))
             }
+
+            EqTerm::Type(ty) => {
+                let const_val = Int::new_const(format!("{ty}"));
+                Ok(Dynamic::from_ast(&const_val))
+            }
+            EqTerm::Param { depth, slot } => {
+                let const_val = Int::new_const(format!("#param_{depth}_{slot}"));
+                Ok(Dynamic::from_ast(&const_val))
+            }
         }
     }
 

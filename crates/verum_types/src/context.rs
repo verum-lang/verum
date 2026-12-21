@@ -1793,6 +1793,9 @@ pub struct TypeEnv {
     meta_parameter_values: Set<Text>,
     /// The declaration telescope survives same-scope runtime value shadowing.
     meta_parameters: Map<Text, Type>,
+    /// Transparent immutable `let` bindings lowered to `EqTerm` for dependent
+    /// equality / HoTT proof elaboration in the current lexical scope.
+    eq_term_bindings: Map<Text, crate::ty::EqTerm>,
     /// Parent environment (for nested scopes)
     parent: Option<Box<TypeEnv>>,
     /// This expression block executes on the parent's current path. Branch,
@@ -1821,6 +1824,7 @@ impl TypeEnv {
             constant_values: Set::new(),
             meta_parameter_values: Set::new(),
             meta_parameters: Map::new(),
+            eq_term_bindings: Map::new(),
             parent: None,
             origins_dominate_parent: false,
             type_params: Map::new(),
@@ -1843,6 +1847,7 @@ impl TypeEnv {
             constant_values: Set::new(),
             meta_parameter_values: Set::new(),
             meta_parameters: Map::new(),
+            eq_term_bindings: Map::new(),
             parent: Some(Box::new(self.clone())),
             origins_dominate_parent: false,
             type_params: Map::new(),
@@ -1906,6 +1911,42 @@ impl TypeEnv {
         if let Some(parent) = self.parent.take() {
             *self = *parent;
         }
+    }
+
+    /// Record a transparent immutable `let` binding's lowered `EqTerm` in the
+    /// current lexical scope.
+    pub(crate) fn insert_eq_term_binding(&mut self, name: Text, term: crate::ty::EqTerm) {
+        self.eq_term_bindings.insert(name, term);
+    }
+
+    /// Fast-path check: true when any enclosing lexical scope has recorded an
+    /// `EqTerm` binding.
+    pub(crate) fn has_eq_term_bindings(&self) -> bool {
+        let mut scope = Some(self);
+        while let Some(env) = scope {
+            if !env.eq_term_bindings.is_empty() {
+                return true;
+            }
+            scope = env.parent.as_deref();
+        }
+        false
+    }
+
+    /// Look up the nearest lexical `EqTerm` binding for `name`, stopping if an
+    /// inner scope shadows `name` with a non-transparent binding (e.g. a
+    /// closure parameter or mutable local).
+    pub(crate) fn lookup_eq_term_binding(&self, name: &Text) -> Option<&crate::ty::EqTerm> {
+        let mut scope = Some(self);
+        while let Some(env) = scope {
+            if let Some(term) = env.eq_term_bindings.get(name) {
+                return Some(term);
+            }
+            if env.bindings.contains_key(name.as_str()) {
+                return None;
+            }
+            scope = env.parent.as_deref();
+        }
+        None
     }
 
     /// Every binding name visible in this environment, including parent scopes.

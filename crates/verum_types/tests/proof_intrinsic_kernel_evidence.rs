@@ -259,3 +259,157 @@ fn builtin_sym_trans_and_ap_enforce_kernel_endpoint_rules() {
         );
     }
 }
+
+#[test]
+fn real_core_math_hott_and_cubical_typecheck_without_errors() {
+    use verum_fast_parser::FastParser;
+    use verum_modules::{
+        ModuleId, ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module,
+    };
+
+    let prelude_sources: &[(&str, &str)] = &[
+        (
+            "core.base.protocols",
+            r#"
+            public type Clone is protocol { fn clone(&self) -> Self; };
+            public type Copy is protocol {};
+            public type Eq is protocol { fn eq(&self, other: &Self) -> Bool; };
+            public type Debug is protocol {};
+            public type Display is protocol {};
+            public type Default is protocol { fn default() -> Self; };
+            public type Send is protocol {};
+            public type Sync is protocol {};
+            "#,
+        ),
+        (
+            "core.base.maybe",
+            r#"
+            public type Maybe<T> is None | Some(T);
+            "#,
+        ),
+        (
+            "core.base.result",
+            r#"
+            public type Result<T, E> is Ok(T) | Err(E);
+            "#,
+        ),
+        (
+            "core.base.memory",
+            r#"
+            public type Heap<T> is { ptr: *mut T };
+            implement<T> Heap<T> {
+                public fn as_ref(&self) -> &T { panic("stub") }
+            }
+            "#,
+        ),
+        (
+            "core.math.logic",
+            r#"
+            public type Void is ();
+            public pure fn absurd<A>(v: Void) -> A { panic("absurd") }
+            "#,
+        ),
+        (
+            "core.prelude",
+            r#"
+            public mount core.base.protocols.{Clone, Copy, Eq, Debug, Display, Default, Send, Sync};
+            public mount core.base.maybe.Maybe;
+            public mount core.base.result.Result;
+            public mount core.base.memory.Heap;
+            "#,
+        ),
+    ];
+
+    let parser = FastParser::new();
+    let mut registry = ModuleRegistry::new();
+    let mut parsed_modules: List<(Text, verum_ast::Module)> = List::new();
+    let mut next_id = 1u32;
+
+    for (name, src) in prelude_sources {
+        let fid = FileId::new(next_id);
+        let mid = ModuleId::new(next_id);
+        next_id += 1;
+        let ast = parser.parse_module_str(src, fid).expect("valid prelude stub");
+        let path = ModulePath::from_str(name);
+        let mut info = ModuleInfo::new(mid, path.clone(), ast.clone(), fid, (*src).into());
+        info.exports = extract_exports_from_module(&ast, mid, &path).expect("exports");
+        registry.register(info);
+        parsed_modules.push((Text::from(*name), ast));
+    }
+
+    let hott_src = include_str!("../../../core/math/hott.vr");
+    let hott_fid = FileId::new(next_id);
+    let hott_mid = ModuleId::new(next_id);
+    next_id += 1;
+    let hott_ast = parser.parse_module_str(hott_src, hott_fid).expect("valid hott.vr");
+    let hott_path = ModulePath::from_str("core.math.hott");
+    let mut hott_info = ModuleInfo::new(hott_mid, hott_path.clone(), hott_ast.clone(), hott_fid, hott_src.into());
+    hott_info.exports = extract_exports_from_module(&hott_ast, hott_mid, &hott_path).expect("hott exports");
+    registry.register(hott_info);
+
+    let cubical_src = include_str!("../../../core/math/cubical.vr");
+    let cubical_fid = FileId::new(next_id);
+    let cubical_mid = ModuleId::new(next_id);
+    let cubical_ast = parser.parse_module_str(cubical_src, cubical_fid).expect("valid cubical.vr");
+    let cubical_path = ModulePath::from_str("core.math.cubical");
+    let mut cubical_info = ModuleInfo::new(cubical_mid, cubical_path.clone(), cubical_ast.clone(), cubical_fid, cubical_src.into());
+    cubical_info.exports = extract_exports_from_module(&cubical_ast, cubical_mid, &cubical_path).expect("cubical exports");
+    registry.register(cubical_info);
+
+    let mut checker = TypeChecker::new();
+    checker.register_primitives();
+    checker.set_module_registry_direct(registry);
+
+    for (name, ast) in &parsed_modules {
+        checker.set_current_module_path(name.as_str());
+        let _ = checker.prepare_module_declarations(ast);
+    }
+    let prelude_mount = parser
+        .parse_module_str(
+            "mount core.base.protocols.{Clone, Copy, Eq, Debug, Display, Default, Send, Sync};\nmount core.base.maybe.Maybe;\nmount core.base.result.Result;\nmount core.base.memory.Heap;",
+            FileId::new(999),
+        )
+        .expect("prelude mounts");
+
+    let check_module = |checker: &mut TypeChecker, name: &str, ast: &verum_ast::Module| -> List<Text> {
+        checker.set_current_module_path(name);
+        for item in &prelude_mount.items {
+            let _ = checker.check_item(item);
+        }
+        let diag_before = checker.diagnostic_sources().len();
+        let mut errs: List<Text> = checker
+            .prepare_module_declarations(ast)
+            .into_iter()
+            .map(|e| Text::from(format!("{e:?}")))
+            .collect();
+        for item in &ast.items {
+            if let Err(err) = checker.check_item(item) {
+                errs.push(Text::from(format!("{err:?}")));
+            }
+        }
+        errs.extend(checker.take_deferred_errors().into_iter().map(|e| Text::from(format!("{e:?}"))));
+        errs.extend(
+            checker
+                .diagnostic_sources()
+                .iter()
+                .skip(diag_before)
+                .map(|e| Text::from(format!("{e:?}"))),
+        );
+        errs
+    };
+
+    let hott_errors = check_module(&mut checker, "core.math.hott", &hott_ast);
+    assert!(
+        hott_errors.is_empty(),
+        "core/math/hott.vr failed typechecking with {} errors:\n{}",
+        hott_errors.len(),
+        hott_errors.iter().map(|e| e.as_str()).collect::<Vec<_>>().join("\n")
+    );
+    let cubical_errors = check_module(&mut checker, "core.math.cubical", &cubical_ast);
+    assert!(
+        cubical_errors.is_empty(),
+        "core/math/cubical.vr failed typechecking with {} errors:\n{}",
+        cubical_errors.len(),
+        cubical_errors.iter().map(|e| e.as_str()).collect::<Vec<_>>().join("\n")
+    );
+}

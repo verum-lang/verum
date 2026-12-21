@@ -5956,7 +5956,7 @@ fn substitute_refinement_binder(
                 }
             }
 
-            EqTerm::Const(_) => eq_term.clone(),
+            EqTerm::Const(_) | EqTerm::Param { .. } => eq_term.clone(),
 
             EqTerm::App { func, args } => {
                 let new_func = self.substitute_term_in_eq_term(func, var_name, replacement);
@@ -5964,10 +5964,7 @@ fn substitute_refinement_binder(
                     .iter()
                     .map(|arg| self.substitute_term_in_eq_term(arg, var_name, replacement))
                     .collect();
-                EqTerm::App {
-                    func: Box::new(new_func),
-                    args: new_args,
-                }
+                crate::expr_to_eqterm::simplify_eq_app(new_func, new_args)
             }
 
             EqTerm::Lambda { param, body } => {
@@ -6010,6 +6007,7 @@ fn substitute_refinement_binder(
                     base: Box::new(new_base),
                 }
             }
+            EqTerm::Type(ty) => EqTerm::Type(Box::new(self.substitute_term_in_type(ty, var_name, replacement))),
         }
     }
 

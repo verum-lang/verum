@@ -3630,8 +3630,8 @@ impl Unifier {
                 rhs,
             } => Type::Eq {
                 ty: Box::new(Self::rename_bound_var(inner, from, to)),
-                lhs: lhs.clone(),
-                rhs: rhs.clone(),
+                lhs: Box::new(lhs.map_types(&mut |t| Self::rename_bound_var(t, from, to))),
+                rhs: Box::new(rhs.map_types(&mut |t| Self::rename_bound_var(t, from, to))),
             },
 
             // Cubical path types - rename in space type; left/right are cubical terms, not types
@@ -3862,6 +3862,11 @@ impl Unifier {
                     && Self::eq_terms_equal(m1, m2)
                     && Self::eq_terms_equal(b1, b2)
             }
+            (EqTerm::Type(t1), EqTerm::Type(t2)) => t1 == t2,
+            (
+                EqTerm::Param { depth: d1, slot: s1 },
+                EqTerm::Param { depth: d2, slot: s2 },
+            ) => d1 == d2 && s1 == s2,
             _ => false,
         }
     }
@@ -3909,6 +3914,7 @@ impl Unifier {
                 motive: Box::new(Self::rename_eq_term(motive, from, to)),
                 base: Box::new(Self::rename_eq_term(base, from, to)),
             },
+            EqTerm::Type(_) | EqTerm::Param { .. } => term.clone(),
         }
     }
 

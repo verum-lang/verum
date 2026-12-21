@@ -297,11 +297,11 @@ public axiom equiv_inv_coherence_law<A, B>(
     @noescape e: &Equiv<A, B>,
     b: B,
 ) -> HottPath<HottPath<A>(
-    (e.proof.inverse)((e.forward)((e.proof.inverse)(b))),
+    (e.proof.inverse)((e.proof.forward)((e.proof.inverse)(b))),
     (e.proof.inverse)(b),
 )>(
     ap(e.proof.inverse,
-       (e.forward)((e.proof.inverse)(b)),
+       (e.proof.forward)((e.proof.inverse)(b)),
        b,
        (e.proof.section)(b)),
     (e.proof.retraction)((e.proof.inverse)(b)),
@@ -324,31 +324,31 @@ public axiom equiv_compose_coherence_law<A, B, C>(
     @noescape e2: &Equiv<B, C>,
     a: A,
 ) -> HottPath<HottPath<C>(
-    (e2.forward)((e1.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))))),
-    (e2.forward)((e1.forward)(a)),
+    (e2.proof.forward)((e1.proof.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a)))))),
+    (e2.proof.forward)((e1.proof.forward)(a)),
 )>(
-    ap(|x: A| (e2.forward)((e1.forward)(x)),
-       (e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))),
+    ap(|x: A| (e2.proof.forward)((e1.proof.forward)(x)),
+       (e1.proof.inverse)((e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a)))),
        a,
        trans(
-           (e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))),
-           (e1.proof.inverse)((e1.forward)(a)),
+           (e1.proof.inverse)((e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a)))),
+           (e1.proof.inverse)((e1.proof.forward)(a)),
            a,
            ap(e1.proof.inverse,
-              (e2.proof.inverse)((e2.forward)((e1.forward)(a))),
-              (e1.forward)(a),
-              (e2.proof.retraction)((e1.forward)(a))),
+              (e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a))),
+              (e1.proof.forward)(a),
+              (e2.proof.retraction)((e1.proof.forward)(a))),
            (e1.proof.retraction)(a),
        )),
     trans(
-        (e2.forward)((e1.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))))),
-        (e2.forward)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))),
-        (e2.forward)((e1.forward)(a)),
-        ap(e2.forward,
-           (e1.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a))))),
-           (e2.proof.inverse)((e2.forward)((e1.forward)(a))),
-           (e1.proof.section)((e2.proof.inverse)((e2.forward)((e1.forward)(a))))),
-        (e2.proof.section)((e2.forward)((e1.forward)(a))),
+        (e2.proof.forward)((e1.proof.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a)))))),
+        (e2.proof.forward)((e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a)))),
+        (e2.proof.forward)((e1.proof.forward)(a)),
+        ap(e2.proof.forward,
+           (e1.proof.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a))))),
+           (e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a))),
+           (e1.proof.section)((e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a))))),
+        (e2.proof.section)((e2.proof.forward)((e1.proof.forward)(a))),
     ),
 );
 
@@ -361,7 +361,7 @@ public axiom equiv_compose_coherence_law<A, B, C>(
 /// hid the proof obligation.
 public fn equiv_inv<A, B>(e: Equiv<A, B>) -> Equiv<B, A> {
     let fwd = e.proof.inverse;
-    let bwd = e.forward;
+    let bwd = e.proof.forward;
     let sec = e.proof.retraction;
     let ret = e.proof.section;
     Equiv {
@@ -390,34 +390,34 @@ public fn equiv_inv<A, B>(e: Equiv<A, B>) -> Equiv<B, A> {
 /// IOU until the kernel dispatches `kernel_equiv_compose_coherence`.
 public fn equiv_compose<A, B, C>(e1: Equiv<A, B>, e2: Equiv<B, C>) -> Equiv<A, C> {
     Equiv {
-        forward: move |a: A| -> C { (e2.forward)((e1.forward)(a)) },
+        forward: move |a: A| -> C { (e2.proof.forward)((e1.proof.forward)(a)) },
         backward: move |c: C| -> A { (e1.proof.inverse)((e2.proof.inverse)(c)) },
-        fwd: move |a: A| -> C { (e2.forward)((e1.forward)(a)) },
+        fwd: move |a: A| -> C { (e2.proof.forward)((e1.proof.forward)(a)) },
         bwd: move |c: C| -> A { (e1.proof.inverse)((e2.proof.inverse)(c)) },
         proof: IsEquiv {
-            forward: move |a: A| -> C { (e2.forward)((e1.forward)(a)) },
+            forward: move |a: A| -> C { (e2.proof.forward)((e1.proof.forward)(a)) },
             inverse: move |c: C| -> A { (e1.proof.inverse)((e2.proof.inverse)(c)) },
             section: move |c: C| trans(
-                (e2.forward)((e1.forward)((e1.proof.inverse)((e2.proof.inverse)(c)))),
-                (e2.forward)((e2.proof.inverse)(c)),
+                (e2.proof.forward)((e1.proof.forward)((e1.proof.inverse)((e2.proof.inverse)(c)))),
+                (e2.proof.forward)((e2.proof.inverse)(c)),
                 c,
                 ap(
-                    e2.forward,
-                    (e1.forward)((e1.proof.inverse)((e2.proof.inverse)(c))),
+                    e2.proof.forward,
+                    (e1.proof.forward)((e1.proof.inverse)((e2.proof.inverse)(c))),
                     (e2.proof.inverse)(c),
                     (e1.proof.section)((e2.proof.inverse)(c)),
                 ),
                 (e2.proof.section)(c),
             ),
             retraction: move |a: A| trans(
-                (e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))),
-                (e1.proof.inverse)((e1.forward)(a)),
+                (e1.proof.inverse)((e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a)))),
+                (e1.proof.inverse)((e1.proof.forward)(a)),
                 a,
                 ap(
                     e1.proof.inverse,
-                    (e2.proof.inverse)((e2.forward)((e1.forward)(a))),
-                    (e1.forward)(a),
-                    (e2.proof.retraction)((e1.forward)(a)),
+                    (e2.proof.inverse)((e2.proof.forward)((e1.proof.forward)(a))),
+                    (e1.proof.forward)(a),
+                    (e2.proof.retraction)((e1.proof.forward)(a)),
                 ),
                 (e1.proof.retraction)(a),
             ),
@@ -488,7 +488,7 @@ public type Fiber<A, B>(f: pure fn(A) -> B, b: B) is {
 };
 
 /// Construct a homotopy fiber witness over `b`.
-public fn fiber<A, B>(
+public pure fn fiber<A, B>(
     f: pure fn(A) -> B,
     b: B,
     point: A,
@@ -557,9 +557,11 @@ public fn equiv_from_contr_map<A, B>(f: pure fn(A) -> B, cm: IsContrMap<A, B>(f)
             forward: f,
             inverse: inv,
             section: sec,
-            retraction: move |a: A| @builtin_ap(
+            retraction: move |a: A| ap(
                 fn(fib: Fiber<A, B>(f, f(a))) -> fib.point,
-                contr(f(a), Fiber { point: a, path: refl(f(a)) })
+                fiber(f, f(a), inv(f(a)), sec(f(a))),
+                fiber(f, f(a), a, refl(f(a))),
+                contr(f(a), fiber(f, f(a), a, refl(f(a)))),
             ),
             coherence: move |a: A| contr_fiber_coherence_law(f, &cm, a),
         },

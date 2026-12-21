@@ -901,6 +901,12 @@ impl TypeChecker {
                     continue;
                 }
                 if self.returned_cubical_refl_witness(tail, binding, &result) { continue; }
+                if self.returned_record_field_projection(tail, binding, &ty, &result, site, &mut calls) {
+                    if !calls.is_empty() {
+                        selected_cleanup = true;
+                    }
+                    continue;
+                }
                 if self.parameter_transferred_to_call(body, tail, binding) { continue; }
                 if self.type_contains_affine(&ty)
                     && let Some(call) = self.consuming_parameter_call(tail, binding)
@@ -1073,6 +1079,81 @@ impl TypeChecker {
     /// Cubical proof-witness terms (`refl(x)`, `transport(p, x)`, and logical
     /// `axiom` calls returning `HottPath`/`Path`) construct or transport proof
     /// terms without running a runtime destructor on `binding`.
+    /// A closure body returning a direct field projection `param.field` moves
+    /// that field out into the return value without dropping it; only the
+    /// remaining fields of `param`'s record layout require cleanup (provided
+    /// the record itself declares no `Drop` implementation).
+    fn returned_record_field_projection(
+        &mut self,
+        tail: &Expr,
+        binding: &Text,
+        input_ty: &Type,
+        result: &Type,
+        site: Span,
+        calls: &mut List<CallObligation>,
+    ) -> bool {
+        use super::write_places::unparen;
+        let ExprKind::Field { expr: target, field } = &unparen(tail).kind else {
+            return false;
+        };
+        let ExprKind::Path(path) = &unparen(target).kind else {
+            return false;
+        };
+        if !path.as_ident().is_some_and(|id| &id.name == binding) {
+            return false;
+        }
+        if !self.write_value_has_no_selected_drop(input_ty, site) {
+            return false;
+        }
+        let field_name = &field.name;
+        let instantiated: indexmap::IndexMap<Text, Type> = match input_ty {
+            Type::Record(fields) => fields.clone(),
+            Type::Named { path, args } => {
+                let type_name = self.path_to_string(path);
+                let struct_key = format!("__struct_fields_{type_name}");
+                let Some(Type::Record(raw_fields)) = self
+                    .ctx
+                    .lookup_type(struct_key.as_str())
+                    .or_else(|| self.ctx.lookup_type(type_name.as_str()))
+                    .cloned()
+                else {
+                    return false;
+                };
+                let Ok((fields, _)) = self.instantiate_nominal_record_fields(
+                    type_name.as_str(),
+                    &raw_fields,
+                    Some(args.as_slice()),
+                    site,
+                ) else {
+                    return false;
+                };
+                fields
+            }
+            _ => return false,
+        };
+        let Some(moved_field_ty) = instantiated.get(field_name) else {
+            return false;
+        };
+        let moved_field_ty = self.unifier.apply(moved_field_ty);
+        if !self.returned_input_type_matches(&moved_field_ty, result) {
+            return false;
+        }
+        for (other_name, other_ty) in &instantiated {
+            if other_name == field_name {
+                continue;
+            }
+            let other_ty = self.unifier.apply(other_ty);
+            if self.return_value_has_trivial_cleanup(&other_ty)
+                || self.parameter_has_copy_bound(&other_ty)
+                || self.storage_cleanup(&other_ty, site, Some(calls))
+            {
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
     pub(super) fn returned_cubical_refl_witness(&self, mut expr: &Expr, binding: &Text, result: &Type) -> bool {
         use super::write_places::unparen;
         let top = unparen(expr);
@@ -1117,7 +1198,7 @@ impl TypeChecker {
             }
             _ => {}
         }
-        let is_path_result = matches!(result, Type::PathType { .. })
+        let is_path_result = matches!(result, Type::PathType { .. } | Type::Eq { .. })
             || self.conversion_nominal_head(result).is_some_and(|(name, _)| {
                 matches!(name.as_str(), "Path" | "HottPath")
                     || name.ends_with(".Path")
@@ -1226,7 +1307,7 @@ impl TypeChecker {
                                             |known| !known.is_async(),
                                         );
                                         let ret = self.unifier.apply(return_type);
-                                        let is_path = matches!(ret, Type::PathType { .. })
+                                        let is_path = matches!(ret, Type::PathType { .. } | Type::Eq { .. })
                                             || self.conversion_nominal_head(&ret).is_some_and(
                                                 |(name, _)| {
                                                     matches!(name.as_str(), "Path" | "HottPath")

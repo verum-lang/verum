@@ -1490,7 +1490,11 @@ impl TypeChecker {
             let transfers_reference = invoked_once && matches!(capture.scheme.ty,
                 Type::Reference { mutable: true, .. } | Type::CheckedReference { mutable: true, .. });
             let callable = self.is_callable_value(&capture.scheme.ty);
+            let inherited_eq = self.ctx.env.lookup_eq_term_binding(&capture.name).cloned();
             self.ctx.env.insert(capture.name.clone(), capture.scheme);
+            if let Some(eq_term) = inherited_eq {
+                self.ctx.env.insert_eq_term_binding(capture.name.clone(), eq_term);
+            }
             if let Some(term) = capture.indexed_callable
                 && let Some(binding) = self.ctx.env.flow_binding(&capture.name)
             {

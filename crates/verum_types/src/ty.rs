@@ -185,6 +185,93 @@ pub enum EqTerm {
         /// The base case (proof that motive holds for refl)
         base: Box<EqTerm>,
     },
+    /// Type-level endpoint in universe equalities `HottPath<Type>(A, B)`
+    Type(Box<Type>),
+    /// Positionally bound callable input parameter (De Bruijn depth + slot).
+    Param { depth: usize, slot: usize },
+}
+
+impl EqTerm {
+    /// Visit embedded type-level endpoints mutably in deterministic order.
+    pub(crate) fn for_each_type_mut<'a>(&'a mut self, visit: &mut impl FnMut(&'a mut Type)) {
+        let mut stack: Vec<&'a mut EqTerm> = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                EqTerm::Type(ty) => visit(ty),
+                EqTerm::App { func, args } => {
+                    for arg in args.iter_mut().rev() {
+                        stack.push(arg);
+                    }
+                    stack.push(func);
+                }
+                EqTerm::Lambda { body, .. } | EqTerm::Proj { pair: body, .. } | EqTerm::Refl(body) => {
+                    stack.push(body);
+                }
+                EqTerm::J { proof, motive, base } => {
+                    stack.push(base);
+                    stack.push(motive);
+                    stack.push(proof);
+                }
+                EqTerm::Var(_) | EqTerm::Const(_) | EqTerm::Param { .. } => {}
+            }
+        }
+    }
+
+    /// Map embedded type-level endpoints in deterministic order.
+    pub(crate) fn map_types<'a>(&'a self, map: &mut impl FnMut(&'a Type) -> Type) -> EqTerm {
+        match self {
+            EqTerm::Type(ty) => EqTerm::Type(Box::new(map(ty))),
+            EqTerm::Var(_) | EqTerm::Const(_) | EqTerm::Param { .. } => self.clone(),
+            EqTerm::App { func, args } => EqTerm::App {
+                func: Box::new(func.map_types(map)),
+                args: args.iter().map(|arg| arg.map_types(map)).collect(),
+            },
+            EqTerm::Lambda { param, body } => EqTerm::Lambda {
+                param: param.clone(),
+                body: Box::new(body.map_types(map)),
+            },
+            EqTerm::Proj { pair, component } => EqTerm::Proj {
+                pair: Box::new(pair.map_types(map)),
+                component: *component,
+            },
+            EqTerm::Refl(inner) => EqTerm::Refl(Box::new(inner.map_types(map))),
+            EqTerm::J { proof, motive, base } => EqTerm::J {
+                proof: Box::new(proof.map_types(map)),
+                motive: Box::new(motive.map_types(map)),
+                base: Box::new(base.map_types(map)),
+            },
+        }
+    }
+
+    pub(crate) fn collect_type_variables(
+        &self,
+        vars: &mut Set<TypeVar>,
+        include_bound: bool,
+        remaining_depth: Option<usize>,
+    ) -> Result<(), Text> {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                EqTerm::Type(ty) => ty.collect_type_variables(vars, include_bound, remaining_depth)?,
+                EqTerm::App { func, args } => {
+                    for arg in args.iter().rev() {
+                        stack.push(arg);
+                    }
+                    stack.push(func);
+                }
+                EqTerm::Lambda { body, .. } | EqTerm::Proj { pair: body, .. } | EqTerm::Refl(body) => {
+                    stack.push(body);
+                }
+                EqTerm::J { proof, motive, base } => {
+                    stack.push(base);
+                    stack.push(motive);
+                    stack.push(proof);
+                }
+                EqTerm::Var(_) | EqTerm::Const(_) | EqTerm::Param { .. } => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Projection component for dependent pairs
@@ -2847,10 +2934,10 @@ impl Type {
                 fst_type.collect_type_variables(vars, include_bound, remaining_depth)?;
                 snd_type.collect_type_variables(vars, include_bound, remaining_depth)?;
             }
-            Type::Eq { ty, .. } => {
-                // The two sides are VALUE-level terms (`EqTerm`), same reason
-                // `Refined` skips its predicate; the carried type is not.
+            Type::Eq { ty, lhs, rhs } => {
                 ty.collect_type_variables(vars, include_bound, remaining_depth)?;
+                lhs.collect_type_variables(vars, include_bound, remaining_depth)?;
+                rhs.collect_type_variables(vars, include_bound, remaining_depth)?;
             }
             Type::Inductive {
                 params, indices, ..

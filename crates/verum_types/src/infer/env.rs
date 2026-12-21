@@ -10427,7 +10427,28 @@ impl TypeChecker {
                                 .map(|(owner, end)| (&name.name, *var, owner, end)),
                         _ => None,
                     };
+                    // Compute transparent EqTerm before introducing pattern so
+                    // same-named shadowing resolves against the outer scope.
+                    let let_eq_binding = if let verum_ast::PatternKind::Ident {
+                        name,
+                        mutable: false,
+                        by_ref: false,
+                        subpattern: None,
+                    } = &pattern.kind
+                    {
+                        let term = self.expr_to_eq_term_in_scope(val);
+                        if !crate::expr_to_eqterm::is_opaque_eq_term(&term) {
+                            Some((name.name.clone(), term))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     self.bind_pattern_from_value(pattern, scheme.clone(), val)?;
+                    if let Some((eq_name, eq_term)) = let_eq_binding {
+                        self.ctx.env.insert_eq_term_binding(eq_name, eq_term);
+                    }
                     if let Some((name, var, owner, end)) = transfer
                         && self.borrow_tracker.current_closure_id() == Some(owner)
                         && self.affine_tracker.get_binding_resource_kind(name).is_none()

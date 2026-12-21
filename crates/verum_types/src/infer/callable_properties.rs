@@ -1368,7 +1368,8 @@ impl TypeChecker {
                 if let Some(name) = binding
                     && let Some(tail) = Self::source_forwarding_expression(function)
                     && (self.returned_cubical_refl_witness(tail, name, result)
-                        || Self::moved_into_returned_closure(tail, name))
+                        || Self::moved_into_returned_closure(tail, name)
+                        || self.is_dependent_proof_index_parameter(function, tail, name, result))
                 {
                     continue;
                 }
@@ -1384,6 +1385,51 @@ impl TypeChecker {
             bound = bound.join(&self.callable_body_bound(expression));
         }
         bound
+    }
+
+    /// A pure constructor for a dependent proof record (such as
+    /// `fiber(f, b, point, path) -> Fiber<A, B>(f, b) { Fiber { point, path } }`)
+    /// takes parameters solely as dependent type indices (`value_args`) or
+    /// direct fields of the returned proof-bearing record.
+    fn is_dependent_proof_index_parameter(
+        &self,
+        function: &FunctionDecl,
+        tail: &Expr,
+        param_name: &Text,
+        result: &Type,
+    ) -> bool {
+        use super::write_places::unparen;
+        let ExprKind::Record { fields: init_fields, base: None, .. } = &unparen(tail).kind else {
+            return false;
+        };
+        let Some(ret_ast) = function.return_type.as_ref() else {
+            return false;
+        };
+        let verum_ast::ty::TypeKind::DependentApp { value_args, .. } = &ret_ast.kind else {
+            return false;
+        };
+        let is_index_arg = value_args.iter().any(|arg| {
+            matches!(
+                &unparen(arg).kind,
+                ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == param_name)
+            )
+        });
+        let is_stored_field = init_fields.iter().any(|field| match &field.value {
+            None => &field.name.name == param_name,
+            Some(expr) => matches!(
+                &unparen(expr).kind,
+                ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == param_name)
+            ),
+        });
+        if !is_index_arg && !is_stored_field {
+            return false;
+        }
+        let Some(Type::Record(fields)) = self.expand_generic_to_record(result) else {
+            return false;
+        };
+        fields
+            .values()
+            .any(|ty| ty.contains_type(|t| matches!(t, Type::Eq { .. } | Type::PathType { .. })))
     }
 
     pub(super) fn callable_function_body_bound(

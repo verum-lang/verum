@@ -177,7 +177,12 @@ impl Scope<'_> {
             | Type::Lifetime { .. }
             | Type::Universe { .. }
             | Type::Prop
-            | Type::Interval => {}
+            | Type::Interval
+            | Type::Eq { .. }
+            | Type::PathType { .. }
+            | Type::Partial { .. }
+            | Type::Pi { .. }
+            | Type::Sigma { .. } => {}
             _ => return Err("declared carrier has no supported named-slot traversal".into()),
         }
         Ok(())

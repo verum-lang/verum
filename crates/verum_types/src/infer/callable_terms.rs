@@ -2,7 +2,7 @@
 use super::TypeChecker;
 use crate::{
     Result, Type, TypeError,
-    ty::{NeutralHead, NeutralTerm},
+    ty::{EqTerm, NeutralHead, NeutralTerm},
 };
 use verum_ast::{Expr, Span, TypeKind};
 use verum_common::{List, Map, Text};
@@ -32,7 +32,372 @@ fn visit_terms(
     Ok(())
 }
 
+fn close_eq_term_params(root: &mut EqTerm, fn_depth: usize, names: &Map<Text, usize>) {
+    const MAX_NODES: usize = 2048;
+
+    enum Work<'a> {
+        Visit(&'a mut EqTerm),
+        PopShadow(Text),
+    }
+
+    let mut stack: List<Work<'_>> = List::from_single(Work::Visit(root));
+    let mut shadowed: Map<Text, usize> = Map::new();
+    let mut visited = 0usize;
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Work::PopShadow(param) => {
+                if let Some(count) = shadowed.get_mut(&param) {
+                    if *count <= 1 {
+                        shadowed.remove(&param);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+            Work::Visit(node) => {
+                visited += 1;
+                if visited > MAX_NODES {
+                    continue;
+                }
+                match node {
+                    EqTerm::Var(name) => {
+                        if !shadowed.contains_key(name)
+                            && let Some(&slot) = names.get(name)
+                        {
+                            *node = EqTerm::Param {
+                                depth: fn_depth,
+                                slot,
+                            };
+                        }
+                    }
+                    EqTerm::App { func, args } => {
+                        for arg in args.iter_mut().rev() {
+                            stack.push(Work::Visit(arg));
+                        }
+                        stack.push(Work::Visit(func));
+                    }
+                    EqTerm::Lambda { param, body } => {
+                        *shadowed.entry(param.clone()).or_insert(0) += 1;
+                        stack.push(Work::PopShadow(param.clone()));
+                        stack.push(Work::Visit(body));
+                    }
+                    EqTerm::Proj { pair, .. } | EqTerm::Refl(pair) => {
+                        stack.push(Work::Visit(pair));
+                    }
+                    EqTerm::J {
+                        proof,
+                        motive,
+                        base,
+                    } => {
+                        stack.push(Work::Visit(base));
+                        stack.push(Work::Visit(motive));
+                        stack.push(Work::Visit(proof));
+                    }
+                    EqTerm::Const(_) | EqTerm::Type(_) | EqTerm::Param { .. } => {}
+                }
+            }
+        }
+    }
+}
+
+fn open_eq_term_params(
+    root: &EqTerm,
+    fn_depth: usize,
+    shift_outer: bool,
+    arg_for_slot: &mut impl FnMut(usize) -> Option<EqTerm>,
+) -> EqTerm {
+    const MAX_NODES: usize = 2048;
+
+    enum Step<'a> {
+        Visit(&'a EqTerm),
+        RebuildApp { arg_count: usize },
+        RebuildLambda { param: Text },
+        RebuildProj { component: crate::ty::ProjComponent },
+        RebuildRefl,
+        RebuildJ,
+    }
+
+    let mut stack: List<Step<'_>> = List::from_single(Step::Visit(root));
+    let mut out: List<EqTerm> = List::new();
+    let mut visited = 0usize;
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Visit(node) => {
+                visited += 1;
+                if visited > MAX_NODES {
+                    out.push(node.clone());
+                    continue;
+                }
+                match node {
+                    EqTerm::Param { depth, slot } => {
+                        if *depth == fn_depth {
+                            if let Some(replacement) = arg_for_slot(*slot) {
+                                out.push(replacement);
+                            } else {
+                                out.push(node.clone());
+                            }
+                        } else if shift_outer && *depth > fn_depth {
+                            out.push(EqTerm::Param {
+                                depth: *depth - 1,
+                                slot: *slot,
+                            });
+                        } else {
+                            out.push(node.clone());
+                        }
+                    }
+                    EqTerm::Var(_) | EqTerm::Const(_) | EqTerm::Type(_) => out.push(node.clone()),
+                    EqTerm::App { func, args } => {
+                        stack.push(Step::RebuildApp {
+                            arg_count: args.len(),
+                        });
+                        for arg in args.iter().rev() {
+                            stack.push(Step::Visit(arg));
+                        }
+                        stack.push(Step::Visit(func));
+                    }
+                    EqTerm::Lambda { param, body } => {
+                        stack.push(Step::RebuildLambda {
+                            param: param.clone(),
+                        });
+                        stack.push(Step::Visit(body));
+                    }
+                    EqTerm::Proj { pair, component } => {
+                        stack.push(Step::RebuildProj {
+                            component: *component,
+                        });
+                        stack.push(Step::Visit(pair));
+                    }
+                    EqTerm::Refl(inner) => {
+                        stack.push(Step::RebuildRefl);
+                        stack.push(Step::Visit(inner));
+                    }
+                    EqTerm::J {
+                        proof,
+                        motive,
+                        base,
+                    } => {
+                        stack.push(Step::RebuildJ);
+                        stack.push(Step::Visit(base));
+                        stack.push(Step::Visit(motive));
+                        stack.push(Step::Visit(proof));
+                    }
+                }
+            }
+            Step::RebuildApp { arg_count } => {
+                let mut args = List::with_capacity(arg_count);
+                for _ in 0..arg_count {
+                    args.push(out.pop().unwrap_or_else(|| EqTerm::Var("_".into())));
+                }
+                args.reverse();
+                let func = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(crate::expr_to_eqterm::simplify_eq_app(func, args));
+            }
+            Step::RebuildLambda { param } => {
+                let body = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(EqTerm::Lambda {
+                    param,
+                    body: Box::new(body),
+                });
+            }
+            Step::RebuildProj { component } => {
+                let pair = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(EqTerm::Proj {
+                    pair: Box::new(pair),
+                    component,
+                });
+            }
+            Step::RebuildRefl => {
+                let inner = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(EqTerm::Refl(Box::new(inner)));
+            }
+            Step::RebuildJ => {
+                let base = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                let motive = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                let proof = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(EqTerm::J {
+                    proof: Box::new(proof),
+                    motive: Box::new(motive),
+                    base: Box::new(base),
+                });
+            }
+        }
+    }
+
+    out.pop().unwrap_or_else(|| root.clone())
+}
+
 impl TypeChecker {
+    /// Lower an AST expression to an `EqTerm` and expand any transparent
+    /// immutable lexical `let` bindings currently in scope.
+    pub(in crate::infer) fn expr_to_eq_term_in_scope(&self, expr: &Expr) -> EqTerm {
+        let raw = crate::expr_to_eqterm::expr_to_eq_term(expr);
+        if !self.ctx.env.has_eq_term_bindings() {
+            return raw;
+        }
+        self.expand_eq_term_bindings(&raw)
+    }
+
+    /// Resolve a variable name against transparent lexical `let` bindings, or
+    /// return `EqTerm::Var(name)` if no transparent alias is in scope.
+    pub(in crate::infer) fn resolve_eq_term_var(&self, name: &Text) -> EqTerm {
+        if let Some(bound) = self.ctx.env.lookup_eq_term_binding(name) {
+            bound.clone()
+        } else {
+            EqTerm::Var(name.clone())
+        }
+    }
+
+    /// When projecting `obj.field_name` out of a dependent record whose field
+    /// type mentions earlier sibling fields inside `Type::Eq` endpoints,
+    /// substitute each earlier field `f` with `obj.f`.
+    pub(in crate::infer) fn substitute_record_sibling_fields(
+        &self,
+        obj: &Expr,
+        earlier: &[Text],
+        mut resolved_ty: Type,
+    ) -> Type {
+        if earlier.is_empty() || !resolved_ty.contains_type(|t| matches!(t, Type::Eq { .. })) {
+            return resolved_ty;
+        }
+        let obj_term = self.expr_to_eq_term_in_scope(obj);
+        for prev in earlier {
+            let field_term = EqTerm::App {
+                func: Box::new(EqTerm::Var(Text::from(format!("field:{prev}")))),
+                args: List::from_single(obj_term.clone()),
+            };
+            resolved_ty = self.substitute_term_in_type(&resolved_ty, prev, &field_term);
+        }
+        resolved_ty
+    }
+
+    fn expand_eq_term_bindings(&self, root: &EqTerm) -> EqTerm {
+        const MAX_NODES: usize = 2048;
+
+        enum Step<'a> {
+            Visit(&'a EqTerm),
+            RebuildApp { arg_count: usize },
+            RebuildLambda { param: Text },
+            RebuildProj { component: crate::ty::ProjComponent },
+            RebuildRefl,
+            RebuildJ,
+        }
+
+        let mut stack: List<Step<'_>> = List::from_single(Step::Visit(root));
+        let mut out: List<EqTerm> = List::new();
+        let mut shadowed: Map<Text, usize> = Map::new();
+        let mut visited = 0usize;
+
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Visit(node) => {
+                    visited += 1;
+                    if visited > MAX_NODES {
+                        out.push(node.clone());
+                        continue;
+                    }
+                    match node {
+                        EqTerm::Var(name) => {
+                            if !shadowed.contains_key(name)
+                                && let Some(bound) = self.ctx.env.lookup_eq_term_binding(name)
+                            {
+                                out.push(bound.clone());
+                            } else {
+                                out.push(node.clone());
+                            }
+                        }
+                        EqTerm::Const(_) | EqTerm::Type(_) | EqTerm::Param { .. } => {
+                            out.push(node.clone())
+                        }
+                        EqTerm::App { func, args } => {
+                            stack.push(Step::RebuildApp {
+                                arg_count: args.len(),
+                            });
+                            for arg in args.iter().rev() {
+                                stack.push(Step::Visit(arg));
+                            }
+                            stack.push(Step::Visit(func));
+                        }
+                        EqTerm::Lambda { param, body } => {
+                            *shadowed.entry(param.clone()).or_insert(0) += 1;
+                            stack.push(Step::RebuildLambda {
+                                param: param.clone(),
+                            });
+                            stack.push(Step::Visit(body));
+                        }
+                        EqTerm::Proj { pair, component } => {
+                            stack.push(Step::RebuildProj {
+                                component: *component,
+                            });
+                            stack.push(Step::Visit(pair));
+                        }
+                        EqTerm::Refl(inner) => {
+                            stack.push(Step::RebuildRefl);
+                            stack.push(Step::Visit(inner));
+                        }
+                        EqTerm::J {
+                            proof,
+                            motive,
+                            base,
+                        } => {
+                            stack.push(Step::RebuildJ);
+                            stack.push(Step::Visit(base));
+                            stack.push(Step::Visit(motive));
+                            stack.push(Step::Visit(proof));
+                        }
+                    }
+                }
+                Step::RebuildApp { arg_count } => {
+                    let mut args = List::with_capacity(arg_count);
+                    for _ in 0..arg_count {
+                        args.push(out.pop().unwrap_or_else(|| EqTerm::Var("_".into())));
+                    }
+                    args.reverse();
+                    let func = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                    out.push(crate::expr_to_eqterm::simplify_eq_app(func, args));
+                }
+                Step::RebuildLambda { param } => {
+                    if let Some(count) = shadowed.get_mut(&param) {
+                        if *count <= 1 {
+                            shadowed.remove(&param);
+                        } else {
+                            *count -= 1;
+                        }
+                    }
+                    let body = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                    out.push(EqTerm::Lambda {
+                        param,
+                        body: Box::new(body),
+                    });
+                }
+                Step::RebuildProj { component } => {
+                    let pair = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                    out.push(EqTerm::Proj {
+                        pair: Box::new(pair),
+                        component,
+                    });
+                }
+                Step::RebuildRefl => {
+                    let inner = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                    out.push(EqTerm::Refl(Box::new(inner)));
+                }
+                Step::RebuildJ => {
+                    let base = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                    let motive = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                    let proof = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                    out.push(EqTerm::J {
+                        proof: Box::new(proof),
+                        motive: Box::new(motive),
+                        base: Box::new(base),
+                    });
+                }
+            }
+        }
+
+        out.pop().unwrap_or_else(|| root.clone())
+    }
+
     pub(in crate::infer) fn function_type_telescope(
         &mut self,
         params: &[verum_ast::Type],
@@ -56,6 +421,7 @@ impl TypeChecker {
         let formation = (|| {
             let mut domains = List::with_capacity(params.len());
             let mut bound = verum_common::Set::new();
+            let mut bound_slots = Map::<Text, usize>::new();
             for (slot, param) in params.iter().enumerate() {
                 let kind = named_slot(param);
                 let domain = self.declared_type(kind.map_or(param, |(_, ty)| ty))?;
@@ -67,6 +433,7 @@ impl TypeChecker {
                             span: name.span,
                         });
                     }
+                    bound_slots.insert(name.name.clone(), slot);
                     self.source_type_registration
                         .term_parameters
                         .as_mut()
@@ -87,6 +454,7 @@ impl TypeChecker {
             }
             let mut output = self.declared_type(result)?;
             Self::close_callable_parameters(&mut domains, &mut output, &owner)?;
+            Self::close_callable_eq_parameters(&mut domains, &mut output, &bound_slots);
             Ok((domains, output))
         })();
         self.source_type_registration.term_parameters = previous;
@@ -112,6 +480,60 @@ impl TypeChecker {
             })?;
         }
         Ok(())
+    }
+
+    /// Close named parameter references inside `Type::Eq` endpoints into
+    /// positional `EqTerm::Param { depth, slot }` binders.
+    pub(in crate::infer) fn close_callable_eq_parameters(
+        domains: &mut [Type],
+        output: &mut Type,
+        names: &Map<Text, usize>,
+    ) {
+        if names.is_empty() {
+            return;
+        }
+        for ty in domains.iter_mut().chain(std::iter::once(output)) {
+            let mut pending = List::from_single((ty, 0usize));
+            while let Some((node, depth)) = pending.pop() {
+                if let Type::Eq { lhs, rhs, .. } = node {
+                    close_eq_term_params(lhs, depth, names);
+                    close_eq_term_params(rhs, depth, names);
+                }
+                let depth = depth + usize::from(matches!(node, Type::Function { .. }));
+                node.for_each_child_mut(|child| pending.push((child, depth)));
+            }
+        }
+    }
+
+    /// Open positional `EqTerm::Param` binders in a `Type::Function` using the
+    /// caller's actual argument terms or closure parameter names.
+    pub(in crate::infer) fn open_callable_eq_parameters(
+        callable: &mut Type,
+        shift_outer: bool,
+        mut arg_for_slot: impl FnMut(usize) -> Option<EqTerm>,
+    ) {
+        let Type::Function {
+            params,
+            return_type,
+            ..
+        } = callable
+        else {
+            return;
+        };
+        for ty in params
+            .iter_mut()
+            .chain(std::iter::once(return_type.as_mut()))
+        {
+            let mut pending = List::from_single((ty, 0usize));
+            while let Some((node, depth)) = pending.pop() {
+                if let Type::Eq { lhs, rhs, .. } = node {
+                    **lhs = open_eq_term_params(lhs, depth, shift_outer, &mut arg_for_slot);
+                    **rhs = open_eq_term_params(rhs, depth, shift_outer, &mut arg_for_slot);
+                }
+                let depth = depth + usize::from(matches!(node, Type::Function { .. }));
+                node.for_each_child_mut(|child| pending.push((child, depth)));
+            }
+        }
     }
 
     /// Open the exact callable under fresh rigid inputs when checking a
@@ -165,6 +587,14 @@ impl TypeChecker {
             let actual = self.index_expression(arg)?;
             cache.insert(slot, actual.clone());
             Ok(actual)
-        })
+        })?;
+        if callable.contains_type(|t| matches!(t, Type::Eq { .. })) {
+            let arg_terms: List<EqTerm> = args
+                .iter()
+                .map(|arg| self.expr_to_eq_term_in_scope(arg))
+                .collect();
+            Self::open_callable_eq_parameters(callable, true, |slot| arg_terms.get(slot).cloned());
+        }
+        Ok(())
     }
 }

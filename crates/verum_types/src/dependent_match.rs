@@ -269,6 +269,8 @@ impl Motive {
                 motive: Box::new(self.substitute_term_in_eq_term(motive, var, replacement)),
                 base: Box::new(self.substitute_term_in_eq_term(base, var, replacement)),
             },
+            EqTerm::Type(ty) => EqTerm::Type(Box::new(self.substitute_term_in_type(ty, var, replacement))),
+            EqTerm::Param { .. } => eq_term.clone(),
         }
     }
 
@@ -278,6 +280,11 @@ impl Motive {
         match term {
             EqTerm::Var(name) => Type::Generic {
                 name: name.clone(),
+                args: List::new(),
+            },
+            EqTerm::Type(ty) => (**ty).clone(),
+            EqTerm::Param { depth, slot } => Type::Generic {
+                name: Text::from(format!("#param_{depth}_{slot}")),
                 args: List::new(),
             },
             EqTerm::Const(c) => match c {

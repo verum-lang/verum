@@ -11226,6 +11226,33 @@ impl VbcCodegen {
                 Ok(Some(Some(dst)))
             }
 
+            "@builtin_comp" if args.len() == 4 => {
+                // comp(A, φ, walls, base) — heterogeneous composition
+                let line = self
+                    .compile_expr(&args[0])?
+                    .or_internal("comp line has no value")?;
+                let face = self
+                    .compile_expr(&args[1])?
+                    .or_internal("comp face has no value")?;
+                let walls = self
+                    .compile_expr(&args[2])?
+                    .or_internal("comp walls has no value")?;
+                let base = self
+                    .compile_expr(&args[3])?
+                    .or_internal("comp base has no value")?;
+                let dst = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::CubicalExtended {
+                    sub_op: crate::instruction::CubicalSubOpcode::Hcomp.to_byte(),
+                    dst,
+                    args: vec![face, walls, base],
+                });
+                self.ctx.free_temp(line);
+                self.ctx.free_temp(face);
+                self.ctx.free_temp(walls);
+                self.ctx.free_temp(base);
+                Ok(Some(Some(dst)))
+            }
+
             "@builtin_sym" | "sym" if args.len() == 1 || args.len() == 3 => {
                 // sym(p) = λi. p @ (1-i) — path symmetry
                 // In hott.vr: sym<A>(a, b, p) — we only need the path arg

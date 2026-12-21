@@ -94,6 +94,12 @@ pub fn expr_to_eq_term(expr: &Expr) -> EqTerm {
                         stack.push(Work::Visit(right));
                         stack.push(Work::Visit(left));
                     }
+                    ExprKind::Unary {
+                        op: verum_ast::expr::UnOp::Ref
+                            | verum_ast::expr::UnOp::RefChecked
+                            | verum_ast::expr::UnOp::RefUnsafe,
+                        expr: inner,
+                    } => stack.push(Work::Visit(inner)),
                     ExprKind::Unary { op, expr: inner } => {
                         stack.push(Work::FinishNamedApp {
                             head: Text::from(format!("op:unary:{op:?}")),
@@ -167,7 +173,15 @@ pub fn expr_to_eq_term(expr: &Expr) -> EqTerm {
                             stack.push(Work::Visit(e));
                         }
                     }
-                    ExprKind::Block(_) => values.push(opaque_var(node, "block")),
+                    ExprKind::Block(block) => {
+                        if block.stmts.is_empty()
+                            && let verum_common::Maybe::Some(tail) = &block.expr
+                        {
+                            stack.push(Work::Visit(tail));
+                        } else {
+                            values.push(opaque_var(node, "block"));
+                        }
+                    }
                     _ => values.push(opaque_var(node, "expr")),
                 }
             }
@@ -226,15 +240,79 @@ pub fn expr_to_eq_term(expr: &Expr) -> EqTerm {
     values.pop().unwrap_or_else(|| opaque_var(expr, "empty"))
 }
 
-/// Apply an `EqTerm` function to a single argument, performing single-step
-/// bounded iterative beta-reduction when `func` is an `EqTerm::Lambda`.
+/// Returns true when an `EqTerm` was produced by the opaque fallback for an
+/// unsupported expression shape (`block_...`, `expr_...`, `budget_...`).
+pub fn is_opaque_eq_term(term: &EqTerm) -> bool {
+    matches!(
+        term,
+        EqTerm::Var(name)
+            if name.as_str().starts_with("block_")
+                || name.as_str().starts_with("expr_")
+                || name.as_str().starts_with("budget_")
+                || name.as_str().starts_with("empty_")
+    )
+}
+
+/// Apply an `EqTerm` function to a single argument, performing bounded
+/// iterative beta-reduction and Σ/HoTT projection reduction.
 pub fn beta_apply_eq_term(func: &EqTerm, arg: &EqTerm) -> EqTerm {
-    match func {
-        EqTerm::Lambda { param, body } => subst_eq_term_iterative(body, param, arg),
-        other => EqTerm::App {
-            func: Box::new(other.clone()),
-            args: List::from_iter([arg.clone()]),
-        },
+    simplify_eq_app(func.clone(), List::from_iter([arg.clone()]))
+}
+
+/// Simplify an `EqTerm::App { func, args }` node using bounded beta-reduction,
+/// homotopy-fiber projection ι-reduction, and the HoTT `ap(f, a, a, refl(a))`
+/// beta law.
+pub fn simplify_eq_app(func: EqTerm, args: List<EqTerm>) -> EqTerm {
+    // Single-step beta reduction: (λparam. body)(arg) => body[param := arg]
+    if let EqTerm::Lambda { param, body } = &func
+        && args.len() == 1
+    {
+        return subst_eq_term_iterative(body, param, &args[0]);
+    }
+    // Homotopy-fiber Σ-projection ι-reduction:
+    // `fiber(f, b, point, path).point ≡ point`, `fiber(f, b, point, path).path ≡ path`.
+    if args.len() == 1
+        && let EqTerm::Var(field_op) = &func
+        && let EqTerm::App {
+            func: inner_fn,
+            args: inner_args,
+        } = &args[0]
+        && matches!(inner_fn.as_ref(), EqTerm::Var(name) if name.as_str() == "fiber")
+        && inner_args.len() == 4
+    {
+        match field_op.as_str() {
+            "field:point" => return inner_args[2].clone(),
+            "field:path" => return inner_args[3].clone(),
+            _ => {}
+        }
+    }
+    // HoTT beta-rule: ap(f, a, a, refl(a)) => refl(f(a))
+    if matches!(&func, EqTerm::Var(name) if name.as_str() == "ap")
+        && args.len() == 4
+        && let Some(refl_inner) = match &args[3] {
+            EqTerm::Refl(inner) => Some(inner.as_ref()),
+            EqTerm::App {
+                func: rf,
+                args: rargs,
+            } if matches!(rf.as_ref(), EqTerm::Var(n) if n.as_str() == "refl")
+                && rargs.len() == 1 =>
+            {
+                Some(&rargs[0])
+            }
+            _ => None,
+        }
+        && crate::unify::Unifier::eq_terms_equal(&args[1], &args[2])
+        && crate::unify::Unifier::eq_terms_equal(&args[1], refl_inner)
+    {
+        let applied = beta_apply_eq_term(&args[0], refl_inner);
+        return EqTerm::App {
+            func: Box::new(EqTerm::Var(Text::from("refl"))),
+            args: List::from_single(applied),
+        };
+    }
+    EqTerm::App {
+        func: Box::new(func),
+        args,
     }
 }
 
@@ -271,7 +349,9 @@ fn subst_eq_term_iterative(root: &EqTerm, target: &Text, replacement: &EqTerm) -
                             out.push(node.clone());
                         }
                     }
-                    EqTerm::Const(_) => out.push(node.clone()),
+                    EqTerm::Const(_) | EqTerm::Type(_) | EqTerm::Param { .. } => {
+                        out.push(node.clone())
+                    }
                     EqTerm::App { func, args } => {
                         stack.push(Step::RebuildApp {
                             arg_count: args.len(),
@@ -321,10 +401,7 @@ fn subst_eq_term_iterative(root: &EqTerm, target: &Text, replacement: &EqTerm) -
                 }
                 args.reverse();
                 let func = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
-                out.push(EqTerm::App {
-                    func: Box::new(func),
-                    args,
-                });
+                out.push(simplify_eq_app(func, args));
             }
             Step::RebuildLambda { param } => {
                 let body = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));

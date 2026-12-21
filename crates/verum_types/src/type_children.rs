@@ -57,7 +57,12 @@ impl Type {
             | Type::Quantified { inner, .. } => visit(inner),
             Type::Refined { base, .. } | Type::CapabilityRestricted { base, .. } => visit(base),
             Type::Exists { body, .. } | Type::Forall { body, .. } => visit(body),
-            Type::Meta { ty, .. } | Type::Eq { ty, .. } => visit(ty),
+            Type::Meta { ty, .. } => visit(ty),
+            Type::Eq { ty, lhs, rhs } => {
+                visit(ty);
+                lhs.for_each_type_mut(&mut visit);
+                rhs.for_each_type_mut(&mut visit);
+            }
             Type::Future { output } => visit(output),
             Type::Generator {
                 yield_ty,
@@ -268,8 +273,8 @@ impl Type {
             },
             Type::Eq { ty, lhs, rhs } => Type::Eq {
                 ty: Box::new(map(ty)),
-                lhs: lhs.clone(), // EqTerms are value-level, not type-level
-                rhs: rhs.clone(),
+                lhs: Box::new(lhs.map_types(&mut map)),
+                rhs: Box::new(rhs.map_types(&mut map)),
             },
             Type::PathType { space, left, right } => Type::PathType {
                 space: Box::new(map(space)),

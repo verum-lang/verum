@@ -141,8 +141,7 @@ public fn comp<A: fn(I) -> Type>(
     walls: fn(I) -> A(i1),
     base: A(i0),
 ) -> A(i1) {
-    // comp = transport ∘ hcomp
-    transport(ap(a_line, i0, i1, refl(i1)), hcomp(phi, walls, base))
+    @builtin_comp(a_line, phi, walls, base)
 }
 
 /// Glue types: the key ingredient for computational univalence.

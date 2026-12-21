@@ -14989,6 +14989,30 @@ impl TypeChecker {
                     args: substituted_args,
                 }
             }
+            Type::Eq { ty: carrier, lhs, rhs } => Type::Eq {
+                ty: Box::new(self.substitute_type_params_impl(carrier, param_subst, d)),
+                lhs: Box::new(lhs.map_types(&mut |t| self.substitute_type_params_impl(t, param_subst, d))),
+                rhs: Box::new(rhs.map_types(&mut |t| self.substitute_type_params_impl(t, param_subst, d))),
+            },
+            Type::PathType { space, left, right } => Type::PathType {
+                space: Box::new(self.substitute_type_params_impl(space, param_subst, d)),
+                left: left.clone(),
+                right: right.clone(),
+            },
+            Type::Partial { element_type, face } => Type::Partial {
+                element_type: Box::new(self.substitute_type_params_impl(element_type, param_subst, d)),
+                face: face.clone(),
+            },
+            Type::Pi { param_name, param_type, return_type } => Type::Pi {
+                param_name: param_name.clone(),
+                param_type: Box::new(self.substitute_type_params_impl(param_type, param_subst, d)),
+                return_type: Box::new(self.substitute_type_params_impl(return_type, param_subst, d)),
+            },
+            Type::Sigma { fst_name, fst_type, snd_type } => Type::Sigma {
+                fst_name: fst_name.clone(),
+                fst_type: Box::new(self.substitute_type_params_impl(fst_type, param_subst, d)),
+                snd_type: Box::new(self.substitute_type_params_impl(snd_type, param_subst, d)),
+            },
             _ => ty.clone(),
         }
     }
