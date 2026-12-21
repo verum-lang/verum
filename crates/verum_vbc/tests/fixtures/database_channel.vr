@@ -1,11 +1,68 @@
 mount core.async.waker.{RawWaker, RawWakerVTable, Waker, Context, noop_drop};
 
 static mut WAKE_COUNT: Int = 0;
+static mut UNLOCKED_WAKES: Int = 0;
+static mut UNLOCKED_WAKER_DROPS: Int = 0;
+static mut LOCKED_OBSERVATIONS: Int = 0;
+static mut PAYLOAD_DROPS_UNLOCKED: Int = 0;
+static mut PAYLOAD_DROPS_LOCKED: Int = 0;
+
 fn counted_wake(data: &unsafe Byte) { unsafe { WAKE_COUNT += 1; } }
 fn counted_clone(data: &unsafe Byte) -> RawWaker {
     RawWaker.new(data, RawWakerVTable.new(counted_clone, counted_wake, counted_wake, noop_drop))
 }
 fn counted_waker() -> Waker { unsafe { Waker.from_raw(counted_clone(0 as &unsafe Byte)) } }
+
+fn probe_lock_free(data: &unsafe Byte) -> Bool {
+    if data as Int == 0 { return false; }
+    let lock = data as &FutexLock;
+    if lock.try_lock() {
+        lock.unlock();
+        true
+    } else {
+        false
+    }
+}
+
+fn lock_check_wake(data: &unsafe Byte) {
+    if probe_lock_free(data) {
+        unsafe { UNLOCKED_WAKES += 1; }
+    } else {
+        unsafe { LOCKED_OBSERVATIONS += 1; }
+    }
+}
+
+fn lock_check_drop(data: &unsafe Byte) {
+    if probe_lock_free(data) {
+        unsafe { UNLOCKED_WAKER_DROPS += 1; }
+    } else {
+        unsafe { LOCKED_OBSERVATIONS += 1; }
+    }
+}
+
+fn lock_check_clone(data: &unsafe Byte) -> RawWaker {
+    RawWaker.new(data, RawWakerVTable.new(lock_check_clone, lock_check_wake, lock_check_wake, lock_check_drop))
+}
+
+fn lock_check_waker(lock: &FutexLock) -> Waker {
+    unsafe { Waker.from_raw(lock_check_clone(lock as &unsafe Byte)) }
+}
+
+fn lock_addr(lock: &FutexLock) -> &unsafe Byte {
+    lock as &unsafe Byte
+}
+
+type affine DropPayload is { lock_ptr: &unsafe Byte };
+
+implement Drop for DropPayload {
+    fn drop(&mut self) {
+        if probe_lock_free(self.lock_ptr) {
+            unsafe { PAYLOAD_DROPS_UNLOCKED += 1; }
+        } else {
+            unsafe { PAYLOAD_DROPS_LOCKED += 1; }
+        }
+    }
+}
 
 async fn one_reply() -> Result<Int, RecvError> {
     let (sender, receiver) = oneshot<Int>();
@@ -25,12 +82,87 @@ async fn probe_oneshot() -> Int {
     if unsafe { WAKE_COUNT } != 1 { return -3; }
     if !(rx.poll(&mut cx) is Poll.Ready(Result.Err(_))) { return -4; }
 
+    // Consume-once: first poll gets Ready(Ok(73)), second poll gets Ready(Err(RecvError)).
     let (tx, mut rx) = oneshot<Int>();
     if !rx.poll(&mut cx).is_pending() { return -5; }
     if !(tx.send(73) is Result.Ok(())) { return -6; }
     if unsafe { WAKE_COUNT } != 2 { return -7; }
     if !(rx.poll(&mut cx) is Poll.Ready(Result.Ok(73))) { return -8; }
+    if !(rx.poll(&mut cx) is Poll.Ready(Result.Err(_))) { return -11; }
+
+    // Receiver drop before send returns Err(value) to sender.
     let (tx, mut rx) = oneshot<Int>();
     drop(rx);
-    match tx.send(71) { Result.Err(71) => 73, _ => -9 }
+    if !(tx.send(71) is Result.Err(71)) { return -9; }
+
+    // Negative control: verify probe_lock_free actually reports false when the lock IS held.
+    let (tx_neg, _rx_neg) = oneshot<Int>();
+    let neg_lock_ptr = lock_addr(&tx_neg.inner.get().futex);
+    {
+        let _held = tx_neg.inner.get().lock_recover();
+        if probe_lock_free(neg_lock_ptr) { return -12; }
+    }
+    if !probe_lock_free(neg_lock_ptr) { return -13; }
+    drop(tx_neg);
+
+    // Out-of-lock wake and waker destruction across poll replacement, send, early Ready, and drop.
+    unsafe {
+        UNLOCKED_WAKES = 0;
+        UNLOCKED_WAKER_DROPS = 0;
+        LOCKED_OBSERVATIONS = 0;
+        PAYLOAD_DROPS_UNLOCKED = 0;
+        PAYLOAD_DROPS_LOCKED = 0;
+    }
+
+    // 1. Poll replacement + send wake + early Ready waker drop, all outside lock.
+    let (tx1, mut rx1) = oneshot<Int>();
+    let keep1 = tx1.inner.clone();
+    let w1 = lock_check_waker(&keep1.get().futex);
+    let mut cx1 = Context.from_waker(&w1);
+    if !rx1.poll(&mut cx1).is_pending() { return -20; }
+    if !rx1.poll(&mut cx1).is_pending() { return -21; }
+    if !(tx1.send(73) is Result.Ok(())) { return -22; }
+    if !(rx1.poll(&mut cx1) is Poll.Ready(Result.Ok(73))) { return -23; }
+    drop(rx1);
+    drop(w1);
+    if unsafe { UNLOCKED_WAKES } != 1 { return -24; }
+    if unsafe { LOCKED_OBSERVATIONS } != 0 { return -25; }
+    if unsafe { UNLOCKED_WAKER_DROPS } < 3 { return -26; }
+
+    // 2. Unsent sender drop wakes and drops waiter outside lock.
+    let (tx2, mut rx2) = oneshot<Int>();
+    let keep2 = tx2.inner.clone();
+    let w2 = lock_check_waker(&keep2.get().futex);
+    let mut cx2 = Context.from_waker(&w2);
+    if !rx2.poll(&mut cx2).is_pending() { return -30; }
+    drop(tx2);
+    if !(rx2.poll(&mut cx2) is Poll.Ready(Result.Err(_))) { return -31; }
+    drop(rx2);
+    drop(w2);
+    if unsafe { UNLOCKED_WAKES } != 2 { return -32; }
+    if unsafe { LOCKED_OBSERVATIONS } != 0 { return -33; }
+
+    // 3. Dropping OneshotReceiver extracts and drops both pending waiter AND unconsumed sent
+    //    payload immediately outside the lock, even while another Shared handle keeps inner alive.
+    let (tx3, mut rx3) = oneshot<DropPayload>();
+    let keep3 = tx3.inner.clone();
+    let w3 = lock_check_waker(&keep3.get().futex);
+    let mut cx3 = Context.from_waker(&w3);
+    if !rx3.poll(&mut cx3).is_pending() { return -40; }
+    drop(rx3);
+    drop(w3);
+    drop(tx3);
+    if unsafe { LOCKED_OBSERVATIONS } != 0 { return -41; }
+
+    let (tx4, rx4) = oneshot<DropPayload>();
+    let keep4 = tx4.inner.clone();
+    let lock_ptr4 = lock_addr(&keep4.get().futex);
+    if !(tx4.send(DropPayload { lock_ptr: lock_ptr4 }) is Result.Ok(())) { return -42; }
+    if unsafe { PAYLOAD_DROPS_UNLOCKED } != 0 { return -43; }
+    drop(rx4);
+    // Unconsumed payload MUST be dropped upon rx4 drop (before keep4 drops) and outside lock!
+    if unsafe { PAYLOAD_DROPS_UNLOCKED } != 1 || unsafe { PAYLOAD_DROPS_LOCKED } != 0 { return -44; }
+    drop(keep4);
+
+    73
 }

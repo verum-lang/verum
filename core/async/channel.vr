@@ -1231,7 +1231,15 @@ implement<T> Drop for OneshotSender<T> {
 }
 
 implement<T> Drop for OneshotReceiver<T> {
-    fn drop(&mut self) { let _ = close_oneshot(self.inner.get()); }
+    fn drop(&mut self) {
+        let (waiter, discarded): (Maybe<Waker>, Maybe<T>) = {
+            let mut state: MutexGuard<OneshotInner<T>> = self.inner.get().lock_recover();
+            state.closed = true;
+            (state.waiter.take(), state.value.take())
+        };
+        drop(waiter);
+        drop(discarded);
+    }
 }
 
 implement<T> Future for OneshotReceiver<T> {
