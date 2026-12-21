@@ -3792,11 +3792,16 @@ impl VbcCodegen {
             let op_method_name = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
                 | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
                 .then(|| op.standard_protocol_member().map(|(_, method)| method)).flatten();
+            let declared_owner_id = left_declaration
+                .as_ref()
+                .and_then(|ty| self.expand_declared_alias(ty.clone()))
+                .and_then(|ty| crate::receiver_methods::pointee(&ty).base_type_id());
             if let Some(method) = op_method_name
-                && let Some(type_name) = self.extract_expr_type_name(left).or_else(|| {
-                    let id = left_declaration.as_ref()?.base_type_id()?;
-                    self.type_declaration_identity(self.type_by_id(id)?).map(|name| name.to_string())
-                })
+                && let Some(type_name) = declared_owner_id
+                    .and_then(|id| self.type_by_id(id))
+                    .and_then(|descriptor| self.type_declaration_identity(descriptor))
+                    .map(|name| name.into_string())
+                    .or_else(|| self.extract_expr_type_name(left))
             {
                 // Function keys are generic-stripped ("Complex.add", never
                 // "Complex<Float>.add") — normalise exactly like the
@@ -3804,7 +3809,9 @@ impl VbcCodegen {
                 // (`let z: Complex<Float> = …`) skips its operator impl
                 // and falls through to raw pointer arithmetic.
                 let base_ty = VbcCodegen::strip_generic_args(&type_name);
-                let qualified = self.registered_receiver_method(&type_name, method)
+                let qualified = declared_owner_id
+                    .and_then(|id| self.registered_owner_receiver_method(id, method))
+                    .or_else(|| self.registered_receiver_method(&type_name, method))
                     .unwrap_or_else(|| format!("{base_ty}.{method}"));
                 // SIBLING-IMPL selection by the RIGHT operand's type
                 // (T0756).
@@ -3827,8 +3834,14 @@ impl VbcCodegen {
                 // (`mod.rs:16760`): plain key, then `#impl2`, `#impl3`, …
                 // until a lookup misses. No siblings → the loop exits on
                 // the second probe and nothing changes.
-                let rhs_ty = self
-                    .extract_expr_type_name(right)
+                let rhs_ty = right_declaration
+                    .as_ref()
+                    .and_then(|ty| self.expand_declared_alias(ty.clone()))
+                    .and_then(|ty| crate::receiver_methods::pointee(&ty).base_type_id())
+                    .and_then(|id| self.type_by_id(id))
+                    .and_then(|descriptor| self.type_declaration_identity(descriptor))
+                    .map(|name| name.into_string())
+                    .or_else(|| self.extract_expr_type_name(right))
                     .map(|t| VbcCodegen::strip_generic_args(&t).to_string());
                 let declared_key = if let Some((protocol, member)) = op.standard_protocol_member()
                     && let Some(receiver) = left_declaration.as_ref()
@@ -3899,7 +3912,16 @@ impl VbcCodegen {
                             self.ctx.emit(Instruction::SetCallWitness { type_args });
                         }
                     }
-                    let method_id = self.intern_string(&qualified);
+                    let selector = self
+                        .declared_callable_name(callable.id)
+                        .filter(|name| {
+                            self.ctx
+                                .lookup_function(name)
+                                .is_some_and(|found| found.id == callable.id)
+                        })
+                        .map(verum_common::Text::into_string)
+                        .unwrap_or_else(|| qualified.clone());
+                    let method_id = self.intern_string(&selector);
                     self.ctx.emit(Instruction::CallM {
                         dst: dest,
                         receiver,
@@ -3944,8 +3966,23 @@ impl VbcCodegen {
                     // Function keys are generic-stripped ("Maybe.cmp",
                     // never "Maybe<Int>.cmp").
                     let base_ty = VbcCodegen::strip_generic_args(&type_name);
-                    let qualified_cmp = format!("{}.cmp", base_ty);
-                    if self.ctx.lookup_function(&qualified_cmp).is_some() {
+                    let family_cmp = declared_owner_id
+                        .and_then(|id| self.registered_owner_receiver_method(id, "cmp"))
+                        .or_else(|| self.registered_receiver_method(&type_name, "cmp"))
+                        .unwrap_or_else(|| format!("{base_ty}.cmp"));
+                    let declared_cmp = if let Some(receiver) = left_declaration.as_ref() {
+                        self.declared_operator_linkage(
+                            &family_cmp,
+                            receiver,
+                            right_declaration.as_ref(),
+                            "Ord",
+                            "cmp",
+                        )?
+                    } else {
+                        None
+                    };
+                    let qualified_cmp = declared_cmp.unwrap_or(family_cmp);
+                    if let Some(callable) = self.ctx.lookup_function(&qualified_cmp).cloned() {
                         let (needle, negate) = match op {
                             BinOp::Lt => ("Less", false),
                             BinOp::Le => ("Greater", true),
@@ -3956,13 +3993,39 @@ impl VbcCodegen {
                             .ctx
                             .find_variant_by_type_and_name("Ordering", needle)
                         {
+                            if !callable.type_param_ids.is_empty() {
+                                let operands = [left_declaration.clone(), right_declaration.clone()];
+                                let inferred = self.infer_call_instantiation_with_declarations(
+                                    callable.id.0,
+                                    Some(left),
+                                    std::slice::from_ref(right),
+                                    Some(&operands),
+                                    &[],
+                                );
+                                if let Some(type_args) = self.apply_explicit_generic_args(
+                                    Some(&callable),
+                                    &verum_common::List::new(),
+                                    inferred,
+                                )? {
+                                    self.ctx.emit(Instruction::SetCallWitness { type_args });
+                                }
+                            }
                             let arg_ref = self.ctx.alloc_temp();
                             self.ctx.emit(Instruction::Ref {
                                 dst: arg_ref,
                                 src: right_reg,
                             });
                             let ord_res = self.ctx.alloc_temp();
-                            let method_id = self.intern_string(&qualified_cmp);
+                            let selector = self
+                                .declared_callable_name(callable.id)
+                                .filter(|name| {
+                                    self.ctx
+                                        .lookup_function(name)
+                                        .is_some_and(|found| found.id == callable.id)
+                                })
+                                .map(verum_common::Text::into_string)
+                                .unwrap_or_else(|| qualified_cmp.clone());
+                            let method_id = self.intern_string(&selector);
                             self.ctx.emit(Instruction::CallM {
                                 dst: ord_res,
                                 receiver: left_reg,
@@ -13063,13 +13126,32 @@ impl VbcCodegen {
         if self.ctx.lookup_qualified_function(&qualified).is_some() {
             return Some(qualified);
         }
-        let (_, leaf) = base.rsplit_once('.')?;
-        if self.type_name_to_id.get(base).zip(self.type_name_to_id.get(leaf))
-            .is_some_and(|(qualified_id, short_id)| qualified_id == short_id)
+        let (owner_module, leaf) = base.rsplit_once('.')?;
+        if let Some((&qualified_id, &short_id)) = self
+            .type_name_to_id
+            .get(base)
+            .zip(self.type_name_to_id.get(leaf))
+            && qualified_id == short_id
         {
             let short = format!("{leaf}.{method}");
-            if self.ctx.lookup_qualified_function(&short).is_some() {
-                return Some(short);
+            if let Some(found) = self.ctx.lookup_qualified_function(&short) {
+                let receiver_matches = self
+                    .ctx
+                    .semantic_fn_params
+                    .get(&found.id)
+                    .and_then(|params| params.first())
+                    .and_then(Option::as_ref)
+                    .and_then(|self_ty| crate::receiver_methods::pointee(self_ty).base_type_id())
+                    .is_none_or(|receiver_id| receiver_id == qualified_id);
+                let canonical_matches =
+                    self.declared_callable_name(found.id).is_none_or(|canonical| {
+                        canonical
+                            .strip_prefix(owner_module)
+                            .is_some_and(|rest| rest.starts_with("."))
+                    });
+                if receiver_matches && canonical_matches {
+                    return Some(short);
+                }
             }
         }
         None
@@ -32713,6 +32795,30 @@ impl VbcCodegen {
     /// The interpreter uses this to dispatch to the custom Eq implementation.
     /// Returns 0 if no custom Eq dispatch is needed (fall back to structural comparison).
     fn resolve_eq_protocol_id(&mut self, left: &Expr, right: &Expr) -> u32 {
+        let declared_owner = |expr: &Expr| {
+            self.declared_expression_result(expr, None, 0, 0)
+                .and_then(|ty| self.expand_declared_alias(ty))
+                .and_then(|ty| crate::receiver_methods::pointee(&ty).base_type_id())
+        };
+        if let Some(owner_id) = declared_owner(left).or_else(|| declared_owner(right)) {
+            if let Some(eq_name) = self.registered_owner_receiver_method(owner_id, "eq")
+                && let Some(callable) = self.ctx.lookup_function(&eq_name)
+            {
+                let canonical = self
+                    .declared_callable_name(callable.id)
+                    .filter(|name| {
+                        self.ctx
+                            .lookup_function(name)
+                            .is_some_and(|found| found.id == callable.id)
+                    })
+                    .map(verum_common::Text::into_string)
+                    .unwrap_or(eq_name);
+                if let Some(owner_name) = canonical.strip_suffix(".eq") {
+                    return self.ctx.intern_string_raw(owner_name) + 1;
+                }
+            }
+            return 0;
+        }
         // Try left operand first, then right
         let type_name = self
             .infer_expr_type_name(left)

@@ -167,7 +167,7 @@ impl VbcCodegen {
         }
         // A borrow of an enum constructor must retain the same declared payload
         // and generic witnesses as the top-level expression, even without a register.
-        if matches!(&expr.kind, ExprKind::Field { .. } | ExprKind::MethodCall { .. })
+        if matches!(&expr.kind, ExprKind::Field { .. } | ExprKind::MethodCall { .. } | ExprKind::Call { .. })
             && let Some(owner) = self.constructor_declaration(expr, None, None, depth + 1) {
             return Some(owner);
         }

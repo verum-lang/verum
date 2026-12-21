@@ -142,6 +142,7 @@ impl VbcCodegen {
     pub(super) fn declared_operator_linkage(
         &self, family: &str, receiver: &TypeRef, operand: Option<&TypeRef>, protocol: &str, member: &str,
     ) -> CodegenResult<Option<String>> {
+        let receiver = crate::receiver_methods::pointee(receiver);
         if let Some(methods) = self.impl_method_registrations.get(family).filter(|rows| rows.len() > 1) {
             let Some(owner) = receiver.base_type_id().and_then(|id| self.type_by_id(id)) else { return Ok(None) };
             let Some(protocol_id) = self.nominal_type_id(protocol) else { return Ok(None) };
