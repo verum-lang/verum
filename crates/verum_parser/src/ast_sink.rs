@@ -117,6 +117,7 @@ impl AstSink {
                 | SyntaxKind::FFI_BLOCK
                 | SyntaxKind::THEOREM_DEF
                 | SyntaxKind::AXIOM_DEF
+                | SyntaxKind::COROLLARY_DEF
                 | SyntaxKind::LEMMA_DEF => {
                     if let Some(item) = self.convert_item(&child) {
                         items.push(item);
@@ -136,8 +137,14 @@ impl AstSink {
 
     /// Convert a declaration node to an Item.
     fn convert_item(&mut self, node: &SyntaxNode) -> Option<Item> {
-        if node.kind() == SyntaxKind::PROTOCOL_DEF
-            || (node.kind() == SyntaxKind::TYPE_DEF
+        if matches!(
+            node.kind(),
+            SyntaxKind::PROTOCOL_DEF
+                | SyntaxKind::THEOREM_DEF
+                | SyntaxKind::LEMMA_DEF
+                | SyntaxKind::COROLLARY_DEF
+                | SyntaxKind::AXIOM_DEF
+        ) || (node.kind() == SyntaxKind::TYPE_DEF
                 && self.has_token(node, SyntaxKind::PROTOCOL_KW))
         {
             let range = self.node_with_leading_outer_attributes_range(node);

@@ -23,7 +23,7 @@
 //! re-parsing support. The bridge converts between concrete syntax tree (CST) and abstract
 //! syntax tree (AST) representations while preserving all source information.
 
-use verum_ast::{FileId, Module, Span};
+use verum_ast::{FileId, FunctionParamKind, Item, ItemKind, Module, PatternKind, Span, TypeKind};
 use verum_common::List;
 use verum_lexer::lossless::{LosslessLexer, RichToken, TriviaKind as LexerTriviaKind};
 use verum_lexer::{Lexer, Token, TokenKind};
@@ -533,14 +533,38 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        // Attribute events are already committed, even when the next item is
+        // missing or unfamiliar. Never replay '@' during top-level recovery.
+        // Read the whole prefix iteratively, including while editing.
+        let mut pos = start_pos;
+        while tokens.get(pos).is_some_and(|t| matches!(t.token.kind, TokenKind::At)) {
+            pos = self.parse_attribute_events(source, tokens, pos, builder);
+        }
+        let (end, parsed) = self.parse_declaration_events(source, tokens, pos, builder);
+        (end, parsed || pos != start_pos)
+    }
+
+    fn parse_declaration_events(
+        &self,
+        source: &str,
+        tokens: &[&RichToken],
+        start_pos: usize,
+        builder: &mut EventBuilder,
+    ) -> (usize, bool) {
         if start_pos >= tokens.len() {
             return (start_pos, false);
         }
 
-        if let Some(kind) = self.protocol_decl_syntax_kind(tokens, start_pos) {
-            return self.canonical_item_events(tokens, start_pos, builder, kind, |parser| {
-                parser.parse_item()
-            });
+        let head = self.skip_visibility(tokens, start_pos, false);
+        let canonical = match tokens.get(head).map(|t| &t.token.kind) {
+            Some(TokenKind::Theorem) => Some(SyntaxKind::THEOREM_DEF),
+            Some(TokenKind::Lemma) => Some(SyntaxKind::LEMMA_DEF),
+            Some(TokenKind::Corollary) => Some(SyntaxKind::COROLLARY_DEF),
+            Some(TokenKind::Axiom) => Some(SyntaxKind::AXIOM_DEF),
+            _ => self.protocol_decl_syntax_kind(tokens, start_pos),
+        };
+        if let Some(kind) = canonical {
+            return self.canonical_item_events(tokens, start_pos, builder, kind);
         }
 
         let token = &tokens[start_pos];
@@ -588,12 +612,6 @@ impl EventBasedParser {
             TokenKind::Let => {
                 let (new_pos, parsed) =
                     self.parse_let_stmt_events(source, tokens, start_pos, builder);
-                (new_pos, parsed)
-            }
-            // Attribute
-            TokenKind::At => {
-                let (new_pos, parsed) =
-                    self.parse_attribute_and_item(source, tokens, start_pos, builder);
                 (new_pos, parsed)
             }
             // Skip other tokens for now
@@ -821,12 +839,6 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
-        if let Some(kind) = self.protocol_decl_syntax_kind(tokens, start_pos) {
-            return self.canonical_item_events(tokens, start_pos, builder, kind, |parser| {
-                parser.parse_item()
-            });
-        }
-
         let next_pos = self.skip_visibility(tokens, start_pos, false);
         if next_pos == start_pos || next_pos >= tokens.len() {
             return (start_pos, false);
@@ -856,12 +868,6 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
-        if let Some(kind) = self.protocol_decl_syntax_kind(tokens, start_pos) {
-            return self.canonical_item_events(tokens, start_pos, builder, kind, |parser| {
-                parser.parse_item()
-            });
-        }
-
         // Look ahead to see if this is a function definition
         let mut look_ahead = self.skip_visibility(tokens, start_pos, false);
         while look_ahead < tokens.len() {
@@ -883,40 +889,16 @@ impl EventBasedParser {
         (start_pos, false)
     }
 
-    /// Parse an attribute followed by an item.
-    fn parse_attribute_and_item(
+    /// Parse an attribute (@name or @name(...)).
+    fn parse_attribute_events(
         &self,
         source: &str,
         tokens: &[&RichToken],
         start_pos: usize,
         builder: &mut EventBuilder,
-    ) -> (usize, bool) {
+    ) -> usize {
         let mut pos = start_pos;
-
-        // Parse attribute
-        let (new_pos, parsed) = self.parse_attribute_events(source, tokens, pos, builder);
-        if !parsed {
-            return (start_pos, false);
-        }
-        pos = new_pos;
-
-        // Parse the following item
-        self.parse_item_events(source, tokens, pos, builder)
-    }
-
-    /// Parse an attribute (@name or @name(...)).
-    fn parse_attribute_events(
-        &self,
-        _source: &str,
-        tokens: &[&RichToken],
-        start_pos: usize,
-        builder: &mut EventBuilder,
-    ) -> (usize, bool) {
-        let mut pos = start_pos;
-
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::At) {
-            return (start_pos, false);
-        }
+        debug_assert!(matches!(tokens[pos].token.kind, TokenKind::At));
 
         let attr_marker = builder.start();
 
@@ -924,8 +906,10 @@ impl EventBasedParser {
         builder.token(SyntaxKind::AT);
         pos += 1;
 
-        // Expect identifier (attribute name)
-        if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Ident(_)) {
+        // Attribute names also admit keywords, e.g. @requires(...).
+        if tokens.get(pos).is_some_and(|t| {
+            matches!(t.token.kind, TokenKind::Ident(_)) || t.token.is_keyword()
+        }) {
             builder.token(SyntaxKind::IDENT);
             pos += 1;
         }
@@ -938,6 +922,20 @@ impl EventBasedParser {
             // Parse until closing paren
             let mut depth = 1;
             while pos < tokens.len() && depth > 0 {
+                let token = &tokens[pos].token;
+                // An unfinished argument list must not consume a subsequent
+                // declaration. A keyword alone can be an attribute argument.
+                let starts_item = token_kind_to_syntax_kind(&token.kind).can_start_item()
+                    && tokens.get(pos + 1).is_some_and(|next| {
+                        matches!(next.token.kind, TokenKind::Ident(_))
+                            || token_kind_to_syntax_kind(&next.token.kind).can_start_item()
+                    })
+                    && source[tokens[pos - 1].token.span.end as usize..token.span.start as usize]
+                        .contains('\n');
+                if starts_item || matches!(token.kind, TokenKind::Eof) {
+                    builder.error("expected ')' to close attribute");
+                    break;
+                }
                 match &tokens[pos].token.kind {
                     TokenKind::LParen => depth += 1,
                     TokenKind::RParen => depth -= 1,
@@ -950,7 +948,7 @@ impl EventBasedParser {
         }
 
         attr_marker.complete(builder, SyntaxKind::ATTRIBUTE);
-        (pos, true)
+        pos
     }
 
     /// Parse a function definition using events.
@@ -2241,20 +2239,111 @@ impl EventBasedParser {
         kind: SyntaxKind,
         parse: impl FnOnce(&mut RecursiveParser<'_>) -> Result<T, ParseError>,
     ) -> (usize, bool) {
-        self.canonical_events_inner(tokens, start_pos, builder, kind, false, parse)
+        self.canonical_events_inner(tokens, start_pos, builder, kind, parse, |_, _, _| 0)
     }
 
     /// Canonical item bridge preserving leading `VISIBILITY` wrapper CST nodes
     /// so IDE navigation/highlighting sees the declared item name directly.
-    fn canonical_item_events<T>(
+    fn canonical_item_events(
         &self,
         tokens: &[&RichToken],
         start_pos: usize,
         builder: &mut EventBuilder,
         kind: SyntaxKind,
-        parse: impl FnOnce(&mut RecursiveParser<'_>) -> Result<T, ParseError>,
     ) -> (usize, bool) {
-        self.canonical_events_inner(tokens, start_pos, builder, kind, true, parse)
+        self.canonical_events_inner(
+            tokens, start_pos, builder, kind,
+            |parser| parser.parse_item(),
+            |item, declaration, builder| {
+                let (vis, _) = self.parse_visibility_events(declaration, 0, builder, false);
+                vis + Self::proof_header_events(item, &declaration[vis..], builder)
+            },
+        )
+    }
+
+    /// The compiler has already located each binder, including any nested
+    /// comma-separated arguments in dependent types. Use those byte ranges to
+    /// expose the same parameter structure as a function without re-parsing
+    /// the proposition or guessing where a proof ends.
+    fn proof_header_events(item: &Item, tokens: &[&RichToken], builder: &mut EventBuilder) -> usize {
+        let (generics, params) = match &item.kind {
+            ItemKind::Theorem(d) | ItemKind::Lemma(d) | ItemKind::Corollary(d) =>
+                (&d.generics, &d.params),
+            ItemKind::Axiom(d) => (&d.generics, &d.params),
+            _ => return 0,
+        };
+        // Even when a contextual keyword is used as a name it is an IDENT
+        // at this point in a successfully parsed declaration.
+        builder.token(token_kind_to_syntax_kind(&tokens[0].token.kind));
+        builder.token(SyntaxKind::IDENT);
+        let mut pos = 2;
+        let emit_to = |pos: &mut usize, end: u32, builder: &mut EventBuilder| {
+            while *pos < tokens.len() && tokens[*pos].token.span.start < end {
+                builder.token(token_kind_to_syntax_kind(&tokens[*pos].token.kind));
+                *pos += 1;
+            }
+        };
+        if let Some(last) = generics.last() {
+            let list = builder.start();
+            emit_to(&mut pos, last.span.end, builder);
+            if tokens.get(pos).is_some_and(|t| matches!(t.token.kind, TokenKind::Gt)) {
+                builder.token(SyntaxKind::R_ANGLE);
+                pos += 1;
+            }
+            list.complete(builder, SyntaxKind::GENERIC_PARAMS);
+        }
+        if !tokens.get(pos).is_some_and(|t| matches!(t.token.kind, TokenKind::LParen)) {
+            return pos;
+        }
+        let list = builder.start();
+        builder.token(SyntaxKind::L_PAREN);
+        pos += 1;
+        for param in params {
+            emit_to(&mut pos, param.span.start, builder);
+            let marker = builder.start();
+            let kind = if let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind {
+                if matches!(pattern.kind, PatternKind::Ident { .. }) {
+                    emit_to(&mut pos, pattern.span.start, builder);
+                    let ident = builder.start();
+                    emit_to(&mut pos, pattern.span.end, builder);
+                    ident.complete(builder, SyntaxKind::IDENT_PAT);
+                }
+                emit_to(&mut pos, ty.span.start, builder);
+                let ty_kind = match &ty.kind {
+                    TypeKind::Path(_) => Some(SyntaxKind::PATH_TYPE),
+                    TypeKind::Function { .. } | TypeKind::Rank2Function { .. } =>
+                        Some(SyntaxKind::FUNCTION_TYPE),
+                    TypeKind::Generic { .. } => Some(SyntaxKind::GENERIC_TYPE),
+                    TypeKind::Reference { .. }
+                    | TypeKind::CheckedReference { .. }
+                    | TypeKind::UnsafeReference { .. } => Some(SyntaxKind::REFERENCE_TYPE),
+                    _ if ty.kind.primitive_name().is_some() && tokens.get(pos)
+                        .is_some_and(|t| matches!(t.token.kind, TokenKind::Ident(_))) =>
+                        Some(SyntaxKind::PATH_TYPE),
+                    _ => None,
+                };
+                if let Some(kind) = ty_kind {
+                    let type_marker = builder.start();
+                    emit_to(&mut pos, ty.span.end, builder);
+                    type_marker.complete(builder, kind);
+                }
+                SyntaxKind::PARAM
+            } else {
+                SyntaxKind::SELF_PARAM
+            };
+            emit_to(&mut pos, param.span.end, builder);
+            marker.complete(builder, kind);
+        }
+        if tokens.get(pos).is_some_and(|t| matches!(t.token.kind, TokenKind::Comma)) {
+            builder.token(SyntaxKind::COMMA);
+            pos += 1;
+        }
+        if tokens.get(pos).is_some_and(|t| matches!(t.token.kind, TokenKind::RParen)) {
+            builder.token(SyntaxKind::R_PAREN);
+            pos += 1;
+        }
+        list.complete(builder, SyntaxKind::PARAM_LIST);
+        pos
     }
 
     fn canonical_events_inner<T>(
@@ -2263,8 +2352,8 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
         kind: SyntaxKind,
-        wrap_visibility: bool,
         parse: impl FnOnce(&mut RecursiveParser<'_>) -> Result<T, ParseError>,
+        emit_header: impl FnOnce(&T, &[&RichToken], &mut EventBuilder) -> usize,
     ) -> (usize, bool) {
         let input = &self.tokens.as_slice()[start_pos..];
         if input.is_empty() || input[0].kind == TokenKind::Eof {
@@ -2278,25 +2367,17 @@ impl EventBasedParser {
             consumed -= 1;
         }
         let mut all_errors = parser.errors;
-        if let Err(error) = result {
-            all_errors.push(error);
-        }
         let marker = builder.start();
-        if all_errors.is_empty() {
-            let mut offset = 0usize;
-            if wrap_visibility {
-                let vis_end = self.skip_visibility(tokens, start_pos, false);
-                if vis_end > start_pos && vis_end - start_pos <= consumed {
-                    let (new_pos, _) =
-                        self.parse_visibility_events(tokens, start_pos, builder, false);
-                    offset = new_pos - start_pos;
-                }
-            }
+        if let Ok(parsed) = &result && all_errors.is_empty() {
+            let offset = emit_header(parsed, &tokens[start_pos..start_pos + consumed], builder);
             for token in &input[offset..consumed] {
                 builder.token(token_kind_to_syntax_kind(&token.kind));
             }
             marker.complete(builder, kind);
         } else {
+            if let Err(error) = result {
+                all_errors.push(error);
+            }
             all_errors.sort_by_key(|err| err.span.start);
             let mut err_idx = 0usize;
             for token in &input[..consumed] {
