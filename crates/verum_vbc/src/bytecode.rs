@@ -999,14 +999,22 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
         }
 
         Instruction::RandomU64 { dst } => {
-            output.push(Opcode::TensorExtended.to_byte());
-            output.push(TensorExtSubOpcode::RandomU64.to_byte());
+            encode_escaped_tensor_header(
+                TensorExtSubOpcode::RandomU64,
+                crate::encoding::reg_size(*dst),
+                output,
+            );
             encode_reg(*dst, output);
         }
 
         Instruction::RandomFloat { dst, low, high } => {
-            output.push(Opcode::TensorExtended.to_byte());
-            output.push(TensorExtSubOpcode::RandomFloat.to_byte());
+            encode_escaped_tensor_header(
+                TensorExtSubOpcode::RandomFloat,
+                crate::encoding::reg_size(*dst)
+                    + crate::encoding::reg_size(*low)
+                    + crate::encoding::reg_size(*high),
+                output,
+            );
             encode_reg(*dst, output);
             encode_reg(*low, output);
             encode_reg(*high, output);
@@ -3295,14 +3303,27 @@ fn encode_escaped_tensor_header(
     output.push(sub_op.to_byte());
 }
 
-/// Recover typed permission IR from both historical bare operands and the
-/// canonical escaped carrier. The caller owns the operand boundary.
-fn decode_permission_instruction(
+/// Recover typed escaped tensor-extended instructions (`Permission*`,
+/// `RandomU64`, `RandomFloat`) from both historical bare operands and the
+/// canonical `0xFF`-escaped carrier. The caller owns the operand boundary.
+fn decode_escaped_tensor_ext_instruction(
     sub_op: u8,
     data: &[u8],
     offset: &mut usize,
 ) -> Option<VbcResult<Instruction>> {
     match TensorExtSubOpcode::from_byte(sub_op) {
+        Some(TensorExtSubOpcode::RandomU64) => Some((|| {
+            Ok(Instruction::RandomU64 {
+                dst: decode_reg(data, offset)?,
+            })
+        })()),
+        Some(TensorExtSubOpcode::RandomFloat) => Some((|| {
+            Ok(Instruction::RandomFloat {
+                dst: decode_reg(data, offset)?,
+                low: decode_reg(data, offset)?,
+                high: decode_reg(data, offset)?,
+            })
+        })()),
         Some(TensorExtSubOpcode::PermissionCheckWire) => Some((|| {
             Ok(Instruction::PermissionCheckWire {
                 dst: decode_reg(data, offset)?,
@@ -4636,14 +4657,17 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     && let Some(&extended) = operands.first()
                 {
                     let mut operand_offset = 1;
-                    if let Some(decoded) =
-                        decode_permission_instruction(extended, &operands, &mut operand_offset)
-                    {
+                    if let Some(decoded) = decode_escaped_tensor_ext_instruction(
+                        extended,
+                        &operands,
+                        &mut operand_offset,
+                    ) {
                         let decoded = decoded?;
                         if operand_offset != operands.len() {
                             return Err(VbcError::InvalidInstructionEncoding {
                                 offset: *offset,
-                                reason: "permission instruction has trailing operands".into(),
+                                reason: "escaped tensor-extended instruction has trailing operands"
+                                    .into(),
                             });
                         }
                         return Ok(decoded);
@@ -5343,16 +5367,6 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                             let src = decode_reg(data, offset)?;
                             Ok(Instruction::TensorContiguousView { dst, src })
                         }
-                        Some(TensorExtSubOpcode::RandomU64) => {
-                            let dst = decode_reg(data, offset)?;
-                            Ok(Instruction::RandomU64 { dst })
-                        }
-                        Some(TensorExtSubOpcode::RandomFloat) => {
-                            let dst = decode_reg(data, offset)?;
-                            let low = decode_reg(data, offset)?;
-                            let high = decode_reg(data, offset)?;
-                            Ok(Instruction::RandomFloat { dst, low, high })
-                        }
                         Some(TensorExtSubOpcode::GlobalAllocator) => {
                             let dst = decode_reg(data, offset)?;
                             Ok(Instruction::GlobalAllocator { dst })
@@ -5378,12 +5392,15 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                             Err(VbcError::InvalidOpcode(sub_opcode_byte))
                         }
                         // Read historical bare encodings, then canonicalize on re-encode.
-                        Some(TensorExtSubOpcode::PermissionCheckWire)
+                        Some(TensorExtSubOpcode::RandomU64)
+                        | Some(TensorExtSubOpcode::RandomFloat)
+                        | Some(TensorExtSubOpcode::PermissionCheckWire)
                         | Some(TensorExtSubOpcode::PermissionAssert)
                         | Some(TensorExtSubOpcode::PermissionStatsRead)
-                        | Some(TensorExtSubOpcode::PermissionStatsClear) =>
-                            decode_permission_instruction(sub_opcode_byte, data, offset)
-                                .expect("permission opcode selected above"),
+                        | Some(TensorExtSubOpcode::PermissionStatsClear) => {
+                            decode_escaped_tensor_ext_instruction(sub_opcode_byte, data, offset)
+                                .expect("escaped tensor-extended opcode selected above")
+                        }
                         None => Err(VbcError::InvalidOpcode(sub_opcode_byte)),
                     }
                 }

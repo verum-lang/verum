@@ -1524,24 +1524,9 @@ pub fn dispatch_uniform(
     }
 }
 
-/// Generate a random float in [0, 1).
+/// Generate a random float in [0, 1) using the platform CSPRNG.
 pub fn dispatch_random_float_01() -> f64 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-
-    // Simple random generation using hash-based entropy
-    let state = RandomState::new();
-    let mut hasher = state.build_hasher();
-    hasher.write_u64(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0),
-    );
-    let random_bits = hasher.finish();
-
-    // Convert to [0, 1) range
-    (random_bits as f64) / (u64::MAX as f64)
+    crate::entropy::secure_random_unit_f64()
 }
 
 // =============================================================================

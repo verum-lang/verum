@@ -41,6 +41,16 @@ pub fn secure_random_u64() -> u64 {
     u64::from_ne_bytes(buf)
 }
 
+/// Uniform IEEE 754 `f64` in `[0.0, 1.0)` from the platform CSPRNG, or abort.
+///
+/// Uses the top 53 bits of a cryptographic 64-bit word (`(bits >> 11) * 2^-53`)
+/// so every representable dyadic value in `[0.0, 1.0)` is equally likely and
+/// `1.0` is never produced by rounding.
+#[inline]
+pub fn secure_random_unit_f64() -> f64 {
+    (secure_random_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+}
+
 /// Fill `buf` from the platform CSPRNG, or abort.
 ///
 /// Blocks if the kernel pool is not yet initialised — which is

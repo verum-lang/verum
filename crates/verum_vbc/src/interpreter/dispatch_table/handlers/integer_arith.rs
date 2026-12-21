@@ -410,6 +410,24 @@ pub(in super::super) fn handle_modi(
     Ok(DispatchResult::Continue)
 }
 
+#[inline]
+fn extract_u64_operand(value: Value, operation: &'static str) -> InterpreterResult<u64> {
+    value.try_as_u64_bits().ok_or(InterpreterError::TypeMismatch {
+        expected: "Int/UInt64",
+        got: "non-integer",
+        operation,
+    })
+}
+
+#[inline]
+fn extract_u128_operand(value: Value, operation: &'static str) -> InterpreterResult<u128> {
+    value.try_as_u128_bits().ok_or(InterpreterError::TypeMismatch {
+        expected: "Int/UInt128",
+        got: "non-integer",
+        operation,
+    })
+}
+
 /// Unsigned integer division: `dst = (a as u64) / (b as u64)`.
 ///
 /// Reinterprets the i64 register payloads as `u64` for the division,
@@ -433,23 +451,26 @@ pub(in super::super) fn handle_udivi(
         state.set_reg(dst, Value::from_i64(result));
         return Ok(DispatchResult::Continue);
     }
-    // 128-bit arm (T0272): unsigned full-width division for UInt128 operands.
+    // 128-bit arm (T0272/T1960): full-width unsigned division with checked
+    // zero-extension of mixed narrow 64-bit operands and explicit rejection
+    // of non-integer inputs.
     let va = resolve_arith_value(state, raw_a)?;
     let vb = resolve_arith_value(state, raw_b)?;
     if is_i128_op(va, vb) {
-        let divisor = vb.as_i128_raw();
+        let dividend = extract_u128_operand(va, "UDivI")?;
+        let divisor = extract_u128_operand(vb, "UDivI")?;
         if divisor == 0 {
             return Err(InterpreterError::DivisionByZero);
         }
-        let result = va.as_i128_raw().wrapping_div(divisor);
+        let result = dividend.wrapping_div(divisor);
         state.set_reg(dst, Value::from_i128_raw_signed(result, false));
         return Ok(DispatchResult::Continue);
     }
-    let divisor = vb.as_integer_compatible() as u64;
+    let dividend = extract_u64_operand(va, "UDivI")?;
+    let divisor = extract_u64_operand(vb, "UDivI")?;
     if divisor == 0 {
         return Err(InterpreterError::DivisionByZero);
     }
-    let dividend = va.as_integer_compatible() as u64;
     let result = dividend.wrapping_div(divisor) as i64;
     state.set_reg(dst, Value::from_i64(result));
     Ok(DispatchResult::Continue)
@@ -472,23 +493,26 @@ pub(in super::super) fn handle_umodi(
         state.set_reg(dst, Value::from_i64(result));
         return Ok(DispatchResult::Continue);
     }
-    // 128-bit arm (T0272): unsigned full-width remainder for UInt128 operands.
+    // 128-bit arm (T0272/T1960): full-width unsigned remainder with checked
+    // zero-extension of mixed narrow 64-bit operands and explicit rejection
+    // of non-integer inputs.
     let va = resolve_arith_value(state, raw_a)?;
     let vb = resolve_arith_value(state, raw_b)?;
     if is_i128_op(va, vb) {
-        let divisor = vb.as_i128_raw();
+        let dividend = extract_u128_operand(va, "UModI")?;
+        let divisor = extract_u128_operand(vb, "UModI")?;
         if divisor == 0 {
             return Err(InterpreterError::DivisionByZero);
         }
-        let result = va.as_i128_raw().wrapping_rem(divisor);
+        let result = dividend.wrapping_rem(divisor);
         state.set_reg(dst, Value::from_i128_raw_signed(result, false));
         return Ok(DispatchResult::Continue);
     }
-    let divisor = vb.as_integer_compatible() as u64;
+    let dividend = extract_u64_operand(va, "UModI")?;
+    let divisor = extract_u64_operand(vb, "UModI")?;
     if divisor == 0 {
         return Err(InterpreterError::DivisionByZero);
     }
-    let dividend = va.as_integer_compatible() as u64;
     let result = dividend.wrapping_rem(divisor) as i64;
     state.set_reg(dst, Value::from_i64(result));
     Ok(DispatchResult::Continue)

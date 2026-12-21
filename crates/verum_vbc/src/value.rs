@@ -1637,6 +1637,20 @@ impl Value {
         BOXED_INTS.lock().ok()?.get(index).map(|&value| value as u64)
     }
 
+    /// Exact UInt128 register bits for full-width unsigned arithmetic.
+    /// Narrow integers (inline or boxed 64-bit) zero-extend from their exact
+    /// 64-bit unsigned bit pattern; boxed 128-bit values return their stored
+    /// 128-bit bits. Rejects non-integers and absent table entries instead of
+    /// sign-extending or inventing zero.
+    #[inline]
+    pub(crate) fn try_as_u128_bits(self) -> Option<u128> {
+        if self.is_boxed_i128() {
+            let index = (self.0 & BOXED_INT_INDEX_MASK) as usize;
+            return BOXED_I128S.lock().ok()?.get(index).map(|&(raw, _)| raw);
+        }
+        self.try_as_u64_bits().map(u128::from)
+    }
+
     /// Tries to extract as i64.
     #[inline]
     pub fn try_as_i64(&self) -> Option<i64> {

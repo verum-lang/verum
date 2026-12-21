@@ -2388,6 +2388,51 @@ fn as_i128<'ctx>(
     }
 }
 
+/// Coerce a register value to a native unsigned 128-bit integer (T1960).
+///
+/// Narrow integers ZERO-extend so a 64-bit `UInt64` operand with bit 63 set
+/// keeps its unsigned magnitude when combined with a 128-bit operand in
+/// `BinaryIntOp::UDiv` / `BinaryIntOp::UMod`.
+fn as_u128<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    val: BasicValueEnum<'ctx>,
+    name: &str,
+) -> Result<verum_llvm::values::IntValue<'ctx>> {
+    let i128_type = ctx.types().i128_type();
+    match val {
+        BasicValueEnum::IntValue(i) => {
+            let bw = i.get_type().get_bit_width();
+            if bw == 128 {
+                Ok(i)
+            } else {
+                ctx.builder()
+                    .build_int_z_extend(i, i128_type, name)
+                    .or_llvm_err()
+            }
+        }
+        BasicValueEnum::FloatValue(f) => {
+            let bits = ctx
+                .builder()
+                .build_bit_cast(f, ctx.types().i64_type(), name)
+                .map(|v| v.into_int_value())
+                .or_llvm_err()?;
+            ctx.builder()
+                .build_int_z_extend(bits, i128_type, name)
+                .or_llvm_err()
+        }
+        BasicValueEnum::PointerValue(p) => {
+            let bits = ctx
+                .builder()
+                .build_ptr_to_int(p, ctx.types().i64_type(), name)
+                .or_llvm_err()?;
+            ctx.builder()
+                .build_int_z_extend(bits, i128_type, name)
+                .or_llvm_err()
+        }
+        _ => Ok(i128_type.const_zero()),
+    }
+}
+
 /// True iff this value is a native 128-bit integer (the T0272 wide carrier).
 fn value_is_i128(val: &BasicValueEnum<'_>) -> bool {
     matches!(val, BasicValueEnum::IntValue(v) if v.get_type().get_bit_width() == 128)
@@ -3124,7 +3169,11 @@ fn lower_instruction_impl<'ctx>(
             // pre-scan guarantees dst has a wide slot whenever this fires.
             let wide = value_is_i128(&va) || value_is_i128(&vb);
             let (lhs, rhs) = if wide {
-                (as_i128(ctx, va, "lhs_w")?, as_i128(ctx, vb, "rhs_w")?)
+                if matches!(op, BinaryIntOp::UDiv | BinaryIntOp::UMod) {
+                    (as_u128(ctx, va, "lhs_uw")?, as_u128(ctx, vb, "rhs_uw")?)
+                } else {
+                    (as_i128(ctx, va, "lhs_w")?, as_i128(ctx, vb, "rhs_w")?)
+                }
             } else {
                 (as_i64(ctx, va, "lhs")?, as_i64(ctx, vb, "rhs")?)
             };
@@ -9767,6 +9816,7 @@ fn lower_instruction_impl<'ctx>(
                 .build_float_add(lo_f, scaled, "randf")
                 .or_llvm_err()?;
             ctx.set_register(dst.0, result.into());
+            ctx.mark_float_register(dst.0);
             Ok(())
         }
 

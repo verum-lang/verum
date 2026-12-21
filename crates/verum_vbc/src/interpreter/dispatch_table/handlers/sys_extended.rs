@@ -597,11 +597,7 @@ fn sys_extended_body(
         Some(SysSubOpcode::RandomFloat) => {
             // Format: dst:reg
             let dst = read_reg(state)?;
-            let random_u64 = crate::entropy::secure_random_u64();
-            // IEEE 754 conversion: (bits >> 11) * (1.0 / 2^53) — the
-            // 53 bits a double represents exactly, so every
-            // representable value in [0, 1) is equally likely.
-            let float_value = (random_u64 >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+            let float_value = crate::entropy::secure_random_unit_f64();
             state.set_reg(dst, Value::from_f64(float_value));
             Ok(DispatchResult::Continue)
         }

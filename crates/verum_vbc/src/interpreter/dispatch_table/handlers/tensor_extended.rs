@@ -46,27 +46,36 @@ fn checked_kernel_handle_ptr<T>(
 pub(in super::super) fn handle_tensor_extended(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    // Historical bare permission instructions have no length prefix. Reading
-    // their scope/register as a length can authorize a different resource.
+    // Historical bare permission and typed-RNG instructions have no length
+    // prefix. Reading their scope/destination register as a byte count can
+    // misparse operands or jump into the middle of the following instruction.
     // They remain decodable for migration, but execution requires the existing
-    // escaped carrier emitted by the canonical encoder.
+    // 0xFF-escaped carrier emitted by the canonical encoder.
     let sub_op = state
         .operand_bytecode()
         .and_then(|bytes| bytes.get(state.pc() as usize))
         .and_then(|byte| TensorExtSubOpcode::from_byte(*byte));
-    if matches!(
-        sub_op,
-        Some(
+    if let Some(sub_op) = sub_op {
+        match sub_op {
             TensorExtSubOpcode::PermissionCheckWire
-                | TensorExtSubOpcode::PermissionAssert
-                | TensorExtSubOpcode::PermissionStatsRead
-                | TensorExtSubOpcode::PermissionStatsClear
-        )
-    ) {
-        return Err(InterpreterError::InvalidBytecode {
-            pc: state.pc() as usize,
-            message: "unescaped permission instruction must be re-encoded before execution".into(),
-        });
+            | TensorExtSubOpcode::PermissionAssert
+            | TensorExtSubOpcode::PermissionStatsRead
+            | TensorExtSubOpcode::PermissionStatsClear => {
+                return Err(InterpreterError::InvalidBytecode {
+                    pc: state.pc() as usize,
+                    message: "unescaped permission instruction must be re-encoded before execution"
+                        .into(),
+                });
+            }
+            TensorExtSubOpcode::RandomU64 | TensorExtSubOpcode::RandomFloat => {
+                return Err(InterpreterError::InvalidBytecode {
+                    pc: state.pc() as usize,
+                    message: "unescaped random instruction must be re-encoded before execution"
+                        .into(),
+                });
+            }
+            _ => {}
+        }
     }
     dispatch_enveloped(state, tensor_extended_body)
 }
@@ -4390,41 +4399,43 @@ fn tensor_extended_body(
                 }
 
                 Some(TensorExtSubOpcode::RandomU64) => {
-                    // Random u64: dst
+                    // Random u64: dst — backed by the single checked OS CSPRNG authority.
                     let dst = read_reg(state)?;
-                    // Use a simple xorshift64 PRNG
-                    use std::time::SystemTime;
-                    let seed = SystemTime::now()
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(42);
-                    // xorshift64
-                    let mut x = seed;
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    state.set_reg(dst, Value::from_i64(x as i64));
+                    let random_value = crate::entropy::secure_random_u64();
+                    state.set_reg(dst, Value::from_i64(random_value as i64));
                     Ok(DispatchResult::Continue)
                 }
 
                 Some(TensorExtSubOpcode::RandomFloat) => {
-                    // Random float: dst, low, high
+                    // Random float in [low, high): dst, low, high.
                     let dst = read_reg(state)?;
                     let low_reg = read_reg(state)?;
                     let high_reg = read_reg(state)?;
-                    let low = state.get_reg(low_reg).as_f64();
-                    let high = state.get_reg(high_reg).as_f64();
-                    // Simple PRNG for random float in [low, high)
-                    use std::time::SystemTime;
-                    let seed = SystemTime::now()
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(42);
-                    let mut x = seed;
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    let normalized = (x as f64) / (u64::MAX as f64); // [0, 1)
+                    let low_val = state.get_reg(low_reg);
+                    let high_val = state.get_reg(high_reg);
+                    let low = if let Some(f) = low_val.try_as_f64() {
+                        f
+                    } else if let Some(i) = low_val.try_as_i64() {
+                        i as f64
+                    } else {
+                        return Err(InterpreterError::TypeMismatch {
+                            expected: "Float/Int",
+                            got: "non-numeric",
+                            operation: "RandomFloat",
+                        });
+                    };
+                    let high = if let Some(f) = high_val.try_as_f64() {
+                        f
+                    } else if let Some(i) = high_val.try_as_i64() {
+                        i as f64
+                    } else {
+                        return Err(InterpreterError::TypeMismatch {
+                            expected: "Float/Int",
+                            got: "non-numeric",
+                            operation: "RandomFloat",
+                        });
+                    };
+                    let normalized = crate::entropy::secure_random_unit_f64();
                     let result = low + normalized * (high - low);
                     state.set_reg(dst, Value::from_f64(result));
                     Ok(DispatchResult::Continue)
