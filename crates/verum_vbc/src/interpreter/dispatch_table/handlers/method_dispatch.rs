@@ -1064,28 +1064,81 @@ fn execute_method_call(
                     Some((fid, func.register_count, func.bytecode_length > 0))
                 }
             });
-        if let Some((func_id, reg_count, has_body)) = resolved
-            && has_body
-        {
-            let return_pc = state.pc();
-            let caller_base = state.reg_base();
-            let witnesses = take_witness(&state.module, func_id)?;
-            let new_base = state
-                .call_stack
-                .push_frame(func_id, reg_count, return_pc, dst)?;
-            state.registers.push_frame(reg_count);
-            if let Some(w) = witnesses {
-                state.call_stack.set_generic_witnesses(w);
+        if let Some((func_id, reg_count, has_body)) = resolved {
+            if has_body {
+                let return_pc = state.pc();
+                let caller_base = state.reg_base();
+                let witnesses = take_witness(&state.module, func_id)?;
+                let new_base = state
+                    .call_stack
+                    .push_frame(func_id, reg_count, return_pc, dst)?;
+                state.registers.push_frame(reg_count);
+                if let Some(w) = witnesses {
+                    state.call_stack.set_generic_witnesses(w);
+                }
+                for i in 0..args.count {
+                    let arg_value = state
+                        .registers
+                        .get(caller_base, Reg(args.start.0 + i as u16));
+                    state.registers.set(new_base, Reg(i as u16), arg_value);
+                }
+                state.set_pc(0);
+                state.record_call();
+                return Ok(DispatchResult::Continue);
             }
-            for i in 0..args.count {
-                let arg_value = state
-                    .registers
-                    .get(caller_base, Reg(args.start.0 + i as u16));
-                state.registers.set(new_base, Reg(i as u16), arg_value);
+            // T1328: a static call on a nominal user/stdlib type whose descriptor
+            // exists with `bytecode_length == 0` must NOT silently fall through
+            // and misdispatch on argument 0 (e.g. reporting a slice-receiver error
+            // for `Oid.from(arcs.as_slice())`). Leave builtin & runtime-intercepted
+            // types on their existing intercept paths.
+            let type_name = state
+                .module
+                .get_type(type_id)
+                .and_then(|td| state.module.strings.get(td.name))
+                .unwrap_or("<unknown>");
+            let base_type = type_name.rsplit('.').next().unwrap_or(type_name);
+            let is_builtin_or_intercepted = matches!(
+                type_id,
+                TypeId::HEAP
+                    | TypeId::SHARED
+                    | TypeId::LIST
+                    | TypeId::BYTE_LIST
+                    | TypeId::MAP
+                    | TypeId::SET
+                    | TypeId::DEQUE
+                    | TypeId::TEXT
+                    | TypeId::CHANNEL
+            ) || matches!(
+                base_type,
+                "Heap"
+                    | "Shared"
+                    | "List"
+                    | "Map"
+                    | "Set"
+                    | "Deque"
+                    | "Text"
+                    | "Channel"
+                    | "TcpStream"
+                    | "TcpListener"
+                    | "UdpSocket"
+                    | "File"
+                    | "Path"
+                    | "PathBuf"
+                    | "Command"
+                    | "Process"
+                    | "Mutex"
+                    | "RwLock"
+                    | "Condvar"
+                    | "Runtime"
+            );
+            if !is_builtin_or_intercepted {
+                return Err(InterpreterError::Panic {
+                    message: format!(
+                        "static method `{type_name}.{bare_method_name}` resolved to a bodyless stub descriptor (func_id={})",
+                        func_id.0
+                    ),
+                });
             }
-            state.set_pc(0);
-            state.record_call();
-            return Ok(DispatchResult::Continue);
         }
     }
 

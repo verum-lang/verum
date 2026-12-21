@@ -48,7 +48,7 @@ module core.security.x509.ext.name_constraints;
 
 mount core.collections.list.{List};
 mount core.encoding.der.{DerReader, DerError, DerErrorKind, Tag, TagClass};
-mount core.security.x509.ext.subject_alt_name.{GeneralName, parse_general_name};
+mount core.security.x509.ext.subject_alt_name.{GeneralName, parse_general_name_in_context};
 
 public type GeneralSubtree is {
     base: GeneralName,
@@ -105,6 +105,36 @@ implement NameConstraints {
         // restrict DNS names — RFC 5280 §4.2.1.10 last paragraph.
         !has_dns_permitted
     }
+
+    /// Test whether an IP address (4 bytes IPv4 or 16 bytes IPv6) is acceptable
+    /// under these constraints (RFC 5280 §4.2.1.10).
+    public fn permits_ip(&self, addr: &[Byte]) -> Bool {
+        let mut i: Int = 0;
+        while i < self.excluded.len() {
+            match &self.excluded[i].base {
+                GeneralName.IpAddress(sub) => {
+                    if ip_within_subnet(addr, sub.as_slice()) { return false; }
+                },
+                _ => {},
+            }
+            i = i + 1;
+        }
+
+        let mut has_ip_permitted = false;
+        let mut j: Int = 0;
+        while j < self.permitted.len() {
+            match &self.permitted[j].base {
+                GeneralName.IpAddress(sub) => {
+                    has_ip_permitted = true;
+                    if ip_within_subnet(addr, sub.as_slice()) { return true; }
+                },
+                _ => {},
+            }
+            j = j + 1;
+        }
+
+        !has_ip_permitted
+    }
 }
 
 public fn parse(value: &[Byte]) -> Result<NameConstraints, DerError> {
@@ -146,7 +176,7 @@ public fn parse(value: &[Byte]) -> Result<NameConstraints, DerError> {
 
 fn parse_subtree(r: &mut DerReader) -> Result<GeneralSubtree, DerError> {
     let mut s = r.read_sequence()?;
-    let base = parse_general_name(&mut s)?;
+    let base = parse_general_name_in_context(&mut s, true)?;
 
     // RFC 5280 §4.2.1.10: minimum MUST be 0 (absent or [0] IMPLICIT 0),
     // maximum MUST NOT be present.
@@ -206,6 +236,25 @@ fn parse_subtree(r: &mut DerReader) -> Result<GeneralSubtree, DerError> {
 //
 
 // =============================================================================
+
+fn ip_within_subnet(addr: &[Byte], addr_and_mask: &[Byte]) -> Bool {
+    if addr_and_mask.len() != 8 && addr_and_mask.len() != 32 {
+        return false;
+    }
+    let half = addr_and_mask.len() / 2;
+    if addr.len() != half {
+        return false;
+    }
+    let mut i: Int = 0;
+    while i < half {
+        let mask = addr_and_mask[half + i];
+        if (addr[i] & mask) != (addr_and_mask[i] & mask) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
 
 fn dns_within_subtree(host: &Text, subtree: &Text) -> Bool {
     // Allocation-free: compare byte slices directly, fold ASCII case

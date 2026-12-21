@@ -14,6 +14,22 @@ fn dns_subtrees_preserve_permitted_and_excluded_label_boundaries() {
 }
 
 @test
+fn ip_subtrees_require_addr_plus_mask_and_enforce_subnets() {
+    // RFC 5280 §4.2.1.10: iPAddress [7] in NameConstraints MUST carry addr+mask
+    // (8 bytes for IPv4, 32 bytes for IPv6).
+    // Permitted: 10.0.0.0/8 (0a000000 ff000000); Excluded: 10.1.0.0/16 (0a010000 ffff0000).
+    let encoded = hex_decode(&"301ca00c300a87080a000000ff000000a10c300a87080a010000ffff0000").unwrap();
+    let constraints = parse(encoded.as_slice()).unwrap();
+    assert(constraints.permits_ip(&[10_u8, 2_u8, 3_u8, 4_u8]));
+    assert(!constraints.permits_ip(&[10_u8, 1_u8, 2_u8, 3_u8]));
+    assert(!constraints.permits_ip(&[192_u8, 168_u8, 0_u8, 1_u8]));
+
+    // Bare 4-byte IPv4 (valid in SAN, invalid in NameConstraints) must be rejected.
+    let bare_v4 = hex_decode(&"300aa008300687040a000001").unwrap();
+    assert(parse(bare_v4.as_slice()).is_err());
+}
+
+@test
 fn invalid_constraint_fields_are_rejected() {
     for invalid in [
         "3000", "3002a000", "3002a200", "30058003300100",

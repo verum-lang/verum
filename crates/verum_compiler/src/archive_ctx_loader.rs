@@ -2410,6 +2410,14 @@ fn scan_module_symbols(module: &VbcModule) -> ModuleSymbolView {
         if body_end <= module.bytecode.len() && body_end > body_start {
             let body = &module.bytecode[body_start..body_end];
             if let Ok(instructions) = verum_vbc::bytecode::decode_instructions(body) {
+                // T1328: track `LoadT { dst, type_ref }` -> `CallM { receiver: dst, method_id }`
+                // so static calls compiled as type-receiver CallM (e.g. `Oid.from(...)` inside
+                // baked stdlib bodies) record `<Type>.<method>` and `<module>.<Type>.<method>`
+                // edges in the symbol graph instead of only the bare leaf `"from"`.
+                let mut loaded_type_regs: HashMap<
+                    verum_vbc::instruction::Reg,
+                    (String, Option<String>),
+                > = HashMap::new();
                 for instr in &instructions {
                     for func_id in instr.direct_callable_operands() {
                         if let Some(callee) = id_to_name.get(func_id) {
@@ -2417,10 +2425,48 @@ fn scan_module_symbols(module: &VbcModule) -> ModuleSymbolView {
                         }
                     }
                     match instr {
-                        Instruction::CallM { method_id, .. } => {
+                        Instruction::LoadT { dst, type_ref } => {
+                            if let Some(tid) = type_ref.base_type_id()
+                                && let Some(td) = module.get_type(tid)
+                                && let Some(tname) = name_by_id.get(&td.name)
+                                && !tname.is_empty()
+                            {
+                                let qualified = td
+                                    .origin_module
+                                    .and_then(|sid| name_by_id.get(&sid))
+                                    .map(|m| merge_module_and_simple_name(m, tname));
+                                loaded_type_regs.insert(*dst, (tname.clone(), qualified));
+                            } else {
+                                loaded_type_regs.remove(dst);
+                            }
+                        }
+                        Instruction::Mov { dst, src } => {
+                            if let Some(entry) = loaded_type_regs.get(src).cloned() {
+                                loaded_type_regs.insert(*dst, entry);
+                            } else {
+                                loaded_type_regs.remove(dst);
+                            }
+                        }
+                        Instruction::CallM {
+                            dst,
+                            receiver,
+                            method_id,
+                            ..
+                        } => {
                             if let Some(callee) = name_by_id.get(&StringId(*method_id)) {
                                 callees.push(callee.clone());
+                                if let Some((tname, qualified)) = loaded_type_regs.get(receiver) {
+                                    let bare =
+                                        callee.rsplit('.').next().unwrap_or(callee.as_str());
+                                    callees.push(format!("{tname}.{bare}"));
+                                    if let Some(qname) = qualified
+                                        && qname != tname
+                                    {
+                                        callees.push(format!("{qname}.{bare}"));
+                                    }
+                                }
                             }
+                            loaded_type_regs.remove(dst);
                         }
                         _ => {}
                     }

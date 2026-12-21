@@ -107,6 +107,18 @@ public fn parse(value: &[Byte]) -> Result<SubjectAltName, DerError> {
 }
 
 public fn parse_general_name(r: &mut DerReader) -> Result<GeneralName, DerError> {
+    parse_general_name_in_context(r, false)
+}
+
+/// Parse an RFC 5280 `GeneralName`. When `allow_ip_mask` is `true` (used inside
+/// `NameConstraints` `GeneralSubtree`), `iPAddress [7]` MUST carry address +
+/// subnet mask (8 bytes for IPv4, 32 bytes for IPv6 per RFC 5280 §4.2.1.10).
+/// When `false` (used inside `SubjectAltName`), `iPAddress [7]` MUST carry a
+/// bare address (4 bytes for IPv4, 16 bytes for IPv6 per RFC 5280 §4.2.1.6).
+public(in core.security.x509) fn parse_general_name_in_context(
+    r: &mut DerReader,
+    allow_ip_mask: Bool,
+) -> Result<GeneralName, DerError> {
     let save = r.position();
     let (tag, _, val_start, elem_end) = r.peek_element_span()?;
     let is_ctx = match tag.class_ { TagClass.ContextSpecific => true, _ => false };
@@ -137,8 +149,14 @@ public fn parse_general_name(r: &mut DerReader) -> Result<GeneralName, DerError>
     }
     let bytes = r.buffer_copy_region(val_start, elem_end)?;
     if number == 7_u32 {
-        if bytes.len() != 4 && bytes.len() != 16 {
-            return Result.Err(DerError { kind: DerErrorKind.MalformedDer, position: save, message: "iPAddress must be 4 or 16 bytes" });
+        if allow_ip_mask {
+            if bytes.len() != 8 && bytes.len() != 32 {
+                return Result.Err(DerError { kind: DerErrorKind.MalformedDer, position: save, message: "NameConstraints iPAddress must be 8 or 32 bytes" });
+            }
+        } else {
+            if bytes.len() != 4 && bytes.len() != 16 {
+                return Result.Err(DerError { kind: DerErrorKind.MalformedDer, position: save, message: "iPAddress must be 4 or 16 bytes" });
+            }
         }
         return Result.Ok(GeneralName.IpAddress(bytes));
     }
