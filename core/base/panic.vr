@@ -38,7 +38,7 @@ public type SysInitPanicInfo is {
 };
 
 @sync_cleanup
-pub(in core) type PanicHandler is fn(&SysInitPanicInfo);
+type PanicHandler is fn(&SysInitPanicInfo);
 
 // Each notification takes its own strong reference while the registry is
 // locked. Never invoke a callback or retire the previous owner under this lock.
@@ -63,15 +63,29 @@ pub(in core) fn unlock_panic_handler() -> () {
     unsafe { @intrinsic("spinlock_unlock", &mut PANIC_HANDLER_LOCK as *mut UInt32) }
 }
 
-pub(in core) fn replace_panic_handler(next: Maybe<Shared<PanicHandler>>) {
+fn replace_panic_handler(next: Maybe<Shared<PanicHandler>>) {
     lock_panic_handler();
     let previous = unsafe { replace(&mut PANIC_HANDLER, next) };
     unlock_panic_handler();
     drop(previous);
 }
 
-pub(in core) unsafe fn take_panic_handler_locked() -> Maybe<Shared<PanicHandler>> {
-    unsafe { replace(&mut PANIC_HANDLER, Maybe.None) }
+/// Install a function or closure with synchronous invocation and cleanup.
+/// Pass it while the compiler can still verify the types of its captures.
+///
+/// # Safety
+/// The callback must not panic. It must support concurrent calls and
+/// destruction on the thread releasing the last active notification.
+public unsafe fn set_panic_handler(handler: PanicHandler) {
+    replace_panic_handler(Maybe.Some(Shared.new(handler)));
+}
+
+pub(in core) fn clear_panic_handler_with_flag(@noescape flag: &mut Bool) {
+    lock_panic_handler();
+    *flag = false;
+    let previous = unsafe { replace(&mut PANIC_HANDLER, Maybe.None) };
+    unlock_panic_handler();
+    drop(previous);
 }
 
 pub(in core) fn notify_panic_handler(info: &SysInitPanicInfo) -> Bool {

@@ -143,7 +143,7 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
     let got = errors(metadata, &control);
     assert!(got.is_empty(), "{got:?}");
     let chain =
-        "core.base.panic.panic -> core.base.panic.panic_at -> core.sys.init.notify_panic_handler";
+        "core.base.panic.panic -> core.base.panic.panic_at -> core.base.panic.notify_panic_handler";
     let got = errors(metadata, callback);
     assert!(
         got.iter()

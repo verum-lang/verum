@@ -1146,13 +1146,13 @@ implement<T> ReadyQueue<T> {
             self.items.clear();
             self.head = 0;
         } else if self.head >= 64 && self.head * 2 >= self.items.len() {
-            let mut rest = List.with_capacity(self.items.len() - self.head);
-            let mut i = self.head;
-            while i < self.items.len() {
-                rest.push(self.items[i]);
+            let remaining = self.items.len() - self.head;
+            let mut i = 0;
+            while i < remaining {
+                self.items.swap(i, self.head + i);
                 i = i + 1;
             }
-            self.items = rest;
+            self.items.truncate(remaining);
             self.head = 0;
         }
         Maybe.Some(item)

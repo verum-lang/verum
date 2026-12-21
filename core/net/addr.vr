@@ -689,7 +689,7 @@ implement SocketAddrV6 {
     }
 
     /// Interface scope encoded in the native IPv6 socket address.
-    public(in core.net) fn scope_id(&self) -> Int { self.scope_id }
+    public(in core) fn scope_id(&self) -> Int { self.scope_id }
 }
 
 implement PartialEq for SocketAddrV6 {

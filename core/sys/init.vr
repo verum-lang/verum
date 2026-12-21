@@ -45,14 +45,11 @@ module core.sys.init;
 // =============================================================================
 
 mount super.common.{OSError, FileDesc, init_runtime, cleanup_runtime, is_runtime_initialized, init_process_args};
-mount core.base.memory.{Shared, replace, drop};
-public mount core.base.panic.{SysInitPanicInfo};
+public mount core.base.panic.{SysInitPanicInfo, set_panic_handler};
 mount core.base.panic.{
-    PanicHandler,
     lock_panic_handler,
     unlock_panic_handler,
-    replace_panic_handler,
-    take_panic_handler_locked,
+    clear_panic_handler_with_flag,
     notify_panic_handler,
 };
 mount core.intrinsics.platform.{spin_hint};
@@ -360,23 +357,9 @@ fn init_panic_handler() -> Result<(), InitError> {
 }
 
 fn shutdown_panic_handler() {
-    lock_panic_handler();
-    let previous = unsafe {
-        INIT_PANIC_HANDLER_INITIALIZED = false;
-        take_panic_handler_locked()
-    };
-    unlock_panic_handler();
-    drop(previous);
-}
-
-/// Install a function or closure with synchronous invocation and cleanup.
-/// Pass it while the compiler can still verify the types of its captures.
-///
-/// # Safety
-/// The callback must not panic. It must support concurrent calls and
-/// destruction on the thread releasing the last active notification.
-public unsafe fn set_panic_handler(handler: PanicHandler) {
-    replace_panic_handler(Maybe.Some(Shared.new(handler)));
+    unsafe {
+        clear_panic_handler_with_flag(&mut INIT_PANIC_HANDLER_INITIALIZED);
+    }
 }
 
 /// Trigger a fatal platform panic with the given message.
