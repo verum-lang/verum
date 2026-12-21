@@ -92,12 +92,10 @@ SIG_ANY = re.compile(
 # roster keyed on positions goes red when an unrelated edit above shifts
 # a line, which teaches the reader to re-baseline without looking.
 #
-# These category-theory example structures in `core/math/` do not carry
-# all methods required by their declared protocols. See T0812.
-KNOWN: set[tuple[str, str, str]] = {
-    ("Sieve", "ToposExampleMaximalSieve", "core/math/examples.vr"),
-    ("InfPresheaf", "ConstantInfPresheaf", "core/math/examples.vr"),
-}
+# All category-theory example structures in `core/math/` now implement
+# their required protocol methods. Keep the roster empty so any new
+# incomplete implementation fails immediately. See T0812, T5745.
+KNOWN: set[tuple[str, str, str]] = set()
 
 
 def compare(

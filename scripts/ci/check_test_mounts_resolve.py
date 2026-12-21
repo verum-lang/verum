@@ -51,8 +51,9 @@ MOUNT_ONE = re.compile(r"^\s*mount\s+([a-z_][\w.]*)\.([A-Za-z_]\w*)\s*;", re.M)
 # This is a source inventory. Whether the requesting test can reach a
 # scoped declaration is checked by the compiler with the actual module id.
 VIS = r"(?:(?:pub|public)(?:\s*\([^()]*\))?\s+)?"
+ATTRS = r"(?:@[A-Za-z_]\w*(?:\([^()]*\))?\s+)*"
 DECL = re.compile(
-    r"^\s*" + VIS
+    r"^\s*" + ATTRS + VIS
     + r"(?:(?:pure|async|cofix|unsafe|meta(?:\s*\([^()]*\))?)\s+)*"
     + r"(?:context\s+type|context|type|fn\s*\*?|let|const|module)\s+"
     + r"(?:affine\s+|linear\s+)?([A-Za-z_]\w*)",

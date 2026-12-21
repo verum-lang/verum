@@ -48,8 +48,6 @@ ColumnMeta	core/database/mysql/binlog_rows.vr
 ColumnMeta	core/database/sqlite/native/l6_session/schema_cache.vr
 Command	core/io/process.vr
 Command	core/term/app/command.vr
-CompareOp	core/math/autodiff.vr
-CompareOp	core/math/tensor.vr
 ConfigValue	core/configuration/value.vr
 ConfigValue	core/database/sqlite/native/config/value.vr
 ConnectionPool	core/database/common/pool_impl.vr
@@ -140,8 +138,6 @@ Progress	core/net/tls13/session/client.vr
 Progress	core/shell/progress.vr
 ProgressConfig	core/database/sqlite/native/progress/handler.vr
 ProgressConfig	core/database/sqlite/native/progress_handler_api/handler.vr
-ProveResult	core/security/zk/halo2/prover.vr
-ProveResult	core/security/zk/stark/prover.vr
 ProverError	core/security/zk/halo2/prover.vr
 ProverError	core/security/zk/stark/prover.vr
 ReadyFuture	core/async/future.vr
@@ -154,8 +150,6 @@ Resolution	core/architecture/types.vr
 Resolution	core/database/sqlite/native/vfs_xcurrenttime_api/clock.vr
 ResolveError	core/cog/resolve.vr
 ResolveError	core/database/sqlite/native/l5_sql/resolver.vr
-RingBuffer	core/runtime/task_queue.vr
-RingBuffer	core/sys/embedded.vr
 RoundingMode	core/math/advanced.vr
 RoundingMode	core/text/numeric/decimal.vr
 Savepoint	core/database/common/protocol.vr
@@ -203,8 +197,6 @@ StatementCache	core/database/sqlite/native/stmt_cache/cache.vr
 Stopwatch	core/sys/darwin/time.vr
 Stopwatch	core/sys/linux/time.vr
 Stopwatch	core/sys/windows/time.vr
-StreamHandle	core/math/gpu.vr
-StreamHandle	core/net/quic/stream.vr
 SyncMode	core/database/sqlite/native/l1_pager/pager.vr
 SyncMode	core/database/sqlite/native/pragma_synchronous_mode/mode.vr
 Target	core/async/channel.vr
@@ -240,8 +232,6 @@ Value	core/encoding/value.vr
 Value	core/math/internal.vr
 VerifierError	core/security/zk/halo2/verifier.vr
 VerifierError	core/security/zk/stark/verifier.vr
-VerifyResult	core/security/zk/halo2/verifier.vr
-VerifyResult	core/security/zk/stark/verifier.vr
 WalFrameHeader	core/database/sqlite/native/l1_pager/journal/wal.vr
 WalFrameHeader	core/database/sqlite/native/wal_frame_layout/frame_header.vr
 WatchEvent	core/mesh/k8s/client.vr

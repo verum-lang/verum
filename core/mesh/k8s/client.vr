@@ -125,15 +125,15 @@ implement PartialEq for KubeError {
 implement Eq for KubeError {}
 
 // =============================================================================
-// KubeResource — typed JSON serialization protocol for Kubernetes resources
+// K8sJsonResource — typed JSON serialization protocol for Kubernetes resources
 // =============================================================================
 
-public type KubeResource is protocol {
+public type K8sJsonResource is protocol {
     fn from_kube_json(value: JsonValue) -> Result<Self, KubeError>;
     fn to_kube_json(&self) -> JsonValue;
 };
 
-implement KubeResource for JsonValue {
+implement K8sJsonResource for JsonValue {
     fn from_kube_json(value: JsonValue) -> Result<JsonValue, KubeError> {
         Result.Ok(value)
     }
@@ -142,7 +142,7 @@ implement KubeResource for JsonValue {
     }
 }
 
-implement KubeResource for Text {
+implement K8sJsonResource for Text {
     fn from_kube_json(value: JsonValue) -> Result<Text, KubeError> {
         Result.Ok(json_stringify(&value))
     }
@@ -185,7 +185,7 @@ fn extract_metadata(obj: &Map<Text, JsonValue>) -> (Text, Text) {
     }
 }
 
-implement KubeResource for GatewayClass {
+implement K8sJsonResource for GatewayClass {
     fn from_kube_json(value: JsonValue) -> Result<GatewayClass, KubeError> {
         let root = match &value {
             JsonValue.JsonObject(m) => m,
@@ -225,7 +225,7 @@ implement KubeResource for GatewayClass {
     }
 }
 
-implement KubeResource for Gateway {
+implement K8sJsonResource for Gateway {
     fn from_kube_json(value: JsonValue) -> Result<Gateway, KubeError> {
         let root = match &value {
             JsonValue.JsonObject(m) => m,
@@ -380,7 +380,7 @@ fn parse_hostnames(spec: &Map<Text, JsonValue>) -> List<Text> {
     out
 }
 
-implement KubeResource for HTTPRoute {
+implement K8sJsonResource for HTTPRoute {
     fn from_kube_json(value: JsonValue) -> Result<HTTPRoute, KubeError> {
         let root = match &value {
             JsonValue.JsonObject(m) => m,
@@ -494,7 +494,7 @@ implement KubeResource for HTTPRoute {
     }
 }
 
-implement KubeResource for TLSRoute {
+implement K8sJsonResource for TLSRoute {
     fn from_kube_json(value: JsonValue) -> Result<TLSRoute, KubeError> {
         let root = match &value {
             JsonValue.JsonObject(m) => m,
@@ -898,7 +898,7 @@ implement KubeClient {
     /// Resource-generic list. `resource` is the plural form
     /// ("gateways", "pods"). `api_version` is "v1" or "apps/v1".
     /// `namespace` Maybe.None for cluster-scoped resources.
-    pub async fn list<T: KubeResource>(
+    pub async fn list<T: K8sJsonResource>(
         &self,
         api_version: &Text,
         resource: &Text,
@@ -940,7 +940,7 @@ implement KubeClient {
         Result.Ok(out)
     }
 
-    pub async fn get<T: KubeResource>(
+    pub async fn get<T: K8sJsonResource>(
         &self,
         api_version: &Text,
         resource: &Text,
@@ -969,7 +969,7 @@ implement KubeClient {
         T.from_kube_json(doc)
     }
 
-    pub async fn create<T: KubeResource>(
+    pub async fn create<T: K8sJsonResource>(
         &self,
         api_version: &Text,
         resource: &Text,
@@ -1001,7 +1001,7 @@ implement KubeClient {
         T.from_kube_json(doc)
     }
 
-    pub async fn patch<T: KubeResource>(
+    pub async fn patch<T: K8sJsonResource>(
         &self,
         api_version: &Text,
         resource: &Text,
@@ -1081,7 +1081,7 @@ implement KubeClient {
     }
 
     /// Watch stream. Token honoured for cancellation.
-    public fn watch<T: KubeResource>(
+    public fn watch<T: K8sJsonResource>(
         &self,
         api_version: &Text,
         resource: &Text,
@@ -1420,7 +1420,7 @@ async fn open_watch_connection(
     Result.Ok(())
 }
 
-fn parse_watch_event_line<T: KubeResource>(line: Text) -> WatchEvent<T> {
+fn parse_watch_event_line<T: K8sJsonResource>(line: Text) -> WatchEvent<T> {
     let doc = match json_parse(&line) {
         Result.Ok(v) => v,
         Result.Err(e) => return WatchEvent.StreamError(KubeError.BadApiResponse(f"watch JSON: {e}")),
@@ -1475,7 +1475,7 @@ fn parse_watch_event_line<T: KubeResource>(line: Text) -> WatchEvent<T> {
     }
 }
 
-implement<T: KubeResource> WatchStream<T> {
+implement<T: K8sJsonResource> WatchStream<T> {
     async fn next_event(&mut self) -> Maybe<WatchEvent<T>> {
         let mut guard = self.inner.lock_recover();
         if guard.finished {
@@ -1574,7 +1574,7 @@ implement<T: KubeResource> WatchStream<T> {
     }
 }
 
-implement<T: KubeResource> Stream for WatchStream<T> {
+implement<T: K8sJsonResource> Stream for WatchStream<T> {
     type Item = WatchEvent<T>;
 
     fn poll_next(&mut self, _cx: &mut Context) -> Poll<Maybe<WatchEvent<T>>> {
@@ -1599,7 +1599,7 @@ implement<T: KubeResource> Stream for WatchStream<T> {
     }
 }
 
-implement<T: KubeResource> AsyncIterator for WatchStream<T> {
+implement<T: K8sJsonResource> AsyncIterator for WatchStream<T> {
     type Item = WatchEvent<T>;
 
     async fn next(&mut self) -> Maybe<WatchEvent<T>> {

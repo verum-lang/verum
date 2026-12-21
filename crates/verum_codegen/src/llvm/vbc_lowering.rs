@@ -1649,7 +1649,11 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 super::instruction::emit_runtime_abort(&refusal, message, "unproved_callable_entry")?;
                 refusal.builder().build_unreachable().or_llvm_err()?;
             } else {
-                self.lower_vbc_function(vbc_module, &VbcFunction::new(desc.clone(), desc.instructions.clone().unwrap()))?;
+                let instructions = desc
+                    .instructions
+                    .clone()
+                    .or_internal("default callable instructions are absent")?;
+                self.lower_vbc_function(vbc_module, &VbcFunction::new(desc.clone(), instructions))?;
             }
         }
         if skipped_unreachable > 0 {
@@ -2770,7 +2774,11 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     .or_llvm_err()?;
                 builder.build_return(Some(&ret)).or_llvm_err()?;
             }
-            _ => unreachable!("emit_builtin_generator_method_body: unexpected {fname}"),
+            _ => {
+                return Err(LlvmLoweringError::internal(format!(
+                    "emit_builtin_generator_method_body: unexpected {fname}"
+                )));
+            }
         }
         Ok(())
     }
@@ -4892,7 +4900,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     type_tests.record(instr_idx, &ctx)?;
                 }
                 Instruction::RethrowException if pending_cleanup.is_some() => {
-                    let (value, origin, saved_type) = pending_cleanup.take().expect("cleanup prefix");
+                    let (value, origin, saved_type) = pending_cleanup
+                        .take()
+                        .or_internal("cleanup prefix missing on rethrow")?;
                     let set_type = super::error::get_or_declare_function(ctx.get_module(),
                         "verum_exception_set_type", ctx.types().void_type().fn_type(&[ctx.types().i64_type().into()], false));
                     ctx.builder().build_call(set_type, &[saved_type.into()], "").or_llvm_err()?;

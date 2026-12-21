@@ -450,7 +450,7 @@ pub(super) fn load<'ctx>(
         builder.position_at_end(llvm.append_basic_block(function, "entry"));
         let reference = function
             .get_first_param()
-            .expect("declared reference")
+            .ok_or_else(|| super::error::LlvmLoweringError::internal("declared reference"))?
             .into_int_value();
         let (address, format) = decode_at(llvm, module, &builder, reference, scalar_formats)?;
         let width = if scalar_formats {
@@ -604,7 +604,9 @@ pub(super) fn store<'ctx>(
         let builder = llvm.create_builder();
         builder.position_at_end(llvm.append_basic_block(function, "entry"));
         let [pointer, width, value] = function.get_params()[..] else {
-            unreachable!("declared store signature");
+            return Err(super::error::LlvmLoweringError::internal(
+                "declared store signature",
+            ));
         };
         let storage = super::slice_cell::CellEnv {
             llvm,

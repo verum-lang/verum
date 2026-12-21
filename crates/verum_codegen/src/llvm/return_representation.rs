@@ -1372,7 +1372,9 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     if verum_vbc::encoding::PackedArrayLayout::for_subopcode(*sub_op).is_some() =>
                 {
                     use verum_vbc::encoding::PackedArrayLayout;
-                    let layout = PackedArrayLayout::for_subopcode(*sub_op).expect("packed array operation");
+                    let Some(layout) = PackedArrayLayout::for_subopcode(*sub_op) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
                     let Ok(array) = layout.decode(operands, &mut 0) else {
                         return BodyFacts::unknown(instructions.len());
                     };

@@ -51,6 +51,7 @@ class SourceMounts(unittest.TestCase):
     def test_scope_and_sum_annotations_do_not_mask_missing_imports(self):
         (self.core / "plan.vr").write_text("""
             public(in core.plan) fn prepare() {}
+            @deterministic_fp(strict) public fn sinf(x: Float32) -> Float32 { x }
             public let marker: Char = '{';
             public context type Logger is protocol {};
             public type Step is Start // Some prose; not the end of the type.
@@ -58,7 +59,7 @@ class SourceMounts(unittest.TestCase):
         """)
         (self.tests / "plan_test.vr").write_text('''
             /* mount core.plan.MissingInProse; */
-            mount core.plan.{prepare, Logger, Finish, marker, Missing};
+            mount core.plan.{prepare, sinf, Logger, Finish, marker, Missing};
             const MSG: Text = """
                 mount core.plan.InALiteral;
             """;

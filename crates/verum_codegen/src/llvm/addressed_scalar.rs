@@ -80,20 +80,23 @@ impl<'ctx> AddressedScalar<'ctx> {
         super::element_reference::encode(ctx, address, format)
     }
 
-    fn storage_type(self, ctx: &FunctionContext<'_, 'ctx>) -> BasicTypeEnum<'ctx> {
+    fn storage_type(self, ctx: &FunctionContext<'_, 'ctx>) -> Result<BasicTypeEnum<'ctx>> {
         match (self.kind, self.width) {
-            (CType::F32, _) => ctx.types().f32_type().into(),
-            (_, 1) => ctx.types().i8_type().into(),
-            (_, 2) => ctx.llvm_context().i16_type().into(),
-            (_, 4) => ctx.types().i32_type().into(),
-            _ => unreachable!("only narrow scalar locals require a distinct native slot"),
+            (CType::F32, _) => Ok(ctx.types().f32_type().into()),
+            (_, 1) => Ok(ctx.types().i8_type().into()),
+            (_, 2) => Ok(ctx.llvm_context().i16_type().into()),
+            (_, 4) => Ok(ctx.types().i32_type().into()),
+            _ => Err(LlvmLoweringError::internal(
+                "only narrow scalar locals require a distinct native slot",
+            )),
         }
     }
 
     pub(super) fn load(self, ctx: &FunctionContext<'_, 'ctx>) -> Result<BasicValueEnum<'ctx>> {
+        let storage_type = self.storage_type(ctx)?;
         let v = ctx
             .builder()
-            .build_load(self.storage_type(ctx), self.address, "native_local")
+            .build_load(storage_type, self.address, "native_local")
             .or_llvm_err()?;
         if self.kind == CType::F32 {
             return Ok(ctx
@@ -126,7 +129,7 @@ impl<'ctx> AddressedScalar<'ctx> {
         ctx: &FunctionContext<'_, 'ctx>,
         value: BasicValueEnum<'ctx>,
     ) -> Result<()> {
-        let ty = self.storage_type(ctx);
+        let ty = self.storage_type(ctx)?;
         let value: BasicValueEnum<'ctx> = if self.kind == CType::F32 {
             let input = match value {
                 BasicValueEnum::FloatValue(v) => v,

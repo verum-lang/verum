@@ -74,12 +74,8 @@ DECL = re.compile(
 # teaches the reader to re-baseline without looking.
 KNOWN: set[tuple[str, str]] = {
     ("ct_eq", "core/database/postgres/auth/scram.vr"),
-    ("constant_time_bytes_eq", "core/net/tls13/handshake/client_sm.vr"),
     ("constant_time_eq", "core/net/tls13/handshake/psk.vr"),
-    ("constant_time_eq", "core/net/tls13/handshake/resume_verify.vr"),
-    ("constant_time_bytes_eq", "core/net/tls13/handshake/server_sm.vr"),
     ("ct_eq_bytes", "core/security/kdf/argon2.vr"),
-    ("ct_eq", "core/security/sigstore/rekor.vr"),
     ("ct_eq_hex", "core/security/tuf/client.vr"),
 }
 

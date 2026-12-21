@@ -45,7 +45,9 @@ import re
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-CODEGEN = REPO / "crates" / "verum_vbc" / "src" / "codegen" / "mod.rs"
+CODEGEN_DIR = REPO / "crates" / "verum_vbc" / "src" / "codegen"
+CODEGEN = CODEGEN_DIR / "mod.rs"
+FFI_AGGREGATES = CODEGEN_DIR / "ffi_aggregates.rs"
 
 TIERS = ("Reference", "CheckedReference", "UnsafeReference")
 
@@ -58,14 +60,17 @@ TIERS = ("Reference", "CheckedReference", "UnsafeReference")
 # proves nothing about the code).
 SITES = [
     (
-        "ffi_referenced_struct_name",
-        "the name extractor that decides whether a record gets an FfiStructLayout",
+        FFI_AGGREGATES,
+        "resolve_ffi_referenced_record_id",
+        "the record-id resolver that decides whether a referenced record gets an FfiStructLayout",
     ),
     (
+        CODEGEN,
         "verum_type_to_ctype",
         "the ctype mapper that decides StructPtr vs a bare Ptr",
     ),
     (
+        CODEGEN,
         "get_struct_layout_index",
         "the layout-index lookup that drives FFI write-back",
     ),
@@ -147,23 +152,31 @@ def main() -> int:
     if rc:
         return rc
 
-    if not CODEGEN.is_file():
-        print(f"[FAIL] {CODEGEN} not found — refusing to judge.")
-        return 2
-    text = CODEGEN.read_text()
+    texts: dict[pathlib.Path, str] = {}
+    for path, _, _ in SITES:
+        if path in texts:
+            continue
+        if not path.is_file():
+            print(f"[FAIL] {path} not found — refusing to judge.")
+            return 2
+        texts[path] = path.read_text()
 
     bad = []
-    for name, what in SITES:
-        missing = missing_tiers(text, name)
+    for path, name, what in SITES:
+        missing = missing_tiers(texts[path], name)
         if missing:
-            bad.append((name, what, missing))
+            bad.append((path, name, what, missing))
 
-    shown = CODEGEN.relative_to(REPO) if CODEGEN.is_relative_to(REPO) else CODEGEN
-    print(f"FFI reference-tier pins checked: {len(SITES)} site(s) in {shown}")
+    shown_files = ", ".join(
+        str(p.relative_to(REPO) if p.is_relative_to(REPO) else p)
+        for p in texts
+    )
+    print(f"FFI reference-tier pins checked: {len(SITES)} site(s) in {shown_files}")
     if bad:
         print(f"\n[FAIL] {len(bad)} site(s) no longer cover all three tiers:")
-        for name, what, missing in bad:
-            print(f"    fn {name} — {what}")
+        for path, name, what, missing in bad:
+            rel = path.relative_to(REPO) if path.is_relative_to(REPO) else path
+            print(f"    {rel}::fn {name} — {what}")
             print(f"      missing: {', '.join('TypeKind::' + m for m in missing)}")
         print(
             "\n  A reference that reaches C is a C pointer whatever its CBGR\n"

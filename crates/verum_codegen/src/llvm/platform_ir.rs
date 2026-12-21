@@ -15850,6 +15850,8 @@ impl<'ctx> PlatformIR<'ctx> {
         let wait_fn_ty =
             i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
         let wake_fn_ty = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
+        let wait_fn = self.get_or_declare_fn(module, "verum_futex_wait", wait_fn_ty);
+        let wake_fn = self.get_or_declare_fn(module, "verum_futex_wake", wake_fn_ty);
 
         if target_is_darwin(module) {
             // Match VBC FFI declaration from core/sys/darwin/libsystem.vr:
@@ -15877,7 +15879,7 @@ impl<'ctx> PlatformIR<'ctx> {
 
             // verum_futex_wait(addr: i64, expected: i64, timeout_ns: i64) -> i64
             {
-                let func = self.get_or_declare_fn(module, "verum_futex_wait", wait_fn_ty);
+                let func = wait_fn;
                 if func.count_basic_blocks() == 0 {
                     let entry = ctx.append_basic_block(func, "entry");
                     let mismatch_bb = ctx.append_basic_block(func, "mismatch");
@@ -16062,7 +16064,7 @@ impl<'ctx> PlatformIR<'ctx> {
 
             // verum_futex_wake(addr: i64, count: i64) -> i64
             {
-                let func = self.get_or_declare_fn(module, "verum_futex_wake", wake_fn_ty);
+                let func = wake_fn;
                 if func.count_basic_blocks() == 0 {
                     let entry = ctx.append_basic_block(func, "entry");
                     let noop_bb = ctx.append_basic_block(func, "noop");
@@ -16134,7 +16136,7 @@ impl<'ctx> PlatformIR<'ctx> {
 
             // verum_futex_wait(addr: i64, expected: i64, timeout_ns: i64) -> i64
             {
-                let func = self.get_or_declare_fn(module, "verum_futex_wait", wait_fn_ty);
+                let func = wait_fn;
                 if func.count_basic_blocks() == 0 {
                     let entry = ctx.append_basic_block(func, "entry");
                     let has_timeout = ctx.append_basic_block(func, "has_timeout");
@@ -16234,7 +16236,7 @@ impl<'ctx> PlatformIR<'ctx> {
 
             // verum_futex_wake(addr: i64, count: i64) -> i64
             {
-                let func = self.get_or_declare_fn(module, "verum_futex_wake", wake_fn_ty);
+                let func = wake_fn;
                 if func.count_basic_blocks() == 0 {
                     let entry = ctx.append_basic_block(func, "entry");
                     let noop_bb = ctx.append_basic_block(func, "noop");

@@ -816,7 +816,8 @@ impl InstructionFlow {
         entries[0] = Some(0usize);
         while let Some(pc) = pending.pop() {
             if pc == count { continue; }
-            let incoming = entries[pc].expect("queued context entry");
+            let incoming = entries[pc]
+                .ok_or_else(|| LlvmLoweringError::internal("queued context entry"))?;
             let active = match &instructions[pc] {
                 Instruction::CtxProvide { ctx_type, .. }
                 | Instruction::ProvideContextMethods { ctx_type, .. } => {
@@ -870,7 +871,9 @@ impl InstructionFlow {
         queued[0] = true;
         while let Some(block) = pending.pop() {
             queued[block] = false;
-            let mut state = entries[block].clone().expect("reachable incoming edge");
+            let mut state = entries[block]
+                .clone()
+                .ok_or_else(|| LlvmLoweringError::internal("reachable incoming edge"))?;
             let start = self.starts[block];
             let limit = self.starts.get(block + 1).copied().unwrap_or(instructions.len());
             let end = (start..limit).find(|&pc| !self.reachable[pc]).unwrap_or(limit);
@@ -1049,7 +1052,9 @@ impl InstructionFlow {
 
         while let Some(block) = pending.pop() {
             queued[block] = false;
-            let mut state = entries[block].clone().expect("reachable incoming edge");
+            let mut state = entries[block]
+                .clone()
+                .ok_or_else(|| LlvmLoweringError::internal("reachable incoming edge"))?;
             let start = self.starts[block];
             let limit = self.starts.get(block + 1).copied().unwrap_or(instructions.len());
             let end = (start..limit).find(|&pc| !self.reachable[pc]).unwrap_or(limit);

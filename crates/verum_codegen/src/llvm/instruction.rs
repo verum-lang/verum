@@ -33185,11 +33185,17 @@ fn lower_sys_extended<'ctx>(
                 SysSubOpcode::ContextSlotBind => "verum_ctx_slot_bind",
                 SysSubOpcode::ContextFramePush => "verum_ctx_frame_push",
                 SysSubOpcode::ContextFramePop => "verum_ctx_frame_pop",
-                _ => unreachable!(),
+                _ => {
+                    return Err(LlvmLoweringError::internal(
+                        "unexpected context sys subopcode",
+                    ));
+                }
             };
             let mut cursor = 0;
             let dst = read_reg_varlen(operands, &mut cursor)?;
-            let count = operation.context_register_count().expect("context operation");
+            let count = operation.context_register_count().ok_or_else(|| {
+                LlvmLoweringError::internal("missing context operation register count")
+            })?;
             let word = ctx.types().i64_type();
             let mut args = verum_common::List::new();
             for _ in 1..count {

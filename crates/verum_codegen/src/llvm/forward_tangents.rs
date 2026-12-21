@@ -192,11 +192,19 @@ impl<'ctx> Frame<'ctx> {
         ctx.builder()
             .build_store(owned, word.const_zero())
             .or_llvm_err()?;
+        let last = m
+            .get_global(LAST)
+            .ok_or_else(|| LlvmLoweringError::internal("missing forward tangent LAST global"))?
+            .as_pointer_value();
+        let call = m
+            .get_global(CALL)
+            .ok_or_else(|| LlvmLoweringError::internal("missing forward tangent CALL global"))?
+            .as_pointer_value();
         let frame = Self {
             active: active.as_pointer_value(),
             owned,
-            last: m.get_global(LAST).unwrap().as_pointer_value(),
-            call: m.get_global(CALL).unwrap().as_pointer_value(),
+            last,
+            call,
             local,
             count: desc.register_count,
             cell,
@@ -656,7 +664,10 @@ impl<'ctx> Frame<'ctx> {
         Ok(())
     }
     fn hessian_scope(&self, ctx: &FunctionContext<'_, 'ctx>) -> Result<IntValue<'ctx>> {
-        let id = ctx.get_module().get_global("__verum_hessian_id").unwrap();
+        let id = ctx
+            .get_module()
+            .get_global("__verum_hessian_id")
+            .ok_or_else(|| LlvmLoweringError::internal("missing __verum_hessian_id global"))?;
         Ok(ctx
             .builder()
             .build_load(
@@ -888,7 +899,10 @@ impl<'ctx> Frame<'ctx> {
             } else {
                 "__verum_hessian_end"
             };
-            let function = ctx.get_module().get_function(symbol).unwrap();
+            let function = ctx
+                .get_module()
+                .get_function(symbol)
+                .ok_or_else(|| LlvmLoweringError::internal("missing Hessian finalizer function"))?;
             let list = ctx
                 .builder()
                 .build_call(function, &args, "hessian_matrix_storage")
@@ -922,7 +936,7 @@ impl<'ctx> Frame<'ctx> {
             let function = ctx
                 .get_module()
                 .get_function("__verum_hessian_begin")
-                .unwrap();
+                .ok_or_else(|| LlvmLoweringError::internal("missing __verum_hessian_begin function"))?;
             let token = ctx
                 .builder()
                 .build_call(function, &[owner.into()], "hessian_open")
@@ -1048,7 +1062,9 @@ impl<'ctx> Frame<'ctx> {
             UnaryF { op, dst, src } => Transfer::Register(*dst, self.unary(ctx, *op, *src)?),
             MathExtended { sub_op, operands }
                 if ctx.get_module().get_function("__verum_hessian_unary").is_some() && super::dense_hessian::unary(*sub_op).is_some() => {
-                let op=super::dense_hessian::unary(*sub_op).unwrap();
+                let Some(op) = super::dense_hessian::unary(*sub_op) else {
+                    return Err(LlvmLoweringError::internal("missing Hessian unary op"));
+                };
                 let mut pos=0;
                 let dst=verum_vbc::encoding::decode_reg(operands,&mut pos).map_err(|e|LlvmLoweringError::unsupported(e.to_string()))?;
                 let src=verum_vbc::encoding::decode_reg(operands,&mut pos).map_err(|e|LlvmLoweringError::unsupported(e.to_string()))?;
@@ -1138,7 +1154,8 @@ impl<'ctx> Frame<'ctx> {
             Transfer::HessianIndexed(dst,owner,index) => self.hessian_load(ctx,dst.0,owner,index)?,
             Transfer::HessianUnary(dst,op,input,x,cell) => {
                 let y=as_f64(ctx,ctx.get_register(dst.0)?,"hess_primal_output")?;
-                let func=ctx.get_module().get_function("__verum_hessian_unary").unwrap();
+                let func=ctx.get_module().get_function("__verum_hessian_unary")
+                    .ok_or_else(|| LlvmLoweringError::internal("missing __verum_hessian_unary function"))?;
                 let opcode=ctx.llvm_context().i32_type().const_int(u64::from(op as u8),false);
                 let args=[opcode.into(),input.into(),x.into(),y.into()];
                 let id=ctx.builder().build_call(func,&args,"hessian_unary").or_llvm_err()?.basic_value_or("missing Hessian unary result")?.into_int_value();

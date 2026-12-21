@@ -103,7 +103,9 @@ fn check_and_run_project_with_nested_results_from_the_embedded_library() {
         "{diagnostic}"
     );
     assert_eq!(
-        diagnostic.matches("compilation failed with 1 error").count(),
+        diagnostic
+            .matches(verum_diagnostics::compilation_failure_summary(1).as_str())
+            .count(),
         1,
         "{diagnostic}"
     );
@@ -130,7 +132,12 @@ fn single_file_check_reports_only_the_requested_phase_and_each_failure_site() {
     assert_eq!(err.matches("Checking").count(), 1, "{err}");
     assert_eq!(err.matches("error<E400>").count(), 2, "{err}");
     assert!(err.contains("entry.vr:2:19") && err.contains("entry.vr:3:19"), "{err}");
-    assert_eq!(err.matches("compilation failed with 2 errors").count(), 1, "{err}");
+    assert_eq!(
+        err.matches(verum_diagnostics::compilation_failure_summary(2).as_str())
+            .count(),
+        1,
+        "{err}"
+    );
 }
 
 #[test]
