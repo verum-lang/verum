@@ -277,10 +277,10 @@ impl Elab {
                     || calling_convention.is_some()
                     || !contexts.is_empty()
                     || where_clause.is_some()
-                    || params.is_empty()
+                    || type_params.is_empty()
                 {
                     return Err(unsupported(
-                        "rank-2 proof functions need explicit domains, no effects/constraints and a nonempty argument list",
+                        "rank-2 proof functions need explicit domains, no effects/constraints and at least one binder",
                     ));
                 }
                 let saved = self.stack.len();

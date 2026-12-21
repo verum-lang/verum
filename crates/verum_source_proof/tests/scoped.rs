@@ -245,3 +245,30 @@ fn distinct_universe_schema_replays_under_independent_finite_valuations() {
     assert_eq!(count, 27);
     accepts("theorem max_identity<universe u,universe v>(a:Type(max(u,v)),x:a): a proof=x;");
 }
+
+#[test]
+fn synthetic_rank2_function_without_any_binders_is_unsupported() {
+    use verum_ast::{
+        decl::FunctionParamKind,
+        ty::{Type, TypeKind},
+    };
+    use verum_common::{List, Maybe};
+
+    let mut decl = parse("theorem synthetic(A: Type, f: fn(A) -> A): A proof = f(A);");
+    if let FunctionParamKind::Regular { ty, .. } = &mut decl.params[1].kind {
+        let ret = ty.clone();
+        *ty = Type::new(
+            TypeKind::Rank2Function {
+                is_async: false,
+                type_params: List::new(),
+                params: List::new(),
+                return_type: Box::new(ret),
+                calling_convention: Maybe::None,
+                contexts: verum_ast::ContextList::empty(),
+                where_clause: Maybe::None,
+            },
+            ty.span,
+        );
+    }
+    assert!(matches!(elaborate(&decl, PROFILE), Err(Error::Unsupported(_))));
+}
