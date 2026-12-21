@@ -212,7 +212,7 @@ pub(crate) fn rust_type_to_verum(name: &str) -> Option<&'static str> {
 impl<'a> RecursiveParser<'a> {
     /// Parse an expression with full operator precedence using Pratt parsing.
     pub fn parse_expr(&mut self) -> ParseResult<Expr> {
-        self.parse_expr_bp(0)
+        self.parse_expr_with_subject(0, false)
     }
 
     /// Parse an expression without allowing struct literals.
@@ -1601,6 +1601,57 @@ impl<'a> RecursiveParser<'a> {
         Ok(lhs)
     }
 
+    pub(crate) fn continue_expr_from_lhs(
+        &mut self,
+        mut lhs: Expr,
+        start_pos: usize,
+        min_bp: u8,
+    ) -> ParseResult<Expr> {
+        let can_continue = match self.stream.peek_kind() {
+            Some(
+                TokenKind::Dot
+                | TokenKind::QuestionDot
+                | TokenKind::Lt
+                | TokenKind::ColonColon
+                | TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::Question,
+            ) => true,
+            Some(kind) => self.infix_binding_power(kind).is_some(),
+            None => false,
+        };
+        if !can_continue {
+            return Ok(lhs);
+        }
+        loop {
+            if !self.tick() || self.is_aborted() {
+                break;
+            }
+            let (new_lhs, found_postfix) = self.try_parse_postfix_impl(lhs, true)?;
+            lhs = new_lhs;
+            if found_postfix {
+                continue;
+            }
+            if Self::is_statement_block(&lhs) {
+                break;
+            }
+            let op_kind = match self.stream.peek_kind() {
+                Some(kind) => kind.clone(),
+                None => break,
+            };
+            let (left_bp, right_bp) = match self.infix_binding_power(&op_kind) {
+                Some(bp) => bp,
+                None => break,
+            };
+            if left_bp < min_bp {
+                break;
+            }
+            self.stream.advance();
+            lhs = self.parse_infix_rhs(lhs, op_kind, right_bp, false, start_pos)?;
+        }
+        Ok(lhs)
+    }
+
     fn parse_infix_rhs(
         &mut self,
         mut lhs: Expr,
@@ -2153,8 +2204,142 @@ impl<'a> RecursiveParser<'a> {
 
     /// Parse a primary expression (atoms like literals, identifiers, blocks, etc.).
     fn parse_primary_expr(&mut self) -> ParseResult<Expr> {
-        let start_pos = self.stream.position();
+        self.parse_primary_expr_impl(true)
+    }
 
+    fn parse_primary_ident_or_macro(&mut self, allow_struct: bool) -> ParseResult<Expr> {
+        let start_pos = self.stream.position();
+        if self.is_macro_call() {
+            return self.parse_macro_call();
+        }
+        if allow_struct {
+            return self.parse_path_or_record();
+        }
+        let path = match self.stream.peek_kind() {
+            Some(TokenKind::Super | TokenKind::Cog)
+                if self.stream.peek_nth_kind(1) == Some(&TokenKind::Dot) =>
+            {
+                self.parse_path()?
+            }
+            _ => self.parse_simple_expr_path()?,
+        };
+        self.finish_path_expression(path, start_pos, false)
+    }
+
+    fn parse_primary_keyword_as_path(&mut self, allow_struct: bool) -> ParseResult<Expr> {
+        if allow_struct {
+            self.parse_path_or_record()
+        } else {
+            let path = self.parse_simple_expr_path()?;
+            Ok(Expr::path(path))
+        }
+    }
+
+    fn parse_primary_lifetime(&mut self) -> ParseResult<Expr> {
+        if self.stream.peek_nth_kind(1) == Some(&TokenKind::Colon) {
+            return self.parse_labeled_loop();
+        }
+        let span = self.stream.current_span();
+        let token = self
+            .stream
+            .advance()
+            .ok_or_else(|| ParseError::unterminated_char(span))?;
+        Err(ParseError::unterminated_char(token.span))
+    }
+
+    fn parse_primary_quantifier_or_path(&mut self, is_forall: bool) -> ParseResult<Expr> {
+        let next = self.stream.peek_nth_kind(1);
+        let paren_is_quantifier = matches!(next, Some(TokenKind::LParen))
+            && self.quantifier_paren_lookahead_is_quantifier(0);
+        if paren_is_quantifier
+            || matches!(
+                next,
+                Some(TokenKind::Ident(_))
+                    | Some(TokenKind::Mut)
+                    | Some(TokenKind::Some)
+                    | Some(TokenKind::None)
+                    | Some(TokenKind::Ok)
+                    | Some(TokenKind::Err)
+            )
+        {
+            if is_forall {
+                self.parse_forall_expr()
+            } else {
+                self.parse_exists_expr()
+            }
+        } else if matches!(next, Some(TokenKind::Dot)) {
+            self.stream.advance();
+            let span = self.stream.current_span();
+            let kw = if is_forall { "forall" } else { "exists" };
+            Err(ParseError::invalid_syntax(
+                format!("`{kw}` requires at least one binder before `.`"),
+                span,
+            )
+            .with_help(format!(
+                "Add a binder: `{kw} x: T . body`, `{kw} x in xs . body`,\n\
+                 or `{kw} x . body` (type inferred). Empty `{kw} . body`\n\
+                 is not valid Verum."
+            )))
+        } else {
+            let path = self.parse_simple_expr_path()?;
+            Ok(Expr::path(path))
+        }
+    }
+
+    fn parse_primary_calc_or_path(&mut self, allow_struct: bool) -> ParseResult<Expr> {
+        if self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace) {
+            let chain = self.parse_calc_chain()?;
+            let span = chain.span;
+            Ok(Expr::new(ExprKind::CalcBlock(chain), span))
+        } else {
+            self.parse_primary_keyword_as_path(allow_struct)
+        }
+    }
+
+    fn parse_primary_inject(&mut self) -> ParseResult<Expr> {
+        let start_pos = self.stream.position();
+        self.stream.advance();
+        let type_path = self.parse_path()?;
+        let span = self.stream.make_span(start_pos);
+        Ok(Expr::new(ExprKind::Inject { type_path }, span))
+    }
+
+    fn parse_primary_dollar(&mut self, allow_struct: bool) -> ParseResult<Expr> {
+        if allow_struct
+            && self.stream.peek_nth_kind(1) == Some(&TokenKind::LParen)
+            && self.stream.peek_nth_kind(2) == Some(&TokenKind::Stage)
+        {
+            return self.parse_stage_escape_expr();
+        }
+        if self.in_meta_body {
+            let start = self.stream.position();
+            self.stream.advance();
+            let name = self.consume_ident()?;
+            let prefixed = Text::from(format!("${}", name));
+            let span = self.stream.make_span(start);
+            Ok(Expr::path(verum_ast::ty::Path::single(
+                verum_ast::Ident::new(prefixed, span),
+            )))
+        } else {
+            let span = self.stream.current_span();
+            Err(ParseError::meta_splice_outside_quote(span))
+        }
+    }
+
+    fn parse_primary_unexpected(&mut self) -> ParseResult<Expr> {
+        let span = self.stream.current_span();
+        match self.stream.peek_kind() {
+            Some(kind) => Err(ParseError::invalid_syntax(
+                format!("unexpected token in expression: {}", kind.description()),
+                span,
+            )),
+            None => Err(ParseError::unexpected_eof(&[], span)),
+        }
+    }
+
+    /// Compact shared dispatcher for primary expressions (`allow_struct` controls
+    /// whether trailing `{ ... }` on paths / `set` / `gen` starts a record or comprehension).
+    fn parse_primary_expr_impl(&mut self, allow_struct: bool) -> ParseResult<Expr> {
         match self.stream.peek_kind() {
             // Literals
             Some(TokenKind::Integer(_)) => self.parse_integer_literal(),
@@ -2169,32 +2354,23 @@ impl<'a> RecursiveParser<'a> {
             Some(TokenKind::TaggedLiteral(_)) => self.parse_tagged_literal(),
             Some(TokenKind::HexColor(_)) => self.parse_hex_color(),
 
-            // Path or record literal or macro call
-            Some(TokenKind::Ident(_))
-            | Some(TokenKind::Some)
-            | Some(TokenKind::None)
-            | Some(TokenKind::Ok)
-            | Some(TokenKind::Err)
-            | Some(TokenKind::Result)
-            | Some(TokenKind::SelfValue)
-            | Some(TokenKind::SelfType)
-            | Some(TokenKind::Super)
-            | Some(TokenKind::Cog) => {
-                // Check for macro call: identifier!
-                if self.is_macro_call() {
-                    self.parse_macro_call()
-                } else {
-                    self.parse_path_or_record()
-                }
-            }
+            // Path, record literal, or macro call
+            Some(
+                TokenKind::Ident(_)
+                | TokenKind::Some
+                | TokenKind::None
+                | TokenKind::Ok
+                | TokenKind::Err
+                | TokenKind::Result
+                | TokenKind::SelfValue
+                | TokenKind::SelfType
+                | TokenKind::Super
+                | TokenKind::Cog,
+            ) => self.parse_primary_ident_or_macro(allow_struct),
 
-            // Parenthesized expression or tuple
+            // Grouped / delimited primary expressions
             Some(TokenKind::LParen) => self.parse_paren_or_tuple(),
-
-            // Array or comprehension
             Some(TokenKind::LBracket) => self.parse_array_or_comprehension(),
-
-            // Block, Map, or Set
             Some(TokenKind::LBrace) => self.parse_brace_expr(),
 
             // Control flow
@@ -2203,57 +2379,27 @@ impl<'a> RecursiveParser<'a> {
             Some(TokenKind::Loop) => self.parse_loop_expr(Maybe::None),
             Some(TokenKind::While) => self.parse_while_expr(Maybe::None),
             Some(TokenKind::For) => self.parse_for_expr(Maybe::None),
-            // Labeled loops: 'label: loop/while/for
-            // Must check for colon after the lifetime - if missing, it's an unterminated char literal
-            Some(TokenKind::Lifetime(_)) => {
-                // Check if next token is colon (labeled loop pattern: 'label: loop)
-                if self.stream.peek_nth_kind(1) == Some(&TokenKind::Colon) {
-                    self.parse_labeled_loop()
-                } else {
-                    // No colon after 'x - this is likely an unterminated character literal
-                    // Consume the token and report E001
-                    let span = self.stream.current_span();
-                    let token = self
-                        .stream
-                        .advance()
-                        .ok_or_else(|| ParseError::unterminated_char(span))?;
-                    Err(ParseError::unterminated_char(token.span))
-                }
-            }
-
-            // Try expressions
+            Some(TokenKind::Lifetime(_)) => self.parse_primary_lifetime(),
             Some(TokenKind::Try) => self.parse_try_expr(),
 
-            // Async block: async { ... } or async move { ... }
-            // NOTE: These must come BEFORE the async closure cases to properly disambiguate
-            Some(TokenKind::Async) if self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace) => {
-                self.parse_async_expr()
-            }
+            // Async blocks and closures
             Some(TokenKind::Async)
-                if self.stream.peek_nth_kind(1) == Some(&TokenKind::Move)
-                    && self.stream.peek_nth_kind(2) == Some(&TokenKind::LBrace) =>
+                if self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace)
+                    || (self.stream.peek_nth_kind(1) == Some(&TokenKind::Move)
+                        && self.stream.peek_nth_kind(2) == Some(&TokenKind::LBrace)) =>
             {
                 self.parse_async_expr()
             }
-
-            // Closure (including empty closures: || expr)
-            Some(TokenKind::Pipe) | Some(TokenKind::PipePipe) => self.parse_closure_expr(),
-            // async |...| closure or async move |...| closure
+            Some(TokenKind::Pipe | TokenKind::PipePipe) => self.parse_closure_expr(),
             Some(TokenKind::Async)
                 if matches!(
                     self.stream.peek_nth_kind(1),
                     Some(&TokenKind::Pipe) | Some(&TokenKind::PipePipe)
-                ) =>
-            {
-                self.parse_closure_expr()
-            }
-            // async move |...| closure (not async move { block })
-            Some(TokenKind::Async)
-                if self.stream.peek_nth_kind(1) == Some(&TokenKind::Move)
+                ) || (self.stream.peek_nth_kind(1) == Some(&TokenKind::Move)
                     && matches!(
                         self.stream.peek_nth_kind(2),
                         Some(&TokenKind::Pipe) | Some(&TokenKind::PipePipe)
-                    ) =>
+                    )) =>
             {
                 self.parse_closure_expr()
             }
@@ -2266,193 +2412,50 @@ impl<'a> RecursiveParser<'a> {
                 self.parse_closure_expr()
             }
 
-            // Unsafe block
             Some(TokenKind::Unsafe) => self.parse_unsafe_expr(),
-
-            // Meta block (meta { ... }) vs meta as identifier
             Some(TokenKind::Meta) if self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace) => {
                 self.parse_meta_expr()
             }
-            // Meta keyword used as identifier when not followed by { (e.g., Ok(meta) => meta.is_file())
-            Some(TokenKind::Meta) => self.parse_path_or_record(),
+            Some(TokenKind::Meta) => self.parse_primary_keyword_as_path(allow_struct),
 
-            // Quote expression: `quote { token_tree }` or `quote(N) { token_tree }`
-            // Captures code as a token tree for staged metaprogramming
-            Some(TokenKind::QuoteKeyword) => self.parse_quote_expr(),
+            Some(TokenKind::QuoteKeyword) if allow_struct => self.parse_quote_expr(),
+            Some(TokenKind::Lift) if allow_struct => self.parse_lift_expr(),
+            Some(TokenKind::Inject) if allow_struct => self.parse_primary_inject(),
+            Some(TokenKind::Spawn) if allow_struct => self.parse_spawn_expr(),
 
-            // Stage escape expression: `$(stage N){ expr }`
-            // Used inside quote blocks to evaluate expressions at a specific compilation stage
-            Some(TokenKind::Dollar)
-                if self.stream.peek_nth_kind(1) == Some(&TokenKind::LParen)
-                    && self.stream.peek_nth_kind(2) == Some(&TokenKind::Stage) =>
-            {
-                self.parse_stage_escape_expr()
+            Some(TokenKind::Forall) => self.parse_primary_quantifier_or_path(true),
+            Some(TokenKind::Exists) => self.parse_primary_quantifier_or_path(false),
+            Some(TokenKind::Calc) => self.parse_primary_calc_or_path(allow_struct),
+
+            Some(TokenKind::Stream) if self.stream.peek_nth_kind(1) == Some(&TokenKind::LBracket) => {
+                self.parse_stream_expr()
             }
-
-            // Lift expression: `lift(expr)`
-            // Syntactic sugar for `$(stage current){ expr }` — moves compile-time value into generated code
-            Some(TokenKind::Lift) => self.parse_lift_expr(),
-
-            // Quantifier expressions: `forall x: T . body` / `exists x: T . body`
-            // (also parenthesized: `forall(x: T) body`). Empty-binder forms
-            // `forall . body` / `exists . body` are rejected with a precise
-            // diagnostic — see the matching arm in parse_primary above for
-            // the full rationale.
-            Some(TokenKind::Forall) => {
-                let next = self.stream.peek_nth_kind(1);
-                // Same balanced lookahead as `exists` (T0688): `forall`
-                // is equally a legal identifier.
-                let paren_is_quantifier = matches!(next, Some(TokenKind::LParen))
-                    && self.quantifier_paren_lookahead_is_quantifier(0);
-                if paren_is_quantifier
-                    || matches!(
-                        next,
-                        Some(TokenKind::Ident(_))
-                            | Some(TokenKind::Mut)
-                            | Some(TokenKind::Some)
-                            | Some(TokenKind::None)
-                            | Some(TokenKind::Ok)
-                            | Some(TokenKind::Err)
-                    )
-                {
-                    self.parse_forall_expr()
-                } else if matches!(next, Some(TokenKind::Dot)) {
-                    self.stream.advance(); // consume `forall`
-                    let span = self.stream.current_span();
-                    Err(ParseError::invalid_syntax(
-                        "`forall` requires at least one binder before `.`",
-                        span,
-                    )
-                    .with_help(
-                        "Add a binder: `forall x: T . body`, `forall x in xs . body`,\n\
-                         or `forall x . body` (type inferred). Empty `forall . body`\n\
-                         is not valid Verum.",
-                    ))
-                } else {
-                    let path = self.parse_simple_expr_path()?;
-                    Ok(Expr::path(path))
-                }
-            }
-            Some(TokenKind::Exists) => {
-                let next = self.stream.peek_nth_kind(1);
-                // `exists(` needs the balanced lookahead (T0688): a
-                // parenthesised TUPLE binder is a quantifier, a CALL of
-                // the stdlib fn `exists` is not — the follow token
-                // after the matching `)` decides.
-                let paren_is_quantifier = matches!(next, Some(TokenKind::LParen))
-                    && self.quantifier_paren_lookahead_is_quantifier(0);
-                if paren_is_quantifier
-                    || matches!(
-                        next,
-                        Some(TokenKind::Ident(_))
-                            | Some(TokenKind::Mut)
-                            | Some(TokenKind::Some)
-                            | Some(TokenKind::None)
-                            | Some(TokenKind::Ok)
-                            | Some(TokenKind::Err)
-                    )
-                {
-                    self.parse_exists_expr()
-                } else if matches!(next, Some(TokenKind::Dot)) {
-                    self.stream.advance(); // consume `exists`
-                    let span = self.stream.current_span();
-                    Err(ParseError::invalid_syntax(
-                        "`exists` requires at least one binder before `.`",
-                        span,
-                    )
-                    .with_help(
-                        "Add a binder: `exists x: T . body`, `exists x in xs . body`,\n\
-                         or `exists x . body` (type inferred). Empty `exists . body`\n\
-                         is not valid Verum.",
-                    ))
-                } else {
-                    let path = self.parse_simple_expr_path()?;
-                    Ok(Expr::path(path))
-                }
-            }
-            // Calculational proof block: calc { expr == { by ... } expr ... }
-            // Calculational proof block: calc { expr == { by ... } expr ... }
-            // Disambiguate: `calc {` is calc block, otherwise treat as identifier
-            Some(TokenKind::Calc) => {
-                if self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace) {
-                    let chain = self.parse_calc_chain()?;
-                    let span = chain.span;
-                    Ok(Expr::new(ExprKind::CalcBlock(chain), span))
-                } else {
-                    // Treat `calc` as an identifier
-                    self.parse_path_or_record()
-                }
-            }
-
-            // Stream comprehension or stream:: qualified path
-            // Disambiguate: `stream [...]` is comprehension, `stream::...` is a path
-            Some(TokenKind::Stream) => {
-                if self.stream.peek_nth_kind(1) == Some(&TokenKind::LBracket) {
-                    self.parse_stream_expr()
-                } else {
-                    // Treat `stream` as an identifier for qualified paths like `stream::map`
-                    self.parse_path_or_record()
-                }
-            }
-
-            // Tensor literal
+            Some(TokenKind::Stream) => self.parse_primary_keyword_as_path(allow_struct),
             Some(TokenKind::Tensor) => self.parse_tensor_literal(),
-
-            // Set comprehension: set{expr for pattern in iter ...}
-            // Disambiguate: `set {` is comprehension, `set::...` or `set.` is a path
-            Some(TokenKind::Set) => {
-                if self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace) {
-                    self.parse_set_comprehension()
-                } else {
-                    // Treat `set` as an identifier for qualified paths like `set::from`
-                    self.parse_path_or_record()
-                }
+            Some(TokenKind::Set)
+                if allow_struct && self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace) =>
+            {
+                self.parse_set_comprehension()
+            }
+            Some(TokenKind::Gen)
+                if allow_struct && self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace) =>
+            {
+                self.parse_generator_expression()
+            }
+            Some(TokenKind::Set | TokenKind::Gen) => {
+                self.parse_primary_keyword_as_path(allow_struct)
             }
 
-            // Generator expression: gen{expr for pattern in iter ...}
-            // Disambiguate: `gen {` is comprehension, `gen::...` or `gen.` is a path
-            Some(TokenKind::Gen) => {
-                if self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace) {
-                    self.parse_generator_expression()
-                } else {
-                    // Treat `gen` as an identifier for qualified paths
-                    self.parse_path_or_record()
-                }
-            }
-
-            // Inject expression: inject TypeName
-            Some(TokenKind::Inject) => {
-                let start_pos = self.stream.position();
-                self.stream.advance(); // consume 'inject'
-                let type_path = self.parse_path()?;
-                let span = self.stream.make_span(start_pos);
-                Ok(Expr::new(ExprKind::Inject { type_path }, span))
-            }
-
-            // Spawn expression
-            Some(TokenKind::Spawn) => self.parse_spawn_expr(),
-
-            // Select expression for async multiplexing
-            // Disambiguate: `select { }` or `select biased { }` is expression, `select(...)` is function call
             Some(TokenKind::Select) if self.is_select_expr_lookahead() => self.parse_select_expr(),
-            // select followed by ( or . or other - treat as path/function call
-            // Use single-segment parsing to leave `.` for postfix processing
             Some(TokenKind::Select) => {
                 let path = self.parse_simple_expr_path()?;
                 Ok(Expr::path(path))
             }
-
-            // Nursery expression for structured concurrency: ensures all spawned tasks
-            // complete before the nursery scope exits (no orphan tasks)
-            // Grammar: nursery_expr = 'nursery' , [ nursery_options ] , block_expr , [ nursery_handlers ] ;
-            // Disambiguate: `nursery { ... }` or `nursery( options ) { ... }` is nursery expression
             Some(TokenKind::Nursery) if self.is_nursery_expr_lookahead() => {
                 self.parse_nursery_expr()
             }
-            // nursery followed by =, ., or other - treat as identifier
-            Some(TokenKind::Nursery) => self.parse_path_or_record(),
+            Some(TokenKind::Nursery) => self.parse_primary_keyword_as_path(allow_struct),
 
-            // Anonymous function expression: fn(params) [using [...]] [-> Type] { body }
             Some(TokenKind::Fn)
                 if matches!(
                     self.stream.peek_nth_kind(1),
@@ -2462,101 +2465,62 @@ impl<'a> RecursiveParser<'a> {
                 self.parse_anonymous_fn_expr()
             }
 
-            // Context system keywords used as identifiers in expressions
-            Some(TokenKind::Context) | Some(TokenKind::Recover) => self.parse_path_or_record(),
-
-            // Pattern matching keyword used as identifier in expressions
-            Some(TokenKind::ActivePattern) => self.parse_path_or_record(),
-
-            // Protocol, Internal, and Protected keywords used as identifiers in expressions
-            // (e.g., socket(domain, sock_type, protocol), internal/protected field access)
-            Some(TokenKind::Protocol) | Some(TokenKind::Internal) | Some(TokenKind::Protected) => {
-                self.parse_path_or_record()
-            }
-
-            // Contextual keywords used as identifiers in expressions
-            // Note: Only add keywords NOT already handled elsewhere in this match
-            Some(TokenKind::Stage)
-            | Some(TokenKind::By)
-            | Some(TokenKind::Field)
-            | Some(TokenKind::Layer)
-            | Some(TokenKind::Extends)
-            | Some(TokenKind::Throws)
-            | Some(TokenKind::Requires)
-            | Some(TokenKind::Linear)
-            | Some(TokenKind::Ffi)
-            | Some(TokenKind::Mount)
-            | Some(TokenKind::Inductive)
-            | Some(TokenKind::Cofix)
-            | Some(TokenKind::Implies)
-            | Some(TokenKind::Volatile)
-            | Some(TokenKind::View) => self.parse_path_or_record(),
-
-            // Keywords that start expressions
             Some(TokenKind::Break) => self.parse_break_expr(),
             Some(TokenKind::Continue) => self.parse_continue_expr(),
             Some(TokenKind::Return) => self.parse_return_expr(),
             Some(TokenKind::Throw) => self.parse_throw_expr(),
             Some(TokenKind::Yield) => self.parse_yield_expr(),
-
-            // Meta-function expressions: @file, @line, @cfg(cond), @const(expr), etc.
             Some(TokenKind::At) => self.parse_meta_function_expr(),
-
-            // typeof expression: `typeof(expr)` returns runtime type information
             Some(TokenKind::Typeof) => self.parse_typeof_expr(),
+            Some(TokenKind::Dollar) => self.parse_primary_dollar(allow_struct),
 
-            // Splice operator '$' — allowed in meta rule bodies and quote blocks
-            Some(TokenKind::Dollar) => {
-                if self.in_meta_body {
-                    let start = self.stream.position();
-                    self.stream.advance();
-                    let name = self.consume_ident()?;
-                    let prefixed = Text::from(format!("${}", name));
-                    let span = self.stream.make_span(start);
-                    Ok(Expr::path(verum_ast::ty::Path::single(
-                        verum_ast::Ident::new(prefixed, span),
-                    )))
-                } else {
-                    let span = self.stream.current_span();
-                    Err(ParseError::meta_splice_outside_quote(span))
-                }
-            }
+            // Contextual & proof keywords allowed as identifiers in expressions
+            Some(
+                TokenKind::Context
+                | TokenKind::Recover
+                | TokenKind::ActivePattern
+                | TokenKind::Protocol
+                | TokenKind::Internal
+                | TokenKind::Protected
+                | TokenKind::Stage
+                | TokenKind::By
+                | TokenKind::Field
+                | TokenKind::Layer
+                | TokenKind::Extends
+                | TokenKind::Throws
+                | TokenKind::Requires
+                | TokenKind::Linear
+                | TokenKind::Ffi
+                | TokenKind::Mount
+                | TokenKind::Inductive
+                | TokenKind::Cofix
+                | TokenKind::Implies
+                | TokenKind::Volatile
+                | TokenKind::View
+                | TokenKind::Assumption
+                | TokenKind::Trivial
+                | TokenKind::Qed
+                | TokenKind::Cases
+                | TokenKind::Invariant
+                | TokenKind::Ensures
+                | TokenKind::Auto
+                | TokenKind::Proof
+                | TokenKind::Omega
+                | TokenKind::Ring
+                | TokenKind::Simp
+                | TokenKind::Blast
+                | TokenKind::Smt
+                | TokenKind::Have
+                | TokenKind::Show
+                | TokenKind::Suffices
+                | TokenKind::Obtain
+                | TokenKind::Induction
+                | TokenKind::Contradiction
+                | TokenKind::Link
+                | TokenKind::With,
+            ) => self.parse_primary_keyword_as_path(allow_struct),
 
-            // Proof-related keywords that can be used as proof term expressions
-            // or as identifiers in non-proof contexts (e.g., `let cases = ...`)
-            Some(TokenKind::Assumption)
-            | Some(TokenKind::Trivial)
-            | Some(TokenKind::Qed)
-            | Some(TokenKind::Cases)
-            | Some(TokenKind::Invariant)
-            | Some(TokenKind::Ensures)
-            | Some(TokenKind::Auto)
-            | Some(TokenKind::Proof)
-            | Some(TokenKind::Omega)
-            | Some(TokenKind::Ring)
-            | Some(TokenKind::Simp)
-            | Some(TokenKind::Blast)
-            | Some(TokenKind::Smt)
-            | Some(TokenKind::Have)
-            | Some(TokenKind::Show)
-            | Some(TokenKind::Suffices)
-            | Some(TokenKind::Obtain)
-            | Some(TokenKind::Induction)
-            | Some(TokenKind::Contradiction)
-            | Some(TokenKind::Link)
-            | Some(TokenKind::With) => self.parse_path_or_record(),
-
-            Some(kind) => {
-                let span = self.stream.current_span();
-                Err(ParseError::invalid_syntax(
-                    format!("unexpected token in expression: {}", kind.description()),
-                    span,
-                ))
-            }
-            None => {
-                let span = self.stream.current_span();
-                Err(ParseError::unexpected_eof(&[], span))
-            }
+            _ => self.parse_primary_unexpected(),
         }
     }
 
@@ -2612,69 +2576,40 @@ impl<'a> RecursiveParser<'a> {
     /// Implementation of try_parse_postfix with option to disable struct literal parsing.
     /// When `allow_struct` is false, `.field {` is NOT parsed as a variant constructor,
     /// allowing `for x in obj.field { }` to work correctly.
+    fn reject_turbofish_postfix(&self) -> ParseResult<(Expr, bool)> {
+        let span = self.stream.current_span();
+        Err(ParseError::invalid_syntax(
+            "Rust-style turbofish `::<T>` is not valid Verum",
+            span,
+        )
+        .with_help(
+            "Verum uses the spaceless generic-call form. Drop the `::`:\n\
+             \n    foo<T>(args)         instead of   foo::<T>(args)\n\
+             \n    obj.method<T>(args)  instead of   obj.method::<T>(args)\n\
+             \n(`::` is not a token in `grammar/verum.ebnf`.)",
+        ))
+    }
+
     fn try_parse_postfix_impl(
         &mut self,
         lhs: Expr,
         allow_struct: bool,
     ) -> ParseResult<(Expr, bool)> {
         match self.stream.peek_kind() {
-            // Field access, tuple index, method call, or await: .field, .0, .method(args), .await
             Some(TokenKind::Dot) => self.parse_member_postfix(lhs, allow_struct),
-
-            // Optional chaining: ?.field
             Some(TokenKind::QuestionDot) => self.parse_optional_postfix(lhs),
-
-            // Generic function call: func<T, U>(args)
-            // Detect when < followed by valid type args and then >()
             Some(TokenKind::Lt)
                 if matches!(&lhs.kind, ExprKind::Path(_))
                     && self.is_generic_func_call_lookahead() =>
             {
                 self.parse_generic_call_postfix(lhs)
             }
-
-            // Rust-style turbofish `::<T1, T2>(args)` — REJECTED in Verum.
-            //
-
-            // Per `grammar/verum.ebnf` paths use `.` and generic calls use the
-            // spaceless `foo<T>(args)` form. `::` is not a Verum token; any
-            // call site spelled `foo::<T>(args)` is a porting artefact from
-            // Rust and must be rewritten to `foo<T>(args)`.
-            //
-
-            // We refuse with a precise diagnostic so the user can mechanically
-            // remove the `::` (this is the most common case) instead of
-            // chasing a downstream parse error.
             Some(TokenKind::ColonColon) if self.stream.peek_nth_kind(1) == Some(&TokenKind::Lt) => {
-                let span = self.stream.current_span();
-                Err(ParseError::invalid_syntax(
-                    "Rust-style turbofish `::<T>` is not valid Verum",
-                    span,
-                )
-                .with_help(
-                    "Verum uses the spaceless generic-call form. Drop the `::`:\n\
-                     \n    foo<T>(args)         instead of   foo::<T>(args)\n\
-                     \n    obj.method<T>(args)  instead of   obj.method::<T>(args)\n\
-                     \n(`::` is not a token in `grammar/verum.ebnf`.)",
-                ))
+                self.reject_turbofish_postfix()
             }
-
-            // Function call: (args)
             Some(TokenKind::LParen) => self.parse_call_postfix(lhs),
-
-            // Index: [index]
             Some(TokenKind::LBracket) => self.parse_index_postfix(lhs),
-
-            // Try operator: ?
             Some(TokenKind::Question) => self.parse_try_postfix(lhs),
-
-            // NOTE: `is` is NOT a postfix operator — it's an infix comparison operator
-            // like `==` and must be handled in parse_expr_bp / parse_expr_bp_no_struct.
-            // Handling it here would cause `*r is Some` to parse as `*(r is Some)`
-            // instead of the correct `(*r) is Some`, because postfix ops in
-            // parse_prefix_expr bind tighter than prefix unary operators.
-
-            // No postfix found - return lhs unchanged
             _ => Ok((lhs, false)),
         }
     }
@@ -4040,39 +3975,69 @@ impl<'a> RecursiveParser<'a> {
     // ========================================================================
 
     fn parse_paren_or_tuple(&mut self) -> ParseResult<Expr> {
-        let start_pos = self.stream.position();
-        self.stream.expect(TokenKind::LParen)?;
-
-        // Empty tuple
-        if self.stream.check(&TokenKind::RParen) {
-            self.stream.advance();
-            let span = self.stream.make_span(start_pos);
-            return Ok(Expr::new(ExprKind::Tuple(List::new()), span));
+        let mut entered_depth = 0usize;
+        let result = self.parse_paren_or_tuple_inner(&mut entered_depth);
+        while entered_depth > 0 {
+            self.exit_recursion();
+            entered_depth -= 1;
         }
+        result
+    }
 
-        // Parse first expression
-        let first = self.parse_expr()?;
-
-        // Check if it's a tuple or parenthesized expression
+    fn finish_paren_or_tuple_from_first(
+        &mut self,
+        start_pos: usize,
+        first: Expr,
+    ) -> ParseResult<Expr> {
         if self.stream.consume(&TokenKind::Comma).is_some() {
-            // It's a tuple
             let mut elements = vec![first];
-
-            // Parse remaining elements
             if !self.stream.check(&TokenKind::RParen) {
                 let rest = self.comma_separated(|p| p.parse_expr())?;
                 elements.extend(rest);
             }
-
             self.stream.expect(TokenKind::RParen)?;
             let span = self.stream.make_span(start_pos);
             Ok(Expr::new(ExprKind::Tuple(elements.into()), span))
         } else {
-            // Parenthesized expression
             self.stream.expect(TokenKind::RParen)?;
             let span = self.stream.make_span(start_pos);
             Ok(Expr::new(ExprKind::Paren(Box::new(first)), span))
         }
+    }
+
+    fn parse_paren_or_tuple_inner(&mut self, entered_depth: &mut usize) -> ParseResult<Expr> {
+        let first_start = self.stream.position();
+        self.stream.expect(TokenKind::LParen)?;
+
+        let mut open_parens = vec![first_start];
+        while self.stream.check(&TokenKind::LParen) {
+            self.enter_recursion()?;
+            *entered_depth += 1;
+            let pos = self.stream.position();
+            self.stream.advance();
+            open_parens.push(pos);
+        }
+
+        let inner_start = open_parens.pop().unwrap_or(first_start);
+        let mut expr = if self.stream.check(&TokenKind::RParen) {
+            self.stream.advance();
+            let span = self.stream.make_span(inner_start);
+            Expr::new(ExprKind::Tuple(List::new()), span)
+        } else {
+            let first = self.parse_expr()?;
+            self.finish_paren_or_tuple_from_first(inner_start, first)?
+        };
+
+        while let Some(outer_start) = open_parens.pop() {
+            if *entered_depth > 0 {
+                self.exit_recursion();
+                *entered_depth -= 1;
+            }
+            expr = self.continue_expr_from_lhs(expr, outer_start + 1, 0)?;
+            expr = self.finish_paren_or_tuple_from_first(outer_start, expr)?;
+        }
+
+        Ok(expr)
     }
 
     fn parse_array_or_comprehension(&mut self) -> ParseResult<Expr> {
@@ -4452,93 +4417,17 @@ impl<'a> RecursiveParser<'a> {
     /// - { expr , expr ... } -> set (no colons)
     /// - { let ... } or { stmt; ... } -> block
     fn parse_brace_expr(&mut self) -> ParseResult<Expr> {
-        let start_pos = self.stream.position();
-        self.stream.expect(TokenKind::LBrace)?;
-
-        // Empty braces: default to empty map
-        if self.stream.check(&TokenKind::RBrace) {
-            self.stream.advance();
-            let span = self.stream.make_span(start_pos);
-            return Ok(Expr::new(
-                ExprKind::MapLiteral {
-                    entries: List::new(),
-                },
-                span,
-            ));
-        }
-
-        // Lookahead to determine what kind of expression this is
-        // We need to check if this looks like:
-        // 1. A statement (let, expr;) -> block
-        // 2. expr : expr -> map
-        // 3. expr , expr -> set
-
-        // If we see 'let', it's definitely a block
-        if self.stream.check(&TokenKind::Let) {
-            // Reset and parse as block
-            self.stream.reset_to(start_pos);
-            return self.parse_block_expr();
-        }
-
-        // Save position to potentially backtrack
-        let lookahead_pos = self.stream.position();
-
-        // Try to parse first expression
-        let first_expr_result = self.parse_expr();
-
-        if first_expr_result.is_ok() {
-            // Check what follows the expression
-            if self.stream.check(&TokenKind::Colon) {
-                // It's a map: { expr : expr, ... }
-                self.stream.reset_to(start_pos);
-                return self.parse_map_literal();
-            } else if self.stream.check(&TokenKind::Comma) {
-                // It's a set: { expr, expr, ... }
-                self.stream.reset_to(start_pos);
-                return self.parse_set_literal();
-            } else if self.stream.check(&TokenKind::Semicolon) {
-                // It's a block: { expr; ... }
-                self.stream.reset_to(start_pos);
-                return self.parse_block_expr();
-            } else if self.stream.check(&TokenKind::RBrace) {
-                // Single expression followed by } - this is ambiguous!
-                // It could be:
-                // 1. A block with trailing expression: { x }
-                // 2. A single-element set: { x }
-                // We default to block to preserve backward compatibility
-                // Users should use explicit Set constructor for single-element sets
-                self.stream.reset_to(start_pos);
-                return self.parse_block_expr();
-            }
-        }
-
-        // Default to block if we can't determine
-        self.stream.reset_to(start_pos);
-        self.parse_block_expr()
+        self.parse_brace_expr_iterative()
     }
 
-    /// Parse a map literal or map comprehension: { key: value, ... } or { k: v for ... }
+    /// Finish a map literal or map comprehension after the opening `{` and first key expression.
     /// Grammar: '{' expression ':' expression ('for' pattern 'in' expression ... | (',' expression ':' expression)*) '}'
-    fn parse_map_literal(&mut self) -> ParseResult<Expr> {
-        let start_pos = self.stream.position();
-        self.stream.expect(TokenKind::LBrace)?;
-
+    pub(crate) fn finish_map_literal_or_comprehension(
+        &mut self,
+        open_brace_span: Span,
+        key: Expr,
+    ) -> ParseResult<Expr> {
         let mut entries = Vec::new();
-
-        // Empty map
-        if self.stream.check(&TokenKind::RBrace) {
-            self.stream.advance();
-            let span = self.stream.make_span(start_pos);
-            return Ok(Expr::new(
-                ExprKind::MapLiteral {
-                    entries: List::new(),
-                },
-                span,
-            ));
-        }
-
-        // Parse first key-value pair (using comprehension_expr to stop at 'for')
-        let key = self.parse_comprehension_expr()?;
         self.stream.expect(TokenKind::Colon)?;
         let value = self.parse_comprehension_expr()?;
 
@@ -4546,8 +4435,18 @@ impl<'a> RecursiveParser<'a> {
         if self.stream.check(&TokenKind::For) {
             self.stream.advance(); // consume 'for'
             let clauses = self.parse_brace_comprehension_clauses()?;
-            self.stream.expect(TokenKind::RBrace)?;
-            let span = self.stream.make_span(start_pos);
+            if self.is_aborted() {
+                return Err(ParseError::invalid_syntax(
+                    "parsing aborted due to safety limit",
+                    self.stream.current_span(),
+                ));
+            }
+            let end_token = self.stream.expect(TokenKind::RBrace)?;
+            let span = Span::new(
+                open_brace_span.start,
+                end_token.span.end,
+                open_brace_span.file_id,
+            );
             return Ok(Expr::new(
                 ExprKind::MapComprehension {
                     key_expr: Box::new(key),
@@ -4579,8 +4478,18 @@ impl<'a> RecursiveParser<'a> {
             entries.push((key, value));
         }
 
-        self.stream.expect(TokenKind::RBrace)?;
-        let span = self.stream.make_span(start_pos);
+        if self.is_aborted() {
+            return Err(ParseError::invalid_syntax(
+                "parsing aborted due to safety limit",
+                self.stream.current_span(),
+            ));
+        }
+        let end_token = self.stream.expect(TokenKind::RBrace)?;
+        let span = Span::new(
+            open_brace_span.start,
+            end_token.span.end,
+            open_brace_span.file_id,
+        );
         Ok(Expr::new(
             ExprKind::MapLiteral {
                 entries: entries.into(),
@@ -4589,37 +4498,18 @@ impl<'a> RecursiveParser<'a> {
         ))
     }
 
-    /// Parse a set literal: { elem1, elem2, ... }
-    fn parse_set_literal(&mut self) -> ParseResult<Expr> {
-        let start_pos = self.stream.position();
-        self.stream.expect(TokenKind::LBrace)?;
+    /// Finish a set literal after the opening `{` and first element expression.
+    pub(crate) fn finish_set_literal(
+        &mut self,
+        open_brace_span: Span,
+        first: Expr,
+    ) -> ParseResult<Expr> {
+        let mut elements = vec![first];
 
-        let mut elements = Vec::new();
-
-        // Empty set (though we default to map for {})
-        if self.stream.check(&TokenKind::RBrace) {
-            self.stream.advance();
-            let span = self.stream.make_span(start_pos);
-            return Ok(Expr::new(
-                ExprKind::SetLiteral {
-                    elements: List::new(),
-                },
-                span,
-            ));
-        }
-
-        // Parse elements
-        loop {
+        // Parse remaining comma-separated elements
+        while self.stream.consume(&TokenKind::Comma).is_some() {
             // Safety: prevent infinite loop
             if !self.tick() || self.is_aborted() {
-                break;
-            }
-
-            let elem = self.parse_expr()?;
-            elements.push(elem);
-
-            // Check for comma
-            if self.stream.consume(&TokenKind::Comma).is_none() {
                 break;
             }
 
@@ -4627,10 +4517,23 @@ impl<'a> RecursiveParser<'a> {
             if self.stream.check(&TokenKind::RBrace) {
                 break;
             }
+
+            let elem = self.parse_expr()?;
+            elements.push(elem);
         }
 
-        self.stream.expect(TokenKind::RBrace)?;
-        let span = self.stream.make_span(start_pos);
+        if self.is_aborted() {
+            return Err(ParseError::invalid_syntax(
+                "parsing aborted due to safety limit",
+                self.stream.current_span(),
+            ));
+        }
+        let end_token = self.stream.expect(TokenKind::RBrace)?;
+        let span = Span::new(
+            open_brace_span.start,
+            end_token.span.end,
+            open_brace_span.file_id,
+        );
         Ok(Expr::new(
             ExprKind::SetLiteral {
                 elements: elements.into(),
@@ -4679,16 +4582,22 @@ impl<'a> RecursiveParser<'a> {
 
     fn parse_call_args(&mut self) -> ParseResult<Vec<Expr>> {
         let open_paren_span = self.expect_call_start()?;
-
-        if self.stream.check(&TokenKind::RParen) {
-            self.stream.advance();
-            return Ok(Vec::new());
+        let mut args = Vec::new();
+        if !self.stream.check(&TokenKind::RParen) {
+            loop {
+                if !self.tick() || self.is_aborted() {
+                    break;
+                }
+                if self.stream.check(&TokenKind::RParen) || self.stream.at_end() {
+                    break;
+                }
+                args.push(self.parse_call_arg()?);
+                if self.stream.consume(&TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
         }
-
-        let args = self.comma_separated(|p| p.parse_call_arg())?;
-
         self.expect_call_end(open_paren_span)?;
-
         Ok(args)
     }
 
@@ -4730,7 +4639,7 @@ impl<'a> RecursiveParser<'a> {
         {
             self.parse_named_call_arg()
         } else {
-            self.parse_expr()
+            self.parse_expr_with_subject(0, false)
         }
     }
 
@@ -4756,33 +4665,52 @@ impl<'a> RecursiveParser<'a> {
     // ========================================================================
 
     fn parse_if_expr(&mut self) -> ParseResult<Expr> {
-        let start_pos = self.stream.position();
-        self.stream.expect(TokenKind::If)?;
-
-        let condition = self.parse_if_condition()?;
-        let then_branch = self.parse_block()?;
-
-        let else_branch = if self.stream.consume(&TokenKind::Else).is_some() {
-            if self.stream.check(&TokenKind::If) {
-                // else if
-                Maybe::Some(Box::new(self.parse_if_expr()?))
-            } else {
-                // else block
-                Maybe::Some(Box::new(self.parse_block_expr()?))
+        let mut branches: Vec<(usize, IfCondition, Block)> = Vec::new();
+        let else_branch = loop {
+            if !self.tick() || self.is_aborted() {
+                return Err(ParseError::invalid_syntax(
+                    "parsing aborted due to safety limit",
+                    self.stream.current_span(),
+                ));
             }
-        } else {
-            Maybe::None
+            let start_pos = self.stream.position();
+            self.stream.expect(TokenKind::If)?;
+            let condition = self.parse_if_condition()?;
+            let then_branch = self.parse_block()?;
+            branches.push((start_pos, condition, then_branch));
+
+            if self.stream.consume(&TokenKind::Else).is_some() {
+                if self.stream.check(&TokenKind::If) {
+                    continue;
+                }
+                break Maybe::Some(Box::new(self.parse_block_expr()?));
+            }
+            break Maybe::None;
         };
 
-        let span = self.stream.make_span(start_pos);
-        Ok(Expr::new(
-            ExprKind::If {
-                condition: Box::new(condition),
-                then_branch,
-                else_branch,
-            },
-            span,
-        ))
+        let mut current_else = else_branch;
+        let mut result: Option<Expr> = None;
+        while let Some((start_pos, condition, then_branch)) = branches.pop() {
+            let span = self.stream.make_span(start_pos);
+            let expr = Expr::new(
+                ExprKind::If {
+                    condition: Box::new(condition),
+                    then_branch,
+                    else_branch: current_else,
+                },
+                span,
+            );
+            current_else = Maybe::Some(Box::new(expr));
+            result = None;
+        }
+        let Some(boxed) = current_else else {
+            return Err(ParseError::invalid_syntax(
+                "expected if expression",
+                self.stream.current_span(),
+            ));
+        };
+        let _ = result;
+        Ok(*boxed)
     }
 
     fn parse_if_condition(&mut self) -> ParseResult<IfCondition> {

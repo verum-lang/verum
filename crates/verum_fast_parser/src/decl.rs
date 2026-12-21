@@ -128,12 +128,12 @@ impl<'a> RecursiveParser<'a> {
                     }
                     Err(e) => {
                         self.error(e);
+                        if self.is_aborted() {
+                            break;
+                        }
                         self.synchronize();
                         if self.stream.position() == pos_before && !self.stream.at_end() {
                             self.stream.advance();
-                        }
-                        if self.is_aborted() {
-                            break;
                         }
                         continue;
                     }
@@ -161,6 +161,9 @@ impl<'a> RecursiveParser<'a> {
                     }
 
                     self.error(e);
+                    if self.is_aborted() {
+                        break;
+                    }
                     self.synchronize();
 
                     // Safety: If synchronize() didn't advance (e.g., stuck on RBrace),
@@ -177,11 +180,15 @@ impl<'a> RecursiveParser<'a> {
             }
         }
 
-        // If aborted due to safety limit, return error immediately
+        // If aborted due to safety limit, return the recorded error with its
+        // original source span rather than synthesizing a zero-span error.
         if self.is_aborted() {
+            if let Some(last) = self.errors.pop() {
+                return Err(last);
+            }
             return Err(ParseError::invalid_syntax(
                 "parsing aborted due to safety limit (possible infinite loop)",
-                Span::new(0, 0, self.file_id),
+                self.stream.current_span(),
             ));
         }
 

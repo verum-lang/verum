@@ -8,12 +8,51 @@
 //! - Provide statements: `provide ContextName = expr;`
 //! - Empty statements: `;`
 
-use verum_ast::{Block, Expr, ExprKind, Pattern, Span, Stmt, StmtKind, Type};
+use verum_ast::{Attribute, Block, Expr, ExprKind, Pattern, Span, Stmt, StmtKind, Type};
 use verum_common::{Heap, List, Maybe, Text};
 use verum_lexer::{Token, TokenKind};
 
 use crate::error::{ParseError, ParseErrorKind};
 use crate::parser::{ParseResult, RecursiveParser};
+
+pub(crate) enum BraceOutcome {
+    Block(Block),
+    Expr(Expr),
+}
+
+enum BlockFrameWrapper {
+    /// Root of `parse_block()` (always produces `Block`).
+    RootBlock,
+    /// Root of `parse_brace_expr()` (produces `Expr`: `Block`, `MapLiteral`, `MapComprehension`, or `SetLiteral`).
+    RootExpr,
+    /// Nested `{ ... }` inside a block (may convert to Map/Set if first expr is followed by `:` or `,`).
+    PlainBlock,
+    /// `ghost { ... }` inside a block.
+    GhostBlock,
+    /// `unsafe { ... }` inside a block.
+    UnsafeBlock,
+    /// `async [move] { ... }` inside a block.
+    AsyncBlock,
+    /// `meta { ... }` inside a block.
+    MetaBlock,
+}
+
+struct BlockFrame {
+    open_brace_span: Span,
+    expr_start_span: Span,
+    expr_start_pos: usize,
+    attributes: Vec<Attribute>,
+    can_be_map_or_set: bool,
+    wrapper: BlockFrameWrapper,
+    stmts: Vec<Stmt>,
+    tail_expr: Maybe<Heap<Expr>>,
+}
+
+enum BlockStmtStep {
+    Continue,
+    SetTailExpr(Heap<Expr>),
+    Abort(Box<ParseError>),
+}
 
 // ============================================================================
 // Hand-written Recursive Descent API
@@ -33,309 +72,860 @@ impl<'a> RecursiveParser<'a> {
 
         // E048: Empty statement (standalone semicolon) is not allowed
         if self.stream.check(&TokenKind::Semicolon) {
-            let span = self.stream.current_span();
-            return Err(ParseError::invalid_syntax(
-                "empty statement (standalone `;`) is not allowed; remove the extra semicolon",
-                span,
-            ));
+            return self.err_empty_stmt();
         }
 
-        // Special case: if we see @ followed by identifier/keyword and it's NOT followed
-        // by a declaration keyword, treat it as an expression statement (macro call)
-        // This handles: @log_debug("msg"); vs @derive(Clone) type Foo = ...;
-        if self.stream.check(&TokenKind::At) {
-            // Peek ahead to see what follows the @ construct
-            if self.looks_like_macro_call_not_attribute() {
-                // This is a macro call expression statement, not an attribute
-                return self.parse_expr_stmt();
-            }
+        if self.stream.check(&TokenKind::At) && self.looks_like_macro_call_not_attribute() {
+            return self.parse_expr_stmt();
         }
 
-        // Parse attributes before statements (e.g., @unroll for i in ..., @likely if ...)
-        // Attributes like @unroll, @likely, @cold can precede statements and expressions
-        let attributes = self.parse_attributes()?;
+        let mut attributes = self.parse_attributes()?;
+        let mut stmt = self.parse_stmt_dispatch(start_pos, &mut attributes)?;
+        if !attributes.is_empty() {
+            stmt.attributes = attributes;
+        }
+        Ok(stmt)
+    }
 
-        // Try to parse different statement types
-        // Order matters: let-else must be tried before let
-        let mut stmt = if self.stream.check(&TokenKind::Let) {
-            // Try let-else first (requires lookahead)
+    fn err_empty_stmt(&self) -> ParseResult<Stmt> {
+        let span = self.stream.current_span();
+        Err(ParseError::invalid_syntax(
+            "empty statement (standalone `;`) is not allowed; remove the extra semicolon",
+            span,
+        ))
+    }
+
+    fn parse_stmt_dispatch(
+        &mut self,
+        start_pos: usize,
+        attributes: &mut Vec<Attribute>,
+    ) -> ParseResult<Stmt> {
+        if self.stream.check(&TokenKind::Let) {
             if self.looks_like_let_else() {
-                self.parse_let_else_stmt()?
-            } else {
-                self.parse_let_stmt()?
+                return self.parse_let_else_stmt();
             }
-        } else if self.stream.check(&TokenKind::Defer) {
-            self.parse_defer_stmt()?
-        } else if self.stream.check(&TokenKind::Errdefer) {
-            self.parse_errdefer_stmt()?
-        } else if self.stream.check(&TokenKind::Provide) {
-            self.parse_provide_stmt()?
-        } else if self.stream.check(&TokenKind::Type)
+            return self.parse_let_stmt();
+        }
+        if self.stream.check(&TokenKind::Defer) {
+            return self.parse_defer_stmt();
+        }
+        if self.stream.check(&TokenKind::Errdefer) {
+            return self.parse_errdefer_stmt();
+        }
+        if self.stream.check(&TokenKind::Provide) {
+            return self.parse_provide_stmt();
+        }
+        if self.is_local_item_stmt_start() {
+            return self.parse_local_item_stmt(attributes);
+        }
+        if self.stream.check(&TokenKind::Invariant) || self.stream.check(&TokenKind::Decreases) {
+            return self.parse_loop_annotation_stmt(start_pos);
+        }
+        if self.stream.check(&TokenKind::For)
+            || self.stream.check(&TokenKind::While)
+            || self.stream.check(&TokenKind::Loop)
+        {
+            return self.parse_control_flow_loop_stmt();
+        }
+        if let Some(TokenKind::Ident(name)) = self.stream.peek_kind() {
+            if name.as_str() == "ghost" {
+                return self.parse_ghost_stmt(start_pos);
+            }
+        }
+        self.parse_expr_stmt()
+    }
+
+    fn is_local_item_stmt_start(&self) -> bool {
+        self.stream.check(&TokenKind::Type)
             || self.stream.check(&TokenKind::Fn)
             || self.stream.check(&TokenKind::Const)
             || self.stream.check(&TokenKind::Mount)
             || self.stream.check(&TokenKind::Static)
             || self.stream.check(&TokenKind::Implement)
             || self.stream.check(&TokenKind::Context)
-            // Check for "async fn|context" vs "async { }" - only treat as item if followed by fn/context
-            || (self.stream.check(&TokenKind::Async) && matches!(
-                self.stream.peek_nth_kind(1),
-                Some(TokenKind::Fn) | Some(TokenKind::Context)
-            ))
-            || self.stream.check(&TokenKind::Pure)   // pure fn, pure async fn
-            // Check for "meta fn" vs "meta { }" - only treat as item if followed by fn/async
-            || (self.stream.check(&TokenKind::Meta) && matches!(
-                self.stream.peek_nth_kind(1),
-                Some(TokenKind::Fn) | Some(TokenKind::Async)
-            ))
-            || self.stream.check(&TokenKind::Extern) // extern fn
-            // Check for "unsafe fn" vs "unsafe { }" - only treat as item if followed by fn
-            || (self.stream.check(&TokenKind::Unsafe) && self.stream.peek_nth_kind(1) == Some(&TokenKind::Fn))
-        {
-            // Local item declaration: type, fn, const, static, implement, import,
-            // or function with modifiers (async, pure, meta, unsafe, extern) inside a block
-            let mut item = self.parse_item()?;
-            // Merge pre-parsed attributes into the item. parse_item() parses its own
-            // attributes from the token stream, but when @attr is followed by `fn`,
-            // parse_stmt consumes the attribute first. Prepend those to the item.
-            if !attributes.is_empty() {
-                let mut merged = List::from(attributes.clone());
-                merged.extend(item.attributes.iter().cloned());
-                item.attributes = merged;
-                // Also propagate to the inner FunctionDecl if present
-                if let verum_ast::ItemKind::Function(ref mut func) = item.kind {
-                    let mut func_merged = List::new();
-                    for attr in &attributes {
-                        func_merged.push(attr.clone());
-                    }
-                    func_merged.extend(func.attributes.iter().cloned());
-                    func.attributes = func_merged;
-                }
-            }
-            Stmt::new(StmtKind::Item(item.clone()), item.span)
-        } else if self.stream.check(&TokenKind::Invariant)
-            || self.stream.check(&TokenKind::Decreases)
-        {
-            // Loop annotation statements: `invariant expr;` or `decreases expr;`
-            // These can appear inside loop bodies for verification annotations.
-            // Parse the keyword and expression, then wrap as an expression statement.
-            self.stream.advance(); // consume invariant/decreases keyword
-            let expr = self.parse_expr_no_struct()?;
-            let has_semi = self.stream.consume(&TokenKind::Semicolon).is_some();
-            let span = self.stream.make_span(start_pos);
-            // Treat as an expression statement - the verifier will pick up the
-            // invariant/decreases semantics from the surrounding loop context
-            Stmt::new(StmtKind::Expr { expr, has_semi }, span)
-        } else if self.stream.check(&TokenKind::For)
-            || self.stream.check(&TokenKind::While)
-            || self.stream.check(&TokenKind::Loop)
-        {
-            // Block-form control flow statements (for, while, loop).
-            // These end at their closing brace and should NOT allow binary operators
-            // to follow without explicit grouping. This prevents:
-            //  for i in 0..n { body }
-            //  *ptr = value;
-            // from being parsed as: (for_loop) * (ptr = value)
-            //
-
-            // Note: `if`, `match`, and `unsafe` are excluded because they return values and
-            // are commonly used in expressions like: let x = if cond { a } else { b };
-            // or: unsafe { func() } >= threshold
-            let expr = self.parse_prefix_expr()?;
-            let span = expr.span;
-            let has_semi = self.stream.consume(&TokenKind::Semicolon).is_some();
-            Stmt::new(StmtKind::Expr { expr, has_semi }, span)
-        } else if let Some(TokenKind::Ident(name)) = self.stream.peek_kind() {
-            if name.as_str() == "ghost" {
-                // Ghost blocks and ghost statements: ghost { ... }, ghost invariant { ... }
-                // These are verification-only constructs, erased at runtime
-                match self.stream.peek_nth_kind(1) {
-                    Some(TokenKind::LBrace) => {
-                        // ghost { ... } - ghost block
-                        self.stream.advance(); // consume `ghost`
-                        let block = self.parse_block()?;
-                        let span = self.stream.make_span(start_pos);
-                        Stmt::new(
-                            StmtKind::Expr {
-                                expr: Expr::new(ExprKind::Block(block), span),
-                                has_semi: false,
-                            },
-                            span,
-                        )
-                    }
-                    Some(TokenKind::Invariant) => {
-                        // ghost invariant { ... }
-                        self.stream.advance(); // consume `ghost`
-                        self.stream.advance(); // consume `invariant`
-                        let expr = if self.stream.check(&TokenKind::LBrace) {
-                            let block = self.parse_block()?;
-                            let span = self.stream.make_span(start_pos);
-                            Expr::new(ExprKind::Block(block), span)
-                        } else {
-                            self.parse_expr_no_struct()?
-                        };
-                        let has_semi = self.stream.consume(&TokenKind::Semicolon).is_some();
-                        let span = self.stream.make_span(start_pos);
-                        Stmt::new(StmtKind::Expr { expr, has_semi }, span)
-                    }
-                    _ => {
-                        // Expression statement starting with ghost identifier
-                        self.parse_expr_stmt()?
-                    }
-                }
-            } else {
-                // Expression statement
-                self.parse_expr_stmt()?
-            }
-        } else {
-            // Expression statement
-            self.parse_expr_stmt()?
-        };
-
-        // Attach attributes to the statement if any were parsed
-        if !attributes.is_empty() {
-            stmt.attributes = attributes;
-        }
-
-        Ok(stmt)
+            || (self.stream.check(&TokenKind::Async)
+                && matches!(
+                    self.stream.peek_nth_kind(1),
+                    Some(TokenKind::Fn) | Some(TokenKind::Context)
+                ))
+            || self.stream.check(&TokenKind::Pure)
+            || (self.stream.check(&TokenKind::Meta)
+                && matches!(
+                    self.stream.peek_nth_kind(1),
+                    Some(TokenKind::Fn) | Some(TokenKind::Async)
+                ))
+            || self.stream.check(&TokenKind::Extern)
+            || (self.stream.check(&TokenKind::Unsafe)
+                && self.stream.peek_nth_kind(1) == Some(&TokenKind::Fn))
     }
 
-    /// Parse a block: `{ stmt1; stmt2; expr }`
-    ///
-    /// A block consists of zero or more statements followed by an optional
-    /// trailing expression (no semicolon).
-    ///
-    /// Parse a block `{ ... }`.
-    ///
-    /// Recursion depth is checked to prevent stack overflow from
-    /// deeply nested blocks like `{ { { { ... } } } }`.
+    fn parse_local_item_stmt(&mut self, attributes: &mut Vec<Attribute>) -> ParseResult<Stmt> {
+        let mut item = self.parse_item()?;
+        if !attributes.is_empty() {
+            let mut merged = List::from(attributes.clone());
+            merged.extend(item.attributes.iter().cloned());
+            item.attributes = merged;
+            if let verum_ast::ItemKind::Function(ref mut func) = item.kind {
+                let mut func_merged = List::new();
+                for attr in attributes.iter() {
+                    func_merged.push(attr.clone());
+                }
+                func_merged.extend(func.attributes.iter().cloned());
+                func.attributes = func_merged;
+            }
+        }
+        let span = item.span;
+        Ok(Stmt::new(StmtKind::Item(item), span))
+    }
+
+    fn parse_loop_annotation_stmt(&mut self, start_pos: usize) -> ParseResult<Stmt> {
+        self.stream.advance();
+        let expr = self.parse_expr_no_struct()?;
+        let has_semi = self.stream.consume(&TokenKind::Semicolon).is_some();
+        let span = self.stream.make_span(start_pos);
+        Ok(Stmt::new(StmtKind::Expr { expr, has_semi }, span))
+    }
+
+    fn parse_control_flow_loop_stmt(&mut self) -> ParseResult<Stmt> {
+        let expr = self.parse_prefix_expr()?;
+        let span = expr.span;
+        let has_semi = self.stream.consume(&TokenKind::Semicolon).is_some();
+        Ok(Stmt::new(StmtKind::Expr { expr, has_semi }, span))
+    }
+
+    fn parse_ghost_stmt(&mut self, start_pos: usize) -> ParseResult<Stmt> {
+        match self.stream.peek_nth_kind(1) {
+            Some(TokenKind::LBrace) => {
+                self.stream.advance();
+                let block = self.parse_block()?;
+                let span = self.stream.make_span(start_pos);
+                Ok(Stmt::new(
+                    StmtKind::Expr {
+                        expr: Expr::new(ExprKind::Block(block), span),
+                        has_semi: false,
+                    },
+                    span,
+                ))
+            }
+            Some(TokenKind::Invariant) => {
+                self.stream.advance();
+                self.stream.advance();
+                let expr = if self.stream.check(&TokenKind::LBrace) {
+                    let block = self.parse_block()?;
+                    let span = self.stream.make_span(start_pos);
+                    Expr::new(ExprKind::Block(block), span)
+                } else {
+                    self.parse_expr_no_struct()?
+                };
+                let has_semi = self.stream.consume(&TokenKind::Semicolon).is_some();
+                let span = self.stream.make_span(start_pos);
+                Ok(Stmt::new(StmtKind::Expr { expr, has_semi }, span))
+            }
+            _ => self.parse_expr_stmt(),
+        }
+    }
+
+    /// Parse a block `{ ... }` using an explicit heap-allocated frame stack so
+    /// nested blocks consume O(1) native stack while honoring `MAX_RECURSION_DEPTH`.
     pub fn parse_block(&mut self) -> ParseResult<Block> {
-        self.enter_recursion()?;
-        let result = self.parse_block_inner();
-        self.exit_recursion();
+        if self.stream.check(&TokenKind::LBrace)
+            && self.stream.peek_nth_kind(1) == Some(&TokenKind::RBrace)
+        {
+            self.enter_recursion()?;
+            let start_span = self.stream.expect(TokenKind::LBrace)?.span;
+            let end_span = self.stream.expect(TokenKind::RBrace)?.span;
+            self.exit_recursion();
+            let span = Span::new(start_span.start, end_span.end, start_span.file_id);
+            return Ok(Block::new(List::new(), Maybe::None, span));
+        }
+        match self.parse_brace_construct(true)? {
+            BraceOutcome::Block(block) => Ok(block),
+            BraceOutcome::Expr(expr) => {
+                let span = expr.span;
+                Ok(Block::new(List::new(), Maybe::Some(Heap::new(expr)), span))
+            }
+        }
+    }
+
+    /// Parse `{ ... }` in expression position (Block, MapLiteral, MapComprehension, or SetLiteral)
+    /// without speculative exponential re-parsing or per-brace native recursion.
+    pub(crate) fn parse_brace_expr_iterative(&mut self) -> ParseResult<Expr> {
+        if self.stream.check(&TokenKind::LBrace)
+            && self.stream.peek_nth_kind(1) == Some(&TokenKind::RBrace)
+        {
+            let start_span = self.stream.expect(TokenKind::LBrace)?.span;
+            let end_span = self.stream.expect(TokenKind::RBrace)?.span;
+            let span = Span::new(start_span.start, end_span.end, start_span.file_id);
+            return Ok(Expr::new(
+                ExprKind::MapLiteral {
+                    entries: List::new(),
+                },
+                span,
+            ));
+        }
+        match self.parse_brace_construct(false)? {
+            BraceOutcome::Expr(expr) => Ok(expr),
+            BraceOutcome::Block(block) => {
+                let span = block.span;
+                Ok(Expr::new(ExprKind::Block(block), span))
+            }
+        }
+    }
+
+    fn parse_brace_construct(&mut self, root_is_block: bool) -> ParseResult<BraceOutcome> {
+        let mut entered_depth = 0usize;
+        let result = self.parse_brace_construct_inner(root_is_block, &mut entered_depth);
+        while entered_depth > 0 {
+            self.exit_recursion();
+            entered_depth -= 1;
+        }
         result
     }
 
-    /// Inner implementation of parse_block
-    fn parse_block_inner(&mut self) -> ParseResult<Block> {
-        let start_token = self.stream.expect(TokenKind::LBrace)?;
-        let start_span = start_token.span;
+    fn is_unambiguous_stmt_start(&self) -> bool {
+        match self.stream.peek_kind() {
+            Some(
+                TokenKind::Semicolon
+                | TokenKind::Let
+                | TokenKind::Defer
+                | TokenKind::Errdefer
+                | TokenKind::Provide
+                | TokenKind::Type
+                | TokenKind::Const
+                | TokenKind::Mount
+                | TokenKind::Static
+                | TokenKind::Implement
+                | TokenKind::Pure
+                | TokenKind::Extern,
+            ) => true,
+            Some(TokenKind::Fn) => !matches!(
+                self.stream.peek_nth_kind(1),
+                Some(TokenKind::LParen | TokenKind::Lt)
+            ),
+            Some(TokenKind::Context) => matches!(
+                self.stream.peek_nth_kind(1),
+                Some(TokenKind::Ident(_) | TokenKind::Protocol | TokenKind::Async)
+            ),
+            Some(TokenKind::Async) => matches!(
+                self.stream.peek_nth_kind(1),
+                Some(TokenKind::Fn | TokenKind::Context)
+            ),
+            Some(TokenKind::Meta) => matches!(
+                self.stream.peek_nth_kind(1),
+                Some(TokenKind::Fn | TokenKind::Async)
+            ),
+            Some(TokenKind::Unsafe) => self.stream.peek_nth_kind(1) == Some(&TokenKind::Fn),
+            Some(TokenKind::At) => !self.looks_like_macro_call_not_attribute(),
+            Some(TokenKind::Invariant | TokenKind::Decreases) => !matches!(
+                self.stream.peek_nth_kind(1),
+                Some(
+                    TokenKind::Colon
+                        | TokenKind::Comma
+                        | TokenKind::RBrace
+                        | TokenKind::Dot
+                        | TokenKind::LParen
+                )
+            ),
+            Some(TokenKind::Ident(name)) if name.as_str() == "ghost" => matches!(
+                self.stream.peek_nth_kind(1),
+                Some(TokenKind::LBrace | TokenKind::Invariant)
+            ),
+            _ => false,
+        }
+    }
 
-        // Handle empty block: { }
-        if self.stream.check(&TokenKind::RBrace) {
-            let end_token = self.stream.expect(TokenKind::RBrace)?;
-            let span = Span::new(start_span.start, end_token.span.end, start_span.file_id);
-            return Ok(Block::new(List::new(), Maybe::None, span));
+    fn try_push_iterative_block_frame(
+        &mut self,
+        parents: &mut Vec<BlockFrame>,
+        current: &mut BlockFrame,
+        attributes: Vec<Attribute>,
+        stmt_start_span: Span,
+        allow_ghost: bool,
+        entered_depth: &mut usize,
+    ) -> ParseResult<bool> {
+        let expr_start_pos = self.stream.position();
+        let next_frame = if self.stream.check(&TokenKind::LBrace)
+            && self.stream.peek_nth_kind(1) != Some(&TokenKind::RBrace)
+        {
+            self.enter_recursion()?;
+            *entered_depth += 1;
+            let open_brace_span = self.stream.expect(TokenKind::LBrace)?.span;
+            Some(BlockFrame {
+                open_brace_span,
+                expr_start_span: open_brace_span,
+                expr_start_pos,
+                attributes,
+                can_be_map_or_set: true,
+                wrapper: BlockFrameWrapper::PlainBlock,
+                stmts: Vec::new(),
+                tail_expr: Maybe::None,
+            })
+        } else if self.stream.check(&TokenKind::Unsafe)
+            && self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace)
+        {
+            self.enter_recursion()?;
+            *entered_depth += 1;
+            let kw_span = self.stream.expect(TokenKind::Unsafe)?.span;
+            let open_brace_span = self.stream.expect(TokenKind::LBrace)?.span;
+            Some(BlockFrame {
+                open_brace_span,
+                expr_start_span: kw_span,
+                expr_start_pos,
+                attributes,
+                can_be_map_or_set: false,
+                wrapper: BlockFrameWrapper::UnsafeBlock,
+                stmts: Vec::new(),
+                tail_expr: Maybe::None,
+            })
+        } else if self.stream.check(&TokenKind::Async)
+            && (self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace)
+                || (self.stream.peek_nth_kind(1) == Some(&TokenKind::Move)
+                    && self.stream.peek_nth_kind(2) == Some(&TokenKind::LBrace)))
+        {
+            self.enter_recursion()?;
+            *entered_depth += 1;
+            let kw_span = self.stream.expect(TokenKind::Async)?.span;
+            let _ = self.stream.consume(&TokenKind::Move);
+            let open_brace_span = self.stream.expect(TokenKind::LBrace)?.span;
+            Some(BlockFrame {
+                open_brace_span,
+                expr_start_span: kw_span,
+                expr_start_pos,
+                attributes,
+                can_be_map_or_set: false,
+                wrapper: BlockFrameWrapper::AsyncBlock,
+                stmts: Vec::new(),
+                tail_expr: Maybe::None,
+            })
+        } else if self.stream.check(&TokenKind::Meta)
+            && self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace)
+        {
+            self.enter_recursion()?;
+            *entered_depth += 1;
+            let kw_span = self.stream.expect(TokenKind::Meta)?.span;
+            let open_brace_span = self.stream.expect(TokenKind::LBrace)?.span;
+            Some(BlockFrame {
+                open_brace_span,
+                expr_start_span: kw_span,
+                expr_start_pos,
+                attributes,
+                can_be_map_or_set: false,
+                wrapper: BlockFrameWrapper::MetaBlock,
+                stmts: Vec::new(),
+                tail_expr: Maybe::None,
+            })
+        } else if allow_ghost
+            && matches!(self.stream.peek_kind(), Some(TokenKind::Ident(name)) if name.as_str() == "ghost")
+            && self.stream.peek_nth_kind(1) == Some(&TokenKind::LBrace)
+        {
+            self.enter_recursion()?;
+            *entered_depth += 1;
+            self.stream.advance(); // consume `ghost`
+            let open_brace_span = self.stream.expect(TokenKind::LBrace)?.span;
+            Some(BlockFrame {
+                open_brace_span,
+                expr_start_span: stmt_start_span,
+                expr_start_pos,
+                attributes,
+                can_be_map_or_set: false,
+                wrapper: BlockFrameWrapper::GhostBlock,
+                stmts: Vec::new(),
+                tail_expr: Maybe::None,
+            })
+        } else {
+            None
+        };
+
+        if let Some(frame) = next_frame {
+            let prev = std::mem::replace(current, frame);
+            parents.push(prev);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn recover_block_stmt_error(&mut self, e: ParseError, pos_before: usize) {
+        self.error(e);
+        if self.is_aborted() {
+            return;
+        }
+        let at_clean_boundary = self.recovered_clean_boundary
+            && self
+                .stream
+                .peek()
+                .is_some_and(|t| crate::recovery::can_start_statement(&t.kind));
+        if !at_clean_boundary {
+            let skipped = self.synchronize();
+            if skipped == 0 && self.stream.position() == pos_before {
+                self.stream.advance();
+            }
+        }
+    }
+
+    fn parse_non_brace_stmt_into(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        pos_before: usize,
+        mut attributes: Vec<Attribute>,
+    ) -> BlockStmtStep {
+        let stmt_result = if self.stream.check(&TokenKind::Semicolon) {
+            self.err_empty_stmt()
+        } else if attributes.is_empty()
+            && self.stream.check(&TokenKind::At)
+            && self.looks_like_macro_call_not_attribute()
+        {
+            self.parse_expr_stmt()
+        } else {
+            self.parse_stmt_dispatch(pos_before, &mut attributes)
+        };
+
+        match stmt_result {
+            Ok(mut stmt) => {
+                if !attributes.is_empty() {
+                    stmt.attributes = attributes;
+                }
+                let is_expr_no_semi = matches!(
+                    stmt.kind,
+                    StmtKind::Expr {
+                        has_semi: false,
+                        ..
+                    }
+                );
+                let next_is_rbrace = self.stream.check(&TokenKind::RBrace);
+                let has_attributes = !stmt.attributes.is_empty();
+                if is_expr_no_semi && next_is_rbrace && !has_attributes {
+                    if let StmtKind::Expr { expr: e, .. } = stmt.kind {
+                        return BlockStmtStep::SetTailExpr(Heap::new(e));
+                    }
+                }
+                let is_block_form = matches!(
+                    &stmt.kind,
+                    StmtKind::Defer(_)
+                        | StmtKind::Errdefer(_)
+                        | StmtKind::LetElse { .. }
+                        | StmtKind::ProvideScope { .. }
+                );
+                if is_block_form && self.stream.check(&TokenKind::Semicolon) {
+                    self.stream.advance();
+                }
+                stmts.push(stmt);
+                BlockStmtStep::Continue
+            }
+            Err(e) => {
+                if self.is_aborted() {
+                    return BlockStmtStep::Abort(Box::new(e));
+                }
+                self.recover_block_stmt_error(e, pos_before);
+                BlockStmtStep::Continue
+            }
+        }
+    }
+
+    fn err_unclosed_block(&self, open_brace_span: Span) -> ParseResult<BraceOutcome> {
+        let end_span = self.stream.current_span();
+        let span = Span::new(
+            open_brace_span.start,
+            end_span.end.max(open_brace_span.end),
+            open_brace_span.file_id,
+        );
+        Err(ParseError::stmt_unclosed_block(span).with_help("missing closing '}' for block"))
+    }
+
+    fn err_aborted_block(&self) -> ParseResult<BraceOutcome> {
+        Err(ParseError::invalid_syntax(
+            "parsing aborted due to safety limit",
+            self.stream.current_span(),
+        ))
+    }
+
+    fn close_brace_frame_and_deliver(
+        &mut self,
+        parents: &mut Vec<BlockFrame>,
+        current: &mut BlockFrame,
+        entered_depth: &mut usize,
+    ) -> ParseResult<Option<BraceOutcome>> {
+        let end_span = self.stream.expect(TokenKind::RBrace)?.span;
+        let finished = std::mem::replace(
+            current,
+            BlockFrame {
+                open_brace_span: end_span,
+                expr_start_span: end_span,
+                expr_start_pos: 0,
+                attributes: Vec::new(),
+                can_be_map_or_set: false,
+                wrapper: BlockFrameWrapper::RootBlock,
+                stmts: Vec::new(),
+                tail_expr: Maybe::None,
+            },
+        );
+        let block_span = Span::new(
+            finished.open_brace_span.start,
+            end_span.end,
+            finished.open_brace_span.file_id,
+        );
+        let block = Block::new(List::from(finished.stmts), finished.tail_expr, block_span);
+        self.exit_recursion();
+        *entered_depth -= 1;
+
+        let (expr, attrs, expr_start_pos, allow_continuation) = match finished.wrapper {
+            BlockFrameWrapper::RootBlock => return Ok(Some(BraceOutcome::Block(block))),
+            BlockFrameWrapper::RootExpr => {
+                return Ok(Some(BraceOutcome::Expr(Expr::new(
+                    ExprKind::Block(block),
+                    block_span,
+                ))));
+            }
+            BlockFrameWrapper::PlainBlock => (
+                Expr::new(ExprKind::Block(block), block_span),
+                finished.attributes,
+                finished.expr_start_pos,
+                true,
+            ),
+            BlockFrameWrapper::UnsafeBlock => {
+                let span = Span::new(
+                    finished.expr_start_span.start,
+                    end_span.end,
+                    finished.expr_start_span.file_id,
+                );
+                (
+                    Expr::new(ExprKind::Unsafe(block), span),
+                    finished.attributes,
+                    finished.expr_start_pos,
+                    true,
+                )
+            }
+            BlockFrameWrapper::AsyncBlock => {
+                let span = Span::new(
+                    finished.expr_start_span.start,
+                    end_span.end,
+                    finished.expr_start_span.file_id,
+                );
+                (
+                    Expr::new(ExprKind::Async(block), span),
+                    finished.attributes,
+                    finished.expr_start_pos,
+                    true,
+                )
+            }
+            BlockFrameWrapper::MetaBlock => {
+                let span = Span::new(
+                    finished.expr_start_span.start,
+                    end_span.end,
+                    finished.expr_start_span.file_id,
+                );
+                (
+                    Expr::new(ExprKind::Meta(block), span),
+                    finished.attributes,
+                    finished.expr_start_pos,
+                    true,
+                )
+            }
+            BlockFrameWrapper::GhostBlock => {
+                let span = Span::new(
+                    finished.expr_start_span.start,
+                    end_span.end,
+                    finished.expr_start_span.file_id,
+                );
+                (
+                    Expr::new(ExprKind::Block(block), span),
+                    finished.attributes,
+                    finished.expr_start_pos,
+                    false,
+                )
+            }
+        };
+
+        self.deliver_brace_expr_to_parents(
+            parents,
+            current,
+            entered_depth,
+            expr,
+            attrs,
+            expr_start_pos,
+            allow_continuation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_brace_expr_to_parents(
+        &mut self,
+        parents: &mut Vec<BlockFrame>,
+        current: &mut BlockFrame,
+        entered_depth: &mut usize,
+        mut expr: Expr,
+        mut attrs: Vec<Attribute>,
+        mut expr_start_pos: usize,
+        mut allow_continuation: bool,
+    ) -> ParseResult<Option<BraceOutcome>> {
+        loop {
+            let Some(parent) = parents.pop() else {
+                return Ok(Some(BraceOutcome::Expr(expr)));
+            };
+            *current = parent;
+
+            if allow_continuation {
+                let pos_before = self.stream.position();
+                match self.continue_expr_from_lhs(expr, expr_start_pos, 0) {
+                    Ok(continued) => expr = continued,
+                    Err(e) if self.is_aborted() => return Err(e),
+                    Err(e) => {
+                        self.recover_block_stmt_error(e, pos_before);
+                        return Ok(None);
+                    }
+                }
+            }
+
+            if current.can_be_map_or_set
+                && current.stmts.is_empty()
+                && attrs.is_empty()
+                && (self.stream.check(&TokenKind::Colon) || self.stream.check(&TokenKind::Comma))
+            {
+                let is_map = self.stream.check(&TokenKind::Colon);
+                let open_span = current.open_brace_span;
+                let parent_attrs = std::mem::take(&mut current.attributes);
+                let parent_start_pos = current.expr_start_pos;
+                let res = if is_map {
+                    self.finish_map_literal_or_comprehension(open_span, expr)
+                } else {
+                    self.finish_set_literal(open_span, expr)
+                };
+                self.exit_recursion();
+                *entered_depth -= 1;
+                match res {
+                    Ok(coll_expr) => {
+                        expr = coll_expr;
+                        attrs = parent_attrs;
+                        expr_start_pos = parent_start_pos;
+                        allow_continuation = true;
+                        continue;
+                    }
+                    Err(e) if self.is_aborted() || parents.is_empty() => return Err(e),
+                    Err(e) => {
+                        if let Some(grandparent) = parents.pop() {
+                            *current = grandparent;
+                            self.recover_block_stmt_error(e, self.stream.position());
+                            return Ok(None);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+
+            self.commit_expr_into_frame(current, expr, attrs, allow_continuation);
+            return Ok(None);
+        }
+    }
+
+    fn commit_expr_into_frame(
+        &mut self,
+        current: &mut BlockFrame,
+        expr: Expr,
+        attrs: Vec<Attribute>,
+        allow_continuation: bool,
+    ) {
+        current.can_be_map_or_set = false;
+        let has_semi = allow_continuation && self.stream.consume(&TokenKind::Semicolon).is_some();
+        if !has_semi && self.stream.check(&TokenKind::RBrace) && attrs.is_empty() {
+            current.tail_expr = Maybe::Some(Heap::new(expr));
+            return;
+        }
+        if allow_continuation
+            && !has_semi
+            && !self.is_block_form_expr(&expr)
+            && !self.stream.check(&TokenKind::RBrace)
+            && !self.stream.at_end()
+        {
+            self.error(ParseError::missing_semicolon(
+                self.stream.current_span(),
+                "expression statement",
+            ));
+        }
+        let span = expr.span;
+        let mut stmt = Stmt::new(StmtKind::Expr { expr, has_semi }, span);
+        if !attrs.is_empty() {
+            stmt.attributes = attrs;
+        }
+        current.stmts.push(stmt);
+    }
+
+    fn parse_first_brace_expr_step(
+        &mut self,
+        parents: &mut Vec<BlockFrame>,
+        current: &mut BlockFrame,
+        entered_depth: &mut usize,
+    ) -> ParseResult<Option<BraceOutcome>> {
+        let pos_before = self.stream.position();
+        self.recovered_clean_boundary = false;
+        if let Err(e) = self.check_invalid_expr_stmt_start() {
+            current.can_be_map_or_set = false;
+            self.recover_block_stmt_error(e, pos_before);
+            return Ok(None);
         }
 
-        let mut stmts = Vec::new();
-        let mut expr = Maybe::None;
+        let first_res = if matches!(
+            self.stream.peek_kind(),
+            Some(TokenKind::For | TokenKind::While | TokenKind::Loop)
+        ) {
+            self.parse_prefix_expr()
+        } else {
+            self.parse_expr()
+        };
 
-        // Parse statements until we hit a closing brace or EOF
-        while !self.stream.check(&TokenKind::RBrace) && !self.stream.at_end() {
-            // Safety: prevent infinite loop
+        let expr = match first_res {
+            Ok(expr) => expr,
+            Err(e) if self.is_aborted() => return Err(e),
+            Err(e) => {
+                current.can_be_map_or_set = false;
+                self.recover_block_stmt_error(e, pos_before);
+                return Ok(None);
+            }
+        };
+
+        if self.stream.check(&TokenKind::Colon) || self.stream.check(&TokenKind::Comma) {
+            let is_map = self.stream.check(&TokenKind::Colon);
+            let open_span = current.open_brace_span;
+            let parent_attrs = std::mem::take(&mut current.attributes);
+            let parent_start_pos = current.expr_start_pos;
+            let res = if is_map {
+                self.finish_map_literal_or_comprehension(open_span, expr)
+            } else {
+                self.finish_set_literal(open_span, expr)
+            };
+            self.exit_recursion();
+            *entered_depth -= 1;
+            return match res {
+                Ok(coll_expr) => self.deliver_brace_expr_to_parents(
+                    parents,
+                    current,
+                    entered_depth,
+                    coll_expr,
+                    parent_attrs,
+                    parent_start_pos,
+                    true,
+                ),
+                Err(e) if self.is_aborted() || parents.is_empty() => Err(e),
+                Err(e) => {
+                    if let Some(parent) = parents.pop() {
+                        *current = parent;
+                        self.recover_block_stmt_error(e, self.stream.position());
+                        Ok(None)
+                    } else {
+                        Err(e)
+                    }
+                }
+            };
+        }
+
+        self.commit_expr_into_frame(current, expr, Vec::new(), true);
+        Ok(None)
+    }
+
+    fn parse_brace_construct_inner(
+        &mut self,
+        root_is_block: bool,
+        entered_depth: &mut usize,
+    ) -> ParseResult<BraceOutcome> {
+        self.enter_recursion()?;
+        *entered_depth += 1;
+        let root_start_pos = self.stream.position();
+        let open_brace_span = self.stream.expect(TokenKind::LBrace)?.span;
+
+        let mut parents: Vec<BlockFrame> = Vec::new();
+        let mut current = BlockFrame {
+            open_brace_span,
+            expr_start_span: open_brace_span,
+            expr_start_pos: root_start_pos,
+            attributes: Vec::new(),
+            can_be_map_or_set: !root_is_block,
+            wrapper: if root_is_block {
+                BlockFrameWrapper::RootBlock
+            } else {
+                BlockFrameWrapper::RootExpr
+            },
+            stmts: Vec::new(),
+            tail_expr: Maybe::None,
+        };
+
+        loop {
+            if self.stream.check(&TokenKind::RBrace) {
+                if let Some(done) =
+                    self.close_brace_frame_and_deliver(&mut parents, &mut current, entered_depth)?
+                {
+                    return Ok(done);
+                }
+                continue;
+            }
+
+            if self.stream.at_end() {
+                return self.err_unclosed_block(current.open_brace_span);
+            }
+
             if !self.tick() || self.is_aborted() {
-                break;
+                return self.err_aborted_block();
+            }
+
+            if current.can_be_map_or_set && current.stmts.is_empty() {
+                if self.is_unambiguous_stmt_start() {
+                    current.can_be_map_or_set = false;
+                } else {
+                    let stmt_start_span = self.stream.current_span();
+                    if self.try_push_iterative_block_frame(
+                        &mut parents,
+                        &mut current,
+                        Vec::new(),
+                        stmt_start_span,
+                        false,
+                        entered_depth,
+                    )? {
+                        continue;
+                    }
+                    if let Some(done) =
+                        self.parse_first_brace_expr_step(&mut parents, &mut current, entered_depth)?
+                    {
+                        return Ok(done);
+                    }
+                    continue;
+                }
             }
 
             let pos_before = self.stream.position();
-            // Cleared each iteration; parse_stmt sets it only when a recovery
-            // consumed a complete construct (see `recovered_clean_boundary`).
+            let stmt_start_span = self.stream.current_span();
             self.recovered_clean_boundary = false;
 
-            // Try to parse a statement
-            // Note: E048 (empty statement) is checked inside parse_stmt
-            let stmt_result = self.parse_stmt();
-
-            match stmt_result {
-                Ok(stmt) => {
-                    // Check if this is an expression statement without semicolon
-                    // If so, it might be the trailing expression
-                    let is_expr_no_semi = matches!(
-                        stmt.kind,
-                        StmtKind::Expr {
-                            has_semi: false,
-                            ..
-                        }
-                    );
-                    let next_is_rbrace = self.stream.check(&TokenKind::RBrace);
-
-                    // Don't convert to trailing expression if statement has attributes.
-                    // Attributes (like @cfg for conditional compilation) must be preserved
-                    // on statements for filtering to work. If we extract just the expression,
-                    // the attributes would be lost.
-                    // Example: `@cfg(runtime = "embedded") { call() }` at end of block
-                    // must stay as a statement so @cfg filtering applies.
-                    let has_attributes = !stmt.attributes.is_empty();
-
-                    if is_expr_no_semi && next_is_rbrace && !has_attributes {
-                        if let StmtKind::Expr { expr: e, .. } = stmt.kind {
-                            expr = Maybe::Some(Heap::new(e));
-                        }
-                        break;
-                    }
-                    // Only consume optional trailing semicolon for block-form statements
-                    // that don't inherently end with a semicolon:
-                    // - defer { } - ends with }, optional trailing ;
-                    // - errdefer { } - ends with }, optional trailing ;
-                    // - let-else { } - ends with }, optional trailing ;
-                    // - provide ... in { } - ends with }, optional trailing ;
-                    // DO NOT consume for let/expr statements - they already handle their own semicolons
-                    // and consuming here would hide double-semicolon errors (E048 for `;;`)
-                    let is_block_form = matches!(
-                        &stmt.kind,
-                        StmtKind::Defer(_)
-                            | StmtKind::Errdefer(_)
-                            | StmtKind::LetElse { .. }
-                            | StmtKind::ProvideScope { .. }
-                    );
-                    if is_block_form && self.stream.check(&TokenKind::Semicolon) {
-                        self.stream.advance();
-                    }
-
-                    stmts.push(stmt);
-                }
-                Err(e) => {
-                    self.error(e);
-                    // A recovery that consumed a COMPLETE construct (a Rust-bang
-                    // macro) leaves the cursor at the next statement. If that
-                    // token can start a statement, don't synchronize — doing so
-                    // would swallow it and under-report its error (T0390). When
-                    // the construct was nested inside a larger failing statement
-                    // the cursor is NOT at a statement start (e.g. a dangling
-                    // `)`), so we still synchronize and never over-report (T0270).
-                    let at_clean_boundary = self.recovered_clean_boundary
-                        && self
-                            .stream
-                            .peek()
-                            .is_some_and(|t| crate::recovery::can_start_statement(&t.kind));
-                    if !at_clean_boundary {
-                        let skipped = self.synchronize();
-                        // If no progress was made, skip at least one token to avoid infinite loop
-                        if skipped == 0 && self.stream.position() == pos_before {
-                            self.stream.advance();
-                        }
+            let attributes = if self.stream.check(&TokenKind::Semicolon)
+                || (self.stream.check(&TokenKind::At) && self.looks_like_macro_call_not_attribute())
+            {
+                Vec::new()
+            } else {
+                match self.parse_attributes() {
+                    Ok(attrs) => attrs,
+                    Err(e) if self.is_aborted() => return Err(e),
+                    Err(e) => {
+                        self.recover_block_stmt_error(e, pos_before);
+                        continue;
                     }
                 }
+            };
+
+            if self.try_push_iterative_block_frame(
+                &mut parents,
+                &mut current,
+                attributes.clone(),
+                stmt_start_span,
+                true,
+                entered_depth,
+            )? {
+                continue;
+            }
+
+            match self.parse_non_brace_stmt_into(&mut current.stmts, pos_before, attributes) {
+                BlockStmtStep::Continue => {}
+                BlockStmtStep::SetTailExpr(e) => {
+                    current.tail_expr = Maybe::Some(e);
+                }
+                BlockStmtStep::Abort(e) => return Err(*e),
             }
         }
-
-        // E011: Check for unclosed block
-        if !self.stream.check(&TokenKind::RBrace) {
-            return Err(ParseError::stmt_unclosed_block(
-                self.stream.make_span(start_span.start as usize),
-            )
-            .with_help("missing closing '}' for block"));
-        }
-        // SAFETY: check() above confirmed RBrace exists, so advance() succeeds
-        let end_token = self
-            .stream
-            .advance()
-            .expect("RBrace check above guarantees token exists"); // consume }
-        let end_span = end_token.span;
-        let span = Span::new(start_span.start, end_span.end, start_span.file_id);
-
-        Ok(Block::new(List::from(stmts), expr, span))
     }
 
     /// Parse a let statement: `let pattern = expr;` or `let pattern: Type = expr;`
@@ -808,23 +1398,17 @@ impl<'a> RecursiveParser<'a> {
         }
     }
 
-    fn parse_provide_stmt(&mut self) -> ParseResult<Stmt> {
-        // Consume "provide" keyword. Supports:
-        // - Single: `provide Ctx = value { block }`
-        // - Multi: `provide A = x, B = y { block }` (desugars to nested)
-        // - With 'in': `provide Ctx = value in { block }`
-        let start_token = self.stream.expect(TokenKind::Provide)?;
-        let start_span = start_token.span;
+    fn parse_provide_header(
+        &mut self,
+    ) -> ParseResult<(Span, Text, Maybe<Text>, Option<Heap<Expr>>, Span)> {
+        let start_span = self.stream.expect(TokenKind::Provide)?.span;
 
-        // E044: Check for missing provide context (provide;)
         if self.stream.check(&TokenKind::Semicolon) {
             return Err(ParseError::provide_invalid(
                 "provide statement requires a context name",
                 self.stream.current_span(),
             ));
         }
-
-        // E044: Check for invalid context (provide 123 = value;)
         if matches!(
             self.stream.peek_kind(),
             Some(TokenKind::Integer(_)) | Some(TokenKind::Float(_))
@@ -835,99 +1419,37 @@ impl<'a> RecursiveParser<'a> {
             ));
         }
 
-        // Parse context name (identifier or path like FileSystem.Write)
-        // Supports generic args: Repository<Order>, Map<Text, Int>
-        // For now, we store this as a single Text string with dots and generic args
         let mut context = self.consume_ident()?;
-
-        // Support path-based contexts: Context.SubContext.Field
         while self.stream.consume(&TokenKind::Dot).is_some() {
             let segment = self.consume_ident()?;
             context = Text::from(format!("{}.{}", context.as_str(), segment.as_str()));
         }
-
-        // Support generic type args on context name: Repository<Order>
         if self.stream.check(&TokenKind::Lt) {
-            // Skip the generic args - we just need them for context name matching
-            let mut depth = 0;
-            let mut generic_text = String::from("<");
-            self.stream.advance(); // consume '<'
-            depth += 1;
-            while depth > 0 && !self.stream.at_end() {
-                match self.stream.peek_kind() {
-                    Some(TokenKind::Lt) => {
-                        generic_text.push('<');
-                        depth += 1;
-                        self.stream.advance();
-                    }
-                    Some(TokenKind::Gt) | Some(TokenKind::GtGt) => {
-                        if matches!(self.stream.peek_kind(), Some(TokenKind::GtGt)) {
-                            generic_text.push_str(">>");
-                            depth -= 2;
-                        } else {
-                            generic_text.push('>');
-                            depth -= 1;
-                        }
-                        self.stream.advance();
-                    }
-                    Some(TokenKind::Comma) => {
-                        generic_text.push_str(", ");
-                        self.stream.advance();
-                    }
-                    Some(TokenKind::Ident(name)) => {
-                        generic_text.push_str(name.as_str());
-                        self.stream.advance();
-                    }
-                    _ => {
-                        // Other tokens - just skip them
-                        self.stream.advance();
-                    }
-                }
-            }
+            let generic_text = self.parse_provide_generic_args();
             context = Text::from(format!("{}{}", context.as_str(), generic_text));
         }
 
-        // Layer expansion: `provide LayerName;` (no '=' sign)
-        // When a provide has no value, it's a layer expansion — VBC codegen will
-        // look up the layer and expand it into individual provides.
+        // Layer expansion: `provide LayerName;`
         if self.stream.check(&TokenKind::Semicolon) {
             let semi_span = self.stream.current_span();
-            self.stream.advance(); // consume semicolon
-            let span = Span::new(start_span.start, semi_span.end, start_span.file_id);
-            // Use empty tuple () as sentinel value for layer expansion
-            let unit_value = Expr::new(verum_ast::ExprKind::Tuple(verum_common::List::new()), span);
-            return Ok(Stmt::new(
-                StmtKind::Provide {
-                    context,
-                    alias: Maybe::None,
-                    value: Heap::new(unit_value).into(),
-                },
-                span,
-            ));
+            self.stream.advance();
+            return Ok((start_span, context, Maybe::None, None, semi_span));
         }
 
-        // E044: Check for missing provide block (provide Database followed by EOF/newline)
         if self.stream.check(&TokenKind::RBrace) || self.stream.at_end() {
             return Err(ParseError::provide_invalid(
                 "provide statement requires '=' and a value expression",
                 self.stream.current_span(),
             ));
         }
-
-        // Handle named context binding: provide name: Type = value
-        // e.g., provide primary_db: Database = prod
         if self.stream.check(&TokenKind::Colon) {
-            self.stream.advance(); // consume ':'
-            let _ty = self.parse_type()?; // parse Type (ignored at AST level for now)
-            // After type, we must have '='
+            self.stream.advance();
+            let _ty = self.parse_type()?;
         }
-
-        // E044: Check for missing equals (provide Database db; - identifier after context without =)
         if !self.stream.check(&TokenKind::Eq)
             && !self.stream.check(&TokenKind::As)
             && !self.stream.check(&TokenKind::Dot)
         {
-            // Not =, not 'as', not '.' - this is an error unless it's the alias or equals
             if let Some(TokenKind::Ident(_)) = self.stream.peek_kind() {
                 return Err(ParseError::provide_invalid(
                     "missing '=' in provide statement",
@@ -935,133 +1457,86 @@ impl<'a> RecursiveParser<'a> {
                 ));
             }
         }
-
-        // Parse optional alias: 'as' identifier
-        // This enables multiple instances of the same context type:
-        //  provide Database as source = PostgresHandler::connect(source_url);
-        //  provide Database as target = PostgresHandler::connect(target_url);
-        // Alias enables multiple instances of the same context type (e.g., `provide Database as source = ...`)
         let alias = if self.stream.check(&TokenKind::As) {
-            self.stream.advance(); // consume 'as'
-            let alias_name = self.consume_ident()?;
-            Maybe::Some(alias_name)
+            self.stream.advance();
+            Maybe::Some(self.consume_ident()?)
         } else {
             Maybe::None
         };
-
-        // E044: Check for missing equals after alias (provide Database as db;)
-        if alias.is_some() && !self.stream.check(&TokenKind::Eq) {
-            // After 'as alias', we must have '='
-            if self.stream.check(&TokenKind::Semicolon) || self.stream.at_end() {
-                return Err(ParseError::provide_invalid(
-                    "missing '=' after alias in provide statement",
-                    self.stream.current_span(),
-                ));
-            }
+        if alias.is_some()
+            && !self.stream.check(&TokenKind::Eq)
+            && (self.stream.check(&TokenKind::Semicolon) || self.stream.at_end())
+        {
+            return Err(ParseError::provide_invalid(
+                "missing '=' after alias in provide statement",
+                self.stream.current_span(),
+            ));
         }
-
-        // Expect =
         if !self.stream.check(&TokenKind::Eq) {
             return Err(ParseError::provide_invalid(
                 "expected '=' in provide statement",
                 self.stream.current_span(),
             ));
         }
-        self.stream.advance(); // consume =
-
-        // Parse value expression with binding power 7 to stop before 'in' operator.
-        // The 'in' operator has binding power (6, 7), so using bp=7 prevents it from
-        // being consumed as a binary operator, allowing us to detect the provide scope syntax.
-        //
-
-        // Use full expression parsing (not no_struct) to handle named struct literals:
-        //  provide Logger = ConsoleLogger {} in { ... }
-        // If the next token after '=' is an identifier and the token after THAT is '{',
-        // we need to allow struct literal parsing. But if there's no identifier before '{',
-        // the '{' is a scope block.
+        self.stream.advance();
         let value = self.parse_provide_value()?;
         let value_span = value.span;
+        Ok((start_span, context, alias, Some(Heap::new(value)), value_span))
+    }
 
-        // Handle multi-provide: provide A = x, B = y { block }
-        // When we see comma after value, parse additional provide bindings.
-        // These desugar into nested ProvideScope statements.
+    fn finish_provide_layer(&self, start_span: Span, context: Text, semi_span: Span) -> Stmt {
+        let span = Span::new(start_span.start, semi_span.end, start_span.file_id);
+        let unit_value = Expr::new(verum_ast::ExprKind::Tuple(verum_common::List::new()), span);
+        Stmt::new(
+            StmtKind::Provide {
+                context,
+                alias: Maybe::None,
+                value: Heap::new(unit_value).into(),
+            },
+            span,
+        )
+    }
+
+    fn finish_provide_no_scope(
+        &mut self,
+        start_span: Span,
+        context: Text,
+        alias: Maybe<Text>,
+        value: Heap<Expr>,
+    ) -> ParseResult<Stmt> {
+        let value_span = value.span;
+        let end_span = if self.allows_semicolon_omission() {
+            if let Some(semi) = self.stream.consume(&TokenKind::Semicolon) {
+                semi.span
+            } else {
+                value_span
+            }
+        } else {
+            self.stream.expect(TokenKind::Semicolon)?.span
+        };
+        let span = Span::new(start_span.start, end_span.end, start_span.file_id);
+        Ok(Stmt::new(
+            StmtKind::Provide {
+                context,
+                alias,
+                value: value.into(),
+            },
+            span,
+        ))
+    }
+
+    fn parse_provide_stmt(&mut self) -> ParseResult<Stmt> {
+        let (start_span, context, alias, maybe_value, end_span) = self.parse_provide_header()?;
+        let Some(value) = maybe_value else {
+            return Ok(self.finish_provide_layer(start_span, context, end_span));
+        };
+
         if self.stream.check(&TokenKind::Comma) {
-            // Multi-provide: collect remaining bindings, then expect block
-            let mut bindings = vec![(context.clone(), alias.clone(), value)];
-            while self.stream.consume(&TokenKind::Comma).is_some() {
-                // Parse next binding: name[: Type] = value
-                let next_context = self.consume_ident()?;
-                let mut next_ctx_name = next_context.to_string();
-                while self.stream.consume(&TokenKind::Dot).is_some() {
-                    let seg = self.consume_ident()?;
-                    next_ctx_name.push('.');
-                    next_ctx_name.push_str(seg.as_str());
-                }
-                let next_ctx = Text::from(next_ctx_name);
-
-                // Optional type annotation
-                if self.stream.check(&TokenKind::Colon) {
-                    self.stream.advance();
-                    let _ty = self.parse_type()?;
-                }
-
-                // Optional alias
-                let next_alias = if self.stream.check(&TokenKind::As) {
-                    self.stream.advance();
-                    Maybe::Some(self.consume_ident()?)
-                } else {
-                    Maybe::None
-                };
-
-                self.stream.expect(TokenKind::Eq)?;
-                let next_value = self.parse_provide_value()?;
-                bindings.push((next_ctx, next_alias, next_value));
-            }
-
-            // Expect block scope - parse the shared block
-            let block = self.parse_block()?;
-            let block_span = block.span;
-            let block_expr = Expr::new(verum_ast::ExprKind::Block(block), block_span);
-
-            // Build nested ProvideScope from inside out
-            // Last binding wraps the block, each preceding binding wraps the next
-            let mut inner = block_expr;
-            for (ctx, als, val) in bindings.into_iter().rev() {
-                let inner_span = inner.span;
-                let wrap_span = Span::new(start_span.start, inner_span.end, start_span.file_id);
-                inner = Expr::new(
-                    verum_ast::ExprKind::Block(verum_ast::Block::new(
-                        verum_common::List::from(vec![Stmt::new(
-                            StmtKind::ProvideScope {
-                                context: ctx,
-                                alias: als,
-                                value: Heap::new(val).into(),
-                                block: Heap::new(inner),
-                            },
-                            wrap_span,
-                        )]),
-                        Maybe::None,
-                        wrap_span,
-                    )),
-                    wrap_span,
-                );
-            }
-
-            let span = Span::new(start_span.start, inner.span.end, start_span.file_id);
-            return Ok(Stmt::new(
-                StmtKind::Expr {
-                    expr: inner,
-                    has_semi: false,
-                },
-                span,
-            ));
+            return self.parse_multi_provide_stmt(start_span, context, alias, *value);
         }
 
-        // Check for block-scoped provide:
-        // - 'in' keyword followed by block: `provide Ctx = val in { ... }`
-        // - Direct block after value: `provide Ctx = val { ... }`
         let has_scope_block = if self.stream.check(&TokenKind::In) {
-            self.stream.advance(); // consume 'in'
+            self.stream.advance();
             if self.stream.check(&TokenKind::Semicolon) || self.stream.at_end() {
                 return Err(ParseError::provide_invalid(
                     "missing block after 'in' in provide statement",
@@ -1069,11 +1544,8 @@ impl<'a> RecursiveParser<'a> {
                 ));
             }
             true
-        } else if self.stream.check(&TokenKind::LBrace) {
-            // Direct block syntax: `provide Ctx = val { ... }`
-            true
         } else {
-            false
+            self.stream.check(&TokenKind::LBrace)
         };
 
         if has_scope_block {
@@ -1085,51 +1557,131 @@ impl<'a> RecursiveParser<'a> {
                 StmtKind::ProvideScope {
                     context,
                     alias,
-                    value: Heap::new(value).into(),
+                    value: value.into(),
                     block: Heap::new(block_expr),
                 },
                 span,
             ));
         }
 
-        // Statement-level provide (no block scope)
-        // Semicolon is optional if followed by statement/block terminators
-        let end_span = if self.allows_semicolon_omission() {
-            if let Some(semi) = self.stream.consume(&TokenKind::Semicolon) {
-                semi.span
-            } else {
-                value_span
+        self.finish_provide_no_scope(start_span, context, alias, value)
+    }
+
+    fn parse_provide_generic_args(&mut self) -> String {
+        let mut depth = 0i32;
+        let mut generic_text = String::from("<");
+        self.stream.advance(); // consume '<'
+        depth += 1;
+        while depth > 0 && !self.stream.at_end() {
+            match self.stream.peek_kind() {
+                Some(TokenKind::Lt) => {
+                    generic_text.push('<');
+                    depth += 1;
+                    self.stream.advance();
+                }
+                Some(TokenKind::Gt) | Some(TokenKind::GtGt) => {
+                    if matches!(self.stream.peek_kind(), Some(TokenKind::GtGt)) {
+                        generic_text.push_str(">>");
+                        depth -= 2;
+                    } else {
+                        generic_text.push('>');
+                        depth -= 1;
+                    }
+                    self.stream.advance();
+                }
+                Some(TokenKind::Comma) => {
+                    generic_text.push_str(", ");
+                    self.stream.advance();
+                }
+                Some(TokenKind::Ident(name)) => {
+                    generic_text.push_str(name.as_str());
+                    self.stream.advance();
+                }
+                _ => {
+                    self.stream.advance();
+                }
             }
-        } else {
-            let end_token = self.stream.expect(TokenKind::Semicolon)?;
-            end_token.span
-        };
+        }
+        generic_text
+    }
 
-        let span = Span::new(start_span.start, end_span.end, start_span.file_id);
+    fn parse_multi_provide_stmt(
+        &mut self,
+        start_span: Span,
+        context: Text,
+        alias: Maybe<Text>,
+        value: Expr,
+    ) -> ParseResult<Stmt> {
+        let mut bindings = vec![(context, alias, value)];
+        while self.stream.consume(&TokenKind::Comma).is_some() {
+            let next_context = self.consume_ident()?;
+            let mut next_ctx_name = next_context.to_string();
+            while self.stream.consume(&TokenKind::Dot).is_some() {
+                let seg = self.consume_ident()?;
+                next_ctx_name.push('.');
+                next_ctx_name.push_str(seg.as_str());
+            }
+            let next_ctx = Text::from(next_ctx_name);
 
+            if self.stream.check(&TokenKind::Colon) {
+                self.stream.advance();
+                let _ty = self.parse_type()?;
+            }
+
+            let next_alias = if self.stream.check(&TokenKind::As) {
+                self.stream.advance();
+                Maybe::Some(self.consume_ident()?)
+            } else {
+                Maybe::None
+            };
+
+            self.stream.expect(TokenKind::Eq)?;
+            let next_value = self.parse_provide_value()?;
+            bindings.push((next_ctx, next_alias, next_value));
+        }
+
+        let block = self.parse_block()?;
+        let block_span = block.span;
+        let block_expr = Expr::new(verum_ast::ExprKind::Block(block), block_span);
+
+        let mut inner = block_expr;
+        for (ctx, als, val) in bindings.into_iter().rev() {
+            let inner_span = inner.span;
+            let wrap_span = Span::new(start_span.start, inner_span.end, start_span.file_id);
+            inner = Expr::new(
+                verum_ast::ExprKind::Block(verum_ast::Block::new(
+                    verum_common::List::from(vec![Stmt::new(
+                        StmtKind::ProvideScope {
+                            context: ctx,
+                            alias: als,
+                            value: Heap::new(val).into(),
+                            block: Heap::new(inner),
+                        },
+                        wrap_span,
+                    )]),
+                    Maybe::None,
+                    wrap_span,
+                )),
+                wrap_span,
+            );
+        }
+
+        let span = Span::new(start_span.start, inner.span.end, start_span.file_id);
         Ok(Stmt::new(
-            StmtKind::Provide {
-                context,
-                alias,
-                value: Heap::new(value).into(),
+            StmtKind::Expr {
+                expr: inner,
+                has_semi: false,
             },
             span,
         ))
     }
 
-    /// Parse an expression statement: `expr;` or `expr` (tail position)
-    fn parse_expr_stmt(&mut self) -> ParseResult<Stmt> {
-        // E048: Check for tokens that DEFINITELY cannot start an expression
-        // We explicitly check for invalid tokens rather than using starts_expr()
-        // because starts_expr() may not include all valid expression starters
-        // (e.g., `nursery` keyword for structured concurrency)
+    fn check_invalid_expr_stmt_start(&self) -> ParseResult<()> {
         if let Some(token) = self.stream.peek() {
             let (is_invalid, msg) = match &token.kind {
-                // Binary-only operators (cannot be unary)
                 TokenKind::Plus => (true, "standalone '+' operator is not a valid expression"),
                 TokenKind::Slash => (true, "standalone '/' operator is not a valid expression"),
                 TokenKind::Caret => (true, "standalone '^' operator is not a valid expression"),
-                // Assignment operators
                 TokenKind::Eq => (
                     true,
                     "standalone '=' is not a valid expression; use 'let' for bindings",
@@ -1137,7 +1689,6 @@ impl<'a> RecursiveParser<'a> {
                 TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq | TokenKind::SlashEq => {
                     (true, "assignment operator is not a valid expression start")
                 }
-                // Comparison operators
                 TokenKind::EqEq | TokenKind::BangEq => (
                     true,
                     "standalone comparison operator is not a valid expression",
@@ -1146,12 +1697,10 @@ impl<'a> RecursiveParser<'a> {
                     true,
                     "standalone comparison operator is not a valid expression",
                 ),
-                // Logical operators (PipePipe is NOT included: || starts an empty closure)
                 TokenKind::AmpersandAmpersand => (
                     true,
                     "standalone logical operator is not a valid expression",
                 ),
-                // Punctuation that can't start expressions
                 TokenKind::Comma => (true, "unexpected comma; not a valid expression start"),
                 TokenKind::Dot => (
                     true,
@@ -1173,6 +1722,12 @@ impl<'a> RecursiveParser<'a> {
                 return Err(ParseError::expr_stmt_invalid(msg, token.span));
             }
         }
+        Ok(())
+    }
+
+    /// Parse an expression statement: `expr;` or `expr` (tail position)
+    fn parse_expr_stmt(&mut self) -> ParseResult<Stmt> {
+        self.check_invalid_expr_stmt_start()?;
 
         let expr = self.parse_expr_adapter()?;
         let span = expr.span;

@@ -508,8 +508,7 @@ impl<'a> RecursiveParser<'a> {
     /// Returns `Err` if max recursion depth exceeded, aborting the parser.
     #[inline]
     pub fn enter_recursion(&mut self) -> ParseResult<()> {
-        self.recursion_depth += 1;
-        if self.recursion_depth > MAX_RECURSION_DEPTH {
+        if self.recursion_depth >= MAX_RECURSION_DEPTH {
             self.aborted = true;
             let span = self.stream.current_span();
             return Err(ParseError::invalid_syntax(
@@ -517,6 +516,7 @@ impl<'a> RecursiveParser<'a> {
                 span,
             ));
         }
+        self.recursion_depth += 1;
         Ok(())
     }
 
