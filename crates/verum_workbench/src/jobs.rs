@@ -18,7 +18,10 @@ use tokio::{
 };
 use verum_common::{List, Text};
 use verum_common::runtime_diagnostics::RuntimeReport;
-use verum_source_proof::{SourceOutcome, SourceReport, SourceRequest, WORKER_LIMITS};
+use verum_source_proof::{
+    RECEIPT_JSON_NESTING_LIMIT, SourceOutcome, SourceReport, SourceRequest, WORKER_LIMITS,
+    decode_bounded_json,
+};
 
 const OUTPUT_LIMIT: usize = 256 * 1024;
 // Includes the structured proof and escaped raw worker output in a receipt.
@@ -111,7 +114,12 @@ impl Jobs {
             if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > RECEIPT_LIMIT {
                 continue;
             }
-            let Ok(mut receipt) = serde_json::from_slice::<Receipt>(&std::fs::read(path)?) else {
+            let raw_receipt = std::fs::read(path)?;
+            let Ok(mut receipt) = decode_bounded_json::<Receipt>(
+                &raw_receipt,
+                RECEIPT_LIMIT as usize,
+                RECEIPT_JSON_NESTING_LIMIT,
+            ) else {
                 continue;
             };
             if entry.file_name().to_str() != Some(receipt.id.as_str()) {
@@ -135,8 +143,9 @@ impl Jobs {
                         source: std::str::from_utf8(&source).ok()?.into(),
                         declaration: receipt.plan.declaration.as_ref()?.to_string(),
                     };
-                    let proof: SourceReport = serde_json::from_value(receipt.proof.clone()?).ok()?;
-                    (proof.validate_for(&request).ok()? == SourceOutcome::Verified).then_some(())
+                    let proof_bytes = serde_json::to_vec(receipt.proof.as_ref()?).ok()?;
+                    let (_, outcome) = SourceReport::decode_for(&proof_bytes, &request).ok()?;
+                    (outcome == SourceOutcome::Verified).then_some(())
                 })().is_some();
                 if !valid {
                     receipt.status = "inconclusive".into();
@@ -657,12 +666,10 @@ async fn execute(
     record.version += 1;
     load_runtime_report(&mut record);
     if record.plan.kind == OperationKind::Proof && state == "succeeded" {
-        let validated = serde_json::from_str::<SourceReport>(&record.stdout)
-            .map_err(|_| "Proof worker returned an invalid source report")
-            .and_then(|proof| {
-                let outcome = proof.validate_for(proof_request.as_ref().expect("proof request retained"))?;
-                Ok((proof, outcome))
-            });
+        let validated = SourceReport::decode_for(
+            record.stdout.as_bytes(),
+            proof_request.as_ref().expect("proof request retained"),
+        );
         match validated {
             Ok((proof, outcome)) => {
                 record.status = match outcome {

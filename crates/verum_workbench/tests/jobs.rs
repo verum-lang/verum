@@ -325,3 +325,53 @@ async fn subscribe_completion_notifies_immediately_without_polling() {
     assert_eq!(receipt.status.as_str(), "succeeded");
     assert_eq!(receipt.stdout.as_str(), "done");
 }
+
+#[tokio::test]
+async fn deep_finite_orbit_proof_report_decodes_in_jobs_and_survives_receipt_reload() {
+    let root = tempfile::tempdir().unwrap();
+    let raw = include_str!("../../verum_source_proof/tests/fixtures/finite_orbit.vr");
+    let source = raw.strip_suffix('\n').unwrap_or(raw);
+    assert_eq!(
+        verum_source_proof::sha256(source.as_bytes()),
+        "8be81c90a9b8725edd1e289c9181a8f5b0d6883a835e78cd49623ea7b0d76d59"
+    );
+    let request = verum_source_proof::SourceRequest {
+        profile: verum_source_proof::SourceProfile::Finite.as_str().into(),
+        source: source.into(),
+        declaration: "dev_orbit".into(),
+    };
+    let report = verum_source_proof::replay(&serde_json::to_vec(&request).unwrap());
+    let bytes = serde_json::to_vec(&report).unwrap();
+    assert!(
+        serde_json::from_slice::<verum_source_proof::SourceReport>(&bytes).is_err(),
+        "default serde_json must reject T5669 finite_orbit depth > 128"
+    );
+    std::fs::write(root.path().join("response.json"), &bytes).unwrap();
+    let mut jobs = runner(root.path(), "cat > received.json\ncat response.json");
+    jobs.start(
+        &json!({
+            "kind": "proof",
+            "path": "finite_orbit.vr",
+            "source": request.source,
+            "declaration": request.declaration,
+            "proof_profile": request.profile
+        }),
+        root.path().join("finite_orbit.vr"),
+    )
+    .unwrap();
+    let receipt = done(&jobs).await;
+    assert_eq!(receipt["status"], "succeeded", "{}", receipt["stderr"]);
+    assert_eq!(receipt["stdout"].as_str().unwrap().as_bytes(), bytes);
+
+    // Reload persisted receipt.json (> 128 JSON containers deep) across restart.
+    let mut restored = runner(root.path(), "exit 0");
+    restored.restore().unwrap();
+    let list = restored.list().await;
+    assert_eq!(
+        list.as_array().unwrap().len(),
+        1,
+        "deep proof receipt must survive reload"
+    );
+    assert_eq!(list[0]["status"], "succeeded");
+    assert_eq!(list[0]["proof"], serde_json::to_value(report).unwrap());
+}

@@ -9,7 +9,10 @@ pub mod finite;
 mod profile;
 pub mod scoped;
 
-pub use profile::{SourceOutcome, SourceProfile};
+pub use profile::{
+    RECEIPT_JSON_NESTING_LIMIT, REPORT_BYTE_LIMIT, REPORT_JSON_NESTING_LIMIT, SourceOutcome,
+    SourceProfile, check_json_envelope, decode_bounded_json,
+};
 pub use scoped::PROFILE;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
