@@ -8164,11 +8164,13 @@ fn lower_instruction_impl<'ctx>(
             context,
             capabilities,
         } => {
-            // Attenuate context capabilities — restrict permissions
-            // In AOT: just pass through the context value (capability checks are compile-time)
-            let val = ctx.get_register(context.0)?;
-            let _ = capabilities;
-            ctx.set_register(dst.0, val);
+            verum_vbc::validate_attenuate_mask(*capabilities)
+                .map_err(LlvmLoweringError::unsupported)?;
+            lower_value_identity(ctx, *dst, *context)?;
+            ctx.record_reference_site(super::native_call::ReferenceSiteKind::PassthroughOutput {
+                register: dst.0,
+                source: context.0,
+            });
             Ok(())
         }
 
@@ -11395,7 +11397,9 @@ pub(super) fn prepare_field_reference_slots(
             } if operands.len() >= 3 => {
                 aliases.insert(op_reg(operands, 0));
             }
-            Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
+            Instruction::Mov { dst, src }
+            | Instruction::CloneTyped { dst, src, .. }
+            | Instruction::Attenuate { dst, context: src, .. } => {
                 // Reserve storage for identity-copy provenance. This is only
                 // reachability: an allocating copy leaves its sidecar empty.
                 moves.entry(src.0).or_default().push(dst.0);
@@ -24568,6 +24572,18 @@ fn returned_register_kind(
             verum_vbc::Instruction::Mov { dst, src } if dst.0 == r => r = src.0,
             // A `Mov` into some other register cannot affect `r`.
             verum_vbc::Instruction::Mov { .. } => {}
+            verum_vbc::Instruction::Attenuate {
+                dst,
+                context,
+                capabilities,
+            } if dst.0 == r => {
+                if verum_vbc::validate_attenuate_mask(*capabilities) == Ok(false) {
+                    r = context.0;
+                } else {
+                    return ReturnedReference::None;
+                }
+            }
+            verum_vbc::Instruction::Attenuate { .. } => {}
             verum_vbc::Instruction::CbgrExtended { sub_op, operands }
                 if *sub_op == verum_vbc::instruction::CbgrSubOpcode::CapAttenuate.to_byte() =>
             {

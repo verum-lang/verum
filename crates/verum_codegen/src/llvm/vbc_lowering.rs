@@ -3369,8 +3369,37 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         }
 
         super::instruction::prepare_field_reference_slots(&mut ctx, &vbc_func.instructions)?;
+        let mut readonly_params = verum_common::List::new();
+        if let Some(capture_count) = closure_captures {
+            let capture_count = usize::from(capture_count);
+            for (j, p) in vbc_func.descriptor.params.iter().skip(1).enumerate() {
+                if matches!(
+                    p.type_ref,
+                    TypeRef::Reference {
+                        mutability: verum_vbc::Mutability::Immutable,
+                        ..
+                    }
+                ) {
+                    readonly_params.push(verum_vbc::Reg((capture_count + j) as u16));
+                }
+            }
+        } else {
+            for (i, p) in vbc_func.descriptor.params.iter().enumerate() {
+                if matches!(
+                    p.type_ref,
+                    TypeRef::Reference {
+                        mutability: verum_vbc::Mutability::Immutable,
+                        ..
+                    }
+                ) {
+                    readonly_params.push(verum_vbc::Reg(i as u16));
+                }
+            }
+        }
         ctx.local_borrow_grants = super::local_borrow_grants::LocalBorrowGrants::prepare(
-            &ctx, &vbc_func.instructions,
+            &ctx,
+            &vbc_func.instructions,
+            &readonly_params,
         )?;
 
         // Initialize parameters as registers
@@ -3443,7 +3472,21 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             for (j, param) in llvm_fn.get_param_iter().skip(1).enumerate() {
                 let declared = &vbc_func.descriptor.params.get(j + 1)
                     .or_internal("closure parameter lacks its declaration")?.type_ref;
-                initialize_parameter_register(&mut ctx, (capture_count + j) as u16, param, declared)?;
+                let reg = (capture_count + j) as u16;
+                initialize_parameter_register(&mut ctx, reg, param, declared)?;
+                if matches!(
+                    declared,
+                    TypeRef::Reference {
+                        mutability: verum_vbc::Mutability::Immutable,
+                        ..
+                    }
+                ) {
+                    ctx.local_borrow_grants.set(
+                        ctx.builder(),
+                        verum_vbc::Reg(reg),
+                        self.context.bool_type().const_int(1, false),
+                    )?;
+                }
             }
 
             // Mark closure user-parameter registers based on VBC type info.
@@ -3513,6 +3556,19 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 let declared = &vbc_func.descriptor.params.get(i)
                     .or_internal("native parameter lacks its declaration")?.type_ref;
                 initialize_parameter_register(&mut ctx, i as u16, param, declared)?;
+                if matches!(
+                    declared,
+                    TypeRef::Reference {
+                        mutability: verum_vbc::Mutability::Immutable,
+                        ..
+                    }
+                ) {
+                    ctx.local_borrow_grants.set(
+                        ctx.builder(),
+                        verum_vbc::Reg(i as u16),
+                        self.context.bool_type().const_int(1, false),
+                    )?;
+                }
                 // Mark string registers for Text parameters so that CmpG/Print
                 // can correctly dispatch string comparison/printing.
                 // Mark list registers for List parameters so that GetE/SetE

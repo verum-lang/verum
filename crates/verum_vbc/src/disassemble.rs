@@ -796,7 +796,7 @@ fn write_instruction(
             capabilities,
         } => write!(
             out,
-            "ATTENUATE {}, {}, caps={}",
+            "ATTENUATE {}, {}, caps=0x{:02x}",
             r(dst),
             r(context),
             capabilities

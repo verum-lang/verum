@@ -31007,6 +31007,9 @@ impl VbcCodegen {
                 inner_type
             }
             // Binary operations with operator overloading: a + b returns same type as a
+            ExprKind::Attenuate { context, .. } => self
+                .extract_expr_type_name(context)
+                .or_else(|| self.infer_expr_type_name(context)),
             ExprKind::Binary { op, left, .. } => {
                 use verum_ast::expr::BinOp;
                 // THE BITWISE OPERATORS BELONG HERE TOO (T1465). The list
@@ -31820,6 +31823,9 @@ impl VbcCodegen {
             // compile_binary's `unknown op primitive → raw BinaryI`
             // arm — an integer multiply on the record POINTER
             // (task #17, time/duration divide_then_multiply).
+            ExprKind::Attenuate { context, .. } => self
+                .extract_expr_type_name(context)
+                .or_else(|| self.infer_expr_type_name(context)),
             ExprKind::Binary { op, left, .. } => {
                 use verum_ast::expr::BinOp;
                 let method = match op {
@@ -45258,25 +45264,21 @@ impl VbcCodegen {
         context: &Expr,
         capabilities: &verum_ast::CapabilitySet,
     ) -> CodegenResult<Option<Reg>> {
+        let mask = crate::encode_attenuate_capabilities(capabilities).map_err(|msg| {
+            CodegenError::unsupported_expr(msg.as_str()).at_source(capabilities.span)
+        })?;
+
         // Compile context expression
         let context_reg = self
             .compile_expr(context)?
             .or_internal("attenuate context has no value")?;
 
-        // Create attenuated context
+        // Emit authoritative wire bitmask independent of module string table
         let dest = self.ctx.alloc_temp();
-        let cap_mask = capabilities
-            .capabilities
-            .iter()
-            .map(|c| c.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let cap_id = self.intern_string(&cap_mask);
-
         self.ctx.emit(Instruction::Attenuate {
             dst: dest,
             context: context_reg,
-            capabilities: cap_id,
+            capabilities: mask,
         });
 
         self.ctx.free_temp(context_reg);

@@ -194,12 +194,13 @@ pub use archive::{
 pub use error::{VbcError, VbcResult};
 pub use format::{MAGIC, VERSION_MAJOR, VERSION_MINOR, VbcFlags, VbcHeader};
 pub use instruction::{
-    ArithCategory, ArithOpMeta, ArithSubOpcode, CbgrCategory, CbgrOpMeta, CbgrSubOpcode,
-    CmpSubOpcode, FfiSubOpcode, FloatWidth, GpuCategory, GpuOpMeta, GpuSubOpcode, Instruction,
-    MachSubOpcode, MathCategory, MathOpMeta, MathSubOpcode, MlCategory, MlOpMeta, MlSubOpcode,
-    Opcode, Reg, RegRange, SimdCategory, SimdOpMeta, SimdSubOpcode, SyncSubOpcode, SysSubOpcode,
-    SystemCategory, SystemOpMeta, SystemSubOpcode, TensorCategory, TensorOpMeta, TensorSubOpcode,
-    TimeSubOpcode,
+    ATTENUATE_READ_ONLY, ATTENUATE_READ_WRITE, ArithCategory, ArithOpMeta, ArithSubOpcode,
+    CbgrCategory, CbgrOpMeta, CbgrSubOpcode, CmpSubOpcode, FfiSubOpcode, FloatWidth, GpuCategory,
+    GpuOpMeta, GpuSubOpcode, Instruction, MachSubOpcode, MathCategory, MathOpMeta, MathSubOpcode,
+    MlCategory, MlOpMeta, MlSubOpcode, Opcode, Reg, RegRange, SimdCategory, SimdOpMeta,
+    SimdSubOpcode, SyncSubOpcode, SysSubOpcode, SystemCategory, SystemOpMeta, SystemSubOpcode,
+    TensorCategory, TensorOpMeta, TensorSubOpcode, TimeSubOpcode, encode_attenuate_capabilities,
+    validate_attenuate_mask,
 };
 pub use module::{ConstId, FunctionDescriptor, FunctionId, VbcFunction, VbcModule};
 pub use types::{

@@ -1471,6 +1471,37 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     };
                     write = Some((dst, value));
                 }
+                I::Attenuate {
+                    dst,
+                    context,
+                    capabilities,
+                } => {
+                    let retained = sites.get(&pc).is_some_and(|markers| {
+                        markers.contains(&ReferenceSiteKind::PassthroughOutput {
+                            register: dst.0,
+                            source: context.0,
+                        })
+                    });
+                    let can_write = verum_vbc::validate_attenuate_mask(*capabilities).ok();
+                    let value = match (retained, can_write) {
+                        (true, Some(false)) => match state.raw(*context) {
+                            R::ObjectFieldSlot | R::ReadOnlyFieldSlot | R::Slot => {
+                                R::ReadOnlyFieldSlot
+                            }
+                            R::MutableLocalSlot | R::SharedLocalSlot => R::SharedLocalSlot,
+                            layout @ R::InlineRecord { .. } => layout,
+                            _ => R::Unknown,
+                        },
+                        (true, Some(true)) => state.raw(*context),
+                        _ => R::Unknown,
+                    };
+                    written_cell = if retained && can_write.is_some() {
+                        state.cells.get(&context.0).copied()
+                    } else {
+                        None
+                    };
+                    write = Some((*dst, value));
+                }
                 I::CbgrExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::CbgrSubOpcode::MakeExclusive.to_byte() =>
                 {

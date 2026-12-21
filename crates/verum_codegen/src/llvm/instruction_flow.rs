@@ -529,6 +529,15 @@ fn register_reaches_return(
         match op {
             I::Ret { value } if *value == live => return Ok(true),
             I::Mov { dst, src } if *src == live => copied_to = Some(*dst),
+            I::Attenuate { dst, context, .. } => {
+                if *context == live {
+                    if *dst != live {
+                        copied_to = Some(*dst);
+                    }
+                } else if *dst == live {
+                    continue;
+                }
+            }
             I::SetVariantData { variant, value, .. } if *value == live => {
                 copied_to = Some(*variant);
             }
@@ -581,6 +590,15 @@ pub(in crate::llvm) fn field_borrow_needs_address(
                 }
             }
             I::Mov { dst, src } if *src == live => copied_to = Some(*dst),
+            I::Attenuate { dst, context, .. } => {
+                if *context == live {
+                    if *dst != live {
+                        copied_to = Some(*dst);
+                    }
+                } else if *dst == live {
+                    continue;
+                }
+            }
             I::CbgrExtended { sub_op, operands }
                 if let Ok(Some([dst, src])) = super::super::instruction::place_alias(*sub_op, operands) =>
             {
@@ -707,6 +725,15 @@ pub(in crate::llvm) fn caller_slot_address_fate(
             I::Mov { dst, src } if *src == live => {
                 if *dst != live {
                     copied_to = Some(*dst);
+                }
+            }
+            I::Attenuate { dst, context, .. } => {
+                if *context == live {
+                    if *dst != live {
+                        copied_to = Some(*dst);
+                    }
+                } else if *dst == live {
+                    continue;
                 }
             }
             I::CbgrExtended { sub_op, operands }

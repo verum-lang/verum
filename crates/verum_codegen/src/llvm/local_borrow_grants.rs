@@ -34,6 +34,21 @@ fn transfer(instruction: &Instruction) -> Option<(Reg, Grant)> {
         | Instruction::Ref { dst, .. }
         | Instruction::RefChecked { dst, mutable: false, .. }
         | Instruction::RefUnsafe { dst, mutable: false, .. } => Some((*dst, Grant::ReadOnly)),
+        Instruction::Attenuate {
+            dst,
+            context,
+            capabilities,
+        } => {
+            let can_write = verum_vbc::validate_attenuate_mask(*capabilities).ok()?;
+            Some((
+                *dst,
+                if can_write {
+                    Grant::From(*context)
+                } else {
+                    Grant::ReadOnly
+                },
+            ))
+        }
         Instruction::CbgrExtended { sub_op, operands } => {
             let op = Cbgr::from_byte(*sub_op)?;
             if !matches!(
@@ -98,7 +113,11 @@ impl<'ctx> LocalBorrowGrants<'ctx> {
         self.denied.contains_key(&reg)
     }
 
-    pub(super) fn prepare(ctx: &FunctionContext<'_, 'ctx>, body: &[Instruction]) -> Result<Self> {
+    pub(super) fn prepare(
+        ctx: &FunctionContext<'_, 'ctx>,
+        body: &[Instruction],
+        readonly_params: &[Reg],
+    ) -> Result<Self> {
         let mut grants = Self::default();
         if !body.iter().any(|ins| write_operand(ins).is_some()) {
             return Ok(grants);
@@ -110,7 +129,9 @@ impl<'ctx> LocalBorrowGrants<'ctx> {
         let mut sources: Map<Reg, List<Reg>> = Map::new();
         let mut aliases: Map<Reg, List<Reg>> = Map::new();
         let mut shared = List::new();
+        let mut initial_readonly = Set::new();
         let mut pending = List::new();
+        let mut attenuate_inputs = List::new();
         for ins in body {
             if let Instruction::Ref { src, .. }
             | Instruction::RefMut { src, .. }
@@ -120,6 +141,9 @@ impl<'ctx> LocalBorrowGrants<'ctx> {
             | Instruction::RefUnsafe { src, .. } = ins
             {
                 exposed.insert(*src);
+            }
+            if let Instruction::Attenuate { context, .. } = ins {
+                attenuate_inputs.push(*context);
             }
             if let Some(reg) = write_operand(ins) {
                 pending.push(reg);
@@ -137,6 +161,26 @@ impl<'ctx> LocalBorrowGrants<'ctx> {
                 }
                 Some((dst, Grant::ReadOnly)) => shared.push(dst),
                 Some((_, Grant::Writable)) | None => {}
+            }
+        }
+        // Seed immutable `&T` parameters only when they feed `Instruction::Attenuate`
+        // so interior-mutability stdlib primitives (`Cell.set`, `BorrowState.set`)
+        // remain unaffected while `(&T).attenuate(ReadWrite)` cannot widen writes.
+        if !readonly_params.is_empty() && !attenuate_inputs.is_empty() {
+            let mut reaches_attenuate = Set::new();
+            while let Some(reg) = attenuate_inputs.pop() {
+                if !reaches_attenuate.insert(reg) {
+                    continue;
+                }
+                if let Some(inputs) = sources.get(&reg) {
+                    attenuate_inputs.extend(inputs.iter().copied());
+                }
+            }
+            for &param in readonly_params {
+                if reaches_attenuate.contains(&param) {
+                    shared.push(param);
+                    initial_readonly.insert(param);
+                }
             }
         }
         let mut observed = Set::new();
@@ -157,8 +201,13 @@ impl<'ctx> LocalBorrowGrants<'ctx> {
                 .builder()
                 .build_alloca(flag, &format!("r{}_readonly", reg.0))
                 .or_llvm_err()?;
+            let init = if initial_readonly.contains(&reg) {
+                flag.const_int(1, false)
+            } else {
+                flag.const_zero()
+            };
             ctx.builder()
-                .build_store(slot, flag.const_zero())
+                .build_store(slot, init)
                 .or_llvm_err()?;
             grants.denied.insert(reg, slot);
             if let Some(outputs) = aliases.get(&reg) {

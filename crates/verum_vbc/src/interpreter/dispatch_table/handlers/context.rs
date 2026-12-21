@@ -185,7 +185,7 @@ pub(in super::super) fn handle_ctx_pop_named(
 // Capability Operations (0xB5-0xB7)
 // ============================================================================
 
-/// Attenuate (0xB5) - Attenuate reference capabilities.
+/// Attenuate (0xB5) - Attenuate reference capabilities monotonically (never widens).
 pub(in super::super) fn handle_attenuate(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
@@ -193,23 +193,39 @@ pub(in super::super) fn handle_attenuate(
     let src = read_reg(state)?;
     let mask = read_varint(state)? as u32;
 
+    let can_write = crate::instruction::validate_attenuate_mask(mask).map_err(|message| {
+        InterpreterError::InvalidOperand {
+            message: message.into_string(),
+        }
+    })?;
+
     let src_val = state.get_reg(src);
 
-    if is_cbgr_ref(&src_val) {
-        let can_write = (mask & caps::WRITE) != 0;
-        if can_write {
-            state.set_reg(dst, src_val);
-        } else {
-            let attenuated = strip_cbgr_ref_mutability(src_val);
-            state.set_reg(dst, attenuated);
-        }
-    } else if src_val.is_regular_ptr() {
-        let ptr_addr = src_val.as_ptr::<u8>() as usize;
-        let can_write = (mask & caps::WRITE) != 0;
-        if !can_write {
-            state.cbgr_mutable_ptrs.remove(&ptr_addr);
-        }
+    if can_write {
+        // Write-preserving attenuation never widens an already read-only carrier.
         state.set_reg(dst, src_val);
+    } else if src_val.is_thin_ref() {
+        let allowed = !(crate::value::Capabilities::WRITE | crate::value::Capabilities::EXCLUSIVE);
+        let attenuated = state.heap.attenuate_reference(src_val, allowed)?;
+        state.set_reg(dst, attenuated);
+    } else if src_val.is_fat_ref() {
+        let removed = crate::value::Capabilities::WRITE | crate::value::Capabilities::EXCLUSIVE;
+        let view = src_val.as_fat_ref().attenuate(removed);
+        state.set_reg(dst, Value::from_fat_ref(view));
+    } else if is_cbgr_ref(&src_val) {
+        let attenuated = strip_cbgr_ref_mutability(src_val);
+        state.set_reg(dst, attenuated);
+    } else if src_val.is_regular_ptr() && !src_val.is_nil() {
+        let ptr_addr = src_val.as_ptr::<u8>() as usize;
+        if let Some(view) = state
+            .heap
+            .borrow_exposed_field(ptr_addr, crate::value::Capabilities::READ_ONLY.0)?
+        {
+            state.set_reg(dst, view);
+        } else {
+            state.cbgr_mutable_ptrs.remove(&ptr_addr);
+            state.set_reg(dst, src_val);
+        }
     } else {
         state.set_reg(dst, src_val);
     }

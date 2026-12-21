@@ -6309,9 +6309,16 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
             Ok(Instruction::PopContext { name })
         }
         Opcode::Attenuate => {
+            let instr_offset = (*offset).saturating_sub(1);
             let dst = decode_reg(data, offset)?;
             let context = decode_reg(data, offset)?;
             let capabilities = decode_varint(data, offset)? as u32;
+            crate::instruction::validate_attenuate_mask(capabilities).map_err(|reason| {
+                VbcError::InvalidInstructionEncoding {
+                    offset: instr_offset,
+                    reason: reason.into_string(),
+                }
+            })?;
             Ok(Instruction::Attenuate {
                 dst,
                 context,

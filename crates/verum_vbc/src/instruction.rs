@@ -33,6 +33,85 @@ pub(crate) fn virtual_dispatch_indices(slot: u32) -> (usize, usize) {
     ((slot >> 16) as usize, (slot & 0xffff) as usize)
 }
 
+/// Wire capability bitmask for `Instruction::Attenuate`: read-only access
+/// (`caps::READ`, strips write/exclusive permission monotonically).
+pub const ATTENUATE_READ_ONLY: u32 = verum_common::cbgr::caps::READ;
+
+/// Wire capability bitmask for `Instruction::Attenuate`: read-write access
+/// (`caps::READ | caps::WRITE`, preserves existing write permission without
+/// ever widening a read-only carrier).
+pub const ATTENUATE_READ_WRITE: u32 =
+    verum_common::cbgr::caps::READ | verum_common::cbgr::caps::WRITE;
+
+/// Validate an encoded `Instruction::Attenuate` capability bitmask.
+///
+/// Returns `Ok(false)` for `ATTENUATE_READ_ONLY` (`0x01`) and `Ok(true)` for
+/// `ATTENUATE_READ_WRITE` (`0x03`). Rejects zero, bare `WRITE`, unknown high
+/// bits, and legacy string-table indices explicitly.
+pub fn validate_attenuate_mask(mask: u32) -> Result<bool, verum_common::Text> {
+    match mask {
+        ATTENUATE_READ_ONLY => Ok(false),
+        ATTENUATE_READ_WRITE => Ok(true),
+        _ => Err(verum_common::Text::from(format!(
+            "unsupported VBC Attenuate capability mask 0x{mask:x}"
+        ))),
+    }
+}
+
+/// Encode an AST `CapabilitySet` into the authoritative wire bitmask for
+/// `Instruction::Attenuate`, matching the Verum capability lattice.
+///
+/// Capabilities without runtime carrier transport bits (bare `WriteOnly`,
+/// domain-specific capabilities, or custom capabilities) are rejected
+/// explicitly rather than silently coerced or dropped.
+pub fn encode_attenuate_capabilities(
+    caps: &verum_ast::CapabilitySet,
+) -> Result<u32, verum_common::Text> {
+    use verum_ast::expr::Capability;
+
+    if caps.capabilities.is_empty() {
+        return Err(verum_common::Text::from(
+            "VBC Attenuate requires at least one capability",
+        ));
+    }
+
+    let mut mask: u32 = 0;
+    for cap in &caps.capabilities {
+        match cap {
+            Capability::ReadOnly => mask |= verum_common::cbgr::caps::READ,
+            Capability::WriteOnly => mask |= verum_common::cbgr::caps::WRITE,
+            Capability::ReadWrite | Capability::Admin => {
+                mask |= verum_common::cbgr::caps::READ | verum_common::cbgr::caps::WRITE;
+            }
+            Capability::Transaction
+            | Capability::Network
+            | Capability::FileSystem
+            | Capability::Query
+            | Capability::Execute
+            | Capability::Logging
+            | Capability::Metrics
+            | Capability::Config
+            | Capability::Cache
+            | Capability::Auth
+            | Capability::Custom(_) => {
+                return Err(verum_common::Text::from(format!(
+                    "unsupported capability '{}' for runtime VBC Attenuate transport",
+                    cap.as_str()
+                )));
+            }
+        }
+    }
+
+    if mask == verum_common::cbgr::caps::WRITE {
+        return Err(verum_common::Text::from(
+            "unsupported capability 'WriteOnly' for runtime VBC Attenuate transport",
+        ));
+    }
+
+    let _ = validate_attenuate_mask(mask)?;
+    Ok(mask)
+}
+
 /// Register reference.
 ///
 /// Registers are encoded as:
@@ -12456,13 +12535,13 @@ pub enum Instruction {    // ===================================================
         /// Context type name index.
         name: u32,
     },
-    /// Attenuate context capabilities.
+    /// Attenuate context/reference capabilities.
     Attenuate {
-        /// Destination register for attenuated context.
+        /// Destination register for attenuated value.
         dst: Reg,
-        /// Source context register.
+        /// Source context/reference register.
         context: Reg,
-        /// Capability mask string index.
+        /// Encoded CBGR capability bitmask (`ATTENUATE_READ_ONLY` or `ATTENUATE_READ_WRITE`).
         capabilities: u32,
     },
 
