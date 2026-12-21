@@ -280,7 +280,7 @@ public fn is_probable_prime(n: &BigInt, witnesses: &List<BigInt>) -> Bool {
     while d.is_even() {
         d = match d.div(&two) {
             Result.Ok(v)  => v,
-            Result.Err(_) => zero.clone_via_text(),
+            Result.Err(_) => clone_bigint(&zero),
         };
         r = r + 1;
     }
@@ -600,14 +600,5 @@ fn clone_bigint(b: &BigInt) -> BigInt {
     match parse_bigint(&t) {
         Result.Ok(c)  => c,
         Result.Err(_) => BigInt.zero(),
-    }
-}
-
-implement BigInt {
-    /// Inline clone helper (internal use within this module).
-    /// Mirrors `clone_bigint` but as a method so internal sites
-    /// can call `b.clone_via_text()` for readability.
-    fn clone_via_text(&self) -> BigInt {
-        clone_bigint(self)
     }
 }

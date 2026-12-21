@@ -92,8 +92,11 @@ fn table_list(schema: &SchemaCache, database: &Text, object: &Maybe<Text>) -> Ca
             if let Maybe.Some(name) = object {
                 if !equal_ascii_nocase(name, &table.name) { continue; }
             }
-            rows.push([LText(db.clone()), LText(table.name.clone()), LText(table.catalog_kind()),
-                number(table.column_count()), flag(!table.has_rowid()), flag(table.is_strict())]);
+            let row: List<SqlLiteral> = [
+                LText(db.clone()), LText(table.name.clone()), LText(table.catalog_kind()),
+                number(table.column_count()), flag(!table.has_rowid()), flag(table.is_strict()),
+            ];
+            rows.push(row);
         }
         // SQLite's root-page catalog has the five fixed fields type, name,
         // tbl_name, rootpage and sql. It belongs to every open schema.
@@ -103,7 +106,10 @@ fn table_list(schema: &SchemaCache, database: &Text, object: &Maybe<Text>) -> Ca
             Maybe.Some(name) => equal_ascii_nocase(name, &alias),
             Maybe.None => true,
         };
-        if include { rows.push([LText(db), LText(system), LText("table"), number(5), number(0), number(0)]); }
+        if include {
+            let row: List<SqlLiteral> = [LText(db), LText(system), LText("table"), number(5), number(0), number(0)];
+            rows.push(row);
+        }
     }
     CatalogPragma { columns, rows }
 }
@@ -120,7 +126,8 @@ fn root_catalog_columns() -> List<List<SqlLiteral>> {
     for name in names {
         let cid = rows.len();
         let ty: Text = if name == "rootpage" { "INT" } else { "TEXT" };
-        rows.push([number(cid), LText(name), LText(ty), number(0), LNull, number(0)]);
+        let row: List<SqlLiteral> = [number(cid), LText(name), LText(ty), number(0), LNull, number(0)];
+        rows.push(row);
     }
     rows
 }
@@ -148,8 +155,11 @@ fn table_info(table: &TableMeta) -> Result<List<List<SqlLiteral>>, Text> {
             }
         }
         let cid = rows.len();
-        rows.push([number(cid), LText(column.name.clone()), LText(column.declared_type.clone()),
-            flag(not_null), default_value, number(pk)]);
+        let row: List<SqlLiteral> = [
+            number(cid), LText(column.name.clone()), LText(column.declared_type.clone()),
+            flag(not_null), default_value, number(pk),
+        ];
+        rows.push(row);
     }
     Result.Ok(rows)
 }
@@ -179,7 +189,8 @@ fn index_list(schema: &SchemaCache, table: &TableMeta) -> Result<List<List<SqlLi
             Maybe.None => false,
         };
         let seq = rows.len();
-        rows.push([number(seq), LText(index.name), flag(index.unique), LText(index.origin), flag(partial)]);
+        let row: List<SqlLiteral> = [number(seq), LText(index.name), flag(index.unique), LText(index.origin), flag(partial)];
+        rows.push(row);
     }
     Result.Ok(rows)
 }
@@ -189,10 +200,10 @@ fn index_list(schema: &SchemaCache, table: &TableMeta) -> Result<List<List<SqlLi
 fn table_index_info(schema: &SchemaCache, database: &Text, name: &Text) -> Result<List<List<SqlLiteral>>, Text> {
     let table = match schema.lookup_table(database, name) {
         Result.Ok(table) => table,
-        Result.Err(NotFound(_)) => { return Result.Ok([]); }
+        Result.Err(NotFound(_)) => { return Result.Ok(List.new()); }
         Result.Err(_) => { return Result.Err("invalid table catalog"); }
     };
-    if table.has_rowid() { return Result.Ok([]); }
+    if table.has_rowid() { return Result.Ok(List.new()); }
     for index in schema.indexes_for_table(database, name) {
         if index.origin == "pk" { return index_info(schema, &index); }
     }
@@ -201,8 +212,14 @@ fn table_index_info(schema: &SchemaCache, database: &Text, name: &Text) -> Resul
 
 fn named_index_term(table: &TableMeta, seq: Int, name: &Text) -> Result<List<SqlLiteral>, Text> {
     match table.column_index(name) {
-        Maybe.Some(cid) => Result.Ok([number(seq), number(cid), LText(table.column_name(cid).clone())]),
-        Maybe.None if table.is_rowid_column(name) => Result.Ok([number(seq), number(-1), LNull]),
+        Maybe.Some(cid) => {
+            let row: List<SqlLiteral> = [number(seq), number(cid), LText(table.column_name(cid).clone())];
+            Result.Ok(row)
+        }
+        Maybe.None if table.is_rowid_column(name) => {
+            let row: List<SqlLiteral> = [number(seq), number(-1), LNull];
+            Result.Ok(row)
+        }
         _ => Result.Err(f"unknown index column {name}"),
     }
 }
@@ -236,7 +253,8 @@ fn foreign_key_list(table: &TableMeta) -> Result<List<List<SqlLiteral>>, Text> {
     for col in &ddl.columns {
         for constraint in &col.constraints {
             if let CcForeignKey(target, columns, upd, del) = constraint {
-                let mut fk = foreign_key_new([col.name.clone()], target.name.clone(), *columns);
+                let from_cols: List<Text> = [col.name.clone()];
+                let mut fk = foreign_key_new(from_cols, target.name.clone(), *columns);
                 fk.on_update = *upd;
                 fk.on_delete = *del;
                 definitions.push(fk);
@@ -260,8 +278,11 @@ fn foreign_key_list(table: &TableMeta) -> Result<List<List<SqlLiteral>>, Text> {
         let mut seq = 0;
         while seq < fk.from_columns.len() {
             let target = if fk.target_columns.is_empty() { LNull } else { LText(fk.target_columns[seq].clone()) };
-            rows.push([number(id), number(seq), LText(fk.target_table.clone()), LText(fk.from_columns[seq].clone()), target,
-                LText(fk_action_name(&fk.on_update)), LText(fk_action_name(&fk.on_delete)), LText("NONE")]);
+            let row: List<SqlLiteral> = [
+                number(id), number(seq), LText(fk.target_table.clone()), LText(fk.from_columns[seq].clone()), target,
+                LText(fk_action_name(&fk.on_update)), LText(fk_action_name(&fk.on_delete)), LText("NONE"),
+            ];
+            rows.push(row);
             seq += 1;
         }
         id += 1;

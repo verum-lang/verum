@@ -47,7 +47,10 @@ public fn execute(
             PCompileOptions => {
                 let mut rows: List<List<Register>> = [];
                 let features = enabled_features();
-                for feature in &features { rows.push([RText(feature.name())]); }
+                for feature in &features {
+                    let row: List<Register> = [RText(feature.name())];
+                    rows.push(row);
+                }
                 PrRows(rows)
             }
             PPragmaList => {
@@ -55,7 +58,8 @@ public fn execute(
                 let kinds = PRAGMA_KINDS;
                 let mut i = 0;
                 while i < kinds.len() {
-                    rows.push([RText(pragma_kind_to_name(&kinds[i]))]);
+                    let row: List<Register> = [RText(pragma_kind_to_name(&kinds[i]))];
+                    rows.push(row);
                     i += 1;
                 }
                 PrRows(rows)
