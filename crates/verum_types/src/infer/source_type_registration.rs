@@ -291,6 +291,9 @@ pub(crate) struct SourceTypeRegistration {
     pub failure: Option<Text>,
     pub aliases: Map<Text, (Option<Type>, Option<verum_common::List<Text>>)>,
     pub protocols: Map<Text, SourceProtocolRegistration>,
+    /// Recursive-group `dyn` obligations deferred until every protocol in the
+    /// active source registration transaction has its complete definition.
+    pub(super) pending_dyn_checks: List<(Text, verum_ast::Span, verum_common::Set<Text>)>,
     pub variants: SourceVariantRegistration,
 }
 
@@ -573,7 +576,7 @@ impl super::TypeChecker {
                 register(checker)
             }
         };
-        let (result, dependencies) = if outermost {
+        let (mut result, dependencies) = if outermost {
             let (result, reads) = self.observe_source_registration(decl_ref, &key, register);
             (result, Some(reads))
         } else {
@@ -596,6 +599,21 @@ impl super::TypeChecker {
             let aliases = std::mem::take(&mut self.source_type_registration.aliases);
             let constructors = std::mem::take(&mut self.source_type_registration.constructor_values);
             let protocols = std::mem::take(&mut self.source_type_registration.protocols);
+            let pending_dyn_checks =
+                std::mem::take(&mut self.source_type_registration.pending_dyn_checks);
+            if self.source_type_registration.failure.is_none() {
+                for (protocol_name, span, available) in pending_dyn_checks {
+                    if let Err(error) = self.check_registered_protocol_object_safety(
+                        &protocol_name,
+                        &available,
+                        span,
+                    ) {
+                        self.source_type_registration.failure = Some(error.to_string().into());
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
             if let Some(failure) = self.source_type_registration.failure.take() {
                 self.ctx.finish_type_definition_journal(false);
                 self.finish_source_variant_registrations(false);

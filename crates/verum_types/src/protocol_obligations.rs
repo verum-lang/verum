@@ -163,8 +163,18 @@ impl ProtocolChecker {
             if !protocol.is_constraint() {
                 return Err("a runtime context alone supplies no dynamic type bound".into());
             }
-            let required = self.check_definition_object_safety(protocol).map_err(|_| {
-                Text::from("dynamic protocol evidence requires object-safe inherited methods")
+            let required = self.check_definition_object_safety(protocol).map_err(|errors| {
+                if errors.iter().any(|e| {
+                    matches!(
+                        e,
+                        crate::protocol::ObjectSafetyError::InvalidSuperProtocol { reason, .. }
+                            if reason.as_str().contains("cyclic") || reason.as_str().contains("cycle")
+                    )
+                }) {
+                    Text::from("dynamic protocol evidence has an invalid inheritance cycle")
+                } else {
+                    Text::from("dynamic protocol evidence requires object-safe inherited methods")
+                }
             })?;
             if required
                 .iter()

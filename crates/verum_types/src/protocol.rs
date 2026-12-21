@@ -280,6 +280,8 @@ pub enum ObjectSafetyError {
     RequiresSized,
     /// Method takes self by value (not reference)
     TakesSelfByValue { method_name: Text },
+    /// Inherited superprotocol is missing, cyclic, negative, non-constraint, or foreign-owned
+    InvalidSuperProtocol { protocol_name: Text, reason: Text },
 }
 
 /// Discriminator for `ObjectSafetyError` — the zero-sized projection
@@ -294,6 +296,7 @@ pub enum ObjectSafetyErrorKind {
     HasAssociatedConst,
     RequiresSized,
     TakesSelfByValue,
+    InvalidSuperProtocol,
 }
 
 /// Static fact-pack for an `ObjectSafetyErrorKind`.
@@ -322,6 +325,7 @@ impl ObjectSafetyErrorKind {
         ObjectSafetyErrorKind::HasAssociatedConst,
         ObjectSafetyErrorKind::RequiresSized,
         ObjectSafetyErrorKind::TakesSelfByValue,
+        ObjectSafetyErrorKind::InvalidSuperProtocol,
     ];
 
     /// Static fact-pack.
@@ -375,6 +379,14 @@ impl ObjectSafetyErrorKind {
                 is_generics_violation: false,
                 is_sized_violation: true,
             },
+            // InvalidSuperProtocol — an inherited protocol obligation could not
+            // be validated (missing, cyclic, negative, non-constraint, or foreign owner).
+            ObjectSafetyErrorKind::InvalidSuperProtocol => ObjectSafetyErrorKindMeta {
+                name: "invalid_super_protocol",
+                is_signature_shape: false,
+                is_generics_violation: false,
+                is_sized_violation: false,
+            },
         }
     }
 
@@ -399,6 +411,9 @@ impl ObjectSafetyError {
             }
             ObjectSafetyError::RequiresSized => ObjectSafetyErrorKind::RequiresSized,
             ObjectSafetyError::TakesSelfByValue { .. } => ObjectSafetyErrorKind::TakesSelfByValue,
+            ObjectSafetyError::InvalidSuperProtocol { .. } => {
+                ObjectSafetyErrorKind::InvalidSuperProtocol
+            }
         }
     }
 }
@@ -445,6 +460,16 @@ impl std::fmt::Display for ObjectSafetyError {
                     f,
                     "method '{}' takes self by value (must use &self or &mut self)",
                     method_name
+                )
+            }
+            ObjectSafetyError::InvalidSuperProtocol {
+                protocol_name,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "superprotocol '{}' cannot authorize dynamic dispatch: {}",
+                    protocol_name, reason
                 )
             }
         }
@@ -11725,15 +11750,164 @@ impl ProtocolChecker {
         self.check_definition_object_safety(protocol).map(|_| ())
     }
 
-    /// Check a complete definition before publication and return the associated
-    /// equalities that must be bound at an individual object type.
+    fn is_sized_superprotocol(&self, path: &Path) -> bool {
+        Self::path_is_name(path, "Sized")
+            || self.make_protocol_key(path).as_str() == "core.base.protocols.Sized"
+    }
+
+    /// Collect all associated types declared on `protocol` or inherited from
+    /// transitive superprotocols using a bounded iterative traversal.
+    pub(crate) fn collect_protocol_associated_types(
+        &self,
+        protocol: &Protocol,
+    ) -> Map<Text, AssociatedType> {
+        const MAX_SUPER_VISITS: usize = 256;
+        let mut associated = protocol.associated_types.clone();
+        let mut visited = Set::new();
+        visited.insert(protocol.name.clone());
+        let mut queue: List<&ProtocolBound> = protocol.super_protocols.iter().rev().collect();
+        let mut steps = 0usize;
+        while let Some(bound) = queue.pop() {
+            if bound.is_negative || self.is_sized_superprotocol(&bound.protocol) {
+                continue;
+            }
+            let key = self.make_protocol_key(&bound.protocol);
+            if !visited.insert(key) {
+                continue;
+            }
+            steps += 1;
+            if steps > MAX_SUPER_VISITS {
+                break;
+            }
+            let Some(ancestor) = self.lookup_protocol(&bound.protocol) else {
+                continue;
+            };
+            for (name, assoc) in &ancestor.associated_types {
+                associated
+                    .entry(name.clone())
+                    .or_insert_with(|| assoc.clone());
+            }
+            for parent_bound in ancestor.super_protocols.iter().rev() {
+                queue.push(parent_bound);
+            }
+        }
+        associated
+    }
+
+    /// Check a complete definition and all transitive superprotocol obligations
+    /// before publication, returning the associated equalities that must be
+    /// bound at an individual object type.
     pub(crate) fn check_definition_object_safety(
         &self,
         protocol: &Protocol,
     ) -> Result<verum_common::Set<Text>, List<ObjectSafetyError>> {
-        let protocol_name = &protocol.name;
+        const MAX_SUPER_VISITS: usize = 256;
+        enum SuperWork<'a> {
+            Bound(&'a ProtocolBound),
+            Leave(Text),
+        }
+
         let mut errors = List::new();
         let mut associated = verum_common::Set::new();
+
+        if !protocol.is_constraint() {
+            errors.push(ObjectSafetyError::InvalidSuperProtocol {
+                protocol_name: protocol.name.clone(),
+                reason: "non-constraint protocol cannot authorize dynamic dispatch".into(),
+            });
+        }
+        self.check_single_protocol_object_safety(protocol, &mut associated, &mut errors);
+
+        let mut active = Set::new();
+        let mut visited = Set::new();
+        active.insert(protocol.name.clone());
+
+        let mut stack: List<SuperWork<'_>> = List::new();
+        stack.push(SuperWork::Leave(protocol.name.clone()));
+        for bound in protocol.super_protocols.iter().rev() {
+            stack.push(SuperWork::Bound(bound));
+        }
+
+        let mut steps = 0usize;
+        while let Some(work) = stack.pop() {
+            match work {
+                SuperWork::Leave(name) => {
+                    active.remove(&name);
+                    visited.insert(name);
+                }
+                SuperWork::Bound(bound) => {
+                    if self.is_sized_superprotocol(&bound.protocol) {
+                        // Already recorded by check_single_protocol_object_safety on the owner.
+                        continue;
+                    }
+                    let key = self.make_protocol_key(&bound.protocol);
+                    if bound.is_negative {
+                        errors.push(ObjectSafetyError::InvalidSuperProtocol {
+                            protocol_name: key,
+                            reason: "negative superprotocol bound".into(),
+                        });
+                        continue;
+                    }
+                    if active.contains(&key) {
+                        errors.push(ObjectSafetyError::InvalidSuperProtocol {
+                            protocol_name: key,
+                            reason: "cyclic superprotocol inheritance".into(),
+                        });
+                        continue;
+                    }
+                    if visited.contains(&key) {
+                        continue;
+                    }
+                    steps += 1;
+                    if steps > MAX_SUPER_VISITS {
+                        errors.push(ObjectSafetyError::InvalidSuperProtocol {
+                            protocol_name: key,
+                            reason: "superprotocol hierarchy budget exceeded".into(),
+                        });
+                        break;
+                    }
+                    let Some(ancestor) = self.lookup_protocol(&bound.protocol) else {
+                        errors.push(ObjectSafetyError::InvalidSuperProtocol {
+                            protocol_name: key,
+                            reason: "missing or foreign-owner superprotocol definition".into(),
+                        });
+                        continue;
+                    };
+                    if !ancestor.is_constraint() {
+                        errors.push(ObjectSafetyError::InvalidSuperProtocol {
+                            protocol_name: key,
+                            reason: "non-constraint superprotocol".into(),
+                        });
+                        continue;
+                    }
+                    self.check_single_protocol_object_safety(
+                        ancestor,
+                        &mut associated,
+                        &mut errors,
+                    );
+                    active.insert(key.clone());
+                    stack.push(SuperWork::Leave(key));
+                    for parent_bound in ancestor.super_protocols.iter().rev() {
+                        stack.push(SuperWork::Bound(parent_bound));
+                    }
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(associated)
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn check_single_protocol_object_safety(
+        &self,
+        protocol: &Protocol,
+        associated: &mut verum_common::Set<Text>,
+        errors: &mut List<ObjectSafetyError>,
+    ) {
+        let protocol_name = &protocol.name;
 
         // Rule 1: Check for associated constants
         // Basic protocols with simple associated types (initial release) — 2 line 11664
@@ -11748,7 +11922,7 @@ impl ProtocolChecker {
         // Rule 2: Check for Self: Sized bound
         // Basic protocols with simple associated types (initial release) — 2 line 11665
         for bound in &protocol.super_protocols {
-            if Self::path_is_name(&bound.protocol, "Sized") {
+            if self.is_sized_superprotocol(&bound.protocol) {
                 errors.push(ObjectSafetyError::RequiresSized);
             }
         }
@@ -11795,20 +11969,6 @@ impl ProtocolChecker {
                         _ => ReceiverKind::SelfValue,
                     }
                 };
-                // `VERUM_TRACE_OBJSAFE=<protocol>` (or `=1`) — this branch
-                // reports the OPPOSITE of what a declaration says whenever
-                // the registration it reads is not the declaration's own,
-                // and a bare `NoSelfParameter` cannot tell those apart.
-                // Measured 2026-09-10 (T1378): `Any` is declared once, at
-                // core/base/protocols.vr:1455, with `fn type_id(&self)`,
-                // and is reported as having no self parameter — but ONLY
-                // when the protocol comes from the ARCHIVE and a file uses
-                // `downcast_ref` and `as &dyn Any` in the same `implement`.
-                // The same shape over a LOCALLY declared protocol is clean.
-                //
-                // So the question is not "is the receiver missing" but
-                // "whose method is this": print the receiver kind, the
-                // parameter count and every method the registration holds.
                 if crate::env_var_cached!("VERUM_TRACE_OBJSAFE")
                     .is_some_and(|v| v == "1" || v == protocol_name.as_str())
                 {
@@ -11869,12 +12029,6 @@ impl ProtocolChecker {
                     });
                 }
             }
-        }
-
-        if errors.is_empty() {
-            Ok(associated)
-        } else {
-            Err(errors)
         }
     }
 
@@ -15508,7 +15662,7 @@ mod tests {
         // 1. Variant count pinned.
         assert_eq!(
             ObjectSafetyErrorKind::ALL.len(),
-            6,
+            7,
             "ObjectSafetyErrorKind variant count drift",
         );
 

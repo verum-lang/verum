@@ -151,15 +151,18 @@ impl TypeChecker {
                 Ok(application.associated_types.keys().cloned().collect())
             };
             let constraints = if let Some(index) = header {
+                let all_associated = self.collect_header_associated_types(index);
+                let available = bind_members(&all_associated)?;
                 let header = &mut self.source_type_registration.headers[index];
-                let available = bind_members(&header.associated)?;
                 header.dyn_required.push((span, available));
                 header.constraints.clone()
             } else {
+                self.ensure_dyn_protocol_ancestors_loaded(&selected);
                 let registry = self.protocol_checker.read();
                 let protocol = registry.get_protocol_definition(&selected)
                     .ok_or_else(|| binding_error(span, format!("dynamic protocol `{selected}` has no declaration")))?;
-                let available = bind_members(&protocol.associated_types)?;
+                let all_associated = registry.collect_protocol_associated_types(protocol);
+                let available = bind_members(&all_associated)?;
                 require_object_result_bindings(protocol, &available, span, &registry)?;
                 protocol.constraints.clone()
             };
@@ -303,15 +306,167 @@ impl ProtocolCoercion<'_> {
 }
 
 impl TypeChecker {
-    pub(super) fn check_pending_protocol_object_safety(
+    /// Pre-load any transitive metadata superprotocols referenced by a dynamic
+    /// protocol bound so inherited object-safety validation evaluates complete
+    /// definitions without stripping module qualifiers from foreign owners.
+    fn ensure_dyn_protocol_ancestors_loaded(&mut self, root_key: &Text) {
+        let initial_supers = {
+            let registry = self.protocol_checker.read();
+            registry
+                .get_protocol_definition(root_key)
+                .map(|p| p.super_protocols.clone())
+                .unwrap_or_default()
+        };
+        self.ensure_dyn_protocol_supers_loaded(&initial_supers);
+    }
+
+    fn ensure_dyn_protocol_supers_loaded(&mut self, initial: &[ProtocolBound]) {
+        const MAX_SUPER_LOADS: usize = 256;
+        let Some(metadata) = self.core_metadata.clone() else {
+            return;
+        };
+        let mut visited = Set::new();
+        let mut queue: List<Text> = List::new();
+        for bound in initial.iter().rev() {
+            if !bound.is_negative {
+                queue.push(self.path_to_string(&bound.protocol));
+            }
+        }
+        let mut steps = 0usize;
+        while let Some(key) = queue.pop() {
+            if key.as_str() == "Sized" || key.as_str() == "core.base.protocols.Sized" {
+                continue;
+            }
+            if !visited.insert(key.clone()) {
+                continue;
+            }
+            steps += 1;
+            if steps > MAX_SUPER_LOADS {
+                break;
+            }
+            let already_loaded = self.protocol_checker.read().has_protocol(&key);
+            if !already_loaded && metadata.contains_protocol(key.as_str()) {
+                self.register_stdlib_protocol_for_name(&key, &metadata);
+            }
+            let next_supers = {
+                let registry = self.protocol_checker.read();
+                registry
+                    .get_protocol_definition(&key)
+                    .map(|p| p.super_protocols.clone())
+                    .unwrap_or_default()
+            };
+            for bound in next_supers.iter().rev() {
+                if !bound.is_negative {
+                    queue.push(self.path_to_string(&bound.protocol));
+                }
+            }
+        }
+    }
+
+    /// Collect associated types declared on an in-progress protocol header or
+    /// inherited from active headers / already-registered superprotocols.
+    fn collect_header_associated_types(
         &self,
+        index: usize,
+    ) -> Map<Text, crate::protocol::AssociatedType> {
+        const MAX_SUPER_VISITS: usize = 256;
+        let header = &self.source_type_registration.headers[index];
+        let mut associated = header.associated.clone();
+        let mut visited = Set::new();
+        visited.insert(header.identity.clone());
+        let mut queue: List<Text> = header
+            .supers
+            .iter()
+            .rev()
+            .filter(|b| !b.is_negative)
+            .map(|b| self.path_to_string(&b.protocol))
+            .collect();
+        let registry = self.protocol_checker.read();
+        let mut steps = 0usize;
+        while let Some(key) = queue.pop() {
+            if key.as_str() == "Sized" || key.as_str() == "core.base.protocols.Sized" {
+                continue;
+            }
+            if !visited.insert(key.clone()) {
+                continue;
+            }
+            steps += 1;
+            if steps > MAX_SUPER_VISITS {
+                break;
+            }
+            if let Some(active) = self
+                .source_type_registration
+                .headers
+                .iter()
+                .rev()
+                .find(|h| h.identity == key)
+            {
+                for (name, assoc) in &active.associated {
+                    associated
+                        .entry(name.clone())
+                        .or_insert_with(|| assoc.clone());
+                }
+                for bound in active.supers.iter().rev() {
+                    if !bound.is_negative {
+                        queue.push(self.path_to_string(&bound.protocol));
+                    }
+                }
+            } else if let Some(protocol) = registry.get_protocol_definition(&key) {
+                for (name, assoc) in &protocol.associated_types {
+                    associated
+                        .entry(name.clone())
+                        .or_insert_with(|| assoc.clone());
+                }
+                for bound in protocol.super_protocols.iter().rev() {
+                    if !bound.is_negative {
+                        queue.push(self.path_to_string(&bound.protocol));
+                    }
+                }
+            }
+        }
+        associated
+    }
+
+    pub(super) fn check_pending_protocol_object_safety(
+        &mut self,
         protocol: &Protocol,
         required: super::source_protocol_header::DynObligations,
     ) -> Result<()> {
+        if required.is_empty() {
+            return Ok(());
+        }
+        if self.source_type_registration.depth > 0 {
+            for (span, available) in required {
+                self.source_type_registration
+                    .pending_dyn_checks
+                    .push((protocol.name.clone(), span, available));
+            }
+            return Ok(());
+        }
+        self.ensure_dyn_protocol_supers_loaded(&protocol.super_protocols);
         let registry = self.protocol_checker.read();
         for (span, available) in required {
             require_object_result_bindings(protocol, &available, span, &registry)?;
         }
         Ok(())
+    }
+
+    pub(super) fn check_registered_protocol_object_safety(
+        &mut self,
+        protocol_name: &Text,
+        available: &Set<Text>,
+        span: Span,
+    ) -> Result<()> {
+        self.ensure_dyn_protocol_ancestors_loaded(protocol_name);
+        let registry = self.protocol_checker.read();
+        let protocol = registry
+            .get_protocol_definition(protocol_name)
+            .ok_or_else(|| {
+                binding_error(
+                    span,
+                    format!("dynamic protocol `{protocol_name}` has no complete declaration"),
+                )
+            })?;
+        require_object_result_bindings(protocol, available, span, &registry)
     }
 }
