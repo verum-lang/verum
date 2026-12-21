@@ -1791,15 +1791,83 @@ fn execute_method_call(
     // goes when they go.
     // The `Shared.clone` exception is RETIRED with the rest of the
     // interception (T1159) — nothing owns `Shared` but its own body now.
-    if method_name.ends_with(".clone") && args.count == 0 {
-        let concrete = state.module.functions_named(&method_name)
-            .find(|(_, f)| f.params.len() == 1).map(|(id, _)| id);
+    let clone_target = if (method_name.ends_with(".clone") || method_name == "clone")
+        && args.count == 0
+        && dispatch_receiver.is_ptr()
+        && !dispatch_receiver.is_nil()
+        && state
+            .cbgr_mutable_ptrs
+            .contains(&(dispatch_receiver.as_ptr::<u8>() as usize))
+    {
+        // SAFETY: tracked interior pointers address live Value slots.
+        unsafe { *(dispatch_receiver.as_ptr::<Value>()) }
+    } else {
+        dispatch_receiver
+    };
+    if method_name.ends_with(".clone") && args.count == 0 && !method_name.starts_with("dyn:") {
+        let concrete = state
+            .module
+            .functions_named(&method_name)
+            .find(|(_, f)| f.params.len() == 1 && f.bytecode_length > 0)
+            .map(|(id, _)| id);
         if let Some(fid) = concrete {
             let result = super::super::call_function_sync_with_witnesses(
-                state, fid, &[dispatch_receiver], take_witness(&state.module, fid)?,
+                state,
+                fid,
+                &[clone_target],
+                take_witness(&state.module, fid)?,
             )?;
             state.set_reg(dst, result);
             return Ok(DispatchResult::Continue);
+        }
+    } else if (method_name == "clone" || method_name == "dyn:Clone.clone") && args.count == 0 {
+        // T1490: generic field receivers (`self.orig.clone()` / `w.it.clone()`)
+        // emit bare `"clone"` (or `"dyn:Clone.clone"`). For non-builtin, non-variant
+        // heap records (such as iterator adapters like `MappedIter` / `Wrap` or user
+        // records with custom `Clone` semantics), dispatch to the concrete record's
+        // compiled `clone` body via the O(1) `resolved_protocol_dispatch` cache so
+        // nested heap fields are deep-cloned instead of shallow-aliased by `value_copy`.
+        // Builtin containers (`List`/`Map`/`Set`/`Deque`/`Text`/`Heap`), variants,
+        // primitives, and native iterators skip this check and keep their O(1) fast path.
+        if clone_target.is_regular_ptr() && !clone_target.is_nil() {
+            let hdr = clone_target.as_ptr::<heap::ObjectHeader>();
+            if state.heap.contains(hdr) {
+                // SAFETY: `state.heap.contains(hdr)` verified `hdr` is a live VM object.
+                let (tid, is_variant) = unsafe {
+                    let h = &*hdr;
+                    (h.type_id, h.flags.contains(heap::ObjectFlags::VARIANT))
+                };
+                let is_builtin_or_variant = is_variant
+                    || matches!(
+                        tid,
+                        TypeId::UNIT
+                            | TypeId::TEXT
+                            | TypeId::LIST
+                            | TypeId::BYTE_LIST
+                            | TypeId::BYTE_SLICE
+                            | TypeId::MAP
+                            | TypeId::SET
+                            | TypeId::DEQUE
+                            | TypeId::HEAP
+                            | TypeId::MAYBE
+                            | TypeId::RESULT
+                            | TypeId::RANGE
+                            | TypeId::ARRAY
+                            | TypeId::TUPLE
+                    );
+                if !is_builtin_or_variant
+                    && let Some(fid) = state.module.resolve_clone_method(tid.0)
+                {
+                    let result = super::super::call_function_sync_with_witnesses(
+                        state,
+                        fid,
+                        &[clone_target],
+                        take_witness(&state.module, fid)?,
+                    )?;
+                    state.set_reg(dst, result);
+                    return Ok(DispatchResult::Continue);
+                }
+            }
         }
     }
 
@@ -5762,9 +5830,17 @@ pub(super) fn dispatch_primitive_method(
         if receiver.is_ptr() && !receiver.is_nil() {
             let ptr_addr = receiver.as_ptr::<u8>() as usize;
             if state.cbgr_mutable_ptrs.contains(&ptr_addr) {
-                // This is a pointer to a Value (from GetVariantDataRef)
-                // Read the actual value and return it (clone for Copy types)
+                // This is an interior pointer to a Value slot (from GetVariantDataRef
+                // or a `&mut self` field projection). Read the stored value and copy
+                // heap objects through `value_copy` so cloning a field never returns
+                // a raw alias to the field's heap object (T1490).
                 let actual_value = unsafe { *(ptr_addr as *const Value) };
+                if actual_value.is_ptr() && !actual_value.is_nil() {
+                    let inner_addr = actual_value.as_ptr::<u8>() as usize;
+                    if inner_addr.is_multiple_of(std::mem::align_of::<heap::ObjectHeader>()) {
+                        return Ok(Some(super::memory_collections::value_copy(state, actual_value)?));
+                    }
+                }
                 return Ok(Some(actual_value));
             }
             // Every heap shape — `Shared<T>`, the containers, records

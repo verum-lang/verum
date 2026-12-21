@@ -695,6 +695,12 @@ pub struct VbcModule {
     #[serde(skip)]
     pub resolved_protocol_dispatch: std::collections::HashMap<(u32, u32), FunctionId>,
 
+    /// Cached `StringId` of `"clone"` populated by [`Self::resolve_protocol_dispatch`]
+    /// so bare `clone` dispatch on non-builtin heap records is a single O(1) hash lookup
+    /// without scanning the type or string table (T1490).
+    #[serde(skip)]
+    pub(crate) clone_method_sid: verum_common::Maybe<StringId>,
+
     /// Declaration-owned instance methods in this assembled function table.
     #[serde(skip)]
     pub(crate) receiver_method_families: std::sync::OnceLock<crate::receiver_methods::MethodFamilies>,
@@ -895,6 +901,7 @@ impl VbcModule {
             external_function_names: Vec::new(),
             resolved_band_map: std::collections::HashMap::new(),
             resolved_protocol_dispatch: std::collections::HashMap::new(),
+            clone_method_sid: verum_common::Maybe::None,
             receiver_method_families: std::sync::OnceLock::new(),
             type_identities: Default::default(),
             mount_aliases: Vec::new(),
@@ -2788,6 +2795,43 @@ impl VbcModule {
         self.resolve_protocol_method(type_id, sid)
     }
 
+    /// Resolve a custom 1-parameter (`&self`) `clone` body for a concrete heap
+    /// record `type_id` in O(1) via [`Self::resolved_protocol_dispatch`]
+    /// (falling back to a descriptor-name lookup only when
+    /// `resolved_protocol_dispatch` has not been populated, e.g. standalone unit
+    /// tests). Returns `None` when the type has no compiled 1-arg `clone` body.
+    #[inline]
+    pub fn resolve_clone_method(&self, type_id: u32) -> Option<FunctionId> {
+        let fid = if let verum_common::Maybe::Some(sid) = self.clone_method_sid {
+            self.resolved_protocol_dispatch
+                .get(&(type_id, sid.0))
+                .copied()?
+        } else if self.resolved_protocol_dispatch.is_empty() {
+            let td = self.get_type(TypeId(type_id))?;
+            let tname = self.get_string(td.name)?;
+            let base = tname.rsplit('.').next().unwrap_or(tname);
+            let mut candidate = self
+                .functions_named(&format!("{tname}.clone"))
+                .find(|(_, f)| f.params.len() == 1 && f.bytecode_length > 0)
+                .map(|(id, _)| id);
+            if candidate.is_none() && base != tname {
+                candidate = self
+                    .functions_named(&format!("{base}.clone"))
+                    .find(|(_, f)| f.params.len() == 1 && f.bytecode_length > 0)
+                    .map(|(id, _)| id);
+            }
+            candidate?
+        } else {
+            return None;
+        };
+        let func = self.get_function(fid)?;
+        if func.params.len() == 1 && func.bytecode_length > 0 {
+            Some(fid)
+        } else {
+            None
+        }
+    }
+
     /// **T0106** — build the carried-fact protocol-dispatch map
     /// `(concrete TypeId, bare-method StringId) → concrete FunctionId`
     /// for every method reachable on every concrete type through its
@@ -3105,6 +3149,7 @@ impl VbcModule {
             }
         }
         self.resolved_protocol_dispatch = map;
+        self.clone_method_sid = self.strings.lookup("clone").into();
         count
     }
 

@@ -470,6 +470,7 @@ impl<'a> Deserializer<'a> {
  strings,
  resolved_band_map: std::collections::HashMap::new(),
  resolved_protocol_dispatch: std::collections::HashMap::new(),
+ clone_method_sid: verum_common::Maybe::None,
  types: types.into(),
  functions,
  constants,
