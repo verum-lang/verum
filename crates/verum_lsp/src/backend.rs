@@ -8,6 +8,7 @@ use tower_lsp::{Client, LanguageServer};
 
 use std::sync::Arc;
 use sha2::{Digest, Sha256};
+use verum_ast::FileId;
 use verum_common::{List, Map, Set, Text};
 
 use crate::cbgr_hints::CbgrHintProvider;
@@ -24,8 +25,19 @@ use crate::refinement_validation::{
 };
 use crate::rename;
 use crate::selection_range;
-use crate::semantic_tokens::SemanticTokenProvider;
+use crate::semantic_tokens::{SemanticTokenProvider, filter_tokens_by_range};
 use crate::workspace_index::WorkspaceIndex;
+
+struct TokenSnapshot {
+    file_id: FileId,
+    version: i32,
+    tokens: SemanticTokens,
+}
+
+struct TokenUpdate {
+    current: Arc<TokenSnapshot>,
+    previous: Option<Arc<TokenSnapshot>>,
+}
 
 /// The main LSP backend.
 pub struct Backend {
@@ -50,7 +62,7 @@ pub struct Backend {
     /// Workspace-wide symbol index for cross-file navigation
     workspace_index: WorkspaceIndex,
     /// Cache for semantic token deltas
-    semantic_token_cache: dashmap::DashMap<Url, (String, SemanticTokens)>,
+    semantic_token_cache: dashmap::DashMap<Url, Arc<TokenSnapshot>>,
     /// Shared, thread-safe view of the client's `initializationOptions`.
     /// Populated in `initialize` and read from every component that needs
     /// a configurable knob (refinement cache size, SMT timeout, etc.).
@@ -94,6 +106,58 @@ impl Backend {
     /// Check whether semantic token delta cache holds an entry for `uri`.
     pub fn has_cached_semantic_tokens(&self, uri: &Url) -> bool {
         self.semantic_token_cache.contains_key(uri)
+    }
+
+    /// Read only the incarnation that owns this open document. A new open
+    /// starts a new FileId even if the editor restarts its version counter.
+    fn token_base(&self, uri: &Url, file_id: FileId) -> Option<Arc<TokenSnapshot>> {
+        self.semantic_token_cache
+            .get(uri)
+            .filter(|entry| entry.file_id == file_id)
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    /// Keep at most one stream per open document. Neither the document nor a
+    /// cache shard stays locked during parsing or the subsequent wire diff.
+    fn semantic_update(&self, uri: &Url) -> Result<Option<TokenUpdate>> {
+        let snapshot = self.documents.with_document(uri, |doc| {
+            let base = self.token_base(uri, doc.file_id);
+            let source = (!base.as_ref().is_some_and(|b| b.version == doc.version))
+                .then(|| doc.text.clone());
+            (doc.file_id, doc.version, source, base)
+        });
+        let Some((file_id, version, source, base)) = snapshot else {
+            return Ok(None);
+        };
+        let Some(source) = source else {
+            return Ok(base.map(|current| TokenUpdate {
+                previous: Some(Arc::clone(&current)),
+                current,
+            }));
+        };
+
+        let SemanticTokensResult::Tokens(mut tokens) =
+            self.semantic_provider.compute(&source, file_id)
+        else {
+            return Err(tower_lsp::jsonrpc::Error::internal_error());
+        };
+        tokens.result_id = Some(format!("{}:{}", file_id.raw(), version));
+        let current = Arc::new(TokenSnapshot { file_id, version, tokens });
+
+        // Publish under the same document read guard as the revision check.
+        // A racing close must either evict this entry afterwards or make this
+        // check fail. No reader of the token map is held across insert.
+        let published = self.documents.with_document(uri, |doc| {
+            if doc.file_id != file_id || doc.version != version {
+                return false;
+            }
+            self.semantic_token_cache.insert(uri.clone(), Arc::clone(&current));
+            true
+        });
+        if published != Some(true) {
+            return Err(tower_lsp::jsonrpc::Error::content_modified());
+        }
+        Ok(Some(TokenUpdate { current, previous: base }))
     }
 
     /// Number of disk reads performed by `ProjectContext` across refreshes.
@@ -1024,77 +1088,26 @@ impl LanguageServer for Backend {
         &self,
         params: SemanticTokensDeltaParams,
     ) -> Result<Option<SemanticTokensFullDeltaResult>> {
-        let uri = params.text_document.uri;
-        let previous_result_id = params.previous_result_id;
-
-        tracing::debug!(
-            "Semantic tokens delta requested for: {} (prev: {})",
-            uri,
-            previous_result_id
-        );
-
-        // Compute full tokens
-        let tokens = self
-            .documents
-            .with_document(&uri, |doc| {
-                let result = self.semantic_provider.compute(&doc.text, doc.file_id);
-                match result {
-                    SemanticTokensResult::Tokens(tokens) if !tokens.data.is_empty() => Some(tokens),
-                    _ => None,
-                }
-            })
-            .flatten();
-
-        let Some(new_tokens) = tokens else {
+        let Some(update) = self.semantic_update(&params.text_document.uri)? else {
             return Ok(None);
         };
-
-        // Check if we have a cached previous result
-        if let Some(cached) = self.semantic_token_cache.get(&uri) {
-            let (ref cached_id, ref cached_tokens) = *cached;
-            if *cached_id == previous_result_id {
-                // Compute delta between cached and new tokens
-                let edits = compute_semantic_token_edits(&cached_tokens.data, &new_tokens.data);
-
-                // Store new result in cache
-                let result_id = format!(
-                    "{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis()
-                );
-
-                let delta = SemanticTokensDelta {
-                    result_id: Some(result_id.clone()),
-                    edits,
-                };
-
-                self.semantic_token_cache
-                    .insert(uri, (result_id, new_tokens));
-
-                return Ok(Some(SemanticTokensFullDeltaResult::TokensDelta(delta)));
-            }
-        }
-
-        // No cached result or ID mismatch — return full tokens
-        let result_id = format!(
-            "{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-        );
-
-        let full_tokens = SemanticTokens {
-            result_id: Some(result_id.clone()),
-            data: new_tokens.data.clone(),
+        let current = &update.current.tokens;
+        let Some(previous) = update.previous.filter(|snapshot| {
+            snapshot.tokens.result_id.as_deref() == Some(params.previous_result_id.as_str())
+        }) else {
+            return Ok(Some(SemanticTokensFullDeltaResult::Tokens(current.clone())));
         };
-
-        self.semantic_token_cache
-            .insert(uri, (result_id, new_tokens));
-
-        Ok(Some(SemanticTokensFullDeltaResult::Tokens(full_tokens)))
+        let edits = if Arc::ptr_eq(&previous, &update.current) {
+            Vec::new()
+        } else {
+            compute_semantic_token_edits(&previous.tokens.data, &current.data)
+        };
+        Ok(Some(SemanticTokensFullDeltaResult::TokensDelta(
+            SemanticTokensDelta {
+                result_id: current.result_id.clone(),
+                edits,
+            },
+        )))
     }
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
@@ -1353,18 +1366,9 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
         tracing::debug!("Semantic tokens requested for: {}", uri);
 
-        let tokens = self
-            .documents
-            .with_document(&uri, |doc| {
-                let result = self.semantic_provider.compute(&doc.text, doc.file_id);
-                match result {
-                    SemanticTokensResult::Tokens(tokens) if !tokens.data.is_empty() => Some(tokens),
-                    _ => None,
-                }
-            })
-            .flatten();
-
-        Ok(tokens.map(SemanticTokensResult::Tokens))
+        Ok(self
+            .semantic_update(&uri)?
+            .map(|update| SemanticTokensResult::Tokens(update.current.tokens.clone())))
     }
 
     async fn semantic_tokens_range(
@@ -1380,19 +1384,26 @@ impl LanguageServer for Backend {
             range.end.line
         );
 
+        // A range request must never displace the full stream used as a
+        // delta base. Reuse that stream only when the revision still matches.
         let tokens = self
             .documents
             .with_document(&uri, |doc| {
-                let result = self
-                    .semantic_provider
-                    .compute_range(&doc.text, doc.file_id, range);
-                match result {
-                    SemanticTokensResult::Tokens(tokens) if !tokens.data.is_empty() => Some(tokens),
+                if let Some(snapshot) = self
+                    .token_base(&uri, doc.file_id)
+                    .filter(|snapshot| snapshot.version == doc.version)
+                {
+                    return Some(SemanticTokens {
+                        result_id: None,
+                        data: filter_tokens_by_range(&snapshot.tokens.data, &range),
+                    });
+                }
+                match self.semantic_provider.compute_range(&doc.text, doc.file_id, range) {
+                    SemanticTokensResult::Tokens(tokens) => Some(tokens),
                     _ => None,
                 }
             })
             .flatten();
-
         Ok(tokens.map(SemanticTokensRangeResult::Tokens))
     }
 
