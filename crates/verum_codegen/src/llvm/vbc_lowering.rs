@@ -728,7 +728,8 @@ fn initialize_parameter_register<'ctx>(
 ) -> Result<()> {
     let value = lower_parameter_value(ctx, value, declared)?;
     ctx.set_register(register, value);
-    if let TypeRef::Reference { inner, .. } = declared
+    if let TypeRef::Reference { inner, tier, .. } = declared
+        && *tier != verum_vbc::types::CbgrTier::Tier2
         && let TypeRef::Concrete(id) = inner.as_ref()
         && matches!(
             *id,
@@ -3550,11 +3551,46 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                                 | TypeId::PTR
                                 | TypeId::NEVER
                         );
-                        // A primitive can have a descriptor for its inherent
-                        // methods. Its parameter still carries the scalar word.
+                        // A primitive or raw-pointer alias (e.g. `type PthreadT is *mut Byte`)
+                        // carries a scalar/pointer word, never a heap object handle.
+                        let mut resolved_tid = Some(*tid);
+                        let mut depth = 0u8;
+                        while let Some(cur) = resolved_tid
+                            && depth < 16
+                            && let Some(desc) = vbc_module.get_type(cur)
+                            && desc.kind == verum_vbc::types::TypeKind::Alias
+                        {
+                            depth += 1;
+                            match desc.alias_target.as_ref() {
+                                Some(TypeRef::Concrete(next)) => resolved_tid = Some(*next),
+                                Some(_) => resolved_tid = None,
+                                None => break,
+                            }
+                        }
                         if !known_builtin
                             && ctx.get_obj_register_type(i as u16).is_none()
-                            && let Some(descriptor) = vbc_module.get_type(*tid)
+                            && let Some(target_tid) = resolved_tid
+                            && !matches!(
+                                target_tid,
+                                TypeId::INT
+                                    | TypeId::FLOAT
+                                    | TypeId::BOOL
+                                    | TypeId::TEXT
+                                    | TypeId::LIST
+                                    | TypeId::MAP
+                                    | TypeId::UNIT
+                                    | TypeId::PTR
+                                    | TypeId::NEVER
+                                    | TypeId::U8
+                                    | TypeId::I8
+                                    | TypeId::U16
+                                    | TypeId::I16
+                                    | TypeId::U32
+                                    | TypeId::I32
+                                    | TypeId::U64
+                                    | TypeId::F32
+                            )
+                            && let Some(descriptor) = vbc_module.get_type(target_tid)
                             && let Some(name) = vbc_module.get_string(descriptor.name)
                             && descriptor.canonical_scalar_type_id(name).is_none()
                             && name.starts_with(|c: char| c.is_ascii_uppercase())

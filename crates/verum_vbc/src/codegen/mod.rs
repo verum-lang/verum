@@ -19647,6 +19647,10 @@ impl VbcCodegen {
                     .map_err(|error| error.at_source(param.span).with_context(format!("in function {} (parameter '{}')", lookup_name, name)))?;
                 if ownership == value_uses::ParameterOwnership::RawAddress {
                     self.ctx.mark_raw_pointer(reg);
+                    if let Some(ty) = ty {
+                        let discipline = self.value_resource_discipline(&ty);
+                        self.ctx.registers.value_uses.set_type(reg, ty, discipline);
+                    }
                     continue;
                 }
             }

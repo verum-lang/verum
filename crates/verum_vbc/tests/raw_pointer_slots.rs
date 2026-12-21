@@ -303,3 +303,109 @@ fn a_raw_word_is_never_a_reference_format() {
         assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(73));
     }
 }
+
+#[test]
+fn local_pointer_alias_out_parameter_addresses_its_slot_and_enforces_mutability() {
+    let source = r#"
+        type Handle is *mut Byte;
+        fn write_out(out: *mut Handle, target: Handle) -> Bool {
+            unsafe {
+                if out.is_null() { return false; }
+                *out = target;
+                true
+            }
+        }
+        fn probe_writable(target: *mut Byte) -> Int {
+            let mut handle: Handle = 0 as *mut Byte;
+            if !handle.is_null() { return 1; }
+            let out: *mut Handle = unsafe { &mut handle as *mut Handle };
+            if out.is_null() { return 2; }
+            if !write_out(out, target) { return 3; }
+            if handle.is_null() { return 4; }
+            unsafe { (*handle) as Int }
+        }
+        fn probe_param(mut handle: Handle, target: *mut Byte) -> Int {
+            if !handle.is_null() { return 20; }
+            let out: *mut Handle = unsafe { &mut handle as *mut Handle };
+            if out.is_null() { return 21; }
+            if !write_out(out, target) { return 22; }
+            if handle.is_null() { return 23; }
+            unsafe { (*handle) as Int }
+        }
+        fn probe_null_address_and_value() -> Int {
+            let null_ptr: Handle = 0 as *mut Byte;
+            if !null_ptr.is_null() { return 10; }
+            let slot: *const Handle = unsafe { &null_ptr as *const Handle };
+            if slot.is_null() { return 11; }
+            if !unsafe { (*slot).is_null() } { return 12; }
+            73
+        }
+        fn probe_readonly_write(target: *mut Byte) -> Int {
+            let ro_handle: Handle = 0 as *mut Byte;
+            let ro = unsafe { &ro_handle as *const Handle as *mut Handle };
+            unsafe { *ro = target; }
+            0
+        }
+    "#;
+    let mut cell = 73_u8;
+    let target = Value::from_ptr(std::ptr::from_mut(&mut cell));
+    for image in images(source) {
+        // Pin bytecode: `&mut handle as *mut Handle` must emit RefLocal + ToRawPtr.
+        let id = image.find_function_by_name("slots.probe_writable").unwrap();
+        let f = image.get_function(id).unwrap();
+        let start = f.bytecode_offset as usize;
+        let ops = decode_instructions(&image.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+        assert!(
+            ops.iter().any(|op| matches!(op, Instruction::RefLocal { .. })),
+            "pointer local `&mut handle` must emit RefLocal, got: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Instruction::CbgrExtended { sub_op, .. }
+                    if *sub_op == verum_vbc::instruction::CbgrSubOpcode::ToRawPtr as u8
+            )),
+            "cast `&mut handle as *mut Handle` must emit ToRawPtr, got: {ops:?}"
+        );
+
+        let mut vm = Interpreter::try_new_validated(image.clone().into()).unwrap();
+        assert_eq!(
+            vm.execute_function_with_args(id, &[target])
+                .unwrap()
+                .try_as_i64(),
+            Some(73)
+        );
+
+        let param_id = image.find_function_by_name("slots.probe_param").unwrap();
+        let pf = image.get_function(param_id).unwrap();
+        let pstart = pf.bytecode_offset as usize;
+        let pops = decode_instructions(&image.bytecode[pstart..pstart + pf.bytecode_length as usize]).unwrap();
+        assert!(
+            pops.iter().any(|op| matches!(op, Instruction::RefLocal { .. })),
+            "pointer parameter `&mut handle` must emit RefLocal, got: {pops:?}"
+        );
+        assert_eq!(
+            vm.execute_function_with_args(param_id, &[Value::from_ptr(std::ptr::null_mut::<u8>()), target])
+                .unwrap()
+                .try_as_i64(),
+            Some(73)
+        );
+
+        let null_id = image
+            .find_function_by_name("slots.probe_null_address_and_value")
+            .unwrap();
+        assert_eq!(
+            vm.execute_function(null_id).unwrap().try_as_i64(),
+            Some(73)
+        );
+
+        let ro_id = image
+            .find_function_by_name("slots.probe_readonly_write")
+            .unwrap();
+        let mut ro_vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert!(
+            ro_vm.execute_function_with_args(ro_id, &[target]).is_err(),
+            "writing through an immutable borrow of a pointer local must be rejected"
+        );
+    }
+}

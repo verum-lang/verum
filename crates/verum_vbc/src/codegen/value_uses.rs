@@ -547,6 +547,31 @@ impl super::VbcCodegen {
             })
     }
 
+    /// A local variable or parameter storing a raw pointer (`*const T`, `*mut T`,
+    /// `&unsafe T`, or an alias such as `PthreadT`) owns its register slot.
+    /// Taking `&mut local` addresses that slot, never the pointer value inside it.
+    pub(super) fn borrows_local_pointer_binding(&self, expr: &verum_ast::Expr, reg: Reg) -> bool {
+        let Some(name) = Self::named_place_binding(expr) else { return false };
+        let Some(binding) = self.ctx.lookup_var(name) else { return false };
+        if binding.reg != reg
+            || binding.is_cell
+            || !matches!(binding.kind, super::RegisterKind::Local | super::RegisterKind::Parameter)
+            || binding.pattern_alias.is_some()
+        {
+            return false;
+        }
+        if self.ctx.is_raw_pointer(reg) {
+            return true;
+        }
+        self.declared_named_binding_type(name, reg)
+            .and_then(|ty| self.expand_declared_alias(ty))
+            .is_some_and(|ty| matches!(
+                ty,
+                TypeRef::Concrete(crate::types::TypeId::PTR)
+                    | TypeRef::Reference { tier: crate::types::CbgrTier::Tier2, .. }
+            ))
+    }
+
     /// A generic source retains its exact declared parameter identity.
     /// The frame witness selects copy or transfer; missing witnesses grant neither.
     pub(super) fn generic_named_place(&self, expr: &verum_ast::Expr, reg: Reg) -> Maybe<TypeRef> {

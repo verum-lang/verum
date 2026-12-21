@@ -5602,7 +5602,20 @@ impl VbcCodegen {
     }
 
     fn raw_pointer_borrow_passthrough(&self, operand: &Expr, register: Reg) -> bool {
-        self.ctx.is_raw_pointer(register)
+        // Never pass through a named binding's stored pointer bits when taking
+        // `&handle` / `&mut handle` — taking the address of a pointer local or
+        // parameter must address its stack/register slot, never its null/raw value.
+        // Only legacy parenthesized element/field cast shapes pass through here.
+        let is_legacy_element_or_field_cast = matches!(
+            &Self::normalized_place(operand).kind,
+            ExprKind::Cast { expr, .. }
+                if matches!(
+                    &Self::normalized_place(expr).kind,
+                    ExprKind::Index { .. } | ExprKind::Field { .. }
+                )
+        );
+        is_legacy_element_or_field_cast
+            && self.ctx.is_raw_pointer(register)
             && !self.projection_operand_declaration(operand).as_ref()
                 .and_then(|ty| self.projection_storage_descriptor(ty))
                 .is_some_and(|(descriptor, _)| descriptor.is_transparent_wrapper)
@@ -6691,7 +6704,10 @@ impl VbcCodegen {
                 // Mutable reference - check tier_context for promotion
                 let tier = self.get_ref_tier_for_expr(inner);
                 let stable_src = self.stabilize_ref_source(inner, inner_reg);
-                if tier == CbgrTier::Tier0 && self.borrows_local_binding(inner, stable_src) {
+                if tier == CbgrTier::Tier0
+                    && (self.borrows_local_binding(inner, stable_src)
+                        || self.borrows_local_pointer_binding(inner, stable_src))
+                {
                     self.emit_local_mut_borrow(dest, stable_src);
                 } else {
                     self.emit_ref_instruction(dest, stable_src, tier, true);
@@ -29156,8 +29172,19 @@ impl VbcCodegen {
         // a loaded value alongside its original cell provenance.
         if is_pointer || matches!(ty.kind, TypeKind::UnsafeReference { .. }) {
             use crate::types::{TypeId, TypeRef};
+            let is_managed_borrow = matches!(
+                Self::normalized_place(inner).kind,
+                ExprKind::Unary {
+                    op: UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut,
+                    ..
+                }
+            );
             let source = self.declared_expression_result(inner, Some(src_reg), source_start, source_end)
-                .or_else(|| self.projection_operand_declaration(inner))
+                .or_else(|| {
+                    (!is_managed_borrow)
+                        .then(|| self.projection_operand_declaration(inner))
+                        .flatten()
+                })
                 .and_then(|ty| self.expand_declared_alias(ty));
             // Integers and raw pointers carry all their bits as data. Only
             // reference producers can own an encoded element width or a

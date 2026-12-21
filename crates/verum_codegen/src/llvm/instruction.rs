@@ -39506,14 +39506,48 @@ fn mark_register_from_return_type<'ctx>(
             mark_register_from_return_type(ctx, reg, inner);
         }
         TypeRef::Concrete(tid) => {
-            // User-defined struct type (e.g., Token, Span, Parser) — track for GetF
-            // Use name-based check: VBC TypeIds are non-deterministic.
-            if let Some(vbc_mod) = ctx.vbc_module() {
-                if let Some(type_name) = vbc_mod.get_type_name(*tid) {
-                    if !is_primitive_type_name(&type_name) {
-                        ctx.set_obj_register_type(reg, type_name);
+            // User-defined struct type (e.g., Token, Span, Parser) — track for GetF.
+            // Expand transparent type aliases (e.g. `type PthreadT is *mut Byte`) so
+            // raw-pointer or scalar aliases are never tagged as heap-object registers.
+            let expanded_alias = ctx.vbc_module().and_then(|vbc_mod| {
+                let mut cur = *tid;
+                let mut depth = 0u8;
+                let mut target: Option<TypeRef> = None;
+                while depth < 16 {
+                    let desc = vbc_mod.get_type(cur)?;
+                    if desc.kind != verum_vbc::types::TypeKind::Alias {
+                        break;
+                    }
+                    let next = desc.alias_target.clone()?;
+                    depth += 1;
+                    match next {
+                        TypeRef::Concrete(next_tid) => {
+                            cur = next_tid;
+                            target = Some(TypeRef::Concrete(next_tid));
+                        }
+                        other => {
+                            target = Some(other);
+                            break;
+                        }
                     }
                 }
+                target
+            });
+            if let Some(target) = expanded_alias {
+                if !matches!(
+                    target,
+                    TypeRef::Reference {
+                        tier: verum_vbc::types::CbgrTier::Tier2,
+                        ..
+                    } | TypeRef::Concrete(TypeId::PTR)
+                ) {
+                    mark_register_from_return_type(ctx, reg, &target);
+                }
+            } else if let Some(vbc_mod) = ctx.vbc_module()
+                && let Some(type_name) = vbc_mod.get_type_name(*tid)
+                && !is_primitive_type_name(&type_name)
+            {
+                ctx.set_obj_register_type(reg, type_name);
             }
         }
         TypeRef::Instantiated { base, args } => {

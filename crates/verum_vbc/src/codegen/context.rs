@@ -2945,8 +2945,10 @@ impl CodegenContext {
     /// FFI pointer marks from leaking to the next allocation of the same register.
     pub fn free_temp(&mut self, reg: Reg) {
         // #48: a slot with a LIVE register-ref taken on it must never
-        // be recycled until the function returns.
-        if self.registers.is_referent_pinned(reg) {
+        // be recycled until the function returns. Live locals/parameters
+        // also retain their slot metadata (including raw-pointer tracking)
+        // across calls and projections.
+        if self.registers.is_referent_pinned(reg) || self.registers.is_local_register(reg) {
             return;
         }
         self.clear_raw_pointer(reg);
