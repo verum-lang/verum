@@ -1232,9 +1232,13 @@ impl<'ctx> TensorIR<'ctx> {
             .build_unconditional_branch(bb_stride_loop)
             .or_llvm_err()?;
 
-        // Allocate data array
+        // Allocate data array using the exact stored u8 dtype so allocation
+        // and deallocation widths always agree even if high bits were set.
         builder.position_at_end(bb_data_ok);
-        let width = self.native_tensor_element_bytes(&builder, dtype_param)?;
+        let dtype_word = builder
+            .build_int_z_extend(dtype_u8, i64_type, "dtype_word")
+            .or_llvm_err()?;
+        let width = self.native_tensor_element_bytes(&builder, dtype_word)?;
         let data_size = builder.build_int_mul(numel, width, "data_size").or_llvm_err()?;
         let allocate_data = ctx.append_basic_block(func, "allocate_data");
         let initialized = ctx.append_basic_block(func, "initialize_data");
@@ -1444,7 +1448,11 @@ impl<'ctx> TensorIR<'ctx> {
         let numel = self.load_header_i64(&builder, ptr, OFF_NUMEL, "numel")?;
         let data_ptr = self.load_header_ptr(&builder, ptr, OFF_DATA, "data_ptr")?;
         let src_ptr = self.handle_to_ptr(&builder, data_param, "src_ptr")?;
-        let width = self.native_tensor_element_bytes(&builder, dtype)?;
+        let stored_dtype = self.load_header_i8(&builder, ptr, OFF_DTYPE, "stored_dtype_byte")?;
+        let stored_dtype = builder
+            .build_int_z_extend(stored_dtype, i64_type, "stored_dtype")
+            .or_llvm_err()?;
+        let width = self.native_tensor_element_bytes(&builder, stored_dtype)?;
         let byte_count = builder.build_int_mul(numel, width, "bytes").or_llvm_err()?;
 
         let memcpy_fn = self.get_or_declare(
@@ -1520,7 +1528,14 @@ impl<'ctx> TensorIR<'ctx> {
         self.store_header_i8(&builder, ptr, OFF_STORAGE_MARKER, ctx.i8_type().const_zero(), "retire_marker")?;
         let data = self.load_header_ptr(&builder, ptr, OFF_DATA, "retired_data")?;
         let count = self.load_header_i64(&builder, ptr, OFF_NUMEL, "retired_elements")?;
-        let data_bytes = builder.build_int_mul(count, i64_type.const_int(8, false), "issued_data_bytes").or_llvm_err()?;
+        let dtype = self.load_header_i8(&builder, ptr, OFF_DTYPE, "retired_dtype_byte")?;
+        let dtype = builder
+            .build_int_z_extend(dtype, i64_type, "retired_dtype")
+            .or_llvm_err()?;
+        let width = self.native_tensor_element_bytes(&builder, dtype)?;
+        let data_bytes = builder
+            .build_int_mul(count, width, "issued_data_bytes")
+            .or_llvm_err()?;
         let dealloc = self.get_or_declare(module, "verum_dealloc", ctx.void_type().fn_type(
             &[ctx.ptr_type(AddressSpace::default()).into(), i64_type.into()], false));
         let release_data = ctx.append_basic_block(func, "release_data");
