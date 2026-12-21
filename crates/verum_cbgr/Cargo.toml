@@ -27,10 +27,11 @@ rayon = { workspace = true }
 tokio = { workspace = true, optional = true }
 either = "1.15.0"
 static_assertions = "1.1.0"
-z3 = { workspace = true }
+z3 = { workspace = true, optional = true }
 
 [features]
-default = []
+default = ["smt"]
+smt = ["dep:z3"]
 diagnostics = []        # Enable diagnostic warnings for performance implications
 profiling = []          # Enable CBGR profiling hooks for performance analysis
 tokio = ["dep:tokio"]   # Enable async tokio integration for lending iterators

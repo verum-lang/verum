@@ -31,12 +31,15 @@
 use std::time::Instant;
 
 use anyhow::Result;
+#[cfg(feature = "smt-verification")]
 use colored::Colorize;
 use tracing::{debug, info, warn};
 
 use verum_ast::Module;
+#[cfg(feature = "smt-verification")]
 use verum_common::List;
 use verum_diagnostics::{DiagnosticBuilder, Severity};
+#[cfg(feature = "smt-verification")]
 use verum_smt::{Context as SmtContext, CostTracker};
 use verum_types::TypeChecker;
 
@@ -291,6 +294,7 @@ impl<'s> CompilationPipeline<'s> {
         // Post-cycle-break (2026-04-24): `RefinementChecker` no longer
         // auto-constructs a Z3 backend. Install the concrete bridge from
         // `verum_smt` so refinement subsumption keeps working.
+        #[cfg(feature = "smt-verification")]
         crate::archive_ctx_loader::loadcost::timed("tc_smt_backend", || {
             checker.set_smt_backend(Box::new(
                 verum_smt::refinement_backend::LazyRefinementZ3Backend::new(),
@@ -383,6 +387,7 @@ impl<'s> CompilationPipeline<'s> {
             // no longer auto-constructs a verifier. Inject the SMT-backed
             // implementation directly from `verum_smt`.
             checker.enable_dependent_types();
+            #[cfg(feature = "smt-verification")]
             checker.set_dependent_checker(Box::new(
                 verum_smt::dependent_backend::SmtDependentTypeChecker::new(),
             ));
@@ -997,6 +1002,13 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     /// Phase 4: Refinement verification
+    #[cfg(not(feature = "smt-verification"))]
+    pub(super) fn phase_verify(&self, _module: &Module) -> Result<()> {
+        Ok(())
+    }
+
+    /// Phase 4: Refinement verification
+    #[cfg(feature = "smt-verification")]
     pub(super) fn phase_verify(&self, module: &Module) -> Result<()> {
         let _bc = verum_error::breadcrumb::enter("compiler.phase.verify", "");
         debug!("Running refinement verification");
@@ -1310,6 +1322,7 @@ impl<'s> CompilationPipeline<'s> {
     /// from `CompilerOptions.proof_certificate_format` /
     /// `proof_certificate_path`; defaults are Lean format and
     /// `target/audit-reports/proof-certificates/` directory.
+    #[cfg(feature = "smt-verification")]
     fn emit_theorem_certificates(&self, module: &Module) -> Result<()> {
         use verum_smt::certificates::{CertificateFormat, CertificateGenerator, Theorem};
 

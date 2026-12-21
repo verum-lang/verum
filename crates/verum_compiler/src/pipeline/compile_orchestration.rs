@@ -1671,6 +1671,7 @@ impl<'s> CompilationPipeline<'s> {
             });
             if has_proof_items {
                 checker.enable_dependent_types();
+                #[cfg(feature = "smt-verification")]
                 checker.set_dependent_checker(Box::new(
                     verum_smt::dependent_backend::SmtDependentTypeChecker::new(),
                 ));

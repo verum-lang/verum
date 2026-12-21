@@ -245,6 +245,7 @@ pub struct Session {
     ///
     /// `Arc` so the switcher inside each phase can hold an owned handle
     /// without moving the session.
+    #[cfg(feature = "smt-verification")]
     routing_stats: std::sync::Arc<verum_smt::routing_stats::RoutingStats>,
 
     /// Capture slot for the VBC module produced by the most recent
@@ -375,6 +376,7 @@ impl Session {
             tier_statistics: Shared::new(RwLock::new(TierStatistics::default())),
             cfg_evaluator,
             cog_resolver: None,
+            #[cfg(feature = "smt-verification")]
             routing_stats: std::sync::Arc::new(verum_smt::routing_stats::RoutingStats::new()),
             last_compiled_vbc: Shared::new(RwLock::new(None)),
             pending_exit_code: Shared::new(RwLock::new(None)),
@@ -1048,12 +1050,14 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     /// shares a single stats collector. The CLI calls
     /// `.as_json()` / `.report()` on the returned handle after
     /// compilation completes.
+    #[cfg(feature = "smt-verification")]
     pub fn routing_stats(&self) -> &std::sync::Arc<verum_smt::routing_stats::RoutingStats> {
         &self.routing_stats
     }
 
     /// Replace the routing-stats handle (used by test harnesses that
     /// need to inject a pre-populated collector).
+    #[cfg(feature = "smt-verification")]
     pub fn set_routing_stats(
         &mut self,
         stats: std::sync::Arc<verum_smt::routing_stats::RoutingStats>,
@@ -1117,6 +1121,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             tier_statistics: Shared::new(RwLock::new(TierStatistics::default())),
             cfg_evaluator,
             cog_resolver: None,
+            #[cfg(feature = "smt-verification")]
             routing_stats: std::sync::Arc::new(verum_smt::routing_stats::RoutingStats::new()),
             last_compiled_vbc: Shared::new(RwLock::new(None)),
             pending_exit_code: Shared::new(RwLock::new(None)),

@@ -5671,6 +5671,7 @@ pub struct CacheStats {
 // boolean simplification cannot detect, reducing false positives in
 // escape analysis and enabling more &T -> &checked T promotions.
 
+#[cfg(feature = "smt")]
 impl EscapeAnalyzer {
     /// Enumerate execution paths with Z3-based feasibility checking
     ///
@@ -7430,6 +7431,7 @@ impl EscapeAnalyzer {
 // Section 14: SMT-Based Alias Verification
 // ==================================================================================
 
+#[cfg(feature = "smt")]
 impl EscapeAnalyzer {
     /// Verify that two references don't alias using SMT
     pub fn verify_no_alias_smt(
@@ -9407,6 +9409,7 @@ struct ParameterEscapeResult {
 // ==================================================================================
 
 // Import Z3 types from existing modules
+#[cfg(feature = "smt")]
 use crate::z3_feasibility::Z3FeasibilityChecker;
 
 /// Result of verification
@@ -9511,6 +9514,7 @@ impl SmtEncoding {
 /// 4. Checking satisfiability
 /// 5. If UNSAT, property is proven (sound)
 /// 6. If SAT, counterexample found (unsound)
+#[cfg(feature = "smt")]
 #[derive(Debug)]
 pub struct FormalVerifier {
     /// Z3 feasibility checker (used in `verify_soundness` for SMT-backed escape verification)
@@ -9521,6 +9525,7 @@ pub struct FormalVerifier {
     timeout_ms: u32,
 }
 
+#[cfg(feature = "smt")]
 impl FormalVerifier {
     /// Create new formal verifier
     #[must_use]
@@ -9920,6 +9925,7 @@ impl FormalVerifier {
     }
 }
 
+#[cfg(feature = "smt")]
 impl Default for FormalVerifier {
     fn default() -> Self {
         Self::new()

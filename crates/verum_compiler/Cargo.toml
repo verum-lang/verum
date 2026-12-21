@@ -18,12 +18,12 @@ path = "src/lib.rs"
 verum_lexer = { workspace = true }
 verum_fast_parser = { workspace = true }
 verum_ast = { workspace = true }
-verum_types = { workspace = true }
-verum_cbgr = { workspace = true }
+verum_types = { path = "../verum_types", default-features = false }
+verum_cbgr = { path = "../verum_cbgr", default-features = false }
 verum_common = { workspace = true }
 verum_diagnostics = { workspace = true }
-verum_smt = { workspace = true }
-verum_verification = { workspace = true }
+verum_smt = { workspace = true, optional = true }
+verum_verification = { workspace = true, optional = true }
 verum_modules = { workspace = true }
 verum_codegen = { workspace = true, optional = true }
 verum_llvm_sys = { workspace = true, optional = true }
@@ -48,7 +48,7 @@ chrono = "0.4.42"
 regex = "1.12.2"
 serde_yaml = { workspace = true }
 quick-xml = "0.39"
-z3 = { workspace = true }
+z3 = { workspace = true, optional = true }
 smallvec = { workspace = true }
 indexmap = { workspace = true }
 num_cpus = "1.17"
@@ -83,8 +83,15 @@ zstd = "0.13"
 blake3 = { workspace = true }
 
 [features]
-default = ["embed-stdlib-source", "aot"]
+default = ["embed-stdlib-source", "aot", "smt-verification"]
 aot = ["dep:verum_codegen", "dep:verum_llvm_sys", "verum_vbc/mlir-jit"]
+smt-verification = [
+    "dep:verum_smt",
+    "dep:verum_verification",
+    "dep:z3",
+    "verum_types/smt",
+    "verum_cbgr/smt",
+]
 metal = ["verum_vbc/metal"]
 # #104 — Embed gzipped stdlib `.vr` source in the binary.  Default-on
 # during the migration window so existing dev workflows continue to

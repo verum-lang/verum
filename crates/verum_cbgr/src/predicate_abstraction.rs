@@ -65,6 +65,7 @@
 //! - Memory overhead: ~1KB per 1000 predicates
 
 use crate::analysis::{PathCondition, PathPredicate};
+#[cfg(feature = "smt")]
 use crate::z3_feasibility::Z3FeasibilityChecker;
 use verum_common::{List, Map, Maybe, Set};
 
@@ -774,6 +775,7 @@ impl PredicateAbstractor {
     }
 
     /// Check semantic equivalence using Z3 (if available and enabled)
+    #[cfg(feature = "smt")]
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn check_equivalence_z3(
         &mut self,
@@ -827,6 +829,7 @@ impl PredicateAbstractor {
     }
 
     /// Check if p1 subsumes p2 (p1 implies p2) using Z3
+    #[cfg(feature = "smt")]
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn check_subsumption_z3(
         &mut self,

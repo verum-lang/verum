@@ -178,7 +178,19 @@ struct Step4ModuleOutcome {
 
 fn parse_bake_validation_mode() -> Result<String> {
     match std::env::var("VERUM_BAKE_VALIDATION") {
-        Ok(mode) if matches!(mode.as_str(), "" | "report" | "strict" | "verify") => Ok(mode),
+        Ok(mode) if mode == "verify" => {
+            #[cfg(not(feature = "smt-verification"))]
+            {
+                anyhow::bail!(
+                    "VERUM_BAKE_VALIDATION=verify requires verum_compiler built with the `smt-verification` feature (run `verum stdlib precompile` or build with `--features smt-verification`)"
+                );
+            }
+            #[cfg(feature = "smt-verification")]
+            {
+                Ok(mode)
+            }
+        }
+        Ok(mode) if matches!(mode.as_str(), "" | "report" | "strict") => Ok(mode),
         Err(std::env::VarError::NotPresent) => Ok(String::new()),
         other => anyhow::bail!(
             "invalid VERUM_BAKE_VALIDATION {other:?}: expected report, strict or verify; mandatory stdlib validation cannot be disabled"
@@ -199,6 +211,7 @@ fn validate_core_module_local(
 ) -> ModuleValidationOutcome {
     let strict = mode == "strict";
     let verify = mode == "verify";
+    #[allow(unused_mut)]
     let mut contract_failures = 0usize;
     let mut meta_failures = 0usize;
     let mut ffi_failures = 0usize;
@@ -255,6 +268,7 @@ fn validate_core_module_local(
         }
     }
 
+    #[cfg(feature = "smt-verification")]
     if verify {
         let owned: Vec<verum_ast::Module> = ast_modules
             .iter()

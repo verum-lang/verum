@@ -219,8 +219,10 @@ pub mod repl;
 pub mod session;
 pub mod stdlib_coercion_registry;
 pub mod unified_dashboard;
+#[cfg(feature = "smt-verification")]
 pub mod verification_profiler;
 pub mod typed_export;
+#[cfg(feature = "smt-verification")]
 pub mod verify_cmd;
 
 // Context system is in verum_runtime::context
@@ -237,6 +239,7 @@ pub mod token_stream;
 // Compilation pipeline modules: phases 0-7.5 from parsing through code generation
 pub mod compilation_path; // Dual-path compilation (CPU/GPU) infrastructure
 pub mod content_addressed_storage; // Persistent content-addressed storage (CAS) for semantic cache
+#[cfg(feature = "smt-verification")]
 pub mod contract_integration;
 pub mod core_cache; // Industrial-grade stdlib compilation caching
 pub mod core_compiler;
@@ -323,10 +326,12 @@ pub use unified_dashboard::{
     OutputFormat as DashboardOutputFormat, Recommendation, ReferenceBreakdown, RuntimeMetrics,
     UnifiedDashboard, VerificationCost,
 };
+#[cfg(feature = "smt-verification")]
 pub use verification_profiler::{
     CacheStatistics as ProfilerCacheStats, FileLocation, ProfileEntry, SmtSolver,
     VerificationProfiler, VerificationReport as ProfilerReport,
 };
+#[cfg(feature = "smt-verification")]
 pub use verify_cmd::{
     FunctionResultJson, VerificationReport, VerificationReportJson, VerificationResult,
     VerifyCommand,

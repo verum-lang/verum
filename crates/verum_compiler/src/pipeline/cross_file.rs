@@ -889,6 +889,7 @@ impl<'s> CompilationPipeline<'s> {
         checker.register_builtins();
 
         // Post-cycle-break (2026-04-24): install lazy SMT backend (T5584).
+        #[cfg(feature = "smt-verification")]
         checker.set_smt_backend(Box::new(
             verum_smt::refinement_backend::LazyRefinementZ3Backend::new(),
         ));
@@ -1303,6 +1304,7 @@ impl<'s> CompilationPipeline<'s> {
         // reported everything proved. Reported HERE rather than at the
         // consumption site, because the consumption site only runs when
         // SMT does, and `verum check` would stay silent.
+        #[cfg(feature = "smt-verification")]
         {
             let report = |attrs: &verum_common::List<verum_ast::attr::Attribute>,
                               span: verum_ast::Span,

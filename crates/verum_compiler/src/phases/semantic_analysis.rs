@@ -20,12 +20,13 @@ use verum_diagnostics::{Diagnostic, DiagnosticBuilder, Severity};
 use verum_types::TypeChecker;
 use verum_types::core_metadata::CoreMetadata;
 
-use super::{
-    CompilationPhase, PhaseData, PhaseInput, PhaseMetrics, PhaseOutput, VerifiedContractRegistry,
-};
+#[cfg(feature = "smt-verification")]
+use super::VerifiedContractRegistry;
+use super::{CompilationPhase, PhaseData, PhaseInput, PhaseMetrics, PhaseOutput};
 
 pub struct SemanticAnalysisPhase {
     /// Verified contracts from Phase 3a (if available)
+    #[cfg(feature = "smt-verification")]
     verified_contracts: Option<VerifiedContractRegistry>,
     source_owners: Map<verum_ast::FileId, (Text, Text)>,
     source_threads: NonZeroUsize,
@@ -228,8 +229,12 @@ impl SemanticAnalysisPhase {
     }
 
     fn effective_admission_cache_dir(&self) -> Option<std::path::PathBuf> {
+        #[cfg(feature = "smt-verification")]
+        let has_verified_contracts = self.verified_contracts.is_some();
+        #[cfg(not(feature = "smt-verification"))]
+        let has_verified_contracts = false;
         if std::env::var_os("VERUM_NO_ADMISSION_CACHE").is_some()
-            || self.verified_contracts.is_some()
+            || has_verified_contracts
         {
             return None;
         }
@@ -390,7 +395,9 @@ impl SemanticAnalysisPhase {
             && verum_ast::prelude::implicit_prelude_path(module)
                 == Some(verum_ast::prelude::IMPLICIT_PRELUDE)
         {
+            #[allow(unused_mut)]
             let mut forked = TypeChecker::fork_from_prelude_seed(seed);
+            #[cfg(feature = "smt-verification")]
             forked.set_smt_backend(Box::new(
                 verum_smt::refinement_backend::LazyRefinementZ3Backend::new(),
             ));
@@ -627,6 +634,7 @@ impl SemanticAnalysisPhase {
 
         // Post-cycle-break (2026-04-24): install lazy SMT backend here — defers
         // solver construction until a refinement VC actually reaches SMT (T5584).
+        #[cfg(feature = "smt-verification")]
         phase_checker.set_smt_backend(Box::new(
             verum_smt::refinement_backend::LazyRefinementZ3Backend::new(),
         ));
@@ -667,6 +675,7 @@ impl SemanticAnalysisPhase {
     /// Uses minimal context with builtins only (no external stdlib).
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "smt-verification")]
             verified_contracts: None,
             source_owners: Map::new(),
             source_threads: NonZeroUsize::MIN,
@@ -704,6 +713,7 @@ impl SemanticAnalysisPhase {
         stdlib: Arc<verum_types::core_metadata_index::CoreMetadataIndex>,
     ) -> Self {
         Self {
+            #[cfg(feature = "smt-verification")]
             verified_contracts: None,
             source_owners: Map::new(),
             source_threads: NonZeroUsize::MIN,
@@ -839,6 +849,7 @@ impl SemanticAnalysisPhase {
     }
 
     /// Create a semantic analysis phase with verified contracts
+    #[cfg(feature = "smt-verification")]
     pub fn with_contracts(mut self, registry: VerifiedContractRegistry) -> Self {
         self.verified_contracts = Some(registry);
         self
@@ -903,6 +914,7 @@ impl CompilationPhase for SemanticAnalysisPhase {
         };
 
         // Log if contracts are available
+        #[cfg(feature = "smt-verification")]
         if let Some(ref contracts) = contracts_opt {
             tracing::info!(
                 "Semantic analysis with {} verified contracts",
@@ -917,10 +929,16 @@ impl CompilationPhase for SemanticAnalysisPhase {
         } else {
             tracing::info!("Semantic analysis without contract verification");
         }
+        #[cfg(not(feature = "smt-verification"))]
+        {
+            let _ = &contracts_opt;
+            tracing::info!("Semantic analysis without contract verification");
+        }
 
         // If contracts are available, enable contract-aware type checking
         // This allows the type checker to leverage verified preconditions/postconditions
         // to strengthen type inference and validate call sites
+        #[cfg(feature = "smt-verification")]
         if let Some(ref contracts) = contracts_opt {
             // Store contract count for metrics
             // Note: Full contract integration with TypeChecker requires adding
@@ -975,6 +993,7 @@ impl CompilationPhase for SemanticAnalysisPhase {
         metrics.add_custom_metric("protocol_checks", type_metrics.protocol_checks.to_string());
 
         // Add contract metrics if available
+        #[cfg(feature = "smt-verification")]
         if let Some(ref contracts) = contracts_opt {
             metrics.add_custom_metric(
                 "verified_contracts",

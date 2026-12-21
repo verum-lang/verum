@@ -268,6 +268,7 @@ pub struct CommonPipelineConfig {
     /// `SmtContext` so every Z3 check records telemetry — making
     /// `verum smt-stats` show real data for callers that go through
     /// `run_common_pipeline` (e.g. the VCS test runner).
+    #[cfg(feature = "smt-verification")]
     pub routing_stats: Option<std::sync::Arc<verum_smt::routing_stats::RoutingStats>>,
 }
 
@@ -301,6 +302,7 @@ impl Default for CommonPipelineConfig {
             protocol_coherence_mode: verum_common::Text::from("strict"),
             protocol_higher_kinded_protocols: false,
             protocol_generic_associated_types: false,
+            #[cfg(feature = "smt-verification")]
             routing_stats: None,
         }
     }
@@ -337,6 +339,7 @@ impl CommonPipelineConfig {
             protocol_coherence_mode: verum_common::Text::from("strict"),
             protocol_higher_kinded_protocols: false,
             protocol_generic_associated_types: false,
+            #[cfg(feature = "smt-verification")]
             routing_stats: None,
         }
     }
@@ -371,6 +374,7 @@ impl CommonPipelineConfig {
             protocol_coherence_mode: verum_common::Text::from("strict"),
             protocol_higher_kinded_protocols: false,
             protocol_generic_associated_types: false,
+            #[cfg(feature = "smt-verification")]
             routing_stats: None,
         }
     }
@@ -867,11 +871,13 @@ pub fn run_common_pipeline(
     }
 
     // Phase 3a: Contract Verification (if enabled)
+    #[allow(unused_mut)]
     let mut verification_results = VerificationResults::default();
 
     // Run the contract-verification phase when EITHER flag is on —
     // see the `verify_mode` rationale in the PhaseContext setup
     // above for why these two flags are sibling gates.
+    #[cfg(feature = "smt-verification")]
     if config.verify_contracts || config.check_refinements {
         // Forward `CommonPipelineConfig.smt_timeout_ms` to the
         // contract-verification phase so the documented session-
@@ -1023,6 +1029,7 @@ pub fn run_common_pipeline(
                     name: Text::from(format!("module_{}", m.file_id.raw())),
                     items: List::new(),
                     ffi_boundaries: List::new(),
+                    #[cfg(feature = "smt-verification")]
                     verified_contracts: List::new(),
                     context_requirements: List::new(),
                 })

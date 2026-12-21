@@ -911,6 +911,36 @@ fn item_is_negative_control(item: &verum_ast::Item) -> bool {
         || lower.contains("falsifies")
 }
 
+fn has_draft_admit_attr(attrs: &[verum_ast::attr::Attribute]) -> bool {
+    #[cfg(feature = "smt-verification")]
+    {
+        crate::phases::proof_verification::has_draft_admit_attribute(attrs)
+    }
+    #[cfg(not(feature = "smt-verification"))]
+    {
+        attrs.iter().any(|attr| {
+            if attr.is_named("draft") || attr.is_named("allow_admit") {
+                return true;
+            }
+            if attr.is_named("allow") {
+                if let verum_common::Maybe::Some(args) = &attr.args {
+                    return args.iter().any(|arg| {
+                        matches!(
+                            &arg.kind,
+                            verum_ast::expr::ExprKind::Path(p)
+                                if p.as_ident().is_some_and(|id| matches!(
+                                    id.as_str(),
+                                    "admit" | "sorry" | "admits" | "incomplete_proof"
+                                ))
+                        )
+                    });
+                }
+            }
+            false
+        })
+    }
+}
+
 fn collect_proof_honesty_for_single_item(
     item: &verum_ast::Item,
     module_draft: bool,
@@ -919,6 +949,7 @@ fn collect_proof_honesty_for_single_item(
     specs_with_requires: &mut Vec<String>,
 ) {
     use verum_ast::decl::{ImplItemKind, ProtocolItemKind, TypeDeclBody};
+    #[cfg(feature = "smt-verification")]
     use verum_verification::contract_honesty::{
         HonestyRule, check_ast_contract_honesty, check_axiom_honesty, check_theorem_honesty,
     };
@@ -949,6 +980,7 @@ fn collect_proof_honesty_for_single_item(
             if !func.requires.is_empty() {
                 specs_with_requires.push(format!("fn {}", func.name.as_str()));
             }
+            #[cfg(feature = "smt-verification")]
             if !func.requires.is_empty() || !func.ensures.is_empty() {
                 for v in check_ast_contract_honesty(
                     func.requires.as_slice(),
@@ -976,6 +1008,7 @@ fn collect_proof_honesty_for_single_item(
                     if !func.requires.is_empty() {
                         specs_with_requires.push(format!("fn {}", func.name.as_str()));
                     }
+                    #[cfg(feature = "smt-verification")]
                     if !func.requires.is_empty() || !func.ensures.is_empty() {
                         for v in check_ast_contract_honesty(
                             func.requires.as_slice(),
@@ -1015,12 +1048,8 @@ fn collect_proof_honesty_for_single_item(
                 specs_with_requires.push(format!("theorem {}", thm.name.as_str()));
             }
             let item_draft = module_draft
-                || crate::phases::proof_verification::has_draft_admit_attribute(
-                    item.attributes.as_slice(),
-                )
-                || crate::phases::proof_verification::has_draft_admit_attribute(
-                    thm.attributes.as_slice(),
-                );
+                || has_draft_admit_attr(item.attributes.as_slice())
+                || has_draft_admit_attr(thm.attributes.as_slice());
             // AP-042: silent admit/sorry leak without explicit draft opt-in.
             if thm.proof.as_ref().is_some_and(|b| b.contains_unsafe()) && !item_draft {
                 out.silent_admit_leaks.push(format!(
@@ -1029,6 +1058,7 @@ fn collect_proof_honesty_for_single_item(
                 ));
             }
             // AP-041 (+ AP-044 for contradictory requires).
+            #[cfg(feature = "smt-verification")]
             for v in check_theorem_honesty(thm) {
                 out.vacuous_contracts.push(format!(
                     "{}: [{}] {}",
@@ -1069,6 +1099,7 @@ fn collect_proof_honesty_for_single_item(
                     axiom.name.as_str()
                 ));
             }
+            #[cfg(feature = "smt-verification")]
             if !has_kernel_bridge {
                 for v in check_axiom_honesty(axiom) {
                     out.vacuous_contracts.push(format!(
@@ -1163,9 +1194,7 @@ fn collect_proof_honesty_inputs(
 
     match scope {
         HonestyScope::Module(module) => {
-            let module_draft = crate::phases::proof_verification::has_draft_admit_attribute(
-                module.attributes.as_slice(),
-            );
+            let module_draft = has_draft_admit_attr(module.attributes.as_slice());
             let mut specs_with_requires = Vec::new();
             let mut has_non_vacuity_witness = false;
             let mut has_test_or_gate = false;
@@ -1218,9 +1247,7 @@ fn collect_proof_honesty_inputs(
             }
         }
         HonestyScope::Item(item, module) => {
-            let module_draft = crate::phases::proof_verification::has_draft_admit_attribute(
-                module.attributes.as_slice(),
-            );
+            let module_draft = has_draft_admit_attr(module.attributes.as_slice());
             let mut specs_with_requires = Vec::new();
             collect_proof_honesty_for_single_item(
                 item,

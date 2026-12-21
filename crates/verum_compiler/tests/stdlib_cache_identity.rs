@@ -1210,6 +1210,8 @@ fn workspace_producer_closure_excludes_cvc5_llvm_and_non_production_trees() {
         "crates/cvc5-sys",
         "crates/verum_codegen",
         "crates/llvm",
+        "crates/verum_smt",
+        "crates/verum_verification",
     ] {
         let prefix = root.join(forbidden_prefix);
         assert!(

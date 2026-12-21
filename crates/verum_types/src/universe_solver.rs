@@ -11,6 +11,7 @@ pub use crate::context::{UniverseConstraint, UniverseContext, UniverseSubstituti
 pub use crate::ty::UniverseLevel;
 
 use verum_common::{List, Map, Set, Text};
+#[cfg(feature = "smt")]
 use z3::{Params, SatResult, Solver, ast::Int};
 
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +41,7 @@ pub fn solve_universe_constraints(
     solve_with_limits(constraints, SolverLimits::default())
 }
 
+#[cfg(feature = "smt")]
 pub fn solve_with_limits(
     constraints: &[UniverseConstraint],
     limits: SolverLimits,
@@ -110,6 +112,133 @@ pub fn solve_with_limits(
                 Text::from("universe model is not an exact nonnegative u64 assignment")
             })?;
         assignment.insert(*id, value);
+    }
+    validate_assignment_with_limits(constraints, &assignment, limits)
+}
+
+#[cfg(not(feature = "smt"))]
+pub fn solve_with_limits(
+    constraints: &[UniverseConstraint],
+    limits: SolverLimits,
+) -> Result<UniverseSubstitution, Text> {
+    if constraints.len() > limits.max_constraints
+        || limits.timeout_ms == 0
+        || limits.solver_steps == 0
+    {
+        return Err("universe constraint search limit exceeded".into());
+    }
+    let mut assignment: Map<u32, u64> = Map::new();
+    let mut remaining_nodes = limits.max_expression_nodes;
+    for constraint in constraints {
+        for level in constraint.levels() {
+            let mut work = List::from_single(level);
+            let mut local_nodes = 0usize;
+            while let Some(node) = work.pop() {
+                if remaining_nodes == 0 || local_nodes >= crate::universe_level::MAX_LEVEL_NODES {
+                    return Err("universe expression search limit exceeded".into());
+                }
+                remaining_nodes -= 1;
+                local_nodes += 1;
+                match node {
+                    UniverseLevel::Concrete(_) => {}
+                    UniverseLevel::Meta(_) => {
+                        return Err("call-local universe metas require inference substitution".into());
+                    }
+                    UniverseLevel::Variable(id) => {
+                        if !assignment.contains_key(id) {
+                            if assignment.len() >= limits.max_variables {
+                                return Err("universe variable search limit exceeded".into());
+                            }
+                            assignment.insert(*id, 0);
+                        }
+                    }
+                    UniverseLevel::Succ(inner) => work.push(inner),
+                    UniverseLevel::Max(left, right) => {
+                        work.push(left);
+                        work.push(right);
+                    }
+                }
+            }
+        }
+    }
+
+    fn peel_succ_var(mut level: &UniverseLevel) -> Option<(u32, u64)> {
+        let mut offset = 0u64;
+        while let UniverseLevel::Succ(inner) = level {
+            offset = offset.checked_add(1)?;
+            level = inner;
+        }
+        match level {
+            UniverseLevel::Variable(id) => Some((*id, offset)),
+            _ => None,
+        }
+    }
+
+    let raise_target = |assignment: &mut Map<u32, u64>, target: &UniverseLevel, min_val: u64| -> bool {
+        if let Some((id, offset)) = peel_succ_var(target) {
+            let needed = min_val.saturating_sub(offset);
+            if let Some(slot) = assignment.get_mut(&id)
+                && needed > *slot
+            {
+                *slot = needed;
+                return true;
+            }
+        }
+        false
+    };
+
+    let max_rounds = assignment.len().saturating_add(1).saturating_mul(2).min(limits.solver_steps as usize);
+    let mut converged = false;
+    for _ in 0..max_rounds {
+        let mut changed = false;
+        for constraint in constraints {
+            match constraint {
+                UniverseConstraint::LessOrEqual(u, v) => {
+                    if let Some(lhs) = u.evaluate(&assignment) {
+                        changed |= raise_target(&mut assignment, v, lhs);
+                    }
+                }
+                UniverseConstraint::StrictlyLess(u, v) => {
+                    if let Some(lhs) = u.evaluate(&assignment)
+                        && let Some(min_rhs) = lhs.checked_add(1)
+                    {
+                        changed |= raise_target(&mut assignment, v, min_rhs);
+                    }
+                }
+                UniverseConstraint::Equal(u, v) => {
+                    if let Some(lhs) = u.evaluate(&assignment) {
+                        changed |= raise_target(&mut assignment, v, lhs);
+                    }
+                    if let Some(rhs) = v.evaluate(&assignment) {
+                        changed |= raise_target(&mut assignment, u, rhs);
+                    }
+                }
+                UniverseConstraint::Max(w, u, v) => {
+                    if let (Some(lv), Some(rv)) = (u.evaluate(&assignment), v.evaluate(&assignment)) {
+                        changed |= raise_target(&mut assignment, w, lv.max(rv));
+                    }
+                }
+                UniverseConstraint::Successor(v, u) => {
+                    if let Some(lhs) = u.evaluate(&assignment)
+                        && let Some(min_rhs) = lhs.checked_add(1)
+                    {
+                        changed |= raise_target(&mut assignment, v, min_rhs);
+                    }
+                    if let Some(rhs) = v.evaluate(&assignment)
+                        && rhs > 0
+                    {
+                        changed |= raise_target(&mut assignment, u, rhs - 1);
+                    }
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err("universe constraints have no model within search bounds".into());
     }
     validate_assignment_with_limits(constraints, &assignment, limits)
 }
@@ -200,12 +329,14 @@ pub fn check_constraint(constraint: &UniverseConstraint, subst: &UniverseSubstit
     constraint.is_satisfied(subst)
 }
 
+#[cfg(feature = "smt")]
 struct Translation {
     variables: Map<u32, Int>,
     remaining_nodes: usize,
     max_variables: usize,
 }
 
+#[cfg(feature = "smt")]
 impl Translation {
     fn level(&mut self, level: &UniverseLevel) -> Result<Int, Text> {
         enum Work<'a> {

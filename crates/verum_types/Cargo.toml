@@ -11,7 +11,8 @@ workspace = true
 
 
 [features]
-default = []
+default = ["smt"]
+smt = ["dep:z3"]
 # Enable verbose debug output for type inference and protocol resolution
 debug-output = []
 
@@ -45,7 +46,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 once_cell = { workspace = true }
-z3 = { workspace = true }
+z3 = { workspace = true, optional = true }
 # NEVER add stacker here — user explicitly prohibits stack-growing libraries
 
 [dev-dependencies]

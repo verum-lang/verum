@@ -339,6 +339,7 @@ pub struct CompilerOptions {
     /// contract verification path invokes: Z3 exclusively, CVC5 exclusively,
     /// automatic heuristic selection, portfolio (parallel), or capability
     /// routing. Defaults to `Z3` to preserve historical behaviour.
+    #[cfg(feature = "smt-verification")]
     pub smt_solver: verum_smt::backend_switcher::BackendChoice,
 
     /// Total verification budget in seconds (None = unlimited)
@@ -649,6 +650,7 @@ impl Default for CompilerOptions {
             verify_mode: VerifyMode::default(),
             verify_strategy: VerifyStrategy::default(),
             smt_timeout_secs: 30,
+            #[cfg(feature = "smt-verification")]
             smt_solver: verum_smt::backend_switcher::BackendChoice::Auto,
             verification_budget_secs: None,
             slow_verification_threshold_secs: 5,

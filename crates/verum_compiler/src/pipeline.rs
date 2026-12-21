@@ -105,6 +105,7 @@ pub fn inject_derived_impls_for_test(
 }
 mod dispatch;
 mod gpu_detect;
+#[cfg(feature = "smt-verification")]
 mod impl_axioms;
 mod interpreter;
 mod macros;
@@ -138,9 +139,11 @@ mod phase0;
 mod phases_orchestration;
 pub(crate) mod protocol_seed;
 mod profile_boundaries;
+#[cfg(feature = "smt-verification")]
 mod refinement_verify;
 mod stdlib_bootstrap;
 mod stdlib_module_cache;
+#[cfg(feature = "smt-verification")]
 mod theorem_proofs;
 #[cfg(feature = "aot")]
 mod tier_constructors;

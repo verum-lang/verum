@@ -47,7 +47,9 @@ pub mod bridge_discharge_check;
 pub mod cfg_constructor;
 pub mod codegen_tiers;
 pub mod context_validation;
+#[cfg(feature = "smt-verification")]
 pub mod contract_verification;
+#[cfg(feature = "smt-verification")]
 pub mod contract_verification_diagnostics;
 pub mod delegate_expansion;
 pub mod dependency_analysis;
@@ -62,7 +64,9 @@ pub mod mir_lowering;
 pub mod optimization;
 pub mod phase0_stdlib;
 pub mod proof_erasure;
+#[cfg(feature = "smt-verification")]
 pub(crate) mod proof_dependencies;
+#[cfg(feature = "smt-verification")]
 pub mod proof_verification;
 pub mod safety_gate;
 pub mod semantic_analysis;
@@ -72,7 +76,9 @@ pub mod vbc_codegen;
 // via phase_interpret() (Tier 0) and run_native_compilation() (Tier 1).
 // See pipeline.rs "Phase 7: VBC Execution" comment block for architecture details.
 pub mod vbc_mono;
+#[cfg(feature = "smt-verification")]
 pub mod verification_phase;
+#[cfg(feature = "smt-verification")]
 pub mod verified_contract;
 
 use anyhow::Result;
@@ -80,6 +86,7 @@ use std::time::Duration;
 use verum_common::{List, Text};
 use verum_diagnostics::Diagnostic;
 
+#[cfg(feature = "smt-verification")]
 pub use verified_contract::{
     ContractTarget, RegistryStats, VerifiedContract, VerifiedContractRegistry,
 };
@@ -101,6 +108,7 @@ pub use vbc_mono::VbcMonomorphizationPhase;
 // Note: VbcExecutionPhase was removed - execution is in pipeline.rs directly
 
 // Re-export verification phase for full verification pipeline integration
+#[cfg(feature = "smt-verification")]
 pub use verification_phase::{
     BoundsEliminationResults, CBGROptimizationResults, SmtVerificationResults, VerificationPhase,
     VerificationPhaseConfig, VerificationPhaseResults,
@@ -350,9 +358,11 @@ pub struct VbcTierStats {
 #[derive(Debug, Clone, Default)]
 pub struct VerificationResults {
     /// Verified contracts by function name
+    #[cfg(feature = "smt-verification")]
     pub verified_contracts: List<VerifiedContract>,
 
     /// Verification statistics
+    #[cfg(feature = "smt-verification")]
     pub stats: contract_verification::VerificationStats,
 
     /// Was verification successful overall?
@@ -373,6 +383,7 @@ pub struct HirModule {
     /// FFI boundaries declared in this module
     pub ffi_boundaries: List<verum_ast::ffi::FFIBoundary>,
     /// Verified contracts from Phase 3a
+    #[cfg(feature = "smt-verification")]
     pub verified_contracts: List<VerifiedContract>,
     /// Context requirements for this module
     pub context_requirements: List<Text>,
@@ -440,6 +451,7 @@ pub struct HirFunction {
     /// Context requirements
     pub contexts: List<Text>,
     /// Verified contracts (preconditions/postconditions)
+    #[cfg(feature = "smt-verification")]
     pub contracts: List<VerifiedContract>,
 }
 

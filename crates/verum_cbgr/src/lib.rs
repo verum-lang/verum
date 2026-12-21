@@ -74,12 +74,14 @@ pub mod points_to_analysis;
 pub mod polonius_analysis;
 pub mod predicate_abstraction;
 pub mod promotion_decision;
+#[cfg(feature = "smt")]
 pub mod smt_alias_verification;
 pub mod ssa;
 pub mod tier_analysis;
 pub mod tier_types;
 pub mod type_analysis;
 pub mod value_tracking;
+#[cfg(feature = "smt")]
 pub mod z3_feasibility;
 
 // ============================================================================
@@ -110,11 +112,13 @@ pub use call_graph::{
 };
 
 // Z3 feasibility checker
+#[cfg(feature = "smt")]
 pub use z3_feasibility::{
     CacheStats, FeasibilityResult, Z3FeasibilityChecker, Z3FeasibilityCheckerBuilder,
 };
 
 // SMT alias verification types
+#[cfg(feature = "smt")]
 pub use smt_alias_verification::{
     ArrayIndex, PointerConstraint, SmtAliasCache, SmtAliasResult, SmtAliasVerifier,
     SmtAliasVerifierBuilder,

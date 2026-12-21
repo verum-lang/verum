@@ -181,6 +181,7 @@ impl<'s> CompilationPipeline<'s> {
         // gradual-verification philosophy: `@verify(formal)` goals
         // that fail are reported but do not prevent `@verify(runtime)`
         // code from compiling.
+        #[cfg(feature = "smt-verification")]
         {
             use verum_verification::dependent_verification::DependentVerifier;
             let mut verifier = DependentVerifier::new();
