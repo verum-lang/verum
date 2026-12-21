@@ -1066,6 +1066,13 @@ impl EventBasedParser {
 
         // Expect identifier (type parameter name)
         if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Ident(_)) {
+            if pos > start_pos {
+                // Keep a partial const parameter inside the signature. A new
+                // module-level const would consume the next item up to ';'.
+                builder.error("expected a name after 'const' in generic parameters");
+                param_marker.complete(builder, SyntaxKind::ERROR);
+                return (pos, true);
+            }
             param_marker.abandon(builder);
             return (start_pos, false);
         }
@@ -1203,7 +1210,7 @@ impl EventBasedParser {
         if parsed {
             pos = new_pos;
         } else {
-            pred_marker.abandon(builder);
+            pred_marker.rollback(builder);
             return (start_pos, false);
         }
 
@@ -1738,6 +1745,31 @@ impl EventBasedParser {
         (pos, true)
     }
 
+    /// The identifier and its modifiers belong to the same pattern. On a
+    /// failed match the caller may retry from the original input position.
+    fn identifier_pattern(
+        &self,
+        tokens: &[&RichToken],
+        start: usize,
+        builder: &mut EventBuilder,
+    ) -> Option<usize> {
+        let mut pos = start;
+        for modifier in [TokenKind::Ref, TokenKind::Mut] {
+            if tokens.get(pos).is_some_and(|t| t.token.kind == modifier) {
+                pos += 1;
+            }
+        }
+        if !tokens.get(pos).is_some_and(|t| matches!(t.token.kind, TokenKind::Ident(_))) {
+            return None;
+        }
+        let pattern = builder.start();
+        for token in &tokens[start..=pos] {
+            builder.token(token_kind_to_syntax_kind(&token.token.kind));
+        }
+        pattern.complete(builder, SyntaxKind::IDENT_PAT);
+        Some(pos + 1)
+    }
+
     /// Parse a let statement using events.
     fn parse_let_stmt_events(
         &self,
@@ -1759,16 +1791,11 @@ impl EventBasedParser {
         builder.token(SyntaxKind::LET_KW);
         pos += 1;
 
-        // Parse pattern (simplified - just identifier wrapped in IDENT_PAT)
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Ident(_)) {
-            let_marker.abandon(builder);
+        let Some(end) = self.identifier_pattern(tokens, pos, builder) else {
+            let_marker.rollback(builder);
             return (start_pos, false);
-        }
-        // Wrap identifier in IDENT_PAT node
-        let pat_marker = builder.start();
-        builder.token(SyntaxKind::IDENT);
-        pat_marker.complete(builder, SyntaxKind::IDENT_PAT);
-        pos += 1;
+        };
+        pos = end;
 
         // Optional type annotation: : Type
         if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Colon) {
@@ -1874,17 +1901,11 @@ impl EventBasedParser {
         // Regular parameter: pattern: Type
         let param_marker = builder.start();
 
-        // Parse pattern (for now, just identifier wrapped in IDENT_PAT)
-        if !matches!(tokens[pos].token.kind, TokenKind::Ident(_)) {
-            param_marker.abandon(builder);
+        let Some(end) = self.identifier_pattern(tokens, pos, builder) else {
+            param_marker.rollback(builder);
             return (start_pos, false);
-        }
-
-        // Wrap identifier in IDENT_PAT node
-        let pat_marker = builder.start();
-        builder.token(SyntaxKind::IDENT);
-        pat_marker.complete(builder, SyntaxKind::IDENT_PAT);
-        pos += 1;
+        };
+        pos = end;
 
         // Optional type annotation: : Type
         if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Colon) {
@@ -1959,7 +1980,7 @@ impl EventBasedParser {
                     builder.token(SyntaxKind::SELF_VALUE_KW);
                     pos += 1;
                 } else {
-                    param_marker.abandon(builder);
+                    param_marker.rollback(builder);
                     return (start_pos, false);
                 }
             }
@@ -1973,12 +1994,12 @@ impl EventBasedParser {
                     builder.token(SyntaxKind::SELF_VALUE_KW);
                     pos += 1;
                 } else {
-                    param_marker.abandon(builder);
+                    param_marker.rollback(builder);
                     return (start_pos, false);
                 }
             }
             _ => {
-                param_marker.abandon(builder);
+                param_marker.rollback(builder);
                 return (start_pos, false);
             }
         }
@@ -2288,7 +2309,7 @@ impl EventBasedParser {
 
         // Expect &
         if !matches!(tokens[pos].token.kind, TokenKind::Ampersand) {
-            type_marker.abandon(builder);
+            type_marker.rollback(builder);
             return (start_pos, false);
         }
         builder.token(SyntaxKind::AMP);
@@ -2316,7 +2337,7 @@ impl EventBasedParser {
         // Parse the referenced type
         let (new_pos, parsed) = self.parse_type_events(source, tokens, pos, builder);
         if !parsed {
-            type_marker.abandon(builder);
+            type_marker.rollback(builder);
             return (start_pos, false);
         }
         pos = new_pos;
@@ -2338,7 +2359,7 @@ impl EventBasedParser {
 
         // Expect (
         if !matches!(tokens[pos].token.kind, TokenKind::LParen) {
-            type_marker.abandon(builder);
+            type_marker.rollback(builder);
             return (start_pos, false);
         }
         builder.token(SyntaxKind::L_PAREN);
@@ -2396,7 +2417,7 @@ impl EventBasedParser {
                 pos += 1;
             }
             _ => {
-                type_marker.abandon(builder);
+                type_marker.rollback(builder);
                 return (start_pos, false);
             }
         }

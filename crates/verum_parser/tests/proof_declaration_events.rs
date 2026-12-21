@@ -27,6 +27,70 @@ fn assert_aligned(source: &str, root: &SyntaxNode) {
 }
 
 #[test]
+fn pattern_modifiers_and_recovery_never_replay_their_prefixes() {
+    let source = "fn values(mut x: Int) { let mut count = x; let ref mut other = count; }";
+    let root = EventBasedParser::parse_source(source).syntax();
+    assert_aligned(source, &root);
+    let mut bindings = root
+        .descendant_nodes()
+        .filter(|n| n.kind() == SyntaxKind::IDENT_PAT);
+    for pattern in ["mut x", "mut count", "ref mut other"] {
+        assert_eq!(bindings.next().unwrap().text().trim(), pattern);
+    }
+    assert!(bindings.next().is_none());
+
+    for prefix in [
+        "fn f() { let mut values = [0.0; 49]; let (left, right) = pair; }",
+        "fn f() { let mut }",
+        "fn f(a: &mut ) {}",
+        "fn f(&mut ) {}",
+        "fn f<const >() {}",
+    ] {
+        let text = format!(
+            "{prefix}\n@verify(certified) public theorem same(x: Int): x == x proof by reflexivity;"
+        );
+        let root = EventBasedParser::parse_source(&text).syntax();
+        assert_aligned(&text, &root);
+        assert!(
+            root.child_nodes()
+                .any(|node| node.kind() == SyntaxKind::THEOREM_DEF)
+        );
+    }
+}
+
+#[test]
+fn nested_binary_operands_keep_their_parents_and_the_following_proof() {
+    for expression in ["(x+y)+z", "f(x+y)+z", "(x+y)+z+w", "f(x+y)+g(y+z)+w"] {
+        let source = format!(
+            "fn sum(x: Int, y: Int, z: Int, w: Int) -> Int {{ {expression} }}\n\
+             @verify(certified)\npublic theorem same(x: Int): x == x {{ proof by reflexivity }}\n"
+        );
+        let parsed = EventBasedParser::parse_source(&source);
+        let root = parsed.syntax();
+        assert_aligned(&source, &root);
+        let function = root
+            .child_nodes()
+            .find(|n| n.kind() == SyntaxKind::FN_DEF)
+            .unwrap();
+        let block = function
+            .child_nodes()
+            .find(|n| n.kind() == SyntaxKind::BLOCK)
+            .unwrap();
+        let outer = block.child_nodes().next().unwrap();
+        assert_eq!(outer.kind(), SyntaxKind::BINARY_EXPR, "{expression}");
+        assert_eq!(outer.text().trim(), expression);
+        let inner = outer
+            .descendant_nodes()
+            .find(|node| node.kind() == SyntaxKind::BINARY_EXPR && node.text().trim() == "x+y");
+        assert!(inner.is_some(), "{expression}");
+        assert!(
+            root.child_nodes()
+                .any(|n| n.kind() == SyntaxKind::THEOREM_DEF)
+        );
+    }
+}
+
+#[test]
 fn attributed_proofs_keep_every_token_and_the_following_function_aligned() {
     let source = "// λ and 🧭\r\n@verify(certified)
 public theorem identity(): Carrier == Carrier { proof by reflexivity }

@@ -154,6 +154,14 @@ impl Marker {
             }
         }
     }
+
+    /// Reject a speculative production, including every token it emitted.
+    /// Use this when returning the input cursor to its original position.
+    /// Abandoning only the enclosing node keeps its children in the stream.
+    pub fn rollback(mut self, p: &mut EventBuilder) {
+        self.bomb = false;
+        p.events.truncate(self.pos as usize);
+    }
 }
 
 impl Drop for Marker {
@@ -304,67 +312,64 @@ impl EventBuilder {
         &self.events
     }
 
-    /// Consume the builder and return the events.
-    /// Tombstones are filtered out.
+    /// Finish the stream before removing abandoned markers. Parent links are
+    /// absolute positions in the original stream, including those markers.
     pub fn finish(self) -> Vec<Event> {
-        self.events
-            .into_iter()
-            .filter(|e| !matches!(e, Event::Tombstone))
-            .collect()
+        self.reorder()
     }
 
-    /// Reorder events to handle forward_parent links.
-    ///
-    /// This transforms:
-    ///  `[Start(A, forward=1), ..., Start(B), ...]`
-    /// into:
-    ///  `[Start(B), Start(A), ..., ...]`
-    ///
-    /// This is necessary because markers with forward_parent were
-    /// created before their parent nodes.
+    /// Emit each chain of enclosing starts from the outermost parent inward.
+    /// All links address the original buffer. Inserting into it while following
+    /// a nested operand would shift the enclosing operand's parent index.
     pub fn reorder(mut self) -> Vec<Event> {
-        // Process from end to start to handle nested forward parents
-        for i in (0..self.events.len()).rev() {
-            let forward_parent = match &self.events[i] {
+        if !self.events.iter().any(|event| {
+            matches!(
+                event,
                 Event::Start {
-                    forward_parent: Some(fp),
+                    forward_parent: Some(_),
                     ..
-                } => *fp as usize,
-                _ => continue,
-            };
-
-            // Take the forward parent's kind
-            let parent_kind = match &self.events[forward_parent] {
-                Event::Start { kind, .. } => *kind,
-                _ => continue,
-            };
-
-            // Clear the forward_parent link
-            if let Event::Start {
-                forward_parent: fp, ..
-            } = &mut self.events[i]
-            {
-                *fp = None;
-            }
-
-            // Remove the parent's Start event (replace with Tombstone)
-            self.events[forward_parent] = Event::Tombstone;
-
-            // Insert the parent's Start event before current position
-            let new_start = Event::Start {
-                kind: parent_kind,
-                forward_parent: None,
-            };
-
-            // Shift events and insert
-            self.events.insert(i, new_start);
+                }
+            )
+        }) {
+            self.events
+                .retain(|event| !matches!(event, Event::Tombstone));
+            return self.events;
         }
 
-        // Filter out tombstones
-        self.events
-            .into_iter()
-            .filter(|e| !matches!(e, Event::Tombstone))
-            .collect()
+        let mut output = Self::with_capacity(self.events.len());
+        for index in 0..self.events.len() {
+            let event = std::mem::replace(&mut self.events[index], Event::Tombstone);
+            match event {
+                Event::Start {
+                    kind,
+                    mut forward_parent,
+                } => {
+                    let first = output.len();
+                    output.events.push(Event::start(kind));
+                    // Each linked start is taken exactly once. A parent may
+                    // have been abandoned during recovery. Leave its child
+                    // in place and do not consume the next unrelated event.
+                    while let Some(parent) = forward_parent {
+                        let Some(slot @ Event::Start { .. }) = self.events.get_mut(parent as usize)
+                        else {
+                            break;
+                        };
+                        if let Event::Start {
+                            kind,
+                            forward_parent: next,
+                        } = std::mem::replace(slot, Event::Tombstone)
+                        {
+                            output.events.push(Event::start(kind));
+                            forward_parent = next;
+                        }
+                    }
+                    output.events[first..].reverse();
+                }
+                Event::Tombstone => {}
+                other => output.events.push(other),
+            }
+        }
+        output.events
     }
 }
 
@@ -372,8 +377,8 @@ impl EventBuilder {
 pub fn process<S: EventSink>(events: Vec<Event>, tokens: &[TokenSource], sink: &mut S) {
     let mut token_pos = 0;
 
-    // Handle forward_parent by reordering
-    let events = reorder_events(events);
+    // Support raw event streams as well as the normalized builder output.
+    let events = EventBuilder { events }.reorder();
 
     for event in events {
         match event {
@@ -413,41 +418,6 @@ pub fn process<S: EventSink>(events: Vec<Event>, tokens: &[TokenSource], sink: &
             }
         }
     }
-}
-
-/// Reorder events to handle forward_parent links.
-fn reorder_events(mut events: Vec<Event>) -> Vec<Event> {
-    // Process forward_parent links from end to start
-    for i in (0..events.len()).rev() {
-        if let Event::Start {
-            forward_parent: Some(parent_pos),
-            ..
-        } = events[i].clone()
-        {
-            // Insert the current event before its parent
-            let current = std::mem::replace(&mut events[i], Event::Tombstone);
-            let parent_idx = parent_pos as usize;
-
-            if parent_idx < events.len() {
-                // Clear forward_parent on the moved event
-                let current = match current {
-                    Event::Start { kind, .. } => Event::Start {
-                        kind,
-                        forward_parent: None,
-                    },
-                    other => other,
-                };
-
-                // Shift events between parent and current
-                let parent = std::mem::replace(&mut events[parent_idx], current);
-                events.insert(parent_idx + 1, parent);
-            }
-        }
-    }
-
-    // Filter out tombstones
-    events.retain(|e| !matches!(e, Event::Tombstone));
-    events
 }
 
 /// Token source for event processing.
