@@ -39,6 +39,31 @@ struct TokenUpdate {
     previous: Option<Arc<TokenSnapshot>>,
 }
 
+/// A document notification can be waiting for the previous project analysis
+/// before it ever acquires the publication gate. Track that interval as well.
+/// No DashMap guard may be kept across an await.
+#[derive(Default)]
+struct PendingText {
+    writers: usize,
+    readers: Option<tokio::sync::watch::Sender<()>>,
+}
+
+struct TextWrite<'a> {
+    pending: &'a dashmap::DashMap<Url, PendingText>,
+    uri: &'a Url,
+}
+
+impl Drop for TextWrite<'_> {
+    fn drop(&mut self) {
+        // Removing the last sender releases readers on success, rejected
+        // changes, and cancellation before acquiring the project gate.
+        self.pending.remove_if_mut(self.uri, |_, entry| {
+            entry.writers -= 1;
+            entry.writers == 0
+        });
+    }
+}
+
 /// The main LSP backend.
 pub struct Backend {
     pub(crate) project: parking_lot::Mutex<crate::project_context::ProjectContext>,
@@ -50,6 +75,7 @@ pub struct Backend {
     /// Orders mutation/close and diagnostic publication for each URI. Entries
     /// survive close so a late analysis cannot race a reopened document.
     document_gates: dashmap::DashMap<Url, Arc<tokio::sync::Mutex<()>>>,
+    pending_text: dashmap::DashMap<Url, PendingText>,
     /// Dependency findings owned by the current project generation, including
     /// closed files. Replacing the generation also clears retired findings.
     dependency_diagnostics: parking_lot::Mutex<(Text, Map<Url, List<diagnostics::DependencyDiagnostic>>)>,
@@ -88,6 +114,7 @@ impl Backend {
             client,
             documents: DocumentStore::new(),
             document_gates: dashmap::DashMap::new(),
+            pending_text: dashmap::DashMap::new(),
             dependency_diagnostics: Default::default(),
             refinement_validator: RefinementValidator::new(),
             cbgr_hints: CbgrHintProvider::new(),
@@ -335,6 +362,35 @@ impl Backend {
 
     fn document_gate(&self, uri: &Url) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(self.document_gates.entry(uri.clone()).or_default().value())
+    }
+
+    fn queue_text_write<'a>(&'a self, uri: &'a Url) -> TextWrite<'a> {
+        let mut pending = self.pending_text.entry(uri.clone()).or_default();
+        pending.writers += 1;
+        if let Some(readers) = &pending.readers {
+            // A new edit supersedes a waiting request. Do not keep a reader
+            // waiting indefinitely while the user continues typing.
+            readers.send_replace(());
+        }
+        TextWrite {
+            pending: &self.pending_text,
+            uri,
+        }
+    }
+
+    async fn wait_for_text(&self, uri: &Url) -> Result<()> {
+        let reader = self.pending_text.get_mut(uri).map(|mut pending| {
+            pending
+                .readers
+                .get_or_insert_with(|| tokio::sync::watch::channel(()).0)
+                .subscribe()
+        });
+        if let Some(mut changes) = reader
+            && changes.changed().await.is_ok()
+        {
+            return Err(tower_lsp::jsonrpc::Error::content_modified());
+        }
+        Ok(())
     }
 
     async fn publish_snapshot(
@@ -766,6 +822,7 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
+        let write = self.queue_text_write(&params.text_document.uri);
         let _project_guard = self.project_gate.lock().await;
         tracing::debug!("Document opened: {}", params.text_document.uri);
         let in_project = self.uri_in_active_project(&params.text_document.uri);
@@ -792,11 +849,13 @@ impl LanguageServer for Backend {
         // Index document in workspace index
         self.index_document_in_workspace(&params.text_document.uri);
         drop(guard);
+        drop(write);
         self.refresh_project();
         self.publish_project_diagnostics().await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
+        let write = self.queue_text_write(&params.text_document.uri);
         let _project_guard = self.project_gate.lock().await;
         tracing::debug!("Document changed: {}", params.text_document.uri);
         let in_project = self.uri_in_active_project(&params.text_document.uri);
@@ -823,6 +882,7 @@ impl LanguageServer for Backend {
         // Re-index document in workspace index
         self.index_document_in_workspace(&params.text_document.uri);
         drop(guard);
+        drop(write);
         self.refresh_project();
         self.publish_project_diagnostics().await;
     }
@@ -843,8 +903,9 @@ impl LanguageServer for Backend {
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        let _project_guard = self.project_gate.lock().await;
         let uri = params.text_document.uri;
+        let write = self.queue_text_write(&uri);
+        let _project_guard = self.project_gate.lock().await;
         tracing::debug!("Document closed: {}", uri);
         {
             let gate = self.document_gate(&uri);
@@ -854,6 +915,7 @@ impl LanguageServer for Backend {
                 .with_document(&uri, |doc| doc.version);
             self.documents.close(&uri);
             self.semantic_token_cache.remove(&uri);
+            drop(write);
             if let Ok(path) = uri.to_file_path() {
                 self.project.lock().invalidate_disk_path(&path);
             }
@@ -1088,6 +1150,7 @@ impl LanguageServer for Backend {
         &self,
         params: SemanticTokensDeltaParams,
     ) -> Result<Option<SemanticTokensFullDeltaResult>> {
+        self.wait_for_text(&params.text_document.uri).await?;
         let Some(update) = self.semantic_update(&params.text_document.uri)? else {
             return Ok(None);
         };
@@ -1366,6 +1429,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
         tracing::debug!("Semantic tokens requested for: {}", uri);
 
+        self.wait_for_text(&uri).await?;
         Ok(self
             .semantic_update(&uri)?
             .map(|update| SemanticTokensResult::Tokens(update.current.tokens.clone())))
@@ -1386,6 +1450,7 @@ impl LanguageServer for Backend {
 
         // A range request must never displace the full stream used as a
         // delta base. Reuse that stream only when the revision still matches.
+        self.wait_for_text(&uri).await?;
         let tokens = self
             .documents
             .with_document(&uri, |doc| {
