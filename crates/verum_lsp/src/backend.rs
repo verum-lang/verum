@@ -101,6 +101,27 @@ impl Backend {
         self.project.lock().disk_read_count()
     }
 
+    /// Number of project refreshes performed by `ProjectContext`.
+    pub fn project_refresh_count(&self) -> u64 {
+        self.project.lock().refresh_count()
+    }
+
+    /// Number of retained per-document synchronization gates.
+    pub fn document_gate_count(&self) -> usize {
+        self.document_gates.len()
+    }
+
+    /// Number of currently open documents tracked in `DocumentStore`.
+    pub fn open_document_count(&self) -> usize {
+        self.documents.document_uris().len()
+    }
+
+    /// Configure maximum `.vr` files scanned by `ProjectContext` before entering
+    /// sticky oversized-workspace protection.
+    pub fn set_project_source_limit(&self, limit: usize) {
+        self.project.lock().set_source_limit(limit);
+    }
+
     /// Hosts serialize a request's document synchronization and analysis under
     /// one control. Clearing it restores the shared per-refresh budget.
     pub fn set_analysis_control(&self, control: Option<crate::AnalysisControl>) {
@@ -202,9 +223,17 @@ impl Backend {
     }
 
     async fn publish_project_diagnostics(&self) {
+        self.publish_project_diagnostics_inner(true).await;
+    }
+
+    async fn publish_project_diagnostics_without_lint(&self) {
+        self.publish_project_diagnostics_inner(false).await;
+    }
+
+    async fn publish_project_diagnostics_inner(&self, run_lint: bool) {
         for uri in self.refresh_dependency_diagnostics() {
             if self.documents.diagnostic_snapshot(&uri).is_some() {
-                self.publish_diagnostics(uri).await;
+                self.publish_diagnostics_inner(uri, run_lint).await;
             } else {
                 let text = match uri.to_file_path() {
                     Ok(path) => tokio::fs::read_to_string(path).await.ok(),
@@ -338,6 +367,10 @@ impl Backend {
     /// Publish compiler diagnostics immediately, then merge disk lint only
     /// while the buffer still matches that source revision on disk.
     async fn publish_diagnostics(&self, uri: Url) {
+        self.publish_diagnostics_inner(uri, true).await;
+    }
+
+    async fn publish_diagnostics_inner(&self, uri: Url, run_lint: bool) {
         let Some(snapshot) = self.documents.diagnostic_snapshot(&uri) else {
             return;
         };
@@ -347,6 +380,9 @@ impl Backend {
             .publish_snapshot(&uri, &snapshot, lsp_diagnostics.clone())
             .await
         {
+            return;
+        }
+        if !run_lint {
             return;
         }
         let lint_settings = self.lint_settings();
@@ -366,6 +402,58 @@ impl Backend {
                     .await;
             }
         }
+    }
+
+    fn classify_watched_path(
+        path: &std::path::Path,
+        project_root: Option<&std::path::Path>,
+    ) -> Option<bool> {
+        let rel = project_root
+            .and_then(|root| {
+                path.strip_prefix(root).ok().or_else(|| {
+                    path.canonicalize()
+                        .ok()
+                        .zip(root.canonicalize().ok())
+                        .and_then(|(p, r)| p.strip_prefix(r).ok().map(std::path::Path::to_path_buf))
+                        .as_deref()
+                        .map(|_| std::path::Path::new(""))
+                })
+            })
+            .filter(|p| !p.as_os_str().is_empty());
+        let check_path: std::borrow::Cow<'_, std::path::Path> = if let Some(r) = rel {
+            std::borrow::Cow::Borrowed(r)
+        } else if let Some(root) = project_root {
+            if let (Ok(cp), Ok(cr)) = (path.canonicalize(), root.canonicalize()) {
+                if let Ok(stripped) = cp.strip_prefix(&cr) {
+                    std::borrow::Cow::Owned(stripped.to_path_buf())
+                } else {
+                    std::borrow::Cow::Borrowed(path)
+                }
+            } else {
+                std::borrow::Cow::Borrowed(path)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
+        for comp in check_path.components() {
+            let std::path::Component::Normal(part) = comp else {
+                continue;
+            };
+            let s = part.to_string_lossy();
+            if s.starts_with('.')
+                || matches!(s.as_ref(), "target" | "node_modules" | "build" | "dist")
+            {
+                return None;
+            }
+        }
+        let file_name = path.file_name().and_then(|n| n.to_str())?;
+        if matches!(file_name, "Verum.toml" | "verum.toml") {
+            return Some(true);
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("vr") {
+            return Some(false);
+        }
+        None
     }
 
     /// Resolve the active lint settings from the shared LSP config.
@@ -692,27 +780,31 @@ impl LanguageServer for Backend {
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let _project_guard = self.project_gate.lock().await;
-        tracing::debug!("Document closed: {}", params.text_document.uri);
-        let gate = self.document_gate(&params.text_document.uri);
-        let _guard = gate.lock().await;
-        let version = self
-            .documents
-            .with_document(&params.text_document.uri, |doc| doc.version);
-        self.documents.close(&params.text_document.uri);
-        self.semantic_token_cache.remove(&params.text_document.uri);
-        if let Ok(path) = params.text_document.uri.to_file_path() {
-            self.project.lock().invalidate_disk_path(&path);
-        }
-        self.workspace_index
-            .clear_document(&params.text_document.uri);
+        let uri = params.text_document.uri;
+        tracing::debug!("Document closed: {}", uri);
+        {
+            let gate = self.document_gate(&uri);
+            let _guard = gate.lock().await;
+            let version = self
+                .documents
+                .with_document(&uri, |doc| doc.version);
+            self.documents.close(&uri);
+            self.semantic_token_cache.remove(&uri);
+            if let Ok(path) = uri.to_file_path() {
+                self.project.lock().invalidate_disk_path(&path);
+            }
+            self.workspace_index.clear_document(&uri);
 
-        // Clear diagnostics
-        self.client
-            .publish_diagnostics(params.text_document.uri, vec![], version)
-            .await;
-        drop(_guard);
+            // Clear diagnostics
+            self.client
+                .publish_diagnostics(uri.clone(), vec![], version)
+                .await;
+        }
+        // Evict idle per-URI gate once no other task holds a handle (T0752).
+        self.document_gates
+            .remove_if(&uri, |_, gate| Arc::strong_count(gate) == 1);
         self.refresh_project();
-        self.publish_project_diagnostics().await;
+        self.publish_project_diagnostics_without_lint().await;
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
@@ -1930,10 +2022,48 @@ impl LanguageServer for Backend {
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         tracing::debug!("Watched files changed: {} changes", params.changes.len());
+        let project_root = self.project.lock().root().map(std::path::Path::to_path_buf);
+        let mut manifest_changed = false;
+        let mut topology_changed = false;
+        let mut changed_vr_paths: List<std::path::PathBuf> = List::new();
+        for event in &params.changes {
+            let Ok(path) = event.uri.to_file_path() else {
+                continue;
+            };
+            let Some(is_manifest) = Self::classify_watched_path(&path, project_root.as_deref())
+            else {
+                continue;
+            };
+            if is_manifest {
+                manifest_changed = true;
+            } else {
+                if matches!(event.typ, FileChangeType::CREATED | FileChangeType::DELETED) {
+                    topology_changed = true;
+                }
+                changed_vr_paths.push(path);
+            }
+        }
+        // Ignore unrelated churn (.git, target/, build artifacts, docs, etc.)
+        // with zero locks, zero disk I/O, and zero lint subprocesses (T0752).
+        if !manifest_changed && changed_vr_paths.is_empty() {
+            return;
+        }
         let _guard = self.project_gate.lock().await;
-        self.project.lock().invalidate_disk_cache();
+        {
+            let mut project = self.project.lock();
+            if manifest_changed {
+                project.invalidate_disk_cache();
+            } else {
+                if topology_changed {
+                    project.clear_failed_layout();
+                }
+                for path in &changed_vr_paths {
+                    project.invalidate_disk_path(path);
+                }
+            }
+        }
         self.refresh_project();
-        self.publish_project_diagnostics().await;
+        self.publish_project_diagnostics_without_lint().await;
     }
 
     // No `execute_command` handler: code-lens commands are dispatched entirely

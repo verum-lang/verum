@@ -50,16 +50,13 @@ use verum_common::ToText;
 use verum_common::well_known_types::{WellKnownProtocol, WellKnownType as WKT};
 use verum_common::{ConstValue, List, Map, Maybe, Set, Text};
 
-// Thread-local recursion guard for implements_optimistic
-// Prevents infinite recursion when checking nested protocol bounds
+// Thread-local recursion guards for protocol resolution.
+// The optimistic-impl cache is owned per `ProtocolChecker` instance (not TLS)
+// so dropping a checker reclaims cached `Type`/`Path` trees in O(1) on any OS
+// thread without leaking across long-lived LSP/vtest worker threads (T0752).
 thread_local! {
     static IMPL_CHECK_DEPTH: RefCell<usize> = const { RefCell::new(0) };
     static SUBST_TYPE_PARAMS_DEPTH: RefCell<usize> = const { RefCell::new(0) };
-    // Cache for implements_optimistic to avoid redundant recursive checks.
-    // Key: (checker_id, type_key, protocol_key) — see Audit-A2 in
-    // ProtocolChecker.checker_id for why the checker_id dimension is
-    // required for cross-checker coherence on a long-lived thread.
-    static IMPL_OPTIMISTIC_CACHE: RefCell<Map<(u64, Text, Text), List<(Type, Path, bool)>>> = RefCell::new(Map::new());
     // A routing-key collision is not a recursive obligation. Retain the exact
     // receiver, protocol and registry revision for active queries as well.
     static IMPL_CHECKING_STACK: RefCell<List<(u64, Type, ProtocolBound)>> = RefCell::new(List::new());
@@ -67,6 +64,52 @@ thread_local! {
     // Tracks (type_key, assoc_name) pairs being resolved to detect infinite loops
     // caused by blanket impls forwarding associated types (e.g., FutureExt.Output = F.Output)
     static ASSOC_TYPE_RESOLUTION_STACK: RefCell<List<(u64, Type, Text)>> = RefCell::new(List::new());
+}
+
+/// Bounded per-instance cache for `ProtocolChecker::implements_optimistic`.
+/// Owned by the checker rather than a thread-local map so every `Type`/`Path`
+/// entry is reclaimed automatically on `Drop` even across Tokio worker threads.
+const MAX_OPTIMISTIC_CACHE_KEYS: usize = 8_192;
+
+#[derive(Default)]
+struct OptimisticImplCache {
+    inner: parking_lot::Mutex<Map<(u64, Text, Text), List<(Type, Path, bool)>>>,
+}
+
+impl Clone for OptimisticImplCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl OptimisticImplCache {
+    fn get(&self, key: &(u64, Text, Text), ty: &Type, protocol: &Path) -> Option<bool> {
+        let guard = self.inner.lock();
+        guard.get(key).and_then(|entries| {
+            entries
+                .iter()
+                .find(|(receiver, queried_protocol, _)| {
+                    receiver == ty && queried_protocol == protocol
+                })
+                .map(|(_, _, result)| *result)
+        })
+    }
+
+    fn insert(&self, key: (u64, Text, Text), ty: Type, protocol: Path, result: bool) {
+        let mut guard = self.inner.lock();
+        if guard.len() >= MAX_OPTIMISTIC_CACHE_KEYS && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.entry(key).or_default().push((ty, protocol, result));
+    }
+
+    fn clear(&self) {
+        self.inner.lock().clear();
+    }
+
+    fn len(&self) -> usize {
+        self.inner.lock().len()
+    }
 }
 
 /// One active implementation obligation. Repeated or unbounded recursive
@@ -2028,22 +2071,11 @@ pub struct ProtocolChecker {
     /// Avoids repeated find_impl + method lookup for the same type/protocol/method triple
     method_resolution_cache: Map<(Text, Text, Text), List<(Type, Path, MethodResolution)>>,
 
-    /// Audit-A2 coherence: per-checker identity used to scope the
-    /// thread-local `IMPL_OPTIMISTIC_CACHE`.
-    ///
-    /// Without this scoping, two different `ProtocolChecker` instances
-    /// running on the same OS thread (e.g. successive compilations in
-    /// a long-lived process such as `vtest`, the LSP server, or a
-    /// REPL) shared the same thread-local cache of `(type_key,
-    /// protocol_key) -> bool` results. Checker A could populate
-    /// "`Foo: MyProtocol == true`" via its impl set; checker B —
-    /// without that impl registered — would then read the stale
-    /// `true` and skip its own impl-set probe. Adding a checker_id
-    /// dimension to the cache key isolates each checker's view.
-    ///
-    /// IDs are issued from a process-global atomic counter; collisions
-    /// are impossible within the lifetime of a process and across
-    /// processes the cache is fresh anyway (thread-local).
+    /// Per-instance bounded cache for `implements_optimistic` (T0752).
+    /// Reclaimed in O(1) when this `ProtocolChecker` is dropped on any thread.
+    optimistic_cache: OptimisticImplCache,
+
+    /// Per-checker identity used to scope active resolution guards.
     checker_id: u64,
 
     /// Identity of the current resolution state. Clones may share a revision
@@ -2183,6 +2215,7 @@ impl ProtocolChecker {
             variant_type_names: Map::new(),
             variant_type_name_candidates: Map::new(),
             method_resolution_cache: Map::new(),
+            optimistic_cache: OptimisticImplCache::default(),
             checker_id: allocate_checker_id(),
             resolution_revision: allocate_checker_id(),
             resolution_strategy: Text::from("most_specific"),
@@ -2202,7 +2235,7 @@ impl ProtocolChecker {
     /// and independent protocol revision flags (M2C-4 / T5591).
     ///
     /// Shares `Arc<ImplDecl>` ASTs in `source_impls` at O(1) cost while keeping
-    /// `IMPL_OPTIMISTIC_CACHE` and protocol revision flags strictly isolated.
+    /// the optimistic-impl cache and protocol revision flags strictly isolated.
     pub fn clone_fresh_identity(&self) -> Self {
         let protocol_revisions = self
             .protocol_revisions
@@ -2238,6 +2271,7 @@ impl ProtocolChecker {
             variant_type_names: self.variant_type_names.clone(),
             variant_type_name_candidates: self.variant_type_name_candidates.clone(),
             method_resolution_cache: self.method_resolution_cache.clone(),
+            optimistic_cache: OptimisticImplCache::default(),
             checker_id: allocate_checker_id(),
             resolution_revision: allocate_checker_id(),
             resolution_strategy: self.resolution_strategy.clone(),
@@ -2277,6 +2311,7 @@ impl ProtocolChecker {
             variant_type_names: Map::new(),
             variant_type_name_candidates: Map::new(),
             method_resolution_cache: Map::new(),
+            optimistic_cache: OptimisticImplCache::default(),
             checker_id: allocate_checker_id(),
             resolution_revision: allocate_checker_id(),
             resolution_strategy: Text::from("most_specific"),
@@ -2380,6 +2415,11 @@ impl ProtocolChecker {
         self.resolution_revision
     }
 
+    /// Number of distinct keys currently stored in this checker's optimistic-impl cache.
+    pub fn optimistic_cache_len(&self) -> usize {
+        self.optimistic_cache.len()
+    }
+
     /// Clear implementation check cache
     ///
     /// This should be called when new implementations are registered
@@ -2388,10 +2428,7 @@ impl ProtocolChecker {
         self.resolution_revision = allocate_checker_id();
         self.impl_check_cache.clear();
         self.method_resolution_cache.clear();
-        // Also clear thread-local optimistic cache
-        IMPL_OPTIMISTIC_CACHE.with(|c| {
-            c.borrow_mut().clear();
-        });
+        self.optimistic_cache.clear();
     }
 
     // =========================================================================
@@ -7022,7 +7059,7 @@ impl ProtocolChecker {
     ///
     /// This allows code like `iter([1, 2, 3]).map(...)` to work even when
     /// the full type resolution chain isn't available.
-    fn implements_optimistic(&self, ty: &Type, protocol: &Path) -> bool {
+    pub fn implements_optimistic(&self, ty: &Type, protocol: &Path) -> bool {
         // Use recursion guard to prevent stack overflow
         let depth = IMPL_CHECK_DEPTH.with(|d| {
             let current = *d.borrow();
@@ -7056,17 +7093,7 @@ impl ProtocolChecker {
             ty.clone(),
             ProtocolBound::simple(protocol.clone()),
         );
-        let cached = IMPL_OPTIMISTIC_CACHE.with(|cache| {
-            cache.borrow().get(&cache_key).and_then(|entries| {
-                entries
-                    .iter()
-                    .find(|(receiver, queried_protocol, _)| {
-                        receiver == ty && queried_protocol == protocol
-                    })
-                    .map(|(_, _, result)| *result)
-            })
-        });
-        if let Some(result) = cached {
+        if let Some(result) = self.optimistic_cache.get(&cache_key, ty, protocol) {
             return result;
         }
 
@@ -7077,13 +7104,8 @@ impl ProtocolChecker {
         // Exact and generic evidence use the same conditional selection as
         // ordinary resolution. Only the unresolved fallback below is optimistic.
         if self.find_impl_with_substitution(ty, protocol).is_some() {
-            IMPL_OPTIMISTIC_CACHE.with(|cache| {
-                cache.borrow_mut().entry(cache_key).or_default().push((
-                    ty.clone(),
-                    protocol.clone(),
-                    true,
-                ));
-            });
+            self.optimistic_cache
+                .insert(cache_key, ty.clone(), protocol.clone(), true);
             return true;
         }
 
@@ -7185,13 +7207,8 @@ impl ProtocolChecker {
 
         // For fully resolved types with no matching impl, don't be optimistic
         // Cache the negative result
-        IMPL_OPTIMISTIC_CACHE.with(|c| {
-            c.borrow_mut().entry(cache_key).or_default().push((
-                ty.clone(),
-                protocol.clone(),
-                false,
-            ));
-        });
+        self.optimistic_cache
+            .insert(cache_key, ty.clone(), protocol.clone(), false);
         false
     }
 

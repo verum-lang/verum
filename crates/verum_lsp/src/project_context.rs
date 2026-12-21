@@ -171,6 +171,8 @@ struct ImportEdge {
     names: Vec<Text>,
 }
 
+const DEFAULT_MAX_PROJECT_SOURCES: usize = 4096;
+
 #[derive(Default)]
 pub struct ProjectContext {
     control: Option<crate::AnalysisControl>,
@@ -183,7 +185,13 @@ pub struct ProjectContext {
     sources: Map<PathBuf, Source>,
     disk_cache: Map<PathBuf, CachedDiskFile>,
     disk_read_count: u64,
+    refresh_count: u64,
     interface_reuse_count: u64,
+    source_limit: usize,
+    /// Sticky failure marker for structural workspace limits (e.g. >4096 `.vr`
+    /// files in an unmanifested monorepo root). Prevents fail-and-wipe disk
+    /// thrashing on every subsequent hover/completion/watched-file event (T0752).
+    failed_layout: Option<(Option<DiskFileStamp>, Text)>,
     pub identities: List<SourceIdentity>,
     registry: Option<std::sync::Arc<ModuleRegistry>>,
     cfg: verum_ast::cfg::CfgEvaluator,
@@ -202,14 +210,32 @@ impl ProjectContext {
     pub fn disk_read_count(&self) -> u64 {
         self.disk_read_count
     }
+    pub fn refresh_count(&self) -> u64 {
+        self.refresh_count
+    }
     pub fn interface_reuse_count(&self) -> u64 {
         self.interface_reuse_count
+    }
+    pub fn set_source_limit(&mut self, limit: usize) {
+        self.source_limit = limit;
+        self.failed_layout = None;
+    }
+    fn effective_source_limit(&self) -> usize {
+        if self.source_limit == 0 {
+            DEFAULT_MAX_PROJECT_SOURCES
+        } else {
+            self.source_limit
+        }
+    }
+    pub fn clear_failed_layout(&mut self) {
+        self.failed_layout = None;
     }
     pub fn invalidate_disk_path(&mut self, path: &Path) {
         self.disk_cache.remove(&path.to_path_buf());
     }
     pub fn invalidate_disk_cache(&mut self) {
         self.disk_cache.clear();
+        self.failed_layout = None;
     }
     pub fn set_analysis_control(&mut self, control: Option<crate::AnalysisControl>) {
         self.control = control;
@@ -227,7 +253,9 @@ impl ProjectContext {
         self.topology = None;
         self.registry = None;
         self.analyses.clear();
+        self.sources.clear();
         self.disk_cache.clear();
+        self.failed_layout = None;
         if let Some(roots) = options
             .and_then(|o| o.get("libraryRoots"))
             .and_then(|v| v.as_object())
@@ -245,6 +273,7 @@ impl ProjectContext {
         self.topology = None;
         self.registry = None;
         self.analyses.clear();
+        self.sources.clear();
         self.disk_cache.clear();
         self.identities.clear();
         self.issues = List::from_iter([Text::from(reason)]);
@@ -346,6 +375,19 @@ impl ProjectContext {
         let Some(root) = self.root.clone() else {
             return Ok(false);
         };
+        let root_stamp = std::fs::metadata(&root)
+            .ok()
+            .and_then(|meta| DiskFileStamp::from_metadata(&meta));
+        if let Some((ref saved_stamp, _)) = self.failed_layout {
+            if *saved_stamp == root_stamp {
+                // Workspace already hit a structural limit at this directory
+                // stamp; avoid repeating a full 4,096-file walk on every query.
+                return Ok(false);
+            }
+            self.failed_layout = None;
+        }
+        self.refresh_count += 1;
+        let max_sources = self.effective_source_limit();
         let mut roots: List<(Text, PathBuf)> = List::new();
         let mut cog = Text::new();
         let mut configuration = Text::new();
@@ -458,10 +500,10 @@ impl ProjectContext {
         let mut owners = Map::new();
         let mut bytes = 0;
         for (prefix, directory) in &roots {
-            capture(
-                directory,
+            if let Err(err) = capture(
                 directory,
                 prefix,
+                max_sources,
                 &open_paths,
                 &mut self.disk_cache,
                 &mut self.disk_read_count,
@@ -470,7 +512,13 @@ impl ProjectContext {
                 &mut owners,
                 &mut bytes,
                 &control,
-            )?;
+            ) {
+                let msg = err.to_string();
+                if is_structural_limit_error(&msg) {
+                    self.failed_layout = Some((root_stamp, msg.into()));
+                }
+                return Err(err);
+            }
         }
         self.disk_cache.retain(|path, _| seen_disk_paths.contains(path));
         // Project compilation and editor analysis share the same source identity.
@@ -503,13 +551,21 @@ impl ProjectContext {
                 .unwrap_or_else(|| Sha256::digest(text.as_bytes()).into());
             captured.insert(path.clone(), (Text::from(text.as_str()), sha256));
         }
-        ensure!(captured.len() <= 4096, "Project source limit exceeded");
+        if captured.len() > max_sources {
+            let msg = "Project source limit exceeded";
+            self.failed_layout = Some((root_stamp, Text::from(msg)));
+            anyhow::bail!("{msg}");
+        }
         let mut total = 0usize;
         for (text, _) in captured.values() {
             ensure!(text.len() <= 512 * 1024, "Source exceeds analysis limit");
             total += text.len();
         }
-        ensure!(total <= 64 * 1024 * 1024, "Project byte limit exceeded");
+        if total > 64 * 1024 * 1024 {
+            let msg = "Project byte limit exceeded";
+            self.failed_layout = Some((root_stamp, Text::from(msg)));
+            anyhow::bail!("{msg}");
+        }
         let mut paths: List<_> = captured.keys().cloned().collect();
         paths.sort();
         let mut hash = Sha256::new();
@@ -1195,11 +1251,17 @@ fn module_path(root: &Path, path: &Path, prefix: &str) -> Result<ModulePath> {
     all.extend(parts);
     Ok(ModulePath::new(all))
 }
+fn is_structural_limit_error(msg: &str) -> bool {
+    msg.contains("Project source limit exceeded")
+        || msg.contains("Project byte limit exceeded")
+        || msg.contains("Project directory depth exceeded")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture(
     root: &Path,
-    directory: &Path,
     prefix: &str,
+    max_sources: usize,
     open_paths: &Set<PathBuf>,
     disk_cache: &mut Map<PathBuf, CachedDiskFile>,
     disk_read_count: &mut u64,
@@ -1209,76 +1271,66 @@ fn capture(
     bytes: &mut usize,
     control: &crate::AnalysisControl,
 ) -> Result<()> {
-    ensure!(
-        directory.strip_prefix(root)?.components().count() <= 64,
-        "Project directory depth exceeded"
-    );
-    for entry in std::fs::read_dir(directory)? {
-        control.check()?;
-        let entry = entry?;
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with('.')
-            || matches!(name.as_ref(), "target" | "node_modules" | "build" | "dist")
-        {
-            continue;
-        }
-        if kind.is_dir() {
-            capture(
-                root,
-                &path,
-                prefix,
-                open_paths,
-                disk_cache,
-                disk_read_count,
-                seen_disk_paths,
-                sources,
-                owners,
-                bytes,
-                control,
-            )?;
-        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "vr") {
-            ensure!(sources.len() < 4096, "Project source limit exceeded");
-            owners.insert(path.clone(), module_path(root, &path, prefix)?);
-            if open_paths.contains(&path) {
-                // Effective contents come from the open editor buffer; avoid disk I/O.
+    // Explicit bounded worklist (no unbounded recursion on deep directory trees).
+    let mut worklist: List<(PathBuf, usize)> = List::new();
+    worklist.push((root.to_path_buf(), 0));
+    while let Some((directory, depth)) = worklist.pop() {
+        ensure!(depth <= 64, "Project directory depth exceeded");
+        for entry in std::fs::read_dir(&directory)? {
+            control.check()?;
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                || matches!(name.as_ref(), "target" | "node_modules" | "build" | "dist")
+            {
                 continue;
             }
-            seen_disk_paths.insert(path.clone());
-            let meta = entry.metadata()?;
-            let size = meta.len();
-            ensure!(
-                size <= 512 * 1024,
-                "Source exceeds analysis limit: {}",
-                path.display()
-            );
-            let stamp = DiskFileStamp::from_metadata(&meta);
-            let (text, sha256) = if let Some(ref stamp) = stamp
-                && let Some(cached) = disk_cache.get(&path)
-                && cached.stamp == *stamp
-            {
-                (cached.text.clone(), cached.sha256)
-            } else {
-                let text: Text = std::fs::read_to_string(&path)?.into();
-                let sha256: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-                *disk_read_count += 1;
-                if let Some(stamp) = stamp {
-                    disk_cache.insert(
-                        path.clone(),
-                        CachedDiskFile {
-                            stamp,
-                            text: text.clone(),
-                            sha256,
-                        },
-                    );
+            if kind.is_dir() {
+                worklist.push((path, depth + 1));
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "vr") {
+                ensure!(sources.len() < max_sources, "Project source limit exceeded");
+                owners.insert(path.clone(), module_path(root, &path, prefix)?);
+                if open_paths.contains(&path) {
+                    // Effective contents come from the open editor buffer; avoid disk I/O.
+                    continue;
                 }
-                (text, sha256)
-            };
-            *bytes += text.len();
-            ensure!(*bytes <= 64 * 1024 * 1024, "Project byte limit exceeded");
-            sources.insert(path, (text, sha256));
+                seen_disk_paths.insert(path.clone());
+                let meta = entry.metadata()?;
+                let size = meta.len();
+                ensure!(
+                    size <= 512 * 1024,
+                    "Source exceeds analysis limit: {}",
+                    path.display()
+                );
+                let stamp = DiskFileStamp::from_metadata(&meta);
+                let (text, sha256) = if let Some(ref stamp) = stamp
+                    && let Some(cached) = disk_cache.get(&path)
+                    && cached.stamp == *stamp
+                {
+                    (cached.text.clone(), cached.sha256)
+                } else {
+                    let text: Text = std::fs::read_to_string(&path)?.into();
+                    let sha256: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+                    *disk_read_count += 1;
+                    if let Some(stamp) = stamp {
+                        disk_cache.insert(
+                            path.clone(),
+                            CachedDiskFile {
+                                stamp,
+                                text: text.clone(),
+                                sha256,
+                            },
+                        );
+                    }
+                    (text, sha256)
+                };
+                *bytes += text.len();
+                ensure!(*bytes <= 64 * 1024 * 1024, "Project byte limit exceeded");
+                sources.insert(path, (text, sha256));
+            }
         }
     }
     Ok(())

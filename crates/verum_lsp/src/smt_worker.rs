@@ -248,10 +248,13 @@ impl SmtWorkerHandle {
     }
 }
 
-/// Worker-thread entry point. Owns the verifier for its entire lifetime
-/// and services requests until the channel closes or `Shutdown` arrives.
+/// Worker-thread entry point. Owns the verifier for its lifetime and recycles
+/// it periodically so solver arenas stay memory-bounded over multi-hour LSP
+/// sessions (T0752).
 fn worker_loop(rx: mpsc::Receiver<SmtRequest>) {
-    let verifier = RefinementVerifier::new();
+    const MAX_QUERIES_PER_VERIFIER: u64 = 512;
+    let mut verifier = RefinementVerifier::new();
+    let mut queries_since_reset: u64 = 0;
 
     for request in rx {
         match request {
@@ -262,8 +265,13 @@ fn worker_loop(rx: mpsc::Receiver<SmtRequest>) {
                 mode,
                 reply,
             } => {
+                if queries_since_reset >= MAX_QUERIES_PER_VERIFIER {
+                    verifier = RefinementVerifier::new();
+                    queries_since_reset = 0;
+                }
+                queries_since_reset += 1;
                 let ce_ref = context_expr.as_ref();
-                // Catch panics from the Z3 binding so a single broken
+                // Catch panics from the verifier backend so a single broken
                 // query can't take the whole worker down. A panic bubbles
                 // up to the caller as `Unknown`.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -272,7 +280,9 @@ fn worker_loop(rx: mpsc::Receiver<SmtRequest>) {
 
                 let result = match outcome {
                     Err(_panic) => {
-                        tracing::error!("SMT verifier panicked — returning Unknown");
+                        tracing::error!("SMT verifier panicked — resetting verifier and returning Unknown");
+                        verifier = RefinementVerifier::new();
+                        queries_since_reset = 0;
                         SmtCheckResult::Unknown
                     }
                     Ok(Ok(_proof)) => SmtCheckResult::Valid,

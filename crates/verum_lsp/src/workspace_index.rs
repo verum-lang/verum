@@ -376,34 +376,47 @@ impl WorkspaceIndex {
         }
     }
 
-    /// Recursively find all .vr files in a directory
+    /// Iteratively find `.vr` files in a directory using an explicit bounded
+    /// worklist (max depth 64, max files 4096) so large monorepos cannot cause
+    /// stack amplification or unbounded indexing latency (T0752).
     fn find_vr_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        Self::find_vr_files_recursive(dir, &mut files)?;
-        Ok(files)
-    }
+        const MAX_DEPTH: usize = 64;
+        const MAX_FILES: usize = 4096;
 
-    fn find_vr_files_recursive(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let mut files = Vec::new();
         if !dir.is_dir() {
-            return Ok(());
+            return Ok(files);
         }
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_symlink() {
+        let mut worklist: verum_common::List<(PathBuf, usize)> = verum_common::List::new();
+        worklist.push((dir.to_path_buf(), 0));
+
+        while let Some((current, depth)) = worklist.pop() {
+            if depth > MAX_DEPTH || files.len() >= MAX_FILES {
                 continue;
             }
-            let path = entry.path();
-            if path.is_dir() {
-                // Skip hidden directories and common non-source directories
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !name.starts_with('.') && name != "target" && name != "node_modules" {
-                    Self::find_vr_files_recursive(&path, files)?;
+            for entry in std::fs::read_dir(&current)? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() {
+                    continue;
                 }
-            } else if path.extension().and_then(|e| e.to_str()) == Some("vr") {
-                files.push(path);
+                let path = entry.path();
+                if file_type.is_dir() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !name.starts_with('.')
+                        && !matches!(name, "target" | "node_modules" | "build" | "dist")
+                    {
+                        worklist.push((path, depth + 1));
+                    }
+                } else if path.extension().and_then(|e| e.to_str()) == Some("vr") {
+                    files.push(path);
+                    if files.len() >= MAX_FILES {
+                        break;
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(files)
     }
 }
 
