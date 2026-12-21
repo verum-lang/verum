@@ -11,8 +11,9 @@
 
 use tower_lsp::lsp_types::*;
 use verum_ast::FileId;
-use verum_parser::syntax_bridge::LosslessParser;
-use verum_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+use verum_common::{List, Maybe};
+use verum_parser::syntax_bridge::EventBasedParser;
+use verum_syntax::{GreenChild, GreenNode, SyntaxKind};
 
 // ==================== Token Type Enum ====================
 
@@ -140,124 +141,82 @@ impl SemanticTokenProvider {
 
     /// Compute semantic tokens for source code.
     pub fn compute(&self, source: &str, file_id: FileId) -> SemanticTokensResult {
-        let parser = LosslessParser::new();
-        let result = parser.parse(source, file_id);
-        let root = result.syntax();
-
-        let mut tokens = Vec::new();
-        let line_index = LineIndex::new(source);
-
-        self.collect_tokens_contextual(&root, &line_index, &mut tokens, None);
-
-        // Sort by position
-        tokens.sort_by_key(|a| a.start);
-
-        // Convert to relative positions
-        let relative_tokens = self.to_relative_tokens(&tokens, &line_index, None);
-
-        SemanticTokensResult::Tokens(SemanticTokens {
-            result_id: None,
-            data: relative_tokens,
-        })
+        self.compute_tokens(source, file_id, None)
     }
 
-    /// Compute semantic tokens for a specific range.
+    /// Compute intersecting tokens, encoded relative to the document start.
     pub fn compute_range(
         &self,
         source: &str,
         file_id: FileId,
         range: Range,
     ) -> SemanticTokensResult {
-        let parser = LosslessParser::new();
-        let result = parser.parse(source, file_id);
-        let root = result.syntax();
+        self.compute_tokens(source, file_id, Some(range))
+    }
 
-        let mut tokens = Vec::new();
-        let line_index = LineIndex::new(source);
-
-        // Collect all tokens
-        self.collect_tokens_contextual(&root, &line_index, &mut tokens, None);
-
-        // Sort by position
-        tokens.sort_by_key(|a| a.start);
-
-        // Convert to relative positions, filtering per-line segments to the requested range
-        let relative_tokens = self.to_relative_tokens(&tokens, &line_index, Some(range));
-
+    fn compute_tokens(
+        &self,
+        source: &str,
+        file_id: FileId,
+        range: Maybe<Range>,
+    ) -> SemanticTokensResult {
+        let mut stream = TokenStream::new(range);
+        if !range.is_some_and(|r| r.start >= r.end) {
+            // LosslessParser builds this same green tree, then lowers it to an
+            // AST. Highlighting only needs the tree, including incomplete edits.
+            let parsed = EventBasedParser::new().parse(source, file_id);
+            self.collect_tokens(&parsed.green, source, &mut stream);
+        }
         SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
-            data: relative_tokens,
+            data: stream.data.into(),
         })
     }
 
-    /// Collect semantic tokens with context awareness.
-    #[allow(clippy::only_used_in_recursion)]
-    fn collect_tokens_contextual(
-        &self,
-        node: &SyntaxNode,
-        line_index: &LineIndex<'_>,
-        tokens: &mut Vec<RawSemanticToken>,
-        context: Option<NodeContext>,
-    ) {
-        let node_kind = node.kind();
-
-        // Determine context for children based on current node kind
-        let child_context = match node_kind {
-            SyntaxKind::FN_DEF => Some(NodeContext::FunctionDef),
-            SyntaxKind::TYPE_DEF => Some(NodeContext::TypeDef),
-            SyntaxKind::PROTOCOL_DEF => Some(NodeContext::ProtocolDef),
-            SyntaxKind::IMPL_BLOCK => Some(NodeContext::ImplBlock),
-            SyntaxKind::PARAM_LIST => Some(NodeContext::ParamList),
-            SyntaxKind::PARAM => Some(NodeContext::Parameter),
-            SyntaxKind::GENERIC_PARAMS => Some(NodeContext::GenericParams),
-            SyntaxKind::TYPE_PARAM => Some(NodeContext::TypeParam),
-            SyntaxKind::LET_STMT => Some(NodeContext::LetBinding),
-            SyntaxKind::CALL_EXPR => Some(NodeContext::CallExpr),
-            SyntaxKind::METHOD_CALL_EXPR => Some(NodeContext::MethodCallExpr),
-            SyntaxKind::FIELD_EXPR => Some(NodeContext::FieldAccess),
-            SyntaxKind::PATH_TYPE => Some(NodeContext::TypePath),
-            SyntaxKind::REFERENCE_TYPE => Some(NodeContext::ReferenceType),
-            SyntaxKind::GENERIC_TYPE => Some(NodeContext::TypePath),
-            SyntaxKind::ATTRIBUTE => Some(NodeContext::Attribute),
-            SyntaxKind::CONST_DEF => Some(NodeContext::ConstDef),
-            SyntaxKind::STATIC_DEF => Some(NodeContext::StaticDef),
-            SyntaxKind::MODULE_DEF => Some(NodeContext::ModuleDef),
-            SyntaxKind::META_DEF => Some(NodeContext::MacroDef),
-            SyntaxKind::FIELD_DEF => Some(NodeContext::FieldDef),
-            SyntaxKind::VARIANT_DEF => Some(NodeContext::VariantDef),
-            SyntaxKind::ASYNC_EXPR => Some(NodeContext::AsyncExpr),
-            SyntaxKind::MATCH_ARM => Some(NodeContext::MatchArm),
-            SyntaxKind::FOR_EXPR => Some(NodeContext::ForLoop),
-            // Proof constructs
-            SyntaxKind::THEOREM_DEF => Some(NodeContext::TheoremDef),
-            SyntaxKind::LEMMA_DEF => Some(NodeContext::LemmaDef),
-            SyntaxKind::AXIOM_DEF => Some(NodeContext::AxiomDef),
-            SyntaxKind::COROLLARY_DEF => Some(NodeContext::CorollaryDef),
-            SyntaxKind::PROOF_BLOCK => Some(NodeContext::ProofBlock),
-            SyntaxKind::CALC_BLOCK => Some(NodeContext::CalcChain),
-            // Context system
-            SyntaxKind::CONTEXT_DEF => Some(NodeContext::ContextDef),
-            _ => context,
-        };
-
-        // Process this node's direct children
-        for child in node.children() {
+    /// Green children are already in source order. Keep one frame per open
+    /// node, with no recursive red-tree walk, per-token allocation or sort.
+    fn collect_tokens(&self, root: &GreenNode, source: &str, stream: &mut TokenStream) {
+        let mut stack = List::new();
+        stack.push(Frame::new(root, None));
+        let mut index = LineIndex::new(source);
+        let mut offset = 0;
+        while let Some(frame) = stack.last_mut() {
+            let Some(child) = frame.children.next() else {
+                stack.pop();
+                continue;
+            };
             match child {
-                SyntaxElement::Token(token) => {
-                    if let Some(semantic_token) =
-                        self.classify_token_with_context(&token, node_kind, child_context)
-                    {
-                        let range = token.text_range();
-                        tokens.push(RawSemanticToken {
-                            start: range.start(),
-                            len: range.len(),
-                            token_type: semantic_token.0 as u32,
-                            modifiers: semantic_token.1,
-                        });
-                    }
+                GreenChild::Node(node) => {
+                    let child_frame = Frame::new(node, frame.context);
+                    stack.push(child_frame);
                 }
-                SyntaxElement::Node(child_node) => {
-                    self.collect_tokens_contextual(&child_node, line_index, tokens, child_context);
+                GreenChild::Token(token) => {
+                    let role =
+                        self.classify_token_with_context(token.kind(), frame.kind, frame.context);
+                    let Some((role, modifiers)) = role else {
+                        offset += token.width();
+                        continue;
+                    };
+                    // Split block comments and raw strings at every protocol
+                    // line boundary. CRLF is one logical break with no token
+                    // for either terminator or any empty intervening line.
+                    for part in token.text().split_inclusive(['\r', '\n']) {
+                        let body = part.trim_end_matches(['\r', '\n']);
+                        if !body.is_empty() {
+                            let start = index.position_at(offset);
+                            if stream.range.is_some_and(|r| start >= r.end) {
+                                return;
+                            }
+                            let end = index.position_at(offset + body.len() as u32);
+                            stream.emit(
+                                start,
+                                end.character - start.character,
+                                role as u32,
+                                modifiers,
+                            );
+                        }
+                        offset += part.len() as u32;
+                    }
                 }
             }
         }
@@ -266,13 +225,10 @@ impl SemanticTokenProvider {
     /// Classify a syntax token with context information.
     fn classify_token_with_context(
         &self,
-        token: &SyntaxToken,
+        kind: SyntaxKind,
         parent_kind: SyntaxKind,
         context: Option<NodeContext>,
     ) -> Option<(SemanticTokenType, u32)> {
-        let kind = token.kind();
-        let _ = parent_kind; // Used in identifier classification below
-
         // Handle comments (always the same)
         match kind {
             SyntaxKind::LINE_COMMENT | SyntaxKind::BLOCK_COMMENT => {
@@ -405,6 +361,7 @@ impl SemanticTokenProvider {
                 return Some((SemanticTokenType::Number, 0));
             }
             SyntaxKind::STRING_LITERAL
+            | SyntaxKind::BYTE_STRING_LITERAL
             | SyntaxKind::CHAR_LITERAL
             | SyntaxKind::INTERPOLATED_STRING
             | SyntaxKind::TAGGED_LITERAL => return Some((SemanticTokenType::String, 0)),
@@ -416,16 +373,28 @@ impl SemanticTokenProvider {
 
         // Operators
         if kind.is_punct() {
-            // Attribute @ gets special treatment
-            if kind == SyntaxKind::AT {
-                return Some((SemanticTokenType::Decorator, 0));
-            }
-            return Some((SemanticTokenType::Operator, 0));
+            return match kind {
+                SyntaxKind::AT => Some((SemanticTokenType::Decorator, 0)),
+                // Structural delimiters should retain the editor's bracket
+                // pairing, nesting and separator styles.
+                SyntaxKind::L_PAREN
+                | SyntaxKind::R_PAREN
+                | SyntaxKind::L_BRACKET
+                | SyntaxKind::R_BRACKET
+                | SyntaxKind::L_BRACE
+                | SyntaxKind::R_BRACE
+                | SyntaxKind::SEMICOLON
+                | SyntaxKind::COMMA
+                | SyntaxKind::COLON
+                | SyntaxKind::COLON_COLON
+                | SyntaxKind::DOT => None,
+                _ => Some((SemanticTokenType::Operator, 0)),
+            };
         }
 
         // Identifier classification based on context
         if kind == SyntaxKind::IDENT {
-            return self.classify_identifier(token, parent_kind, context);
+            return self.classify_identifier(parent_kind, context);
         }
 
         None
@@ -434,7 +403,6 @@ impl SemanticTokenProvider {
     /// Classify an identifier based on context.
     fn classify_identifier(
         &self,
-        _token: &SyntaxToken,
         parent_kind: SyntaxKind,
         context: Option<NodeContext>,
     ) -> Option<(SemanticTokenType, u32)> {
@@ -498,17 +466,17 @@ impl SemanticTokenProvider {
 
             Some(NodeContext::CallExpr) => {
                 // First identifier in call expression is the function name
-                if parent_kind == SyntaxKind::CALL_EXPR || parent_kind == SyntaxKind::PATH_EXPR {
+                if parent_kind == SyntaxKind::CALL_EXPR {
                     return Some((SemanticTokenType::Function, 0));
                 }
             }
 
-            Some(NodeContext::MethodCallExpr) => {
+            Some(NodeContext::MethodCallExpr) if parent_kind == SyntaxKind::METHOD_CALL_EXPR => {
                 // The identifier after the dot
                 return Some((SemanticTokenType::Method, 0));
             }
 
-            Some(NodeContext::FieldAccess) => {
+            Some(NodeContext::FieldAccess) if parent_kind == SyntaxKind::FIELD_EXPR => {
                 return Some((SemanticTokenType::Property, 0));
             }
 
@@ -588,51 +556,6 @@ impl SemanticTokenProvider {
         // Default to variable
         Some((SemanticTokenType::Variable, 0))
     }
-
-    /// Convert absolute byte-offset tokens to LSP UTF-16 delta-encoded tokens.
-    fn to_relative_tokens(
-        &self,
-        tokens: &[RawSemanticToken],
-        line_index: &LineIndex<'_>,
-        range_filter: Option<Range>,
-    ) -> Vec<SemanticToken> {
-        let mut result = Vec::new();
-        let mut prev_line = 0u32;
-        let mut prev_char = 0u32;
-
-        for token in tokens {
-            for (pos, utf16_len) in line_index.split_token_segments(token.start, token.len) {
-                if let Some(range) = range_filter {
-                    if pos.line < range.start.line || pos.line > range.end.line {
-                        continue;
-                    }
-                }
-
-                let line = pos.line;
-                let character = pos.character;
-
-                let delta_line = line.saturating_sub(prev_line);
-                let delta_start = if delta_line == 0 {
-                    character.saturating_sub(prev_char)
-                } else {
-                    character
-                };
-
-                result.push(SemanticToken {
-                    delta_line,
-                    delta_start,
-                    length: utf16_len,
-                    token_type: token.token_type,
-                    token_modifiers_bitset: token.modifiers,
-                });
-
-                prev_line = line;
-                prev_char = character;
-            }
-        }
-
-        result
-    }
 }
 
 impl Default for SemanticTokenProvider {
@@ -686,153 +609,159 @@ enum NodeContext {
 
 // ==================== Internal Types ====================
 
-/// Raw semantic token with absolute positions.
-struct RawSemanticToken {
-    start: u32,
-    len: u32,
-    token_type: u32,
-    modifiers: u32,
+/// An iterator borrows the immutable tree. Stack space is bounded by tree depth.
+struct Frame<'a> {
+    children: std::slice::Iter<'a, GreenChild>,
+    kind: SyntaxKind,
+    context: Maybe<NodeContext>,
 }
 
-/// Line index for LSP UTF-16 position and token length calculations.
+impl<'a> Frame<'a> {
+    fn new(node: &'a GreenNode, inherited: Maybe<NodeContext>) -> Self {
+        let context = match node.kind() {
+            SyntaxKind::FN_DEF => Some(NodeContext::FunctionDef),
+            SyntaxKind::TYPE_DEF => Some(NodeContext::TypeDef),
+            SyntaxKind::PROTOCOL_DEF => Some(NodeContext::ProtocolDef),
+            SyntaxKind::IMPL_BLOCK => Some(NodeContext::ImplBlock),
+            SyntaxKind::PARAM_LIST => Some(NodeContext::ParamList),
+            SyntaxKind::PARAM => Some(NodeContext::Parameter),
+            SyntaxKind::GENERIC_PARAMS => Some(NodeContext::GenericParams),
+            SyntaxKind::TYPE_PARAM => Some(NodeContext::TypeParam),
+            SyntaxKind::LET_STMT => Some(NodeContext::LetBinding),
+            SyntaxKind::CALL_EXPR => Some(NodeContext::CallExpr),
+            SyntaxKind::METHOD_CALL_EXPR => Some(NodeContext::MethodCallExpr),
+            SyntaxKind::FIELD_EXPR => Some(NodeContext::FieldAccess),
+            SyntaxKind::PATH_TYPE => Some(NodeContext::TypePath),
+            SyntaxKind::REFERENCE_TYPE => Some(NodeContext::ReferenceType),
+            SyntaxKind::GENERIC_TYPE => Some(NodeContext::TypePath),
+            SyntaxKind::ATTRIBUTE => Some(NodeContext::Attribute),
+            SyntaxKind::CONST_DEF => Some(NodeContext::ConstDef),
+            SyntaxKind::STATIC_DEF => Some(NodeContext::StaticDef),
+            SyntaxKind::MODULE_DEF => Some(NodeContext::ModuleDef),
+            SyntaxKind::META_DEF => Some(NodeContext::MacroDef),
+            SyntaxKind::FIELD_DEF => Some(NodeContext::FieldDef),
+            SyntaxKind::VARIANT_DEF => Some(NodeContext::VariantDef),
+            SyntaxKind::ASYNC_EXPR => Some(NodeContext::AsyncExpr),
+            SyntaxKind::MATCH_ARM => Some(NodeContext::MatchArm),
+            SyntaxKind::FOR_EXPR => Some(NodeContext::ForLoop),
+            // Proof constructs
+            SyntaxKind::THEOREM_DEF => Some(NodeContext::TheoremDef),
+            SyntaxKind::LEMMA_DEF => Some(NodeContext::LemmaDef),
+            SyntaxKind::AXIOM_DEF => Some(NodeContext::AxiomDef),
+            SyntaxKind::COROLLARY_DEF => Some(NodeContext::CorollaryDef),
+            SyntaxKind::PROOF_BLOCK => Some(NodeContext::ProofBlock),
+            SyntaxKind::CALC_BLOCK => Some(NodeContext::CalcChain),
+            // Context system
+            SyntaxKind::CONTEXT_DEF => Some(NodeContext::ContextDef),
+            // An argument is its own expression, not the callee.
+            SyntaxKind::ARG_LIST => None,
+            _ => inherited,
+        };
+
+        Self {
+            children: node.children().iter(),
+            kind: node.kind(),
+            context,
+        }
+    }
+}
+
+/// Emit non-overlapping tokens in source order. A range includes whole
+/// tokens that intersect its half-open interval, even if it starts in one.
+struct TokenStream {
+    previous: Position,
+    range: Maybe<Range>,
+    data: List<SemanticToken>,
+}
+
+impl TokenStream {
+    fn new(range: Maybe<Range>) -> Self {
+        Self {
+            previous: Position::default(),
+            range,
+            data: List::new(),
+        }
+    }
+
+    fn emit(&mut self, start: Position, length: u32, token_type: u32, token_modifiers_bitset: u32) {
+        if let Some(range) = self.range {
+            let end = Position::new(start.line, start.character + length);
+            if start >= range.end || end <= range.start || range.start >= range.end {
+                return;
+            }
+        }
+        let delta_line = start.line - self.previous.line;
+        let delta_start = if delta_line == 0 {
+            start.character - self.previous.character
+        } else {
+            start.character
+        };
+        self.data.push(SemanticToken {
+            delta_line,
+            delta_start,
+            length,
+            token_type,
+            token_modifiers_bitset,
+        });
+        self.previous = start;
+    }
+}
+
+/// Source-order UTF-16 cursor. Recounting the whole line at every token
+/// made tokenization on long generated lines quadratic.
 struct LineIndex<'a> {
     text: &'a str,
-    line_starts: Vec<u32>,
+    offset: usize,
+    position: Position,
 }
 
 impl<'a> LineIndex<'a> {
     fn new(text: &'a str) -> Self {
-        let mut line_starts = vec![0];
-        for (i, c) in text.char_indices() {
-            if c == '\n' {
-                line_starts.push((i + 1) as u32);
-            }
-        }
-        Self { text, line_starts }
-    }
-
-    fn clamp_boundary(&self, offset: u32) -> usize {
-        let mut end = (offset as usize).min(self.text.len());
-        while end > 0 && !self.text.is_char_boundary(end) {
-            end -= 1;
-        }
-        end
-    }
-
-    fn position_at(&self, offset: u32) -> Position {
-        let offset_usize = self.clamp_boundary(offset);
-        let line = self
-            .line_starts
-            .binary_search(&(offset_usize as u32))
-            .unwrap_or_else(|i| i.saturating_sub(1));
-        let line_start = self.line_starts[line] as usize;
-        let character: u32 = self.text[line_start..offset_usize]
-            .chars()
-            .filter(|&c| c != '\r' && c != '\n')
-            .map(|c| c.len_utf16() as u32)
-            .sum();
-        Position {
-            line: line as u32,
-            character,
+        Self {
+            text,
+            offset: 0,
+            position: Position::default(),
         }
     }
 
-    /// Split a UTF-8 byte span into single-line `(LSP UTF-16 Position, UTF-16 length)` segments.
-    fn split_token_segments(&self, start: u32, byte_len: u32) -> Vec<(Position, u32)> {
-        let s = self.clamp_boundary(start);
-        let e = self.clamp_boundary(start.saturating_add(byte_len));
-        if s >= e {
-            return Vec::new();
-        }
-        let slice = &self.text[s..e];
-        if !slice.contains('\n') {
-            let len: u32 = slice
-                .chars()
-                .filter(|&c| c != '\r')
-                .map(|c| c.len_utf16() as u32)
-                .sum();
-            if len == 0 {
-                return Vec::new();
-            }
-            return vec![(self.position_at(s as u32), len)];
-        }
-
-        let mut segments = Vec::new();
-        let mut seg_start = s;
-        for (rel_idx, ch) in slice.char_indices() {
-            if ch == '\n' {
-                let seg_end = s + rel_idx;
-                let seg_len: u32 = self.text[seg_start..seg_end]
-                    .chars()
-                    .filter(|&c| c != '\r')
-                    .map(|c| c.len_utf16() as u32)
-                    .sum();
-                if seg_len > 0 {
-                    segments.push((self.position_at(seg_start as u32), seg_len));
+    fn position_at(&mut self, offset: u32) -> Position {
+        let end = offset as usize;
+        for (i, c) in self.text[self.offset..end].char_indices() {
+            match c {
+                '\r' if self.text.as_bytes().get(self.offset + i + 1) == Some(&b'\n') => {}
+                '\r' | '\n' => {
+                    self.position.line += 1;
+                    self.position.character = 0;
                 }
-                seg_start = seg_end + 1;
+                _ => self.position.character += c.len_utf16() as u32,
             }
         }
-        if seg_start < e {
-            let seg_len: u32 = self.text[seg_start..e]
-                .chars()
-                .filter(|&c| c != '\r')
-                .map(|c| c.len_utf16() as u32)
-                .sum();
-            if seg_len > 0 {
-                segments.push((self.position_at(seg_start as u32), seg_len));
-            }
-        }
-        segments
+        self.offset = end;
+        self.position
     }
 }
 
-// ==================== Public Range Filtering ====================
-
-/// Filter semantic tokens to only include those within the specified range.
-/// Used by backend.rs for range-based semantic token requests.
+/// Filter an existing full response, keeping its document-relative origin.
 pub fn filter_tokens_by_range(data: &[SemanticToken], range: &Range) -> Vec<SemanticToken> {
-    let mut result = Vec::new();
-    let mut current_line = 0u32;
-    let mut prev_line_in_range = 0u32;
-    let mut first_in_range = true;
-
+    let mut stream = TokenStream::new(Some(*range));
+    let mut start = Position::default();
     for token in data {
-        // Update current position based on delta encoding
-        current_line += token.delta_line;
-
-        // Check if token is within the requested range
-        let in_range = current_line >= range.start.line && current_line <= range.end.line;
-
-        if in_range {
-            if first_in_range {
-                // First token in range - use absolute position relative to range start
-                result.push(SemanticToken {
-                    delta_line: current_line - range.start.line,
-                    delta_start: token.delta_start,
-                    length: token.length,
-                    token_type: token.token_type,
-                    token_modifiers_bitset: token.token_modifiers_bitset,
-                });
-                prev_line_in_range = current_line;
-                first_in_range = false;
-            } else {
-                // Subsequent tokens - recalculate deltas relative to previous in-range token
-                let new_delta_line = current_line - prev_line_in_range;
-
-                result.push(SemanticToken {
-                    delta_line: new_delta_line,
-                    delta_start: token.delta_start,
-                    length: token.length,
-                    token_type: token.token_type,
-                    token_modifiers_bitset: token.token_modifiers_bitset,
-                });
-                prev_line_in_range = current_line;
-            }
+        if token.delta_line != 0 {
+            start.line += token.delta_line;
+            start.character = 0;
         }
+        start.character += token.delta_start;
+        if start >= range.end {
+            break;
+        }
+        stream.emit(
+            start,
+            token.length,
+            token.token_type,
+            token.token_modifiers_bitset,
+        );
     }
-
-    result
+    stream.data.into()
 }
 
 // ==================== Tests ====================
@@ -880,11 +809,8 @@ mod tests {
 
         match result {
             SemanticTokensResult::Tokens(tokens) => {
-                // Should have tokens from line 1 only
-                for token in &tokens.data {
-                    // All delta_lines should be relative to line 1
-                    assert!(token.delta_line == 0 || tokens.data[0].delta_line <= 1);
-                }
+                assert_eq!(tokens.data[0].delta_line, 1);
+                assert!(tokens.data[1..].iter().all(|token| token.delta_line == 0));
             }
             _ => panic!("Expected tokens"),
         }
@@ -893,7 +819,7 @@ mod tests {
     #[test]
     fn test_line_index() {
         let text = "line1\nline2\nline3";
-        let index = LineIndex::new(text);
+        let mut index = LineIndex::new(text);
 
         let pos = index.position_at(0);
         assert_eq!(pos.line, 0);
@@ -948,7 +874,7 @@ mod tests {
 
         let filtered = filter_tokens_by_range(&tokens, &range);
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].delta_line, 0); // Now relative to range start (line 1)
+        assert_eq!(filtered[0].delta_line, 1); // First token is relative to the document origin.
         assert_eq!(filtered[0].token_type, SemanticTokenType::Function as u32);
     }
 
@@ -1108,7 +1034,11 @@ mod tests {
 
         // On line 2: `fn main() { let λ = 1; let αβ = λ; }`
         // `fn` at 0..2, `λ` at 16..17, `1` at 20..21, `αβ` at 27..29, `λ` at 32..33.
-        let line2: Vec<_> = decoded.iter().copied().filter(|(l, _, _, _)| *l == 2).collect();
+        let line2: Vec<_> = decoded
+            .iter()
+            .copied()
+            .filter(|(l, _, _, _)| *l == 2)
+            .collect();
         let one_tok = line2
             .iter()
             .find(|(_, _, _, ty)| *ty == SemanticTokenType::Number as u32)
@@ -1123,7 +1053,7 @@ mod tests {
     #[test]
     fn test_line_index_utf16_with_unicode_and_crlf() {
         let text = "λ→😀x\r\n∀∃y";
-        let index = LineIndex::new(text);
+        let mut index = LineIndex::new(text);
 
         // `λ` (2 bytes, 1 u16), `→` (3 bytes, 1 u16), `😀` (4 bytes, 2 u16), `x` at byte 9 -> u16 col 4.
         let x_byte = text.find('x').unwrap() as u32;
