@@ -56,6 +56,159 @@ pub(crate) fn availability_warning(
     format!("cargo:warning=Stdlib availability archive={} {message}", verified.archive).into()
 }
 
+/// Publish a verified staged stdlib bundle into `precompile_dir` with the
+/// receipt renamed last so concurrent readers never observe a torn update.
+fn publish_staged_bundle(
+    staging_dir: &Path,
+    precompile_dir: &Path,
+    precompile_archive: &Path,
+    checksum_path: &Path,
+    current_hash: &str,
+) -> bool {
+    let staged = staging_dir.join("runtime.vbca");
+    let summary_published = publish_availability(&staged, precompile_archive);
+    // Publish the receipt last. Readers must reject a partial
+    // update even if interrupted between two file renames.
+    for source in [
+        staged.with_extension("core_metadata"),
+        staged.with_extension("symbol_graph"),
+        staged.clone(),
+        bake_receipt::path(&staged),
+    ] {
+        let destination = precompile_dir.join(source.file_name().unwrap());
+        fs::rename(&source, &destination)
+            .unwrap_or_else(|error| panic!("publish {}: {error}", destination.display()));
+    }
+    let _ = fs::remove_dir_all(staging_dir);
+    fs::write(
+        checksum_path.with_extension("schema"),
+        PRECOMPILE_SCHEMA_VERSION,
+    )
+    .expect("write published stdlib schema");
+    fs::write(checksum_path, current_hash).expect("write published stdlib checksum");
+    summary_published
+}
+
+/// Read-only seed directories checked before spawning a cold stdlib bake.
+/// Setting `VERUM_STDLIB_SEED_DIR=""` explicitly opts out of seeding.
+pub(crate) fn seed_candidates(project_root: &Path) -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    match env::var_os("VERUM_STDLIB_SEED_DIR") {
+        Some(val) if val.is_empty() => return candidates,
+        Some(val) => {
+            let path = std::path::PathBuf::from(val);
+            candidates.push(if path.is_relative() {
+                project_root.join(path)
+            } else {
+                path
+            });
+        }
+        None => {}
+    }
+    candidates.push(project_root.join("target").join("precompiled-stdlib"));
+    candidates
+}
+
+/// Attempt to populate `precompile_dir` from a distinct read-only seed
+/// directory whose receipt, target triple, producer hash, source digest, and
+/// payload digests all verify cryptographically both before and after copying
+/// into a private staging directory. Never locks `seed_dir` and never panics
+/// on concurrent mutation — any mismatch falls back to the next candidate or a
+/// normal bake.
+pub(crate) fn try_seed_from_dir(
+    seed_dir: &Path,
+    precompile_dir: &Path,
+    precompile_archive: &Path,
+    checksum_path: &Path,
+    current_hash: &str,
+    inputs: &bake_receipt::Inputs<'_>,
+) -> Option<bool> {
+    if !seed_dir.is_dir() {
+        return None;
+    }
+    let seed_canon = fs::canonicalize(seed_dir).ok()?;
+    let dest_canon = fs::canonicalize(precompile_dir).ok()?;
+    if seed_canon == dest_canon {
+        return None;
+    }
+    if !fs::read_to_string(seed_dir.join("runtime.vbca.checksum"))
+        .is_ok_and(|hash| hash.trim() == current_hash)
+    {
+        return None;
+    }
+    let seed_archive = seed_dir.join("runtime.vbca");
+    let required = [
+        seed_archive.with_extension("core_metadata"),
+        seed_archive.with_extension("symbol_graph"),
+        seed_archive.clone(),
+        bake_receipt::path(&seed_archive),
+    ];
+    if !required.iter().all(|path| path.is_file()) {
+        return None;
+    }
+    if inputs.verify_file(&seed_archive).is_err() {
+        return None;
+    }
+    let staging_dir = precompile_dir.join(format!(".seed-staging-{}", std::process::id()));
+    if staging_dir.exists() && fs::remove_dir_all(&staging_dir).is_err() {
+        return None;
+    }
+    if fs::create_dir(&staging_dir).is_err() {
+        return None;
+    }
+    for source in &required {
+        let Some(name) = source.file_name() else {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return None;
+        };
+        if fs::copy(source, staging_dir.join(name)).is_err() {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return None;
+        }
+    }
+    let staged = staging_dir.join("runtime.vbca");
+    let seed_availability = availability::path(&seed_archive);
+    if seed_availability.is_file() {
+        let _ = fs::copy(&seed_availability, availability::path(&staged));
+    }
+    // Re-verify the private staged copy so any concurrent mutation in `seed_dir`
+    // during `fs::copy` is rejected cryptographically before publication.
+    if inputs.verify_file(&staged).is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return None;
+    }
+    Some(publish_staged_bundle(
+        &staging_dir,
+        precompile_dir,
+        precompile_archive,
+        checksum_path,
+        current_hash,
+    ))
+}
+
+fn try_seed_precompiled_stdlib(
+    project_root: &Path,
+    precompile_dir: &Path,
+    precompile_archive: &Path,
+    checksum_path: &Path,
+    current_hash: &str,
+    inputs: &bake_receipt::Inputs<'_>,
+) -> Option<(std::path::PathBuf, bool)> {
+    for seed_dir in seed_candidates(project_root) {
+        if let Some(published) = try_seed_from_dir(
+            &seed_dir,
+            precompile_dir,
+            precompile_archive,
+            checksum_path,
+            current_hash,
+            inputs,
+        ) {
+            return Some((seed_dir, published));
+        }
+    }
+    None
+}
+
 /// Keep the inode stable. The OS releases this lock on close or process exit,
 /// including a failed bake. A slow publisher cannot lose its lock to a timer.
 pub(crate) fn acquire_bake_lock(path: &Path) -> fs::File {
@@ -111,6 +264,7 @@ pub(crate) fn main() {
     println!("cargo:rerun-if-env-changed=VERUM_NO_AUTO_PRECOMPILE");
     println!("cargo:rerun-if-env-changed=VERUM_PRECOMPILE_THREADS");
     println!("cargo:rerun-if-env-changed=VERUM_ALLOW_STALE_STDLIB");
+    println!("cargo:rerun-if-env-changed=VERUM_STDLIB_SEED_DIR");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     let out_dir = env::var("OUT_DIR").unwrap();
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -399,6 +553,21 @@ pub(crate) fn main() {
     let mut summary_published = true;
     if !auto_precompile_disabled {
         if !cache_matches() {
+            if let Some((seed_dir, published)) = try_seed_precompiled_stdlib(
+                project_root,
+                &precompile_dir,
+                &precompile_archive,
+                &checksum_path,
+                &current_hash,
+                &inputs,
+            ) {
+                summary_published = published;
+                println!(
+                    "cargo:warning=Stdlib precompile seeded from {} (blake3 {})",
+                    seed_dir.display(),
+                    &current_hash[..16]
+                );
+            } else {
             println!(
                 "cargo:warning=Refreshing stdlib precompile artefacts (blake3 changed or archive missing)"
             );
@@ -495,24 +664,13 @@ pub(crate) fn main() {
                     inputs.verify_file(&staged).unwrap_or_else(|error| {
                         panic!("refusing to publish an inconsistent stdlib bake: {error}")
                     });
-                    summary_published = publish_availability(&staged, &precompile_archive);
-                    // Publish the receipt last. Readers must reject a partial
-                    // update even if interrupted between two file renames.
-                    for source in [
-                        staged.with_extension("core_metadata"),
-                        staged.with_extension("symbol_graph"),
-                        staged.clone(),
-                        bake_receipt::path(&staged),
-                    ] {
-                        let destination = precompile_dir.join(source.file_name().unwrap());
-                        fs::rename(&source, &destination).unwrap_or_else(|error| {
-                            panic!("publish {}: {error}", destination.display())
-                        });
-                    }
-                    let _ = fs::remove_dir_all(&staging_dir);
-                    fs::write(checksum_path.with_extension("schema"), PRECOMPILE_SCHEMA_VERSION)
-                        .expect("write published stdlib schema");
-                    fs::write(&checksum_path, &current_hash).expect("write published stdlib checksum");
+                    summary_published = publish_staged_bundle(
+                        &staging_dir,
+                        &precompile_dir,
+                        &precompile_archive,
+                        &checksum_path,
+                        &current_hash,
+                    );
                     println!(
                         "cargo:warning=Stdlib precompile refreshed; checksum updated to {}",
                         &current_hash[..16]
@@ -534,6 +692,7 @@ pub(crate) fn main() {
                     println!("cargo:warning={reason}. Using STALE stdlib because VERUM_ALLOW_STALE_STDLIB is set.");
                     previous_bake = true;
                 }
+            }
             }
         } else {
             println!(

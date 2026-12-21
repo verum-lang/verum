@@ -186,6 +186,7 @@ fn build_script_reports_cached_counts_and_handles_legacy_or_source_only_inputs()
             .env("PATH", &out)
             .env_remove("VERUM_NO_AUTO_PRECOMPILE")
             .env_remove("VERUM_ALLOW_STALE_STDLIB")
+            .env_remove("VERUM_STDLIB_SEED_DIR")
             .env_remove("DOCS_RS");
         if disabled { command.env("VERUM_NO_AUTO_PRECOMPILE", "1"); }
         let output = command.output().unwrap();

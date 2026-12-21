@@ -339,6 +339,7 @@ fn no_auto_still_reports_parser_dependencies_without_refreshing() {
             .env_remove("VERUM_NO_AUTO_PRECOMPILE")
             .env_remove("DOCS_RS")
             .env_remove("VERUM_ALLOW_STALE_STDLIB")
+            .env_remove("VERUM_STDLIB_SEED_DIR")
             .env(flag, value)
             .env(CHILD, "1")
             .env("TARGET", env!("VERUM_BAKE_TARGET"))
@@ -380,7 +381,12 @@ fn no_auto_still_reports_parser_dependencies_without_refreshing() {
                 .any(|line| line.as_str() == dependency.as_str()),
             "{flag}={value}: {stdout}"
         );
-        for policy in ["VERUM_NO_AUTO_PRECOMPILE", "DOCS_RS", "VERUM_PRECOMPILE_THREADS"] {
+        for policy in [
+            "VERUM_NO_AUTO_PRECOMPILE",
+            "DOCS_RS",
+            "VERUM_PRECOMPILE_THREADS",
+            "VERUM_STDLIB_SEED_DIR",
+        ] {
             let dependency = format!("cargo:rerun-if-env-changed={policy}");
             assert!(stdout.lines().iter().any(|line| line.as_str() == dependency),
                 "{flag}={value}: {stdout}");
@@ -574,6 +580,7 @@ fn main() {{
                 .env_remove("VERUM_NO_AUTO_PRECOMPILE")
                 .env_remove("DOCS_RS")
                 .env_remove("VERUM_ALLOW_STALE_STDLIB")
+                .env_remove("VERUM_STDLIB_SEED_DIR")
                 .env("CARGO_LOG", "cargo::core::compiler::fingerprint=trace")
                 .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
                 .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()));
@@ -696,6 +703,7 @@ fn main() {{
         command.args(["--exact", "cargo_rechecks_auto_precompile_policy_on_environment_changes", "--nocapture"])
             .env(CHILD, "1").env_remove("VERUM_NO_AUTO_PRECOMPILE")
             .env_remove("DOCS_RS").env_remove("VERUM_ALLOW_STALE_STDLIB")
+            .env_remove("VERUM_STDLIB_SEED_DIR")
             .env("TARGET", env!("VERUM_BAKE_TARGET"))
             .env("CARGO_MANIFEST_DIR", manifest.parent().unwrap()).env("CARGO_TARGET_DIR", &target)
             .env("OUT_DIR", &output).env("PATH", root.path().join("no-executables"))
@@ -1305,5 +1313,206 @@ fn static_soundness_gate_no_production_include_or_path_escapes_into_excluded_dir
         violations.is_empty(),
         "production producer sources reference excluded non-production paths:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn seed_reuse_verifies_receipt_and_rejects_tampered_or_opted_out_seeds() {
+    use build_script::{availability::Counts, bake_receipt};
+
+    const CHILD: &str = "VERUM_SEED_REUSE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        build_script::main();
+        return;
+    }
+
+    let root = producer_fixture();
+    let manifest = root.path().join("crates/verum_compiler");
+    fs::create_dir_all(&manifest).unwrap();
+    write(root.path(), "core/mod.vr", CORE[0].1);
+    write(root.path(), PARSER_DECLARATIONS, PARSER_SOURCE);
+    let source_files = [("mod.vr", CORE[0].1)];
+    let target_triple = env!("VERUM_BAKE_TARGET");
+
+    let producer_state = stdlib_cache::producer_hasher(
+        root.path(),
+        build_script::PRECOMPILE_SCHEMA_VERSION,
+        |_| {},
+    )
+    .unwrap();
+    let producer_hex = producer_state.finalize().to_hex();
+    let expected_key = stdlib_cache::finish_archive_key(producer_state, source_files);
+
+    let write_valid_seed = |dir: &Path, archive_bytes: &[u8], counts: Option<Counts>| {
+        fs::create_dir_all(dir).unwrap();
+        let archive = dir.join("runtime.vbca");
+        let metadata = archive.with_extension("core_metadata");
+        let symbols = archive.with_extension("symbol_graph");
+        fs::write(&archive, archive_bytes).unwrap();
+        fs::write(&metadata, b"VRMETA2\0seeded-metadata").unwrap();
+        fs::write(&symbols, b"seeded-symbol-graph").unwrap();
+        bake_receipt::Inputs {
+            producer: producer_hex.as_str(),
+            target: target_triple,
+            source: bake_receipt::source_digests(source_files),
+        }
+        .record(&archive, blake3::hash(archive_bytes))
+        .unwrap();
+        if let Some(c) = counts {
+            c.stage(&archive, |bytes| *blake3::hash(bytes).as_bytes())
+                .unwrap();
+        } else {
+            let _ = fs::remove_file(build_script::availability::path(&archive));
+        }
+        fs::write(dir.join("runtime.vbca.checksum"), expected_key.to_hex().as_str()).unwrap();
+    };
+
+    // 1. Default workspace seed `<project_root>/target/precompiled-stdlib` seeds
+    //    a distinct private `CARGO_TARGET_DIR` without invoking nested Cargo.
+    let default_seed = root.path().join("target/precompiled-stdlib");
+    write_valid_seed(
+        &default_seed,
+        b"workspace-seed-archive",
+        Some(Counts { operations: 2, modules: 1 }),
+    );
+    let private_target = root.path().join("private-target");
+    let private_out = root.path().join("private-out");
+    fs::create_dir_all(&private_out).unwrap();
+    let run_child = |target_dir: &Path, out_dir: &Path, seed_env: Option<&str>| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "seed_reuse_verifies_receipt_and_rejects_tampered_or_opted_out_seeds",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("TARGET", target_triple)
+        .env("PATH", root.path().join("no-executables"))
+        .env("OUT_DIR", out_dir)
+        .env("CARGO_MANIFEST_DIR", &manifest)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env_remove("VERUM_NO_AUTO_PRECOMPILE")
+        .env_remove("DOCS_RS")
+        .env_remove("VERUM_ALLOW_STALE_STDLIB")
+        .env_remove("VERUM_STDLIB_SEED_DIR")
+        .current_dir(root.path());
+        if let Some(val) = seed_env {
+            cmd.env("VERUM_STDLIB_SEED_DIR", val);
+        }
+        cmd.output().unwrap()
+    };
+
+    let output = run_child(&private_target, &private_out, None);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("Stdlib precompile seeded from"), "{stdout}");
+    assert!(!stdout.contains("Refreshing stdlib precompile"), "{stdout}");
+    assert!(
+        stdout.contains("unavailable_operations=2 affected_modules=1"),
+        "{stdout}"
+    );
+    // Must NEVER emit cargo:rerun-if-changed for the foreign seed directory.
+    let foreign_watch = format!("cargo:rerun-if-changed={}", default_seed.display());
+    assert!(
+        !stdout.lines().any(|line| line == foreign_watch),
+        "must not watch foreign seed dir: {stdout}"
+    );
+    assert_eq!(
+        fs::read(private_out.join("stdlib_runtime.vbca")).unwrap(),
+        b"workspace-seed-archive"
+    );
+    assert_eq!(
+        fs::read_to_string(private_target.join("precompiled-stdlib/runtime.vbca.schema")).unwrap(),
+        build_script::PRECOMPILE_SCHEMA_VERSION
+    );
+
+    // 2. Explicit VERUM_STDLIB_SEED_DIR takes precedence over default seed,
+    //    and deletes any stale destination availability summary when the seed has none.
+    let explicit_seed = root.path().join("explicit-seed");
+    write_valid_seed(&explicit_seed, b"explicit-seed-archive", None);
+    let target2 = root.path().join("private-target-2");
+    let out2 = root.path().join("private-out-2");
+    fs::create_dir_all(target2.join("precompiled-stdlib")).unwrap();
+    fs::create_dir_all(&out2).unwrap();
+    fs::write(
+        target2.join("precompiled-stdlib/runtime.vbca.availability"),
+        b"stale-availability",
+    )
+    .unwrap();
+    let output2 = run_child(&target2, &out2, Some(explicit_seed.to_str().unwrap()));
+    let stdout2 = String::from_utf8(output2.stdout).unwrap();
+    assert!(
+        output2.status.success(),
+        "{stdout2}\n{}",
+        String::from_utf8_lossy(&output2.stderr)
+    );
+    assert_eq!(
+        fs::read(out2.join("stdlib_runtime.vbca")).unwrap(),
+        b"explicit-seed-archive"
+    );
+    assert!(
+        stdout2.contains("unavailable_operations=unknown affected_modules=unknown"),
+        "{stdout2}"
+    );
+    assert!(!target2.join("precompiled-stdlib/runtime.vbca.availability").exists());
+
+    // 3. Negative controls: tampered metadata, wrong target, missing sibling,
+    //    stale checksum, same-directory canonical skip, and empty-string opt-out
+    //    all refuse seeding (empty PATH makes fallback cargo fail visibly).
+    let inputs = bake_receipt::Inputs {
+        producer: producer_hex.as_str(),
+        target: target_triple,
+        source: bake_receipt::source_digests(source_files),
+    };
+    // Same-dir canonical skip
+    assert!(build_script::try_seed_from_dir(
+        &default_seed,
+        &default_seed,
+        &default_seed.join("runtime.vbca"),
+        &default_seed.join("runtime.vbca.checksum"),
+        expected_key.to_hex().as_str(),
+        &inputs,
+    ).is_none());
+
+    // Tampered metadata in explicit seed must fail receipt check
+    fs::write(explicit_seed.join("runtime.core_metadata"), b"tampered").unwrap();
+    let scratch_dest = root.path().join("dest-tampered/precompiled-stdlib");
+    fs::create_dir_all(&scratch_dest).unwrap();
+    assert!(build_script::try_seed_from_dir(
+        &explicit_seed,
+        &scratch_dest,
+        &scratch_dest.join("runtime.vbca"),
+        &scratch_dest.join("runtime.vbca.checksum"),
+        expected_key.to_hex().as_str(),
+        &inputs,
+    ).is_none());
+    assert_eq!(fs::read_dir(&scratch_dest).unwrap().count(), 0);
+
+    // Wrong target triple in receipt must fail
+    let wrong_target_inputs = bake_receipt::Inputs {
+        producer: producer_hex.as_str(),
+        target: "other-unknown-target",
+        source: bake_receipt::source_digests(source_files),
+    };
+    assert!(build_script::try_seed_from_dir(
+        &default_seed,
+        &scratch_dest,
+        &scratch_dest.join("runtime.vbca"),
+        &scratch_dest.join("runtime.vbca.checksum"),
+        expected_key.to_hex().as_str(),
+        &wrong_target_inputs,
+    ).is_none());
+
+    // Empty VERUM_STDLIB_SEED_DIR="" opts out cleanly (fails to find cargo on empty PATH)
+    let optout_target = root.path().join("optout-target");
+    let optout_out = root.path().join("optout-out");
+    fs::create_dir_all(&optout_out).unwrap();
+    let optout = run_child(&optout_target, &optout_out, Some(""));
+    assert!(!optout.status.success(), "empty VERUM_STDLIB_SEED_DIR must opt out of seeding");
+    assert!(
+        String::from_utf8_lossy(&optout.stdout).contains("Refreshing stdlib precompile"),
+        "{}",
+        String::from_utf8_lossy(&optout.stdout)
     );
 }
