@@ -1202,6 +1202,30 @@ impl InstructionFlow {
                 // TryBegin has already contributed the exceptional successor.
                 continue;
             }
+            // Shared unspecialized generic templates can remain reachable alongside
+            // their concrete specializations. Operations that require a concrete
+            // type witness unconditionally emit an executable runtime refusal and
+            // `unreachable`, so their fallthrough instructions cannot run.
+            match instruction {
+                Instruction::TypeLayout {
+                    type_ref, property, ..
+                } if verum_vbc::type_layout::query(module, type_ref, *property).is_none() => {
+                    continue;
+                }
+                Instruction::LoadT { type_ref, .. } if type_ref.is_generic() => {
+                    continue;
+                }
+                Instruction::InitMemory { type_ref, .. }
+                    if type_ref.is_generic()
+                        && verum_vbc::type_layout::storage_init_layout(module, type_ref)
+                            .ok()
+                            .flatten()
+                            .is_none() =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
             Edges::of(instruction).successors(pc, instructions.len(), |next| {
                 entry_is_target |= next == 0;
                 if !reachable[next] {

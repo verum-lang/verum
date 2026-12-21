@@ -1,6 +1,6 @@
 module scoped_environment_unwind;
-// @test: run-interpreter
-// @tier: 0
+// @test: run
+// @tier: all
 // @level: L2
 // @tags: runtime, scope, ownership
 // @expected-exit: 0

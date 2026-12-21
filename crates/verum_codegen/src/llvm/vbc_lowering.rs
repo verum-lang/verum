@@ -4869,20 +4869,21 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 }
             }
             lowered_instructions += 1;
-            if !matches!(instr, Instruction::IsType { .. }) {
-                type_tests.record(instr_idx, &ctx)?;
-            }
             if cleanup_entries.contains_key(&instr_idx) {
                 let origin_type = ctx.types().context().i8_type();
                 let take_origin = super::error::get_or_declare_function(ctx.get_module(),
                     "verum_exception_take_origin", origin_type.fn_type(&[], false));
+                let take_type = super::error::get_or_declare_function(ctx.get_module(),
+                    "verum_exception_take_type", ctx.types().i64_type().fn_type(&[], false));
                 let take_value = super::error::get_or_declare_function(ctx.get_module(),
                     "verum_exception_value", ctx.types().i64_type().fn_type(&[], false));
                 let origin = ctx.builder().build_call(take_origin, &[], "cleanup_origin")
                     .or_llvm_err()?.basic_value_or("missing unwind origin")?;
+                let saved_type = ctx.builder().build_call(take_type, &[], "cleanup_type")
+                    .or_llvm_err()?.basic_value_or("missing unwind type")?;
                 let value = ctx.builder().build_call(take_value, &[], "cleanup_packet")
                     .or_llvm_err()?.basic_value_or("missing unwind value")?;
-                pending_cleanup = Some((value, origin));
+                pending_cleanup = Some((value, origin, saved_type));
             }
             // For Jmp/JmpNot/JmpIf, resolve the offset to a block
             match instr {
@@ -4891,7 +4892,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     type_tests.record(instr_idx, &ctx)?;
                 }
                 Instruction::RethrowException if pending_cleanup.is_some() => {
-                    let (value, origin) = pending_cleanup.take().expect("cleanup prefix");
+                    let (value, origin, saved_type) = pending_cleanup.take().expect("cleanup prefix");
+                    let set_type = super::error::get_or_declare_function(ctx.get_module(),
+                        "verum_exception_set_type", ctx.types().void_type().fn_type(&[ctx.types().i64_type().into()], false));
+                    ctx.builder().build_call(set_type, &[saved_type.into()], "").or_llvm_err()?;
                     let ty = ctx.types().void_type().fn_type(
                         &[ctx.types().i64_type().into(), ctx.types().context().i8_type().into()], false);
                     let raise = super::error::get_or_declare_function(ctx.get_module(), "verum_exception_raise", ty);
@@ -5064,9 +5068,13 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         ctx.builder().set_current_debug_location(loc);
                     }
 
+                    if let Instruction::Throw { error } = instr {
+                        type_tests.emit_throw_type(instr_idx, &ctx, *error)?;
+                    }
                     ctx.emitting_unwind_cleanup = pending_cleanup.map(|_| ctx.llvm_context().bool_type().const_int(1, false));
                     lower_instruction_with_producers(&mut ctx, instr, &reaching_callables)?;
                     ctx.emitting_unwind_cleanup = None;
+                    type_tests.record(instr_idx, &ctx)?;
 
                 }
             }

@@ -116,7 +116,7 @@ implement<T, E> Result<T, E> {
 
     /// Unwrap with a custom panic message.
     @inline(always)
-    public fn expect(self, msg: &Text) -> T
+    public fn expect(self, @noescape msg: &Text) -> T
     where E: Debug {
         match self {
             Ok(v) => v,
@@ -126,7 +126,7 @@ implement<T, E> Result<T, E> {
 
     /// Unwrap error with a custom panic message.
     @inline(always)
-    public fn expect_err(self, msg: &Text) -> E
+    public fn expect_err(self, @noescape msg: &Text) -> E
     where T: Debug {
         match self {
             Ok(v) => panic(f"{msg}: {v}"),

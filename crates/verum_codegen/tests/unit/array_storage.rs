@@ -2875,3 +2875,200 @@ fn runtime_array_copy_iterates_the_allocated_list_even_with_a_named_array_descri
     assert!(ir.contains("iterl_has_elem") && ir.contains("iterl_next_idx"), "{ir}");
     assert!(!ir.contains("iter_self"), "{ir}");
 }
+
+#[test]
+fn sealed_record_fields_survive_unmanaged_alloc_and_time_extended_while_failing_closed_on_unknown_store() {
+    use std::collections::HashSet;
+    use verum_vbc::{
+        Instruction as I, Reg, TypeId,
+        encoding::{ForeignScalarField, encode_reg},
+        instruction::{CbgrSubOpcode, MemSubOpcode, SystemSubOpcode, TimeSubOpcode},
+        module::{CType, FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule},
+        types::TypeRef,
+    };
+
+    let build_module = |use_unmanaged_alloc: bool| -> (VbcModule, TypeId) {
+        let mut module = VbcCodegen::new()
+            .compile_module(
+                &Parser::new("type Holder is { name: [Byte; 8], ts: Int }; fn dummy() -> Int { 0 }")
+                    .parse_module()
+                    .unwrap(),
+            )
+            .unwrap();
+        let holder_id = module
+            .types
+            .iter()
+            .find(|t| module.get_string(t.name) == Some("Holder"))
+            .unwrap()
+            .id;
+
+        // Function: constructs Holder with NewByteArray(8), TimeExtended(MonotonicNanos), SetF #0, SetF #1.
+        let mut new_arr_ops = Vec::new();
+        encode_reg(Reg(3), &mut new_arr_ops);
+        encode_reg(Reg(1), &mut new_arr_ops);
+        encode_reg(Reg(2), &mut new_arr_ops);
+        let mut mono_ops = Vec::new();
+        encode_reg(Reg(4), &mut mono_ops);
+        let f0_id = FunctionId(module.functions.len() as u32);
+        let f0_sid = module.intern_string("make_holder");
+        let mut f0 = FunctionDescriptor::new(f0_sid);
+        f0.id = f0_id;
+        f0.register_count = 6;
+        f0.return_type = TypeRef::Concrete(holder_id);
+        f0.instructions = Some(vec![
+            I::New { dst: Reg(0), type_id: holder_id.0, field_count: 2 },
+            I::LoadSmallI { dst: Reg(1), value: 8 },
+            I::LoadSmallI { dst: Reg(2), value: 0 },
+            I::MemExtended { sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: new_arr_ops },
+            I::TimeExtended { sub_op: TimeSubOpcode::MonotonicNanos.to_byte(), operands: mono_ops },
+            I::SetF { obj: Reg(0), field_idx: 0, value: Reg(3) },
+            I::SetF { obj: Reg(0), field_idx: 1, value: Reg(4) },
+            I::Ret { value: Reg(0) },
+        ]);
+        module.functions.push(f0);
+
+        // Function: StructFieldStore at managed slot 0 onto either a fresh AllocateUser (disjoint)
+        // or an opaque Ptr parameter (unknown -> must fail closed and disqualify field #0).
+        let mut alloc_ops = Vec::new();
+        encode_reg(Reg(0), &mut alloc_ops);
+        encode_reg(Reg(1), &mut alloc_ops);
+        encode_reg(Reg(2), &mut alloc_ops);
+        let sfs_ops = ForeignScalarField {
+            slot: 0,
+            offset: 0,
+            kind: CType::U64,
+            is_char: false,
+        }
+        .encode(Reg(1), Reg(0));
+        let f1_id = FunctionId(module.functions.len() as u32);
+        let f1_sid = module.intern_string("retire_raw");
+        let mut f1 = FunctionDescriptor::new(f1_sid);
+        f1.id = f1_id;
+        f1.register_count = 4;
+        if !use_unmanaged_alloc {
+            let p_name = module.intern_string("raw");
+            f1.params.push(ParamDescriptor {
+                name: p_name,
+                type_ref: TypeRef::Concrete(TypeId::PTR),
+                is_mut: false,
+                default: None,
+                type_name: verum_vbc::types::StringId::EMPTY,
+            });
+        }
+        let mut f1_body = vec![
+            I::LoadSmallI { dst: Reg(1), value: 16 },
+            I::LoadSmallI { dst: Reg(2), value: 8 },
+        ];
+        if use_unmanaged_alloc {
+            f1_body.push(I::CbgrExtended {
+                sub_op: CbgrSubOpcode::AllocateUser.to_byte(),
+                operands: alloc_ops,
+            });
+        }
+        f1_body.push(I::FfiExtended {
+            sub_op: SystemSubOpcode::StructFieldStore.to_byte(),
+            operands: sfs_ops,
+        });
+        f1_body.push(I::RetV);
+        f1.instructions = Some(f1_body);
+        module.functions.push(f1);
+
+        (module, holder_id)
+    };
+
+    let returns = ArrayReturns::default();
+
+    let (ok_mod, holder_id) = build_module(true);
+    let ok_reach: HashSet<u32> = ok_mod.functions.iter().map(|f| f.id.0).collect();
+    let sealed = sealed_fields::analyze(&ok_mod, Some(&ok_reach), &|_| None, &returns);
+    assert_eq!(
+        sealed.get(holder_id, 0),
+        Some(8),
+        "Holder#0 must remain sealed across TimeExtended and disjoint AllocateUser StructFieldStore"
+    );
+
+    let (neg_mod, neg_holder_id) = build_module(false);
+    let neg_reach: HashSet<u32> = neg_mod.functions.iter().map(|f| f.id.0).collect();
+    let neg_sealed = sealed_fields::analyze(&neg_mod, Some(&neg_reach), &|_| None, &returns);
+    assert_eq!(
+        neg_sealed.get(neg_holder_id, 0),
+        None,
+        "unknown-receiver StructFieldStore at slot 0 must fail closed and disqualify Holder#0"
+    );
+}
+
+#[test]
+fn unresolved_generic_type_layout_terminates_reachability_before_dead_packed_array() {
+    use crate::llvm::{LoweringConfig, VbcToLlvmLowering};
+    use verum_vbc::{
+        Instruction as I, Reg, TypeId,
+        encoding::encode_reg,
+        instruction::{LayoutProperty, MemSubOpcode},
+        module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule},
+        types::{StringId, TypeParamId, TypeRef},
+    };
+
+    let build = |with_unresolved_layout: bool| -> VbcModule {
+        let mut module = VbcModule::new("generic_template_trap".into());
+        let sid = module.intern_string("generic_array_clone");
+        let p_name = module.intern_string("input");
+        let mut func = FunctionDescriptor::new(sid);
+        func.id = FunctionId(0);
+        func.register_count = 6;
+        func.is_generic = true;
+        func.params.push(ParamDescriptor {
+            name: p_name,
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            is_mut: false,
+            default: None,
+            type_name: StringId::EMPTY,
+        });
+        let mut new_arr_ops = Vec::new();
+        encode_reg(Reg(2), &mut new_arr_ops);
+        encode_reg(Reg(3), &mut new_arr_ops);
+        encode_reg(Reg(4), &mut new_arr_ops);
+        let mut body = Vec::new();
+        if with_unresolved_layout {
+            body.push(I::TypeLayout {
+                dst: Reg(1),
+                type_ref: TypeRef::Generic(TypeParamId(0)),
+                property: LayoutProperty::PackedArrayFormat,
+            });
+        }
+        // Control flow + NewByteArray + generic GetE would normally be refused
+        // when reachable, but is dead behind an unresolved generic witness.
+        body.extend([
+            I::LoadSmallI { dst: Reg(3), value: 4 },
+            I::LoadSmallI { dst: Reg(4), value: 0 },
+            I::JmpIf { cond: Reg(0), offset: 2 },
+            I::MemExtended { sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: new_arr_ops },
+            I::GetE { dst: Reg(5), arr: Reg(0), idx: Reg(4) },
+            I::Ret { value: Reg(5) },
+        ]);
+        func.instructions = Some(body);
+        module.functions.push(func);
+        module
+    };
+
+    let ctx = Context::create();
+    let mut ok_lower = VbcToLlvmLowering::new(
+        &ctx,
+        LoweringConfig::debug("generic_trap_ok").with_debug_info(false),
+    );
+    ok_lower
+        .lower_module(&build(true))
+        .expect("dead packed array behind unresolved generic TypeLayout must lower to refusal");
+    ok_lower.module().verify().unwrap();
+
+    let mut neg_lower = VbcToLlvmLowering::new(
+        &ctx,
+        LoweringConfig::debug("generic_trap_neg").with_debug_info(false),
+    );
+    let err = neg_lower
+        .lower_module(&build(false))
+        .expect_err("reachable NewByteArray with generic GetE across control flow must still be refused");
+    assert!(
+        err.to_string().contains("no proof of separate storage"),
+        "{err}"
+    );
+}

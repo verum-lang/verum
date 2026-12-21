@@ -27,6 +27,7 @@ mount super.poll.Poll;
 mount super.waker.Context;
 mount super.future.Future;
 mount super.task.{Task, JoinHandle};
+mount core.sys.common.ctx_get;
 
 // =============================================================================
 // ExecutorHandle Intrinsic Type
@@ -65,28 +66,9 @@ implement ExecutorHandle {
     public fn current() -> Maybe<ExecutorHandle> {
         // The executor handle is stored in TLS context slot 0
         // by the Runtime.block_on() method.
-        @cfg(target_os = "linux")
-        {
-            return match sys.linux.tls.ctx_get(0) {
-                Maybe.Some(ptr) => Maybe.Some(ExecutorHandle { handle: ptr as Int }),
-                Maybe.None => Maybe.None,
-            };
-        }
-
-        @cfg(target_os = "macos")
-        {
-            return match sys.darwin.tls.ctx_get(0) {
-                Maybe.Some(ptr) => Maybe.Some(ExecutorHandle { handle: ptr as Int }),
-                Maybe.None => Maybe.None,
-            };
-        }
-
-        @cfg(target_os = "windows")
-        {
-            return match sys.windows.tls.ctx_get(0) {
-                Maybe.Some(ptr) => Maybe.Some(ExecutorHandle { handle: ptr as Int }),
-                Maybe.None => Maybe.None,
-            };
+        match ctx_get(0_u8) {
+            Maybe.Some(ptr) => Maybe.Some(ExecutorHandle { handle: ptr as Int }),
+            Maybe.None => Maybe.None,
         }
     }
 

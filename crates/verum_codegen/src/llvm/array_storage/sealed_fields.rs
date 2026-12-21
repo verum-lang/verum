@@ -13,7 +13,7 @@ use verum_vbc::{
     encoding::{PackedArrayLayout, decode_record_field_projection},
     instruction::{
         CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg, SyncSubOpcode, SysSubOpcode,
-        SystemSubOpcode, TextSubOpcode,
+        SystemSubOpcode, TextSubOpcode, TimeSubOpcode,
     },
     module::{ParamDescriptor, VbcModule},
     types::{StringId, TypeId, TypeKind, TypeParamId, TypeRef},
@@ -78,6 +78,10 @@ enum TypeLat {
     /// over a sum type such as `Result<(A, B), Err>`). Every member is checked
     /// conservatively at mutation/borrow sites; read-only sealing requires `Known`.
     AnyOf(List<TypeRef>),
+    /// Fresh unmanaged raw memory allocation (`cbgr_allocate`, `alloc`,
+    /// `alloc_zeroed`, `CAlloc`) — structurally disjoint from every managed
+    /// VBC `New(TypeId)` record whose `[Byte; N]` fields are sealed.
+    UnmanagedAlloc,
     Conflict,
 }
 
@@ -107,6 +111,11 @@ impl TypeLat {
                 true
             }
             (_, Self::Conflict) => {
+                *self = Self::Conflict;
+                true
+            }
+            (Self::UnmanagedAlloc, Self::UnmanagedAlloc) => false,
+            (Self::UnmanagedAlloc, _) | (_, Self::UnmanagedAlloc) => {
                 *self = Self::Conflict;
                 true
             }
@@ -704,7 +713,9 @@ fn step_state<'ctx>(
                         _ => TypeLat::Conflict,
                     },
                     TypeLat::Top => TypeLat::Top,
-                    TypeLat::AnyOf(_) | TypeLat::Conflict => TypeLat::Conflict,
+                    TypeLat::AnyOf(_) | TypeLat::UnmanagedAlloc | TypeLat::Conflict => {
+                        TypeLat::Conflict
+                    }
                 };
                 state.ty[d] = field_ty;
                 state.packed[d] = Lat::Conflict;
@@ -721,7 +732,9 @@ fn step_state<'ctx>(
                 let payload_ty = match state.get_ty(*variant) {
                     TypeLat::Known(t) => variant_field_payloads(module, t, *field),
                     TypeLat::Top => TypeLat::Top,
-                    TypeLat::AnyOf(_) | TypeLat::Conflict => TypeLat::Conflict,
+                    TypeLat::AnyOf(_) | TypeLat::UnmanagedAlloc | TypeLat::Conflict => {
+                        TypeLat::Conflict
+                    }
                 };
                 state.ty[d] = payload_ty;
                 state.packed[d] = Lat::Conflict;
@@ -742,7 +755,9 @@ fn step_state<'ctx>(
                         _ => TypeLat::Conflict,
                     },
                     TypeLat::Top => TypeLat::Top,
-                    TypeLat::AnyOf(_) | TypeLat::Conflict => TypeLat::Conflict,
+                    TypeLat::AnyOf(_) | TypeLat::UnmanagedAlloc | TypeLat::Conflict => {
+                        TypeLat::Conflict
+                    }
                 };
                 state.ty[d] = elem_ty;
                 state.packed[d] = Lat::Conflict;
@@ -884,9 +899,22 @@ fn step_state<'ctx>(
                                 _ => TypeLat::Conflict,
                             },
                             TypeLat::Top => TypeLat::Top,
-                            TypeLat::AnyOf(_) | TypeLat::Conflict => TypeLat::Conflict,
+                            TypeLat::AnyOf(_) | TypeLat::UnmanagedAlloc | TypeLat::Conflict => {
+                                TypeLat::Conflict
+                            }
                         };
                         state.ty[d] = elem_ty;
+                        state.packed[d] = Lat::Conflict;
+                        state.ints[d] = Lat::Conflict;
+                    }
+                } else {
+                    state.clear_all();
+                }
+            } else if *sub_op == CbgrSubOpcode::AllocateUser.to_byte() {
+                if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
+                    let d = usize::from(dst.0);
+                    if d < state.ty.len() {
+                        state.ty[d] = TypeLat::UnmanagedAlloc;
                         state.packed[d] = Lat::Conflict;
                         state.ints[d] = Lat::Conflict;
                     }
@@ -933,17 +961,122 @@ fn step_state<'ctx>(
                 clear_written(state, ops.assignment);
             }
         }
-        I::FfiExtended { sub_op, operands }
-            if *sub_op == SystemSubOpcode::StructFieldAddr.to_byte() =>
-        {
-            if let Ok(([dst, _], _, _)) =
-                verum_vbc::encoding::decode_field_address(operands, &mut 0)
-            {
-                state.set_unknown(dst);
-            } else {
-                state.clear_all();
+        I::FfiExtended { sub_op, operands } => match SystemSubOpcode::from_byte(*sub_op) {
+            Some(SystemSubOpcode::StructFieldAddr) => {
+                if let Ok(([dst, _], _, _)) =
+                    verum_vbc::encoding::decode_field_address(operands, &mut 0)
+                {
+                    state.set_unknown(dst);
+                } else {
+                    state.clear_all();
+                }
             }
-        }
+            Some(SystemSubOpcode::StructFieldLoad) => {
+                if let Ok(([dst, _], _)) =
+                    verum_vbc::encoding::ForeignScalarField::decode(operands, &mut 0)
+                {
+                    state.set_unknown(dst);
+                } else {
+                    state.clear_all();
+                }
+            }
+            Some(
+                SystemSubOpcode::StructFieldStore
+                | SystemSubOpcode::SetErrno
+                | SystemSubOpcode::ClearErrno
+                | SystemSubOpcode::CFree
+                | SystemSubOpcode::FreeCallback,
+            ) => {}
+            Some(SystemSubOpcode::CAlloc) => {
+                if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
+                    let d = usize::from(dst.0);
+                    if d < state.ty.len() {
+                        state.ty[d] = TypeLat::UnmanagedAlloc;
+                        state.packed[d] = Lat::Conflict;
+                        state.ints[d] = Lat::Conflict;
+                    }
+                } else {
+                    state.clear_all();
+                }
+            }
+            Some(
+                SystemSubOpcode::LoadSymbol
+                | SystemSubOpcode::GetLibrary
+                | SystemSubOpcode::IsSymbolResolved
+                | SystemSubOpcode::MarshalToC
+                | SystemSubOpcode::MarshalFromC
+                | SystemSubOpcode::StringToC
+                | SystemSubOpcode::StringFromC
+                | SystemSubOpcode::ArrayToC
+                | SystemSubOpcode::ArrayFromC
+                | SystemSubOpcode::StructToC
+                | SystemSubOpcode::StructFromC
+                | SystemSubOpcode::GetErrno
+                | SystemSubOpcode::GetLastError
+                | SystemSubOpcode::CRealloc
+                | SystemSubOpcode::CMemcpy
+                | SystemSubOpcode::CMemset
+                | SystemSubOpcode::CMemmove
+                | SystemSubOpcode::CMemcmp
+                | SystemSubOpcode::CreateCallback,
+            ) => {
+                if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
+                    state.set_unknown(dst);
+                } else {
+                    state.clear_all();
+                }
+            }
+            Some(
+                SystemSubOpcode::CallFfiC
+                | SystemSubOpcode::CallFfiStdcall
+                | SystemSubOpcode::CallFfiSysV64
+                | SystemSubOpcode::CallFfiFastcall
+                | SystemSubOpcode::CallFfiAarch64
+                | SystemSubOpcode::CallFfiWin64Arm64,
+            ) => {
+                let decoded = (|| -> Option<()> {
+                    if operands.len() < 6 {
+                        return None;
+                    }
+                    let arg_count = usize::from(operands[4]);
+                    let mut pos = 5usize;
+                    let ret_reg = verum_vbc::encoding::decode_reg(operands, &mut pos).ok()?;
+                    state.set_unknown(ret_reg);
+                    for _ in 0..arg_count {
+                        let _ = verum_vbc::encoding::decode_reg(operands, &mut pos).ok()?;
+                    }
+                    if pos < operands.len() {
+                        let wb_count = usize::from(operands[pos]);
+                        pos += 1;
+                        for _ in 0..wb_count {
+                            if pos >= operands.len() {
+                                return None;
+                            }
+                            pos += 1;
+                            let src = verum_vbc::encoding::decode_reg(operands, &mut pos).ok()?;
+                            state.set_unknown(src);
+                        }
+                    }
+                    Some(())
+                })();
+                if decoded.is_none() {
+                    state.clear_all();
+                }
+            }
+            Some(SystemSubOpcode::CallFfiVariadic | SystemSubOpcode::CallFfiIndirect) => {
+                if operands.len() >= 7 {
+                    let mut pos = 6usize;
+                    if let Ok(ret_reg) = verum_vbc::encoding::decode_reg(operands, &mut pos) {
+                        state.set_unknown(ret_reg);
+                    } else {
+                        state.clear_all();
+                    }
+                } else {
+                    state.clear_all();
+                }
+            }
+            None => state.clear_all(),
+        },
         I::TextExtended { sub_op, operands } => {
             if TextSubOpcode::from_byte(*sub_op).is_some()
                 && let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0)
@@ -977,6 +1110,57 @@ fn step_state<'ctx>(
                 | MemSubOpcode::TypedArrayStore
                 | MemSubOpcode::HeapSlotDrop,
             ) => {}
+            Some(MemSubOpcode::Alloc | MemSubOpcode::AllocZeroed) => {
+                if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
+                    let d = usize::from(dst.0);
+                    if d < state.ty.len() {
+                        state.ty[d] = TypeLat::UnmanagedAlloc;
+                        state.packed[d] = Lat::Conflict;
+                        state.ints[d] = Lat::Conflict;
+                    }
+                } else {
+                    state.clear_all();
+                }
+            }
+            Some(
+                MemSubOpcode::PtrAdd
+                | MemSubOpcode::PtrSub
+                | MemSubOpcode::PtrAddT
+                | MemSubOpcode::PtrSubT,
+            ) => {
+                let mut cursor = 0usize;
+                if let (Ok(dst), Ok(ptr)) = (
+                    verum_vbc::encoding::decode_reg(operands, &mut cursor),
+                    verum_vbc::encoding::decode_reg(operands, &mut cursor),
+                ) {
+                    let next_ty = match state.get_ty(ptr) {
+                        TypeLat::UnmanagedAlloc => TypeLat::UnmanagedAlloc,
+                        TypeLat::Known(t) => match peel_ref(t) {
+                            TypeRef::Instantiated { base, .. }
+                                if !base.is_builtin() || is_disjoint_builtin_container(*base) =>
+                            {
+                                TypeLat::Known(t.clone())
+                            }
+                            TypeRef::Concrete(owner) if is_disjoint_builtin_container(*owner) => {
+                                TypeLat::Known(t.clone())
+                            }
+                            TypeRef::Slice(_) | TypeRef::Array { .. } | TypeRef::Tuple(_) => {
+                                TypeLat::Known(t.clone())
+                            }
+                            _ => TypeLat::Conflict,
+                        },
+                        _ => TypeLat::Conflict,
+                    };
+                    let d = usize::from(dst.0);
+                    if d < state.ty.len() {
+                        state.ty[d] = next_ty;
+                        state.packed[d] = Lat::Conflict;
+                        state.ints[d] = Lat::Conflict;
+                    }
+                } else {
+                    state.clear_all();
+                }
+            }
             Some(_) => {
                 if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
                     state.set_unknown(dst);
@@ -986,6 +1170,38 @@ fn step_state<'ctx>(
             }
             None => state.clear_all(),
         },
+        I::TimeExtended { sub_op, operands } => match TimeSubOpcode::from_byte(*sub_op) {
+            Some(TimeSubOpcode::SleepNanos | TimeSubOpcode::SleepMillis) => {}
+            Some(_) => {
+                if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
+                    state.set_unknown(dst);
+                } else {
+                    state.clear_all();
+                }
+            }
+            None => state.clear_all(),
+        },
+        I::ArithExtended { operands, .. } => {
+            if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
+                state.set_unknown(dst);
+            } else {
+                state.clear_all();
+            }
+        }
+        I::CubicalExtended { dst, .. } => {
+            state.set_unknown(*dst);
+        }
+        I::TakePanic {
+            message,
+            file,
+            line,
+            column,
+        } => {
+            state.set_unknown(*message);
+            state.set_unknown(*file);
+            state.set_unknown(*line);
+            state.set_unknown(*column);
+        }
         I::SysExtended { sub_op, operands } => match SysSubOpcode::from_byte(*sub_op) {
             Some(
                 SysSubOpcode::EnvSet
@@ -1067,7 +1283,25 @@ fn step_state<'ctx>(
         | I::NurserySetErrorBehavior { .. }
         | I::AtomicStore { .. }
         | I::AtomicFence { .. }
-        | I::NurseryCancel { .. } => {}
+        | I::NurseryCancel { .. }
+        | I::Spec { .. }
+        | I::Guard { .. }
+        | I::LogExtended { .. }
+        | I::LoopHint { .. }
+        | I::BranchHint { .. }
+        | I::PrefetchHint { .. }
+        | I::PanicAt { .. }
+        | I::PanicValue { .. }
+        | I::Trap
+        | I::Unreachable => {}
+        I::NewMap { dst, .. } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                state.ty[d] = TypeLat::Known(TypeRef::Concrete(TypeId::MAP));
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+        }
         I::AtomicLoad { dst, .. }
         | I::AtomicCas { dst, .. }
         | I::CallClosure { dst, .. }
@@ -1099,7 +1333,6 @@ fn step_state<'ctx>(
         | I::CvtToF { dst, .. }
         | I::NewClosure { dst, .. }
         | I::ListPop { dst, .. }
-        | I::NewMap { dst, .. }
         | I::MapGet { dst, .. }
         | I::MapContains { dst, .. }
         | I::Clone { dst, .. }
@@ -1114,6 +1347,8 @@ fn step_state<'ctx>(
         | I::NurseryGetError { dst, .. }
         | I::ToString { dst, .. }
         | I::Concat { dst, .. }
+        | I::GetException { dst }
+        | I::DiscardException { dst }
         | I::GetVariantDataRef { dst, .. } => {
             state.set_unknown(*dst);
         }
@@ -1207,6 +1442,23 @@ fn run_cfg_dataflow<'ctx>(
     Some(states)
 }
 
+fn is_disjoint_builtin_container(id: TypeId) -> bool {
+    matches!(
+        id,
+        TypeId::MAP
+            | TypeId::LIST
+            | TypeId::SET
+            | TypeId::TEXT
+            | TypeId::DEQUE
+            | TypeId::ARRAY
+            | TypeId::MAYBE
+            | TypeId::RESULT
+            | TypeId::HEAP
+            | TypeId::SHARED
+            | TypeId::RANGE
+    )
+}
+
 fn is_raw_write_mem_subop(sub_op: u8) -> bool {
     matches!(
         MemSubOpcode::from_byte(sub_op),
@@ -1274,18 +1526,23 @@ pub(in crate::llvm) fn analyze<'ctx>(
     let mut seen_packed: Set<(TypeId, u32)> = Set::new();
     let mut disqualified: Set<(TypeId, u32)> = Set::new();
 
-    let disqualify_owner = |owner: TypeId, disqualified: &mut Set<(TypeId, u32)>| {
+    let trace = std::env::var_os("VERUM_TRACE_SEALED_FIELDS").is_some();
+    let disqualify_owner = |owner: TypeId, disqualified: &mut Set<(TypeId, u32)>, why: &str, fn_name: &str| {
         if let Some(fields) = by_owner.get(&owner) {
+            if trace {
+                let tname = module.get_type_name(owner);
+                let tname = tname.as_deref().unwrap_or("?");
+                eprintln!("[sealed-fields] disqualify_owner({tname}) why={why} fn={fn_name}");
+            }
             for &fidx in fields {
                 disqualified.insert((owner, fidx));
             }
         }
     };
 
-    let trace = std::env::var_os("VERUM_TRACE_SEALED_FIELDS").is_some();
     let disqualify_field_idx = |fidx: u32, disqualified: &mut Set<(TypeId, u32)>, why: &str, fn_name: &str, pc: usize| {
-        if trace && fidx == 0 {
-            eprintln!("[sealed-fields] disqualify_field_idx(0) why={why} fn={fn_name} pc={pc}");
+        if trace && by_field_idx.contains_key(&fidx) {
+            eprintln!("[sealed-fields] disqualify_field_idx({fidx}) why={why} fn={fn_name} pc={pc}");
         }
         if let Some(owners) = by_field_idx.get(&fidx) {
             for &owner in owners {
@@ -1320,7 +1577,7 @@ pub(in crate::llvm) fn analyze<'ctx>(
                 collect_mentioned_types(&p.type_ref, &mut mentioned);
             }
             for owner in mentioned {
-                disqualify_owner(owner, &mut disqualified);
+                disqualify_owner(owner, &mut disqualified, "bodyless", fn_name);
             }
             continue;
         };
@@ -1342,6 +1599,7 @@ pub(in crate::llvm) fn analyze<'ctx>(
                 op,
                 I::FfiExtended { sub_op, .. }
                     if *sub_op == SystemSubOpcode::StructFieldAddr.to_byte()
+                        || *sub_op == SystemSubOpcode::StructFieldStore.to_byte()
             ) || matches!(
                 op,
                 I::MemExtended { sub_op, .. } if is_raw_write_mem_subop(*sub_op)
@@ -1371,13 +1629,13 @@ pub(in crate::llvm) fn analyze<'ctx>(
                 match op {
                     I::SetF { field_idx, .. } => disqualify_field_idx(*field_idx, &mut disqualified, "budget-setf", fn_name, pc),
                     I::New { type_id, .. } | I::NewG { type_id, .. } => {
-                        disqualify_owner(TypeId(*type_id), &mut disqualified);
+                        disqualify_owner(TypeId(*type_id), &mut disqualified, "budget-new", fn_name);
                     }
                     I::InitMemory { type_ref, .. } => {
                         let mut mentioned = Set::new();
                         collect_mentioned_types(type_ref, &mut mentioned);
                         for owner in mentioned {
-                            disqualify_owner(owner, &mut disqualified);
+                            disqualify_owner(owner, &mut disqualified, "budget-initmem", fn_name);
                         }
                     }
                     I::SetFieldNamed { name, .. } => {
@@ -1408,13 +1666,50 @@ pub(in crate::llvm) fn analyze<'ctx>(
                             }
                         }
                     }
-                    I::FfiExtended { sub_op, .. }
+                    I::FfiExtended { sub_op, operands }
                         if *sub_op == SystemSubOpcode::StructFieldAddr.to_byte() =>
                     {
-                        if trace {
-                            eprintln!("[sealed-fields] global bail: budget-sfa fn={fn_name} pc={pc}");
+                        if let Ok((_, slot, storage)) =
+                            verum_vbc::encoding::decode_field_address(operands, &mut 0)
+                        {
+                            if matches!(
+                                storage,
+                                verum_vbc::encoding::FieldAddressStorage::Managed
+                                    | verum_vbc::encoding::FieldAddressStorage::Legacy
+                            ) && slot.is_multiple_of(8)
+                            {
+                                disqualify_field_idx(
+                                    u32::from(slot / 8),
+                                    &mut disqualified,
+                                    "budget-sfa",
+                                    fn_name,
+                                    pc,
+                                );
+                            } else {
+                                if trace {
+                                    eprintln!("[sealed-fields] global bail: budget-sfa-foreign fn={fn_name} pc={pc}");
+                                }
+                                return SealedRecordFields::default();
+                            }
+                        } else {
+                            return SealedRecordFields::default();
                         }
-                        return SealedRecordFields::default();
+                    }
+                    I::FfiExtended { sub_op, operands }
+                        if *sub_op == SystemSubOpcode::StructFieldStore.to_byte() =>
+                    {
+                        if let Ok((_, field)) =
+                            verum_vbc::encoding::ForeignScalarField::decode(operands, &mut 0)
+                            && field.offset.is_multiple_of(8)
+                        {
+                            disqualify_field_idx(
+                                u32::from(field.offset / 8),
+                                &mut disqualified,
+                                "budget-sfs",
+                                fn_name,
+                                pc,
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -1447,7 +1742,7 @@ pub(in crate::llvm) fn analyze<'ctx>(
                 }
             }
             for owner in mentioned {
-                disqualify_owner(owner, &mut disqualified);
+                disqualify_owner(owner, &mut disqualified, "raw-write", fn_name);
             }
         }
 
@@ -1457,13 +1752,13 @@ pub(in crate::llvm) fn analyze<'ctx>(
             };
             match op {
                 I::NewG { type_id, .. } => {
-                    disqualify_owner(TypeId(*type_id), &mut disqualified);
+                    disqualify_owner(TypeId(*type_id), &mut disqualified, "newg", fn_name);
                 }
                 I::InitMemory { type_ref, .. } => {
                     let mut mentioned = Set::new();
                     collect_mentioned_types(type_ref, &mut mentioned);
                     for owner in mentioned {
-                        disqualify_owner(owner, &mut disqualified);
+                        disqualify_owner(owner, &mut disqualified, "initmem", fn_name);
                     }
                 }
                 I::SetFieldNamed { name, .. } => {
@@ -1478,18 +1773,37 @@ pub(in crate::llvm) fn analyze<'ctx>(
                 I::FfiExtended { sub_op, operands }
                     if *sub_op == SystemSubOpcode::StructFieldAddr.to_byte() =>
                 {
-                    let Ok(([_, receiver], _, _)) =
+                    let Ok(([_, receiver], slot, storage)) =
                         verum_vbc::encoding::decode_field_address(operands, &mut 0)
                     else {
                         return SealedRecordFields::default();
                     };
+                    let managed_field = matches!(
+                        storage,
+                        verum_vbc::encoding::FieldAddressStorage::Managed
+                            | verum_vbc::encoding::FieldAddressStorage::Legacy
+                    ) && slot.is_multiple_of(8);
+                    let fidx = u32::from(slot / 8);
                     let check_sfa = |t: &TypeRef, disqualified: &mut Set<(TypeId, u32)>| -> bool {
                         match peel_ref(t) {
                             TypeRef::Concrete(owner) if !owner.is_builtin() => {
-                                disqualify_owner(*owner, disqualified);
+                                if managed_field {
+                                    if candidates.contains_key(&(*owner, fidx)) {
+                                        disqualified.insert((*owner, fidx));
+                                    }
+                                } else {
+                                    disqualify_owner(*owner, disqualified, "sfa-foreign", fn_name);
+                                }
                                 true
                             }
-                            TypeRef::Instantiated { base, .. } if !base.is_builtin() => true,
+                            TypeRef::Concrete(owner) if is_disjoint_builtin_container(*owner) => {
+                                true
+                            }
+                            TypeRef::Instantiated { base, .. }
+                                if !base.is_builtin() || is_disjoint_builtin_container(*base) =>
+                            {
+                                true
+                            }
                             TypeRef::Slice(_)
                             | TypeRef::Array { .. }
                             | TypeRef::Tuple(_)
@@ -1501,15 +1815,15 @@ pub(in crate::llvm) fn analyze<'ctx>(
                     match st.get_ty(receiver) {
                         TypeLat::Known(t) => {
                             if !check_sfa(t, &mut disqualified) {
-                                if trace {
-                                    eprintln!("[sealed-fields] global bail: sfa-other fn={fn_name} pc={pc} ty={t:?}");
-                                }
-                                return SealedRecordFields::default();
-                            }
-                        }
-                        TypeLat::AnyOf(ts) => {
-                            for t in ts {
-                                if !check_sfa(t, &mut disqualified) {
+                                if managed_field {
+                                    disqualify_field_idx(
+                                        fidx,
+                                        &mut disqualified,
+                                        "sfa-other",
+                                        fn_name,
+                                        pc,
+                                    );
+                                } else {
                                     if trace {
                                         eprintln!("[sealed-fields] global bail: sfa-other fn={fn_name} pc={pc} ty={t:?}");
                                     }
@@ -1517,11 +1831,97 @@ pub(in crate::llvm) fn analyze<'ctx>(
                                 }
                             }
                         }
-                        TypeLat::Top | TypeLat::Conflict => {
-                            if trace {
-                                eprintln!("[sealed-fields] global bail: sfa-unknown fn={fn_name} pc={pc}");
+                        TypeLat::AnyOf(ts) => {
+                            for t in ts {
+                                if !check_sfa(t, &mut disqualified) {
+                                    if managed_field {
+                                        disqualify_field_idx(
+                                            fidx,
+                                            &mut disqualified,
+                                            "sfa-anyof-other",
+                                            fn_name,
+                                            pc,
+                                        );
+                                    } else {
+                                        if trace {
+                                            eprintln!("[sealed-fields] global bail: sfa-other fn={fn_name} pc={pc} ty={t:?}");
+                                        }
+                                        return SealedRecordFields::default();
+                                    }
+                                }
                             }
-                            return SealedRecordFields::default();
+                        }
+                        TypeLat::UnmanagedAlloc => {}
+                        TypeLat::Top | TypeLat::Conflict => {
+                            if managed_field {
+                                disqualify_field_idx(
+                                    fidx,
+                                    &mut disqualified,
+                                    "sfa-unknown",
+                                    fn_name,
+                                    pc,
+                                );
+                            } else {
+                                if trace {
+                                    eprintln!("[sealed-fields] global bail: sfa-unknown fn={fn_name} pc={pc}");
+                                }
+                                return SealedRecordFields::default();
+                            }
+                        }
+                    }
+                }
+                I::FfiExtended { sub_op, operands }
+                    if *sub_op == SystemSubOpcode::StructFieldStore.to_byte() =>
+                {
+                    if let Ok(([_, receiver], field)) =
+                        verum_vbc::encoding::ForeignScalarField::decode(operands, &mut 0)
+                    {
+                        let fidx = u32::from(field.slot / 8);
+                        let check_sfs = |t: &TypeRef, disqualified: &mut Set<(TypeId, u32)>| {
+                            match peel_ref(t) {
+                                TypeRef::Concrete(owner) if !owner.is_builtin() => {
+                                    if candidates.contains_key(&(*owner, fidx)) {
+                                        disqualified.insert((*owner, fidx));
+                                    }
+                                }
+                                TypeRef::Concrete(owner)
+                                    if is_disjoint_builtin_container(*owner) => {}
+                                TypeRef::Instantiated { base, .. }
+                                    if !base.is_builtin()
+                                        || is_disjoint_builtin_container(*base) => {}
+                                TypeRef::Slice(_)
+                                | TypeRef::Array { .. }
+                                | TypeRef::Tuple(_)
+                                | TypeRef::Function { .. }
+                                | TypeRef::Rank2Function { .. } => {}
+                                _ => {
+                                    disqualify_field_idx(
+                                        fidx,
+                                        disqualified,
+                                        "sfs-other",
+                                        fn_name,
+                                        pc,
+                                    );
+                                }
+                            }
+                        };
+                        match st.get_ty(receiver) {
+                            TypeLat::Known(t) => check_sfs(t, &mut disqualified),
+                            TypeLat::AnyOf(ts) => {
+                                for t in ts {
+                                    check_sfs(t, &mut disqualified);
+                                }
+                            }
+                            TypeLat::UnmanagedAlloc => {}
+                            TypeLat::Top | TypeLat::Conflict => {
+                                disqualify_field_idx(
+                                    fidx,
+                                    &mut disqualified,
+                                    "sfs-unknown",
+                                    fn_name,
+                                    pc,
+                                );
+                            }
                         }
                     }
                 }
@@ -1552,7 +1952,11 @@ pub(in crate::llvm) fn analyze<'ctx>(
                                         disqualified.insert((*owner, fidx));
                                     }
                                 }
-                                TypeRef::Instantiated { base, .. } if !base.is_builtin() => {}
+                                TypeRef::Concrete(owner)
+                                    if is_disjoint_builtin_container(*owner) => {}
+                                TypeRef::Instantiated { base, .. }
+                                    if !base.is_builtin()
+                                        || is_disjoint_builtin_container(*base) => {}
                                 TypeRef::Slice(_)
                                 | TypeRef::Array { .. }
                                 | TypeRef::Tuple(_)
@@ -1570,6 +1974,7 @@ pub(in crate::llvm) fn analyze<'ctx>(
                                     check_rf(t, &mut disqualified);
                                 }
                             }
+                            TypeLat::UnmanagedAlloc => {}
                             TypeLat::Top | TypeLat::Conflict => {
                                 disqualify_field_idx(fidx, &mut disqualified, "reffield-unknown", fn_name, pc);
                             }
@@ -1591,7 +1996,9 @@ pub(in crate::llvm) fn analyze<'ctx>(
                                 }
                             }
                         }
-                        TypeRef::Instantiated { base, .. } if !base.is_builtin() => {}
+                        TypeRef::Concrete(owner) if is_disjoint_builtin_container(*owner) => {}
+                        TypeRef::Instantiated { base, .. }
+                            if !base.is_builtin() || is_disjoint_builtin_container(*base) => {}
                         TypeRef::Slice(_)
                         | TypeRef::Array { .. }
                         | TypeRef::Tuple(_)
@@ -1611,7 +2018,11 @@ pub(in crate::llvm) fn analyze<'ctx>(
                                         disqualified.insert((*owner, *field_idx));
                                     }
                                 }
-                                TypeRef::Instantiated { base, .. } if !base.is_builtin() => {}
+                                TypeRef::Concrete(owner)
+                                    if is_disjoint_builtin_container(*owner) => {}
+                                TypeRef::Instantiated { base, .. }
+                                    if !base.is_builtin()
+                                        || is_disjoint_builtin_container(*base) => {}
                                 TypeRef::Slice(_)
                                 | TypeRef::Array { .. }
                                 | TypeRef::Tuple(_)
@@ -1623,6 +2034,7 @@ pub(in crate::llvm) fn analyze<'ctx>(
                             }
                         }
                     }
+                    TypeLat::UnmanagedAlloc => {}
                     TypeLat::Top | TypeLat::Conflict => {
                         disqualify_field_idx(*field_idx, &mut disqualified, "setf-unknown", fn_name, pc);
                     }
@@ -1647,13 +2059,13 @@ pub(in crate::llvm) fn analyze<'ctx>(
             fields.len()
         );
         for (&(tid, fidx), &count) in &candidates {
+            let seen = seen_packed.contains(&(tid, fidx));
+            let disq = disqualified.contains(&(tid, fidx));
             let tname = module.get_type_name(tid);
             let tname = tname.as_deref().unwrap_or("?");
-            if tname.contains("G1Point") || tname.contains("G2Point") {
+            if seen || tname.contains("G1Point") || tname.contains("G2Point") {
                 eprintln!(
-                    "[sealed-fields]   {tname}#{fidx} len={count} seen_packed={} disqualified={}",
-                    seen_packed.contains(&(tid, fidx)),
-                    disqualified.contains(&(tid, fidx))
+                    "[sealed-fields]   {tname}#{fidx} len={count} seen_packed={seen} disqualified={disq}"
                 );
             }
         }

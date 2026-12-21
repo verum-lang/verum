@@ -23,9 +23,13 @@ fn reload(module: &VbcModule) -> VbcModule {
 }
 
 fn run_all(module: VbcModule) {
+    run_all_entry(module, "main");
+}
+
+fn run_all_entry(module: VbcModule, entry: &str) {
     let wire = reload(&module);
     for image in [module, wire.clone()] {
-        let main = image.find_function_by_name("main").unwrap();
+        let main = image.find_function_by_name(entry).unwrap();
         let value = Interpreter::try_new_validated(image.into())
             .unwrap()
             .execute_function(main)
@@ -458,4 +462,164 @@ fn t5633_declared_record_parameter_retains_nominal_identity_and_rejects_unverifi
             "mutation {mutation}: {error}"
         );
     }
+}
+
+#[test]
+fn verified_dynamic_protocol_field_with_heap_record_implementors_lowers_and_runs_natively() {
+    run_all(compile(
+        r#"
+        type Stored is protocol {};
+        type LoanA is { value: Int };
+        type LoanB is { value: Int };
+        implement Stored for LoanA {}
+        implement Stored for LoanB {}
+
+        type Binding is { key: Int, stored: &dyn Stored };
+        fn check_key(k: Int, expected: Int) -> Bool { k == expected }
+        implement Binding {
+            fn read_a(&self) -> Int {
+                if !check_key(self.key, 1) { return 0; }
+                match self.stored {
+                    loan is &LoanA => loan.value,
+                    _ => 0,
+                }
+            }
+            fn read_b(&self) -> Int {
+                match self.stored {
+                    loan is &LoanB => loan.value,
+                    _ => 0,
+                }
+            }
+        }
+        fn main() -> Int {
+            let a = LoanA { value: 41 };
+            let b = LoanB { value: 32 };
+            let ba = Binding { key: 1, stored: &a as &dyn Stored };
+            let bb = Binding { key: 2, stored: &b as &dyn Stored };
+            let miss = Binding { key: 1, stored: &b as &dyn Stored };
+            if miss.read_a() != 0 { return 1; }
+            if ba.read_b() != 0 { return 2; }
+            ba.read_a() + bb.read_b()
+        }
+    "#,
+    ));
+}
+
+#[test]
+fn dynamic_protocol_with_transparent_or_scalar_implementor_still_refuses_native_type_test() {
+    let module = compile(
+        r#"
+        type Mixed is protocol {};
+        type Quota is { limit: Int };
+        type Transparent is (Int);
+        implement Mixed for Quota {}
+        implement Mixed for Transparent {}
+        type Holder is { stored: &dyn Mixed };
+        fn probe(holder: &Holder) -> Int {
+            match holder.stored {
+                v is &Quota => v.limit,
+                _ => 0,
+            }
+        }
+    "#,
+    );
+    let wire = source_image::specialize(reload(&module));
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("mixed_dyn_refusal").with_debug_info(false),
+    );
+    let error = lowering
+        .lower_module(&wire)
+        .expect_err("transparent implementor must refuse heap-header IsType");
+    assert!(
+        error.to_string().contains("requires runtime identity"),
+        "{error}"
+    );
+}
+
+#[test]
+fn multi_arm_record_pattern_preserves_parameter_identity_across_getf() {
+    // Mirrors `core.async.future.PendingSlot.into_future(self)` where arm 1
+    // reads `self.child` via `GetF` before branching to arm 2's `IsType(self)`.
+    run_all(compile(
+        r#"
+        type Slot is None | Some(Int);
+        type Holder is { child: Slot };
+        implement Holder {
+            fn unwrap_or(self, fallback: Int) -> Int {
+                match self {
+                    Holder { child: Slot.Some(value) } => value,
+                    Holder { child: Slot.None } => fallback,
+                }
+            }
+        }
+        fn main() -> Int {
+            let a = Holder { child: Slot.Some(41) };
+            let b = Holder { child: Slot.None };
+            if a.unwrap_or(1) + b.unwrap_or(73) == 114 { 73 } else { 1 }
+        }
+    "#,
+    ));
+}
+
+#[test]
+fn typed_exception_recovery_preserves_thrown_type_and_rethrows_non_matching_values() {
+    run_all(compile(
+        r#"
+        type Quota is { limit: Int };
+        type Audit is { limit: Int };
+        fn throw_quota() -> Int { throw Quota { limit: 41 }; }
+        fn throw_int() -> Int { throw 32; }
+        fn catch_quota_or_rethrow(mode: Int) -> Int {
+            try {
+                if mode == 0 { throw_quota() } else { throw_int() }
+            } recover {
+                q is Quota => q.limit,
+                _ => 0,
+            }
+        }
+        fn main() -> Int {
+            let a = catch_quota_or_rethrow(0);
+            let b = try {
+                try { throw_int() } recover {
+                    q is Quota => q.limit,
+                    other is Audit => 99,
+                }
+            } recover |actual| { actual };
+            a + b
+        }
+    "#,
+    ));
+}
+
+#[test]
+fn typed_panic_record_recovery_distinguishes_thrown_panic_record_from_scalar_throw() {
+    run_all_entry(
+        compile(
+            r#"
+            module core.intrinsics.control;
+            type Location is { file: Text, line: Int, column: Int };
+            type IntrinsicPanicInfo is { message: Text, location: Maybe<Location> };
+            fn throw_info() -> Int {
+                throw IntrinsicPanicInfo { message: "ordinary", location: Maybe.None };
+            }
+            fn throw_number() -> Int { throw 32; }
+            fn raise_panic() -> Int { panic("boom"); 0 }
+            fn main() -> Int {
+                let caught_info = try { throw_info() } recover |info: IntrinsicPanicInfo| {
+                    if info.message == "ordinary" { 20 } else { 2 }
+                };
+                let caught_panic = try { raise_panic() } recover |info: IntrinsicPanicInfo| {
+                    if info.message == "boom" { 21 } else { 3 }
+                };
+                let passed_num = try {
+                    try { throw_number() } recover |_info: IntrinsicPanicInfo| { 2 }
+                } recover |actual| { actual };
+                caught_info + caught_panic + passed_num
+            }
+        "#,
+        ),
+        "core.intrinsics.control.main",
+    );
 }

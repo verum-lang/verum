@@ -152,7 +152,7 @@ implement<T> Maybe<T> {
 
     /// Unwrap with a custom panic message.
     @inline(always)
-    public fn expect(self, msg: &Text) -> T {
+    public fn expect(self, @noescape msg: &Text) -> T {
         match self {
             Some(v) => v,
             None => panic(msg),

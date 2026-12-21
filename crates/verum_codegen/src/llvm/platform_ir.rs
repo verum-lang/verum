@@ -16401,7 +16401,14 @@ impl<'ctx> PlatformIR<'ctx> {
     // execution-context fields and jump-buffer layout keep their offsets.
     const EC_EXCEPTION_ORIGINS: u64 = 239168;
     const EXCEPTION_CAPACITY: u64 = 1024;
-    const EC_SIZE: u64 = Self::EC_EXCEPTION_ORIGINS + Self::EXCEPTION_CAPACITY;
+    // Encoded runtime type tag for explicit thrown values: 0 = untyped,
+    // (type_id + 1) = exact VBC TypeId. Appended after origins so every
+    // existing ExecutionContext offset stays unchanged.
+    const EC_EXCEPTION_PENDING_TYPE: u64 = Self::EC_EXCEPTION_ORIGINS + Self::EXCEPTION_CAPACITY;
+    const EC_EXCEPTION_TYPE_IDS: u64 = Self::EC_EXCEPTION_PENDING_TYPE + 8;
+    const EC_EXCEPTION_LAST_TYPE: u64 =
+        Self::EC_EXCEPTION_TYPE_IDS + Self::EXCEPTION_CAPACITY * 8;
+    const EC_SIZE: u64 = Self::EC_EXCEPTION_LAST_TYPE + 8;
     const EXCEPTION_RAW: u64 = 1;
     const EXCEPTION_RUNTIME_PANIC: u64 = 2;
     const EXCEPTION_LOCATED_PANIC: u64 = 3;
@@ -17406,7 +17413,149 @@ impl<'ctx> PlatformIR<'ctx> {
             origin_type.fn_type(&[], false),
         );
         take_origin.set_linkage(verum_llvm::module::Linkage::Internal);
+        let set_type = self.get_or_declare_fn(
+            module,
+            "verum_exception_set_type",
+            void_type.fn_type(&[i64_type.into()], false),
+        );
+        set_type.set_linkage(verum_llvm::module::Linkage::Internal);
+        let take_type = self.get_or_declare_fn(
+            module,
+            "verum_exception_take_type",
+            i64_type.fn_type(&[], false),
+        );
+        take_type.set_linkage(verum_llvm::module::Linkage::Internal);
+        let last_type = self.get_or_declare_fn(
+            module,
+            "verum_exception_last_type",
+            i64_type.fn_type(&[], false),
+        );
+        last_type.set_linkage(verum_llvm::module::Linkage::Internal);
         let trap = self.get_or_declare_fn(module, "llvm.trap", void_type.fn_type(&[], false));
+
+        if set_type.count_basic_blocks() == 0 {
+            let b = ctx.create_builder();
+            b.position_at_end(ctx.append_basic_block(set_type, "entry"));
+            let encoded = set_type
+                .get_first_param()
+                .or_internal("missing exception type tag")?;
+            let ec = b
+                .build_call(get_ctx_fn, &[], "ctx")
+                .or_llvm_err()?
+                .basic_value_or("missing execution context")?
+                .into_pointer_value();
+            // SAFETY: EC_EXCEPTION_PENDING_TYPE is a fixed 8-byte slot in ExecutionContext.
+            let slot = unsafe {
+                b.build_gep(
+                    i8_type,
+                    ec,
+                    &[i64_type.const_int(Self::EC_EXCEPTION_PENDING_TYPE, false)],
+                    "pending_type_slot",
+                )
+            }
+            .or_llvm_err()?;
+            b.build_store(slot, encoded).or_llvm_err()?;
+            b.build_return(None).or_llvm_err()?;
+        }
+
+        if take_type.count_basic_blocks() == 0 {
+            let b = ctx.create_builder();
+            b.position_at_end(ctx.append_basic_block(take_type, "entry"));
+            let ec = b
+                .build_call(get_ctx_fn, &[], "ctx")
+                .or_llvm_err()?
+                .basic_value_or("missing execution context")?
+                .into_pointer_value();
+            // SAFETY: EC_EXCEPTION_HANDLER_COUNT is a fixed 8-byte slot in ExecutionContext.
+            let count_slot = unsafe {
+                b.build_gep(
+                    i8_type,
+                    ec,
+                    &[i64_type.const_int(Self::EC_EXCEPTION_HANDLER_COUNT, false)],
+                    "count_slot",
+                )
+            }
+            .or_llvm_err()?;
+            let count = b
+                .build_load(i64_type, count_slot, "count")
+                .or_llvm_err()?
+                .into_int_value();
+            let in_range = b
+                .build_int_compare(
+                    IntPredicate::ULT,
+                    count,
+                    i64_type.const_int(Self::EXCEPTION_CAPACITY, false),
+                    "has_type_slot",
+                )
+                .or_llvm_err()?;
+            let valid = ctx.append_basic_block(take_type, "valid_slot");
+            let invalid = ctx.append_basic_block(take_type, "invalid_slot");
+            b.build_conditional_branch(in_range, valid, invalid)
+                .or_llvm_err()?;
+            b.position_at_end(invalid);
+            b.build_return(Some(&i64_type.const_zero()))
+                .or_llvm_err()?;
+            b.position_at_end(valid);
+            let scaled = b
+                .build_int_mul(count, i64_type.const_int(8, false), "type_idx_bytes")
+                .or_llvm_err()?;
+            let offset = b
+                .build_int_add(
+                    scaled,
+                    i64_type.const_int(Self::EC_EXCEPTION_TYPE_IDS, false),
+                    "type_slot_off",
+                )
+                .or_llvm_err()?;
+            // SAFETY: count < EXCEPTION_CAPACITY bounds the slot inside EC_EXCEPTION_TYPE_IDS.
+            let slot = unsafe { b.build_gep(i8_type, ec, &[offset], "type_slot") }.or_llvm_err()?;
+            let encoded = b.build_load(i64_type, slot, "encoded_type").or_llvm_err()?;
+            b.build_store(slot, i64_type.const_zero()).or_llvm_err()?;
+            b.build_return(Some(&encoded)).or_llvm_err()?;
+        }
+
+        if last_type.count_basic_blocks() == 0 {
+            let b = ctx.create_builder();
+            b.position_at_end(ctx.append_basic_block(last_type, "entry"));
+            let ec = b
+                .build_call(get_ctx_fn, &[], "ctx")
+                .or_llvm_err()?
+                .basic_value_or("missing execution context")?
+                .into_pointer_value();
+            // SAFETY: EC_EXCEPTION_LAST_TYPE is a fixed 8-byte slot in ExecutionContext.
+            let slot = unsafe {
+                b.build_gep(
+                    i8_type,
+                    ec,
+                    &[i64_type.const_int(Self::EC_EXCEPTION_LAST_TYPE, false)],
+                    "last_type_slot",
+                )
+            }
+            .or_llvm_err()?;
+            let encoded = b
+                .build_load(i64_type, slot, "encoded_last_type")
+                .or_llvm_err()?
+                .into_int_value();
+            let is_none = b
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    encoded,
+                    i64_type.const_zero(),
+                    "is_untyped",
+                )
+                .or_llvm_err()?;
+            let decoded = b
+                .build_int_sub(encoded, i64_type.const_int(1, false), "decoded_type_id")
+                .or_llvm_err()?;
+            let result = b
+                .build_select(
+                    is_none,
+                    i64_type.const_int(u64::MAX, false),
+                    decoded,
+                    "exception_type_id",
+                )
+                .or_llvm_err()?;
+            b.build_return(Some(&result)).or_llvm_err()?;
+        }
 
         self.emit_located_panic(module)?;
         let unpack = self.emit_panic_unpack(module)?;
@@ -17598,6 +17747,46 @@ impl<'ctx> PlatformIR<'ctx> {
                     .or_llvm_err()?
             .basic_value_or("expected basic value")?
                     .into_pointer_value();
+                // Snapshot and clear any pending explicit throw type tag before
+                // running defers or retiring a previous handler slot.
+                // SAFETY: EC_EXCEPTION_PENDING_TYPE is a fixed 8-byte slot in ExecutionContext.
+                let pending_type_ptr = unsafe {
+                    builder
+                        .build_gep(
+                            i8_type,
+                            ec,
+                            &[i64_type.const_int(Self::EC_EXCEPTION_PENDING_TYPE, false)],
+                            "pending_type_p",
+                        )
+                        .or_llvm_err()?
+                };
+                let raw_pending_type = builder
+                    .build_load(i64_type, pending_type_ptr, "raw_pending_type")
+                    .or_llvm_err()?
+                    .into_int_value();
+                builder
+                    .build_store(pending_type_ptr, i64_type.const_zero())
+                    .or_llvm_err()?;
+                let raise_origin = func
+                    .get_nth_param(1)
+                    .or_internal("exception origin missing")?
+                    .into_int_value();
+                let is_raw_throw = builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        raise_origin,
+                        origin_type.const_int(Self::EXCEPTION_RAW, false),
+                        "is_raw_throw",
+                    )
+                    .or_llvm_err()?;
+                let effective_type = builder
+                    .build_select(
+                        is_raw_throw,
+                        raw_pending_type,
+                        i64_type.const_zero(),
+                        "effective_type",
+                    )
+                    .or_llvm_err()?;
                 // SAFETY: GEP at a fixed offset within a known struct layout; the pointer is valid from prior allocation
                 let cnt_ptr = unsafe {
                     builder
@@ -17687,6 +17876,23 @@ impl<'ctx> PlatformIR<'ctx> {
                 builder.position_at_end(publish);
                 builder.build_store(val_ptr, value).or_llvm_err()?;
                 builder.build_store(origin_slot, func.get_nth_param(1).or_internal("exception origin missing")?).or_llvm_err()?;
+                let type_idx_off = builder
+                    .build_int_mul(new_cnt, i64_type.const_int(8, false), "type_idx_off")
+                    .or_llvm_err()?;
+                let type_slot_off = builder
+                    .build_int_add(
+                        type_idx_off,
+                        i64_type.const_int(Self::EC_EXCEPTION_TYPE_IDS, false),
+                        "type_slot_off",
+                    )
+                    .or_llvm_err()?;
+                // SAFETY: new_cnt belonged to the bounded handler stack before the pop.
+                let type_slot = unsafe {
+                    builder
+                        .build_gep(i8_type, ec, &[type_slot_off], "type_slot")
+                        .or_llvm_err()?
+                };
+                builder.build_store(type_slot, effective_type).or_llvm_err()?;
                 // Get jmp_buf pointer (offset 0 of entry)
                 // SAFETY: GEP to compute the end-of-buffer position; the offset is the sum of validated lengths that fit within the allocation
                 let jmpbuf_ptr = unsafe {
@@ -17897,10 +18103,13 @@ impl<'ctx> PlatformIR<'ctx> {
             b.build_call(trap, &[], "").or_llvm_err()?;
             b.build_unreachable().or_llvm_err()?;
             b.position_at_end(forward);
+            let saved_type = b.build_call(take_type, &[], "saved_type").or_llvm_err()?.basic_value_or("panic type")?;
             let value = b.build_call(read, &[], "value").or_llvm_err()?.basic_value_or("panic value")?;
+            b.build_call(set_type, &[saved_type.into()], "").or_llvm_err()?;
             b.build_call(raise, &[value.into(), origin.into()], "").or_llvm_err()?;
             b.build_unreachable().or_llvm_err()?;
             b.position_at_end(decode);
+            b.build_call(take_type, &[], "").or_llvm_err()?;
             let value = b.build_call(read, &[], "value").or_llvm_err()?.basic_value_or("panic value")?;
             let fields = b.build_call(unpack, &[value.into(), origin.into()], "fields").or_llvm_err()?
                 .basic_value_or("panic fields")?;
@@ -17930,10 +18139,46 @@ impl<'ctx> PlatformIR<'ctx> {
                 .build_conditional_branch(present, transfer, empty)
                 .or_llvm_err()?;
             builder.position_at_end(empty);
+            let empty_ec = builder
+                .build_call(get_ctx_fn, &[], "empty_ctx")
+                .or_llvm_err()?
+                .basic_value_or("missing execution context")?
+                .into_pointer_value();
+            // SAFETY: EC_EXCEPTION_LAST_TYPE is a fixed 8-byte slot in ExecutionContext.
+            let empty_last = unsafe {
+                builder.build_gep(
+                    i8_type,
+                    empty_ec,
+                    &[i64_type.const_int(Self::EC_EXCEPTION_LAST_TYPE, false)],
+                    "empty_last_type",
+                )
+            }
+            .or_llvm_err()?;
+            builder.build_store(empty_last, i64_type.const_zero()).or_llvm_err()?;
             builder
                 .build_return(Some(&i64_type.const_zero()))
                 .or_llvm_err()?;
             builder.position_at_end(transfer);
+            let saved_type = builder
+                .build_call(take_type, &[], "saved_type")
+                .or_llvm_err()?
+                .basic_value_or("missing exception type")?;
+            let transfer_ec = builder
+                .build_call(get_ctx_fn, &[], "transfer_ctx")
+                .or_llvm_err()?
+                .basic_value_or("missing execution context")?
+                .into_pointer_value();
+            // SAFETY: EC_EXCEPTION_LAST_TYPE is a fixed 8-byte slot in ExecutionContext.
+            let transfer_last = unsafe {
+                builder.build_gep(
+                    i8_type,
+                    transfer_ec,
+                    &[i64_type.const_int(Self::EC_EXCEPTION_LAST_TYPE, false)],
+                    "transfer_last_type",
+                )
+            }
+            .or_llvm_err()?;
+            builder.build_store(transfer_last, saved_type).or_llvm_err()?;
             let value = builder
                 .build_call(read, &[], "value")
                 .or_llvm_err()?
@@ -17992,12 +18237,19 @@ impl<'ctx> PlatformIR<'ctx> {
             builder.build_call(trap, &[], "").or_llvm_err()?;
             builder.build_unreachable().or_llvm_err()?;
             builder.position_at_end(issued);
+            let saved_type = builder
+                .build_call(take_type, &[], "saved_type")
+                .or_llvm_err()?
+                .basic_value_or("missing exception type")?;
             let value = builder
                 .build_call(read, &[], "value")
                 .or_llvm_err()?
                 .basic_value_or("missing exception value")?
                 .into_int_value();
             if forward {
+                builder
+                    .build_call(set_type, &[saved_type.into()], "")
+                    .or_llvm_err()?;
                 builder
                     .build_call(raise, &[value.into(), origin.into()], "")
                     .or_llvm_err()?;
