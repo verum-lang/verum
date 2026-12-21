@@ -60,7 +60,15 @@ fn scoped_borrows_survive_compiled_and_interface_only_publication() {
         let signature = metadata.functions.get(&Text::from("archive.equalities.measure")).unwrap()
             .source_signature.as_ref().unwrap();
         assert_eq!(verum_ast::source_signature::scoped_borrow_operands(signature).unwrap().arguments.as_slice(), &[1]);
-        let mut named_only = bytes.clone();
+        // `carried` emits `payload_only_inputs` (VBC 2.150+), so check VBC 2.131
+        // scoped-borrow compatibility on a fixture without `payload_only_inputs`.
+        let scoped_only_api = r#"module archive.equalities;
+            public fn measure(dst: &mut &[Byte], @noescape temp: &[Byte]) -> Int {
+                temp.len()
+            }
+        "#;
+        let scoped_only_bytes = verum_vbc::serialize::serialize_module(&produce(scoped_only_api, interface)).unwrap();
+        let mut named_only = scoped_only_bytes.clone();
         named_only[6..8].copy_from_slice(&verum_vbc::format::SCOPED_BORROWS_VERSION.to_le_bytes());
         assert!(verum_vbc::deserialize::deserialize_module_validated(&named_only).is_ok());
         for eager in [false, true] {
@@ -90,10 +98,13 @@ fn scoped_borrows_survive_compiled_and_interface_only_publication() {
                 }
             }
         }
-        let mut previous = bytes.clone();
+        let mut previous = scoped_only_bytes.clone();
         previous[6..8].copy_from_slice(&130u16.to_le_bytes());
         let error = verum_vbc::deserialize::deserialize_module_validated(&previous).unwrap_err();
         assert!(error.to_string().contains("scoped parameter borrows require VBC 2.131"), "{error}");
+        let mut pre_payload = bytes.clone();
+        pre_payload[6..8].copy_from_slice(&verum_vbc::format::SCOPED_BORROWS_VERSION.to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module_validated(&pre_payload).is_err());
         let mut previous = verum_types::core_metadata::encode_metadata(&metadata).unwrap();
         previous[8..12].copy_from_slice(&38u32.to_le_bytes());
         assert!(verum_types::core_metadata::decode_metadata(&previous).unwrap_err().contains("unsupported metadata schema"));

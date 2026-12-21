@@ -2064,6 +2064,17 @@ impl<'a> Validator<'a> {
 
     fn call_target(&mut self, id: u32, function_count: u32) -> Option<u32> {
         if id < function_count { return Some(id); }
+        if self.unit == Unit::ArchiveMember
+            && id < crate::module::XMOD_CALL_ID_BAND_BASE
+            && self
+                .module
+                .functions
+                .iter()
+                .enumerate()
+                .any(|(index, func)| func.id.0 as usize != index)
+        {
+            return None;
+        }
         match self.call_targets.get(&id) {
             Some(ExternalTarget::Defined(slot)) => Some(*slot),
             Some(ExternalTarget::Imported) => None,

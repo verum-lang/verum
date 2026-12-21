@@ -63,7 +63,7 @@ PRELUDE_SOURCE = CORE / "mod.vr"
 # the only way this number goes down that also removes a hazard.
 # 606 since T5745: renamed six non-platform collisions (`decode_pg_entry`,
 # `step_inverse`, `json_to_config_value`, `json_from_config_value`,
-# `register_json_format`, `msfs_stratum_tag`) and prefixed six Windows
+# `register_json_format`, `math_stratum_tag`) and prefixed six Windows
 # winsock2 socket options (`winsock_set_ip_tos`, `winsock_set_ip_recvtos`,
 # `winsock_set_ipv6_tclass`, `winsock_set_ipv6_recvtclass`,
 # `winsock_join_multicast_v4`, `winsock_leave_multicast_v4`) matching the

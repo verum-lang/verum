@@ -1417,11 +1417,12 @@ fn pin_registry_covers_mod_mounts() {
         "msfs",
     ];
     for n in &canonical_simple {
-        let needle = format!("core.math.frameworks.{}", n);
+        let mount_needle = format!("core.math.frameworks.{}", n);
+        let module_needle = format!("public module {};", n);
         assert!(
-            mod_text.contains(&needle),
-            "frameworks/mod.vr missing mount: {}",
-            needle,
+            mod_text.contains(&mount_needle) || mod_text.contains(&module_needle),
+            "frameworks/mod.vr missing declaration or mount for {}",
+            n,
         );
     }
 

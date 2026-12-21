@@ -79,7 +79,7 @@ public type Stratum is
     | L_Abs;
 
 /// Canonical string tag of a `Stratum`.
-public fn stratum_tag(s: Stratum) -> Text {
+public fn math_stratum_tag(s: Stratum) -> Text {
     match s {
         Stratum.L_Fnd     => "L_Fnd",
         Stratum.L_Cls     => "L_Cls",
@@ -247,8 +247,8 @@ implement StrictInclusionWitness for ConcreteStrictInclusionWitness {
     fn exhibitor_identifier(self) -> Text { self.exhibitor_id.clone() }
     fn outer_stratum(self) -> Stratum { self.outer }
     fn inner_stratum(self) -> Stratum { self.inner }
-    fn outer_stratum_tag(self) -> Text { stratum_tag(self.outer) }
-    fn inner_stratum_tag(self) -> Text { stratum_tag(self.inner) }
+    fn outer_stratum_tag(self) -> Text { math_stratum_tag(self.outer) }
+    fn inner_stratum_tag(self) -> Text { math_stratum_tag(self.inner) }
     fn outer_membership_witness(self) -> StratumMembershipWitness {
         self.outer_membership.clone()
     }

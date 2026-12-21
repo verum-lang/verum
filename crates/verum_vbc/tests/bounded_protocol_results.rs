@@ -1004,7 +1004,16 @@ fn actual_mapped_iterator_nth_back_uses_the_inherited_item_equation() {
         ItemKind::Module(decl) => decl.items.is_none(),
         ItemKind::Type(decl) => decl.name.as_str() == "Maybe",
         ItemKind::Impl(decl) if matches!(&decl.kind, ImplKind::Inherent(ty) if verum_ast::pretty::format_type(ty) == "Maybe<T>") => {
-            decl.items.retain(|item| matches!(&item.kind, ImplItemKind::Function(fun) if matches!(fun.name.as_str(), "map" | "is_none")));
+            decl.items.retain_mut(|item| match &mut item.kind {
+                ImplItemKind::Function(fun) if matches!(fun.name.as_str(), "map" | "is_none") => {
+                    if fun.is_pure {
+                        let evidence = verum_ast::source_signature::PureWriteEvidence::supplied(fun);
+                        verum_ast::source_signature::set_pure_write_evidence(fun, evidence);
+                    }
+                    true
+                }
+                _ => false,
+            });
             !decl.items.is_empty()
         }
         _ => false,
