@@ -796,7 +796,7 @@ impl VbcCodegen {
 
     /// Imported sums can provide their full layout without callable constructor
     /// entries. The declaration that owns the payload also owns its tag.
-    fn descriptor_variant<'d>(
+    pub(super) fn descriptor_variant<'d>(
         &self,
         descriptor: &'d crate::types::TypeDescriptor,
         name: &str,

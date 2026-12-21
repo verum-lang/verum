@@ -671,3 +671,215 @@ fn make<T: Copy>(counter: &mut Count, x: T) -> (T, Watch) {
         }
     }
 }
+
+fn run_with_maybe(body: &str, bootstrap: bool) -> i64 {
+    let source = format!("{DECLARATIONS}\nmount core.base.maybe.Maybe;\n{body}");
+    let ast = Parser::new(&source).parse_module().expect("source grammar");
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("return_transfer"));
+    canonical_drop::initialize(&mut codegen);
+    static RESULT: std::sync::OnceLock<VbcModule> = std::sync::OnceLock::new();
+    let result = RESULT.get_or_init(|| {
+        let unit = selected_stdlib::nominal_declaration("base/result.vr", "Result", 1);
+        VbcCodegen::with_config(CodegenConfig::new("core.base.result"))
+            .compile_module(&unit)
+            .expect("canonical Result declaration")
+    });
+    static MAYBE: std::sync::OnceLock<VbcModule> = std::sync::OnceLock::new();
+    let maybe = MAYBE.get_or_init(|| {
+        let unit = selected_stdlib::nominal_declaration("base/maybe.vr", "Maybe", 2);
+        VbcCodegen::with_config(CodegenConfig::new("core.base.maybe"))
+            .compile_module(&unit)
+            .expect("canonical Maybe declaration")
+    });
+    codegen.import_archive_module_types(result);
+    codegen.import_archive_module_types(maybe);
+    let module = if bootstrap {
+        codegen.collect_unit_declarations(&[&ast]).expect("collect");
+        codegen
+            .compile_unit_items(&[&ast], ItemFailurePolicy::Strict)
+            .expect("compile");
+        codegen.finalize_module_from_state().expect("finalize")
+    } else {
+        codegen.compile_additional_module(&ast).expect("compile")
+    };
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&module).unwrap(),
+    )
+    .unwrap();
+    let mut answer = None;
+    for img in [module, wire] {
+        let probe = img.find_function_by_name("return_transfer.probe").unwrap();
+        let value = Interpreter::try_new_validated(Arc::new(img))
+            .expect("validated interpreter")
+            .execute_function(probe)
+            .expect("execution")
+            .as_i64();
+        if let Some(prev) = answer {
+            assert_eq!(value, prev, "wire result");
+        }
+        answer = Some(value);
+    }
+    answer.unwrap()
+}
+
+#[test]
+fn let_else_retires_nested_variant_field_once_for_affine_generic_and_temporary_records() {
+    // 1. Exact T4646 shape: generic PendingSlot<F>.into_future using `let ... else`.
+    let pending_slot = r#"
+type affine PendingSlot<F> is { child: Maybe<F> };
+implement<F> PendingSlot<F> {
+    fn into_future(self) -> F {
+        let PendingSlot { child: Maybe.Some(value) } = self else {
+            unreachable()
+        };
+        value
+    }
+}
+fn probe() -> Int {
+    let mut counter = Count { value: 0 };
+    {
+        let slot = PendingSlot { child: Maybe.Some(Watch { counter: &mut counter, digit: 7 }) };
+        let extracted = slot.into_future();
+        if counter.value != 0 { return -1; }
+        let _keep = extracted.digit;
+    }
+    counter.value
+}
+"#;
+    for bootstrap in [false, true] {
+        assert_eq!(run_with_maybe(pending_slot, bootstrap), 7, "bootstrap={bootstrap}");
+    }
+
+    // 2. Multi-field PairSlot<A, B>: sibling drops inside into_second, extracted B drops in caller;
+    //    on unmatched `else`, both sibling and unmatched payload drop once.
+    let pair_slot = r#"
+type affine PairSlot<A, B> is { sibling: A, child: Result<B, Watch> };
+implement<A, B> PairSlot<A, B> {
+    fn into_ok_or_zero(self) -> Int {
+        let PairSlot { sibling: _, child: Result.Ok(value) } = self else {
+            return 0;
+        };
+        let _unused = value;
+        1
+    }
+    fn extract_ok(self) -> B {
+        let PairSlot { sibling: _, child: Result.Ok(value) } = self else {
+            unreachable()
+        };
+        value
+    }
+}
+fn probe() -> Int {
+    let mut counter = Count { value: 0 };
+    {
+        let p: PairSlot<Watch, Watch> = PairSlot {
+            sibling: Watch { counter: &mut counter, digit: 1 },
+            child: Result.Ok(Watch { counter: &mut counter, digit: 2 }),
+        };
+        let got = p.extract_ok();
+        // Sibling (1) dropped at extract_ok exit; extracted (2) still live!
+        if counter.value != 1 { return -10 - counter.value; }
+        let _ = got.digit;
+    }
+    // Extracted (2) dropped on inner scope exit -> 12.
+    if counter.value != 12 { return -20 - counter.value; }
+    // Unmatched `else` path drops both sibling (3) and Err payload (4) once.
+    let p_err: PairSlot<Watch, Watch> = PairSlot {
+        sibling: Watch { counter: &mut counter, digit: 3 },
+        child: Result.Err(Watch { counter: &mut counter, digit: 4 }),
+    };
+    if p_err.into_ok_or_zero() != 0 { return -30; }
+    // Both 3 and 4 ran once -> 1243 or 1234 (reverse field order: child(4) then sibling(3) or vice versa).
+    if counter.value != 1243 && counter.value != 1234 { return -40 - counter.value; }
+    // Discarded bound value inside function drops once too.
+    let mut disc = Count { value: 0 };
+    let p_disc: PairSlot<Watch, Watch> = PairSlot {
+        sibling: Watch { counter: &mut disc, digit: 5 },
+        child: Result.Ok(Watch { counter: &mut disc, digit: 6 }),
+    };
+    if p_disc.into_ok_or_zero() != 1 { return -50; }
+    // Bound value (6) dropped on lexical exit before parameter self's sibling (5) -> 65.
+    disc.value
+}
+"#;
+    for bootstrap in [false, true] {
+        assert_eq!(run_with_maybe(pair_slot, bootstrap), 65, "bootstrap={bootstrap}");
+    }
+
+    // 3. Temporary scrutinee + 3-level nested destructuring + panic-unwind inside else.
+    let temp_and_nested = r#"
+type affine Inner<T> is { leaf: Maybe<T> };
+type affine Outer<T> is { sib: Watch, mid: Result<Inner<T>, Watch> };
+fn make_outer(c: &mut Count, ok: Bool) -> Outer<Watch> {
+    if ok {
+        Outer {
+            sib: Watch { counter: c, digit: 1 },
+            mid: Result.Ok(Inner { leaf: Maybe.Some(Watch { counter: c, digit: 2 }) }),
+        }
+    } else {
+        Outer {
+            sib: Watch { counter: c, digit: 3 },
+            mid: Result.Err(Watch { counter: c, digit: 4 }),
+        }
+    }
+}
+fn extract_temp(c: &mut Count) -> Watch {
+    let Outer { sib: _, mid: Result.Ok(Inner { leaf: Maybe.Some(w) }) } = make_outer(c, true) else {
+        unreachable()
+    };
+    w
+}
+fn fail_temp(c: &mut Count) -> Int {
+    let Outer { sib: _, mid: Result.Ok(Inner { leaf: Maybe.Some(w) }) } = make_outer(c, false) else {
+        throw 99;
+    };
+    w.digit
+}
+fn probe() -> Int {
+    let mut c1 = Count { value: 0 };
+    {
+        let w = extract_temp(&mut c1);
+        if c1.value != 1 { return -1 - c1.value; }
+        let _ = w.digit;
+    }
+    if c1.value != 12 { return -100 - c1.value; }
+
+    let mut c2 = Count { value: 0 };
+    let caught: Int = try { fail_temp(&mut c2) } recover |code: Int| { code };
+    if caught != 99 { return -200; }
+    if c2.value != 43 && c2.value != 34 { return -300 - c2.value; }
+    73
+}
+"#;
+    for bootstrap in [false, true] {
+        assert_eq!(
+            run_with_maybe(temp_and_nested, bootstrap),
+            73,
+            "bootstrap={bootstrap}"
+        );
+    }
+
+    // 4. Negative control: ordinary non-affine named record is NOT mutated/cleared by `let ... else`.
+    let non_affine_observed = r#"
+type Plain is { tag: Int, item: Maybe<Int> };
+fn probe() -> Int {
+    let p = Plain { tag: 10, item: Maybe.Some(63) };
+    let Plain { tag: _, item: Maybe.Some(v) } = p else {
+        return -1;
+    };
+    let check = match p.item {
+        Maybe.Some(orig) => orig,
+        Maybe.None => -999,
+    };
+    if check != 63 { return -2; }
+    p.tag + v
+}
+"#;
+    for bootstrap in [false, true] {
+        assert_eq!(
+            run_with_maybe(non_affine_observed, bootstrap),
+            73,
+            "bootstrap={bootstrap}"
+        );
+    }
+}

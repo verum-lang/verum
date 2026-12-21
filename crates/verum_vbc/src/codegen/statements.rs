@@ -1806,11 +1806,61 @@ impl VbcCodegen {
         value: &verum_ast::Expr,
         else_block: &verum_ast::Block,
     ) -> CodegenResult<Option<Reg>> {
-        let (value_reg, ty) = self.compile_pattern_subject(value)?;
+        let (mut value_reg, ty) = self.compile_pattern_subject(value)?;
+        let expanded_ty = ty
+            .as_ref()
+            .and_then(|t| self.expand_declared_alias(t.clone()))
+            .or_else(|| ty.clone());
+        let temporary = self.owns_pattern_temporary(value, value_reg);
+        let can_extract = expanded_ty.as_ref().is_some_and(|t| {
+            !matches!(t, crate::types::TypeRef::Reference { .. })
+                && self.can_extract_pattern_field(t)
+        });
+        let named_affine = !temporary
+            && can_extract
+            && expanded_ty.as_ref().is_some_and(|t| {
+                matches!(
+                    self.value_resource_discipline(t),
+                    verum_common::ResourceDiscipline::Affine
+                        | verum_common::ResourceDiscipline::Linear
+                ) || t
+                    .base_type_id()
+                    .and_then(|id| self.type_by_id(id))
+                    .is_some_and(|d| {
+                        matches!(
+                            d.resource_discipline,
+                            verum_common::ResourceDiscipline::Affine
+                                | verum_common::ResourceDiscipline::Linear
+                        )
+                    })
+            })
+            && Self::named_place_binding(value)
+                .and_then(|name| self.ctx.lookup_var(name))
+                .is_some_and(|binding| {
+                    binding.reg == value_reg
+                        && !binding.is_cell
+                        && binding.pattern_alias.is_none()
+                        && matches!(
+                            binding.kind,
+                            super::RegisterKind::Local | super::RegisterKind::Parameter
+                        )
+                });
+        let can_transfer = (temporary || named_affine) && can_extract;
+
+        let owned_temporary = if temporary && can_extract {
+            let owned_ty = expanded_ty
+                .as_ref()
+                .expect("can_extract requires an expanded declaration");
+            value_reg = self.own_pattern_subject(value_reg, owned_ty);
+            Some(owned_ty.clone())
+        } else {
+            None
+        };
 
         // Scope the pattern evidence to its test. The else block may
         // contain unrelated patterns and does not inherit this declaration.
-        let previous = self.enter_scrutinee_type_for_bind(value, ty.as_ref(), std::iter::once(pattern));
+        let previous =
+            self.enter_scrutinee_type_for_bind(value, ty.as_ref(), std::iter::once(pattern));
         let match_reg = self.ctx.alloc_temp();
         self.compile_pattern_test(pattern, value_reg, match_reg)?;
         self.exit_scrutinee_type_for_bind(previous);
@@ -1825,8 +1875,21 @@ impl VbcCodegen {
             });
         self.ctx.free_temp(match_reg);
 
-        // Else block (must diverge)
-        self.compile_block_with_demand(else_block, ResultDemand::Discarded)?;
+        // Else block (must diverge). If a temporary scrutinee was owned before
+        // the enclosing block installed a lexical unwind region, protect it on
+        // the diverging panic/throw path without interfering with return/break.
+        if let Some(owned_ty) = owned_temporary.as_ref() {
+            let mut initialized = verum_common::Set::new();
+            initialized.insert(value_reg);
+            let else_unwind = self.begin_initialized_unwind(initialized);
+            let compiled = self.compile_block_with_demand(else_block, ResultDemand::Discarded);
+            let mut owners = verum_common::List::new();
+            owners.push((value_reg, owned_ty.clone()));
+            self.end_local_unwind(else_unwind, owners);
+            compiled?;
+        } else {
+            self.compile_block_with_demand(else_block, ResultDemand::Discarded)?;
+        }
         // Note: else block should return/break/continue/panic, so no fallthrough
 
         // Bind pattern
@@ -1834,11 +1897,211 @@ impl VbcCodegen {
         // T0147: carry the scrutinee's static type into the bind, exactly
         // as `compile_match` does — otherwise the payload binding loses
         // its type and a field access on it mis-resolves.
-        let bind_prev = self.enter_scrutinee_type_for_bind(value, ty.as_ref(), std::iter::once(pattern));
+        let bind_prev =
+            self.enter_scrutinee_type_for_bind(value, ty.as_ref(), std::iter::once(pattern));
         self.compile_pattern_bind_from_expr(pattern, value_reg, value, ty.as_ref())?;
         self.exit_scrutinee_type_for_bind(bind_prev);
 
+        if can_transfer
+            && let Some(owner_ty) = expanded_ty.as_ref()
+        {
+            self.transfer_let_else_pattern_fields(pattern, value_reg, owner_ty)?;
+        }
+
         Ok(None)
+    }
+
+    /// Detach extracted owned/drop-bearing/generic fields from a retiring
+    /// `let ... else` scrutinee after the match succeeds, transferring lexical
+    /// ownership to each newly bound local so neither the scrutinee nor the
+    /// bound local double-drops the payload.
+    fn transfer_let_else_pattern_fields(
+        &mut self,
+        pattern: &verum_ast::Pattern,
+        owner: Reg,
+        ty: &crate::types::TypeRef,
+    ) -> CodegenResult<()> {
+        use super::value_uses::PatternProjection;
+        use crate::types::TypeRef;
+        use verum_ast::{PatternKind, VariantPatternData};
+        use verum_common::{List, ResourceDiscipline};
+
+        const MAX_PATTERN_TRANSFER_STEPS: usize = 4096;
+
+        let mut pending: List<(&verum_ast::Pattern, TypeRef, List<PatternProjection>)> =
+            List::new();
+        pending.push((pattern, ty.clone(), List::new()));
+        let mut leaves: List<(&str, TypeRef, List<PatternProjection>)> = List::new();
+        let mut steps = 0usize;
+
+        while let Some((pat, current_ty, path)) = pending.pop() {
+            steps += 1;
+            if steps > MAX_PATTERN_TRANSFER_STEPS {
+                return Err(CodegenError::internal(
+                    "let-else pattern ownership transfer exceeded step budget",
+                ));
+            }
+            let current_ty = self
+                .expand_declared_alias(current_ty.clone())
+                .unwrap_or(current_ty);
+            match &pat.kind {
+                PatternKind::Paren(inner) => {
+                    pending.push((inner, current_ty, path));
+                }
+                PatternKind::Ident {
+                    name,
+                    by_ref: false,
+                    subpattern: None,
+                    ..
+                } => {
+                    leaves.push((name.as_str(), current_ty, path));
+                }
+                PatternKind::Tuple(parts) => {
+                    let TypeRef::Tuple(elements) = current_ty else {
+                        continue;
+                    };
+                    if parts.len() != elements.len() {
+                        continue;
+                    }
+                    for (index, (part, element)) in parts.iter().zip(elements).enumerate() {
+                        let mut child = path.clone();
+                        child.push(PatternProjection::Field(index as u32));
+                        pending.push((part, element, child));
+                    }
+                }
+                PatternKind::Variant {
+                    path: tag,
+                    data: Some(VariantPatternData::Tuple(parts)),
+                } if self.can_extract_sum_field(&current_ty) => {
+                    let Some(verum_ast::PathSegment::Name(name)) = tag.segments.last() else {
+                        continue;
+                    };
+                    let Some(descriptor) = current_ty
+                        .base_type_id()
+                        .and_then(|id| self.type_by_id(id))
+                    else {
+                        continue;
+                    };
+                    let Some(variant) = self.descriptor_variant(descriptor, name.as_str()) else {
+                        continue;
+                    };
+                    let variant_tag = variant.tag;
+                    if parts.len() != variant.fields.len() {
+                        continue;
+                    }
+                    for (index, part) in parts.iter().enumerate() {
+                        let index = index as u32;
+                        let Some(field) = self.projected_variant_field(&current_ty, variant_tag, index)
+                        else {
+                            continue;
+                        };
+                        let mut child = path.clone();
+                        child.push(PatternProjection::Variant(index));
+                        pending.push((part, field, child));
+                    }
+                }
+                PatternKind::Record {
+                    path: tag, fields, ..
+                }
+                | PatternKind::Variant {
+                    path: tag,
+                    data: Some(VariantPatternData::Record { fields, .. }),
+                } => {
+                    let Some(descriptor) = current_ty
+                        .base_type_id()
+                        .and_then(|id| self.type_by_id(id))
+                    else {
+                        continue;
+                    };
+                    let (slots, variant_tag) = if self.can_extract_sum_field(&current_ty) {
+                        let Some(verum_ast::PathSegment::Name(name)) = tag.segments.last() else {
+                            continue;
+                        };
+                        let Some(variant) = self.descriptor_variant(descriptor, name.as_str())
+                        else {
+                            continue;
+                        };
+                        (&variant.fields, Some(variant.tag))
+                    } else if matches!(pat.kind, PatternKind::Record { .. })
+                        && self.can_extract_record_field(&current_ty)
+                        && self.source_nominal_type_id(&tag.to_string())
+                            == Some(Some(descriptor.id))
+                    {
+                        (&descriptor.fields, None)
+                    } else {
+                        continue;
+                    };
+                    for field in fields {
+                        let Some(index) = slots.iter().position(|slot| {
+                            self.ctx
+                                .strings
+                                .get(slot.name.0 as usize)
+                                .is_some_and(|name| name == field.name.as_str())
+                        }) else {
+                            continue;
+                        };
+                        let (declaration, projection) = if let Some(tag) = variant_tag {
+                            (
+                                self.projected_variant_field(&current_ty, tag, index as u32),
+                                PatternProjection::Variant(index as u32),
+                            )
+                        } else {
+                            (
+                                self.declared_field_at(&current_ty, index),
+                                PatternProjection::Field(index as u32),
+                            )
+                        };
+                        let Some(declaration) = declaration else {
+                            continue;
+                        };
+                        let mut child = path.clone();
+                        child.push(projection);
+                        if let Some(nested) = &field.pattern {
+                            pending.push((nested, declaration, child));
+                        } else {
+                            leaves.push((field.name.as_str(), declaration, child));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (name, field_ty, path) in leaves {
+            let Some(binding) = self.ctx.lookup_var(name) else {
+                continue;
+            };
+            if binding.pattern_alias != Some(super::registers::PatternAlias::Scrutinee) {
+                continue;
+            }
+            if path.is_empty() && binding.reg == owner {
+                continue;
+            }
+            let (reg, id) = (binding.reg, binding.binding_id);
+            let needs_ownership = self
+                .ctx
+                .registers
+                .value_uses
+                .active
+                .get(&reg)
+                .is_some_and(|fact| {
+                    fact.id == id
+                        && (field_ty.is_generic()
+                            || matches!(
+                                fact.discipline,
+                                ResourceDiscipline::Affine | ResourceDiscipline::Linear
+                            )
+                            || self.declaration_requires_drop(&field_ty))
+                });
+            if needs_ownership {
+                self.ctx.clear_projected_slot(owner, &path);
+                if let Some(binding) = self.ctx.lookup_var_mut(name) {
+                    binding.pattern_alias = None;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Compiles a defer statement.
