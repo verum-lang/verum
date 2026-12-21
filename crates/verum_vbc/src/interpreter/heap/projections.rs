@@ -262,6 +262,22 @@ impl Heap {
         self.slice_access(slice, Capabilities::READ)
     }
 
+    /// Verify write authority, live CBGR owner (when offset != 0), non-null pointer,
+    /// and non-zero element count before storing through a `FatRef` (T0829).
+    pub(crate) fn writable_slice_access(&self, slice: FatRef) -> InterpreterResult<Capabilities> {
+        let access = self.slice_access(slice, Capabilities::WRITE)?;
+        if slice.is_null() {
+            return Err(InterpreterError::NullPointer);
+        }
+        if slice.len() == 0 {
+            return Err(InterpreterError::IndexOutOfBounds {
+                index: 0,
+                length: 0,
+            });
+        }
+        Ok(access)
+    }
+
     /// Check the requested rights against the live owner of an issued array view.
     pub(crate) fn slice_access(&self, slice: FatRef, required: u16) -> InterpreterResult<Capabilities> {
         let access = if slice.offset == 0 { slice.capabilities() } else { self.array_slice_owner(slice)?.2 };

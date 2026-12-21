@@ -78,6 +78,7 @@ pub mod progress;
 pub mod report;
 pub mod snapshot;
 pub mod watch;
+pub mod worker;
 
 use crate::directive::{DirectiveError, Level, TestDirectives, Tier, discover_tests};
 use crate::executor::{
@@ -197,6 +198,16 @@ pub struct RunnerConfig {
     pub show_diff: bool,
     /// Quiet mode (only show failures)
     pub quiet: bool,
+    /// Execution isolation mode (`None`, `Worker`, or `Process`).
+    pub isolation: isolation::IsolationLevel,
+    /// Optional custom worker executable path (defaults to current_exe()).
+    pub worker_program: Option<PathBuf>,
+    /// Optional custom arguments for `worker_program` (empty defaults to `["__worker"]`).
+    pub worker_args: List<Text>,
+    /// Per-worker RSS ceiling in bytes before cleanly recycling between specs.
+    pub worker_max_rss_bytes: u64,
+    /// Outer grace period in milliseconds beyond per-spec timeout before force-killing a worker.
+    pub worker_timeout_grace_ms: u64,
 }
 
 impl Default for RunnerConfig {
@@ -238,6 +249,11 @@ impl Default for RunnerConfig {
             coverage: false,
             show_diff: true,
             quiet: false,
+            isolation: isolation::IsolationLevel::None,
+            worker_program: None,
+            worker_args: List::new(),
+            worker_max_rss_bytes: worker::DEFAULT_WORKER_MAX_RSS_BYTES,
+            worker_timeout_grace_ms: worker::DEFAULT_WORKER_TIMEOUT_GRACE_MS,
         }
     }
 }
@@ -424,7 +440,7 @@ fn inflight_begin() -> std::path::PathBuf {
     p
 }
 
-fn inflight_note(path: &str) {
+pub(crate) fn inflight_note(path: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -522,11 +538,17 @@ impl VTestRunner {
         &self,
         tests: List<TestDirectives>,
     ) -> Result<(List<TestResult>, RunSummary), RunnerError> {
-        // Warm up the stdlib cache before parallel execution.
-        // Without this, multiple parallel tests race to load the stdlib,
-        // causing contention and intermittent failures.
-        // We use the first test's path so find_workspace_root() resolves correctly.
-        if verum_compiler::get_cached_stdlib_registry().is_none() {
+        let use_workers = matches!(
+            self.config.isolation,
+            isolation::IsolationLevel::Worker | isolation::IsolationLevel::Process
+        ) || tests.iter().any(|t| {
+            matches!(t.isolation.as_deref(), Some("worker") | Some("process"))
+        });
+
+        // Warm up the stdlib cache before parallel execution only in in-process
+        // (`--isolation none`) mode. In worker/process mode, the orchestrator
+        // never runs Verum directly; each worker warms its own process-local cache.
+        if !use_workers && verum_compiler::get_cached_stdlib_registry().is_none() {
             let warmup_path = tests
                 .first()
                 .map(|t| PathBuf::from(&t.source_path))
@@ -559,43 +581,6 @@ impl VTestRunner {
         // Create live stats for progress tracking
         let stats = Arc::new(LiveStats::new(total));
 
-        // Memory watchdog: monitor RSS and trigger fail-fast if memory exceeds 8GB.
-        // This protects against in-process tests (direct library integration) that
-        // cannot be constrained by setrlimit since they share the vtest process.
-        let watchdog_stats = stats.clone();
-        let _memory_watchdog = tokio::spawn(async move {
-            const MAX_RSS_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8GB
-            const CHECK_INTERVAL: Duration = Duration::from_secs(2);
-            loop {
-                tokio::time::sleep(CHECK_INTERVAL).await;
-                if watchdog_stats.should_stop() {
-                    break;
-                }
-                if let Some(rss) = get_current_rss_bytes() {
-                    if rss > MAX_RSS_BYTES {
-                        eprintln!(
-                            "[vtest] MEMORY WATCHDOG: RSS {} MB exceeds {} MB limit — stopping tests",
-                            rss / (1024 * 1024),
-                            MAX_RSS_BYTES / (1024 * 1024),
-                        );
-                        watchdog_stats.stop_with(format!(
-                            "the memory watchdog stopped the run at RSS {} MB (limit {} MB); \
-                             the specs it never reached are the tail of the discovery order",
-                            rss / (1024 * 1024),
-                            MAX_RSS_BYTES / (1024 * 1024),
-                        ));
-                        break;
-                    }
-                }
-            }
-        });
-
-        // Create a semaphore for parallel execution
-        let semaphore = Arc::new(Semaphore::new(self.config.parallel));
-
-        // Create results collector (thread-safe)
-        let results = Arc::new(Mutex::new(List::new()));
-
         // Setup progress bar if enabled
         let progress_bar = if self.config.show_progress && !self.config.verbose {
             let pb = ProgressBar::new(total as u64);
@@ -610,118 +595,171 @@ impl VTestRunner {
             None
         };
 
-        // Run tests in parallel with fail-fast support
-        let fail_fast = self.config.fail_fast;
-        let retry_count = self.config.retry_failed;
-
-        let futures: Vec<_> = tests
-            .into_iter()
-            .map(|directives| {
-                let semaphore = semaphore.clone();
-                let stats = stats.clone();
-                let results = results.clone();
-                let progress_bar = progress_bar.clone();
-                let executor = self.executor.clone();
-
-                async move {
-                    // Check if we should stop (fail-fast triggered)
-                    if stats.should_stop() {
-                        return;
+        let results = if use_workers {
+            let effective_mode = match self.config.isolation {
+                isolation::IsolationLevel::Process => isolation::IsolationLevel::Process,
+                _ => isolation::IsolationLevel::Worker,
+            };
+            let pool_cfg = worker::WorkerPoolConfig {
+                parallel: self.config.parallel,
+                isolation: effective_mode,
+                executor_config: self.config.executor_config.clone(),
+                worker_program: self.config.worker_program.clone(),
+                worker_args: self.config.worker_args.clone(),
+                max_worker_rss_bytes: self.config.worker_max_rss_bytes,
+                timeout_grace_ms: self.config.worker_timeout_grace_ms,
+                fail_fast: self.config.fail_fast,
+                retry_count: self.config.retry_failed,
+            };
+            let (worker_results, _pids) = worker::run_tests_in_workers(
+                tests,
+                pool_cfg,
+                stats.clone(),
+                progress_bar.clone(),
+            )
+            .await?;
+            worker_results
+        } else {
+            // Memory watchdog: monitor RSS and trigger fail-fast if memory exceeds 8GB.
+            // This protects against in-process tests (direct library integration) that
+            // cannot be constrained by setrlimit since they share the vtest process.
+            let watchdog_stats = stats.clone();
+            let _memory_watchdog = tokio::spawn(async move {
+                const MAX_RSS_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8GB
+                const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+                loop {
+                    tokio::time::sleep(CHECK_INTERVAL).await;
+                    if watchdog_stats.should_stop() {
+                        break;
                     }
-
-                    // Acquire permit from semaphore
-                    let _permit = match semaphore.acquire().await {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    };
-
-                    // Check again after acquiring permit
-                    if stats.should_stop() {
-                        return;
-                    }
-
-                    // BREADCRUMB BEFORE THE WORK, NOT AFTER (T0829).
-                    //
-                    // When the runner dies mid-sweep — CI run 32122539690
-                    // ended in glibc's `malloc(): invalid size (unsorted)`
-                    // followed by SIGABRT — the log holds eleven thousand
-                    // lines of phase chatter and not one spec path, so the
-                    // crash cannot be attributed to a file. A result line
-                    // is printed after a test finishes, which is exactly
-                    // the case a crash denies.
-                    //
-                    // Off unless `VTEST_TRACE_SPEC` is set: at parallel 4
-                    // this is one line per spec and would drown a normal
-                    // run. With it set, the last line before the abort
-                    // names the suspects.
-                    if std::env::var_os("VTEST_TRACE_SPEC").is_some() {
-                        eprintln!("[vtest] START {}", directives.source_path);
-                    }
-                    // The file costs nothing to read and survives a SIGSEGV.
-                    inflight_note(&directives.source_path);
-
-                    // Execute the test with optional retries
-                    let mut result = match executor.execute(directives.clone()).await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            // Create an error result
-                            TestResult {
-                                directives: directives.clone(),
-                                outcomes: vec![TestOutcome::Error {
-                                    tier: Tier::Tier0,
-                                    error: e.to_string().into(),
-                                }]
-                                .into(),
-                                total_duration: Duration::ZERO,
-                            }
-                        }
-                    };
-
-                    // Retry failed tests if configured
-                    for _ in 0..retry_count {
-                        if result.all_pass() {
+                    if let Some(rss) = get_current_rss_bytes() {
+                        if rss > MAX_RSS_BYTES {
+                            eprintln!(
+                                "[vtest] MEMORY WATCHDOG: RSS {} MB exceeds {} MB limit — stopping tests",
+                                rss / (1024 * 1024),
+                                MAX_RSS_BYTES / (1024 * 1024),
+                            );
+                            watchdog_stats.stop_with(format!(
+                                "the memory watchdog stopped the run at RSS {} MB (limit {} MB); \
+                                 the specs it never reached are the tail of the discovery order",
+                                rss / (1024 * 1024),
+                                MAX_RSS_BYTES / (1024 * 1024),
+                            ));
                             break;
                         }
-                        // Retry
-                        result = match executor.execute(directives.clone()).await {
-                            Ok(r) => r,
-                            Err(e) => TestResult {
-                                directives: directives.clone(),
-                                outcomes: vec![TestOutcome::Error {
-                                    tier: Tier::Tier0,
-                                    error: e.to_string().into(),
-                                }]
-                                .into(),
-                                total_duration: Duration::ZERO,
-                            },
-                        };
                     }
-
-                    // Record stats
-                    stats.record(&result);
-
-                    // Update progress bar
-                    if let Some(ref pb) = progress_bar {
-                        let passed = stats.passed.load(Ordering::SeqCst);
-                        let failed = stats.failed.load(Ordering::SeqCst);
-                        pb.set_message(format!("{} passed, {} failed", passed, failed));
-                        pb.inc(1);
-                    }
-
-                    // Check for fail-fast
-                    if fail_fast && !result.all_pass() {
-                        stats.stop();
-                    }
-
-                    // Store result
-                    let mut results_guard = results.lock().await;
-                    results_guard.push(result);
                 }
-            })
-            .collect();
+            });
 
-        // Execute all futures concurrently
-        futures::future::join_all(futures).await;
+            // Create a semaphore for parallel execution
+            let semaphore = Arc::new(Semaphore::new(self.config.parallel));
+
+            // Create results collector (thread-safe)
+            let results = Arc::new(Mutex::new(List::new()));
+
+            // Run tests in parallel with fail-fast support
+            let fail_fast = self.config.fail_fast;
+            let retry_count = self.config.retry_failed;
+
+            let futures: Vec<_> = tests
+                .into_iter()
+                .map(|directives| {
+                    let semaphore = semaphore.clone();
+                    let stats = stats.clone();
+                    let results = results.clone();
+                    let progress_bar = progress_bar.clone();
+                    let executor = self.executor.clone();
+
+                    async move {
+                        // Check if we should stop (fail-fast triggered)
+                        if stats.should_stop() {
+                            return;
+                        }
+
+                        // Acquire permit from semaphore
+                        let _permit = match semaphore.acquire().await {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        };
+
+                        // Check again after acquiring permit
+                        if stats.should_stop() {
+                            return;
+                        }
+
+                        if std::env::var_os("VTEST_TRACE_SPEC").is_some() {
+                            eprintln!("[vtest] START {}", directives.source_path);
+                        }
+                        // The file costs nothing to read and survives a SIGSEGV.
+                        inflight_note(&directives.source_path);
+
+                        // Execute the test with optional retries
+                        let mut result = match executor.execute(directives.clone()).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                // Create an error result
+                                TestResult {
+                                    directives: directives.clone(),
+                                    outcomes: vec![TestOutcome::Error {
+                                        tier: Tier::Tier0,
+                                        error: e.to_string().into(),
+                                    }]
+                                    .into(),
+                                    total_duration: Duration::ZERO,
+                                }
+                            }
+                        };
+
+                        // Retry failed tests if configured
+                        for _ in 0..retry_count {
+                            if result.all_pass() {
+                                break;
+                            }
+                            // Retry
+                            result = match executor.execute(directives.clone()).await {
+                                Ok(r) => r,
+                                Err(e) => TestResult {
+                                    directives: directives.clone(),
+                                    outcomes: vec![TestOutcome::Error {
+                                        tier: Tier::Tier0,
+                                        error: e.to_string().into(),
+                                    }]
+                                    .into(),
+                                    total_duration: Duration::ZERO,
+                                },
+                            };
+                        }
+
+                        // Record stats
+                        stats.record(&result);
+
+                        // Update progress bar
+                        if let Some(ref pb) = progress_bar {
+                            let passed = stats.passed.load(Ordering::SeqCst);
+                            let failed = stats.failed.load(Ordering::SeqCst);
+                            pb.set_message(format!("{} passed, {} failed", passed, failed));
+                            pb.inc(1);
+                        }
+
+                        // Check for fail-fast
+                        if fail_fast && !result.all_pass() {
+                            stats.stop();
+                        }
+
+                        // Store result
+                        let mut results_guard = results.lock().await;
+                        results_guard.push(result);
+                    }
+                })
+                .collect();
+
+            // Execute all futures concurrently
+            futures::future::join_all(futures).await;
+
+            Arc::try_unwrap(results)
+                .expect("All futures completed")
+                .into_inner()
+        };
 
         // REACHED ONLY ON A NORMAL FINISH. If the process dies before this,
         // the file stays behind and its tail names the specs in flight.
@@ -731,11 +769,6 @@ impl VTestRunner {
         if let Some(pb) = progress_bar {
             pb.finish_with_message("done");
         }
-
-        // Extract results
-        let results = Arc::try_unwrap(results)
-            .expect("All futures completed")
-            .into_inner();
 
         // Build summary
         let mut summary = RunSummary {
@@ -1255,7 +1288,7 @@ impl VTestToml {
 
 /// Get the current process RSS (resident set size) in bytes.
 /// Returns None if the measurement is unavailable on this platform.
-fn get_current_rss_bytes() -> Option<u64> {
+pub(crate) fn get_current_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         // Use getrusage(RUSAGE_SELF) — ru_maxrss is in bytes on macOS

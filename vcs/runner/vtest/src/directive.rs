@@ -1259,26 +1259,27 @@ impl TestDirectives {
             } else if let Some(rest) = comment.strip_prefix("@teardown:") {
                 directives.teardown_fn = Some(rest.trim().to_string().into());
             } else if let Some(rest) = comment.strip_prefix("@isolation:") {
-                // A LEVEL THE RUNNER CANNOT HONOUR IS REFUSED, NOT STORED.
-                //
-                // `IsolationLevel` has four variants and no consumer outside
-                // its own file: specs run IN-PROCESS through direct library
-                // integration, sharing every process-global the compiler owns.
-                // A spec asking for `process` used to get `none` in silence —
-                // and the one spec that asked documented, in a tracked file,
-                // that the runner "forks a fresh process for each top-level
-                // function call in `main()`". It does not.
+                // Only accept isolation levels the runner actually enforces:
+                // - `none`: in-process direct execution
+                // - `worker`: isolated persistent worker subprocess pool
+                // - `process`: fresh isolated worker subprocess per spec
+                // Directory/container isolation remain unimplemented and are
+                // refused honestly rather than silently downgraded.
                 let level = rest.trim();
-                if level != "none" {
-                    return Err(DirectiveError::ParseError {
-                        line: line_num + 1,
-                        message: format!(
-                            "@isolation: {level} — the runner executes specs                              in-process and implements no isolation level.                              Only `none` is honest; a spec that needs real                              isolation cannot be expressed yet."
-                        )
-                        .into(),
-                    });
+                match level {
+                    "none" | "worker" | "process" => {
+                        directives.isolation = Some(level.to_string().into());
+                    }
+                    _ => {
+                        return Err(DirectiveError::ParseError {
+                            line: line_num + 1,
+                            message: format!(
+                                "@isolation: {level} — unsupported isolation level. Supported levels are `none`, `worker`, and `process`."
+                            )
+                            .into(),
+                        });
+                    }
                 }
-                directives.isolation = Some(level.to_string().into());
             } else if let Some(rest) = comment.strip_prefix("@snapshot:") {
                 directives.snapshot = Some(rest.trim().to_string().into());
             } else if let Some(rest) = comment.strip_prefix("@mock:") {
@@ -2392,16 +2393,21 @@ fn main() { panic("oops"); }
     fn an_isolation_level_the_runner_cannot_honour_is_refused() {
         let header =
             |lvl: &str| format!("// @test: typecheck-pass\n// @level: L1\n// @isolation: {lvl}\n");
-        for lvl in ["process", "directory", "container", "sandbox"] {
+        for lvl in ["directory", "container", "sandbox"] {
             let err = TestDirectives::parse(&header(lvl), "x.vr".to_string().into())
                 .expect_err(&format!("@isolation: {lvl} must be refused"));
             let text = format!("{err:?}");
-            assert!(text.contains("in-process"), "the refusal says why: {text}");
+            assert!(
+                text.contains("unsupported isolation level"),
+                "the refusal says why: {text}"
+            );
         }
-        // `none` is the truth, and stays accepted.
-        let ok = TestDirectives::parse(&header("none"), "x.vr".to_string().into())
-            .expect("@isolation: none is what actually happens");
-        assert_eq!(ok.isolation.as_deref(), Some("none"));
+        // `none`, `worker`, and `process` are actually enforced by vtest.
+        for lvl in ["none", "worker", "process"] {
+            let ok = TestDirectives::parse(&header(lvl), "x.vr".to_string().into())
+                .expect(&format!("@isolation: {lvl} is supported"));
+            assert_eq!(ok.isolation.as_deref(), Some(lvl));
+        }
         // And a spec that says nothing about isolation is untouched.
         let quiet = TestDirectives::parse(
             "// @test: typecheck-pass\n// @level: L1\n",

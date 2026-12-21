@@ -249,10 +249,9 @@ enum Commands {
         #[arg(long, default_value = "true")]
         show_diff: bool,
 
-        /// Isolation level. Only `none` is implemented: the runner executes
-        /// specs in-process, so any other value is refused rather than
-        /// silently ignored.
-        #[arg(long, default_value = "none")]
+        /// Isolation level (`worker` default persistent subprocess pool,
+        /// `process` fresh subprocess per spec, `none` in-process).
+        #[arg(long, default_value = "worker")]
         isolation: Text,
 
         /// Compile-time only mode: Run/RunPanic tests verify only typecheck
@@ -591,6 +590,10 @@ enum Commands {
         #[arg(short, long)]
         verbose: bool,
     },
+
+    /// Internal subprocess worker entry point (reads WorkerRequest JSONL on stdin).
+    #[command(name = "__worker", hide = true)]
+    Worker,
 }
 
 fn parse_levels(levels: &[Text]) -> Set<Level> {
@@ -662,31 +665,12 @@ fn main() -> ExitCode {
         &verum_llvm::targets::InitializationConfig::default(),
     );
 
-    // Stack size for type checker threads. Recursive type inference on deeply
-    // nested expressions can exceed the default 8MB stack. Measured peak is ~8MB;
-    // 64MB provides headroom for complex stdlib modules (272 modules with nested
-    // generics, protocols, and method chains). Reduced from 128MB to limit total
-    // memory footprint when running tests in parallel.
-    // Stack sizes: compilation runs on dedicated 512MB threads (spawned by executor).
-    // Some stdlib types create deep recursive type resolution chains.
-    const MAIN_STACK: usize = 512 * 1024 * 1024; // 512MB for main + warmup
-    const WORKER_STACK: usize = 512 * 1024 * 1024; // 512MB — same as main (type checker needs deep stack)
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build tokio runtime");
 
-    std::thread::Builder::new()
-        .name("vtest-main".into())
-        .stack_size(MAIN_STACK)
-        .spawn(|| {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .thread_stack_size(WORKER_STACK)
-                .enable_all()
-                .build()
-                .expect("Failed to build tokio runtime");
-
-            runtime.block_on(async_main())
-        })
-        .expect("Failed to spawn main thread")
-        .join()
-        .expect("Main thread panicked")
+    runtime.block_on(async_main())
 }
 
 async fn async_main() -> ExitCode {
@@ -944,6 +928,8 @@ async fn async_main() -> ExitCode {
             )
             .await
         }
+
+        Commands::Worker => vtest::worker::run_worker_loop().await,
     };
 
     match result {
@@ -961,31 +947,22 @@ async fn run_tests(
     use_colors: bool,
     toml_config: VTestToml,
 ) -> Result<i32, RunnerError> {
-    // AN ISOLATION LEVEL THE RUNNER CANNOT HONOUR IS REFUSED, NOT IGNORED.
-    //
-    // `IsolationLevel` is declared in `isolation.rs` with four variants and a
-    // default of `Process` whose docstring reads "each test runs in a separate
-    // process". Measured 2026-09-12: the type has no consumer outside its own
-    // file — neither the CLI flag nor the `@isolation:` directive reaches
-    // anything, and every spec runs IN-PROCESS through direct integration.
-    //
-    // Silently accepting `--isolation process` is the worst of the three
-    // options: it tells the caller the tests were isolated when they shared
-    // every process-global the compiler owns, which is the state this task
-    // spent a night measuring. Refusing says the true thing in one line.
-    match opts.isolation.as_str() {
-        "none" => {}
+    let isolation_level = match opts.isolation.as_str() {
+        "worker" => vtest::isolation::IsolationLevel::Worker,
+        "process" => vtest::isolation::IsolationLevel::Process,
+        "none" => vtest::isolation::IsolationLevel::None,
         other => {
             return Err(RunnerError::ConfigError(
                 format!(
-                    "--isolation {other}: the runner executes specs IN-PROCESS                      (direct library integration) and implements no isolation                      level. Only `none` is honest. Specs therefore share every                      process-global the compiler owns; `--parallel 1` bounds                      the interleaving but not the sharing."
+                    "--isolation {other}: unsupported isolation level. Supported levels are `worker` (persistent isolated worker pool), `process` (fresh subprocess per spec), and `none` (in-process)."
                 )
                 .into(),
             ));
         }
-    }
+    };
 
     let mut config = toml_config.to_runner_config();
+    config.isolation = isolation_level;
 
     // Override with CLI arguments
     if !opts.paths.is_empty() {

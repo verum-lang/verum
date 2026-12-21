@@ -1093,17 +1093,91 @@ pub(super) fn store_referent(
         return Ok(DispatchResult::Continue);
     }
 
-    // Handle FatRef values (CBGR references with metadata)
+    // Handle FatRef values (CBGR references with metadata, T0829)
     if ref_val.is_fat_ref() {
-        let fat_ref = ref_val.as_fat_ref();
-        if !fat_ref.is_null() {
-            // Write Value to the memory location
-            unsafe {
-                std::ptr::write(fat_ref.ptr() as *mut Value, value);
+        let fat_ref = ref_val.try_as_fat_ref().ok_or_else(|| {
+            InterpreterError::InvalidOperand {
+                message: "store_referent: invalid or stale FatRef slot".into(),
             }
-            // Advance CBGR epoch on mutation
-            state.heap.advance_epoch();
+        })?;
+        state.heap.writable_slice_access(fat_ref)?;
+        match fat_ref.reserved {
+            1 => {
+                // Packed [Byte; N] slice: write exactly 1 byte, never an 8-byte Value.
+                let byte = value.try_as_i64().ok_or_else(|| {
+                    InterpreterError::InvalidOperand {
+                        message: "store_referent: expected integer byte for packed byte slice".into(),
+                    }
+                })? as u8;
+                // SAFETY: writable_slice_access proved >= 1 writable byte at fat_ref.ptr().
+                unsafe {
+                    std::ptr::write(fat_ref.ptr(), byte);
+                }
+            }
+            2 => {
+                let word = value.try_as_i64().ok_or_else(|| {
+                    InterpreterError::InvalidOperand {
+                        message: "store_referent: expected integer for 2-byte packed slice".into(),
+                    }
+                })? as u16;
+                // SAFETY: writable_slice_access proved >= 1 writable u16 slot at fat_ref.ptr().
+                unsafe {
+                    std::ptr::write_unaligned(fat_ref.ptr() as *mut u16, word);
+                }
+            }
+            4 => {
+                let word = value.try_as_i64().ok_or_else(|| {
+                    InterpreterError::InvalidOperand {
+                        message: "store_referent: expected integer for 4-byte packed slice".into(),
+                    }
+                })? as u32;
+                // SAFETY: writable_slice_access proved >= 1 writable u32 slot at fat_ref.ptr().
+                unsafe {
+                    std::ptr::write_unaligned(fat_ref.ptr() as *mut u32, word);
+                }
+            }
+            8 => {
+                let word = value.try_as_u64_bits().ok_or_else(|| {
+                    InterpreterError::InvalidOperand {
+                        message: "store_referent: expected integer for 8-byte packed slice".into(),
+                    }
+                })?;
+                // SAFETY: writable_slice_access proved >= 1 writable u64 slot at fat_ref.ptr().
+                unsafe {
+                    std::ptr::write_unaligned(fat_ref.ptr() as *mut u64, word);
+                }
+            }
+            0x84 => {
+                let f = value.try_as_f64().ok_or_else(|| {
+                    InterpreterError::InvalidOperand {
+                        message: "store_referent: expected float for f32 packed slice".into(),
+                    }
+                })? as f32;
+                // SAFETY: writable_slice_access proved >= 1 writable f32 slot at fat_ref.ptr().
+                unsafe {
+                    std::ptr::write_unaligned(fat_ref.ptr() as *mut f32, f);
+                }
+            }
+            0x88 => {
+                let f = value.try_as_f64().ok_or_else(|| {
+                    InterpreterError::InvalidOperand {
+                        message: "store_referent: expected float for f64 packed slice".into(),
+                    }
+                })?;
+                // SAFETY: writable_slice_access proved >= 1 writable f64 slot at fat_ref.ptr().
+                unsafe {
+                    std::ptr::write_unaligned(fat_ref.ptr() as *mut f64, f);
+                }
+            }
+            _ => {
+                // SAFETY: writable_slice_access proved >= 1 writable Value slot at fat_ref.ptr().
+                unsafe {
+                    std::ptr::write(fat_ref.ptr() as *mut Value, value);
+                }
+            }
         }
+        // Advance CBGR epoch on mutation
+        state.heap.advance_epoch();
         return Ok(DispatchResult::Continue);
     }
 

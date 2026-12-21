@@ -330,73 +330,83 @@ const CBGR_REGREF_GEN_MASK: u64 = (1u64 << CBGR_REGREF_GEN_BITS) - 1;
 /// Bit offset of the generation field within the payload.
 const CBGR_REGREF_GEN_SHIFT: u32 = CBGR_REGREF_ABS_BITS;
 
-// Thread-safe global storage for boxed integers
-use std::sync::Mutex;
-static BOXED_INTS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+// Thread-local side-table storage for boxed integers and CBGR references (T0829).
+//
+// `InterpreterState` and `Heap` are structurally `!Send + !Sync` and strictly
+// thread-local. Storing these side tables per-thread guarantees that
+// `reset_global_value_tables()` on one worker thread can NEVER invalidate
+// live `ThinRef`/`FatRef`/boxed-int indices owned by a concurrently executing
+// sibling thread (previously a live cross-thread UAF / heap corruption under
+// `vtest --parallel`), and removes process-global Mutex contention from every
+// CBGR reference and wide-integer operation.
+use std::cell::RefCell;
+use verum_common::List;
 
-/// Thread-safe global storage for boxed 128-bit integers (T0272).
-///
-/// Stores the RAW 128-bit bit pattern as `u128` (never a signed `i128`: a
-/// signed payload could not hold `UInt128::MAX` = 2^128−1) paired with a
-/// `signed` flag recording whether the value was produced as an `Int128`
-/// (`true`) or a `UInt128` (`false`).
-///
-/// Arithmetic dispatch reads signedness from the *opcode* (`DivI`/`UDivI`,
-/// `Shr`/`Ushr`, `CmpI`/`CmpU`), exactly as the boxed-i64 path does, so the
-/// flag is not consulted there. It exists so a *value-only* consumer — chiefly
-/// `format_value_for_print`, which has no opcode and no static type — can
-/// render a wide `UInt128` (high bit set) as its true magnitude instead of a
-/// spurious negative i128. The one extra byte per entry is negligible and it
-/// leaves the NaN-box bit layout (and its encoding tests) untouched.
-static BOXED_I128S: Mutex<Vec<(u128, bool)>> = Mutex::new(Vec::new());
+thread_local! {
+    static BOXED_INTS: RefCell<List<i64>> = RefCell::new(List::new());
 
-// Thread-safe global storage for CBGR references
-static THIN_REFS: Mutex<Vec<ThinRef>> = Mutex::new(Vec::new());
-static FAT_REFS: Mutex<Vec<FatRef>> = Mutex::new(Vec::new());
+    /// Thread-local storage for boxed 128-bit integers (T0272, T0829).
+    ///
+    /// Stores the RAW 128-bit bit pattern as `u128` (never a signed `i128`: a
+    /// signed payload could not hold `UInt128::MAX` = 2^128−1) paired with a
+    /// `signed` flag recording whether the value was produced as an `Int128`
+    /// (`true`) or a `UInt128` (`false`).
+    ///
+    /// Arithmetic dispatch reads signedness from the *opcode* (`DivI`/`UDivI`,
+    /// `Shr`/`Ushr`, `CmpI`/`CmpU`), exactly as the boxed-i64 path does, so the
+    /// flag is not consulted there. It exists so a *value-only* consumer — chiefly
+    /// `format_value_for_print`, which has no opcode and no static type — can
+    /// render a wide `UInt128` (high bit set) as its true magnitude instead of a
+    /// spurious negative i128. The one extra byte per entry is negligible and it
+    /// leaves the NaN-box bit layout (and its encoding tests) untouched.
+    static BOXED_I128S: RefCell<List<(u128, bool)>> = RefCell::new(List::new());
 
-/// Clears the global NaN-boxed Value side tables.
+    // Thread-local storage for CBGR references
+    static THIN_REFS: RefCell<List<ThinRef>> = RefCell::new(List::new());
+    static FAT_REFS: RefCell<List<FatRef>> = RefCell::new(List::new());
+}
+
+/// Clears the current thread's NaN-boxed Value side tables (T0829).
 ///
-/// The VBC Value representation uses global `Mutex<Vec<_>>` side tables to
-/// hold payloads too large to fit in 48 bits (boxed integers) or that are
+/// The VBC Value representation uses thread-local `RefCell<List<_>>` side tables
+/// to hold payloads too large to fit in 48 bits (boxed integers) or that are
 /// structurally larger than 64 bits (CBGR `ThinRef` / `FatRef`). Each
-/// [`Value::from_i64_boxed`], [`Value::from_thin_ref`], and
-/// [`Value::from_fat_ref`] call pushes onto these tables and stores the
-/// resulting index inside the returned `Value`.
+/// [`Value::from_i64_boxed`], [`Value::from_i128_raw_signed`],
+/// [`Value::from_thin_ref`], and [`Value::from_fat_ref`] call pushes onto the
+/// calling thread's tables and stores the resulting index inside the returned
+/// `Value`.
 ///
-/// Because the tables are process-global, consecutive in-process test runs
-/// share them, and the indices handed out to a prior run remain baked into
-/// any stale `Value`s that linger in globals, caches, or interpreter state
-/// leaked between tests. Under sustained batch execution the tables also
-/// grow unboundedly (one entry per boxed int / CBGR ref created).
-///
-/// This function truncates all three side tables to zero length, freeing
-/// their backing storage and resetting index allocation.
+/// Because each OS thread owns an independent set of side tables, clearing the
+/// calling thread's tables between consecutive in-process runs frees backing
+/// storage and resets index allocation without ever affecting sibling threads.
 ///
 /// # Safety contract
 ///
-/// Any existing `Value` whose payload is a side-table index (boxed int,
-/// ThinRef, FatRef) becomes **dangling** after this call. Callers MUST
-/// guarantee that no such `Value`s remain reachable before invoking this
-/// function. The intended use site is a test runner that has just finished
-/// executing a test (dropping the interpreter and all `Value`s it owned)
-/// and is about to start a fresh one.
+/// Any existing `Value` on the **current thread** whose payload is a side-table
+/// index (boxed int, boxed i128, ThinRef, FatRef) becomes **dangling** after
+/// this call. Callers MUST guarantee that no such `Value`s remain reachable on
+/// the current thread before invoking this function.
 pub fn reset_global_value_tables() {
-    if let Ok(mut t) = BOXED_INTS.lock() {
+    let _ = BOXED_INTS.try_with(|t| {
+        let mut t = t.borrow_mut();
         t.clear();
         t.shrink_to_fit();
-    }
-    if let Ok(mut t) = BOXED_I128S.lock() {
+    });
+    let _ = BOXED_I128S.try_with(|t| {
+        let mut t = t.borrow_mut();
         t.clear();
         t.shrink_to_fit();
-    }
-    if let Ok(mut t) = THIN_REFS.lock() {
+    });
+    let _ = THIN_REFS.try_with(|t| {
+        let mut t = t.borrow_mut();
         t.clear();
         t.shrink_to_fit();
-    }
-    if let Ok(mut t) = FAT_REFS.lock() {
+    });
+    let _ = FAT_REFS.try_with(|t| {
+        let mut t = t.borrow_mut();
         t.clear();
         t.shrink_to_fit();
-    }
+    });
 }
 
 // ============================================================================
@@ -808,15 +818,17 @@ impl Value {
     /// integrate with the runtime's garbage collector for cleanup.
     #[inline]
     fn from_i64_boxed(i: i64) -> Self {
-        let mut table = BOXED_INTS.lock().unwrap();
-        let index = table.len() as u64;
-        if index > BOXED_INT_INDEX_MASK {
-            // Prevent OOM: wrap index to stay within table bounds (lossy but safe)
-            let wrapped_index = index & BOXED_INT_INDEX_MASK;
-            return Value(NAN_BITS | (TAG_INTEGER << TAG_SHIFT) | wrapped_index);
-        }
-        table.push(i);
-        Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | BOXED_INT_MARKER | index)
+        BOXED_INTS.with(|t| {
+            let mut table = t.borrow_mut();
+            let index = table.len() as u64;
+            if index > BOXED_INT_INDEX_MASK {
+                // Prevent OOM: wrap index to stay within table bounds (lossy but safe)
+                let wrapped_index = index & BOXED_INT_INDEX_MASK;
+                return Value(NAN_BITS | (TAG_INTEGER << TAG_SHIFT) | wrapped_index);
+            }
+            table.push(i);
+            Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | BOXED_INT_MARKER | index)
+        })
     }
 
     /// Creates a boxed 128-bit integer value from its raw bit pattern plus a
@@ -828,22 +840,24 @@ impl Value {
     /// vs `UInt128` (`false`) so a value-only consumer can render it correctly.
     #[inline]
     pub fn from_i128_raw_signed(raw: u128, signed: bool) -> Self {
-        let mut table = BOXED_I128S.lock().unwrap();
-        let index = table.len() as u64;
-        if index > BOXED_INT_INDEX_MASK {
-            // Prevent OOM: wrap index to stay within table bounds (lossy but safe),
-            // mirroring the boxed-i64 overflow guard.
-            let wrapped = index & BOXED_INT_INDEX_MASK;
-            return Value(
-                NAN_BITS
-                    | (TAG_POINTER << TAG_SHIFT)
-                    | BOXED_INT_MARKER
-                    | BOXED_I128_WIDTH_BIT
-                    | wrapped,
-            );
-        }
-        table.push((raw, signed));
-        Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | BOXED_INT_MARKER | BOXED_I128_WIDTH_BIT | index)
+        BOXED_I128S.with(|t| {
+            let mut table = t.borrow_mut();
+            let index = table.len() as u64;
+            if index > BOXED_INT_INDEX_MASK {
+                // Prevent OOM: wrap index to stay within table bounds (lossy but safe),
+                // mirroring the boxed-i64 overflow guard.
+                let wrapped = index & BOXED_INT_INDEX_MASK;
+                return Value(
+                    NAN_BITS
+                        | (TAG_POINTER << TAG_SHIFT)
+                        | BOXED_INT_MARKER
+                        | BOXED_I128_WIDTH_BIT
+                        | wrapped,
+                );
+            }
+            table.push((raw, signed));
+            Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | BOXED_INT_MARKER | BOXED_I128_WIDTH_BIT | index)
+        })
     }
 
     /// Creates a boxed 128-bit integer from its raw bits, tagged as signed.
@@ -1004,11 +1018,13 @@ impl Value {
     /// and the index is encoded in the Value.
     #[inline]
     pub fn from_thin_ref(thin_ref: ThinRef) -> Self {
-        let mut table = THIN_REFS.lock().unwrap();
-        let index = table.len() as u64;
-        if index > THIN_INDEX_MASK { return Value::nil(); }
-        table.push(thin_ref);
-        Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | THIN_REF_MARKER | index)
+        THIN_REFS.with(|t| {
+            let mut table = t.borrow_mut();
+            let index = table.len() as u64;
+            if index > THIN_INDEX_MASK { return Value::nil(); }
+            table.push(thin_ref);
+            Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | THIN_REF_MARKER | index)
+        })
     }
 
     pub(crate) fn projected_slot(id: u64) -> Option<Self> {
@@ -1038,14 +1054,16 @@ impl Value {
     /// and the index is encoded in the Value.
     #[inline]
     pub fn from_fat_ref(fat_ref: FatRef) -> Self {
-        let mut table = FAT_REFS.lock().unwrap();
-        let index = table.len() as u64;
-        if index > REF_INDEX_MASK {
-            // Prevent OOM: return nil to signal overflow (safe fallback)
-            return Value::nil();
-        }
-        table.push(fat_ref);
-        Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | FAT_REF_MARKER | index)
+        FAT_REFS.with(|t| {
+            let mut table = t.borrow_mut();
+            let index = table.len() as u64;
+            if index > REF_INDEX_MASK {
+                // Prevent OOM: return nil to signal overflow (safe fallback)
+                return Value::nil();
+            }
+            table.push(fat_ref);
+            Value(NAN_BITS | (TAG_POINTER << TAG_SHIFT) | FAT_REF_MARKER | index)
+        })
     }
 
     /// Creates a CBGR register-reference value (T0367 tagged encoding).
@@ -1383,10 +1401,9 @@ impl Value {
             return self.as_i128_raw() as i64;
         }
         if self.is_boxed_int() {
-            // Boxed: look up in global table
+            // Boxed: look up in current thread's table
             let index = (self.0 & BOXED_INT_INDEX_MASK) as usize;
-            let table = BOXED_INTS.lock().unwrap();
-            table.get(index).copied().unwrap_or(0)
+            BOXED_INTS.with(|t| t.borrow().get(index).copied().unwrap_or(0))
         } else {
             // Inline: sign-extend from 48 bits to 64 bits
             let payload = (self.0 & PAYLOAD_MASK) as i64;
@@ -1405,8 +1422,7 @@ impl Value {
     pub fn as_i128_raw(&self) -> u128 {
         if self.is_boxed_i128() {
             let index = (self.0 & BOXED_INT_INDEX_MASK) as usize;
-            let table = BOXED_I128S.lock().unwrap();
-            table.get(index).map(|(raw, _)| *raw).unwrap_or(0)
+            BOXED_I128S.with(|t| t.borrow().get(index).map(|(raw, _)| *raw).unwrap_or(0))
         } else if self.is_int() {
             // Sign-extend the narrower integer into 128 bits.
             (self.as_i64() as i128) as u128
@@ -1426,8 +1442,7 @@ impl Value {
     pub fn boxed_i128_is_signed(&self) -> bool {
         if self.is_boxed_i128() {
             let index = (self.0 & BOXED_INT_INDEX_MASK) as usize;
-            let table = BOXED_I128S.lock().unwrap();
-            table.get(index).map(|(_, signed)| *signed).unwrap_or(true)
+            BOXED_I128S.with(|t| t.borrow().get(index).map(|(_, signed)| *signed).unwrap_or(true))
         } else {
             true
         }
@@ -1603,9 +1618,8 @@ impl Value {
     #[inline]
     pub fn as_fat_ref(&self) -> FatRef {
         debug_assert!(self.is_fat_ref(), "Expected FatRef, got {:?}", self.tag());
-        let index = (self.0 & REF_INDEX_MASK) as usize;
-        let table = FAT_REFS.lock().unwrap();
-        table[index]
+        self.try_as_fat_ref()
+            .expect("FatRef side-table slot missing on current thread")
     }
 
     // ========================================================================
@@ -1634,7 +1648,7 @@ impl Value {
             return None;
         }
         let index = (self.0 & BOXED_INT_INDEX_MASK) as usize;
-        BOXED_INTS.lock().ok()?.get(index).map(|&value| value as u64)
+        BOXED_INTS.with(|t| t.borrow().get(index).map(|&value| value as u64))
     }
 
     /// Exact UInt128 register bits for full-width unsigned arithmetic.
@@ -1646,7 +1660,7 @@ impl Value {
     pub(crate) fn try_as_u128_bits(self) -> Option<u128> {
         if self.is_boxed_i128() {
             let index = (self.0 & BOXED_INT_INDEX_MASK) as usize;
-            return BOXED_I128S.lock().ok()?.get(index).map(|&(raw, _)| raw);
+            return BOXED_I128S.with(|t| t.borrow().get(index).map(|&(raw, _)| raw));
         }
         self.try_as_u64_bits().map(u128::from)
     }
@@ -1687,7 +1701,8 @@ impl Value {
     #[inline]
     pub fn try_as_thin_ref(&self) -> Option<ThinRef> {
         if !self.is_thin_ref() || self.is_projected_slot() { return None; }
-        THIN_REFS.lock().unwrap().get((self.0 & THIN_INDEX_MASK) as usize).copied()
+        let index = (self.0 & THIN_INDEX_MASK) as usize;
+        THIN_REFS.with(|t| t.borrow().get(index).copied())
     }
 
     /// Tries to extract as FatRef.
@@ -1696,11 +1711,8 @@ impl Value {
         if !self.is_fat_ref() {
             return None;
         }
-        FAT_REFS
-            .lock()
-            .unwrap()
-            .get((self.0 & REF_INDEX_MASK) as usize)
-            .copied()
+        let index = (self.0 & REF_INDEX_MASK) as usize;
+        FAT_REFS.with(|t| t.borrow().get(index).copied())
     }
 
     // ========================================================================

@@ -327,6 +327,7 @@ test-all: build
 	@mkdir -p $(REPORT_DIR)
 	@$(VTEST) run \
 		--level all \
+		--isolation worker \
 		--parallel $(PARALLEL) \
 		--timeout $(TIMEOUT) \
 		$(VFLAG) \
@@ -338,6 +339,7 @@ test-l0: build
 	$(call PROGRESS,Running L0 Critical tests ($(L0_THRESHOLD)% required)...)
 	@$(VTEST) run \
 		--level L0 \
+		--isolation worker \
 		--parallel $(PARALLEL) \
 		--timeout $(TIMEOUT) \
 		$(VFLAG) \
@@ -349,6 +351,7 @@ test-l1: build
 	$(call PROGRESS,Running L1 Core tests ($(L1_THRESHOLD)% required)...)
 	@$(VTEST) run \
 		--level L1 \
+		--isolation worker \
 		--parallel $(PARALLEL) \
 		--timeout $(TIMEOUT) \
 		$(VFLAG) \

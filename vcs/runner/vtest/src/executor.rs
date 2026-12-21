@@ -297,7 +297,7 @@ impl std::fmt::Display for ErrorMatchResult {
 }
 
 /// Configuration for the test executor.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExecutorConfig {
     /// Path to the verum interpreter
     pub interpreter_path: PathBuf,
@@ -575,6 +575,9 @@ impl ExecutorConfig {
 pub struct ProcessOutput {
     /// Exit code (None if process was killed)
     pub exit_code: Option<i32>,
+    /// Terminating Unix signal number if the process died from a signal
+    #[serde(default)]
+    pub signal: Option<i32>,
     /// Standard output
     pub stdout: Text,
     /// Standard error
@@ -791,14 +794,22 @@ impl Executor {
             TestType::MetaPass => self.execute_meta_pass(directives, tier).await,
             TestType::MetaFail => self.execute_meta_fail(directives, tier).await,
             TestType::MetaEval => self.execute_meta_eval(directives, tier).await,
-            // Interpreter-specific execution tests (always Tier 0, direct API)
+            // Interpreter-specific execution tests (always Tier 0; honor direct vs subprocess config)
             TestType::RunInterpreter => {
-                let start = Instant::now();
-                self.execute_run_direct(directives, Tier::Tier0, start)
+                if self.config.use_direct_integration {
+                    let start = Instant::now();
+                    self.execute_run_direct(directives, Tier::Tier0, start)
+                } else {
+                    self.execute_run(directives, Tier::Tier0).await
+                }
             }
             TestType::RunInterpreterPanic => {
-                let start = Instant::now();
-                self.execute_run_panic_direct(directives, Tier::Tier0, start)
+                if self.config.use_direct_integration {
+                    let start = Instant::now();
+                    self.execute_run_panic_direct(directives, Tier::Tier0, start)
+                } else {
+                    self.execute_run_panic(directives, Tier::Tier0).await
+                }
             }
         }
     }
@@ -1175,7 +1186,6 @@ impl Executor {
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("vtest-check".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut session = if let Some(cached_registry) = get_cached_stdlib_registry() {
@@ -1246,7 +1256,6 @@ impl Executor {
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("vtest-check".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let check_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // ISOLATION-1: the same reset the `run` paths already do.
@@ -1521,7 +1530,6 @@ impl Executor {
         let timeout_ms = directives.effective_timeout_ms();
         let _ = std::thread::Builder::new()
             .name("vtest-check".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // ISOLATION-1: same reset as the typecheck-pass path;
@@ -1685,7 +1693,6 @@ impl Executor {
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("vtest-verify".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // ISOLATION-1: same reset as the typecheck-pass path;
@@ -2056,11 +2063,23 @@ impl Executor {
 
                 // Default: expect exit code 0
                 if directives.expected_exit.is_none() && output.exit_code != Some(0) {
+                    let (reason, actual) = if let Some(sig) = output.signal {
+                        let desc = format!("signal {} ({})", sig, crate::worker::signal_name(sig));
+                        (
+                            format!("Process terminated by {desc}").into(),
+                            Some(desc.into()),
+                        )
+                    } else {
+                        (
+                            "Non-zero exit code".to_string().into(),
+                            Some(format!("{:?}", output.exit_code).into()),
+                        )
+                    };
                     return TestOutcome::Fail {
                         tier,
-                        reason: "Non-zero exit code".to_string().into(),
+                        reason,
                         expected: Some("0".to_string().into()),
-                        actual: Some(format!("{:?}", output.exit_code).into()),
+                        actual,
                         duration: start.elapsed(),
                     };
                 }
@@ -2104,7 +2123,6 @@ impl Executor {
 
         let _ = std::thread::Builder::new()
             .name("vtest-check".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // Reset global state between tests to prevent isolation issues
@@ -2172,6 +2190,7 @@ impl Executor {
                 // Convert TestExecutionResult to ProcessOutput format for comparison
                 let output = ProcessOutput {
                     exit_code: Some(result.exit_code),
+                    signal: None,
                     stdout: result.stdout.into(),
                     stderr: result.stderr.into(),
                     duration: result.duration,
@@ -2363,7 +2382,6 @@ impl Executor {
 
         let _ = std::thread::Builder::new()
             .name("vtest-check".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // Reset global state between tests to prevent isolation issues
@@ -2541,7 +2559,6 @@ impl Executor {
         let timeout_ms = directives.effective_timeout_ms();
         let _ = std::thread::Builder::new()
             .name("vtest-check".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // ISOLATION-1: same reset as the typecheck-pass path; see
@@ -2739,7 +2756,6 @@ impl Executor {
 
         let _ = std::thread::Builder::new()
             .name("vtest-diff-interp".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // Reset global state to prevent isolation issues from prior tests
@@ -2801,7 +2817,6 @@ impl Executor {
 
         let _ = std::thread::Builder::new()
             .name("vtest-diff-aot".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // Reset global state to prevent isolation issues from prior tests
@@ -3092,23 +3107,24 @@ impl Executor {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        // Enforce per-process memory limit (2GB) to prevent OOM.
-        // On Linux, RLIMIT_AS limits virtual address space.
-        // On macOS, RLIMIT_AS is ignored; use RLIMIT_RSS instead (advisory but
-        // respected by the kernel for RSS-based OOM decisions).
+        // Enforce per-process memory limit (4 GiB) to prevent OOM.
+        // On Linux, use RLIMIT_DATA (rather than tight RLIMIT_AS, which breaks
+        // LLVM/runtime virtual address space reservations). On macOS, use
+        // advisory RLIMIT_RSS.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             // SAFETY: setrlimit is async-signal-safe and does not allocate.
             unsafe {
                 cmd.pre_exec(|| {
+                    const PROCESS_MEM_LIMIT_BYTES: libc::rlim_t = 4 * 1024 * 1024 * 1024;
                     let limit = libc::rlimit {
-                        rlim_cur: 2 * 512 * 1024 * 1024, // 2GB soft limit
-                        rlim_max: 2 * 512 * 1024 * 1024, // 2GB hard limit
+                        rlim_cur: PROCESS_MEM_LIMIT_BYTES,
+                        rlim_max: PROCESS_MEM_LIMIT_BYTES,
                     };
                     #[cfg(target_os = "linux")]
                     {
-                        let _ = libc::setrlimit(libc::RLIMIT_AS, &limit);
+                        let _ = libc::setrlimit(libc::RLIMIT_DATA, &limit);
                     }
                     #[cfg(target_os = "macos")]
                     {
@@ -3159,8 +3175,16 @@ impl Executor {
                         } else {
                             String::new()
                         };
+                        #[cfg(unix)]
+                        let signal = {
+                            use std::os::unix::process::ExitStatusExt;
+                            status.signal()
+                        };
+                        #[cfg(not(unix))]
+                        let signal = None;
                         Ok(ProcessOutput {
                             exit_code: status.code(),
+                            signal,
                             stdout: stdout.into(),
                             stderr: stderr.into(),
                             duration: start.elapsed(),
@@ -3199,8 +3223,14 @@ impl Executor {
                     child.wait()
                 ).await;
 
+                #[cfg(unix)]
+                let timeout_signal = Some(libc::SIGKILL);
+                #[cfg(not(unix))]
+                let timeout_signal = None;
+
                 Ok(ProcessOutput {
                     exit_code: None,
+                    signal: timeout_signal,
                     stdout: Text::new(),
                     stderr: format!("Process killed after {}ms timeout", timeout_ms).into(),
                     duration: start.elapsed(),
@@ -3730,7 +3760,6 @@ impl Executor {
         let timeout_ms = directives.effective_timeout_ms();
         let _ = std::thread::Builder::new()
             .name("vtest-check".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // ISOLATION-1: same reset as the typecheck-pass path;
@@ -3820,7 +3849,6 @@ impl Executor {
         let timeout_ms = directives.effective_timeout_ms();
         let _ = std::thread::Builder::new()
             .name("vtest-check".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // ISOLATION-1: same reset as the typecheck-pass path;
@@ -3932,7 +3960,6 @@ impl Executor {
         let timeout_ms = directives.effective_timeout_ms();
         let _ = std::thread::Builder::new()
             .name("vtest-check".into())
-            .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // ISOLATION-1: same reset as the typecheck-pass path;
@@ -4239,6 +4266,7 @@ test.vr:15:10: warning[W101]: Unused variable
     fn test_compare_differential_results() {
         let result1 = ProcessOutput {
             exit_code: Some(0),
+            signal: None,
             stdout: "hello".to_string().into(),
             stderr: Text::new(),
             duration: Duration::from_millis(100),
@@ -4247,6 +4275,7 @@ test.vr:15:10: warning[W101]: Unused variable
 
         let result2 = ProcessOutput {
             exit_code: Some(0),
+            signal: None,
             stdout: "hello".to_string().into(),
             stderr: Text::new(),
             duration: Duration::from_millis(150),

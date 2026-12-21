@@ -66,6 +66,11 @@ pub enum IsolationLevel {
     /// Fastest but may have interference between tests.
     None,
 
+    /// Persistent worker-subprocess isolation.
+    /// Parallel worker processes execute specs sequentially, sharing a warmed
+    /// stdlib cache per worker while isolating native crashes and memory growth.
+    Worker,
+
     /// Process-level isolation (default).
     /// Each test runs in a separate process.
     #[default]
@@ -85,6 +90,7 @@ impl IsolationLevel {
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "none" => Some(Self::None),
+            "worker" => Some(Self::Worker),
             "process" => Some(Self::Process),
             "directory" | "dir" => Some(Self::Directory),
             "container" => Some(Self::Container),
@@ -568,6 +574,10 @@ mod tests {
     #[test]
     fn test_isolation_level_from_str() {
         assert_eq!(IsolationLevel::from_str("none"), Some(IsolationLevel::None));
+        assert_eq!(
+            IsolationLevel::from_str("worker"),
+            Some(IsolationLevel::Worker)
+        );
         assert_eq!(
             IsolationLevel::from_str("process"),
             Some(IsolationLevel::Process)
