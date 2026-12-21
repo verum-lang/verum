@@ -201,3 +201,73 @@ fn dependent_app_and_pure_callable_closure_parameters_certify_semantic_signature
         "expected malformed DependentApp closure parameter to be rejected, got: {error}"
     );
 }
+
+#[test]
+fn generic_dependent_return_call_instantiates_carrier_for_outer_generic_callee() {
+    let source = r#"
+        public type HottPath<A>(a: A, b: A) is @builtin_path;
+        public pure fn refl<A>(x: A) -> HottPath<A>(x, x) {
+            @builtin_refl(x)
+        }
+        public type Fiber<A, B>(f: pure fn(A) -> B, b: B) is {
+            point: A,
+            path: HottPath<B>(f(point), b),
+        };
+        public pure fn fiber<A, B>(
+            f: pure fn(A) -> B,
+            b: B,
+            point: A,
+            path: HottPath<B>(f(point), b),
+        ) -> Fiber<A, B>(f, b) {
+            Fiber { point, path }
+        }
+        public type IsContrMap<A, B>(f: pure fn(A) -> B) is {
+            center_point: pure fn(b: B) -> A,
+            center_path: pure fn(b: B) -> HottPath<B>(f(center_point(b)), b),
+            contraction: pure fn(b: B, fib: Fiber<A, B>(f, b)) -> HottPath<Fiber<A, B>(f, b)>(
+                fiber(f, b, center_point(b), center_path(b)),
+                fib,
+            ),
+        };
+        public pure fn ap<A, B>(
+            f: fn(A) -> B,
+            a: A,
+            b: A,
+            p: HottPath<A>(a, b),
+        ) -> HottPath<B>(f(a), f(b)) {
+            let _ = (f, a, b, p);
+            @builtin_refl(f(a))
+        }
+        public fn retraction_from_contr_map<A, B>(
+            f: pure fn(A) -> B,
+            cm: IsContrMap<A, B>(f),
+        ) -> fn(A) -> HottPath<A>((cm.center_point)(f(a)), a) {
+            let inv = cm.center_point;
+            let sec = cm.center_path;
+            let contr = cm.contraction;
+            move |a: A| ap(
+                fn(fib: Fiber<A, B>(f, f(a))) -> fib.point,
+                fiber(f, f(a), inv(f(a)), sec(f(a))),
+                fiber(f, f(a), a, refl(f(a))),
+                contr(f(a), fiber(f, f(a), a, refl(f(a)))),
+            )
+        }
+    "#;
+    let module = compile(source);
+    assert!(module.find_function_by_name("retraction_from_contr_map").is_some());
+
+    // Negative control: refined return/param must NOT bypass refinement erasure via dependent carrier.
+    let refined_generic = r#"
+        public fn id<T>(x: T) -> T { x }
+        public fn positive(x: Int{it > 0}) -> Int{it > 0} { x }
+        public fn pass_refined(x: Int) -> Int {
+            id(positive(x))
+        }
+    "#;
+    let ast = Parser::new(refined_generic).parse_module().unwrap();
+    let err = VbcCodegen::new().compile_module(&ast).unwrap_err();
+    assert!(
+        err.to_string().contains("source argument evidence"),
+        "refined callee must not silently instantiate generic caller, got: {err}"
+    );
+}

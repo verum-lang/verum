@@ -2012,6 +2012,8 @@ impl VbcCodegen {
     /// `callable_signature` (so archive-local `ContextRef`s never leak into
     /// function values) but retain complete `semantic_params` and `semantic_return`
     /// on their declared descriptor for direct call-site typing.
+    /// Non-refined dependent/cubical/universe callables likewise supply complete
+    /// storage carriers without erasing any refinement predicate.
     pub(super) fn declared_call_signature(
         &self,
         function: &FunctionInfo,
@@ -2021,20 +2023,53 @@ impl VbcCodegen {
         {
             return Some((params.clone(), (**return_type).clone()));
         }
-        if function.is_generator || function.contexts.is_empty() {
+        if function.is_generator {
             return None;
         }
-        let descriptor = self.declared_callable_descriptors.get(&function.id)?;
-        if descriptor.is_generator || descriptor.contexts.is_empty() {
+        let descriptor = self
+            .declared_callable_descriptors
+            .get(&function.id)
+            .or_else(|| {
+                self.functions
+                    .iter()
+                    .find(|body| body.descriptor.id == function.id)
+                    .map(|body| &body.descriptor)
+            })?;
+        if descriptor.is_generator {
             return None;
         }
-        let return_type = descriptor.semantic_return.as_ref()?.clone();
-        let params: Vec<TypeRef> = descriptor
-            .semantic_params
-            .as_ref()?
-            .iter()
-            .map(Clone::clone)
-            .collect::<Option<_>>()?;
+        let contextual = !function.contexts.is_empty() && !descriptor.contexts.is_empty();
+        if let Some(return_type) = descriptor.semantic_return.as_ref()
+            && let Some(semantic_params) = descriptor.semantic_params.as_ref()
+            && semantic_params.len() == function.param_count
+            && let Some(params) = semantic_params.iter().cloned().collect::<Option<Vec<_>>>()
+        {
+            return contextual.then(|| (params, return_type.clone()));
+        }
+        let signature = descriptor.source_signature.as_ref()?;
+        if signature.is_generator || signature.is_variadic || signature.extern_abi.is_some() {
+            return None;
+        }
+        let return_type = descriptor
+            .semantic_return
+            .clone()
+            .or_else(|| self.dependent_return_carrier(function))?;
+        let params: Vec<TypeRef> = if let Some(semantic_params) = descriptor.semantic_params.as_ref()
+            && semantic_params.len() == function.param_count
+        {
+            semantic_params
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| {
+                    ty.clone()
+                        .or_else(|| self.dependent_parameter_carrier(function, i))
+                })
+                .collect::<Option<_>>()?
+        } else {
+            (0..function.param_count)
+                .map(|i| self.dependent_parameter_carrier(function, i))
+                .collect::<Option<_>>()?
+        };
         Some((params, return_type))
     }
 
