@@ -1946,6 +1946,9 @@ impl<'a> RecursiveParser<'a> {
         start_pos: usize,
         boundary: TypeBoundary,
     ) -> ParseResult<Type> {
+        if !self.stream.check(&TokenKind::LParen) {
+            return Ok(base_type);
+        }
         // A method application can start its argument list with any value
         // expression, including a static call such as C.target(f).
         let method = match &base_type.kind {
@@ -1953,33 +1956,33 @@ impl<'a> RecursiveParser<'a> {
             TypeKind::Path(path) if path.segments.len() > 1 => Some(path.last_segment_name()),
             _ => None,
         };
-        if self.stream.check(&TokenKind::LParen)
-            && (method.is_some_and(|name| name.chars().next().is_some_and(char::is_lowercase))
-                || matches!(
-                    self.stream.peek_nth_kind(1),
-                    Some(TokenKind::Integer(_)) | Some(TokenKind::Float(_))
-                    | Some(TokenKind::Text(_)) | Some(TokenKind::True)
-                    | Some(TokenKind::False) | Some(TokenKind::Minus)
-                    | Some(TokenKind::SelfValue)
-                )
-                // Value-dependent type application: `B(x)`, `B(a1)`,
-                // where the first argument is a lowercase identifier
-                // referring to a value in scope (dependent type binder).
-                // Types follow the Verum uppercase-convention, so a
-                // lowercase Ident in argument position is unambiguously
-                // a value, not a type — this pattern is pervasive in
-                // HoTT signatures like `fn(x: A) -> B(x)`.
-                || matches!(
-                    self.stream.peek_nth_kind(1),
-                    Some(TokenKind::Ident(name))
-                        if name.as_str().chars().next().is_some_and(|c| c.is_lowercase())
-                ))
+        let bound_family = matches!(&base_type.kind, TypeKind::Path(path)
+            if path.as_ident().is_some_and(|name| self.parameter_families.contains(&name.name)));
+        if bound_family
+            || method.is_some_and(|name| name.chars().next().is_some_and(char::is_lowercase))
+            || matches!(
+                self.stream.peek_nth_kind(1),
+                Some(TokenKind::Integer(_)) | Some(TokenKind::Float(_))
+                | Some(TokenKind::Text(_)) | Some(TokenKind::True)
+                | Some(TokenKind::False) | Some(TokenKind::Minus)
+                | Some(TokenKind::SelfValue)
+            )
+            // Value-dependent type application: `B(x)`, `B(a1)`,
+            // where the first argument is a lowercase identifier
+            // referring to a value in scope (dependent type binder).
+            // Types follow the Verum uppercase-convention, so a
+            // lowercase Ident in argument position is unambiguously
+            // a value, not a type — this pattern is pervasive in
+            // HoTT signatures like `fn(x: A) -> B(x)`.
+            || matches!(
+                self.stream.peek_nth_kind(1),
+                Some(TokenKind::Ident(name))
+                    if name.as_str().chars().next().is_some_and(|c| c.is_lowercase())
+            )
         {
             self.parse_dependent_type_arguments(base_type, start_pos)
-        } else if self.stream.check(&TokenKind::LParen) {
-            self.parse_constructor_type_arguments(base_type, start_pos, boundary)
         } else {
-            Ok(base_type)
+            self.parse_constructor_type_arguments(base_type, start_pos, boundary)
         }
     }
 

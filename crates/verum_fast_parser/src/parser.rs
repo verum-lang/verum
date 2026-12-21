@@ -20,7 +20,7 @@ use crate::attr_validation::{AttributeValidationWarning, AttributeValidator, Val
 use crate::error::{ParseError, ParseErrorKind};
 use verum_ast::attr::AttributeTarget;
 use verum_ast::{FileId, Span};
-use verum_common::{List, Text};
+use verum_common::{List, Set, Text};
 use verum_lexer::{Token, TokenKind};
 
 /// Result type for parsing operations (single error).
@@ -271,6 +271,9 @@ pub struct RecursiveParser<'a> {
     pub file_id: FileId,
     /// Accept the archive spelling `::Assoc<Base>` inside descriptor types.
     pub(crate) descriptor_projections: bool,
+    /// Explicit `F: fn(...) -> Type` parameters in the current declaration.
+    /// Their parenthesized indices are expressions regardless of spelling.
+    pub(crate) parameter_families: Set<Text>,
     /// Accumulated errors for error recovery (capped at MAX_PARSE_ERRORS)
     pub errors: Vec<ParseError>,
     /// Whether error limit has been reached (to log warning once)
@@ -367,6 +370,7 @@ impl<'a> RecursiveParser<'a> {
         Self {
             stream: TokenStream::new(tokens),
             descriptor_projections: false,
+            parameter_families: Set::new(),
             file_id,
             errors: Vec::with_capacity(64), // Pre-allocate reasonable capacity
             errors_capped: false,

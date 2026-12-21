@@ -149,6 +149,16 @@ impl<'a> RecursiveParser<'a> {
     /// 2. Proposition-based: `theorem name(params): proposition { tactic }`
     fn parse_theorem_like(
         &mut self,
+        attrs: Vec<verum_ast::attr::Attribute>,
+        vis: verum_ast::decl::Visibility,
+        kind_fn: fn(TheoremDecl) -> ItemKind,
+        start_pos: usize,
+    ) -> ParseResult<Item> {
+        self.with_parameter_scope(|p| p.parse_theorem_in_scope(attrs, vis, kind_fn, start_pos))
+    }
+
+    fn parse_theorem_in_scope(
+        &mut self,
         mut attrs: Vec<verum_ast::attr::Attribute>,
         vis: verum_ast::decl::Visibility,
         kind_fn: fn(TheoremDecl) -> ItemKind,
@@ -182,7 +192,7 @@ impl<'a> RecursiveParser<'a> {
 
         // Optional parameters: (x: Nat, y: Nat)
         let params = if self.stream.check(&TokenKind::LParen) {
-            self.parse_function_params()?
+            self.parse_parameter_list()?.0
         } else {
             Vec::new()
         };

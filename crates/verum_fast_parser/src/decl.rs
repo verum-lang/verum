@@ -729,6 +729,14 @@ impl<'a> RecursiveParser<'a> {
     /// Parse a function declaration.
     /// Grammar v2.12: function_modifiers = [ 'pure' ] , [ 'meta' ] , [ 'async' ] , [ 'unsafe' ]
     fn parse_function(&mut self, attrs: Vec<Attribute>, vis: Visibility) -> ParseResult<Item> {
+        self.with_parameter_scope(|p| p.parse_function_in_scope(attrs, vis))
+    }
+
+    fn parse_function_in_scope(
+        &mut self,
+        attrs: Vec<Attribute>,
+        vis: Visibility,
+    ) -> ParseResult<Item> {
         let start_pos = self.stream.position();
 
         // Optional pure keyword (explicit purity declaration)
@@ -820,7 +828,7 @@ impl<'a> RecursiveParser<'a> {
         if !self.stream.check(&TokenKind::LParen) {
             return Err(ParseError::missing_fn_params(self.stream.current_span()));
         }
-        let (params, is_variadic) = self.parse_function_params_with_variadic()?;
+        let (params, is_variadic) = self.parse_parameter_list()?;
 
         // Throws clause: throws(ErrorType | OtherError)
         // Spec: grammar/verum.ebnf v2.8 - Section 2.4 throws_clause
@@ -1375,6 +1383,23 @@ impl<'a> RecursiveParser<'a> {
     pub fn parse_function_params_with_variadic(
         &mut self,
     ) -> ParseResult<(Vec<FunctionParam>, bool)> {
+        self.with_parameter_scope(Self::parse_parameter_list)
+    }
+
+    /// Keep the names through the result and proof of a declaration. Restore
+    /// the surrounding parser context on both success and error recovery.
+    pub(crate) fn with_parameter_scope<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> ParseResult<T>,
+    ) -> ParseResult<T> {
+        let outer = std::mem::take(&mut self.parameter_families);
+        let parsed = parse(self);
+        self.parameter_families = outer;
+        parsed
+    }
+
+    /// Parse inputs in the current declaration's parameter scope.
+    pub(crate) fn parse_parameter_list(&mut self) -> ParseResult<(Vec<FunctionParam>, bool)> {
         self.stream.expect(TokenKind::LParen)?;
 
         if self.stream.check(&TokenKind::RParen) {
@@ -1394,8 +1419,16 @@ impl<'a> RecursiveParser<'a> {
                 break;
             }
 
-            // Parse a regular parameter
-            params.push(self.parse_function_param()?);
+            let param = self.parse_function_param()?;
+            if let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind
+                && let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind
+                && let TypeKind::Function { return_type, .. }
+                | TypeKind::Rank2Function { return_type, .. } = &ty.kind
+                && matches!(return_type.kind, TypeKind::Universe { .. })
+            {
+                self.parameter_families.insert(name.name.clone());
+            }
+            params.push(param);
 
             // Check for comma (more params) or end
             if self.stream.consume(&TokenKind::Comma).is_none() {

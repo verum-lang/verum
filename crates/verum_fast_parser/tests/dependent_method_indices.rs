@@ -52,6 +52,112 @@ fn parenthesized_callable_types_keep_their_type_arguments() {
     assert!(
         matches!(annotation("Fn(Int) -> Bool").kind, TypeKind::Generic { args, .. } if args.len() == 2)
     );
+    for source in [
+        "Fn(L(x))",
+        "Fn(L(x), fn(Int) -> Bool)",
+        "Fn(L(R(x), x)) -> Bool",
+        "Fn(Type(u)) -> X",
+        "Fn(A, B) -> C",
+    ] {
+        assert!(
+            matches!(annotation(source).kind, TypeKind::Generic { .. }),
+            "{source}"
+        );
+    }
+    for source in [
+        "L<R(x), x>",
+        "Wrapper(Inner(T))",
+        "Wrapper(List<T>)",
+        "Wrapper(Type(u))",
+    ] {
+        assert!(
+            matches!(annotation(source).kind, TypeKind::Generic { .. }),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_family_parameter_only_disambiguates_subsequent_inputs_of_its_own_list() {
+    let parsed = Parser::new(
+        "fn first(a: L(R(Y)), L: fn(X) -> Type, b: L(R(Y))) -> L(R(Y)) { b }
+         fn second(c: L(R(Y))) {}",
+    )
+    .parse_module()
+    .unwrap();
+    let input = |item: usize, slot: usize| {
+        let ItemKind::Function(decl) = &parsed.items[item].kind else {
+            panic!("function")
+        };
+        let FunctionParamKind::Regular { ty, .. } = &decl.params[slot].kind else {
+            panic!("input")
+        };
+        &ty.kind
+    };
+    assert!(matches!(input(0, 0), TypeKind::Generic { .. }));
+    assert!(matches!(input(0, 2), TypeKind::DependentApp { .. }));
+    let ItemKind::Function(first) = &parsed.items[0].kind else {
+        panic!("function")
+    };
+    assert!(matches!(
+        first.return_type.as_ref().unwrap().kind,
+        TypeKind::DependentApp { .. }
+    ));
+    assert!(matches!(input(1, 0), TypeKind::Generic { .. }));
+}
+
+fn family_input(source: &str) -> Type {
+    let input = format!("fn accept(X: Type, L: fn(X, X) -> Type, value: {source}) {{}}");
+    let module = Parser::new(&input).parse_module().unwrap();
+    let ItemKind::Function(decl) = &module.items[0].kind else {
+        panic!("function")
+    };
+    let FunctionParamKind::Regular { ty, .. } = &decl.params[2].kind else {
+        panic!("input")
+    };
+    ty.clone()
+}
+
+#[test]
+fn nested_indices_keep_their_call_structure_in_every_position() {
+    for source in [
+        "L(R(x), x)",
+        "L(x, R(x))",
+        "L(R(x), R(x))",
+        "L(R(S(x)), T(y))",
+        "L(X, R(x), Z)",
+        "L((R(x)), x)",
+    ] {
+        let ty = family_input(source);
+        let TypeKind::DependentApp { value_args, .. } = &ty.kind else {
+            panic!("expected indices for {source}");
+        };
+        assert!(
+            value_args
+                .iter()
+                .any(|arg| matches!(arg.kind, ExprKind::Call { .. } | ExprKind::Paren(_)))
+        );
+        let formatted = verum_ast::pretty::format_type(&ty);
+        assert_eq!(formatted.as_str(), source);
+        assert!(matches!(
+            family_input(&formatted).kind,
+            TypeKind::DependentApp { .. }
+        ));
+    }
+}
+
+#[test]
+fn dependent_lists_respect_their_delimiters_even_with_many_indices() {
+    let wide = format!("L({}R(x))", "Y, ".repeat(64));
+    assert!(matches!(family_input(&wide).kind,
+        TypeKind::DependentApp { value_args, .. } if value_args.len() == 65));
+    let callable = format!("Fn({wide}) -> Bool");
+    assert!(matches!(family_input(&callable).kind,
+        TypeKind::Generic { args, .. } if args.len() == 2));
+    for invalid in ["L(R(x),,y)", "L(R(x),y", "L(R(x),x))"] {
+        let source = format!("fn bad(L: fn(X, X) -> Type, a: {invalid}) {{}}");
+        assert!(Parser::new(&source).parse_module().is_err(), "{invalid}");
+    }
 }
 
 #[test]
