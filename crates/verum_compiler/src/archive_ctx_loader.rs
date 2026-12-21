@@ -1372,9 +1372,11 @@ fn expand_prefixes_through_reexports(
 /// graph, so the bodies were decoded and never registered, and the
 /// stage-3 stub had nothing to resolve to:
 ///
-///     mount core.id.uuid.{Uuid, v4};  fn main() { v4() }
-///     Panic: [lenient] stage-3 uniquely-named public free fn stub to
-///            'safe_getentropy' never resolved
+/// ```text
+/// mount core.id.uuid.{Uuid, v4};  fn main() { v4() }
+/// Panic: [lenient] stage-3 uniquely-named public free fn stub to
+///        'safe_getentropy' never resolved
+/// ```
 ///
 /// Measured: adding `mount core.sys.darwin.libsystem;` — the module,
 /// WHOLESALE — makes that programme answer 4, while

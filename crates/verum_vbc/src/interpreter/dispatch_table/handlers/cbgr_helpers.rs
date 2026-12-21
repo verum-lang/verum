@@ -669,7 +669,9 @@ pub(super) fn resolve_receiver_place(
 /// the thing being compared, and `handle_eqg` then probed the interior
 /// pointer's bytes as an `ObjectHeader` to pick a type to dispatch on:
 ///
-///     match self.last { Maybe.Some(ref l) if l == &x => continue, … }
+/// ```text
+/// match self.last { Maybe.Some(ref l) if l == &x => continue, … }
+/// ```
 ///
 /// read `type_id 1` = `Bool` out of a payload slot, looked up `Bool.eq`
 /// by a linear scan over the module's functions, called the first match

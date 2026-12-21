@@ -134,8 +134,10 @@ impl<'s> CompilationPipeline<'s> {
     /// reproduced in a scratch tree that carries its own input — 2021
     /// `.vr` files beside the entry, one variable changed:
     ///
-    ///     no manifest above the entry        3 s, exit 0
-    ///     the same tree + root verum.toml    over 200 s, killed
+    /// ```text
+    /// no manifest above the entry        3 s, exit 0
+    /// the same tree + root verum.toml    over 200 s, killed
+    /// ```
     ///
     /// Byte-identical entry, byte-identical siblings. The profile is
     /// the lexer and the parser, which is what walking 2021 files looks

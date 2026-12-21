@@ -814,8 +814,10 @@ fn extract_mounts(src: &str, current_module: &str) -> Edges {
 /// The dep-graph was built from `mount` statements alone, and `core/` makes
 /// 185 calls that name their target inline instead:
 ///
-///     super.darwin.libsystem.safe_getentropy(raw, chunk)?;   // sys/common.vr
-///     core.sys.common.random_bytes(buf)                      // id/uuid.vr
+/// ```text
+/// super.darwin.libsystem.safe_getentropy(raw, chunk)?;   // sys/common.vr
+/// core.sys.common.random_bytes(buf)                      // id/uuid.vr
+/// ```
 ///
 /// 83 of those name a module no `mount` in the same file covers, so the
 /// dependency existed in the code and not in the graph. The graph decides
