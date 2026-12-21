@@ -30,62 +30,339 @@ use verum_ast::ty::Path;
 use crate::ty::{EqConst, EqTerm};
 
 /// Lower an AST expression into an `EqTerm` for use in dependent
-/// types and the cubical normalizer.
+/// types and the cubical normalizer using a bounded iterative traversal.
 pub fn expr_to_eq_term(expr: &Expr) -> EqTerm {
-    match &expr.kind {
-        ExprKind::Literal(lit) => literal_to_eq_term(lit),
+    const MAX_NODES: usize = 1024;
 
-        ExprKind::Path(p) => path_to_eq_term(p),
-
-        ExprKind::Call { func, args, .. } => EqTerm::App {
-            func: Box::new(expr_to_eq_term(func)),
-            args: args.iter().map(expr_to_eq_term).collect(),
+    enum Work<'a> {
+        Visit(&'a Expr),
+        FinishApp {
+            arg_count: usize,
         },
+        FinishNamedApp {
+            head: Text,
+            arg_count: usize,
+        },
+        FinishClosure {
+            params: List<Text>,
+        },
+        FinishRange {
+            has_start: bool,
+            has_end: bool,
+        },
+    }
 
-        ExprKind::Closure { params, body, .. } => {
-            // For multi-parameter closures, curry: |a,b| e ≡ λa. λb. e
-            let inner = expr_to_eq_term(body);
-            params.iter().rev().fold(inner, |acc, p| EqTerm::Lambda {
-                param: pattern_binder_name(&p.pattern),
-                body: Box::new(acc),
-            })
-        }
+    let mut stack: List<Work<'_>> = List::new();
+    let mut values: List<EqTerm> = List::new();
+    let mut visited = 0usize;
+    stack.push(Work::Visit(expr));
 
-        ExprKind::Paren(inner) => expr_to_eq_term(inner),
-
-        ExprKind::Block(_) => opaque_var(expr, "block"),
-
-        // Range expressions appear in path-constructor endpoints
-        // before the parser destructures them. Treat each side
-        // independently as a tagged opaque term.
-        ExprKind::Range { start, end, .. } => {
-            let lhs = match start {
-                verum_common::Maybe::Some(e) => expr_to_eq_term(e),
-                verum_common::Maybe::None => EqTerm::Var(Text::from("⊥")),
-            };
-            let rhs = match end {
-                verum_common::Maybe::Some(e) => expr_to_eq_term(e),
-                verum_common::Maybe::None => EqTerm::Var(Text::from("⊤")),
-            };
-            EqTerm::App {
-                func: Box::new(EqTerm::Var(Text::from("range"))),
-                args: List::from_iter([lhs, rhs]),
+    while let Some(step) = stack.pop() {
+        match step {
+            Work::Visit(node) => {
+                visited += 1;
+                if visited > MAX_NODES {
+                    values.push(opaque_var(node, "budget"));
+                    continue;
+                }
+                match &node.kind {
+                    ExprKind::Literal(lit) => values.push(literal_to_eq_term(lit)),
+                    ExprKind::Path(p) => values.push(path_to_eq_term(p)),
+                    ExprKind::Paren(inner) => stack.push(Work::Visit(inner)),
+                    ExprKind::Call { func, args, .. } => {
+                        stack.push(Work::FinishApp {
+                            arg_count: args.len(),
+                        });
+                        for arg in args.iter().rev() {
+                            stack.push(Work::Visit(arg));
+                        }
+                        stack.push(Work::Visit(func));
+                    }
+                    ExprKind::Closure { params, body, .. } => {
+                        let names: List<Text> = params
+                            .iter()
+                            .map(|p| pattern_binder_name(&p.pattern))
+                            .collect();
+                        stack.push(Work::FinishClosure { params: names });
+                        stack.push(Work::Visit(body));
+                    }
+                    ExprKind::Binary { op, left, right } => {
+                        stack.push(Work::FinishNamedApp {
+                            head: Text::from(format!("op:binary:{op:?}")),
+                            arg_count: 2,
+                        });
+                        stack.push(Work::Visit(right));
+                        stack.push(Work::Visit(left));
+                    }
+                    ExprKind::Unary { op, expr: inner } => {
+                        stack.push(Work::FinishNamedApp {
+                            head: Text::from(format!("op:unary:{op:?}")),
+                            arg_count: 1,
+                        });
+                        stack.push(Work::Visit(inner));
+                    }
+                    ExprKind::MethodCall {
+                        receiver,
+                        method,
+                        args,
+                        ..
+                    } => {
+                        stack.push(Work::FinishNamedApp {
+                            head: Text::from(format!("method:{}", method.name)),
+                            arg_count: 1 + args.len(),
+                        });
+                        for arg in args.iter().rev() {
+                            stack.push(Work::Visit(arg));
+                        }
+                        stack.push(Work::Visit(receiver));
+                    }
+                    ExprKind::Field { expr: obj, field } => {
+                        stack.push(Work::FinishNamedApp {
+                            head: Text::from(format!("field:{}", field.name)),
+                            arg_count: 1,
+                        });
+                        stack.push(Work::Visit(obj));
+                    }
+                    ExprKind::TupleIndex { expr: obj, index } => {
+                        stack.push(Work::FinishNamedApp {
+                            head: Text::from(format!("tuple_index:{index}")),
+                            arg_count: 1,
+                        });
+                        stack.push(Work::Visit(obj));
+                    }
+                    ExprKind::Tuple(elems) => {
+                        stack.push(Work::FinishNamedApp {
+                            head: Text::from("tuple"),
+                            arg_count: elems.len(),
+                        });
+                        for elem in elems.iter().rev() {
+                            stack.push(Work::Visit(elem));
+                        }
+                    }
+                    ExprKind::Array(verum_ast::expr::ArrayExpr::List(elems)) => {
+                        stack.push(Work::FinishNamedApp {
+                            head: Text::from("array"),
+                            arg_count: elems.len(),
+                        });
+                        for elem in elems.iter().rev() {
+                            stack.push(Work::Visit(elem));
+                        }
+                    }
+                    ExprKind::Index { expr: obj, index } => {
+                        stack.push(Work::FinishNamedApp {
+                            head: Text::from("index"),
+                            arg_count: 2,
+                        });
+                        stack.push(Work::Visit(index));
+                        stack.push(Work::Visit(obj));
+                    }
+                    ExprKind::Range { start, end, .. } => {
+                        let has_start = matches!(start, verum_common::Maybe::Some(_));
+                        let has_end = matches!(end, verum_common::Maybe::Some(_));
+                        stack.push(Work::FinishRange { has_start, has_end });
+                        if let verum_common::Maybe::Some(e) = end {
+                            stack.push(Work::Visit(e));
+                        }
+                        if let verum_common::Maybe::Some(e) = start {
+                            stack.push(Work::Visit(e));
+                        }
+                    }
+                    ExprKind::Block(_) => values.push(opaque_var(node, "block")),
+                    _ => values.push(opaque_var(node, "expr")),
+                }
+            }
+            Work::FinishApp { arg_count } => {
+                let mut args = List::with_capacity(arg_count);
+                for _ in 0..arg_count {
+                    args.push(values.pop().unwrap_or_else(|| EqTerm::Var("_".into())));
+                }
+                args.reverse();
+                let func = values.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                values.push(EqTerm::App {
+                    func: Box::new(func),
+                    args,
+                });
+            }
+            Work::FinishNamedApp { head, arg_count } => {
+                let mut args = List::with_capacity(arg_count);
+                for _ in 0..arg_count {
+                    args.push(values.pop().unwrap_or_else(|| EqTerm::Var("_".into())));
+                }
+                args.reverse();
+                values.push(EqTerm::App {
+                    func: Box::new(EqTerm::Var(head)),
+                    args,
+                });
+            }
+            Work::FinishClosure { params } => {
+                let mut acc = values.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                for param in params.into_iter().rev() {
+                    acc = EqTerm::Lambda {
+                        param,
+                        body: Box::new(acc),
+                    };
+                }
+                values.push(acc);
+            }
+            Work::FinishRange { has_start, has_end } => {
+                let rhs = if has_end {
+                    values.pop().unwrap_or_else(|| EqTerm::Var(Text::from("⊤")))
+                } else {
+                    EqTerm::Var(Text::from("⊤"))
+                };
+                let lhs = if has_start {
+                    values.pop().unwrap_or_else(|| EqTerm::Var(Text::from("⊥")))
+                } else {
+                    EqTerm::Var(Text::from("⊥"))
+                };
+                values.push(EqTerm::App {
+                    func: Box::new(EqTerm::Var(Text::from("range"))),
+                    args: List::from_iter([lhs, rhs]),
+                });
             }
         }
-
-        // Catch-all: opaque variable bearing a tag. This preserves
-        // syntactic equality for pairs of identical AST nodes while
-        // being safe for the cubical normalizer.
-        _ => opaque_var(expr, "expr"),
     }
+
+    values.pop().unwrap_or_else(|| opaque_var(expr, "empty"))
+}
+
+/// Apply an `EqTerm` function to a single argument, performing single-step
+/// bounded iterative beta-reduction when `func` is an `EqTerm::Lambda`.
+pub fn beta_apply_eq_term(func: &EqTerm, arg: &EqTerm) -> EqTerm {
+    match func {
+        EqTerm::Lambda { param, body } => subst_eq_term_iterative(body, param, arg),
+        other => EqTerm::App {
+            func: Box::new(other.clone()),
+            args: List::from_iter([arg.clone()]),
+        },
+    }
+}
+
+fn subst_eq_term_iterative(root: &EqTerm, target: &Text, replacement: &EqTerm) -> EqTerm {
+    const MAX_SUBST_NODES: usize = 2048;
+
+    enum Step<'a> {
+        Visit(&'a EqTerm),
+        RebuildApp { arg_count: usize },
+        RebuildLambda { param: Text },
+        RebuildProj { component: crate::ty::ProjComponent },
+        RebuildRefl,
+        RebuildJ,
+    }
+
+    let mut stack: List<Step<'_>> = List::new();
+    let mut out: List<EqTerm> = List::new();
+    let mut visited = 0usize;
+    stack.push(Step::Visit(root));
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Visit(node) => {
+                visited += 1;
+                if visited > MAX_SUBST_NODES {
+                    out.push(node.clone());
+                    continue;
+                }
+                match node {
+                    EqTerm::Var(name) => {
+                        if name == target {
+                            out.push(replacement.clone());
+                        } else {
+                            out.push(node.clone());
+                        }
+                    }
+                    EqTerm::Const(_) => out.push(node.clone()),
+                    EqTerm::App { func, args } => {
+                        stack.push(Step::RebuildApp {
+                            arg_count: args.len(),
+                        });
+                        for a in args.iter().rev() {
+                            stack.push(Step::Visit(a));
+                        }
+                        stack.push(Step::Visit(func));
+                    }
+                    EqTerm::Lambda { param, body } => {
+                        if param == target {
+                            // Shadowed binder: keep subtree untouched.
+                            out.push(node.clone());
+                        } else {
+                            stack.push(Step::RebuildLambda {
+                                param: param.clone(),
+                            });
+                            stack.push(Step::Visit(body));
+                        }
+                    }
+                    EqTerm::Proj { pair, component } => {
+                        stack.push(Step::RebuildProj {
+                            component: *component,
+                        });
+                        stack.push(Step::Visit(pair));
+                    }
+                    EqTerm::Refl(inner) => {
+                        stack.push(Step::RebuildRefl);
+                        stack.push(Step::Visit(inner));
+                    }
+                    EqTerm::J {
+                        proof,
+                        motive,
+                        base,
+                    } => {
+                        stack.push(Step::RebuildJ);
+                        stack.push(Step::Visit(base));
+                        stack.push(Step::Visit(motive));
+                        stack.push(Step::Visit(proof));
+                    }
+                }
+            }
+            Step::RebuildApp { arg_count } => {
+                let mut args = List::with_capacity(arg_count);
+                for _ in 0..arg_count {
+                    args.push(out.pop().unwrap_or_else(|| EqTerm::Var("_".into())));
+                }
+                args.reverse();
+                let func = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(EqTerm::App {
+                    func: Box::new(func),
+                    args,
+                });
+            }
+            Step::RebuildLambda { param } => {
+                let body = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(EqTerm::Lambda {
+                    param,
+                    body: Box::new(body),
+                });
+            }
+            Step::RebuildProj { component } => {
+                let pair = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(EqTerm::Proj {
+                    pair: Box::new(pair),
+                    component,
+                });
+            }
+            Step::RebuildRefl => {
+                let inner = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(EqTerm::Refl(Box::new(inner)));
+            }
+            Step::RebuildJ => {
+                let base = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                let motive = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                let proof = out.pop().unwrap_or_else(|| EqTerm::Var("_".into()));
+                out.push(EqTerm::J {
+                    proof: Box::new(proof),
+                    motive: Box::new(motive),
+                    base: Box::new(base),
+                });
+            }
+        }
+    }
+
+    out.pop().unwrap_or_else(|| root.clone())
 }
 
 fn literal_to_eq_term(lit: &Literal) -> EqTerm {
     match &lit.kind {
         LiteralKind::Int(n) => {
-            // i128 → i64 truncation is acceptable for EqConst since
-            // EqConst::Int already uses i64; values outside i64 range
-            // become opaque named constants.
             if let Ok(v) = i64::try_from(n.value) {
                 EqTerm::Const(EqConst::Int(v))
             } else {
@@ -93,6 +370,10 @@ fn literal_to_eq_term(lit: &Literal) -> EqTerm {
             }
         }
         LiteralKind::Bool(b) => EqTerm::Const(EqConst::Bool(*b)),
+        LiteralKind::Float(f) => EqTerm::Const(EqConst::Named(Text::from(format!(
+            "float:{:016x}",
+            f.value.to_bits()
+        )))),
         LiteralKind::Text(s) => {
             use verum_ast::literal::StringLit;
             let raw = match s {
@@ -101,7 +382,13 @@ fn literal_to_eq_term(lit: &Literal) -> EqTerm {
             EqTerm::Const(EqConst::Named(raw))
         }
         LiteralKind::Char(c) => EqTerm::Const(EqConst::Named(Text::from(c.to_string()))),
-        _ => EqTerm::Const(EqConst::Named(Text::from("<lit>"))),
+        _ => EqTerm::Const(EqConst::Named(Text::from(format!(
+            "<lit#{:?}@{}..{}:{}>",
+            std::mem::discriminant(&lit.kind),
+            lit.span.start,
+            lit.span.end,
+            lit.span.file_id.raw()
+        )))),
     }
 }
 
@@ -114,6 +401,7 @@ fn path_to_eq_term(p: &Path) -> EqTerm {
         }
         match seg {
             PathSegment::Name(ident) => buf.push_str(ident.name.as_str()),
+            PathSegment::SelfValue => buf.push_str("self"),
             _ => buf.push_str("<seg>"),
         }
     }
@@ -129,10 +417,17 @@ fn pattern_binder_name(pat: &verum_ast::pattern::Pattern) -> Text {
 }
 
 fn opaque_var(expr: &Expr, tag: &str) -> EqTerm {
-    // Use the discriminant rather than the full Debug representation
-    // so structurally identical AST nodes still compare equal.
+    // Include source span identity so two distinct non-lowered expressions of
+    // the same AST variant NEVER collide into an equal EqTerm (T2248).
     let kind_tag = std::mem::discriminant(&expr.kind);
-    EqTerm::Var(Text::from(format!("<{}#{:?}>", tag, kind_tag)))
+    EqTerm::Var(Text::from(format!(
+        "<{}#{:?}@{}..{}:{}>",
+        tag,
+        kind_tag,
+        expr.span.start,
+        expr.span.end,
+        expr.span.file_id.raw()
+    )))
 }
 
 #[cfg(test)]

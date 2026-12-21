@@ -30916,7 +30916,7 @@ fn lower_cubical_extended<'ctx>(
         return Err(LlvmLoweringError::unsupported("invalid cubical operation arity"));
     }
 
-    let fn_name = match operation {
+    match operation {
         CubicalSubOpcode::IntervalI0 | CubicalSubOpcode::IntervalI1 => {
             let bit = u64::from(operation == CubicalSubOpcode::IntervalI1);
             ctx.set_register(dst.0, i64_ty.const_int(bit, false).into());
@@ -30946,50 +30946,27 @@ fn lower_cubical_extended<'ctx>(
             ctx.set_register(dst.0, value.into());
             return Ok(());
         }
-        CubicalSubOpcode::PathRefl => "verum_cubical_path_refl",
-        CubicalSubOpcode::PathLambda => "verum_cubical_path_lambda",
-        CubicalSubOpcode::PathApp => "verum_cubical_path_app",
-        CubicalSubOpcode::PathSym => "verum_cubical_path_sym",
-        CubicalSubOpcode::PathTrans => "verum_cubical_path_trans",
-        CubicalSubOpcode::PathAp => "verum_cubical_path_ap",
-        CubicalSubOpcode::Transport => "verum_cubical_transport",
-        CubicalSubOpcode::Hcomp => "verum_cubical_hcomp",
-        CubicalSubOpcode::Ua => "verum_cubical_ua",
-        CubicalSubOpcode::UaInv => "verum_cubical_ua_inv",
-        CubicalSubOpcode::EquivFwd => "verum_cubical_equiv_fwd",
-        CubicalSubOpcode::EquivBwd => "verum_cubical_equiv_bwd",
-    };
-
-    // Materialise each arg as i64 (the runtime sees Value-encoded bits).
-    let mut arg_vals: Vec<verum_llvm::values::BasicMetadataValueEnum<'ctx>> =
-        Vec::with_capacity(args.len());
-    for (i, reg) in args.iter().enumerate() {
-        let raw = ctx.get_register(reg.0)?;
-        let v = as_i64(ctx, raw, &format!("cub_arg{i}"))?;
-        arg_vals.push(v.into());
+        // Non-interval cubical proof operations have no native AOT runtime
+        // externs; refuse explicitly rather than emitting unresolved
+        // `@verum_cubical_*` C-ABI symbols (T2248, AGENTS.md).
+        CubicalSubOpcode::PathRefl
+        | CubicalSubOpcode::PathLambda
+        | CubicalSubOpcode::PathApp
+        | CubicalSubOpcode::PathSym
+        | CubicalSubOpcode::PathTrans
+        | CubicalSubOpcode::PathAp
+        | CubicalSubOpcode::Transport
+        | CubicalSubOpcode::Hcomp
+        | CubicalSubOpcode::Ua
+        | CubicalSubOpcode::UaInv
+        | CubicalSubOpcode::EquivFwd
+        | CubicalSubOpcode::EquivBwd => {
+            let _ = (dst, args, module);
+            return Err(LlvmLoweringError::unsupported(format!(
+                "cubical proof operation `{operation:?}` has no native AOT execution lowering"
+            )));
+        }
     }
-
-    // Build the function type: takes args.len() i64 args, returns i64.
-    let param_tys: Vec<verum_llvm::types::BasicMetadataTypeEnum<'ctx>> =
-        std::iter::repeat(i64_ty.into()).take(args.len()).collect();
-    let fn_ty = i64_ty.fn_type(&param_tys, false);
-
-    let cubical_fn = module
-        .get_function(fn_name)
-        .unwrap_or_else(|| module.add_function(fn_name, fn_ty, None));
-
-    let call_site = ctx
-        .builder()
-        .build_call(cubical_fn, &arg_vals, "cubical_call")
-        .or_llvm_err()?;
-
-    if let Some(ret) = call_site.try_as_basic_value().basic() {
-        ctx.set_register(dst.0, ret);
-    } else {
-        ctx.set_register(dst.0, i64_ty.const_zero().into());
-    }
-
-    Ok(())
 }
 
 // ========================================================================

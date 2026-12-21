@@ -13040,6 +13040,193 @@ impl TypeChecker {
                 Type::Var(slot)
             }
 
+            // Reflexivity witness: `@builtin_refl(x)` constructs `Eq<A, x, x>`
+            // directly from the operand's type and lowered EqTerm, never from
+            // expected-type inference (T2248).
+            "builtin_refl" => {
+                let [witness_arg] = args.as_slice() else {
+                    return Err(TypeError::wrong_arg_count(
+                        "@builtin_refl".into(),
+                        1,
+                        args.len(),
+                        expr.span,
+                    ));
+                };
+                let witness_ty = self.synth_expr(witness_arg)?.ty;
+                let term = crate::expr_to_eqterm::expr_to_eq_term(witness_arg);
+                Type::Eq {
+                    ty: Box::new(witness_ty),
+                    lhs: Box::new(term.clone()),
+                    rhs: Box::new(term),
+                }
+            }
+
+            // Path symmetry: `@builtin_sym(p)` flips the endpoints of an
+            // equality witness `Eq<A, a, b>` -> `Eq<A, b, a>` (T2248).
+            "builtin_sym" => {
+                let [path_arg] = args.as_slice() else {
+                    return Err(TypeError::wrong_arg_count(
+                        "@builtin_sym".into(),
+                        1,
+                        args.len(),
+                        expr.span,
+                    ));
+                };
+                let p_ty = self.synth_expr(path_arg)?.ty;
+                let domain = self.unifier.normalize_aliases(&self.unifier.apply(&p_ty));
+                match domain {
+                    Type::Eq { ty, lhs, rhs } => Type::Eq {
+                        ty,
+                        lhs: rhs,
+                        rhs: lhs,
+                    },
+                    Type::PathType { space, left, right } => Type::PathType {
+                        space,
+                        left: right,
+                        right: left,
+                    },
+                    other => {
+                        return Err(TypeError::OtherWithCodeSpanned {
+                            code: "E0444".into(),
+                            msg: format!(
+                                "@builtin_sym requires an equality/path witness, found {other}"
+                            )
+                            .into(),
+                            span: path_arg.span,
+                        });
+                    }
+                }
+            }
+
+            // Path transitivity: `@builtin_trans(p, q)` composes `Eq<A, a, b>`
+            // and `Eq<A, b, c>` into `Eq<A, a, c>` after verifying carrier
+            // unification and middle-endpoint definitional equality (T2248).
+            "builtin_trans" => {
+                let [p_arg, q_arg] = args.as_slice() else {
+                    return Err(TypeError::wrong_arg_count(
+                        "@builtin_trans".into(),
+                        2,
+                        args.len(),
+                        expr.span,
+                    ));
+                };
+                let p_ty = self.synth_expr(p_arg)?.ty;
+                let q_ty = self.synth_expr(q_arg)?.ty;
+                let p_dom = self.unifier.normalize_aliases(&self.unifier.apply(&p_ty));
+                let q_dom = self.unifier.normalize_aliases(&self.unifier.apply(&q_ty));
+                match (p_dom, q_dom) {
+                    (
+                        Type::Eq {
+                            ty: t1,
+                            lhs: l1,
+                            rhs: r1,
+                        },
+                        Type::Eq {
+                            ty: t2,
+                            lhs: l2,
+                            rhs: r2,
+                        },
+                    ) => {
+                        self.unifier.unify(&t1, &t2, expr.span)?;
+                        let mid_eq = crate::unify::Unifier::eq_terms_equal(&r1, &l2)
+                            || (self.unifier.cubical_enabled()
+                                && crate::cubical_bridge::definitionally_equal_cubical(&r1, &l2));
+                        if !mid_eq {
+                            return Err(TypeError::Mismatch {
+                                expected: Text::from(format!(
+                                    "@builtin_trans middle endpoint `{r1:?}`"
+                                )),
+                                actual: Text::from(format!("`{l2:?}`")),
+                                span: q_arg.span,
+                            });
+                        }
+                        Type::Eq {
+                            ty: Box::new(self.unifier.apply(&t1)),
+                            lhs: l1,
+                            rhs: r2,
+                        }
+                    }
+                    (other_p, other_q) => {
+                        return Err(TypeError::OtherWithCodeSpanned {
+                            code: "E0444".into(),
+                            msg: format!(
+                                "@builtin_trans requires two equality/path witnesses, found {other_p} and {other_q}"
+                            )
+                            .into(),
+                            span: expr.span,
+                        });
+                    }
+                }
+            }
+
+            // Action on paths (congruence): `@builtin_ap(f, p)` maps `p: Eq<A, a, b>`
+            // under `f: A -> B` to `Eq<B, f(a), f(b)>` with single-step beta
+            // reduction for lambda witnesses (T2248).
+            "builtin_ap" => {
+                let [f_arg, p_arg] = args.as_slice() else {
+                    return Err(TypeError::wrong_arg_count(
+                        "@builtin_ap".into(),
+                        2,
+                        args.len(),
+                        expr.span,
+                    ));
+                };
+                let f_ty = self.synth_expr(f_arg)?.ty;
+                let p_ty = self.synth_expr(p_arg)?.ty;
+                let f_dom = self.unifier.normalize_aliases(&self.unifier.apply(&f_ty));
+                let p_dom = self.unifier.normalize_aliases(&self.unifier.apply(&p_ty));
+                let Type::Eq {
+                    ty: dom_ty,
+                    lhs,
+                    rhs,
+                } = p_dom
+                else {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E0444".into(),
+                        msg: format!(
+                            "@builtin_ap requires an equality/path witness as its second argument, found {p_dom}"
+                        )
+                        .into(),
+                        span: p_arg.span,
+                    });
+                };
+                let Type::Function {
+                    params,
+                    return_type,
+                    ..
+                } = f_dom
+                else {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E0444".into(),
+                        msg: format!(
+                            "@builtin_ap requires a unary function as its first argument, found {f_dom}"
+                        )
+                        .into(),
+                        span: f_arg.span,
+                    });
+                };
+                if params.len() != 1 {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E0444".into(),
+                        msg: format!(
+                            "@builtin_ap requires a 1-argument function, found {} parameters",
+                            params.len()
+                        )
+                        .into(),
+                        span: f_arg.span,
+                    });
+                }
+                self.unifier.unify(&params[0], &dom_ty, f_arg.span)?;
+                let f_term = crate::expr_to_eqterm::expr_to_eq_term(f_arg);
+                let out_lhs = crate::expr_to_eqterm::beta_apply_eq_term(&f_term, &lhs);
+                let out_rhs = crate::expr_to_eqterm::beta_apply_eq_term(&f_term, &rhs);
+                Type::Eq {
+                    ty: Box::new(self.unifier.apply(&return_type)),
+                    lhs: Box::new(out_lhs),
+                    rhs: Box::new(out_rhs),
+                }
+            }
+
             // The context supplies the result of an open builtin. Its
             // operands must still type-check, including closure bodies.
             n if verum_ast::meta_fn::is_builtin_namespace(n) => {

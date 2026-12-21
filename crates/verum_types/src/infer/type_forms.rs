@@ -131,7 +131,38 @@ impl TypeChecker {
         for index in value_args {
             self.check_record_index_expression(index)?;
         }
-        let mut carrier = self.ast_to_type_with_form(carrier, ApplicationForm::DependentHead)?;
+        let carrier_ast = carrier;
+        let mut carrier = self.ast_to_type_with_form(carrier_ast, ApplicationForm::DependentHead)?;
+        // Unify `@builtin_path` aliases (e.g. `HottPath<A>(a, b)`) onto `Type::Eq`
+        // so endpoint identity is preserved across every dependent path spelling (T2248).
+        let normalized_carrier = self.unifier.normalize_aliases(&carrier);
+        if Self::is_builtin_path_carrier(&normalized_carrier) {
+            if value_args.len() != 2 {
+                return Err(crate::TypeError::DependentValueArgArityMismatch {
+                    family: verum_common::Text::from("Path"),
+                    declared: 2,
+                    supplied: value_args.len(),
+                    span: ast_ty.span,
+                });
+            }
+            let space_ty = match &normalized_carrier {
+                Type::Named { args, .. } if args.len() == 1 => args[0].clone(),
+                _ => match &carrier_ast.kind {
+                    verum_ast::ty::TypeKind::Generic { args, .. } => match args.first() {
+                        Some(verum_ast::ty::GenericArg::Type(arg_ty)) => self.ast_to_type(arg_ty)?,
+                        _ => Type::Var(crate::ty::TypeVar::fresh()),
+                    },
+                    _ => Type::Var(crate::ty::TypeVar::fresh()),
+                },
+            };
+            let lhs_eq = crate::expr_to_eqterm::expr_to_eq_term(&value_args[0]);
+            let rhs_eq = crate::expr_to_eqterm::expr_to_eq_term(&value_args[1]);
+            return Ok(Type::Eq {
+                ty: Box::new(space_ty),
+                lhs: Box::new(lhs_eq),
+                rhs: Box::new(rhs_eq),
+            });
+        }
         // Validate only a selected primitive, including renamed aliases.
         if let Some((base, relation, indices)) = Self::glue_signature(&carrier) {
             if !indices.is_empty() {
@@ -154,6 +185,19 @@ impl TypeChecker {
             });
         }
         Ok(carrier)
+    }
+
+    pub(super) fn is_builtin_path_carrier(ty: &Type) -> bool {
+        use verum_ast::ty::CubicalTypePrimitive;
+        matches!(
+            ty,
+            Type::Named { path, .. }
+                if path.as_ident().is_some_and(|id| {
+                    id.name == "Path"
+                        || CubicalTypePrimitive::from_marker(&id.name)
+                            == Some(CubicalTypePrimitive::Path)
+                })
+        )
     }
 
     pub(super) fn glue_signature(ty: &Type) -> Option<(&Type, &Text, &[Type])> {

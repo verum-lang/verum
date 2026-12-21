@@ -3798,7 +3798,7 @@ impl Unifier {
     /// Check if two equality type terms are definitionally equal.
     ///
     /// Equality types: propositional equality Eq<A, x, y> with reflexivity, symmetry, transitivity, substitution — Equality types
-    fn eq_terms_equal(t1: &EqTerm, t2: &EqTerm) -> bool {
+    pub(crate) fn eq_terms_equal(t1: &EqTerm, t2: &EqTerm) -> bool {
         match (t1, t2) {
             (EqTerm::Var(v1), EqTerm::Var(v2)) => v1 == v2,
             (EqTerm::Const(c1), EqTerm::Const(c2)) => c1 == c2,
