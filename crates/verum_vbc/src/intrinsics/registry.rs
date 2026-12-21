@@ -2000,9 +2000,11 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::PtrOffset | InlineSequenceId::PtrSubSeq | InlineSequenceId::PtrIsNull,
             )
-            // Constructs a slice descriptor from pointer and length on the
+            // Constructs a slice descriptor or reads its base pointer on the
             // calling stack. This bound establishes only absence of suspension.
-            | CodegenStrategy::InlineSequence(InlineSequenceId::MakeSlice { .. })
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::MakeSlice { .. } | InlineSequenceId::SliceAsPtr,
+            )
             // These operations inspect or transfer List storage directly. Resizing
             // copies the initialized bytes, and a slot write leaves cleanup to the caller.
             | CodegenStrategy::InlineSequence(
@@ -2066,6 +2068,10 @@ impl Intrinsic {
             // Both tiers read the calling thread's identifier without
             // entering a scheduler or invoking a callback.
             | CodegenStrategy::InlineSequence(InlineSequenceId::SysGettid)
+            // Direct Linux syscalls (0..=6 args) trap into the kernel and
+            // return directly on the calling thread's stack without entering
+            // a Verum async scheduler or invoking user callbacks.
+            | CodegenStrategy::OpcodeWithMode(Opcode::SyscallLinux, 0..=6)
             // Tape recording and reverse replay run to completion on the
             // caller's stack. They may allocate, change tape state or fail.
             | CodegenStrategy::DirectOpcode(Opcode::GradBegin | Opcode::GradEnd)

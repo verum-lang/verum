@@ -266,3 +266,32 @@ fn pointer_address_operations_exclude_suspension_without_certifying_the_pointee(
         IntrinsicCallBound::Unknown
     );
 }
+
+#[test]
+fn slice_pointer_and_linux_syscalls_exclude_suspension_only_for_valid_arities() {
+    use verum_vbc::instruction::Opcode;
+
+    for name in [
+        "slice_as_ptr",
+        "slice_as_mut_ptr",
+        "syscall0",
+        "syscall1",
+        "syscall2",
+        "syscall3",
+        "syscall4",
+        "syscall5",
+        "syscall6",
+    ] {
+        let mut op = lookup_intrinsic(name).expect(name).intrinsic.clone();
+        assert_eq!(op.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+        op.name = "renamed_sync_operation";
+        assert_eq!(op.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+        op.strategy = CodegenStrategy::RuntimeCall;
+        assert_eq!(op.call_bound(), IntrinsicCallBound::Unknown, "{name}");
+    }
+
+    // Negative control: invalid Linux syscall mode (> 6) must not claim Synchronous.
+    let mut bad_syscall = lookup_intrinsic("syscall6").unwrap().intrinsic.clone();
+    bad_syscall.strategy = CodegenStrategy::OpcodeWithMode(Opcode::SyscallLinux, 7);
+    assert_eq!(bad_syscall.call_bound(), IntrinsicCallBound::Unknown);
+}
