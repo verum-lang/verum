@@ -160,7 +160,13 @@ impl TypeChecker {
             return Err(self.arity_error(method.name.clone(), params.len(), operands.len(), span));
         }
         self.check_static_call_arguments(operands, params)?;
-        let result = self.unifier.apply(return_type);
+        let mut result = self.unifier.apply(return_type);
+        if let verum_ast::ExprKind::Path(path) = &receiver.kind
+            && let Some(ident) = path.as_ident()
+            && ident.as_str() != "Self"
+        {
+            result.substitute_self_in_eq_types(&ident.name);
+        }
         let requires_input_check = selected.method.scope.as_ref().is_some_and(|scope| scope.checks_implementation_inputs)
             && self.carries_stored_loan(&result);
         let verified_factory = requires_input_check

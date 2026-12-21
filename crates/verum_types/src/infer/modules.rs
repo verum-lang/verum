@@ -24505,6 +24505,121 @@ impl TypeChecker {
         }
     }
 
+    /// Resolve a qualified free function's declaring module and captured header
+    /// without elaborating its `TypeScheme`. Used by iterative indexed-declaration
+    /// discovery and application so qualified index calls never recurse through
+    /// `scheme_from_source_function` (T5708).
+    pub(super) fn source_qualified_function_header(
+        &mut self,
+        module: Shared<verum_modules::ModuleInfo>,
+        member: &verum_ast::Ident,
+        span: Span,
+    ) -> Result<(Text, verum_ast::FunctionDecl)> {
+        let invalid = |msg: &str| TypeError::OtherWithCodeSpanned {
+            code: "E405".into(),
+            msg: msg.into(),
+            span,
+        };
+        if module.ast.items.is_empty() {
+            let Some(metadata) = self.core_metadata.clone() else {
+                return Err(invalid("unavailable indexed module function"));
+            };
+            let owner = module.path.to_string();
+            let qualified: Text = format!("{owner}.{}", member.name).into();
+            let declares = |descriptor: &crate::core_metadata::FunctionDescriptor| {
+                let origin = descriptor
+                    .origin_module_path
+                    .as_ref()
+                    .filter(|origin| !origin.is_empty())
+                    .unwrap_or(&descriptor.module_path);
+                origin.as_str() == owner
+                    && (descriptor.name == member.name || descriptor.name == qualified)
+                    && descriptor.parent_type.is_none()
+            };
+            let descriptor = if let Some(descriptor) = metadata.get_function(qualified.as_str()) {
+                if !declares(descriptor) {
+                    return Err(invalid("unavailable indexed module function"));
+                }
+                descriptor
+            } else {
+                let index = self
+                    .metadata_name_index()
+                    .map_err(|_| invalid("unavailable indexed module function"))?;
+                let mut candidates = index
+                    .function_keys_ending_with(member.name.as_str())
+                    .filter_map(|key| {
+                        metadata
+                            .get_function(key.as_str())
+                            .map(|descriptor| (key, descriptor))
+                    })
+                    .filter(|(key, descriptor)| {
+                        declares(descriptor)
+                            && **key
+                                == verum_common::qualified_name::qualify_module_name(
+                                    &descriptor.module_path,
+                                    &descriptor.name,
+                                )
+                    });
+                let Some((_, first)) = candidates.next() else {
+                    return Err(invalid("unavailable indexed module function"));
+                };
+                if candidates.next().is_some() {
+                    return Err(invalid("unavailable indexed module function"));
+                }
+                first
+            };
+            if !descriptor.is_public && owner != self.current_module_path.as_str() {
+                return Err(invalid("unavailable indexed module function"));
+            }
+            let Some(source) = &descriptor.source_signature else {
+                return Err(invalid("missing indexed module function declaration"));
+            };
+            let origin = descriptor
+                .origin_module_path
+                .as_ref()
+                .filter(|path| !path.is_empty())
+                .unwrap_or(&descriptor.module_path);
+            let declared = verum_common::qualified_name::qualify_module_name(
+                origin,
+                &source.name.name,
+            );
+            if descriptor.is_const
+                || (descriptor.name != source.name.name && descriptor.name != declared)
+            {
+                return Err(invalid("unavailable indexed module function"));
+            }
+            if source.is_method() {
+                return Err(invalid("indexed module function must be a free declaration"));
+            }
+            verum_ast::source_signature::validate_source_signature(source, false)
+                .map_err(|msg| invalid(msg.as_str()))?;
+            let header = verum_ast::source_signature::capture_source_signature(source, false)
+                .map_err(|msg| invalid(msg.as_str()))?;
+            return Ok((origin.clone(), header));
+        }
+        let selected = {
+            let registry = self.module_registry.read();
+            self.source_export_declaration(module, member.name.clone(), &registry)
+        };
+        let Some((source, original)) = selected else {
+            return Err(invalid("unavailable indexed module function"));
+        };
+        let Some(function) = source
+            .ast
+            .items
+            .iter()
+            .find_map(|item| self.imported_function(item, original.as_str()))
+        else {
+            return Err(invalid("missing indexed module function declaration"));
+        };
+        if function.is_method() {
+            return Err(invalid("indexed module function must be a free declaration"));
+        }
+        let header = verum_ast::source_signature::capture_source_signature(function, false)
+            .map_err(|msg| invalid(msg.as_str()))?;
+        Ok((source.path.to_string().into(), header))
+    }
+
     pub(super) fn source_qualified_callable(
         &mut self,
         module: Shared<verum_modules::ModuleInfo>,

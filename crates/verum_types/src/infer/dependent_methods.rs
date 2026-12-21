@@ -10,10 +10,71 @@ use crate::{
     ty::{NeutralHead, NeutralTerm},
 };
 use verum_ast::{
-    Expr, ExprKind, FunctionDecl, Ident, Span, TypeKind, decl::FunctionParamKind,
-    method_dispatch::ReceiverKind, pattern::PatternKind, ty::PathSegment,
+    Expr, ExprKind, FunctionDecl, Ident, Span, TypeKind,
+    decl::FunctionParamKind,
+    method_dispatch::ReceiverKind,
+    pattern::PatternKind,
+    ty::{GenericArg, GenericParamKind, PathSegment, TypeBound, TypeBoundKind, WherePredicateKind},
 };
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Set, Text};
+
+const MAX_INDEX_DECLARATION_DEPTH: usize = 16;
+const MAX_INDEX_EXPRESSION_DEPTH: usize = 32;
+
+fn is_valid_indexed_declaration(declaration: &FunctionDecl) -> bool {
+    declaration.is_pure
+        && !declaration.is_async
+        && !declaration.is_unsafe
+        && !declaration.is_generator
+        && !declaration.is_variadic
+        && declaration.extern_abi.is_none()
+        && declaration.contexts.is_empty()
+}
+
+fn dependent_app_scans_value_args(
+    carrier: &verum_ast::Type,
+    value_scope: &[Text],
+    type_scope: &[Text],
+) -> bool {
+    let mut current = carrier;
+    while let TypeKind::Generic { base, .. } = &current.kind {
+        current = base;
+    }
+    match &current.kind {
+        TypeKind::Qualified { trait_ref, .. } => trait_ref.segments.is_empty(),
+        TypeKind::Path(path) => match path.segments.as_slice() {
+            [PathSegment::SelfValue, PathSegment::Name(_)] => true,
+            [PathSegment::Name(head), PathSegment::Name(_)] => {
+                type_scope.iter().any(|t| t == &head.name)
+                    || value_scope.iter().any(|v| v == &head.name)
+            }
+            [PathSegment::Name(head)] => {
+                value_scope.iter().any(|v| v == &head.name) || head.name.as_str() == "@builtin_glue"
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+struct IndexedDeclarationNode {
+    key: Text,
+    module: Text,
+    declaration: FunctionDecl,
+    children: List<Text>,
+    max_depth: usize,
+    ancestor_path: List<Text>,
+}
+
+struct DiscoveryFrame {
+    key: Text,
+    module: Text,
+    declaration: FunctionDecl,
+    deps: List<(Text, Text, FunctionDecl, Span)>,
+    next_dep: usize,
+    max_child_depth: usize,
+    child_keys: List<Text>,
+}
 
 fn invalid(span: Span, message: impl Into<Text>) -> TypeError {
     TypeError::OtherWithCodeSpanned {
@@ -561,10 +622,24 @@ impl TypeChecker {
         member: &Ident,
         span: Span,
     ) -> Result<Option<(Text, FunctionDecl)>> {
+        self.qualified_index_source_with_locals(receiver, member, span, |this, name| {
+            this.index_slot(name).is_some()
+                || this.lookup_decl_param(name).is_some()
+                || this.ctx.env.lookup(name).is_some()
+        })
+    }
+
+    fn qualified_index_source_with_locals(
+        &mut self,
+        receiver: &Expr,
+        member: &Ident,
+        span: Span,
+        is_local_binding: impl Fn(&Self, &str) -> bool,
+    ) -> Result<Option<(Text, FunctionDecl)>> {
         let mut root = receiver;
         let mut suffix = List::new();
         while let ExprKind::Field { expr, field } = &root.kind {
-            if suffix.len() == 32 {
+            if suffix.len() == MAX_INDEX_EXPRESSION_DEPTH {
                 return Err(invalid(span, "indexed namespace nesting limit exceeded"));
             }
             suffix.push(field.as_str());
@@ -574,10 +649,7 @@ impl TypeChecker {
         let Some(first) = path.segments.first() else { return Ok(None) };
         let (mut namespace, used): (Text, usize) = match first {
             PathSegment::Name(name) => {
-                if self.index_slot(name.as_str()).is_some()
-                    || self.lookup_decl_param(name.as_str()).is_some()
-                    || self.ctx.env.lookup(name.as_str()).is_some()
-                {
+                if is_local_binding(self, name.as_str()) {
                     return Ok(None);
                 }
                 (self.module_aliases.get(&name.name).unwrap_or(&name.name).clone(), 1)
@@ -606,40 +678,652 @@ impl TypeChecker {
         let Some(module) = self.registered_module_with_path_aliases(&namespace) else {
             return Ok(None);
         };
-        let key: Text = format!("{}.{}", module.path, member).into();
-        if self.source_type_registration.index_declarations.len() >= 16
+        self.source_qualified_function_header(module, member, span).map(Some)
+    }
+
+    fn indexed_declaration_scheme(
+        &mut self,
+        module: &Text,
+        declaration: &FunctionDecl,
+        key: &Text,
+        span: Span,
+    ) -> Result<crate::context::TypeScheme> {
+        let active_len = self.source_type_registration.index_declarations.len();
+        if active_len >= MAX_INDEX_DECLARATION_DEPTH
             || self
                 .source_type_registration
                 .index_declarations
-                .contains(&key)
+                .contains(key)
         {
             return Err(invalid(
                 span,
                 "cyclic or over-nested indexed function signature",
             ));
         }
-        self.source_type_registration.index_declarations.push(key);
-        let selected = self.source_qualified_callable(module, member.name.clone());
-        self.source_type_registration.index_declarations.pop();
-        let Some((scheme, _)) = selected else {
-            return Err(invalid(span, "unavailable indexed module function"));
-        };
-        self.check_value_declaration_visibility(&scheme, span)?;
-        let Some((owner, source)) = scheme.callable_source else {
-            return Err(invalid(span, "missing indexed module function declaration"));
-        };
-        if source.is_method()
-            || scheme.declared_inherent
-            || scheme.protocol_implementation.is_some()
+        if let Some(cache) = &self.source_type_registration.prepared_index_schemes
+            && let Some((scheme, max_depth)) = cache.get(key)
         {
+            if active_len + *max_depth >= MAX_INDEX_DECLARATION_DEPTH {
+                return Err(invalid(
+                    span,
+                    "cyclic or over-nested indexed function signature",
+                ));
+            }
+            return Ok(scheme.clone());
+        }
+        self.prepare_indexed_declaration_scheme(module, declaration, key, span)
+    }
+
+    fn prepare_indexed_declaration_scheme(
+        &mut self,
+        module: &Text,
+        declaration: &FunctionDecl,
+        key: &Text,
+        span: Span,
+    ) -> Result<crate::context::TypeScheme> {
+        let plan = self.discover_indexed_declaration_order(module, declaration, key, span)?;
+        let owned_cache = self
+            .source_type_registration
+            .prepared_index_schemes
+            .is_none();
+        if owned_cache {
+            self.source_type_registration.prepared_index_schemes = Some(Map::new());
+        }
+        let saved_active = self.source_type_registration.index_declarations.clone();
+        let mut outcome: Result<Option<crate::context::TypeScheme>> = Ok(None);
+        for node in &plan {
+            self.source_type_registration.index_declarations = node.ancestor_path.clone();
+            match self.scheme_from_source_function(&node.declaration, node.module.as_str()) {
+                Ok(scheme) => {
+                    if let Some(cache) =
+                        self.source_type_registration.prepared_index_schemes.as_mut()
+                    {
+                        cache.insert(node.key.clone(), (scheme.clone(), node.max_depth));
+                    }
+                    if &node.key == key {
+                        outcome = Ok(Some(scheme));
+                    }
+                }
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
+        self.source_type_registration.index_declarations = saved_active;
+        if owned_cache {
+            self.source_type_registration.prepared_index_schemes = None;
+        }
+        match outcome? {
+            Some(scheme) => Ok(scheme),
+            None => Err(invalid(
+                span,
+                "missing prepared indexed function signature",
+            )),
+        }
+    }
+
+    fn discover_indexed_declaration_order(
+        &mut self,
+        root_module: &Text,
+        root_decl: &FunctionDecl,
+        root_key: &Text,
+        span: Span,
+    ) -> Result<Vec<IndexedDeclarationNode>> {
+        let base_active = self.source_type_registration.index_declarations.clone();
+        if base_active.len() >= MAX_INDEX_DECLARATION_DEPTH || base_active.contains(root_key) {
             return Err(invalid(
                 span,
-                "indexed module function must be a free declaration",
+                "cyclic or over-nested indexed function signature",
             ));
         }
-        let header = verum_ast::source_signature::capture_source_signature(&source, false)
-            .map_err(|msg| invalid(span, msg))?;
-        Ok(Some((owner, header)))
+
+        let mut active = base_active.clone();
+        active.push(root_key.clone());
+
+        let mut completed_depth: Map<Text, usize> = Map::new();
+        if let Some(cache) = &self.source_type_registration.prepared_index_schemes {
+            for (cached_key, (_, depth)) in cache.iter() {
+                completed_depth.insert(cached_key.clone(), *depth);
+            }
+        }
+
+        let root_deps = self.collect_indexed_declaration_deps(root_module, root_decl);
+        let mut stack = vec![DiscoveryFrame {
+            key: root_key.clone(),
+            module: root_module.clone(),
+            declaration: root_decl.clone(),
+            deps: root_deps,
+            next_dep: 0,
+            max_child_depth: 0,
+            child_keys: List::new(),
+        }];
+        let mut plan: Vec<IndexedDeclarationNode> = Vec::new();
+
+        while let Some(frame) = stack.last_mut() {
+            self.check_analysis_control()?;
+            if frame.next_dep < frame.deps.len() {
+                let (dep_key, dep_module, dep_decl, dep_span) = frame.deps[frame.next_dep].clone();
+                frame.next_dep += 1;
+
+                if active.contains(&dep_key) {
+                    return Err(invalid(
+                        dep_span,
+                        "cyclic or over-nested indexed function signature",
+                    ));
+                }
+                if let Some(&child_depth) = completed_depth.get(&dep_key) {
+                    if active.len() + child_depth >= MAX_INDEX_DECLARATION_DEPTH {
+                        return Err(invalid(
+                            dep_span,
+                            "cyclic or over-nested indexed function signature",
+                        ));
+                    }
+                    let needed = child_depth + 1;
+                    if needed > frame.max_child_depth {
+                        frame.max_child_depth = needed;
+                    }
+                    if !frame.child_keys.contains(&dep_key) {
+                        frame.child_keys.push(dep_key);
+                    }
+                    continue;
+                }
+                if active.len() >= MAX_INDEX_DECLARATION_DEPTH {
+                    return Err(invalid(
+                        dep_span,
+                        "cyclic or over-nested indexed function signature",
+                    ));
+                }
+                if !frame.child_keys.contains(&dep_key) {
+                    frame.child_keys.push(dep_key.clone());
+                }
+                active.push(dep_key.clone());
+                let child_deps = self.collect_indexed_declaration_deps(&dep_module, &dep_decl);
+                stack.push(DiscoveryFrame {
+                    key: dep_key,
+                    module: dep_module,
+                    declaration: dep_decl,
+                    deps: child_deps,
+                    next_dep: 0,
+                    max_child_depth: 0,
+                    child_keys: List::new(),
+                });
+            } else {
+                let Some(finished) = stack.pop() else {
+                    break;
+                };
+                active.pop();
+                let node_depth = finished.max_child_depth;
+                completed_depth.insert(finished.key.clone(), node_depth);
+                plan.push(IndexedDeclarationNode {
+                    key: finished.key,
+                    module: finished.module,
+                    declaration: finished.declaration,
+                    children: finished.child_keys,
+                    max_depth: node_depth,
+                    ancestor_path: List::new(),
+                });
+                if let Some(parent) = stack.last_mut() {
+                    let needed = node_depth + 1;
+                    if needed > parent.max_child_depth {
+                        parent.max_child_depth = needed;
+                    }
+                }
+            }
+        }
+
+        // Compute the deepest ancestor path for each planned node in reverse
+        // post-order (topological order from root to leaves) so that any dynamic
+        // cache miss during Phase 2 enforces exact global cycle and depth limits.
+        let mut index_by_key: Map<Text, usize> = Map::new();
+        for (idx, node) in plan.iter().enumerate() {
+            index_by_key.insert(node.key.clone(), idx);
+        }
+        if let Some(&root_idx) = index_by_key.get(root_key) {
+            let mut root_path = base_active;
+            root_path.push(root_key.clone());
+            plan[root_idx].ancestor_path = root_path;
+        }
+        for idx in (0..plan.len()).rev() {
+            let parent_path = plan[idx].ancestor_path.clone();
+            if parent_path.is_empty() {
+                continue;
+            }
+            let children = plan[idx].children.clone();
+            for child_key in &children {
+                if let Some(&child_idx) = index_by_key.get(child_key) {
+                    let mut candidate = parent_path.clone();
+                    candidate.push(child_key.clone());
+                    if candidate.len() > plan[child_idx].ancestor_path.len() {
+                        plan[child_idx].ancestor_path = candidate;
+                    }
+                }
+            }
+        }
+
+        Ok(plan)
+    }
+
+    fn collect_indexed_declaration_deps(
+        &mut self,
+        module: &Text,
+        declaration: &FunctionDecl,
+    ) -> List<(Text, Text, FunctionDecl, Span)> {
+        enum ScanStep<'a> {
+            Type(&'a verum_ast::Type),
+            Bound(&'a TypeBound),
+            Expr(&'a Expr, usize),
+            BindValue(Text),
+            RestoreValues(usize),
+            BindType(Text),
+            RestoreTypes(usize),
+        }
+
+        let prepared = self
+            .source_type_registration
+            .prepared_source
+            .as_ref()
+            .filter(|(path, ast)| {
+                path == module
+                    && path == &self.current_module_path
+                    && ast.file_id == declaration.span.file_id
+                    && !self
+                        .source_type_registration
+                        .local_declarations
+                        .iter()
+                        .any(|(path, _)| path == module)
+            })
+            .cloned();
+        let entered = prepared.is_some();
+        if let Some(snapshot) = prepared {
+            self.source_type_registration
+                .local_declarations
+                .push(snapshot);
+        }
+
+        let deps = self.with_source_signature_scope(module.as_str(), |checker| {
+            let mut value_scope: Vec<Text> = Vec::new();
+            let mut type_scope: Vec<Text> = Vec::new();
+            let mut work: Vec<ScanStep<'_>> = Vec::new();
+            let mut found: List<(Text, Text, FunctionDecl, Span)> = List::new();
+            let mut seen: Set<Text> = Set::new();
+
+            // Seed generic parameter names into scope before scanning bounds,
+            // where clauses, parameter types, and return type.
+            for generic in &declaration.generics {
+                match &generic.kind {
+                    GenericParamKind::Type { name, .. }
+                    | GenericParamKind::HigherKinded { name, .. }
+                    | GenericParamKind::KindAnnotated { name, .. } => {
+                        type_scope.push(name.name.clone());
+                    }
+                    GenericParamKind::Const { name, .. }
+                    | GenericParamKind::Meta { name, .. } => {
+                        value_scope.push(name.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+
+            // Push in reverse execution order (LIFO stack).
+            for ctx_req in declaration.contexts.iter().rev() {
+                for arg in ctx_req.args.iter().rev() {
+                    work.push(ScanStep::Type(arg));
+                }
+            }
+            if let Some(throws) = &declaration.throws_clause {
+                for ty in throws.error_types.iter().rev() {
+                    work.push(ScanStep::Type(ty));
+                }
+            }
+            if let Some(where_clause) = &declaration.generic_where_clause {
+                for pred in where_clause.predicates.iter().rev() {
+                    if let WherePredicateKind::Type { ty, bounds } = &pred.kind {
+                        for bound in bounds.iter().rev() {
+                            work.push(ScanStep::Bound(bound));
+                        }
+                        work.push(ScanStep::Type(ty));
+                    }
+                }
+            }
+            if let Some(ret) = &declaration.return_type {
+                work.push(ScanStep::Type(ret));
+            }
+            // Parameter telescope: each parameter's type is scanned before its
+            // name enters value_scope for subsequent parameters & return_type.
+            for param in declaration.params.iter().rev() {
+                if let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind {
+                    if let PatternKind::Ident { name, .. } = &pattern.kind {
+                        work.push(ScanStep::BindValue(name.name.clone()));
+                    }
+                    work.push(ScanStep::Type(ty));
+                }
+            }
+            for generic in declaration.generics.iter().rev() {
+                match &generic.kind {
+                    GenericParamKind::Type {
+                        bounds, default, ..
+                    } => {
+                        if let Some(def_ty) = default {
+                            work.push(ScanStep::Type(def_ty));
+                        }
+                        for bound in bounds.iter().rev() {
+                            work.push(ScanStep::Bound(bound));
+                        }
+                    }
+                    GenericParamKind::HigherKinded { bounds, .. }
+                    | GenericParamKind::KindAnnotated { bounds, .. } => {
+                        for bound in bounds.iter().rev() {
+                            work.push(ScanStep::Bound(bound));
+                        }
+                    }
+                    GenericParamKind::Const { ty, .. } | GenericParamKind::Meta { ty, .. } => {
+                        work.push(ScanStep::Type(ty));
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut record = |dep_module: Text, dep_decl: FunctionDecl, dep_span: Span| {
+                if !is_valid_indexed_declaration(&dep_decl) {
+                    return;
+                }
+                let dep_key = Self::term_owner_in(&dep_module, &dep_decl);
+                if seen.insert(dep_key.clone()) {
+                    found.push((dep_key, dep_module, dep_decl, dep_span));
+                }
+            };
+
+            while let Some(step) = work.pop() {
+                match step {
+                    ScanStep::BindValue(name) => value_scope.push(name),
+                    ScanStep::RestoreValues(len) => value_scope.truncate(len),
+                    ScanStep::BindType(name) => type_scope.push(name),
+                    ScanStep::RestoreTypes(len) => type_scope.truncate(len),
+                    ScanStep::Bound(bound) => match &bound.kind {
+                        TypeBoundKind::Equality(ty)
+                        | TypeBoundKind::GenericProtocol(ty)
+                        | TypeBoundKind::Callable(ty) => work.push(ScanStep::Type(ty)),
+                        TypeBoundKind::AssociatedTypeBound { bounds, .. } => {
+                            for inner in bounds.iter().rev() {
+                                work.push(ScanStep::Bound(inner));
+                            }
+                        }
+                        TypeBoundKind::AssociatedTypeEquality { eq_type, .. } => {
+                            work.push(ScanStep::Type(eq_type));
+                        }
+                        TypeBoundKind::Protocol(_) | TypeBoundKind::NegativeProtocol(_) => {}
+                    },
+                    ScanStep::Type(ty) => match &ty.kind {
+                        TypeKind::DependentApp {
+                            carrier,
+                            value_args,
+                        } => {
+                            if dependent_app_scans_value_args(carrier, &value_scope, &type_scope) {
+                                for arg in value_args.iter().rev() {
+                                    work.push(ScanStep::Expr(arg, 0));
+                                }
+                            }
+                            work.push(ScanStep::Type(carrier));
+                        }
+                        TypeKind::PathType { carrier, .. } => {
+                            work.push(ScanStep::Type(carrier));
+                        }
+                        TypeKind::Tuple(parts) => {
+                            let saved = value_scope.len();
+                            work.push(ScanStep::RestoreValues(saved));
+                            for part in parts.iter().rev() {
+                                if let TypeKind::CallableInput { name, domain } = &part.kind {
+                                    work.push(ScanStep::BindValue(name.name.clone()));
+                                    work.push(ScanStep::Type(domain));
+                                } else {
+                                    work.push(ScanStep::Type(part));
+                                }
+                            }
+                        }
+                        TypeKind::Function {
+                            params,
+                            return_type,
+                            ..
+                        } => {
+                            let saved = value_scope.len();
+                            work.push(ScanStep::RestoreValues(saved));
+                            work.push(ScanStep::Type(return_type));
+                            for param in params.iter().rev() {
+                                if let TypeKind::CallableInput { name, domain } = &param.kind {
+                                    work.push(ScanStep::BindValue(name.name.clone()));
+                                    work.push(ScanStep::Type(domain));
+                                } else {
+                                    work.push(ScanStep::Type(param));
+                                }
+                            }
+                        }
+                        TypeKind::Rank2Function {
+                            type_params,
+                            params,
+                            return_type,
+                            where_clause,
+                            ..
+                        } => {
+                            let saved_vals = value_scope.len();
+                            let saved_types = type_scope.len();
+                            work.push(ScanStep::RestoreValues(saved_vals));
+                            work.push(ScanStep::RestoreTypes(saved_types));
+                            if let Some(wc) = where_clause {
+                                for pred in wc.predicates.iter().rev() {
+                                    if let WherePredicateKind::Type { ty, bounds } = &pred.kind {
+                                        for b in bounds.iter().rev() {
+                                            work.push(ScanStep::Bound(b));
+                                        }
+                                        work.push(ScanStep::Type(ty));
+                                    }
+                                }
+                            }
+                            work.push(ScanStep::Type(return_type));
+                            for param in params.iter().rev() {
+                                if let TypeKind::CallableInput { name, domain } = &param.kind {
+                                    work.push(ScanStep::BindValue(name.name.clone()));
+                                    work.push(ScanStep::Type(domain));
+                                } else {
+                                    work.push(ScanStep::Type(param));
+                                }
+                            }
+                            for gp in type_params.iter().rev() {
+                                match &gp.kind {
+                                    GenericParamKind::Type {
+                                        name,
+                                        bounds,
+                                        default,
+                                    } => {
+                                        if let Some(def_ty) = default {
+                                            work.push(ScanStep::Type(def_ty));
+                                        }
+                                        for b in bounds.iter().rev() {
+                                            work.push(ScanStep::Bound(b));
+                                        }
+                                        work.push(ScanStep::BindType(name.name.clone()));
+                                    }
+                                    GenericParamKind::HigherKinded { name, bounds, .. }
+                                    | GenericParamKind::KindAnnotated { name, bounds, .. } => {
+                                        for b in bounds.iter().rev() {
+                                            work.push(ScanStep::Bound(b));
+                                        }
+                                        work.push(ScanStep::BindType(name.name.clone()));
+                                    }
+                                    GenericParamKind::Const { name, ty }
+                                    | GenericParamKind::Meta { name, ty, .. } => {
+                                        work.push(ScanStep::Type(ty));
+                                        work.push(ScanStep::BindValue(name.name.clone()));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        TypeKind::TypeLambda { params, body } => {
+                            let saved = value_scope.len();
+                            work.push(ScanStep::RestoreValues(saved));
+                            work.push(ScanStep::Type(body));
+                            for param in params.iter().rev() {
+                                work.push(ScanStep::BindValue(param.name.clone()));
+                            }
+                        }
+                        TypeKind::CallableInput { domain, .. } => {
+                            work.push(ScanStep::Type(domain));
+                        }
+                        TypeKind::PureCallable(inner)
+                        | TypeKind::Slice(inner)
+                        | TypeKind::GenRef { inner }
+                        | TypeKind::Meta { inner }
+                        | TypeKind::Reference { inner, .. }
+                        | TypeKind::CheckedReference { inner, .. }
+                        | TypeKind::UnsafeReference { inner, .. }
+                        | TypeKind::Pointer { inner, .. }
+                        | TypeKind::VolatilePointer { inner, .. }
+                        | TypeKind::Ownership { inner, .. } => {
+                            work.push(ScanStep::Type(inner));
+                        }
+                        TypeKind::Array { element, .. } | TypeKind::Tensor { element, .. } => {
+                            work.push(ScanStep::Type(element));
+                        }
+                        TypeKind::Generic { base, args } => {
+                            for arg in args.iter().rev() {
+                                match arg {
+                                    GenericArg::Type(t) => work.push(ScanStep::Type(t)),
+                                    GenericArg::Binding(b) => work.push(ScanStep::Type(&b.ty)),
+                                    _ => {}
+                                }
+                            }
+                            work.push(ScanStep::Type(base));
+                        }
+                        TypeKind::Qualified { self_ty, .. } => {
+                            work.push(ScanStep::Type(self_ty));
+                        }
+                        TypeKind::Refined { base, .. }
+                        | TypeKind::TypeConstructor { base, .. }
+                        | TypeKind::AssociatedType { base, .. }
+                        | TypeKind::CapabilityRestricted { base, .. } => {
+                            work.push(ScanStep::Type(base));
+                        }
+                        TypeKind::Bounded { base, bounds } => {
+                            for b in bounds.iter().rev() {
+                                work.push(ScanStep::Bound(b));
+                            }
+                            work.push(ScanStep::Type(base));
+                        }
+                        TypeKind::DynProtocol { bounds, bindings } => {
+                            if let Some(list) = bindings {
+                                for binding in list.iter().rev() {
+                                    work.push(ScanStep::Type(&binding.ty));
+                                }
+                            }
+                            for b in bounds.iter().rev() {
+                                work.push(ScanStep::Bound(b));
+                            }
+                        }
+                        TypeKind::Existential { bounds, .. } => {
+                            for b in bounds.iter().rev() {
+                                work.push(ScanStep::Bound(b));
+                            }
+                        }
+                        TypeKind::Record { fields, .. } => {
+                            for field in fields.iter().rev() {
+                                work.push(ScanStep::Type(&field.ty));
+                            }
+                        }
+                        _ => {}
+                    },
+                    ScanStep::Expr(expr, depth) => {
+                        if depth >= MAX_INDEX_EXPRESSION_DEPTH {
+                            continue;
+                        }
+                        match &expr.kind {
+                            ExprKind::Paren(inner) => work.push(ScanStep::Expr(inner, depth + 1)),
+                            ExprKind::TupleIndex { expr: receiver, .. } => {
+                                work.push(ScanStep::Expr(receiver, depth + 1));
+                            }
+                            ExprKind::Tuple(parts) => {
+                                for part in parts.iter().rev() {
+                                    work.push(ScanStep::Expr(part, depth + 1));
+                                }
+                            }
+                            ExprKind::Call {
+                                func,
+                                args,
+                                type_args,
+                            } => {
+                                for arg in type_args.iter().rev() {
+                                    match arg {
+                                        GenericArg::Type(t) => work.push(ScanStep::Type(t)),
+                                        GenericArg::Binding(b) => work.push(ScanStep::Type(&b.ty)),
+                                        _ => {}
+                                    }
+                                }
+                                let mut matched_declared = false;
+                                if let ExprKind::Path(path) = &func.kind
+                                    && let Some(name) = path.as_ident()
+                                    && !value_scope.iter().any(|v| v == &name.name)
+                                    && !type_scope.iter().any(|t| t == &name.name)
+                                    && let Ok(Some((dep_mod, dep_decl))) =
+                                        checker.declared_index_source(&name.name, func.span)
+                                {
+                                    record(dep_mod, dep_decl, expr.span);
+                                    matched_declared = true;
+                                }
+                                for arg in args.iter().rev() {
+                                    work.push(ScanStep::Expr(arg, depth + 1));
+                                }
+                                if !matched_declared {
+                                    work.push(ScanStep::Expr(func, depth + 1));
+                                }
+                            }
+                            ExprKind::MethodCall {
+                                receiver,
+                                method,
+                                type_args,
+                                args,
+                            } => {
+                                for arg in type_args.iter().rev() {
+                                    match arg {
+                                        GenericArg::Type(t) => work.push(ScanStep::Type(t)),
+                                        GenericArg::Binding(b) => work.push(ScanStep::Type(&b.ty)),
+                                        _ => {}
+                                    }
+                                }
+                                let mut matched_declared = false;
+                                if let Ok(Some((dep_mod, dep_decl))) =
+                                    checker.qualified_index_source_with_locals(
+                                        receiver,
+                                        method,
+                                        expr.span,
+                                        |this, name| {
+                                            value_scope.iter().any(|v| v.as_str() == name)
+                                                || type_scope.iter().any(|t| t.as_str() == name)
+                                                || this.ctx.env.lookup(name).is_some()
+                                        },
+                                    )
+                                {
+                                    record(dep_mod, dep_decl, expr.span);
+                                    matched_declared = true;
+                                }
+                                for arg in args.iter().rev() {
+                                    work.push(ScanStep::Expr(arg, depth + 1));
+                                }
+                                if !matched_declared {
+                                    work.push(ScanStep::Expr(receiver, depth + 1));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            found
+        });
+
+        if entered {
+            self.source_type_registration.local_declarations.pop();
+        }
+        deps
     }
 
     fn declared_index_application(
@@ -651,37 +1335,14 @@ impl TypeChecker {
         span: Span,
     ) -> Result<Type> {
         let (module, declaration) = source;
-        if !declaration.is_pure
-            || declaration.is_async
-            || declaration.is_unsafe
-            || declaration.is_generator
-            || declaration.is_variadic
-            || declaration.extern_abi.is_some()
-            || !declaration.contexts.is_empty()
-        {
+        if !is_valid_indexed_declaration(declaration) {
             return Err(invalid(
                 span,
                 "a declared function in a type index must be synchronous, safe and context-free pure",
             ));
         }
         let key = Self::term_owner_in(module, declaration);
-        if self.source_type_registration.index_declarations.len() >= 16
-            || self
-                .source_type_registration
-                .index_declarations
-                .contains(&key)
-        {
-            return Err(invalid(
-                span,
-                "cyclic or over-nested indexed function signature",
-            ));
-        }
-        self.source_type_registration
-            .index_declarations
-            .push(key.clone());
-        let scheme = self.scheme_from_source_function(declaration, module.as_str());
-        self.source_type_registration.index_declarations.pop();
-        let scheme = scheme?;
+        let scheme = self.indexed_declaration_scheme(module, declaration, &key, span)?;
         let instance = scheme
             .try_instantiate()
             .map_err(|message| invalid(span, message))?;
@@ -811,7 +1472,7 @@ impl TypeChecker {
                     values.push(self.index_call(&subject, value, method, args, &actuals, span)?);
                 }
                 Step::Read(expr, depth) => {
-                    if depth >= 32 {
+                    if depth >= MAX_INDEX_EXPRESSION_DEPTH {
                         return Err(invalid(
                             expr.span,
                             "dependent method index nesting limit exceeded",

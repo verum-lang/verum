@@ -373,6 +373,14 @@ fn needs_rewrite(ty: &Type, scope: &Scope<'_>, max_depth: usize) -> Result<bool,
             } if scope.substitution().is_some_and(|s| s.get(v).is_some()) => {
                 return Ok(true);
             }
+            Type::Eq { .. }
+                if matches!(scope, Scope::SelfReplacement(_))
+                    || scope
+                        .names()
+                        .is_some_and(|(names, _, _)| names.contains_key(&Text::from("Self"))) =>
+            {
+                return Ok(true);
+            }
             Type::Forall { .. } | Type::Exists { .. } => return Ok(true),
             _ => {}
         }
@@ -453,7 +461,7 @@ fn apply_scoped<'a>(ty: &'a Type, scope: Scope<'a>, max_depth: usize) -> Result<
                         ty
                     }
                 };
-                apply_node_metadata(&mut shape, scope.substitution(), renamed)?;
+                apply_node_metadata(&mut shape, &scope, renamed)?;
                 if children.is_empty() {
                     results.push(*shape);
                     continue;
@@ -508,11 +516,75 @@ fn apply_scoped<'a>(ty: &'a Type, scope: Scope<'a>, max_depth: usize) -> Result<
     Ok(results.pop().expect("the root has one substitution result"))
 }
 
+/// Iteratively replace unshadowed `EqTerm::Var("Self")` in every `Type::Eq`
+/// contained within `ty` with `replacement` (used when `Self` was substituted
+/// by an anonymous skolem `Type::Var` whose source name is known at the call
+/// site, e.g. `Q.relate(...)` in `bounded_static_call`).
+pub(crate) fn substitute_self_in_eq_types(ty: &mut Type, replacement: &Text) {
+    let mut stack = vec![ty];
+    while let Some(node) = stack.pop() {
+        if let Type::Eq { lhs, rhs, .. } = node {
+            substitute_self_in_eq_term(lhs, replacement);
+            substitute_self_in_eq_term(rhs, replacement);
+        }
+        node.for_each_child_mut(|child| stack.push(child));
+    }
+}
+
+fn eq_term_name_for_type(ty: &Type) -> Option<Text> {
+    match ty {
+        Type::Generic { name, args } if args.is_empty() => Some(name.clone()),
+        Type::Named { path, args } if args.is_empty() => {
+            path.as_ident().map(|ident| ident.name.clone())
+        }
+        _ => None,
+    }
+}
+
+fn substitute_self_in_eq_term(term: &mut super::EqTerm, replacement: &Text) {
+    let mut stack = vec![term];
+    while let Some(node) = stack.pop() {
+        match node {
+            super::EqTerm::Var(name) if name.as_str() == "Self" => {
+                *name = replacement.clone();
+            }
+            super::EqTerm::App { func, args } => {
+                for arg in args.iter_mut().rev() {
+                    stack.push(arg);
+                }
+                stack.push(func);
+            }
+            super::EqTerm::Lambda { param, body } => {
+                if param.as_str() != "Self" {
+                    stack.push(body);
+                }
+            }
+            super::EqTerm::Proj { pair, .. } | super::EqTerm::Refl(pair) => {
+                stack.push(pair);
+            }
+            super::EqTerm::J {
+                proof,
+                motive,
+                base,
+            } => {
+                stack.push(base);
+                stack.push(motive);
+                stack.push(proof);
+            }
+            super::EqTerm::Var(_)
+            | super::EqTerm::Const(_)
+            | super::EqTerm::Type(_)
+            | super::EqTerm::Param { .. } => {}
+        }
+    }
+}
+
 fn apply_node_metadata(
     ty: &mut Type,
-    substitution: Option<&Substitution>,
+    scope: &Scope<'_>,
     renamed: Option<List<TypeVar>>,
 ) -> Result<(), Text> {
+    let substitution = scope.substitution();
     match ty {
         Type::Exists { var, .. } => *var = renamed.expect("existential binder")[0],
         Type::Forall { vars, .. } => *vars = renamed.expect("universal binders"),
@@ -528,6 +600,22 @@ fn apply_node_metadata(
         Type::ExtensibleRecord { row_var, .. } => {
             if let Some(Type::Var(replacement)) = row_var.and_then(|v| substitution?.get(&v)) {
                 *row_var = Some(*replacement);
+            }
+        }
+        Type::Eq { lhs, rhs, .. } => {
+            let self_target = match scope {
+                Scope::SelfReplacement(receiver) => eq_term_name_for_type(receiver),
+                Scope::Names(names, _, _) => {
+                    names.get(&Text::from("Self")).and_then(eq_term_name_for_type)
+                }
+                Scope::ScopedNames(names, _, _) => {
+                    names.get(&Text::from("Self")).and_then(eq_term_name_for_type)
+                }
+                Scope::Borrowed(_) | Scope::Owned(_) => None,
+            };
+            if let Some(replacement) = self_target {
+                substitute_self_in_eq_term(lhs, &replacement);
+                substitute_self_in_eq_term(rhs, &replacement);
             }
         }
         _ => {}

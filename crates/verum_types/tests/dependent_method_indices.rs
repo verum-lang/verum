@@ -620,6 +620,101 @@ fn nested_indexed_declarations_have_a_bounded_ordinary_stack() {
     }
     chain.push_str("pure fn item40<F:Family>(x:Int)->Int{x}");
     assert!(register(&chain).is_err());
+
+    // Valid telescope chain exceeding the old unoptimized 5-level stack crash,
+    // exercising dependent return types and tuple projections without growing
+    // type-tree height beyond the structural substitution depth budget.
+    let mut valid_chain = String::from(
+        "type Family is protocol { pure fn at(x:Int)->Type; pure fn witness(x:Int)->Self.at(x); }; ",
+    );
+    for i in 0..8 {
+        valid_chain.push_str(&format!(
+            "pure fn step{i}<F:Family>(x:Int)->(Int, F.at(x)) where F.at(step{}<F>(0).0)=F.at(step{}<F>(0).0){{(x, F.witness(x))}} ",
+            i + 1,
+            i + 1
+        ));
+    }
+    valid_chain.push_str("pure fn step8<F:Family>(x:Int)->(Int, F.at(x)){(x, F.witness(x))}");
+    let valid_result = register(&valid_chain);
+    assert!(
+        valid_result.is_ok(),
+        "valid depth-8 indexed chain failed: {:?}",
+        valid_result.err()
+    );
+
+    // Exact depth-16 boundary acceptance and depth-17 rejection in both
+    // forward and reverse declaration orders on an ordinary thread stack.
+    for reverse in [false, true] {
+        for (depth, accepted) in [(16usize, true), (17usize, false)] {
+            let mut decls = Vec::with_capacity(depth + 1);
+            for i in 0..depth {
+                decls.push(format!(
+                    "pure fn step{i}<F:Family>(x:Int)->Int where F.at(step{}<F>(0))=F.at(step{}<F>(0)){{x}}",
+                    i + 1,
+                    i + 1
+                ));
+            }
+            decls.push(format!("pure fn step{depth}<F:Family>(x:Int)->Int{{x}}"));
+            if reverse {
+                decls.reverse();
+            }
+            let source = format!("{family} {}", decls.join(" "));
+            let result = register(&source);
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "reverse={reverse} depth={depth}: {:?}",
+                result.err()
+            );
+            if !accepted {
+                let err = format!("{:?}", result.err());
+                assert!(
+                    err.contains("cyclic or over-nested indexed function signature"),
+                    "reverse={reverse} depth={depth}: {err}"
+                );
+            }
+        }
+    }
+
+    // Mutual cycle rejection.
+    let mutual = format!(
+        "{family} pure fn even<F:Family>(x:Int)->F.at(odd<F>(x)){{x}} pure fn odd<F:Family>(x:Int)->F.at(even<F>(x)){{x}}"
+    );
+    let mutual_err = format!("{:?}", register(&mutual).err().expect("expected mutual cycle error"));
+    assert!(
+        mutual_err.contains("cyclic or over-nested indexed function signature"),
+        "{mutual_err}"
+    );
+
+    // Diamond DAG: O(V+E) acceptance at depth 16, rejection at depth 17.
+    for (depth, accepted) in [(16usize, true), (17usize, false)] {
+        let mut dag = family.to_owned();
+        dag.push(' ');
+        for i in 0..depth {
+            let next = i + 1;
+            if next == depth {
+                dag.push_str(&format!(
+                    "pure fn a{i}<F:Family>(x:Int)->Int where F.at(leaf<F>(0))=F.at(leaf<F>(0)){{x}} \
+                     pure fn b{i}<F:Family>(x:Int)->Int where F.at(leaf<F>(0))=F.at(leaf<F>(0)){{x}} "
+                ));
+            } else {
+                dag.push_str(&format!(
+                    "pure fn a{i}<F:Family>(x:Int)->Int where F.at(a{next}<F>(0))=F.at(a{next}<F>(0)), F.at(b{next}<F>(0))=F.at(b{next}<F>(0)){{x}} \
+                     pure fn b{i}<F:Family>(x:Int)->Int where F.at(a{next}<F>(0))=F.at(a{next}<F>(0)), F.at(b{next}<F>(0))=F.at(b{next}<F>(0)){{x}} "
+                ));
+            }
+        }
+        dag.push_str("pure fn leaf<F:Family>(x:Int)->Int{x}");
+        let result = register(&dag);
+        assert_eq!(result.is_ok(), accepted, "diamond depth={depth}: {:?}", result.err());
+        if !accepted {
+            let err = format!("{:?}", result.err());
+            assert!(
+                err.contains("cyclic or over-nested indexed function signature"),
+                "diamond depth={depth}: {err}"
+            );
+        }
+    }
 }
 
 const TUPLE_CATALOG: &str = "type Catalog is protocol { pure fn at(key:Int)->Type; };";

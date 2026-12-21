@@ -1645,6 +1645,12 @@ impl Type {
         type_substitution::apply_self(self, receiver, Self::MAX_NAMED_SUBSTITUTION_DEPTH)
     }
 
+    /// Iteratively replace unshadowed `EqTerm::Var("Self")` in every `Type::Eq`
+    /// contained within `self` with `replacement`.
+    pub(crate) fn substitute_self_in_eq_types(&mut self, replacement: &Text) {
+        type_substitution::substitute_self_in_eq_types(self, replacement);
+    }
+
     // Root plus the admitted 100 nested edges, independent of the Rust stack.
     const MAX_NAMED_SUBSTITUTION_DEPTH: usize = 101;
 

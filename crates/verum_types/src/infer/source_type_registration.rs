@@ -262,6 +262,9 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) term_parameters: Option<Map<Text, Option<Type>>>,
     /// Named declarations whose dependent headers are currently being elaborated.
     pub(super) index_declarations: List<Text>,
+    /// Prepared schemes and longest outgoing chain depths scoped to the active
+    /// iterative indexed-declaration pass (T5708).
+    pub(super) prepared_index_schemes: Option<Map<Text, (crate::context::TypeScheme, usize)>>,
     pub(super) body_terms: Map<u64, Type>,
     /// Scoped to the pattern currently binding this particular tuple value.
     pub(super) tuple_pattern_receiver: Option<(verum_ast::Span, Type)>,
@@ -324,6 +327,8 @@ impl SourceTypeRegistration {
         if self.depth != 0
             || !self.pending.is_empty()
             || !self.protocols.is_empty()
+            || !self.index_declarations.is_empty()
+            || self.prepared_index_schemes.is_some()
             || self.failure.is_some()
         {
             return None;

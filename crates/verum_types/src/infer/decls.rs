@@ -6338,51 +6338,73 @@ impl TypeChecker {
         let Some(ref where_clause) = func.generic_where_clause else {
             return Ok((structural, equalities));
         };
-        for predicate in &where_clause.predicates {
-            use verum_ast::ty::WherePredicateKind;
-            let WherePredicateKind::Type { ty, bounds } = &predicate.kind else {
-                continue;
-            };
-            equalities.extend(self.declared_where_equalities(ty, bounds)?);
-            let binder = match &ty.kind {
-                verum_ast::ty::TypeKind::Path(path) => match path.segments.as_slice() {
-                    [verum_ast::ty::PathSegment::SelfValue] => self.current_self_type.as_ref(),
-                    [verum_ast::ty::PathSegment::Name(ident)] => self.lookup_decl_param(ident.name.as_str())
-                        .or_else(|| self.ctx.lookup_type(ident.name.as_str())),
+        let saved_projections = self.source_type_registration.projection_assumptions.len();
+        let saved_callables = self.source_type_registration.callable_assumptions.len();
+        self.extend_source_parameter_premises(protocol_bounds_out, type_bounds_out);
+        let outcome = (|| -> Result<_> {
+            for predicate in &where_clause.predicates {
+                use verum_ast::ty::WherePredicateKind;
+                let WherePredicateKind::Type { ty, bounds } = &predicate.kind else {
+                    continue;
+                };
+                equalities.extend(self.declared_where_equalities(ty, bounds)?);
+                let binder = match &ty.kind {
+                    verum_ast::ty::TypeKind::Path(path) => match path.segments.as_slice() {
+                        [verum_ast::ty::PathSegment::SelfValue] => self.current_self_type.as_ref(),
+                        [verum_ast::ty::PathSegment::Name(ident)] => self.lookup_decl_param(ident.name.as_str())
+                            .or_else(|| self.ctx.lookup_type(ident.name.as_str())),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            };
-            let Some(Type::Var(tvar)) = binder.cloned() else {
-                // A condition on a projection or composite has a subject of its
-                // own. Retain it in the scheme and prove it after actual arguments bind.
-                let subject = self.ast_to_type(ty)?;
-                let protocols = self.convert_type_bounds_for_receiver(bounds, Some(&subject))?;
-                if !protocols.is_empty() {
-                    structural.push(crate::protocol::WhereClause { ty: subject, bounds: protocols });
+                };
+                let Some(Type::Var(tvar)) = binder.cloned() else {
+                    // A condition on a projection or composite has a subject of its
+                    // own. Retain it in the scheme and prove it after actual arguments bind.
+                    let subject = self.ast_to_type(ty)?;
+                    let protocols = self.convert_type_bounds_for_receiver(bounds, Some(&subject))?;
+                    if !protocols.is_empty() {
+                        let clause = crate::protocol::WhereClause { ty: subject, bounds: protocols };
+                        self.source_type_registration.projection_assumptions.push(clause.clone());
+                        structural.push(clause);
+                    }
+                    continue;
+                };
+                let protocol_bounds = self.convert_type_bounds_for_receiver(bounds, Some(&Type::Var(tvar)))?;
+                if !protocol_bounds.is_empty() {
+                    self.source_type_registration.projection_assumptions.push(
+                        crate::protocol::WhereClause {
+                            ty: Type::Var(tvar),
+                            bounds: protocol_bounds.clone(),
+                        },
+                    );
+                    // MERGE, never replace: `fn f<T: Clone>(…) where T: Ord` is
+                    // one parameter carrying both, and dropping either half
+                    // would trade this defect for its mirror image.
+                    protocol_bounds_out
+                        .entry(tvar)
+                        .or_default()
+                        .extend(protocol_bounds);
                 }
-                continue;
-            };
-            let protocol_bounds = self.convert_type_bounds_for_receiver(bounds, Some(&Type::Var(tvar)))?;
-            if !protocol_bounds.is_empty()
-            {
-                // MERGE, never replace: `fn f<T: Clone>(…) where T: Ord` is
-                // one parameter carrying both, and dropping either half
-                // would trade this defect for its mirror image.
-                protocol_bounds_out
-                    .entry(tvar)
-                    .or_default()
-                    .extend(protocol_bounds);
+                let callable_bounds: List<_> = bounds.iter().filter(|bound| matches!(&bound.kind,
+                    verum_ast::ty::TypeBoundKind::Callable(_)))
+                    .cloned().collect();
+                let type_bounds = self.extract_type_bounds_from_ast(&callable_bounds);
+                if !type_bounds.is_empty() {
+                    for bound in &type_bounds {
+                        if matches!(bound, Type::Function { .. }) {
+                            self.source_type_registration
+                                .callable_assumptions
+                                .push((Type::Var(tvar), bound.clone()));
+                        }
+                    }
+                    type_bounds_out.entry(tvar).or_default().extend(type_bounds);
+                }
             }
-            let callable_bounds: List<_> = bounds.iter().filter(|bound| matches!(&bound.kind,
-                verum_ast::ty::TypeBoundKind::Callable(_)))
-                .cloned().collect();
-            let type_bounds = self.extract_type_bounds_from_ast(&callable_bounds);
-            if !type_bounds.is_empty() {
-                type_bounds_out.entry(tvar).or_default().extend(type_bounds);
-            }
-        }
-        Ok((structural, equalities))
+            Ok((structural, equalities))
+        })();
+        self.source_type_registration.projection_assumptions.truncate(saved_projections);
+        self.source_type_registration.callable_assumptions.truncate(saved_callables);
+        outcome
     }
 
     pub fn register_function_signature(&mut self, func: &verum_ast::FunctionDecl) -> Result<()> {
