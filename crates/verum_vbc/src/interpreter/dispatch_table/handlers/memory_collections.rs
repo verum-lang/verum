@@ -126,7 +126,7 @@ fn is_container_backing_slot(type_id: TypeId, field_idx: usize) -> bool {
 }
 
 fn container_backing_out(
-    state: &InterpreterState,
+    state: &mut InterpreterState,
     type_id: TypeId,
     field_idx: usize,
     slot: Value,
@@ -135,7 +135,14 @@ fn container_backing_out(
         return slot;
     }
     let backing = state.heap.backing_view(value_as_addr(slot) as *mut u8);
-    if backing.owner.is_some() {
+    if let Some(owner) = backing.owner {
+        if matches!(type_id, TypeId::LIST | TypeId::DEQUE)
+            && let Some(payload_size) = backing.payload_size
+        {
+            state
+                .heap
+                .export_value_array(owner as usize, backing.data as usize, payload_size);
+        }
         Value::from_i64(backing.data as i64)
     } else {
         slot

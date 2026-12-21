@@ -13,6 +13,10 @@ pub(super) struct ProjectionTable {
     /// Physical addresses exported to unsafe code remain usable by the native
     /// ABI. Only the field producer can associate one with a managed place.
     exposed_fields: Map<usize, Value>,
+    /// Live Value-slot backing arrays exported as raw pointers (e.g. `List.as_ptr()`).
+    /// Keyed by backing `ObjectHeader` owner address -> `(data_start, byte_len)`.
+    /// Removed in `revoke_projections(owner)` before the backing allocation is freed.
+    exposed_value_arrays: Map<usize, (usize, usize)>,
 }
 #[derive(Debug, Default)]
 struct OwnerProjections {
@@ -358,10 +362,29 @@ impl Heap {
         self.attenuate_reference(reference, allowed).map(Some)
     }
 
-    /// A physical address exported from a live record still holds a VM Value.
-    /// Revoking the owner's projections removes the address before reuse.
+    /// A Value-slot container backing exported as a raw address (e.g. `List.as_ptr()`)
+    /// still holds VM `Value` slots until that backing allocation is retired.
+    pub(crate) fn export_value_array(&mut self, owner: usize, data: usize, len: usize) {
+        if len >= std::mem::size_of::<Value>() {
+            self.projections
+                .exposed_value_arrays
+                .insert(owner, (data, len));
+        }
+    }
+
+    /// A physical address exported from a live record or Value-slot container
+    /// backing still holds a VM Value. Revoking the owner's projections removes
+    /// the address before reuse.
     pub(crate) fn is_exposed_value_field(&self, address: usize) -> bool {
-        self.projections.exposed_fields.contains_key(&address)
+        if self.projections.exposed_fields.contains_key(&address) {
+            return true;
+        }
+        let width = std::mem::size_of::<Value>();
+        self.projections.exposed_value_arrays.values().any(|&(data, len)| {
+            address >= data
+                && address - data <= len - width
+                && (address - data).is_multiple_of(width)
+        })
     }
 
     /// The caller proves the live raw allocation's base and extent. Its
@@ -478,6 +501,7 @@ impl Heap {
     }
 
     pub(crate) fn revoke_projections(&mut self, owner: usize) {
+        self.projections.exposed_value_arrays.remove(&owner);
         if let Some(slots) = self.projections.owners.remove(&owner) {
             for (target, grants) in slots.slots {
                 for (_, id) in grants {
