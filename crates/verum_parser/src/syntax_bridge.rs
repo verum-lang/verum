@@ -83,8 +83,9 @@ impl LosslessParser {
     /// Returns both a semantic AST and a lossless green tree.
     /// Uses EventBasedParser to build green tree, then AstSink to convert to AST.
     pub fn parse(&self, source: &str, file_id: FileId) -> LosslessParse {
-        // Phase 1: Use EventBasedParser to build structured green tree
-        let event_result = EventBasedParser::parse_source(source);
+        // Phase 1: Use EventBasedParser to build structured green tree,
+        // preserving the caller's FileId across lossless CST and diagnostics.
+        let event_result = EventBasedParser::new().parse(source, file_id);
 
         // Phase 2: Convert green tree to semantic AST using AstSink
         let syntax = SyntaxNode::new_root(event_result.green.clone());
@@ -536,6 +537,12 @@ impl EventBasedParser {
             return (start_pos, false);
         }
 
+        if let Some(kind) = self.protocol_decl_syntax_kind(tokens, start_pos) {
+            return self.canonical_item_events(tokens, start_pos, builder, kind, |parser| {
+                parser.parse_item()
+            });
+        }
+
         let token = &tokens[start_pos];
 
         match &token.token.kind {
@@ -814,6 +821,12 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        if let Some(kind) = self.protocol_decl_syntax_kind(tokens, start_pos) {
+            return self.canonical_item_events(tokens, start_pos, builder, kind, |parser| {
+                parser.parse_item()
+            });
+        }
+
         let next_pos = self.skip_visibility(tokens, start_pos, false);
         if next_pos == start_pos || next_pos >= tokens.len() {
             return (start_pos, false);
@@ -843,6 +856,12 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        if let Some(kind) = self.protocol_decl_syntax_kind(tokens, start_pos) {
+            return self.canonical_item_events(tokens, start_pos, builder, kind, |parser| {
+                parser.parse_item()
+            });
+        }
+
         // Look ahead to see if this is a function definition
         let mut look_ahead = self.skip_visibility(tokens, start_pos, false);
         while look_ahead < tokens.len() {
@@ -1399,15 +1418,6 @@ impl EventBasedParser {
                 TokenKind::LBrace => {
                     let (new_pos, _) = self.parse_field_list_events(source, tokens, pos, builder);
                     pos = new_pos;
-                }
-                // Protocol type: type Foo is protocol { ... };
-                TokenKind::Protocol => {
-                    builder.token(SyntaxKind::PROTOCOL_KW);
-                    pos += 1;
-                    if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::LBrace) {
-                        let (new_pos, _) = self.parse_block_events(source, tokens, pos, builder);
-                        pos = new_pos;
-                    }
                 }
                 // Check for variant or alias
                 // Variant: type Foo is A | B | C;
@@ -2145,8 +2155,84 @@ impl EventBasedParser {
             |parser| parser.parse_type_with_lookahead())
     }
 
+    /// Classify protocol declarations (both `protocol`/`context protocol` and
+    /// `[unsafe] [context] type ... is protocol ...`) using bounded linear
+    /// lookahead so the lossless CST delegates directly to the canonical
+    /// compiler grammar without maintaining a second reduced protocol parser.
+    fn protocol_decl_syntax_kind(
+        &self,
+        tokens: &[&RichToken],
+        start_pos: usize,
+    ) -> Option<SyntaxKind> {
+        let mut pos = self.skip_visibility(tokens, start_pos, false);
+        if pos >= tokens.len() {
+            return None;
+        }
+        match &tokens[pos].token.kind {
+            TokenKind::Protocol => return Some(SyntaxKind::PROTOCOL_DEF),
+            TokenKind::Context => {
+                let next = pos + 1;
+                if next >= tokens.len() {
+                    return None;
+                }
+                return match &tokens[next].token.kind {
+                    TokenKind::Protocol => Some(SyntaxKind::PROTOCOL_DEF),
+                    TokenKind::Type => Some(SyntaxKind::TYPE_DEF),
+                    _ => None,
+                };
+            }
+            TokenKind::Unsafe => {
+                pos += 1;
+                if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Type) {
+                    return None;
+                }
+            }
+            TokenKind::Type => {}
+            _ => return None,
+        }
+        // `pos` is now at `TokenKind::Type`. Scan boundedly up to `is` at depth 0
+        // and check whether the body starts with `protocol`.
+        pos += 1;
+        if pos < tokens.len()
+            && matches!(tokens[pos].token.kind, TokenKind::Affine | TokenKind::Linear)
+        {
+            pos += 1;
+        }
+        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Ident(_)) {
+            return None;
+        }
+        pos += 1;
+        let mut angle_depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        while pos < tokens.len() {
+            match &tokens[pos].token.kind {
+                TokenKind::Lt => angle_depth += 1,
+                TokenKind::Gt => angle_depth = angle_depth.saturating_sub(1),
+                TokenKind::GtGt => angle_depth = angle_depth.saturating_sub(2),
+                TokenKind::LParen => paren_depth += 1,
+                TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokenKind::LBracket => bracket_depth += 1,
+                TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokenKind::Is if angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                    return (pos + 1 < tokens.len()
+                        && matches!(tokens[pos + 1].token.kind, TokenKind::Protocol))
+                    .then_some(SyntaxKind::TYPE_DEF);
+                }
+                TokenKind::LBrace | TokenKind::Semicolon | TokenKind::Eof
+                    if angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        None
+    }
+
     /// Use the compiler's grammar for the extent of a lossless subtree.
-    /// A yield operand includes the entire expression, not just its first token.
+    /// Preserves all recovered parser diagnostics at their offending token spans.
     fn canonical_events<T>(
         &self,
         tokens: &[&RichToken],
@@ -2155,22 +2241,78 @@ impl EventBasedParser {
         kind: SyntaxKind,
         parse: impl FnOnce(&mut RecursiveParser<'_>) -> Result<T, ParseError>,
     ) -> (usize, bool) {
+        self.canonical_events_inner(tokens, start_pos, builder, kind, false, parse)
+    }
+
+    /// Canonical item bridge preserving leading `VISIBILITY` wrapper CST nodes
+    /// so IDE navigation/highlighting sees the declared item name directly.
+    fn canonical_item_events<T>(
+        &self,
+        tokens: &[&RichToken],
+        start_pos: usize,
+        builder: &mut EventBuilder,
+        kind: SyntaxKind,
+        parse: impl FnOnce(&mut RecursiveParser<'_>) -> Result<T, ParseError>,
+    ) -> (usize, bool) {
+        self.canonical_events_inner(tokens, start_pos, builder, kind, true, parse)
+    }
+
+    fn canonical_events_inner<T>(
+        &self,
+        tokens: &[&RichToken],
+        start_pos: usize,
+        builder: &mut EventBuilder,
+        kind: SyntaxKind,
+        wrap_visibility: bool,
+        parse: impl FnOnce(&mut RecursiveParser<'_>) -> Result<T, ParseError>,
+    ) -> (usize, bool) {
         let input = &self.tokens.as_slice()[start_pos..];
+        if input.is_empty() || input[0].kind == TokenKind::Eof {
+            return (start_pos, false);
+        }
         debug_assert_eq!(input[0].span, tokens[start_pos].token.span);
         let mut parser = RecursiveParser::new(input, input[0].span.file_id);
         let result = parse(&mut parser);
-        let consumed = parser.stream.position().max(1).min(input.len());
-        let marker = builder.start();
-        for token in &input[..consumed] {
-            builder.token(token_kind_to_syntax_kind(&token.kind));
+        let mut consumed = parser.stream.position().max(1).min(input.len());
+        while consumed > 1 && input[consumed - 1].kind == TokenKind::Eof {
+            consumed -= 1;
         }
-        match result {
-            Ok(_) => marker.complete(builder, kind),
-            Err(error) => {
-                builder.error(error.to_string());
-                marker.complete(builder, SyntaxKind::ERROR)
+        let mut all_errors = parser.errors;
+        if let Err(error) = result {
+            all_errors.push(error);
+        }
+        let marker = builder.start();
+        if all_errors.is_empty() {
+            let mut offset = 0usize;
+            if wrap_visibility {
+                let vis_end = self.skip_visibility(tokens, start_pos, false);
+                if vis_end > start_pos && vis_end - start_pos <= consumed {
+                    let (new_pos, _) =
+                        self.parse_visibility_events(tokens, start_pos, builder, false);
+                    offset = new_pos - start_pos;
+                }
             }
-        };
+            for token in &input[offset..consumed] {
+                builder.token(token_kind_to_syntax_kind(&token.kind));
+            }
+            marker.complete(builder, kind);
+        } else {
+            all_errors.sort_by_key(|err| err.span.start);
+            let mut err_idx = 0usize;
+            for token in &input[..consumed] {
+                while err_idx < all_errors.len() && all_errors[err_idx].span.start <= token.span.start
+                {
+                    builder.error(all_errors[err_idx].to_string());
+                    err_idx += 1;
+                }
+                builder.token(token_kind_to_syntax_kind(&token.kind));
+            }
+            while err_idx < all_errors.len() {
+                builder.error(all_errors[err_idx].to_string());
+                err_idx += 1;
+            }
+            marker.complete(builder, SyntaxKind::ERROR);
+        }
         (start_pos + consumed, true)
     }
 

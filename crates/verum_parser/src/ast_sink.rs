@@ -136,6 +136,14 @@ impl AstSink {
 
     /// Convert a declaration node to an Item.
     fn convert_item(&mut self, node: &SyntaxNode) -> Option<Item> {
+        if node.kind() == SyntaxKind::PROTOCOL_DEF
+            || (node.kind() == SyntaxKind::TYPE_DEF
+                && self.has_token(node, SyntaxKind::PROTOCOL_KW))
+        {
+            let range = self.node_with_leading_outer_attributes_range(node);
+            return self.canonical_range(range.start(), range.end(), |parser| parser.parse_item());
+        }
+
         let span = self.range_to_span(node.text_range());
         let attributes = self.collect_attributes(node);
 
@@ -3229,20 +3237,69 @@ impl AstSink {
         node: &SyntaxNode,
         parse: impl FnOnce(&mut crate::RecursiveParser<'_>) -> Result<T, ParseError>,
     ) -> Option<T> {
-        let span = self.range_to_span(node.text_range());
-        let source = &self.source[span.start as usize..span.end as usize];
-        let tokens = match verum_lexer::Lexer::new_at(source, self.file_id, span.start)
-            .collect::<Result<List<_>, _>>() {
+        let range = node.text_range();
+        self.canonical_range(range.start(), range.end(), parse)
+    }
+
+    /// Include contiguous preceding outer `ATTRIBUTE` sibling nodes (matching
+    /// `collect_attributes`) so canonical item re-parsing sees the declaration's
+    /// full outer-attribute prefix with exact file byte offsets.
+    fn node_with_leading_outer_attributes_range(&self, node: &SyntaxNode) -> TextRange {
+        let end = node.text_range().end();
+        let mut start = node.text_range().start();
+        let mut sibling = node.prev_sibling();
+        while let Some(element) = sibling {
+            sibling = element.prev_sibling();
+            match element {
+                SyntaxElement::Node(attribute)
+                    if attribute.kind() == SyntaxKind::ATTRIBUTE
+                        && !self.is_inner_attribute(&attribute) =>
+                {
+                    start = attribute.text_range().start();
+                }
+                SyntaxElement::Token(token) if token.is_trivia() => {}
+                _ => break,
+            }
+        }
+        TextRange::new(start, end)
+    }
+
+    /// Parse a verbatim source byte range `[start..end]` with the canonical
+    /// compiler parser, propagating all recovered errors and exact `FileId`.
+    fn canonical_range<T>(
+        &mut self,
+        start: u32,
+        end: u32,
+        parse: impl FnOnce(&mut crate::RecursiveParser<'_>) -> Result<T, ParseError>,
+    ) -> Option<T> {
+        let range = TextRange::new(start, end);
+        let source = &self.source[start as usize..end as usize];
+        let mut tokens = match verum_lexer::Lexer::new_at(source, self.file_id, start)
+            .collect::<Result<List<_>, _>>()
+        {
             Ok(tokens) => tokens,
             Err(error) => {
-                self.error_at(node.text_range(), &error.to_string());
+                self.error_at(range, &error.to_string());
                 return None;
             }
         };
+        tokens.push(verum_lexer::Token::new(
+            verum_lexer::TokenKind::Eof,
+            Span::new(end, end, self.file_id),
+        ));
         let mut parser = crate::RecursiveParser::new(tokens.as_slice(), self.file_id);
-        match parse(&mut parser) {
-            Ok(value) => Some(value),
-            Err(error) => { self.errors.push(error); None }
+        let result = parse(&mut parser);
+        let had_errors = !parser.errors.is_empty();
+        for error in parser.errors {
+            self.errors.push(error);
+        }
+        match result {
+            Ok(value) if !had_errors => Some(value),
+            Ok(_) => None,
+            Err(error) => {
+                self.errors.push(error);
+                None
+            }
         }
     }
 
@@ -5447,20 +5504,31 @@ mod tests {
     #[test]
     fn test_syntax_to_ast_protocol_def() {
         let result = parse_to_ast("type Printable is protocol { fn print(&self); };");
-
-        if let ItemKind::Protocol(proto) = &result.module.items[0].kind {
-            assert_eq!(proto.name.name.as_str(), "Printable");
-            assert!(!proto.items.is_empty());
-        }
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.module.items.len(), 1);
+        let ItemKind::Type(decl) = &result.module.items[0].kind else {
+            panic!("expected canonical ItemKind::Type, got {:?}", result.module.items[0].kind);
+        };
+        assert_eq!(decl.name.name.as_str(), "Printable");
+        let TypeDeclBody::Protocol(body) = &decl.body else {
+            panic!("expected TypeDeclBody::Protocol, got {:?}", decl.body);
+        };
+        assert_eq!(body.items.len(), 1);
     }
 
     #[test]
     fn test_syntax_to_ast_empty_protocol() {
         let result = parse_to_ast("type Empty is protocol { };");
-
-        if let ItemKind::Protocol(proto) = &result.module.items[0].kind {
-            assert_eq!(proto.name.name.as_str(), "Empty");
-        }
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.module.items.len(), 1);
+        let ItemKind::Type(decl) = &result.module.items[0].kind else {
+            panic!("expected canonical ItemKind::Type, got {:?}", result.module.items[0].kind);
+        };
+        assert_eq!(decl.name.name.as_str(), "Empty");
+        let TypeDeclBody::Protocol(body) = &decl.body else {
+            panic!("expected TypeDeclBody::Protocol, got {:?}", decl.body);
+        };
+        assert!(body.items.is_empty());
     }
 
     // ========================================================================
