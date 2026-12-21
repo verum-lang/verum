@@ -64,6 +64,7 @@ pub fn compute_reachable_stdlib_modules(user: &Module) -> Option<HashSet<String>
     // …). User code may reference these without ever writing `mount
     // core.collections`, so the BFS must seed them unconditionally.
     let mut seeds = collect_user_mount_seeds(user);
+    let has_core_root_glob = user_has_core_root_glob(user);
     seeds.extend(prelude_seeds(index));
     // A qualified path used in an expression — `core.time.Duration.from_secs(30)`,
     // the documented spelling for a one-off use — names a module just as a
@@ -77,7 +78,7 @@ pub fn compute_reachable_stdlib_modules(user: &Module) -> Option<HashSet<String>
     // the program's own correctness gives no hint that anything is wrong.
     seeds.extend(collect_qualified_path_seeds(user, index));
 
-    if seeds.is_empty() {
+    if seeds.is_empty() && !has_core_root_glob {
         return Some(HashSet::new());
     }
 
@@ -85,11 +86,22 @@ pub fn compute_reachable_stdlib_modules(user: &Module) -> Option<HashSet<String>
     // and nested-leaf candidates that may not correspond to any real
     // stdlib module. Filter against the index so the returned set only
     // contains paths the loader can actually resolve to a `.vr` source.
-    let candidate = graph.reachable_from(&seeds, |prefix| expand_glob(index, prefix));
-    let real: HashSet<String> = candidate
+    let candidate = if seeds.is_empty() {
+        HashSet::new()
+    } else {
+        graph.reachable_from(&seeds, |prefix| expand_glob(index, prefix))
+    };
+    let mut real: HashSet<String> = candidate
         .into_iter()
         .filter(|m| index.module_to_file(m).is_some())
         .collect();
+    // Keep `"core"` itself as a non-expanding module when the user wrote
+    // `mount core.*;` so direct top-level items (e.g. `VERSION`) resolve
+    // without BFS-expanding `core/mod.vr`'s glob re-exports across the entire
+    // standard library (T0828).
+    if has_core_root_glob && index.module_to_file("core").is_some() {
+        real.insert("core".to_string());
+    }
     Some(real)
 }
 
@@ -246,11 +258,57 @@ fn walk_tree(prefix: &str, tree: &MountTree, out: &mut Vec<String>) {
     }
 }
 
+/// Check iteratively whether `user` contains a `mount core.*;` declaration
+/// (top-level or inside inline `module { ... }` blocks).
+fn user_has_core_root_glob(user: &Module) -> bool {
+    let mut item_work: verum_common::List<&Item> = user.items.iter().collect();
+    while let Some(item) = item_work.pop() {
+        match &item.kind {
+            ItemKind::Mount(decl) => {
+                let mut tree_work: verum_common::List<(String, &MountTree)> =
+                    verum_common::List::new();
+                tree_work.push((String::new(), &decl.tree));
+                while let Some((prefix, tree)) = tree_work.pop() {
+                    match &tree.kind {
+                        MountTreeKind::Glob(p) => {
+                            if combine(&prefix, p) == "core" {
+                                return true;
+                            }
+                        }
+                        MountTreeKind::Nested {
+                            prefix: inner_prefix,
+                            trees,
+                        } => {
+                            let next = combine(&prefix, inner_prefix);
+                            for sub in trees.iter() {
+                                tree_work.push((next.clone(), sub));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ItemKind::Module(module_decl) => {
+                if let verum_common::Maybe::Some(items) = &module_decl.items {
+                    for inner in items.iter() {
+                        item_work.push(inner);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Push a module-path candidate plus every ancestor up to (but NOT
 /// including) the `core` root. Including `core` itself would seed the
 /// BFS with the whole stdlib via `core/mod.vr`'s glob re-exports — the
-/// exact pessimisation this whole pass exists to avoid.
+/// exact pessimisation this whole pass exists to avoid (T0828).
 fn push_with_parent(path: String, out: &mut Vec<String>) {
+    if path.is_empty() || path == "core" {
+        return;
+    }
     let mut current: &str = path.as_str();
     let owned = path.clone();
     out.push(owned);

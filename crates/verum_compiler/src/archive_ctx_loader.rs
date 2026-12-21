@@ -1344,12 +1344,15 @@ fn expand_wanted_through_module_edges(archive: &VbcArchive, wanted: &mut std::co
     // A seed that names nothing has no edges and costs one failed lookup.
     let mut seeds: Vec<String> = Vec::new();
     for name in wanted.iter() {
-        if !name.starts_with("core") {
+        if name == "core" || !name.starts_with("core.") {
             continue;
         }
         seeds.push(name.clone());
         if let Some(dot) = name.rfind('.') {
-            seeds.push(name[..dot].to_string());
+            let parent = &name[..dot];
+            if parent != "core" {
+                seeds.push(parent.to_string());
+            }
         }
     }
     if seeds.is_empty() {
@@ -1861,7 +1864,9 @@ impl SymbolGraph {
                     enqueue!(i, None);
                 }
             }
-            if let Some(matches) = self.baked.prefix_matches(seed) {
+            if looks_like_type_name(seed)
+                && let Some(matches) = self.baked.prefix_matches(seed)
+            {
                 let ids: Vec<u32> = matches.collect();
                 for i in ids {
                     enqueue!(i, None);
@@ -2560,6 +2565,22 @@ impl<'a> ArchiveCtxCache<'a> {
         }
     }
 
+    /// Bind a borrowed immutable archive together with a pre-baked symbol-graph
+    /// sidecar (e.g. `runtime.symbol_graph` loaded from disk in integration tests).
+    /// Returns `None` if the sidecar bytes do not decode cleanly.
+    pub fn with_baked_symbol_graph(archive: &'a VbcArchive, baked_bytes: Vec<u8>) -> Option<Self> {
+        let baked = crate::symbol_graph_baked::BakedSymbolGraph::from_bytes(
+            std::borrow::Cow::Owned(baked_bytes),
+        )?;
+        let graph = OnceLock::new();
+        let _ = graph.set(Ok(SymbolGraph { baked }));
+        Some(Self {
+            archive: ArchiveSource::Borrowed(archive),
+            table: OnceLock::new(),
+            graph,
+        })
+    }
+
     pub fn archive(&self) -> &VbcArchive {
         match &self.archive {
             ArchiveSource::Borrowed(archive) => archive,
@@ -2642,7 +2663,8 @@ impl<'a> ArchiveCtxCache<'a> {
         for item in user_module.items.iter() {
             collect_referenced_function_names(item, &mut harvest);
         }
-        let (mut wanted, _) = harvest.into_wanted();
+        let (mut wanted, _, glob_modules) = harvest.into_wanted();
+        expand_glob_mounts_on_demand(&glob_modules, archive, &mut wanted);
         // TEXT-DEBUG-STATIC-1 wanted-pair: the codegen rewrites a
         // statically-Text `format_debug(&x)` call (the `f"{x:?}"`
         // desugar) to the concrete `format_debug_text` twin — but that
@@ -2836,7 +2858,8 @@ impl<'a> ArchiveCtxCache<'a> {
         for item in user_module.items.iter() {
             collect_referenced_function_names(item, &mut harvest);
         }
-        let (mut wanted, _) = harvest.into_wanted();
+        let (mut wanted, _, glob_modules) = harvest.into_wanted();
+        expand_glob_mounts_on_demand(&glob_modules, archive, &mut wanted);
         if wanted.is_empty() {
             return Ok(0);
         }
@@ -2887,7 +2910,7 @@ impl<'a> ArchiveCtxCache<'a> {
             module: codegen.config().module_name.clone(),
             source: std::sync::Arc::new(source),
         })?;
-        let (wanted, bare_methods) = harvest.into_wanted();
+        let (wanted, bare_methods, _) = harvest.into_wanted();
         self.apply_supplemental_names(codegen, wanted, &bare_methods)
     }
 
@@ -3109,7 +3132,8 @@ impl<'a> ArchiveCtxCache<'a> {
                 collect_referenced_function_names(item, &mut harvest);
             }
         }
-        let (mut wanted, bare_method_seeds) = harvest.into_wanted();
+        let (mut wanted, bare_method_seeds, glob_modules) = harvest.into_wanted();
+        expand_glob_mounts_on_demand(&glob_modules, archive, &mut wanted);
         // TEXT-DEBUG-STATIC-1 wanted-pair: the codegen rewrites a
         // statically-Text `format_debug(&x)` call (the `f"{x:?}"`
         // desugar) to the concrete `format_debug_text` twin — but that
@@ -4667,9 +4691,13 @@ fn compute_merge_keep_sets_with_graph(
     let mut witnesses = Map::<([u8; 32], Text), List<(usize, u32)>>::new();
     // Both type and selector ids are local to the decoded entry.
     let mut static_requests = verum_common::Set::new();
+    // Index protocol-member implementations across ALL decoded entries (both
+    // primary and auxiliary) so open `dyn:` calls resolve on demand without
+    // blanket-retaining every TypeDescriptor in umbrella primary entries like
+    // `core.base` and `core.collections` (T0753).
     let mut open_members = Map::<Text, List<(usize, u32)>>::new();
     let mut requested_members = verum_common::Set::new();
-    for (idx, (_, module)) in decoded.iter().enumerate().skip(primary) {
+    for (idx, (_, module)) in decoded.iter().enumerate() {
         for owner in &module.types {
             for row in owner.protocols.iter().chain(&owner.blanket_implementations) {
                 let Some(application) = &row.application else { continue; };
@@ -4723,36 +4751,57 @@ fn compute_merge_keep_sets_with_graph(
         for fid in named {
             push_fn!(idx, fid);
         }
-        // T5583 / M3B-1B:
-        //  - For primary entries (`idx < primary`), ALWAYS retain local
-        //    protocol/blanket impl method bodies (`desc_by_id.contains_key`)
-        //    even on foreign `TypeDescriptor`s — e.g. `core.net.weft` defines
-        //    `implement WeftTransport for TcpStream` on the foreign `TcpStream`
-        //    descriptor, and its `pi.methods` are local to `core.net.weft`
-        //    (never invoking `owners.require_call`).
-        //  - Only eagerly seed `drop_fn`/`clone_fn` via `keep_glue!` for
-        //    locally-owned `TypeDescriptor`s of primary entries (or when
-        //    `keep_all` is set). Foreign/auxiliary descriptors otherwise pull
-        //    unrelated stdlib modules via `owners.require_call`; any foreign or
-        //    auxiliary type actually constructed, dropped, cloned, or named in
-        //    `wanted` keeps its lifecycle glue via `keep_type_lifecycle!`.
+        // Demand-gated primary-entry retention (T0753 / T5583):
+        //  - Every wanted, constructed, dropped, cloned, or concrete-receiver
+        //    type already keeps its full surface (`pi.methods`, `drop_fn`,
+        //    `clone_fn`, and `methods_index`) via `keep_type_surface!` /
+        //    `keep_type_lifecycle!`, and open `dyn:` calls resolve via
+        //    `open_members` across all entries.
+        //  - Avoid unconditionally keeping every local TypeDescriptor's
+        //    protocol impls and drop/clone glue across umbrella entries like
+        //    `core.base` / `core.collections` (~5,000-7,000 unrelated bodies).
+        //  - Still retain protocol impls whose PROTOCOL name itself is in
+        //    `wanted` (e.g. foreign `implement WeftTransport for TcpStream`
+        //    in `core.net.weft` when `WeftTransport` is wanted).
+        //  - Escape hatch `VERUM_EAGER_PRIMARY_KEEP=1` restores blanket
+        //    primary retention for differential verification.
+        let eager_primary_keep =
+            keep_all || std::env::var_os("VERUM_EAGER_PRIMARY_KEEP").is_some();
         let glue_tids: Vec<u32> = aux[idx].type_by_id.keys().copied().collect();
         for tid in glue_tids {
             if let Some(ty) = aux[idx].type_by_id.get(&tid).copied() {
                 if idx < primary {
-                    // The protocol owns open implementation slots. A retained
-                    // generic caller can use one without naming its body.
                     for pi in ty.protocols.iter().chain(&ty.blanket_implementations) {
-                        for raw in pi.methods.iter().copied() {
-                            if aux[idx].desc_by_id.contains_key(&raw) {
-                                push_fn!(idx, raw);
+                        let proto_wanted = eager_primary_keep
+                            || aux[idx]
+                                .type_by_id
+                                .get(&pi.protocol.0)
+                                .and_then(|pt| aux[idx].name_by_id.get(&pt.name))
+                                .is_some_and(|pname| {
+                                    wanted.contains(*pname)
+                                        || pname
+                                            .rsplit('.')
+                                            .next()
+                                            .is_some_and(|leaf| wanted.contains(leaf))
+                                });
+                        if proto_wanted {
+                            for raw in pi.methods.iter().copied() {
+                                if aux[idx].desc_by_id.contains_key(&raw) {
+                                    push_fn!(idx, raw);
+                                }
                             }
                         }
                     }
                 }
-                if keep_all
-                    || (idx < primary
-                        && is_local_type_descriptor(entry_name, ty, &aux[idx].name_by_id, graph))
+                if eager_primary_keep
+                    && (keep_all
+                        || (idx < primary
+                            && is_local_type_descriptor(
+                                entry_name,
+                                ty,
+                                &aux[idx].name_by_id,
+                                graph,
+                            )))
                 {
                     if let Some(dfn) = ty.drop_fn {
                         keep_glue!(idx, dfn);
@@ -4852,17 +4901,21 @@ fn compute_merge_keep_sets_with_graph(
             }
             continue;
         }
-        // CALLM-KEEP-CLOSURE-1 seed: PRIMITIVE-impl method surface is
-        // unconditionally live.  Primitives (Int / Float / Bool / Char /
-        // Text / Byte / sized ints) carry NO TypeDescriptor in
-        // `module.types`, so neither the glue rule nor the wanted-type
-        // rule above can reach `implement <Proto> for Int` bodies — yet
-        // user code and dyn dispatch can invoke them on any primitive
-        // value with ZERO static reference inside the kept graph
-        // (`f"{n:?}"` → dyn:Debug.fmt_debug → `Int.fmt_debug`).  The
-        // surface is bounded (a few hundred bodies stdlib-wide).
+        // Narrow primitive-impl seeding (T0753): retain primitive methods
+        // demanded by `wanted` (including bare method calls, operator/format
+        // hooks, and explicit `<Prim>.<method>` names) plus core protocol
+        // hooks (`eq`/`ne`/`cmp`/`hash`/`clone`/`drop`/`to_text`/`from`, and
+        // `fmt`/`fmt_debug` when formatting is present). Full blanket keeping
+        // remains available via `VERUM_EAGER_PRIMARY_KEEP=1`.
         {
             use verum_common::well_known_types::type_names as tn;
+            let eager_primary_keep =
+                keep_all || std::env::var_os("VERUM_EAGER_PRIMARY_KEEP").is_some();
+            let has_fmt_demand = wanted.contains("Int.fmt")
+                || wanted.contains("format_debug")
+                || wanted.contains("format_debug_text")
+                || wanted.contains("fmt")
+                || wanted.contains("fmt_debug");
             let prim_fids: Vec<u32> = aux[idx]
                 .fn_name_by_id
                 .iter()
@@ -4872,9 +4925,24 @@ fn compute_merge_keep_sets_with_graph(
                         return false;
                     }
                     let owner = segs[segs.len() - 2];
-                    tn::is_integer_type(owner)
+                    let method = segs[segs.len() - 1];
+                    let is_prim = tn::is_integer_type(owner)
                         || tn::is_float_type(owner)
-                        || matches!(owner, "Bool" | "Char" | "Text" | "Unit")
+                        || matches!(owner, "Bool" | "Char" | "Text" | "Unit");
+                    if !is_prim {
+                        return false;
+                    }
+                    if eager_primary_keep {
+                        return true;
+                    }
+                    let core_hook = matches!(
+                        method,
+                        "eq" | "ne" | "cmp" | "hash" | "hash_value" | "clone" | "drop" | "to_text" | "from"
+                    ) || (has_fmt_demand && matches!(method, "fmt" | "fmt_debug"));
+                    core_hook
+                        || wanted.contains(method)
+                        || wanted.contains(**n)
+                        || wanted.contains(&format!("{owner}.{method}"))
                 })
                 .map(|(fid, _)| *fid)
                 .collect();
@@ -5536,6 +5604,12 @@ pub(crate) struct Harvest {
     names: HashSet<String>,
     /// A binding shadows a value but never a selector on a receiver.
     selectors: HashSet<String>,
+    /// Private non-glob mounts `(local_binding, expanded_wanted_names)` that
+    /// are admitted only when `local_binding` is actually referenced (T0753).
+    deferred_mounts: verum_common::List<(verum_common::Text, verum_common::List<verum_common::Text>)>,
+    /// Glob mount module paths (`mount core.*;`, `mount core.prelude.*;`, ...)
+    /// expanded on demand against referenced symbols (T0828).
+    glob_modules: verum_common::Set<verum_common::Text>,
 }
 
 impl Harvest {
@@ -5549,10 +5623,47 @@ impl Harvest {
 
     /// Only cap names used exclusively as methods, after removing locals
     /// from value references and combining all files of the compilation.
-    fn into_wanted(mut self) -> (HashSet<String>, HashSet<String>) {
+    /// Private non-glob mounts are admitted only if their local binding
+    /// (or a dotted path rooted at it) is referenced by executable/type code.
+    fn into_wanted(
+        mut self,
+    ) -> (
+        HashSet<String>,
+        HashSet<String>,
+        verum_common::Set<verum_common::Text>,
+    ) {
+        if !self.deferred_mounts.is_empty() {
+            let eager = std::env::var_os("VERUM_EAGER_UNUSED_MOUNTS").is_some();
+            if eager {
+                for (_, expanded) in self.deferred_mounts.drain(..) {
+                    for name in expanded {
+                        self.names.insert(name.into_string());
+                    }
+                }
+            } else {
+                // O(N) prefix index so dotted module-form mounts
+                // (`mount core.sys.bitfield; bitfield.test_bit()`) match in O(1).
+                let first_segments: HashSet<String> = self
+                    .names
+                    .iter()
+                    .filter_map(|n| n.split('.').next().map(str::to_string))
+                    .collect();
+                for (local_name, expanded) in self.deferred_mounts.drain(..) {
+                    let key = local_name.as_str();
+                    if self.names.contains(key)
+                        || self.selectors.contains(key)
+                        || first_segments.contains(key)
+                    {
+                        for name in expanded {
+                            self.names.insert(name.into_string());
+                        }
+                    }
+                }
+            }
+        }
         self.selectors.retain(|name| !self.names.contains(name));
         self.names.extend(self.selectors.iter().cloned());
-        (self.names, self.selectors)
+        (self.names, self.selectors, self.glob_modules)
     }
 }
 
@@ -5563,7 +5674,11 @@ fn collect_referenced_function_names(
     use verum_ast::ItemKind;
     match &item.kind {
         ItemKind::Mount(mount_decl) => {
-            collect_mount_names(&mount_decl.tree, &[], out);
+            let eager_reexport = !matches!(
+                mount_decl.visibility,
+                verum_ast::decl::Visibility::Private
+            );
+            collect_mount_names(&mount_decl.tree, &[], eager_reexport, out);
         }
         ItemKind::Function(func) => {
             harvest_names_in_function(func, out);
@@ -5706,6 +5821,8 @@ fn harvest_names_in_function(
     }
     out.names.extend(local.names.into_iter().filter(|name| !bound.contains(name)));
     out.selectors.extend(local.selectors);
+    out.deferred_mounts.extend(local.deferred_mounts);
+    out.glob_modules.extend(local.glob_modules);
 }
 
 /// Collect the identifiers a pattern BINDS.
@@ -6344,12 +6461,147 @@ fn harvest_names_in_generic_arg(
     }
 }
 
+/// Expand glob mounts (`mount core.*;`, `mount core.prelude.*;`, etc.) on
+/// demand against the symbols actually referenced in `wanted` (T0828).
+///
+/// Never inserts bare `"core"` or cog-root module names into `wanted`,
+/// eliminating the 122x whole-archive fanout while preserving every exported,
+/// re-exported, and submodule-qualified symbol the caller actually uses.
+fn expand_glob_mounts_on_demand(
+    glob_modules: &verum_common::Set<verum_common::Text>,
+    archive: &VbcArchive,
+    wanted: &mut HashSet<String>,
+) {
+    if glob_modules.is_empty() || wanted.is_empty() {
+        return;
+    }
+
+    let is_embedded = crate::embedded_stdlib_vbc::is_embedded_runtime_archive(archive);
+    let is_stdlib = is_embedded || archive.index.iter().any(|e| e.name == "core.base");
+    let metadata = if is_embedded {
+        crate::embedded_stdlib_metadata::get_runtime_metadata_index()
+    } else {
+        None
+    };
+    let manifest = if is_stdlib {
+        crate::stdlib_symbol_manifest::get_manifest()
+    } else {
+        None
+    };
+
+    // Precompute O(1) lookup of referenced simple names and first-dot prefixes
+    // (e.g. `List.new` -> `"List"`, `io.println` -> `"io"`).
+    let used_roots: HashSet<String> = wanted
+        .iter()
+        .flat_map(|name| {
+            let first = name.split('.').next().unwrap_or(name.as_str());
+            [name.clone(), first.to_string()]
+        })
+        .collect();
+    let dotted_refs: Vec<String> = wanted
+        .iter()
+        .filter(|name| name.contains('.'))
+        .cloned()
+        .collect();
+
+    let mut additions: Vec<String> = Vec::new();
+
+    for glob_mod in glob_modules.iter() {
+        let glob_str = glob_mod.as_str();
+        let mut resolved_via_index = false;
+
+        // 1. Re-exports recorded in CoreMetadataIndex (e.g. `core` -> `List`,
+        //    `core.prelude` -> `Chunks`, `Maybe`, `Result`, ...).
+        if let Some(meta) = metadata.as_ref() {
+            if let Some(reexports) = meta.module_reexports().get(glob_mod) {
+                resolved_via_index = true;
+                for (exported_name, owner_module, original_name) in reexports.iter() {
+                    if used_roots.contains(exported_name.as_str()) {
+                        additions.push(original_name.as_str().to_string());
+                        if !owner_module.is_empty() && owner_module.as_str() != "core" {
+                            additions.push(format!("{owner_module}.{original_name}"));
+                            if let Some(stripped) = owner_module.as_str().strip_prefix("core.") {
+                                additions.push(format!("{stripped}.{original_name}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Direct top-level public declarations in `glob_mod` from the
+        //    build-time symbol manifest (e.g. `VERSION` in `core`, or
+        //    `println` in `core.io.stdio`).
+        if let Some(m) = manifest {
+            if let Some(mod_syms) = m.module(glob_str) {
+                resolved_via_index = true;
+                for sym in mod_syms.public() {
+                    if used_roots.contains(sym.name.as_str()) {
+                        additions.push(format!("{glob_str}.{}", sym.name));
+                        if let Some(stripped) = glob_str.strip_prefix("core.") {
+                            additions.push(format!("{stripped}.{}", sym.name));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Submodule-qualified calls under `glob_mod` (e.g. `mount core.*;`
+        //    followed by `io.println(...)` or `time.Duration.from_secs(...)`).
+        for dotted in &dotted_refs {
+            let Some((head, _rest)) = dotted.split_once('.') else {
+                continue;
+            };
+            if head == "core" || head == glob_str {
+                continue;
+            }
+            let candidate_sub = format!("{glob_str}.{head}");
+            let is_known_sub = manifest.is_some_and(|m| m.module(&candidate_sub).is_some())
+                || metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta.module_reexports().contains_key(&verum_common::Text::from(candidate_sub.as_str())))
+                || archive.index.iter().any(|e| {
+                    e.name == candidate_sub || e.name.starts_with(&format!("{candidate_sub}."))
+                });
+            if is_known_sub {
+                resolved_via_index = true;
+                let full_ref = format!("{glob_str}.{dotted}");
+                additions.push(full_ref.clone());
+                if let Some(stripped) = full_ref.strip_prefix("core.") {
+                    additions.push(stripped.to_string());
+                }
+            }
+        }
+
+        // 4. Fallback for custom non-embedded archives (or builds without
+        //    embedded metadata/manifest): preserve wholesale-module loading for
+        //    non-root globs (`mount my_cog.utils.*;`), while NEVER inserting
+        //    bare `"core"`.
+        if !resolved_via_index && glob_str != "core" {
+            additions.push(glob_str.to_string());
+            if let Some(stripped) = glob_str.strip_prefix("core.") {
+                if !stripped.is_empty() && stripped.contains('.') {
+                    additions.push(stripped.to_string());
+                }
+            }
+        }
+    }
+
+    wanted.extend(additions);
+}
+
 /// Walk a mount tree harvesting every imported simple-name and
-/// qualified form.  `mount core.io.stdio.{println, print}` adds
+/// qualified form.  `mount core.io.stdio.{println, print}` records
 /// `println`, `print`, `core.io.stdio.println`, `core.io.stdio.print`.
+///
+/// Private non-glob mounts are deferred until `Harvest::into_wanted` and
+/// admitted only when actually referenced (T0753); public re-exports are
+/// admitted eagerly so downstream importers observe them. Glob mounts are
+/// recorded in `out.glob_modules` and expanded on demand (T0828).
 fn collect_mount_names(
     tree: &verum_ast::decl::MountTree,
     prefix: &[String],
+    eager_reexport: bool,
     out: &mut Harvest,
 ) {
     use verum_ast::decl::MountTreeKind;
@@ -6370,36 +6622,33 @@ fn collect_mount_names(
             }
             let mut full: Vec<String> = prefix.to_vec();
             full.extend(segs);
-            // Last segment is the name; insert both simple and
-            // dot-joined fully-qualified.
+            let mut expanded: verum_common::List<verum_common::Text> = verum_common::List::new();
+            let mut local_binding: Option<String> = None;
             if let Some(last) = full.last() {
-                out.insert(last.clone());
-                // Also the alias if any.
+                expanded.push(verum_common::Text::from(last.as_str()));
                 if let verum_common::Maybe::Some(alias) = &tree.alias {
-                    out.insert(alias.name.to_string());
+                    let alias_str = alias.name.to_string();
+                    local_binding = Some(alias_str.clone());
+                    expanded.push(verum_common::Text::from(alias_str));
+                } else {
+                    local_binding = Some(last.clone());
                 }
             }
-            out.insert(full.join("."));
-            // Cog-prefix-stripped form: when the user writes
-            // `mount core.sys.bitfield;`, the precompiler stores
-            // function descriptor names in the `module sys.bitfield;`-
-            // declared form (`sys.bitfield.USIZE_BITS`), which has
-            // NO `core.` prefix because `core` is the cog name and
-            // the file's `module` declaration scopes within the cog.
-            // The archive's `register_module_filtered` then checks
-            // `wanted.contains(simple_name_str)` — without the
-            // stripped form here, the wholesale-mount + method-of-
-            // wanted-type gates miss the grandparent-bundled case
-            // (every `.vr` file under `core/sys/` folded into
-            // archive entry `core.sys`, each with its own
-            // `module sys.<X>;` declaration). Stripping the leading
-            // cog segment (`core` in stdlib, the project cog name
-            // for user code) lets the filter recognise these.
+            let joined = full.join(".");
+            expanded.push(verum_common::Text::from(joined.as_str()));
             if full.len() >= 2 {
                 let stripped = full[1..].join(".");
                 if !stripped.is_empty() {
-                    out.insert(stripped);
+                    expanded.push(verum_common::Text::from(stripped));
                 }
+            }
+            if eager_reexport {
+                for name in expanded {
+                    out.insert(name.into_string());
+                }
+            } else if let Some(binding) = local_binding {
+                out.deferred_mounts
+                    .push((verum_common::Text::from(binding), expanded));
             }
         }
         MountTreeKind::Nested {
@@ -6419,37 +6668,15 @@ fn collect_mount_names(
             let mut combined: Vec<String> = prefix.to_vec();
             combined.extend(nested_segs);
             for sub in trees.iter() {
-                collect_mount_names(sub, &combined, out);
+                collect_mount_names(sub, &combined, eager_reexport, out);
             }
         }
         MountTreeKind::Glob(path) => {
-            // FUNDAMENTAL: `mount X.Y.*;` is a wholesale-module mount —
-            // every public symbol of `X.Y` (and its mod.vr re-exports)
-            // becomes available unqualified in the consumer's scope.
-            //
-            // Previously this arm was a silent no-op, so `mount
-            // core.prelude.*;` (the canonical idiom for stdlib access
-            // from user code) contributed NOTHING to the wanted set.
-            // The loader's per-function `is_method_of_wanted_type`
-            // filter then rejected protocol-impl methods like
-            // `Chunks.next` because their carrier-type leaf (`Chunks`)
-            // was absent from wanted — even though prelude re-exported
-            // Chunks via the collections module chain
-            // (`collections/mod.vr:70 public mount .slice.Chunks`).
-            //
-            // The architectural fix: insert the glob's source-module
-            // dotted path into `wanted` so the loader's wholesale-mount
-            // gate (`is_wholesale_module_mount = wanted.contains
-            // (module_name)`) at the function-registration site fires
-            // for every archive entry whose name starts with this
-            // prefix.  Mirror the cog-prefix-stripped form (every
-            // stdlib archive entry is registered without the `core.`
-            // cog prefix — `sys.bitfield.X` etc.).
-            //
-            // Reachability of these symbols is handled separately by
-            // `stdlib_reachability.rs::walk_tree`, which already
-            // records the glob's source module for BFS expansion; this
-            // fix closes the consumer-side wanted-set defect.
+            // Demand-intersected glob handling (T0828): record the glob source
+            // module path without inserting bare `"core"` or cog-stripped
+            // single-segment roots into `wanted`. `expand_glob_mounts_on_demand`
+            // intersects the glob's exports/re-exports with the symbols
+            // actually referenced in the module.
             let segs: Vec<String> = path
                 .segments
                 .iter()
@@ -6465,13 +6692,8 @@ fn collect_mount_names(
             }
             let mut full: Vec<String> = prefix.to_vec();
             full.extend(segs);
-            out.insert(full.join("."));
-            if full.len() >= 2 {
-                let stripped = full[1..].join(".");
-                if !stripped.is_empty() {
-                    out.insert(stripped);
-                }
-            }
+            out.glob_modules
+                .insert(verum_common::Text::from(full.join(".")));
         }
         MountTreeKind::File { .. } => {}
     }
@@ -6747,7 +6969,10 @@ fn register_module_filtered(
                     })
                 })
             };
-            first_dot.map(|p| wanted.contains(p)).unwrap_or(false)
+            first_dot
+                .filter(|p| !matches!(*p, "core" | "cog" | "std"))
+                .map(|p| wanted.contains(p))
+                .unwrap_or(false)
                 || last_dot
                     .filter(|p| Some(*p) != first_dot)
                     .map(|p| wanted.contains(p))
@@ -7785,10 +8010,11 @@ fn formatted_call_names(user_module: &verum_ast::Module) -> HashSet<String> {
 /// Seeds `<Type>.fmt` only for:
 /// 1. Every type-like name (uppercase-initial bare name or last `.` segment)
 ///    already referenced in `wanted` (e.g. `WindowsTlsError` ->
-///    `WindowsTlsError.fmt`, preserving T1487's custom Display impls).
-/// 2. Core prelude displayable primitives/containers (`Int`, `Float`, `Bool`,
-///    `Char`, `Text`, `Ordering`, `Maybe`, `Result`, `List`, `Map`, `Set`,
-///    `Formatter`, `FormatError`).
+///    `WindowsTlsError.fmt`, preserving T1487's custom Display impls, and
+///    `List`/`Map`/`Set`/`Maybe`/`Result`/`Ordering` when actually referenced).
+/// 2. True formatting primitives (`Int`, `Float`, `Bool`, `Char`, `Text`,
+///    `Formatter`, `FormatError`) — without unconditionally pulling
+///    `core.collections` (`List.fmt`/`Map.fmt`/`Set.fmt`) on scalar f-strings (T0753).
 fn seed_targeted_fmt_methods(wanted: &mut HashSet<String>) {
     const CORE_FMT_TYPES: &[&str] = &[
         "Int",
@@ -7796,12 +8022,6 @@ fn seed_targeted_fmt_methods(wanted: &mut HashSet<String>) {
         "Bool",
         "Char",
         "Text",
-        "Ordering",
-        "Maybe",
-        "Result",
-        "List",
-        "Map",
-        "Set",
         "Formatter",
         "FormatError",
     ];
