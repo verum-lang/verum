@@ -1365,12 +1365,7 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     // the original handler executes its rethrow.
     let pending = state.current_exception.take();
     let dropped = execute_drop_plan(state, value, &plan, pending.is_some());
-    if let Some(original) = pending {
-        super::exceptions::discard_unread_panic(state)?;
-        state.current_exception = Some(original);
-    }
-    dropped?;
-    Ok(DispatchResult::Continue)
+    finish_drop_dispatch(state, pending, dropped)
 }
 
 fn retire_typed_slot(state: &mut InterpreterState, src: Reg) {
@@ -1597,19 +1592,65 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
     Ok(())
 }
 
-pub(super) fn execute_typed_drop(state: &mut InterpreterState, value: Value, plan: &crate::drop_plan::DropPlan)
-    -> InterpreterResult<()>
-{
-    execute_drop_plan(state, value, plan, false)
+pub(super) enum DropFailure {
+    Thrown(Value),
+    Panic(InterpreterError),
 }
 
-fn execute_drop_plan(state: &mut InterpreterState, value: Value, plan: &crate::drop_plan::DropPlan,
-    unwinding: bool) -> InterpreterResult<()>
-{
+pub(super) fn finish_drop_dispatch(
+    state: &mut InterpreterState,
+    pending: Option<super::super::super::state::PendingException>,
+    dropped: InterpreterResult<Option<DropFailure>>,
+) -> InterpreterResult<DispatchResult> {
+    if let Some(original) = pending {
+        super::exceptions::discard_unread_panic(state)?;
+        state.current_exception = Some(original);
+        let _ = dropped?;
+        return Ok(DispatchResult::Continue);
+    }
+    match dropped? {
+        None => Ok(DispatchResult::Continue),
+        Some(DropFailure::Panic(error)) => Err(error),
+        Some(DropFailure::Thrown(value)) => {
+            super::exceptions::dispatch_thrown_value(state, value)
+        }
+    }
+}
+
+pub(super) fn execute_typed_drop(
+    state: &mut InterpreterState,
+    value: Value,
+    plan: &crate::drop_plan::DropPlan,
+) -> InterpreterResult<()> {
+    match execute_drop_plan(state, value, plan, false)? {
+        None => Ok(()),
+        Some(DropFailure::Panic(error)) => Err(error),
+        Some(DropFailure::Thrown(thrown)) => {
+            Err(super::exceptions::unhandled_throw_error(state, thrown))
+        }
+    }
+}
+
+pub(super) fn execute_typed_drop_dispatch(
+    state: &mut InterpreterState,
+    value: Value,
+    plan: &crate::drop_plan::DropPlan,
+) -> InterpreterResult<DispatchResult> {
+    let pending = state.current_exception.take();
+    let dropped = execute_drop_plan(state, value, plan, pending.is_some());
+    finish_drop_dispatch(state, pending, dropped)
+}
+
+fn execute_drop_plan(
+    state: &mut InterpreterState,
+    value: Value,
+    plan: &crate::drop_plan::DropPlan,
+    unwinding: bool,
+) -> InterpreterResult<Option<DropFailure>> {
     use crate::drop_plan::DropPlan;
     let mut work = verum_common::List::new();
     let mut budget = state.config.typed_copy_limits.max_work;
-    let mut first_failure = None;
+    let mut first_failure: Option<DropFailure> = None;
     push_drop_work(&mut work, DropWork::Value(value, plan.clone()), &mut budget)?;
     while let Some(item) = work.pop() {
         let (value, plan) = match item {
@@ -1691,23 +1732,43 @@ fn execute_drop_plan(state: &mut InterpreterState, value: Value, plan: &crate::d
             typed_drop_fields(state, value, &plan)?;
             // SAFETY: the declared receiver and its complete extent were validated above.
             let generation = unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation };
-            let result = super::super::call_function_sync_with_witnesses(state, *function, &[value],
-                (!type_args.is_empty()).then(|| type_args.clone().into_boxed_slice()));
+            let result = super::super::call_function_sync_preserving_throw(
+                state,
+                *function,
+                &[value],
+                (!type_args.is_empty()).then(|| type_args.clone().into_boxed_slice()),
+            );
             // The method borrows self. The owning drop retires its outer storage
             // after the call, including when the destructor raises an exception.
             release_drop_owner(state, value, generation)?;
-            if let Err(error) = result {
-                if super::panic_runtime::panic_class_message(&error).is_none() {
-                    return Err(error);
+            match result {
+                Ok(super::super::SyncFrameOutcome::Returned(_)) => {}
+                Ok(super::super::SyncFrameOutcome::Thrown(thrown)) => {
+                    if !unwinding && first_failure.is_none() {
+                        first_failure = Some(DropFailure::Thrown(thrown));
+                        continue;
+                    }
+                    let name = state.module.display_type_ref(&crate::TypeRef::Concrete(*owner));
+                    let formatted = super::super::format_value_for_print(state, thrown);
+                    state.writeln_stderr(&format!(
+                        "Exception in Drop for {name} during unwind: {formatted}"
+                    ));
                 }
-                // The remaining fields and the enclosing allocation are still
-                // owned by this plan when a field's destructor raises.
-                if !unwinding && first_failure.is_none() {
-                    first_failure = Some(error);
-                    continue;
+                Err(error) => {
+                    if super::panic_runtime::panic_class_message(&error).is_none() {
+                        return Err(error);
+                    }
+                    // The remaining fields and the enclosing allocation are still
+                    // owned by this plan when a field's destructor raises.
+                    if !unwinding && first_failure.is_none() {
+                        first_failure = Some(DropFailure::Panic(error));
+                        continue;
+                    }
+                    let name = state.module.display_type_ref(&crate::TypeRef::Concrete(*owner));
+                    state.writeln_stderr(&format!(
+                        "Exception in Drop for {name} during unwind: {error}"
+                    ));
                 }
-                let name = state.module.display_type_ref(&crate::TypeRef::Concrete(*owner));
-                state.writeln_stderr(&format!("Exception in Drop for {name} during unwind: {error}"));
             }
         } else if let Some((payload, fields)) = typed_drop_fields(state, value, &plan)? {
             let pointer = value.as_ptr::<heap::ObjectHeader>();
@@ -1723,7 +1784,7 @@ fn execute_drop_plan(state: &mut InterpreterState, value: Value, plan: &crate::d
             }
         }
     }
-    first_failure.map_or(Ok(()), Err)
+    Ok(first_failure)
 }
 /// DropRef (0x77) - Drop a value/reference.
 ///
@@ -1773,15 +1834,13 @@ pub(in super::super) fn handle_drop_ref(
         validate_typed_drop(state, payload, &plan)?;
         retire_typed_slot(state, src);
         cbgr_user_deallocate(state, val.as_ptr::<Value>() as i64);
-        execute_typed_drop(state, payload, &plan)?;
-        return Ok(DispatchResult::Continue);
+        return execute_typed_drop_dispatch(state, payload, &plan);
     }
     if let Some(signature) = state.heap.owned_callable_signature(&state.module, val)? {
         let plan = crate::drop_plan::DropPlan::Callable { signature };
         validate_typed_drop(state, val, &plan)?;
         retire_typed_slot(state, src);
-        execute_typed_drop(state, val, &plan)?;
-        return Ok(DispatchResult::Continue);
+        return execute_typed_drop_dispatch(state, val, &plan);
     }
 
     // Check for user-defined Drop implementation on heap objects with ObjectHeader

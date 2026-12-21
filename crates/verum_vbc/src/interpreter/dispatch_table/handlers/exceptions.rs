@@ -101,6 +101,27 @@ pub(in super::super) fn handle_rethrow_exception(
     Ok(DispatchResult::Rethrow)
 }
 
+pub(in super::super) fn unhandled_throw_error(
+    state: &InterpreterState,
+    value: Value,
+) -> InterpreterError {
+    InterpreterError::Panic {
+        message: format!("unhandled exception: {}", format_value_for_print(state, value)),
+    }
+}
+
+pub(in super::super) fn take_unhandled_throw_or_error(
+    state: &mut InterpreterState,
+) -> InterpreterResult<Result<Value, InterpreterError>> {
+    if matches!(state.current_exception, Some(PendingException::Thrown(_))) {
+        let Some(PendingException::Thrown(value)) = state.current_exception.take() else {
+            unreachable!();
+        };
+        return Ok(Ok(value));
+    }
+    take_unhandled_error(state).map(Err)
+}
+
 pub(in super::super) fn take_unhandled_error(state: &mut InterpreterState) -> InterpreterResult<InterpreterError> {
     if let Some(PendingException::RuntimePanic(owner)) = state.current_exception.as_ref() {
         let ticket = owner.ticket;
@@ -112,13 +133,13 @@ pub(in super::super) fn take_unhandled_error(state: &mut InterpreterState) -> In
     Ok(match pending {
         PendingException::RuntimePanic(owner) => owner.cause,
         PendingException::Thrown(value) => {
-            let message = format!("unhandled exception: {}", format_value_for_print(state, value));
+            let error = unhandled_throw_error(state, value);
             // A task leaving its outermost dispatch hands the thrown value to
             // its observer even when lexical cleanup rethrew the exception.
             if state.task_may_suspend && state.executing_task.is_some() {
                 state.current_exception = Some(PendingException::Thrown(value));
             }
-            InterpreterError::Panic { message }
+            error
         }
     })
 }
@@ -127,17 +148,12 @@ pub(in super::super) fn take_unhandled_error(state: &mut InterpreterState) -> In
 // Exception Handling Operations
 // ============================================================================
 
-/// Throw (0xD0) - Throw an exception.
-///
-/// Format: `Throw error_reg`
-/// Throws an exception with the value from error_reg.
-/// Unwinds the stack to the nearest exception handler or errors if none.
-pub(in super::super) fn handle_throw(
+/// Publish an explicit thrown value and unwind to the nearest handler, or
+/// return `DispatchResult::Rethrow` when no handler exists in this frame stack.
+pub(in super::super) fn dispatch_thrown_value(
     state: &mut InterpreterState,
+    error_value: Value,
 ) -> InterpreterResult<DispatchResult> {
-    let error_reg = read_reg(state)?;
-    let error_value = state.get_reg(error_reg);
-
     // Store the exception value
     discard_unread_panic(state)?;
     state.current_exception = Some(PendingException::Thrown(error_value));
@@ -145,9 +161,8 @@ pub(in super::super) fn handle_throw(
     let debug = std::env::var("VBC_EXC_TRACE").is_ok();
     if debug {
         eprintln!(
-            "[THROW] pc={} error_reg={:?} value=0x{:x} stack_depth={} handlers={}",
+            "[THROW] pc={} value=0x{:x} stack_depth={} handlers={}",
             state.pc(),
-            error_reg,
             error_value.to_bits(),
             state.call_stack.depth(),
             state.exception_handlers.len()
@@ -165,12 +180,21 @@ pub(in super::super) fn handle_throw(
         unwind_to_handler(state, handler)?;
         Ok(DispatchResult::Continue)
     } else {
-        // No exception handler - propagate as a panic
-        // Format the exception value for the error message
-        let value_str = format_value_for_print(state, error_value);
-        let message = format!("unhandled exception: {}", value_str);
-        Err(InterpreterError::Panic { message })
+        Ok(DispatchResult::Rethrow)
     }
+}
+
+/// Throw (0xD0) - Throw an exception.
+///
+/// Format: `Throw error_reg`
+/// Throws an exception with the value from error_reg.
+/// Unwinds the stack to the nearest exception handler or errors if none.
+pub(in super::super) fn handle_throw(
+    state: &mut InterpreterState,
+) -> InterpreterResult<DispatchResult> {
+    let error_reg = read_reg(state)?;
+    let error_value = state.get_reg(error_reg);
+    dispatch_thrown_value(state, error_value)
 }
 
 /// Restore the same frame-owned state for Throw and caught panic (T1536).

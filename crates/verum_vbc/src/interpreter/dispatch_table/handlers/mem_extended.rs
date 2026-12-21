@@ -559,12 +559,13 @@ fn source_owner_slot(
                 if captures == 0 {
                     let plan = crate::drop_plan::DropPlan::Callable { signature: element };
                     super::cbgr::validate_typed_drop(state, callable, &plan)?;
-                    super::cbgr::execute_typed_drop(state, callable, &plan)?;
                     // SAFETY: this operation exclusively owns the initialized slot.
                     unsafe { slot.write(Value::nil()) };
                     state.source_heap_slots.insert(address, entry(None));
+                    state.set_reg(dst, Value::from_bool(true));
+                    return super::cbgr::execute_typed_drop_dispatch(state, callable, &plan);
                 }
-                Value::from_bool(captures == 0)
+                Value::from_bool(false)
             }
             Op::HeapSlotDrop | Op::SharedSlotDrop => {
                 let plan = crate::drop_plan::build(&state.module, allocated)
@@ -575,8 +576,8 @@ fn source_owner_slot(
                 state.source_heap_slots.insert(address, entry(None));
                 // SAFETY: publish vacancy before user Drop can re-enter this allocation.
                 unsafe { slot.write(Value::nil()) };
-                super::cbgr::execute_typed_drop(state, payload, &plan)?;
-                Value::unit()
+                state.set_reg(dst, Value::unit());
+                return super::cbgr::execute_typed_drop_dispatch(state, payload, &plan);
             }
             Op::HeapSlotTake | Op::SharedSlotTake => {
                 state.source_heap_slots.insert(address, entry(None));

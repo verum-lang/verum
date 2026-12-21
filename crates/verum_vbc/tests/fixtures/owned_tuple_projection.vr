@@ -83,3 +83,178 @@ fn probe_borrowed_tuple_storage() -> Int {
     if shared_count(&rows, 0).total != 19 || rows[0].0 != 11 || rows[1].0 != 33 { return 3; }
     shared_count(&rows, 1).total
 }
+
+type affine OwnedCause is { code: Int, retired: Shared<AtomicInt> };
+
+implement Drop for OwnedCause {
+    fn drop(&mut self) {
+        self.retired.get().fetch_add(1, MemoryOrdering.Relaxed);
+    }
+}
+
+type affine InnerGuard is { tag: Int, log: Shared<AtomicInt> };
+
+implement Drop for InnerGuard {
+    fn drop(&mut self) {
+        self.log.get().fetch_add(self.tag, MemoryOrdering.Relaxed);
+    }
+}
+
+type affine RecordThrower is {
+    code: Int,
+    use_local: Bool,
+    retired: Shared<AtomicInt>,
+    log: Shared<AtomicInt>,
+};
+
+implement Drop for RecordThrower {
+    fn drop(&mut self) {
+        let _inner = InnerGuard { tag: 5, log: self.log.clone() };
+        if self.use_local {
+            let cause = OwnedCause { code: self.code, retired: self.retired.clone() };
+            throw cause;
+        } else {
+            throw OwnedCause { code: self.code, retired: self.retired.clone() };
+        }
+    }
+}
+
+type affine PanicDropper is { log: Shared<AtomicInt> };
+
+implement Drop for PanicDropper {
+    fn drop(&mut self) {
+        self.log.get().fetch_add(11, MemoryOrdering.Relaxed);
+        panic("drop panic boom");
+    }
+}
+
+fn probe_thrown_value_across_drop() -> Int {
+    // 1. Plain drop(doomed) throwing an explicit Int value.
+    let plain_totals = Shared.new(AtomicInt.new(0));
+    let plain_cause: Int = try {
+        let doomed = Ticket { amount: 13, totals: plain_totals.clone(), fail: true };
+        drop(doomed);
+        91
+    } recover |cause: Int| { cause };
+    if plain_cause != 37 || plain_totals.get().load(MemoryOrdering.Relaxed) != 13 { return 1; }
+
+    // 2. Tuple unwind sibling drop throwing 37 preserves both cause and full sibling cleanup.
+    let tuple_totals = Shared.new(AtomicInt.new(0));
+    let tuple_cause: Int = try {
+        let selected = issue(&tuple_totals, 13).1;
+        selected.amount
+    } recover |cause: Int| { cause };
+    if tuple_cause != 37 || tuple_totals.get().load(MemoryOrdering.Relaxed) != 73 { return 2; }
+
+    // 3. Earlier explicit throw stays primary over secondary throwing Drop during unwind.
+    let primary_totals = Shared.new(AtomicInt.new(0));
+    let primary_cause: Int = try {
+        let _t = Ticket { amount: 13, totals: primary_totals.clone(), fail: true };
+        throw 11;
+        99
+    } recover |cause: Int| { cause };
+    if primary_cause != 11 || primary_totals.get().load(MemoryOrdering.Relaxed) != 13 { return 3; }
+
+    // 4. Once-owned record thrown inline AND via named local from a Drop with its own
+    //    inner cleanup local (RethrowException inside run_sync_frame), dropped once on recover exit.
+    let cause_retired = Shared.new(AtomicInt.new(0));
+    let inner_log = Shared.new(AtomicInt.new(0));
+    let inline_code: Int = try {
+        let t = RecordThrower { code: 37, use_local: false, retired: cause_retired.clone(), log: inner_log.clone() };
+        drop(t);
+        0
+    } recover |cause: OwnedCause| { cause.code };
+    if inline_code != 37
+        || cause_retired.get().load(MemoryOrdering.Relaxed) != 1
+        || inner_log.get().load(MemoryOrdering.Relaxed) != 5
+    {
+        return 4;
+    }
+
+    let local_code: Int = try {
+        let t = RecordThrower { code: 41, use_local: true, retired: cause_retired.clone(), log: inner_log.clone() };
+        drop(t);
+        0
+    } recover |cause: OwnedCause| { cause.code };
+    if local_code != 41
+        || cause_retired.get().load(MemoryOrdering.Relaxed) != 2
+        || inner_log.get().load(MemoryOrdering.Relaxed) != 10
+    {
+        return 5;
+    }
+
+    // 5. Passing the recovered once-owned record out of try..recover keeps it live until caller drops it.
+    {
+        let escaped: OwnedCause = try {
+            let t = RecordThrower { code: 59, use_local: true, retired: cause_retired.clone(), log: inner_log.clone() };
+            drop(t);
+            OwnedCause { code: 0, retired: cause_retired.clone() }
+        } recover |cause: OwnedCause| { cause };
+        if escaped.code != 59 || cause_retired.get().load(MemoryOrdering.Relaxed) != 2 {
+            return 6;
+        }
+    }
+    if cause_retired.get().load(MemoryOrdering.Relaxed) != 3 { return 7; }
+
+    // 6. Heap<Ticket>.drop preserves explicit thrown value through HeapSlotDrop.
+    let heap_totals = Shared.new(AtomicInt.new(0));
+    let heap_cause: Int = try {
+        let boxed = Heap.new(Ticket { amount: 17, totals: heap_totals.clone(), fail: true });
+        drop(boxed);
+        0
+    } recover |cause: Int| { cause };
+    if heap_cause != 37 || heap_totals.get().load(MemoryOrdering.Relaxed) != 17 { return 8; }
+
+    // 7. Ordinary panic inside Drop still unwinds to recover (distinct from explicit throw).
+    let panic_log = Shared.new(AtomicInt.new(0));
+    let panic_recovered: Int = try {
+        let p = PanicDropper { log: panic_log.clone() };
+        drop(p);
+        0
+    } recover |info: core.intrinsics.control.IntrinsicPanicInfo| {
+        let _ = info;
+        73
+    };
+    if panic_recovered != 73 || panic_log.get().load(MemoryOrdering.Relaxed) != 11 { return 9; }
+
+    // 8. Explicit throw from Drop is NOT swallowed by a panic-packet recover (TakePanic).
+    let packet_totals = Shared.new(AtomicInt.new(0));
+    let packet_bypass: Int = try {
+        try {
+            let doomed = Ticket { amount: 19, totals: packet_totals.clone(), fail: true };
+            drop(doomed);
+            0
+        } recover |info: core.intrinsics.control.IntrinsicPanicInfo| {
+            let _ = info;
+            -1
+        }
+    } recover |cause: Int| { cause };
+    if packet_bypass != 37 || packet_totals.get().load(MemoryOrdering.Relaxed) != 19 { return 10; }
+
+    // 9. Rethrowing a recovered once-owned record preserves ownership and drops it once.
+    let rethrown_code: Int = try {
+        try {
+            let t = RecordThrower { code: 67, use_local: true, retired: cause_retired.clone(), log: inner_log.clone() };
+            drop(t);
+            0
+        } recover |cause: OwnedCause| {
+            throw cause;
+            0
+        }
+    } recover |outer: OwnedCause| { outer.code };
+    if rethrown_code != 67
+        || cause_retired.get().load(MemoryOrdering.Relaxed) != 4
+        || inner_log.get().load(MemoryOrdering.Relaxed) != 20
+    {
+        return 11;
+    }
+
+    73
+}
+
+fn probe_unhandled_drop_throw() -> Int {
+    let totals = Shared.new(AtomicInt.new(0));
+    let doomed = Ticket { amount: 13, totals: totals.clone(), fail: true };
+    drop(doomed);
+    0
+}

@@ -35379,10 +35379,22 @@ impl VbcCodegen {
             .compile_expr(error_expr)?
             .or_internal("throw error has no value")?;
 
-        // Emit throw instruction (similar to panic but with error value)
-        self.ctx.emit(Instruction::Throw { error: error_reg });
-
-        self.ctx.free_temp(error_reg);
+        // Throwing a named owned local transfers ownership into the exception
+        // channel; clear the local slot first so lexical unwind cleanup does not
+        // destroy the thrown payload in flight.
+        if self.consumes_named_place(error_expr, error_reg) {
+            let thrown_reg = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::Mov {
+                dst: thrown_reg,
+                src: error_reg,
+            });
+            self.ctx.emit(Instruction::LoadUnit { dst: error_reg });
+            self.ctx.emit(Instruction::Throw { error: thrown_reg });
+            self.ctx.free_temp(thrown_reg);
+        } else {
+            self.ctx.emit(Instruction::Throw { error: error_reg });
+            self.ctx.free_temp(error_reg);
+        }
 
         // Throw doesn't return a value
         Ok(None)
@@ -35494,13 +35506,26 @@ impl VbcCodegen {
             }
             verum_ast::RecoverBody::Closure { param, body, .. } => {
                 self.ctx.enter_scope();
+                let mut managed_recover_scope = false;
+                let mut recover_unwind = None;
+                let mut recover_demand = demand;
                 let result: CodegenResult<_> = (|| {
                     if let Some(id) = issued {
                         self.bind_produced_pattern(&param.pattern, error, &crate::TypeRef::Concrete(id))?;
+                    } else if let Some(ty) = param.ty.as_ref() {
+                        let declared = self.resolve_query_type(ty)?;
+                        self.bind_produced_pattern(&param.pattern, error, &declared)?;
+                        let owners = self.scope_unwind_owners();
+                        if !owners.is_empty() {
+                            managed_recover_scope = true;
+                            let initialized = owners.iter().map(|(reg, _)| *reg).collect();
+                            recover_unwind = Some(self.begin_initialized_unwind(initialized));
+                        }
                     } else {
                         self.compile_pattern_bind(&param.pattern, error)?;
                     }
                     let demand = self.recovery_result_demand(&param.pattern, body, demand);
+                    recover_demand = demand;
                     let observed = match &param.pattern.kind {
                         verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. }
                             if pending.is_some() => self.ctx.registers.observe_binding_lookups(name.as_str()),
@@ -35536,19 +35561,57 @@ impl VbcCodegen {
                     }
                     Ok(result)
                 })();
-                let (_, defers) = self.ctx.exit_scope(false);
-                let (value, arm_type) = result?;
-                declaration = arm_type;
-                if let Some(value) = value {
-                    self.ctx.emit(Instruction::Mov {
-                        dst: dest,
-                        src: value,
-                    });
-                    self.ctx.free_temp(value);
-                }
-                for instructions in defers {
-                    for instruction in instructions {
-                        self.ctx.emit(instruction);
+                if managed_recover_scope {
+                    match result {
+                        Ok((value, arm_type)) => {
+                            declaration = arm_type;
+                            let transferred = if matches!(recover_demand, ResultDemand::Discarded) {
+                                None
+                            } else {
+                                value.map(|reg| {
+                                    self.ctx.registers.value_uses.fact(reg)
+                                        .and_then(|fact| {
+                                            self.ctx.registers.scope_declarations_after(0)
+                                                .find(|(_, binding)| binding.binding_id == fact.id)
+                                                .map(|(_, binding)| binding.reg)
+                                        })
+                                        .unwrap_or(reg)
+                                })
+                            };
+                            if let Some(value) = value {
+                                self.ctx.emit(Instruction::Mov {
+                                    dst: dest,
+                                    src: value,
+                                });
+                            }
+                            self.finish_value_scope(transferred, recover_unwind, |_, _| {});
+                            if let Some(value) = value {
+                                self.ctx.free_temp(value);
+                            }
+                        }
+                        Err(err) => {
+                            let _ = self.ctx.exit_scope(false);
+                            if recover_unwind.is_some() {
+                                self.ctx.unwind_cleanup_depth -= 1;
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    let (_, defers) = self.ctx.exit_scope(false);
+                    let (value, arm_type) = result?;
+                    declaration = arm_type;
+                    if let Some(value) = value {
+                        self.ctx.emit(Instruction::Mov {
+                            dst: dest,
+                            src: value,
+                        });
+                        self.ctx.free_temp(value);
+                    }
+                    for instructions in defers {
+                        for instruction in instructions {
+                            self.ctx.emit(instruction);
+                        }
                     }
                 }
             }

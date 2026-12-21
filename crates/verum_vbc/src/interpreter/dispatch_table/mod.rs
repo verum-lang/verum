@@ -800,15 +800,42 @@ pub(crate) fn load_constant(
     Ok(literal)
 }
 
+/// Outcome of a synchronous nested invocation when the caller needs to
+/// distinguish an explicit thrown value from a runtime panic.
+pub(super) enum SyncFrameOutcome {
+    Returned(Value),
+    Thrown(Value),
+}
+
+enum DispatchExit {
+    Returned(Value),
+    UnhandledThrow(Value),
+}
+
 /// A synchronous invocation owns only the frames/scopes it creates. Caller
 /// exception handlers stay outside this boundary: a nested Throw/Panic returns
-/// an error to the embedding operation before caller bytecode can handle it.
+/// to the embedding operation before caller bytecode can handle it.
 fn run_sync_frame(
     state: &mut InterpreterState,
     function: FunctionId,
     register_count: u16,
     initialize: impl FnOnce(&mut InterpreterState, u32),
 ) -> InterpreterResult<Value> {
+    match run_sync_frame_outcome(state, function, register_count, false, initialize)? {
+        SyncFrameOutcome::Returned(value) => Ok(value),
+        SyncFrameOutcome::Thrown(value) => {
+            Err(handlers::exceptions::unhandled_throw_error(state, value))
+        }
+    }
+}
+
+fn run_sync_frame_outcome(
+    state: &mut InterpreterState,
+    function: FunctionId,
+    register_count: u16,
+    preserve_throw: bool,
+    initialize: impl FnOnce(&mut InterpreterState, u32),
+) -> InterpreterResult<SyncFrameOutcome> {
     let depth = state.call_stack.depth();
     let reg_top = state.registers.top();
     let caller_base = state.reg_base();
@@ -817,7 +844,7 @@ fn run_sync_frame(
     let handlers = std::mem::take(&mut state.exception_handlers);
     let exception = state.current_exception.take();
     let pending_witness = state.pending_call_witness.take();
-    let result = (|| {
+    let result = (|| -> InterpreterResult<SyncFrameOutcome> {
         let base = state.call_stack.push_frame(function, register_count, return_pc, Reg(0))?;
         state.tasks.observe_task_entry(&state.module, function);
         state.registers.try_push_frame(register_count)
@@ -826,9 +853,12 @@ fn run_sync_frame(
             })?;
         initialize(state, base);
         state.set_pc(0);
-        dispatch_loop_table_with_entry_depth(state, depth)
+        match dispatch_loop_outcome(state, depth, preserve_throw)? {
+            DispatchExit::Returned(value) => Ok(SyncFrameOutcome::Returned(value)),
+            DispatchExit::UnhandledThrow(value) => Ok(SyncFrameOutcome::Thrown(value)),
+        }
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(SyncFrameOutcome::Returned(_))) {
         while state.call_stack.depth() > depth {
             let departing_depth = state.call_stack.depth();
             // Depth was checked; popping also removes this frame's witnesses.
@@ -940,6 +970,30 @@ pub(crate) fn call_function_sync_with_witnesses(
     witnesses: Option<Box<[crate::types::TypeRef]>>,
 ) -> InterpreterResult<Value> {
     enter_function_sync(state, func_id, args, witnesses, false)
+}
+
+/// Nested execution for synchronous typed destructors that preserves any
+/// explicit thrown `Value` separately from runtime panics.
+pub(super) fn call_function_sync_preserving_throw(
+    state: &mut InterpreterState,
+    func_id: FunctionId,
+    args: &[Value],
+    witnesses: Option<Box<[crate::types::TypeRef]>>,
+) -> InterpreterResult<SyncFrameOutcome> {
+    let func = state
+        .module
+        .get_function(func_id)
+        .ok_or(InterpreterError::FunctionNotFound(func_id))?;
+
+    let reg_count = func.register_count;
+    run_sync_frame_outcome(state, func_id, reg_count, true, |state, base| {
+        for (i, value) in args.iter().enumerate() {
+            state.registers.set(base, Reg(i as u16), *value);
+        }
+        if let Some(witnesses) = witnesses {
+            state.call_stack.set_generic_witnesses(witnesses);
+        }
+    })
 }
 
 fn enter_function_sync(
@@ -1225,19 +1279,32 @@ pub fn dispatch_loop_table_with_entry_depth(
     state: &mut InterpreterState,
     entry_depth: usize,
 ) -> InterpreterResult<Value> {
+    match dispatch_loop_outcome(state, entry_depth, false)? {
+        DispatchExit::Returned(value) => Ok(value),
+        DispatchExit::UnhandledThrow(value) => {
+            Err(handlers::exceptions::unhandled_throw_error(state, value))
+        }
+    }
+}
+
+fn dispatch_loop_outcome(
+    state: &mut InterpreterState,
+    entry_depth: usize,
+    preserve_throw: bool,
+) -> InterpreterResult<DispatchExit> {
     let saved = state.dispatch_deadline;
     if saved.is_none() && state.config.timeout_ms > 0 {
         state.dispatch_deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(state.config.timeout_ms));
     }
     let may_suspend = state.task_may_suspend;
     if entry_depth > 0 { state.task_may_suspend = false; }
-    let result = dispatch_until_return(state, entry_depth);
+    let result = dispatch_until_return_inner(state, entry_depth, preserve_throw);
     state.task_may_suspend = may_suspend;
     state.dispatch_deadline = saved;
     // A fault can leave a handler's frame without executing a Return.
     // Release its unread packet before the host or synchronous caller restores
     // its own exception. A suspended frame still owns its pending message.
-    if result.is_err()
+    if !matches!(result, Ok(DispatchExit::Returned(_)))
         && let Some(super::state::PendingException::RuntimePanic(owner)) = &state.current_exception
         && owner.handler_depth > entry_depth
     {
@@ -1398,10 +1465,11 @@ fn handle_dispatch_error(
     })
 }
 
-fn dispatch_until_return(
+fn dispatch_until_return_inner(
     state: &mut InterpreterState,
     entry_depth: usize,
-) -> InterpreterResult<Value> {
+    preserve_throw: bool,
+) -> InterpreterResult<DispatchExit> {
     // Capture wall-clock start when `timeout_ms` is configured.
     // Sampled every 256 instructions to bound the cost of
     // `Instant::now()` (~50ns) — matches the existing
@@ -1472,7 +1540,7 @@ fn dispatch_until_return(
             // identity, and PC fetch.
             let (func_id, pc, checked) = match state.call_stack.current() {
                 Some(frame) => (frame.function, frame.pc as usize, frame.parameter_convention_checked),
-                None => return Ok(Value::unit()),
+                None => return Ok(DispatchExit::Returned(Value::unit())),
             };
             // Every selected frame, including dynamic methods and synchronous
             // runtime callbacks, is checked before its first instruction executes.
@@ -1484,14 +1552,14 @@ fn dispatch_until_return(
             // Refresh cached function bytecode slice only when the active function changes.
             if cached_func_id != Some(func_id) {
                 let Some(func) = pinned_module.get_function(func_id) else {
-                    return Ok(Value::unit());
+                    return Ok(DispatchExit::Returned(Value::unit()));
                 };
                 let start = func.bytecode_offset as usize;
                 let Some(end) = start.checked_add(func.bytecode_length as usize) else {
-                    return Ok(Value::unit());
+                    return Ok(DispatchExit::Returned(Value::unit()));
                 };
                 let Some(slice) = module_bytecode.get(start..end) else {
-                    return Ok(Value::unit());
+                    return Ok(DispatchExit::Returned(Value::unit()));
                 };
                 cached_func_id = Some(func_id);
                 cached_bc = slice;
@@ -1501,21 +1569,27 @@ fn dispatch_until_return(
             // End of function check - handle implicit return unit
             if pc >= cached_bc.len() {
                 match do_return(state, Value::unit())? {
-                    DispatchResult::FinalReturn(value) => return Ok(value),
+                    DispatchResult::FinalReturn(value) => return Ok(DispatchExit::Returned(value)),
                     DispatchResult::Continue => {
                         if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
-                            return Ok(Value::unit());
+                            return Ok(DispatchExit::Returned(Value::unit()));
                         }
                         continue;
                     }
                     DispatchResult::Return(value) => {
                         if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
-                            return Ok(value);
+                            return Ok(DispatchExit::Returned(value));
                         }
                         continue;
                     }
-                    DispatchResult::Yield(value) => return Ok(value),
+                    DispatchResult::Yield(value) => return Ok(DispatchExit::Returned(value)),
                     DispatchResult::Rethrow => {
+                        if preserve_throw {
+                            return match handlers::exceptions::take_unhandled_throw_or_error(state)? {
+                                Ok(value) => Ok(DispatchExit::UnhandledThrow(value)),
+                                Err(error) => Err(error),
+                            };
+                        }
                         return Err(handlers::exceptions::take_unhandled_error(state)?);
                     }
                 }
@@ -1565,28 +1639,34 @@ fn dispatch_until_return(
             match result {
                 DispatchResult::Continue => {
                     if state.task_may_suspend && state.turn_yielded {
-                        return Ok(Value::unit());
+                        return Ok(DispatchExit::Returned(Value::unit()));
                     }
                     if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
                         let ret_val = state.get_reg(Reg(0));
-                        return Ok(ret_val);
+                        return Ok(DispatchExit::Returned(ret_val));
                     }
                     continue;
                 }
                 DispatchResult::Return(value) => {
                     if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
-                        return Ok(value);
+                        return Ok(DispatchExit::Returned(value));
                     }
                     continue;
                 }
                 DispatchResult::FinalReturn(value) => {
-                    return Ok(value);
+                    return Ok(DispatchExit::Returned(value));
                 }
                 DispatchResult::Rethrow => {
+                    if preserve_throw {
+                        return match handlers::exceptions::take_unhandled_throw_or_error(state)? {
+                            Ok(value) => Ok(DispatchExit::UnhandledThrow(value)),
+                            Err(error) => Err(error),
+                        };
+                    }
                     return Err(handlers::exceptions::take_unhandled_error(state)?);
                 }
                 DispatchResult::Yield(value) => {
-                    return Ok(value);
+                    return Ok(DispatchExit::Returned(value));
                 }
             }
         }
