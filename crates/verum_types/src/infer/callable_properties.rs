@@ -86,7 +86,9 @@ pub(super) fn intrinsic_unit_result(declaration: &FunctionDecl) -> Option<Type> 
     // A zero result-register count alone also describes diverging operations.
     (matches!(operation.strategy,
         CodegenStrategy::OpcodeWithSize(verum_vbc::instruction::Opcode::AtomicStore, 1 | 2 | 4 | 8)
-        | CodegenStrategy::InlineSequence(InlineSequenceId::CbgrDeallocUser))
+        | CodegenStrategy::InlineSequence(
+            InlineSequenceId::CbgrDeallocUser | InlineSequenceId::CbgrInvalidateUser
+        ))
         && usize::from(operation.param_count) == declaration.params.len()
         && !has_implicit_call_computation(declaration))
         .then_some(Type::Unit)

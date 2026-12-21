@@ -189,14 +189,12 @@ fn scan_hazards() -> (List<Int>, Int) {
 
 // Only the owner of a detached chain writes its links. Publishing a node
 // transfers it to the process-wide retirement list.
-fn noop_retired_drop(_raw: &unsafe Byte) {}
-
 @repr(C)
 type RetiredNode is {
     next: UInt64,
     address: UInt64,
     has_drop: UInt64,
-    drop_fn: fn(&unsafe Byte),
+    drop_fn: async fn(&unsafe mut Byte),
 };
 
 fn enqueue(node: *mut RetiredNode) {
@@ -223,7 +221,7 @@ public unsafe fn retire_hazard(ptr: &unsafe Byte, size: Int) {
         (*node).next = 0;
         (*node).address = ptr as UInt64;
         (*node).has_drop = 0;
-        (*node).drop_fn = noop_retired_drop;
+        *((address + 24) as *mut UInt64) = 0;
     }
     let previous = unsafe { atomic_fetch_add_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_SEQ_CST) };
     enqueue(node);
@@ -247,13 +245,15 @@ public unsafe fn retire_cbgr_raw(ptr: &unsafe Byte) {
         return;
     }
     let address = cbgr_allocate(RetiredNode.size, WORD_BYTES);
-    if address == 0 { panic("Cannot allocate a hazard retirement record"); }
+    // Keep the allocation revoked and leaked on OOM rather than unwinding
+    // out of Drop / teardown or freeing a hazard-protected block.
+    if address == 0 { return; }
     let node = address as *mut RetiredNode;
     unsafe {
         (*node).next = 0;
         (*node).address = target as UInt64;
         (*node).has_drop = 0;
-        (*node).drop_fn = noop_retired_drop;
+        *((address + 24) as *mut UInt64) = 0;
     }
     let _ = unsafe { atomic_fetch_add_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_SEQ_CST) };
     enqueue(node);
@@ -262,7 +262,7 @@ public unsafe fn retire_cbgr_raw(ptr: &unsafe Byte) {
 /// Hazard-aware retirement for `Heap<T>.drop`: revokes generation (`SeqCst`)
 /// first, then defers both payload destruction (`drop_fn`) and physical
 /// deallocation while any live `HazardGuard` protects `ptr`.
-public unsafe fn retire_cbgr_with_drop(ptr: &unsafe Byte, drop_fn: fn(&unsafe Byte)) {
+public unsafe fn retire_cbgr_with_drop(ptr: &unsafe mut Byte, drop_fn: async fn(&unsafe mut Byte)) {
     let target = ptr as Int;
     if target == 0 { return; }
     cbgr_invalidate(target);
@@ -272,7 +272,7 @@ public unsafe fn retire_cbgr_with_drop(ptr: &unsafe Byte, drop_fn: fn(&unsafe By
         return;
     }
     let address = cbgr_allocate(RetiredNode.size, WORD_BYTES);
-    if address == 0 { panic("Cannot allocate a hazard retirement record"); }
+    if address == 0 { return; }
     let node = address as *mut RetiredNode;
     unsafe {
         (*node).next = 0;
@@ -298,7 +298,7 @@ public fn force_reclaim_all() {
             let has_drop = unsafe { (*node).has_drop };
             if has_drop != 0 {
                 let drop_fn = unsafe { (*node).drop_fn };
-                drop_fn(address as &unsafe Byte);
+                drop_fn(address as *mut Byte as &unsafe mut Byte);
             }
             unsafe {
                 cbgr_deallocate(address);

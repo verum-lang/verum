@@ -543,6 +543,13 @@ fn a_mounted_zero_result_intrinsic_keeps_unit_at_a_discarded_call() {
         fn install() { accept(free); }";
     let found = errors_with_provider(free, Some(release));
     assert!(found.is_empty(), "{found:?}");
+    let revoke = r#"@intrinsic("cbgr_invalidate") public unsafe fn revoke(address:Int);"#;
+    let invalidate = "mount platform.revoke;
+        fn accept(callback:fn(Int)->Int) {}
+        fn expire(address:Int)->Int { unsafe { revoke(address); } address }
+        fn install() { accept(expire); }";
+    let found = errors_with_provider(invalidate, Some(revoke));
+    assert!(found.is_empty(), "{found:?}");
 
     let wrong = "mount platform.publish;
         fn word(address:*mut UInt32)->UInt32 { publish(address,2,0) }";

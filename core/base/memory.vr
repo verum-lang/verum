@@ -484,11 +484,12 @@ implement<T> Drop for Heap<T> {
                 // Hazard-coordinated retirement (T4534): revoke generation first,
                 // and defer both payload destruction and physical release while any
                 // live ThinRefGuard / HazardGuard protects `self.ptr`.
-                retire_cbgr_with_drop(self.ptr as &unsafe Byte, |raw: &unsafe Byte| {
+                let drop_fn: async fn(&unsafe mut Byte) = |raw: &unsafe mut Byte| {
                     unsafe {
                         @intrinsic("heap_slot_drop", raw as &unsafe mut T);
                     }
-                });
+                };
+                retire_cbgr_with_drop(self.ptr as &unsafe mut Byte, drop_fn);
             }
         }
     }

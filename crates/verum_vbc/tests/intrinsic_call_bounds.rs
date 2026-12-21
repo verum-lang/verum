@@ -186,7 +186,8 @@ fn scalar_memory_access_is_synchronous_only_for_its_issued_operation() {
 fn moving_heap_storage_does_not_invoke_the_stored_value() {
     for name in [
         "heap_slot_init", "heap_slot_take", "heap_slot_ref", "heap_slot_mut",
-        "forget", "cbgr_deallocate",
+        "forget", "cbgr_allocate", "cbgr_deallocate", "cbgr_invalidate",
+        "alloc", "alloc_zeroed", "dealloc",
     ] {
         let mut intrinsic = lookup_intrinsic(name).expect(name).intrinsic.clone();
         intrinsic.name = "renamed_operation";

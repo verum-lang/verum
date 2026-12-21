@@ -1983,7 +1983,9 @@ impl Intrinsic {
                 | InlineSequenceId::PtrReadRaw | InlineSequenceId::PtrReadVolatile
                 | InlineSequenceId::PtrWriteRaw | InlineSequenceId::PtrWriteVolatile
                 | InlineSequenceId::VolatileCopy | InlineSequenceId::VolatileSet
-                | InlineSequenceId::CbgrDeallocUser
+                | InlineSequenceId::CbgrAllocateUser | InlineSequenceId::CbgrDeallocUser
+                | InlineSequenceId::CbgrInvalidateUser
+                | InlineSequenceId::Alloc | InlineSequenceId::AllocZeroed | InlineSequenceId::Dealloc
                 // The old and incoming owners exchange places without invoking
                 // either owner's Clone or Drop implementation.
                 | InlineSequenceId::Replace,
