@@ -795,6 +795,12 @@ pub(super) struct CallObligation {
     retire_result: bool,
 }
 
+impl CallObligation {
+    pub(in crate::infer) fn drop_target(&self) -> (&verum_ast::FunctionDecl, Option<&Type>) {
+        (&*self.target.1, self.instance.receiver.as_ref())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ArgumentSite {
     span: Span,

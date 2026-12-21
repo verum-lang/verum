@@ -255,7 +255,125 @@ impl TypeChecker {
         let inline = if !complete {
             self.call_input_place(destination).map(|(place, _)| place)
         } else { None };
-        self.retain_addressed_store(targets, inline.as_ref(), incoming, complete, destination.span)
+        self.retain_addressed_store(targets, inline.as_ref(), incoming, complete, destination.span)?;
+        self.retain_projected_cleanup_writes(destination, incoming, complete)
+    }
+
+    /// Account for post-construction field mutation on a local whose selected
+    /// destructor may write stored loans through a carried writable borrow
+    /// (e.g. `guard.input = &local` or `guard.target = &mut outer_cell`, T4327).
+    fn retain_projected_cleanup_writes(
+        &mut self,
+        destination: &Expr,
+        incoming: &[RecordReceiver],
+        complete: bool,
+    ) -> crate::Result<()> {
+        let (root_expr, fields) = field_root(destination);
+        let Some(root_name) = lexical_place_root(root_expr) else {
+            return Ok(());
+        };
+        let Some(InlineField::Named(written_ident)) = fields.last() else {
+            return Ok(());
+        };
+        let written_field = &written_ident.name;
+        let Some(root_ty) = self.ctx.env.lookup(root_name).map(|s| s.ty.clone()) else {
+            return Ok(());
+        };
+        let root_ty = self.unifier.apply(&root_ty);
+        if !self.drop_may_write_loans(&root_ty, destination.span) {
+            return Ok(());
+        }
+        let Some(root_place) = self.ctx.env.record_source(root_name, false) else {
+            return Ok(());
+        };
+        let Ok(declarations) = self.extract_record_fields(&root_ty) else {
+            return Ok(());
+        };
+        let assigned_is_writable_target = declarations
+            .get(written_field)
+            .is_some_and(|declared| self.may_store_writable_reference(declared));
+
+        if assigned_is_writable_target {
+            // `guard.target = &mut outer_cell`: retain guard's already-stored
+            // loans into the newly assigned writable target.
+            let mut existing = List::new();
+            for (fname, fty) in &declarations {
+                if fname == written_field || !self.carries_stored_loan(fty) {
+                    continue;
+                }
+                let slot = RecordReceiver {
+                    binding: root_place.binding,
+                    fields: List::from_single(fname.clone()),
+                };
+                if let Some(origins) = self.ctx.env.inline_field_value_origins(&slot, false) {
+                    for origin in origins {
+                        if !existing.contains(&origin) {
+                            existing.push(origin);
+                        }
+                    }
+                }
+            }
+            if !existing.is_empty() && !incoming.is_empty() {
+                let targets: List<RecordReceiver> = incoming
+                    .iter()
+                    .filter(|origin| {
+                        self.ctx
+                            .env
+                            .storage_binding_type(origin.binding)
+                            .is_none_or(|t| self.carries_stored_loan(&t))
+                    })
+                    .cloned()
+                    .collect();
+                if !targets.is_empty() {
+                    self.retain_addressed_store(
+                        Some(targets),
+                        None,
+                        &existing,
+                        complete,
+                        destination.span,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+
+        // `guard.input = &local`: retain the newly stored loan into every
+        // writable target already carried by `guard`.
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        let mut writable_targets = List::new();
+        for (fname, fty) in &declarations {
+            if fname == written_field || !self.may_store_writable_reference(fty) {
+                continue;
+            }
+            let slot = RecordReceiver {
+                binding: root_place.binding,
+                fields: List::from_single(fname.clone()),
+            };
+            if let Some(origins) = self.ctx.env.inline_field_value_origins(&slot, true) {
+                for origin in origins {
+                    let can_store_loan = self
+                        .ctx
+                        .env
+                        .storage_binding_type(origin.binding)
+                        .is_none_or(|t| self.carries_stored_loan(&t));
+                    if can_store_loan && !writable_targets.contains(&origin) {
+                        writable_targets.push(origin);
+                    }
+                }
+            }
+        }
+        if !writable_targets.is_empty() {
+            self.retain_addressed_store(
+                Some(writable_targets),
+                None,
+                incoming,
+                complete,
+                destination.span,
+            )?;
+        }
+        Ok(())
     }
 
     fn retain_addressed_store(
@@ -1607,10 +1725,12 @@ impl TypeChecker {
                     complete &= self.operand_has_complete_payload(value);
                     self.collect_evaluated_operand_origins(value, &mut origins);
                 }
+                opaque_cleanup = self.drop_may_write_loans(ty, value.span);
             }
-            ExprKind::Array(verum_ast::ArrayExpr::Repeat { value, .. }) => {
-                complete = self.operand_has_complete_payload(value);
-                self.collect_evaluated_operand_origins(value, &mut origins);
+            ExprKind::Array(verum_ast::ArrayExpr::Repeat { value: elem, .. }) => {
+                complete = self.operand_has_complete_payload(elem);
+                self.collect_evaluated_operand_origins(elem, &mut origins);
+                opaque_cleanup = self.drop_may_write_loans(ty, value.span);
             }
             ExprKind::Record { fields, base, .. } => {
                 complete = true;
@@ -1620,10 +1740,21 @@ impl TypeChecker {
                 // A selected destructor may copy a sibling loan into a
                 // writable referent even without an explicit call. Resolve
                 // destinations by field declaration, never by origin order.
-                let cleanup = self.may_store_writable_reference(ty)
-                    && !self.write_value_has_no_selected_drop(ty, value.span);
-                let declarations = cleanup.then(|| self.extract_record_fields(ty)).transpose()?;
-                opaque_cleanup = cleanup && base.is_some();
+                // Observing-only / non-loan-writing Drop impls are preserved
+                // (T4327).
+                let cleanup = self.drop_may_write_loans(ty, value.span);
+                let declarations = if cleanup {
+                    match self.extract_record_fields(ty) {
+                        Ok(map) if !map.is_empty() => Some(map),
+                        _ => {
+                            opaque_cleanup = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                opaque_cleanup |= cleanup && base.is_some();
                 for field in fields {
                     let retained = if let Some(value) = &field.value {
                         complete &= self.operand_has_complete_payload(value);
@@ -4608,6 +4739,158 @@ impl TypeChecker {
             origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)));
         self.retain_input_writes(std::slice::from_ref(input), Some(std::slice::from_ref(element)),
             None, None, None, bounds.as_deref().map(IndirectWriteBounds::Shared), &Default::default())
+    }
+
+    /// Account for writes that a returned value's selected destructor may
+    /// perform through any carried writable borrow when that returned value
+    /// retires in the caller's scope (T4327).
+    pub(super) fn retain_returned_cleanup_writes(
+        &mut self,
+        result_ty: &Type,
+        args: &[Expr],
+        params: Option<&[Type]>,
+        borrowed_receiver: Option<(&Expr, bool, Option<&Type>)>,
+        consumed_receiver: Option<(&Expr, Option<&Type>)>,
+        precise_inputs_complete: bool,
+        span: verum_ast::Span,
+    ) -> crate::Result<()> {
+        if !self.drop_may_write_loans(result_ty, span) {
+            return Ok(());
+        }
+        if precise_inputs_complete {
+            let mut targets = List::new();
+            let mut incoming = List::new();
+            let mut all_known = true;
+            let mut inspect_operand = |checker: &mut Self,
+                                       expr: &Expr,
+                                       mode: Option<bool>,
+                                       declared: Option<&Type>|
+             -> crate::Result<()> {
+                let observed = checker
+                    .observed_operand_type(expr)
+                    .or_else(|| checker.type_registry.lookup_expr(expr.span).cloned());
+                let Some(actual) = observed.as_ref().or(declared) else {
+                    all_known = false;
+                    return Ok(());
+                };
+                let selected = declared.unwrap_or(actual);
+                let head = checker.place_reference_head(selected, expr.span)?;
+                let (effective_mode, payload) = match &head {
+                    Type::Reference { mutable, inner }
+                    | Type::CheckedReference { mutable, inner }
+                    | Type::UnsafeReference { mutable, inner } => {
+                        (mode.or(Some(*mutable)), inner.as_ref())
+                    }
+                    _ => (mode, &head),
+                };
+                if effective_mode.is_none() && !checker.carries_stored_loan(&head) {
+                    return Ok(());
+                }
+                let mut origins = List::new();
+                if effective_mode.is_some() && checker.reference_mode(actual, expr.span)?.is_none()
+                {
+                    if let Some((source, _)) =
+                        checker.record_place_for_auto_borrow(expr, AutoBorrowRoot::IncludeExclusive)
+                    {
+                        origins.push(source);
+                    } else if let Some(storage) = checker.interior_storage_of_place(expr) {
+                        origins.push(storage);
+                    } else {
+                        all_known = false;
+                        return Ok(());
+                    }
+                } else {
+                    if !checker.operand_has_complete_payload(expr) {
+                        all_known = false;
+                    }
+                    checker.collect_evaluated_operand_origins(expr, &mut origins);
+                }
+                let is_writable_dest = (effective_mode == Some(true)
+                    && checker.carries_stored_loan(payload))
+                    || (effective_mode.is_none() && checker.may_store_writable_reference(&head));
+                if is_writable_dest {
+                    if origins.is_empty() {
+                        all_known = false;
+                    }
+                    for origin in &origins {
+                        if effective_mode == Some(true)
+                            || checker
+                                .ctx
+                                .env
+                                .storage_binding_type(origin.binding)
+                                .is_none_or(|t| checker.carries_stored_loan(&t))
+                        {
+                            if !targets.contains(origin) {
+                                targets.push(origin.clone());
+                            }
+                        }
+                    }
+                }
+                for origin in origins {
+                    if !incoming.contains(&origin) {
+                        incoming.push(origin);
+                    }
+                }
+                Ok(())
+            };
+            if let Some((recv_expr, mutable, recv_ty)) = borrowed_receiver {
+                inspect_operand(self, recv_expr, Some(mutable), recv_ty)?;
+            } else if let Some((recv_expr, recv_ty)) = consumed_receiver {
+                inspect_operand(self, recv_expr, None, recv_ty)?;
+            }
+            for (idx, arg) in args.iter().enumerate() {
+                let param = params.and_then(|ps| ps.get(idx));
+                inspect_operand(self, arg, None, param)?;
+            }
+            if all_known && !targets.is_empty() {
+                for target in &targets {
+                    let loans: List<RecordReceiver> = incoming
+                        .iter()
+                        .filter(|origin| *origin != target)
+                        .cloned()
+                        .collect();
+                    self.retain_addressed_store(
+                        Some(List::from_single(target.clone())),
+                        None,
+                        &loans,
+                        true,
+                        span,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+        if let Some((recv_expr, recv_ty)) = consumed_receiver {
+            let mut all_args = Vec::with_capacity(args.len() + 1);
+            all_args.push(recv_expr.clone());
+            all_args.extend(args.iter().cloned());
+            let all_params = params.and_then(|ps| {
+                let mut combined = Vec::with_capacity(ps.len() + 1);
+                combined.push(recv_ty?.clone());
+                combined.extend(ps.iter().cloned());
+                Some(combined)
+            });
+            return self.retain_input_writes(
+                &all_args,
+                all_params.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                &Default::default(),
+            );
+        }
+        let receiver_writes =
+            borrowed_receiver.map(|(expr, mutable, ty)| (expr, mutable, ty, None, false));
+        self.retain_input_writes(
+            args,
+            params,
+            None,
+            receiver_writes,
+            None,
+            None,
+            &Default::default(),
+        )
     }
 
     fn retain_input_writes(

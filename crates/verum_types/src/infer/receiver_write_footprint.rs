@@ -15,6 +15,18 @@ use verum_ast::expr::{ArrayExpr, ConditionKind, UnOp};
 use verum_ast::pattern::VariantPatternData;
 use verum_ast::{Block, FunctionBody, PathSegment, StmtKind, TypeDeclBody, TypeKind};
 
+/// Write-footprint classification of a value's selected destructors (T4327).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::infer) enum DropWriteFootprint {
+    /// Proved that retiring this value and all owned components cannot write
+    /// any stored loan through any carried writable borrow.
+    NoLoanWrites,
+    /// Retiring this value may execute a destructor that stores a loan through
+    /// a carried writable borrow (or cleanup/Drop bodies could not be proved
+    /// loan-write-free).
+    MayWriteLoans,
+}
+
 fn is_receiver(value: &Expr) -> bool {
     matches!(&value.kind, ExprKind::Path(path) if matches!(path.segments.as_slice(), [PathSegment::SelfValue]))
 }
@@ -950,6 +962,240 @@ impl TypeChecker {
             }
         }
         Some((owner, selected, operation))
+    }
+
+    /// Classify whether dropping a value of `ty` (or any owned component) can
+    /// write a stored loan through a carried writable borrow. Bounded iterative
+    /// traversal; fails closed on opaque, generic, unsafe, or call-bearing Drop
+    /// bodies (T4327).
+    pub(in crate::infer) fn drop_may_write_loans(&mut self, ty: &Type, span: Span) -> bool {
+        self.drop_write_footprint(ty, span) == DropWriteFootprint::MayWriteLoans
+    }
+
+    pub(in crate::infer) fn drop_write_footprint(
+        &mut self,
+        ty: &Type,
+        span: Span,
+    ) -> DropWriteFootprint {
+        let ty = self.unifier.apply(ty);
+        if !self.may_store_writable_reference(&ty) {
+            return DropWriteFootprint::NoLoanWrites;
+        }
+        if self.return_value_has_trivial_cleanup(&ty) || self.has_builtin_cleanup(&ty) {
+            return DropWriteFootprint::NoLoanWrites;
+        }
+        let mut drop_calls = List::new();
+        if !self.storage_cleanup(&ty, span, Some(&mut drop_calls)) {
+            return DropWriteFootprint::MayWriteLoans;
+        }
+        if drop_calls.is_empty() {
+            return DropWriteFootprint::NoLoanWrites;
+        }
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        for obligation in &drop_calls {
+            let (declaration, receiver_ty) = obligation.drop_target();
+            let Some(receiver_ty) = receiver_ty else {
+                return DropWriteFootprint::MayWriteLoans;
+            };
+            let receiver_inner = self.unwrap_reference_type(receiver_ty).clone();
+            if !self.drop_body_is_loan_write_free(&receiver_inner, declaration, &mut remaining) {
+                return DropWriteFootprint::MayWriteLoans;
+            }
+        }
+        DropWriteFootprint::NoLoanWrites
+    }
+
+    /// Resolve a field/deref/tuple-index projection chain rooted in `self`
+    /// iteratively without relying on prior expression type-checking of the
+    /// Drop body (works regardless of declaration order).
+    fn resolve_self_place_type(&self, root_ty: &Type, expr: &Expr) -> Option<Type> {
+        enum Step<'a> {
+            Field(&'a Text),
+            TupleIndex(usize),
+            Deref,
+        }
+        let mut steps: Vec<Step<'_>> = Vec::new();
+        let mut current = expr;
+        let mut budget = 64usize;
+        loop {
+            budget = budget.checked_sub(1)?;
+            match &current.kind {
+                ExprKind::Paren(inner) => current = inner,
+                ExprKind::Field { expr: base, field } => {
+                    steps.push(Step::Field(&field.name));
+                    current = base;
+                }
+                ExprKind::TupleIndex { expr: base, index } => {
+                    steps.push(Step::TupleIndex(*index as usize));
+                    current = base;
+                }
+                ExprKind::Unary {
+                    op: UnOp::Deref,
+                    expr: base,
+                } => {
+                    steps.push(Step::Deref);
+                    current = base;
+                }
+                ExprKind::Path(path)
+                    if matches!(path.segments.as_slice(), [PathSegment::SelfValue]) =>
+                {
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let mut ty = self.unifier.apply(root_ty);
+        for step in steps.into_iter().rev() {
+            match step {
+                Step::Deref => match ty {
+                    Type::Reference { inner, .. } | Type::CheckedReference { inner, .. } => {
+                        ty = self.unifier.apply(&inner);
+                    }
+                    _ => return None,
+                },
+                Step::Field(name) => {
+                    let base = match ty {
+                        Type::Reference { inner, .. } | Type::CheckedReference { inner, .. } => {
+                            self.unifier.apply(&inner)
+                        }
+                        other => other,
+                    };
+                    let field_ty = self.lookup_field_type(&base, name)?;
+                    ty = self.unifier.apply(&field_ty);
+                }
+                Step::TupleIndex(idx) => {
+                    let base = match ty {
+                        Type::Reference { inner, .. } | Type::CheckedReference { inner, .. } => {
+                            self.unifier.apply(&inner)
+                        }
+                        other => other,
+                    };
+                    match base {
+                        Type::Tuple(elems) => {
+                            ty = self.unifier.apply(elems.get(idx)?);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        if ty.contains_type(|t| matches!(t, Type::Var(_) | Type::Unknown | Type::Placeholder { .. }))
+        {
+            return None;
+        }
+        Some(ty)
+    }
+
+    /// Bounded iterative proof that a selected `Drop.drop(&mut self)` body
+    /// performs no writes of stored loans through any borrowed target.
+    fn drop_body_is_loan_write_free(
+        &self,
+        receiver_ty: &Type,
+        declaration: &FunctionDecl,
+        remaining: &mut usize,
+    ) -> bool {
+        use BodyNode::{Block as Body, Expression as Value, Pattern as Binding};
+        if declaration.is_unsafe {
+            return false;
+        }
+        let Some(body) = declaration.body.as_ref() else {
+            return false;
+        };
+        let mut pending = List::from_single(match body {
+            FunctionBody::Block(block) => Body(block),
+            FunctionBody::Expr(expr) => Value(expr),
+        });
+        while let Some(node) = pending.pop() {
+            let Some(next) = remaining.checked_sub(1) else {
+                return false;
+            };
+            *remaining = next;
+            match node {
+                Body(block) => {
+                    if block.stmts.len() > *remaining {
+                        return false;
+                    }
+                    for stmt in &block.stmts {
+                        if !stmt.attributes.is_empty() {
+                            return false;
+                        }
+                        match &stmt.kind {
+                            StmtKind::Empty => (),
+                            StmtKind::Expr { expr, .. } => pending.push(Value(expr)),
+                            StmtKind::Let {
+                                pattern,
+                                value: Some(val),
+                                ..
+                            } => {
+                                let wildcard = matches!(pattern.kind, PatternKind::Wildcard);
+                                if !wildcard {
+                                    let non_writable = self
+                                        .resolve_self_place_type(receiver_ty, val)
+                                        .map(|t| !self.may_store_writable_reference(&t))
+                                        .or_else(|| {
+                                            self.type_registry
+                                                .lookup_expr(val.span)
+                                                .map(|t| !self.may_store_writable_reference(t))
+                                        })
+                                        .unwrap_or_else(|| !rooted_in_receiver(val));
+                                    if !non_writable {
+                                        return false;
+                                    }
+                                }
+                                pending.extend([Binding(pattern), Value(val)]);
+                            }
+                            _ => return false,
+                        }
+                    }
+                    pending.extend(block.expr.as_deref().map(Value));
+                }
+                Binding(pattern) => {
+                    if queue_body_pattern(pattern, None, &mut pending, *remaining).is_none() {
+                        return false;
+                    }
+                }
+                Value(value) => match queue_body_structure(value, &mut pending, *remaining) {
+                    None => return false,
+                    Some(true) => (),
+                    Some(false) => match &value.kind {
+                        ExprKind::Literal(_) | ExprKind::Path(_) | ExprKind::Continue { .. } => (),
+                        ExprKind::Paren(inner)
+                        | ExprKind::Field { expr: inner, .. }
+                        | ExprKind::TupleIndex { expr: inner, .. }
+                        | ExprKind::Cast { expr: inner, .. } => pending.push(Value(inner)),
+                        ExprKind::Break { value, .. } | ExprKind::Return(value) => {
+                            pending.extend(value.as_deref().map(Value));
+                        }
+                        ExprKind::Unary { op, expr } => {
+                            if !matches!(
+                                op,
+                                UnOp::Deref | UnOp::Neg | UnOp::Not | UnOp::BitNot | UnOp::Ref
+                            ) {
+                                return false;
+                            }
+                            pending.push(Value(expr));
+                        }
+                        ExprKind::Binary { op, left, right } => {
+                            if op.is_assignment() {
+                                let Some(lhs_ty) = self.resolve_self_place_type(receiver_ty, left)
+                                else {
+                                    return false;
+                                };
+                                if self.carries_stored_loan(&lhs_ty) {
+                                    return false;
+                                }
+                            }
+                            pending.extend([Value(left), Value(right)]);
+                        }
+                        _ => return false,
+                    },
+                },
+            }
+            if pending.len() > *remaining {
+                return false;
+            }
+        }
+        true
     }
 
     /// Keep managed values whose cleanup is known, including unused owned

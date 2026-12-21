@@ -8326,6 +8326,15 @@ impl TypeChecker {
             let environment = (!builtin_assertion).then_some(func.as_ref());
             self.retain_possible_call_writes(expr.span, args, Some(&params), environment, None, &scoped)?;
         }
+        self.retain_returned_cleanup_writes(
+            &resolved_return,
+            args,
+            Some(&params),
+            None,
+            None,
+            preserves_input_payloads,
+            expr.span,
+        )?;
         Ok(InferResult::new(resolved_return))
     }
 

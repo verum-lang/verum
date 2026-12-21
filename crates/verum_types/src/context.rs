@@ -2240,6 +2240,20 @@ impl TypeEnv {
         None
     }
 
+    pub(crate) fn storage_binding_type(&self, id: u64) -> Option<Type> {
+        let mut scope = Some(self);
+        while let Some(env) = scope {
+            if let Some((name, _)) = env.record_places.iter().find(|(_, place)| place.id == Some(id))
+            {
+                if let Some(scheme) = env.bindings.get(name) {
+                    return Some(scheme.ty.clone());
+                }
+            }
+            scope = env.parent.as_deref();
+        }
+        None
+    }
+
     pub(crate) fn incoming_referent_parameter(&self, id: u64) -> Option<Span> {
         let mut scope = Some(self);
         while let Some(env) = scope {
