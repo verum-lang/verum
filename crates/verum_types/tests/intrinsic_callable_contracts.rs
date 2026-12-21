@@ -299,3 +299,101 @@ fn futex_wait_and_wake_are_synchronous_operations_on_the_calling_thread() {
         }), "{name}: {suspending:?}");
     }
 }
+
+#[test]
+fn direct_replace_intrinsic_applies_checked_slot_write_and_payload_provenance() {
+    let decls = r#"
+        type Cell<T> is Vacant | Occupied(T);
+        type Pair is { public left: &Int, public right: &Int };
+        type affine Token is { id: Int };
+    "#;
+
+    // Positive controls: external reference installed into incoming slot,
+    // old slot payload returned with its original lifetime, and disjoint
+    // sibling borrow preserved across direct @intrinsic("replace", ...).
+    for source in [
+        "fn install_external(slot: &mut Cell<&Int>, external: &Int) -> Cell<&Int> {
+            @intrinsic(\"replace\", slot, Cell.Occupied(external))
+        }",
+        "fn extract_old(input: &Int, replacement: &Int) -> &Int {
+            let short = 9;
+            let mut pair = Pair { left: input, right: &short };
+            @intrinsic(\"replace\", &mut pair.left, replacement)
+        }",
+        "fn move_affine_once(slot: &mut Token, next: Token) -> Token {
+            @intrinsic(\"replace\", slot, next)
+        }",
+    ] {
+        let accepted = errors(&format!("{decls}\n{source}"));
+        assert!(accepted.is_empty(), "expected direct replace positive to pass: {source}: {accepted:?}");
+    }
+
+    // Negative controls: short local loan written into incoming slot,
+    // returning old payload holding a local borrow, affine reuse after move,
+    // shared reference instead of exclusive slot, wrong replacement type,
+    // and wrong arity.
+    for (label, source, expected_fragment) in [
+        (
+            "local_loan_into_incoming_maybe",
+            "fn bad(slot: &mut Cell<&Int>) {
+                let local = 17;
+                let _ = @intrinsic(\"replace\", slot, Cell.Occupied(&local));
+            }",
+            "does not live long enough",
+        ),
+        (
+            "local_loan_into_incoming_ref",
+            "fn bad(slot: &mut &Int) {
+                let local = 5;
+                let _ = @intrinsic(\"replace\", slot, &local);
+            }",
+            "does not live long enough",
+        ),
+        (
+            "returned_old_payload_borrows_local",
+            "fn bad(replacement: &Int) -> &Int {
+                let local = 4;
+                let mut stored: &Int = &local;
+                @intrinsic(\"replace\", &mut stored, replacement)
+            }",
+            "DanglingReference",
+        ),
+        (
+            "affine_replacement_reused_after_replace",
+            "fn bad(slot: &mut Token, next: Token) -> Int {
+                let _ = @intrinsic(\"replace\", slot, next);
+                next.id
+            }",
+            "MovedValueUsed",
+        ),
+        (
+            "shared_reference_cannot_be_replaced",
+            "fn bad(slot: &Int) -> Int {
+                @intrinsic(\"replace\", slot, 2)
+            }",
+            "exclusive reference",
+        ),
+        (
+            "mismatched_replacement_type",
+            "fn bad(slot: &mut Int) -> Int {
+                @intrinsic(\"replace\", slot, true)
+            }",
+            "mismatch",
+        ),
+        (
+            "wrong_arity",
+            "fn bad(slot: &mut Int) -> Int {
+                @intrinsic(\"replace\", slot)
+            }",
+            "WrongArgCount",
+        ),
+    ] {
+        let rejected = errors(&format!("{decls}\n{source}"));
+        assert!(
+            rejected
+                .iter()
+                .any(|error| error.to_lowercase().contains(&expected_fragment.to_lowercase())),
+            "{label}: expected diagnostic containing `{expected_fragment}`, got: {rejected:?}"
+        );
+    }
+}

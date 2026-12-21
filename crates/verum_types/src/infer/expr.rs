@@ -12279,6 +12279,9 @@ impl TypeChecker {
                 CodegenStrategy::InlineSequence(InlineSequenceId::Forget) => {
                     return self.check_forgotten_operand(&args.as_slice()[1..], expr.span);
                 }
+                CodegenStrategy::InlineSequence(InlineSequenceId::Replace) => {
+                    return self.check_replace_intrinsic(operation.intrinsic, args, expr);
+                }
                 CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned) => {
                     let [_, text] = args.as_slice() else {
                         return Err(TypeError::wrong_arg_count(

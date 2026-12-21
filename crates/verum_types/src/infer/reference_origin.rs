@@ -3872,6 +3872,18 @@ impl TypeChecker {
         result: &Type,
     ) -> Option<(ExchangeDestination, Type, Option<usize>)> {
         let (slot, replacement) = self.exchange_parameters(span)?;
+        self.exchanged_slot_for(span, slot, replacement, args, params, result)
+    }
+
+    fn exchanged_slot_for(
+        &mut self,
+        span: verum_ast::Span,
+        slot: usize,
+        replacement: Option<usize>,
+        args: &[Expr],
+        params: &[Type],
+        result: &Type,
+    ) -> Option<(ExchangeDestination, Type, Option<usize>)> {
         if args.len() != params.len() || args.iter().any(|arg| self.deref_adjustments.contains_key(&arg.span)) {
             return None;
         }
@@ -3979,7 +3991,24 @@ impl TypeChecker {
     pub(super) fn observe_value_exchange(
         &mut self, span: verum_ast::Span, args: &[Expr], params: &[Type], result: &Type,
     ) -> crate::Result<Option<bool>> {
-        let Some((destination, element, replacement)) = self.exchanged_slot(span, args, params, result) else {
+        let Some((slot, replacement)) = self.exchange_parameters(span) else {
+            return Ok(None);
+        };
+        self.observe_value_exchange_for(span, slot, replacement, args, params, result)
+    }
+
+    fn observe_value_exchange_for(
+        &mut self,
+        span: verum_ast::Span,
+        slot: usize,
+        replacement: Option<usize>,
+        args: &[Expr],
+        params: &[Type],
+        result: &Type,
+    ) -> crate::Result<Option<bool>> {
+        let Some((destination, element, replacement)) =
+            self.exchanged_slot_for(span, slot, replacement, args, params, result)
+        else {
             return Ok(None);
         };
         // Capture the old contents before retaining any loan in the new value.
@@ -4101,6 +4130,95 @@ impl TypeChecker {
             let parameters = [owner_type, Type::Int, Type::Int];
             checker.check_call_loans(&args[1..], Some(&parameters), None)?;
             Ok(Type::Unit)
+        })
+    }
+
+    pub(super) fn check_replace_intrinsic(
+        &mut self,
+        operation: &'static verum_vbc::intrinsics::registry::Intrinsic,
+        args: &[Expr],
+        expression: &Expr,
+    ) -> crate::Result<Type> {
+        let span = expression.span;
+        let [_, slot, replacement] = args else {
+            return Err(crate::TypeError::wrong_arg_count(
+                operation.name.into(),
+                2,
+                args.len().saturating_sub(1),
+                span,
+            ));
+        };
+        let operands = &args[1..];
+        self.with_call_place_types(expression, operands, |checker| {
+            let slot_type = checker
+                .with_call_argument_context(|checker| checker.synth_expr(slot))?
+                .ty;
+            let element = match checker.place_reference_head(&slot_type, slot.span)? {
+                Type::Reference {
+                    mutable: true,
+                    inner,
+                } => (*inner).clone(),
+                _ => {
+                    return Err(crate::TypeError::OtherWithCodeSpanned {
+                        code: "E0444".into(),
+                        msg: format!(
+                            "{} requires an exclusive reference to its target slot",
+                            operation.name
+                        )
+                        .into(),
+                        span: slot.span,
+                    });
+                }
+            };
+            checker.with_call_argument_context(|checker| checker.check_expr(replacement, &element))?;
+            let element = checker.unifier.try_apply(&element, span)?;
+            let slot_type = checker.unifier.try_apply(&slot_type, slot.span)?;
+            let parameters = [slot_type, element.clone()];
+            checker.check_call_loans(operands, Some(&parameters), None)?;
+            checker.consume_affine_call_args(operands, &parameters)?;
+            if checker.is_reference_type(&element) {
+                for arg in operands {
+                    if let Some(local_var) = checker.get_checked_ref_to_local(arg) {
+                        return Err(crate::TypeError::CheckedRefEscape {
+                            var: local_var,
+                            span: arg.span,
+                        });
+                    }
+                }
+            }
+            let known = match checker.observe_value_exchange_for(
+                span,
+                0,
+                Some(1),
+                operands,
+                &parameters,
+                &element,
+            )? {
+                Some(accounted_for) => accounted_for,
+                None => {
+                    checker.observe_call_result_origins(
+                        span,
+                        &element,
+                        operands,
+                        Some(&parameters),
+                        None,
+                        None,
+                        None,
+                    )?;
+                    false
+                }
+            };
+            if !known {
+                checker.retain_possible_call_writes(
+                    span,
+                    operands,
+                    Some(&parameters),
+                    None,
+                    None,
+                    &Default::default(),
+                )?;
+            }
+            Ok(element)
         })
     }
 
