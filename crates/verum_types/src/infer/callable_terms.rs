@@ -243,7 +243,7 @@ impl TypeChecker {
     /// return `EqTerm::Var(name)` if no transparent alias is in scope.
     pub(in crate::infer) fn resolve_eq_term_var(&self, name: &Text) -> EqTerm {
         if let Some(bound) = self.ctx.env.lookup_eq_term_binding(name) {
-            bound.clone()
+            self.expand_eq_term_bindings(bound)
         } else {
             EqTerm::Var(name.clone())
         }
@@ -261,6 +261,7 @@ impl TypeChecker {
         if earlier.is_empty() || !resolved_ty.contains_type(|t| matches!(t, Type::Eq { .. })) {
             return resolved_ty;
         }
+        self.seen_eq_type.set(true);
         let obj_term = self.expr_to_eq_term_in_scope(obj);
         for prev in earlier {
             let field_term = EqTerm::App {
@@ -273,10 +274,11 @@ impl TypeChecker {
     }
 
     fn expand_eq_term_bindings(&self, root: &EqTerm) -> EqTerm {
-        const MAX_NODES: usize = 2048;
+        const MAX_NODES: usize = 512;
+        const MAX_DEPTH: usize = 4;
 
         enum Step<'a> {
-            Visit(&'a EqTerm),
+            Visit(&'a EqTerm, usize),
             RebuildApp { arg_count: usize },
             RebuildLambda { param: Text },
             RebuildProj { component: crate::ty::ProjComponent },
@@ -284,14 +286,14 @@ impl TypeChecker {
             RebuildJ,
         }
 
-        let mut stack: List<Step<'_>> = List::from_single(Step::Visit(root));
+        let mut stack: List<Step<'_>> = List::from_single(Step::Visit(root, 0));
         let mut out: List<EqTerm> = List::new();
         let mut shadowed: Map<Text, usize> = Map::new();
         let mut visited = 0usize;
 
         while let Some(step) = stack.pop() {
             match step {
-                Step::Visit(node) => {
+                Step::Visit(node, depth) => {
                     visited += 1;
                     if visited > MAX_NODES {
                         out.push(node.clone());
@@ -299,10 +301,11 @@ impl TypeChecker {
                     }
                     match node {
                         EqTerm::Var(name) => {
-                            if !shadowed.contains_key(name)
+                            if depth < MAX_DEPTH
+                                && !shadowed.contains_key(name)
                                 && let Some(bound) = self.ctx.env.lookup_eq_term_binding(name)
                             {
-                                out.push(bound.clone());
+                                stack.push(Step::Visit(bound, depth + 1));
                             } else {
                                 out.push(node.clone());
                             }
@@ -315,26 +318,26 @@ impl TypeChecker {
                                 arg_count: args.len(),
                             });
                             for arg in args.iter().rev() {
-                                stack.push(Step::Visit(arg));
+                                stack.push(Step::Visit(arg, depth));
                             }
-                            stack.push(Step::Visit(func));
+                            stack.push(Step::Visit(func, depth));
                         }
                         EqTerm::Lambda { param, body } => {
                             *shadowed.entry(param.clone()).or_insert(0) += 1;
                             stack.push(Step::RebuildLambda {
                                 param: param.clone(),
                             });
-                            stack.push(Step::Visit(body));
+                            stack.push(Step::Visit(body, depth));
                         }
                         EqTerm::Proj { pair, component } => {
                             stack.push(Step::RebuildProj {
                                 component: *component,
                             });
-                            stack.push(Step::Visit(pair));
+                            stack.push(Step::Visit(pair, depth));
                         }
                         EqTerm::Refl(inner) => {
                             stack.push(Step::RebuildRefl);
-                            stack.push(Step::Visit(inner));
+                            stack.push(Step::Visit(inner, depth));
                         }
                         EqTerm::J {
                             proof,
@@ -342,9 +345,9 @@ impl TypeChecker {
                             base,
                         } => {
                             stack.push(Step::RebuildJ);
-                            stack.push(Step::Visit(base));
-                            stack.push(Step::Visit(motive));
-                            stack.push(Step::Visit(proof));
+                            stack.push(Step::Visit(base, depth));
+                            stack.push(Step::Visit(motive, depth));
+                            stack.push(Step::Visit(proof, depth));
                         }
                     }
                 }

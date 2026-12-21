@@ -13340,6 +13340,7 @@ impl TypeChecker {
                 };
                 let witness_ty = self.synth_expr(witness_arg)?.ty;
                 let term = self.expr_to_eq_term_in_scope(witness_arg);
+                self.seen_eq_type.set(true);
                 Type::Eq {
                     ty: Box::new(witness_ty),
                     lhs: Box::new(term.clone()),

@@ -613,6 +613,7 @@ impl TypeChecker {
             deref_adjustments: std::collections::HashMap::new(),
             prelude_seed: Some(std::sync::Arc::clone(seed)),
             prelude_seed_applied: true,
+            seen_eq_type: Cell::new(false),
         });
         checker.install_projection_resolver();
         checker
@@ -1820,6 +1821,7 @@ impl TypeChecker {
             deref_adjustments: std::collections::HashMap::new(),
             prelude_seed: None,
             prelude_seed_applied: false,
+            seen_eq_type: Cell::new(false),
         };
         checker.install_projection_resolver();
         checker
@@ -6100,6 +6102,7 @@ impl TypeChecker {
             deref_adjustments: std::collections::HashMap::new(),
             prelude_seed: None,
             prelude_seed_applied: false,
+            seen_eq_type: Cell::new(false),
         };
         checker.install_projection_resolver();
         checker

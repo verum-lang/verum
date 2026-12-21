@@ -176,6 +176,7 @@ impl TypeChecker {
             };
             let lhs_eq = elaborate_endpoint(self, &value_args[0]);
             let rhs_eq = elaborate_endpoint(self, &value_args[1]);
+            self.seen_eq_type.set(true);
             return Ok(Type::Eq {
                 ty: Box::new(space_ty),
                 lhs: Box::new(lhs_eq),
@@ -615,6 +616,7 @@ impl TypeChecker {
         let carrier_ty = self.ast_to_type(carrier)?;
         let lhs_eq = crate::expr_to_eqterm::expr_to_eq_term(lhs);
         let rhs_eq = crate::expr_to_eqterm::expr_to_eq_term(rhs);
+        self.seen_eq_type.set(true);
         Ok(Type::Eq {
             ty: Box::new(carrier_ty),
             lhs: Box::new(lhs_eq),

@@ -1510,6 +1510,10 @@ pub struct TypeChecker {
     /// True when this `TypeChecker` was forked from `prelude_seed` and already
     /// carries the implicit `mount core.prelude.*;` bindings.
     pub(crate) prelude_seed_applied: bool,
+    /// Latched true once any `Type::Eq` is constructed or observed by this
+    /// checker. Gates `let`-binding `EqTerm` tracking so ordinary non-HoTT
+    /// modules pay a single branch check instead of lowering every `let` RHS.
+    pub(crate) seen_eq_type: Cell<bool>,
 }
 
 /// Generator context tracking for yield expressions

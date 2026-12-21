@@ -1515,6 +1515,7 @@ impl TypeChecker {
             deref_adjustments: std::collections::HashMap::new(),
             prelude_seed: None,
             prelude_seed_applied: false,
+            seen_eq_type: Cell::new(false),
         }
     }
 
@@ -1682,6 +1683,7 @@ impl TypeChecker {
             deref_adjustments: std::collections::HashMap::new(),
             prelude_seed: None,
             prelude_seed_applied: false,
+            seen_eq_type: Cell::new(false),
         }
     }
 
@@ -1850,6 +1852,7 @@ impl TypeChecker {
             deref_adjustments: std::collections::HashMap::new(),
             prelude_seed: None,
             prelude_seed_applied: false,
+            seen_eq_type: Cell::new(false),
         }
     }
 
@@ -10427,17 +10430,23 @@ impl TypeChecker {
                                 .map(|(owner, end)| (&name.name, *var, owner, end)),
                         _ => None,
                     };
-                    // Compute transparent EqTerm before introducing pattern so
-                    // same-named shadowing resolves against the outer scope.
-                    let let_eq_binding = if let verum_ast::PatternKind::Ident {
-                        name,
-                        mutable: false,
-                        by_ref: false,
-                        subpattern: None,
-                    } = &pattern.kind
+                    // Record a small raw EqTerm alias only when this checker
+                    // has actually encountered propositional equality types
+                    // (`Type::Eq`). Non-HoTT modules pay a single branch check,
+                    // and storing raw bounded terms avoids O(2^n) expansion
+                    // across long `let` chains.
+                    let let_eq_binding = if self.seen_eq_type.get()
+                        && let verum_ast::PatternKind::Ident {
+                            name,
+                            mutable: false,
+                            by_ref: false,
+                            subpattern: None,
+                        } = &pattern.kind
                     {
-                        let term = self.expr_to_eq_term_in_scope(val);
-                        if !crate::expr_to_eqterm::is_opaque_eq_term(&term) {
+                        let term = crate::expr_to_eqterm::expr_to_eq_term_bounded(val, 64);
+                        if !crate::expr_to_eqterm::is_opaque_eq_term(&term)
+                            && !crate::expr_to_eqterm::eq_term_mentions_var(&term, &name.name)
+                        {
                             Some((name.name.clone(), term))
                         } else {
                             None

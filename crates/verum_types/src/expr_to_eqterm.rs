@@ -32,7 +32,11 @@ use crate::ty::{EqConst, EqTerm};
 /// Lower an AST expression into an `EqTerm` for use in dependent
 /// types and the cubical normalizer using a bounded iterative traversal.
 pub fn expr_to_eq_term(expr: &Expr) -> EqTerm {
-    const MAX_NODES: usize = 1024;
+    expr_to_eq_term_bounded(expr, 1024)
+}
+
+/// Lower an AST expression into an `EqTerm` with an explicit node budget.
+pub fn expr_to_eq_term_bounded(expr: &Expr, max_nodes: usize) -> EqTerm {
 
     enum Work<'a> {
         Visit(&'a Expr),
@@ -61,7 +65,7 @@ pub fn expr_to_eq_term(expr: &Expr) -> EqTerm {
         match step {
             Work::Visit(node) => {
                 visited += 1;
-                if visited > MAX_NODES {
+                if visited > max_nodes {
                     values.push(opaque_var(node, "budget"));
                     continue;
                 }
@@ -238,6 +242,41 @@ pub fn expr_to_eq_term(expr: &Expr) -> EqTerm {
     }
 
     values.pop().unwrap_or_else(|| opaque_var(expr, "empty"))
+}
+
+/// Returns true when `term` contains a free occurrence of `target` (bounded).
+pub fn eq_term_mentions_var(root: &EqTerm, target: &Text) -> bool {
+    const MAX_NODES: usize = 256;
+    let mut stack: List<&EqTerm> = List::from_single(root);
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > MAX_NODES {
+            return true;
+        }
+        match node {
+            EqTerm::Var(name) if name == target => return true,
+            EqTerm::App { func, args } => {
+                for a in args.iter().rev() {
+                    stack.push(a);
+                }
+                stack.push(func);
+            }
+            EqTerm::Lambda { param, body } => {
+                if param != target {
+                    stack.push(body);
+                }
+            }
+            EqTerm::Proj { pair, .. } | EqTerm::Refl(pair) => stack.push(pair),
+            EqTerm::J { proof, motive, base } => {
+                stack.push(base);
+                stack.push(motive);
+                stack.push(proof);
+            }
+            EqTerm::Var(_) | EqTerm::Const(_) | EqTerm::Type(_) | EqTerm::Param { .. } => {}
+        }
+    }
+    false
 }
 
 /// Returns true when an `EqTerm` was produced by the opaque fallback for an
