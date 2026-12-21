@@ -984,15 +984,66 @@ impl TypeChecker {
         if self.return_value_has_trivial_cleanup(&root) || self.has_builtin_cleanup(&root) {
             return DropWriteFootprint::NoLoanWrites;
         }
+        // Bound both total traversal steps and repeated polymorphic expansions
+        // of the same nominal owner (e.g. `Expanding<(T, T)>`) so polymorphic
+        // recursion fails closed in O(1) without exponential type blowup.
+        const MAX_DROP_FOOTPRINT_STEPS: usize = 256;
+        const MAX_DROP_OWNER_EXPANSIONS: usize = 8;
+        const MAX_DROP_TYPE_NODES: usize = 256;
+        let exceeds_type_budget = |ty: &Type| -> bool {
+            let mut work = List::from_single(ty);
+            let mut count = 0usize;
+            while let Some(cur) = work.pop() {
+                count += 1;
+                if count > MAX_DROP_TYPE_NODES {
+                    return true;
+                }
+                match cur {
+                    Type::Tuple(elems) => work.extend(elems.iter()),
+                    Type::Array { element, .. }
+                    | Type::Slice { element }
+                    | Type::Tensor { element, .. }
+                    | Type::Reference { inner: element, .. }
+                    | Type::CheckedReference { inner: element, .. }
+                    | Type::UnsafeReference { inner: element, .. }
+                    | Type::Pointer { inner: element, .. }
+                    | Type::VolatilePointer { inner: element, .. }
+                    | Type::Ownership { inner: element, .. }
+                    | Type::Refined { base: element, .. }
+                    | Type::CapabilityRestricted { base: element, .. }
+                    | Type::Quantified { inner: element, .. }
+                    | Type::Exists { body: element, .. }
+                    | Type::Forall { body: element, .. } => work.push(element.as_ref()),
+                    Type::Record(fields) | Type::Variant(fields) => work.extend(fields.values()),
+                    Type::Named { args, .. } | Type::Generic { args, .. } => work.extend(args.iter()),
+                    Type::Function { params, return_type, .. } => {
+                        work.extend(params.iter());
+                        work.push(return_type.as_ref());
+                    }
+                    _ => {}
+                }
+            }
+            false
+        };
+        if exceeds_type_budget(&root) {
+            return DropWriteFootprint::MayWriteLoans;
+        }
         let mut pending = List::from_single(root);
         let mut visited: Set<Text> = Set::new();
-        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        let mut owner_expansions: verum_common::Map<Text, usize> = verum_common::Map::new();
+        let mut remaining = MAX_DROP_FOOTPRINT_STEPS;
         while let Some(raw) = pending.pop() {
             let Some(next) = remaining.checked_sub(1) else {
                 return DropWriteFootprint::MayWriteLoans;
             };
             remaining = next;
+            if exceeds_type_budget(&raw) {
+                return DropWriteFootprint::MayWriteLoans;
+            }
             let node = self.unifier.apply(&raw);
+            if exceeds_type_budget(&node) {
+                return DropWriteFootprint::MayWriteLoans;
+            }
             if !self.may_store_writable_reference(&node)
                 || self.return_value_has_trivial_cleanup(&node)
                 || self.has_builtin_cleanup(&node)
@@ -1065,6 +1116,11 @@ impl TypeChecker {
                     };
                     if !visited.insert(key) {
                         continue;
+                    }
+                    let count = owner_expansions.entry(owner.clone()).or_insert(0);
+                    *count += 1;
+                    if *count > MAX_DROP_OWNER_EXPANSIONS {
+                        return DropWriteFootprint::MayWriteLoans;
                     }
                     // Built-in runtime storage containers (List, Map, Set, Deque,
                     // Heap, Shared, Weak, ...) only release their own backing

@@ -10024,14 +10024,34 @@ impl TypeChecker {
         } else { (None, None) };
         let slot = list_element.as_ref().filter(|element| usage == IndexUse::Value && self.carries_stored_loan(element))
             .and_then(|element| self.index_slot_snapshot(backing.as_ref()?, element, arr.span));
-        let fallback_slot = if list_element.as_ref().is_some_and(|element| usage == IndexUse::Value && self.carries_stored_loan(element))
+        let fallback_slot = if let Some(element) = list_element
+            .as_ref()
+            .filter(|element| usage == IndexUse::Value && self.carries_stored_loan(element))
             && slot.is_none()
         {
             if let Some(place) = &backing {
-                Some((
-                    self.ctx.env.collection_element_origins(place).unwrap_or_default(),
-                    false,
-                ))
+                // Only fall back to collection candidate origins for a direct
+                // local List binding whose element is a concrete loan-carrying
+                // type (e.g. `let refs: List<&Int> = mesh.map(opaque); refs[0]`),
+                // not a nested field projection or rigid type parameter `T`
+                // where conservative call candidates on the enclosing record do
+                // not represent element loans (T4579).
+                let is_rigid_type_param = matches!(
+                    self.unifier.apply(element),
+                    Type::Var(v) if self.unifier.is_rigid(v)
+                );
+                if place.fields.is_empty()
+                    && !is_rigid_type_param
+                    && !self.ctx.env.is_incoming_referent(place.binding)
+                    && self.ctx.env.unverified_payload_write(place).is_none()
+                {
+                    Some((
+                        self.ctx.env.collection_element_origins(place).unwrap_or_default(),
+                        false,
+                    ))
+                } else {
+                    None
+                }
             } else {
                 let complete = self.complete_slot_value_origins(arr);
                 let mut candidates = List::new();

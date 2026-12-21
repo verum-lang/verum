@@ -1739,12 +1739,15 @@ impl TypeChecker {
                 if !fields.is_empty() && base.is_none() && self.carries_stored_loan(ty) {
                     field_origins = Some(RecordFieldOrigins::new());
                 }
-                // A selected destructor may copy a sibling loan into a
-                // writable referent even without an explicit call. Resolve
-                // destinations by field declaration, never by origin order.
-                // Observing-only / non-loan-writing Drop impls are preserved
-                // (T4327).
-                let cleanup = self.drop_may_write_loans(ty, value.span);
+                // A selected destructor on the record itself may copy a sibling
+                // loan into a writable referent even without an explicit call.
+                // Resolve destinations by field declaration, never by origin
+                // order. Records without a selected Drop impl drop their fields
+                // independently (each field's own cleanup was already checked
+                // when that field value was evaluated), and observing-only /
+                // non-loan-writing Drop impls are preserved (T4327).
+                let cleanup = !self.write_value_has_no_selected_drop(ty, value.span)
+                    && self.drop_may_write_loans(ty, value.span);
                 let declarations = if cleanup {
                     match self.extract_record_fields(ty) {
                         Ok(map) if !map.is_empty() => Some(map),
@@ -3118,36 +3121,6 @@ impl TypeChecker {
             ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }) => {
                 self.collect_borrowed_place_candidates(value, found);
             }
-            ExprKind::Index { expr, .. } => {
-                // Non-range indexing reads an element out of its container.
-                // Built-in sequences copy stored element loans from the container
-                // (or its referent when indexed through a reference); user-defined
-                // `Index` containers may also lend the receiver itself (T4579).
-                let ty = self.observed_operand_type(expr)
-                    .or_else(|| self.type_registry.lookup_expr(expr.span).cloned());
-                let mut origins = List::new();
-                self.collect_reference_candidates(expr, &mut origins);
-                if let Some(ty) = ty {
-                    let head = self.place_reference_head(&ty, expr.span).ok();
-                    let storage = head.as_ref().map(|h| h.reference_parts().map_or(h, |(inner, _, _)| inner));
-                    let is_sequence = storage.is_some_and(|s| {
-                        self.declared_list_element(s).is_some() || s.sequence_domain().is_some()
-                    });
-                    if ty.reference_parts().is_some()
-                        && let Some((_, payloads)) = self.read_value_origins(ty, origins.clone(), value.span, true)
-                    {
-                        origins = payloads;
-                    }
-                    if !is_sequence
-                        && let Some(owner_origins) = self.borrowed_call_input_origins(expr, AutoBorrowRoot::IncludeExclusive)
-                    {
-                        for origin in owner_origins {
-                            if !origins.contains(&origin) { origins.push(origin); }
-                        }
-                    }
-                }
-                for origin in origins { add(found, origin); }
-            }
             ExprKind::Block(block) | ExprKind::Async(block) | ExprKind::Unsafe(block) => {
                 self.collect_block_candidates(block, found)
             }
@@ -3887,18 +3860,21 @@ impl TypeChecker {
         fallback: Option<(List<RecordReceiver>, bool)>,
     ) {
         let Some((backing, mut origins)) = snapshot else {
-            let (mut candidates, complete) = fallback.unwrap_or_else(|| (List::new(), false));
-            if let Some(place) = backing
-                && let Some(after) = self.ctx.env.collection_element_origins(place)
-            {
-                for origin in after {
-                    if !candidates.contains(&origin) {
-                        candidates.push(origin);
+            if let Some((mut candidates, complete)) = fallback {
+                if let Some(place) = backing
+                    && let Some(after) = self.ctx.env.collection_element_origins(place)
+                {
+                    for origin in after {
+                        if !candidates.contains(&origin) {
+                            candidates.push(origin);
+                        }
                     }
                 }
-            }
-            if complete || !candidates.is_empty() {
-                self.record_owned_value_origins(span, Some(candidates), complete);
+                if complete || !candidates.is_empty() {
+                    self.record_owned_value_origins(span, Some(candidates), complete);
+                } else {
+                    self.record_owned_value_origins(span, None, false);
+                }
             } else {
                 self.record_owned_value_origins(span, None, false);
             }

@@ -232,6 +232,26 @@ impl TypeChecker {
     /// Lower an AST expression to an `EqTerm` and expand any transparent
     /// immutable lexical `let` bindings currently in scope.
     pub(in crate::infer) fn expr_to_eq_term_in_scope(&self, expr: &Expr) -> EqTerm {
+        // When `expr` names a type-parameter mirror or type path in expression
+        // position (e.g. `sym(A, B, p)` where `p: HottPath<Type>(A, B)`),
+        // lower it to `EqTerm::Type` to match type-level `HottPath<Type>(A, B)`.
+        let mut inner = expr;
+        while let verum_ast::ExprKind::Paren(p) = &inner.kind {
+            inner = p;
+        }
+        if let verum_ast::ExprKind::Path(path) = &inner.kind
+            && let Some(ident) = path.as_ident()
+        {
+            let name = ident.as_str();
+            let is_type_expr = self.ctx.env.is_type_parameter_mirror(name)
+                || (!self.ctx.env.is_bound_value(name)
+                    && self.lookup_function_in_module(name).is_none());
+            if is_type_expr
+                && let Some(resolved) = self.ctx.lookup_type(name)
+            {
+                return EqTerm::Type(Box::new(self.unifier.apply(resolved)));
+            }
+        }
         let raw = crate::expr_to_eqterm::expr_to_eq_term(expr);
         if !self.ctx.env.has_eq_term_bindings() {
             return raw;

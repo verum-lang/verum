@@ -390,3 +390,124 @@ fn negative_control_method_leaking_self_directly_still_rejects_even_with_externa
         "method pushing `&self.tag` must never be treated as payload-only; got: {errs:#?}"
     );
 }
+
+#[test]
+fn non_escaping_slice_and_deref_guard_indexing_do_not_trigger_false_e312_or_e310() {
+    let source = r#"
+        module index_regression;
+        mount core.collections.list.List;
+
+        public type Guard<T> is { inner: &mut T };
+        public type Deref is protocol {
+            type Target;
+            fn deref(&self) -> &Self.Target;
+        };
+        implement<T> Deref for Guard<T> {
+            type Target = T;
+            fn deref(&self) -> &T { self.inner }
+        }
+
+        public type Ordering is Less | Equal | Greater;
+        public type Ord is protocol {
+            fn cmp(&self, other: &Self) -> Ordering;
+        };
+
+        public type WorkProto is protocol {
+            fn poll(&mut self) -> Int;
+        };
+
+        public type Work<M> is
+            | Empty
+            | DynWork(M, &dyn WorkProto);
+
+        public type Node<M> is {
+            children: Int,
+            work: Work<M>,
+        };
+
+        public type Graph<M> is {
+            nodes: List<Node<M>>,
+        };
+
+        implement<M> Graph<M> {
+            public fn add(&mut self, parent: Int, work: Work<M>) -> Int {
+                let id = self.nodes.len();
+                let node = Node { children: 0, work: work };
+                let _ = node;
+                if parent >= 0 {
+                    self.nodes[parent].children = self.nodes[parent].children + 1;
+                }
+                id
+            }
+        }
+
+        public type Matrix<T> is { data: List<T> };
+        public type Factor<T> is { lu: Matrix<T> };
+
+        public fn factor_of<T>(a: &Matrix<T>) -> Factor<T> {
+            let copied: List<T> = [a.data[i] for i in 0..a.data.len()];
+            Factor { lu: Matrix { data: copied } }
+        }
+
+        public fn reuse_factor_entries<T>(a: &Matrix<T>) -> List<T> {
+            let values: List<T> = [a.data[i] for i in 0..a.data.len()];
+            let shifted = Matrix { data: values };
+            let factor = factor_of(&shifted);
+            let coefficients: List<T> = [factor.lu.data[i] for i in 0..factor.lu.data.len()];
+            coefficients
+        }
+
+        public fn compare_after_write<T: Ord>(values: &mut [T], i: Int, j: Int) -> Bool {
+            let _ = values;
+            values[i].cmp(&values[j]) is Ordering.Less
+        }
+
+        public fn read_slice_twice<T>(coeffs: &[T], n: Int) -> Int {
+            let _ = coeffs[n - 1];
+            let mut acc = 0;
+            let mut i = n - 1;
+            while i > 0 {
+                i -= 1;
+                let _ = coeffs[i];
+                acc += 1;
+            }
+            acc
+        }
+
+        public type Item is { id: Int };
+        implement Item {
+            public fn clone(&self) -> Item { Item { id: self.id } }
+        }
+
+        public fn clone_out_of_guard(guard_source: &mut List<Item>, idx: Int) -> Item {
+            let guard = Guard { inner: guard_source };
+            let slice: &[Item] = guard.inner.as_slice();
+            slice[idx].clone()
+        }
+
+        public type SpanProc is protocol {
+            fn on_end(&self);
+        };
+        public type SpanItem is {
+            id: Int,
+            proc: &dyn SpanProc,
+        };
+        implement SpanItem {
+            public fn clone(&self) -> SpanItem { SpanItem { id: self.id, proc: self.proc } }
+        }
+        public type Tracer is { id: Int };
+        implement Tracer {
+            public fn make_span(&self, s: SpanItem) -> SpanItem { s }
+        }
+
+        public fn push_and_clone_span(tracer: &Tracer, open: &mut List<SpanItem>, seed: SpanItem) -> SpanItem {
+            open.push(tracer.make_span(seed));
+            open[open.len() - 1].clone()
+        }
+    "#;
+    let errs = check_with_modules(source, &[("core.collections.list", LIST_DEF)]);
+    assert!(
+        errs.is_empty(),
+        "valid slice, List-field, dyn-record, and generic matrix indexing must not trigger E310/E312; got: {errs:#?}"
+    );
+}
