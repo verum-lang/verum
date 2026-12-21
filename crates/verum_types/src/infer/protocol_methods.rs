@@ -500,8 +500,8 @@ impl TypeChecker {
         let method_name = applied.name;
         let locals = applied
             .scope
-            .as_mut()
-            .map(|scope| std::mem::take(&mut scope.binders.local))
+            .as_ref()
+            .map(|scope| scope.binders.local.clone())
             .unwrap_or_default();
         let mut variables = impl_variables.clone();
         variables.extend(locals.iter().copied());

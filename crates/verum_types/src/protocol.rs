@@ -752,9 +752,6 @@ impl ProtocolMethod {
         subst_empty: bool,
         receiver_is_self: bool,
     ) -> Result<Type, Text> {
-        if subst_empty && receiver_is_self {
-            return ty.try_substitute_self(receiver);
-        }
         if subst_empty {
             return ty.try_substitute_self(receiver);
         }
