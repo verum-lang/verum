@@ -2085,7 +2085,18 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     // A proven stored record borrow consumes the place. The
                     // mixed-input pass can then read that place at prior GetF
                     // observations while leaving the original address live.
-                    let demand = if self.borrowed_fields.contains(&(instance, pc)) { 2 } else { 4 };
+                    // Conversely, storing a local record slot into a raw-pointer
+                    // aggregate field (`&unsafe mut Record`) materializes the
+                    // heap object address so cross-function readers see `Record*`.
+                    let demand = if self.borrowed_fields.contains(&(instance, pc)) {
+                        2
+                    } else if sites.get(&pc).is_some_and(|markers| {
+                        markers.contains(&ReferenceSiteKind::ValueInput(value.0))
+                    }) {
+                        1
+                    } else {
+                        4
+                    };
                     use_input(*value, demand, &state);
                     may_write = true;
                     state.invalidate_storage();

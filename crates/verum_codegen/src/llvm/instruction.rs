@@ -43328,19 +43328,50 @@ fn lower_set_field<'ctx>(
     let obj_val = ctx.get_register(obj.0)?;
     let obj_val = ctx.reference_value_view(obj.0, obj_val)?;
     let mut new_val = ctx.get_register(value.0)?;
-    if ctx.tracks_field_reference(value.0)
-        && let Some(module) = ctx.vbc_module()
-        && let Some(owner) = ctx.get_obj_register_type(obj.0).and_then(|name| ctx.find_type_by_name(name))
+    if let Some(module) = ctx.vbc_module()
+        && let Some(owner) = ctx
+            .get_obj_register_type(obj.0)
+            .and_then(|name| ctx.find_type_by_name(name))
     {
-        let args = ctx.get_generic_type_args(obj.0).map(Vec::as_slice).unwrap_or_default();
+        let args = ctx
+            .get_generic_type_args(obj.0)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let carrier = field_carrier::transparent_carrier(module, owner, args)?;
         let selected = if let Some((ty, args)) = carrier.as_ref().and_then(field_carrier::nominal_parts) {
-            module.get_type(ty).map(|owner| field_carrier::field_type(owner, &args, field_idx)).transpose()?.flatten()
+            module
+                .get_type(ty)
+                .map(|owner| field_carrier::field_type(owner, &args, field_idx))
+                .transpose()?
+                .flatten()
         } else {
             field_carrier::field_type(owner, args, field_idx)?
         };
-        if selected.as_ref().is_some_and(type_uses_cell_address) {
+        if ctx.tracks_field_reference(value.0)
+            && selected.as_ref().is_some_and(type_uses_cell_address)
+        {
             new_val = field_address_or_value(ctx, value.0, new_val, "stored_field_reference")?;
+        } else if selected.as_ref().is_some_and(|ty| {
+            matches!(
+                ty,
+                TypeRef::Reference {
+                    inner,
+                    tier: verum_vbc::types::CbgrTier::Tier2,
+                    ..
+                } if matches!(
+                    inner.as_ref(),
+                    TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. }
+                        if module.get_type(*id).is_some_and(|desc| {
+                            matches!(
+                                desc.kind,
+                                verum_vbc::types::TypeKind::Record
+                                    | verum_vbc::types::TypeKind::Sum
+                            ) && !desc.is_transparent_wrapper
+                        })
+                )
+            )
+        }) {
+            new_val = ctx.reference_value_view(value.0, new_val)?;
         }
     }
     // Coherent reference model: a tagged-reference base is loaded to the object

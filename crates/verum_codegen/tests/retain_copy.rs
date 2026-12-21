@@ -77,22 +77,86 @@ fn a_local_readonly_field_cannot_supply_a_retained_counter() {
 
 #[test]
 fn a_declared_raw_scalar_store_preserves_the_borrow_grant() {
-    let wire = module(r#"
-        fn main() -> Int {
-            let value = 73;
-            let pointer = &value as &unsafe mut Int;
-            let refused = try { unsafe { *pointer = 11; } false } recover |_| { true };
-            if refused { value } else { 0 }
-        }
-    "#);
-    let body = wire.get_function(wire.find_function_by_name("main").unwrap()).unwrap();
-    let start = body.bytecode_offset as usize;
-    let end = start + body.bytecode_length as usize;
-    let instructions = verum_vbc::bytecode::decode_instructions(&wire.bytecode[start..end]).unwrap();
-    assert!(instructions.iter().any(|instruction| matches!(instruction,
-        verum_vbc::Instruction::MemExtended { sub_op, .. }
-            if *sub_op == verum_vbc::instruction::MemSubOpcode::DerefMutRaw as u8)));
-    source_image::run_module(wire, |_| {});
+    use verum_vbc::instruction::MemSubOpcode;
+
+    for (label, source, expected_sub_op) in [
+        (
+            "Int raw deref store (RawStoreI64)",
+            r#"
+                fn main() -> Int {
+                    let value = 73;
+                    let pointer = &value as &unsafe mut Int;
+                    let refused = try { unsafe { *pointer = 11; } false } recover |_| { true };
+                    if refused { value } else { 0 }
+                }
+            "#,
+            MemSubOpcode::RawStoreI64,
+        ),
+        (
+            "Int32 raw deref store (DerefMutRaw)",
+            r#"
+                fn main() -> Int {
+                    let value: Int32 = 73;
+                    let pointer = &value as &unsafe mut Int32;
+                    let refused = try { unsafe { *pointer = 11; } false } recover |_| { true };
+                    if refused { value as Int } else { 0 }
+                }
+            "#,
+            MemSubOpcode::DerefMutRaw,
+        ),
+        (
+            "store_byte intrinsic (RawStoreU8)",
+            r#"
+                fn main() -> Int {
+                    let value: Byte = 73;
+                    let pointer = &value as *const Byte as *mut Byte;
+                    let refused = try { unsafe { @intrinsic("store_byte", pointer, 11); } false } recover |_| { true };
+                    if refused { value as Int } else { 0 }
+                }
+            "#,
+            MemSubOpcode::RawStoreU8,
+        ),
+        (
+            "store_i32 intrinsic (RawStoreI32)",
+            r#"
+                fn main() -> Int {
+                    let value: Int32 = 73;
+                    let pointer = &value as *const Int32 as *mut Int32;
+                    let refused = try { unsafe { @intrinsic("store_i32", pointer, 11); } false } recover |_| { true };
+                    if refused { value as Int } else { 0 }
+                }
+            "#,
+            MemSubOpcode::RawStoreI32,
+        ),
+        (
+            "store_i64 intrinsic (RawStoreI64)",
+            r#"
+                fn main() -> Int {
+                    let value = 73;
+                    let pointer = &value as *const Int as *mut Int;
+                    let refused = try { unsafe { @intrinsic("store_i64", pointer, 11); } false } recover |_| { true };
+                    if refused { value } else { 0 }
+                }
+            "#,
+            MemSubOpcode::RawStoreI64,
+        ),
+    ] {
+        let wire = module(source);
+        let body = wire.get_function(wire.find_function_by_name("main").unwrap()).unwrap();
+        let start = body.bytecode_offset as usize;
+        let end = start + body.bytecode_length as usize;
+        let instructions = verum_vbc::bytecode::decode_instructions(&wire.bytecode[start..end]).unwrap();
+        assert!(
+            instructions.iter().any(|instruction| matches!(
+                instruction,
+                verum_vbc::Instruction::MemExtended { sub_op, .. }
+                    if *sub_op == expected_sub_op as u8
+            )),
+            "{label}: expected {:?}, got: {instructions:?}",
+            expected_sub_op
+        );
+        source_image::run_module(wire, |_| {});
+    }
 }
 
 #[test]

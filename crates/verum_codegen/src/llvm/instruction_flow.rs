@@ -624,6 +624,22 @@ pub(in crate::llvm) fn caller_slot_address_fate(
                 }
             }
             I::MemExtended { sub_op, operands }
+                if matches!(
+                    verum_vbc::instruction::MemSubOpcode::from_byte(*sub_op),
+                    Some(
+                        verum_vbc::instruction::MemSubOpcode::RawStoreU8
+                            | verum_vbc::instruction::MemSubOpcode::RawStoreI32
+                            | verum_vbc::instruction::MemSubOpcode::RawStoreI64
+                    )
+                ) =>
+            {
+                let mut pos = 0;
+                let _ = verum_vbc::encoding::decode_reg(operands, &mut pos);
+                if verum_vbc::encoding::decode_reg(operands, &mut pos).ok() == Some(live) {
+                    return SlotAddressFate::StoredThrough;
+                }
+            }
+            I::MemExtended { sub_op, operands }
                 if *sub_op == verum_vbc::instruction::MemSubOpcode::DerefScalarRef as u8 =>
             {
                 let mut pos = 0;

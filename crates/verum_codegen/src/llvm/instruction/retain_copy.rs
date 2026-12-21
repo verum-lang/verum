@@ -177,7 +177,12 @@ pub(super) fn lower<'ctx>(
     validate_reference(ctx, counter_value, true)?;
     let counter_value =
         field_address_or_value(ctx, counter.0, counter_value, "retain_counter_slot")?;
-    let counter_pointer = untag_slot_ptr(ctx, counter_value, "retain_counter")?;
+    let counter_raw = super::super::element_reference::decode(
+        ctx,
+        as_i64(ctx, counter_value, "retain_counter_raw")?,
+    )?
+    .0;
+    let counter_pointer = untag_slot_ptr(ctx, counter_raw.into(), "retain_counter")?;
     let c = ctx.llvm_context();
     let b = ctx.builder();
     let i64_type = c.i64_type();
