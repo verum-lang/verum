@@ -26,16 +26,16 @@
 use verum_ast::{FileId, FunctionParamKind, Item, ItemKind, Module, PatternKind, Span, TypeKind};
 use verum_common::List;
 use verum_lexer::lossless::{LosslessLexer, RichToken, TriviaKind as LexerTriviaKind};
-use verum_lexer::{Lexer, Token, TokenKind};
+use verum_lexer::{Token, TokenKind};
 use verum_syntax::event::process;
 use verum_syntax::{
-    ChangeTracker, CompletedMarker, Event, EventBuilder, EventSink, GreenBuilder, GreenNode,
-    GreenTreeSink, IncrementalEngine, Marker, SyntaxKind, SyntaxNode, TextEdit, TextRange,
-    TextSize, TokenSource, TriviaSource,
+    CompletedMarker, Event, EventBuilder, EventSink, GreenBuilder, GreenNode, GreenTreeSink,
+    Marker, SyntaxKind, SyntaxNode, TextEdit, TextRange, TextSize, TokenSource, TriviaSource,
 };
 
 use crate::ParseError;
 use crate::RecursiveParser;
+use crate::incremental::IncrementalParserEngine;
 use crate::recovery::{
     EventRecovery, Recoverable, RecoveryResult, RecoverySet, recovery_sets,
     token_kind_to_syntax_kind,
@@ -87,13 +87,22 @@ impl LosslessParser {
         // preserving the caller's FileId across lossless CST and diagnostics.
         let event_result = EventBasedParser::new().parse(source, file_id);
 
-        // Phase 2: Convert green tree to semantic AST using AstSink
-        let syntax = SyntaxNode::new_root(event_result.green.clone());
+        Self::build_ast(source, file_id, event_result.green, &event_result.errors)
+    }
+
+    // The same sink and diagnostic mapping apply to fresh and edited trees.
+    fn build_ast(
+        source: &str,
+        file_id: FileId,
+        green: GreenNode,
+        syntax_errors: &[verum_syntax::ParseError],
+    ) -> LosslessParse {
+        let syntax = SyntaxNode::new_root(green.clone());
         let ast_result = crate::ast_sink::syntax_to_ast(source, &syntax, file_id);
 
         // Combine errors from both phases
         let mut errors: Vec<ParseError> = Vec::new();
-        for syntax_err in &event_result.errors {
+        for syntax_err in syntax_errors {
             errors.push(ParseError::invalid_syntax(
                 syntax_err.message.clone(),
                 Span::new(syntax_err.range.start(), syntax_err.range.end(), file_id),
@@ -105,64 +114,8 @@ impl LosslessParser {
 
         LosslessParse {
             module: ast_result.module,
-            green: event_result.green,
+            green,
             errors,
-        }
-    }
-
-    /// Parse AST using traditional parser.
-    fn parse_ast(&self, lexer: Lexer, file_id: FileId) -> (Module, Vec<ParseError>) {
-        let mut tokens = List::new();
-        for result in lexer {
-            match result {
-                Ok(token) => tokens.push(token),
-                Err(lex_error) => {
-                    let parse_error = ParseError::invalid_syntax(
-                        format!("lexer error: {}", lex_error.message()),
-                        lex_error
-                            .location()
-                            .map(|loc| Span::new(loc.line, loc.column, file_id))
-                            .unwrap_or(Span::new(0, 0, file_id)),
-                    );
-                    return (
-                        Module::new(List::new(), file_id, Span::new(0, 0, file_id)),
-                        vec![parse_error],
-                    );
-                }
-            }
-        }
-
-        // Add EOF token
-        let last_span = tokens
-            .last()
-            .map(|t| t.span)
-            .unwrap_or(Span::new(0, 0, file_id));
-        tokens.push(Token::new(
-            TokenKind::Eof,
-            Span::new(last_span.end, last_span.end, file_id),
-        ));
-
-        let mut parser = RecursiveParser::new(&tokens, file_id);
-
-        match parser.parse_module() {
-            Ok(items) => {
-                let span = items
-                    .first()
-                    .zip(items.last())
-                    .map(|(first, last)| first.span.merge(last.span))
-                    .unwrap_or(Span::new(0, 0, file_id));
-
-                let items_list: List<_> = items.into_iter().collect();
-                (Module::new(items_list, file_id, span), parser.errors)
-            }
-            Err(e) => {
-                let mut errors = parser.errors;
-                errors.push(e);
-                (
-                    Module::new(List::new(), file_id, Span::new(0, 0, file_id)),
-                    errors,
-                )
-            }
         }
     }
 }
@@ -175,98 +128,46 @@ impl Default for LosslessParser {
 
 /// Incremental parser for IDE use cases.
 ///
-/// Supports partial re-parsing when source is edited.
-/// Uses the IncrementalEngine from verum_syntax for smart subtree replacement.
+/// Shares the same grammar-aware subtree replacement as LSP documents.
 pub struct IncrementalParser {
-    /// Cached green tree from last parse.
-    cached_green: Option<GreenNode>,
-    /// Cached source for comparison.
-    cached_source: String,
-    /// Incremental parsing engine.
-    engine: IncrementalEngine,
-    /// Change tracker for batched updates.
-    change_tracker: ChangeTracker,
-    /// File ID for parsing.
+    engine: IncrementalParserEngine,
+    version: u64,
     file_id: FileId,
 }
 
 impl IncrementalParser {
     /// Create a new incremental parser.
     pub fn new() -> Self {
-        Self {
-            cached_green: None,
-            cached_source: String::new(),
-            engine: IncrementalEngine::new(),
-            change_tracker: ChangeTracker::new(),
-            file_id: FileId::new(0),
-        }
+        Self::with_file_id(FileId::new(0))
     }
 
     /// Create an incremental parser with a specific file ID.
     pub fn with_file_id(file_id: FileId) -> Self {
         Self {
-            cached_green: None,
-            cached_source: String::new(),
-            engine: IncrementalEngine::new(),
-            change_tracker: ChangeTracker::new(),
+            engine: IncrementalParserEngine::new(),
+            version: 0,
             file_id,
         }
     }
 
-    /// Parse or re-parse source code.
-    ///
-    /// If the change is small and a cached tree exists, attempts incremental re-parse.
-    /// Otherwise falls back to full parse.
+    /// Parse the source, reusing the old file's unchanged nodes where possible.
     pub fn parse(&mut self, source: &str, file_id: FileId) -> LosslessParse {
-        self.file_id = file_id;
-
-        // Check if we can use incremental parsing
-        if let Some(cached) = &self.cached_green {
-            if let Some(edit) = self.compute_single_edit(source) {
-                if self.engine.should_use_incremental(cached, &edit) {
-                    // Try incremental parse
-                    let parser = LosslessParser::new();
-                    let reparse_fn = |s: &str, _context: verum_syntax::ReparseContext| {
-                        let result = parser.parse(s, file_id);
-                        result.green
-                    };
-
-                    let new_green =
-                        self.engine
-                            .apply_edit(cached, &edit, reparse_fn, &self.cached_source);
-
-                    // Re-parse AST (we always need fresh AST)
-                    let lexer = Lexer::new(source, file_id);
-                    let (module, errors) = LosslessParser::new().parse_ast(lexer, file_id);
-
-                    self.cached_green = Some(new_green.clone());
-                    self.cached_source = source.to_string();
-                    self.change_tracker.clear_pending();
-
-                    return LosslessParse {
-                        module,
-                        green: new_green,
-                        errors,
-                    };
-                }
+        let green = if let Some(cached) = self.engine.tree()
+            && self.file_id == file_id
+        {
+            if self.engine.source() == source {
+                cached.clone()
+            } else {
+                self.engine.apply_edit(self.compute_single_edit(source))
             }
-        }
-
-        // Full parse
-        let parser = LosslessParser::new();
-        let result = parser.parse(source, file_id);
-
-        // Cache for future incremental updates
-        self.cached_green = Some(result.green.clone());
-        self.cached_source = source.to_string();
-        self.change_tracker.clear_pending();
-
-        result
+        } else {
+            self.engine.parse_full(source)
+        };
+        self.file_id = file_id;
+        LosslessParser::build_ast(source, file_id, green, self.engine.errors())
     }
 
-    /// Apply an edit and re-parse incrementally.
-    ///
-    /// The edit is specified as a range in the old source and replacement text.
+    /// Apply an edit expressed as a byte range in the previous revision.
     pub fn apply_edit(
         &mut self,
         start: usize,
@@ -275,73 +176,50 @@ impl IncrementalParser {
         file_id: FileId,
     ) -> LosslessParse {
         let edit = TextEdit::replace(
-            TextRange::new(TextSize::from(start as u32), TextSize::from(end as u32)),
+            TextRange::new(start as TextSize, end as TextSize),
             replacement,
         );
-
-        // Record the edit
-        self.change_tracker.record_edit(edit.clone());
-
-        // Apply edit to cached source
-        let new_source = edit.apply(&self.cached_source);
-
-        // Try incremental parse
-        self.parse(&new_source, file_id)
+        self.version += 1;
+        self.file_id = file_id;
+        let green = self.engine.apply_edit(edit);
+        LosslessParser::build_ast(self.engine.source(), file_id, green, self.engine.errors())
     }
 
-    /// Compute a single edit that transforms cached source to new source.
-    fn compute_single_edit(&self, new_source: &str) -> Option<TextEdit> {
-        let old = &self.cached_source;
-        let new = new_source;
-
-        if old == new {
-            return None;
-        }
-
-        // Find first differing position
-        let start = old
+    /// Find common prefix and suffix in bytes, always at UTF-8 boundaries.
+    fn compute_single_edit(&self, new: &str) -> TextEdit {
+        let old = self.engine.source();
+        let start: usize = old
             .chars()
             .zip(new.chars())
-            .position(|(a, b)| a != b)
-            .unwrap_or(std::cmp::min(old.len(), new.len()));
-
-        // Find last differing position
-        let old_rev: Vec<_> = old.chars().rev().collect();
-        let new_rev: Vec<_> = new.chars().rev().collect();
-        let end_offset = old_rev
-            .iter()
-            .zip(new_rev.iter())
-            .position(|(a, b)| a != b)
-            .unwrap_or(std::cmp::min(old.len(), new.len()));
-
-        let old_end = old.len().saturating_sub(end_offset);
-        let new_end = new.len().saturating_sub(end_offset);
-
-        // Make sure start doesn't exceed end
-        let start = std::cmp::min(start, old_end);
-        let replacement = &new[start..new_end];
-
-        Some(TextEdit::replace(
-            TextRange::new(TextSize::from(start as u32), TextSize::from(old_end as u32)),
-            replacement,
-        ))
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        let suffix: usize = old[start..]
+            .chars()
+            .rev()
+            .zip(new[start..].chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        TextEdit::replace(
+            TextRange::new(start as TextSize, (old.len() - suffix) as TextSize),
+            &new[start..new.len() - suffix],
+        )
     }
 
     /// Get the cached green tree if available.
     pub fn cached_tree(&self) -> Option<&GreenNode> {
-        self.cached_green.as_ref()
+        self.engine.tree()
     }
 
     /// Clear the cache.
     pub fn clear_cache(&mut self) {
-        self.cached_green = None;
-        self.cached_source.clear();
-        self.change_tracker.clear_pending();
+        self.engine = IncrementalParserEngine::new();
     }
 
-    /// Get the change tracker version.
+    /// Number of explicit edits applied by this parser.
     pub fn version(&self) -> u64 {
-        self.change_tracker.version()
+        self.version
     }
 }
 

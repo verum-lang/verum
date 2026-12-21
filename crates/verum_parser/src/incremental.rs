@@ -11,28 +11,30 @@
 //!
 //! # Usage
 //!
-//! ```rust,ignore
+//! ```
 //! use verum_parser::incremental::IncrementalParserEngine;
 //! use verum_syntax::{TextEdit, TextRange};
 //!
 //! let mut engine = IncrementalParserEngine::new();
 //!
 //! // Initial parse
-//! let tree = engine.parse_full("fn foo() { }");
+//! engine.parse_full("fn foo() { }");
 //!
 //! // Incremental update
 //! let edit = TextEdit::replace(TextRange::new(3, 6), "bar");
-//! let new_tree = engine.apply_edit(&tree, &edit, "fn foo() { }");
+//! let new_tree = engine.apply_edit(edit);
+//! assert_eq!(new_tree.text(), "fn bar() { }");
 //! ```
 
 use std::time::Instant;
 
+use verum_common::List;
 use verum_syntax::{
-    ChangeTracker, GreenBuilder, GreenNode, IncrementalEngine, IncrementalStats, LspChange,
-    LspRange, ReparseContext, SyntaxKind, TextEdit, TextRange, TextSize, lsp_change_to_edit,
+    ChangeTracker, GreenNode, IncrementalEngine, IncrementalStats, LspChange, LspRange,
+    ReparseContext, SyntaxKind, TextEdit, TextRange, TextSize, lsp_change_to_edit,
 };
 
-use crate::syntax_bridge::{EventBasedParse, EventBasedParser};
+use crate::syntax_bridge::EventBasedParser;
 
 // ============================================================================
 // Parser-Integrated Incremental Engine
@@ -54,6 +56,8 @@ pub struct IncrementalParserEngine {
     source: String,
     /// Current green tree (if parsed).
     tree: Option<GreenNode>,
+    /// Recovery diagnostics are relative to the complete source file.
+    errors: List<verum_syntax::ParseError>,
 }
 
 impl IncrementalParserEngine {
@@ -64,6 +68,7 @@ impl IncrementalParserEngine {
             change_tracker: ChangeTracker::new(),
             source: String::new(),
             tree: None,
+            errors: List::new(),
         }
     }
 
@@ -81,6 +86,7 @@ impl IncrementalParserEngine {
 
         let parse = EventBasedParser::parse_source(source);
         self.tree = Some(parse.green.clone());
+        self.errors = parse.errors.into();
 
         parse.green
     }
@@ -93,6 +99,10 @@ impl IncrementalParserEngine {
     /// Get the current tree (if parsed).
     pub fn tree(&self) -> Option<&GreenNode> {
         self.tree.as_ref()
+    }
+
+    pub(crate) fn errors(&self) -> &[verum_syntax::ParseError] {
+        &self.errors
     }
 
     /// Get incremental parsing statistics.
@@ -119,24 +129,31 @@ impl IncrementalParserEngine {
 
     /// Apply a single edit and return the new tree.
     pub fn apply_edit(&mut self, edit: TextEdit) -> GreenNode {
-        // If no tree exists, parse first
-        if self.tree.is_none() {
-            let source = self.source.clone();
-            self.parse_full(&source);
+        // Recovery may change the extent of another declaration. Re-establish
+        // a clean baseline before relying on any previously inferred boundaries.
+        let Some(tree) = &self.tree else {
+            return self.parse_full(&edit.apply(&self.source));
+        };
+        if !self.errors.is_empty() {
+            return self.parse_full(&edit.apply(&self.source));
         }
 
-        let tree = self.tree.clone().unwrap();
-        let source = self.source.clone();
-
-        let new_tree =
-            self.engine
-                .apply_edit(&tree, &edit, Self::reparse_with_context_static, &source);
-
-        // Update source
-        self.source = edit.apply(&source);
+        let new_tree = self.engine.apply_edit(
+            tree,
+            &edit,
+            |source, context| match context {
+                ReparseContext::Module | ReparseContext::Unknown => {
+                    let parse = EventBasedParser::parse_source(source);
+                    self.errors = parse.errors.into();
+                    parse.green
+                }
+                _ => Self::reparse_fragment(source, context),
+            },
+            &self.source,
+        );
+        self.source = edit.apply(&self.source);
         self.tree = Some(new_tree.clone());
         self.change_tracker.update_hash(&self.source);
-
         new_tree
     }
 
@@ -158,23 +175,8 @@ impl IncrementalParserEngine {
         self.change_tracker.clear_pending();
 
         for edit in edits {
-            // Get or create tree first
-            if self.tree.is_none() {
-                let source = self.source.clone();
-                self.parse_full(&source);
-            }
-            let tree = self.tree.clone().unwrap();
-            let source = self.source.clone();
-
-            let new_tree =
-                self.engine
-                    .apply_edit(&tree, &edit, Self::reparse_with_context_static, &source);
-
-            self.source = edit.apply(&source);
-            self.tree = Some(new_tree);
+            self.apply_edit(edit);
         }
-
-        self.change_tracker.update_hash(&self.source);
         self.tree.clone().unwrap()
     }
 
@@ -186,11 +188,13 @@ impl IncrementalParserEngine {
 
     /// Apply multiple LSP-style content changes (e.g., from didChange).
     pub fn apply_lsp_changes(&mut self, changes: Vec<LspChange>) -> GreenNode {
+        // Each didChange range is expressed in the revision produced by the
+        // preceding change, unlike a batch of edits in original coordinates.
+        let mut tree = self.apply_pending_edits();
         for change in changes {
-            let edit = lsp_change_to_edit(change, &self.source);
-            self.record_edit(edit);
+            tree = self.apply_lsp_change(change);
         }
-        self.apply_pending_edits()
+        tree
     }
 
     /// Check if incremental parsing is beneficial for the current edits.
@@ -219,39 +223,27 @@ impl IncrementalParserEngine {
         }
     }
 
-    /// Reparse source with the appropriate context (static version for use in closures).
-    fn reparse_with_context_static(source: &str, context: ReparseContext) -> GreenNode {
-        match context {
-            ReparseContext::Module => {
-                let parse = EventBasedParser::parse_source(source);
-                parse.green
-            }
-            ReparseContext::Item => {
-                let parse = EventBasedParser::parse_item(source);
-                parse.green
-            }
-            ReparseContext::Block => {
-                let parse = EventBasedParser::parse_block(source);
-                parse.green
-            }
-            ReparseContext::Statement => {
-                let parse = EventBasedParser::parse_statement(source);
-                parse.green
-            }
-            ReparseContext::Expression => {
-                let parse = EventBasedParser::parse_expression(source);
-                parse.green
-            }
-            ReparseContext::Type => {
-                let parse = EventBasedParser::parse_type(source);
-                parse.green
-            }
-            ReparseContext::Unknown => {
-                // Fall back to full module parse
-                let parse = EventBasedParser::parse_source(source);
-                parse.green
-            }
+    /// Fragment entry points expose a file envelope for standalone callers.
+    /// A splice needs only the single closed grammar node inside it. Returning
+    /// the envelope declines the splice and requests a module reparse.
+    fn reparse_fragment(source: &str, context: ReparseContext) -> GreenNode {
+        let parse = match context {
+            ReparseContext::Item => EventBasedParser::parse_item(source),
+            ReparseContext::Block => EventBasedParser::parse_block(source),
+            ReparseContext::Statement => EventBasedParser::parse_statement(source),
+            ReparseContext::Expression => EventBasedParser::parse_expression(source),
+            ReparseContext::Type => EventBasedParser::parse_type(source),
+            ReparseContext::Module | ReparseContext::Unknown => unreachable!(),
+        };
+        if parse.ok()
+            && let [child] = parse.green.children()
+            && let Some(node) = child.as_node()
+            && let Some(last) = node.tokens().filter(|t| !t.kind().is_trivia()).last()
+            && matches!(last.kind(), SyntaxKind::R_BRACE | SyntaxKind::SEMICOLON)
+        {
+            return node.clone();
         }
+        parse.green
     }
 }
 
@@ -277,23 +269,14 @@ pub struct IncrementalDocument {
     engine: IncrementalParserEngine,
     /// Document version (for LSP).
     version: i32,
-    /// Parse errors from the last parse.
-    errors: Vec<verum_syntax::ParseError>,
 }
 
 impl IncrementalDocument {
     /// Create a new document with initial content.
     pub fn new(content: &str, version: i32) -> Self {
-        let mut engine = IncrementalParserEngine::new();
-        let parse = EventBasedParser::parse_source(content);
-        engine.source = content.to_string();
-        engine.tree = Some(parse.green);
-        engine.change_tracker = ChangeTracker::with_content(content);
-
         Self {
-            engine,
+            engine: IncrementalParserEngine::with_source(content),
             version,
-            errors: parse.errors,
         }
     }
 
@@ -314,12 +297,12 @@ impl IncrementalDocument {
 
     /// Get parse errors from the last parse.
     pub fn errors(&self) -> &[verum_syntax::ParseError] {
-        &self.errors
+        self.engine.errors()
     }
 
     /// Check if the document parsed without errors.
     pub fn is_valid(&self) -> bool {
-        self.errors.is_empty()
+        self.errors().is_empty()
     }
 
     /// Get parsing statistics.
@@ -331,27 +314,13 @@ impl IncrementalDocument {
     pub fn apply_changes(&mut self, changes: Vec<LspChange>, version: i32) {
         self.version = version;
 
-        for change in changes {
-            let edit = lsp_change_to_edit(change, self.engine.source());
-            self.engine.record_edit(edit);
-        }
-
-        // Apply all pending changes
-        let tree = self.engine.apply_pending_edits();
-
-        // Re-parse to collect errors (the tree is already updated)
-        let parse = EventBasedParser::parse_source(self.engine.source());
-        self.errors = parse.errors;
+        self.engine.apply_lsp_changes(changes);
     }
 
     /// Update the entire document content (full sync).
     pub fn set_content(&mut self, content: &str, version: i32) {
         self.version = version;
-        let parse = EventBasedParser::parse_source(content);
-        self.engine.source = content.to_string();
-        self.engine.tree = Some(parse.green);
-        self.engine.change_tracker = ChangeTracker::with_content(content);
-        self.errors = parse.errors;
+        self.engine.parse_full(content);
     }
 }
 
@@ -419,16 +388,8 @@ pub fn benchmark_incremental_vs_full(
     let incremental_avg = incremental_total / iterations as u64;
     let full_avg = full_total / iterations as u64;
 
-    // Compare trees
-    let trees_equal = match (&incremental_tree, &full_tree) {
-        (Some(inc), Some(full)) => {
-            // Compare by text reconstruction (semantic equality)
-            let inc_text: String = inc.text();
-            let full_text: String = full.text();
-            inc_text == full_text
-        }
-        _ => false,
-    };
+    // Text alone cannot detect shifted token kinds or nested file roots.
+    let trees_equal = incremental_tree.is_some() && incremental_tree == full_tree;
 
     BenchmarkResult {
         incremental_ns: incremental_avg,

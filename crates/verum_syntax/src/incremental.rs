@@ -606,77 +606,85 @@ impl IncrementalEngine {
         false
     }
 
+    /// The first and last significant tokens delimit a stable fragment. Trivia
+    /// outside them can belong to the adjacent sibling after an edit. In
+    /// particular, starting a comment just after ';' can consume that sibling.
+    fn fragment_interior(node: &GreenNode) -> Option<TextRange> {
+        let mut offset = 0;
+        let mut first_end = None;
+        let mut last_start = 0;
+        for token in node.tokens() {
+            if token.kind() == SyntaxKind::EOF {
+                return None;
+            }
+            if !token.kind().is_trivia() {
+                first_end.get_or_insert(offset + token.width());
+                last_start = offset;
+            }
+            offset += token.width();
+        }
+        let first_end = first_end?;
+        (first_end <= last_start).then(|| TextRange::new(first_end, last_start))
+    }
+
     /// Apply an edit to the green tree incrementally.
     ///
-    /// Returns the new root node with the edit applied.
+    /// The callback must return the replacement node itself. If the rule cannot
+    /// consume exactly one node, it may return its source-file envelope. An
+    /// incompatible replacement causes a retry on the complete module.
     pub fn apply_edit<F>(
         &mut self,
         root: &GreenNode,
         edit: &TextEdit,
-        reparse_fn: F,
+        mut reparse_fn: F,
         source: &str,
     ) -> GreenNode
     where
-        F: FnOnce(&str, ReparseContext) -> GreenNode,
+        F: FnMut(&str, ReparseContext) -> GreenNode,
     {
         let start_time = Instant::now();
-
-        // Find affected subtree
-        let affected = match self.find_affected_subtree(root, edit) {
-            Some(a) => a,
-            None => {
-                // Fallback to full reparse
-                let new_source = edit.apply(source);
-                self.stats.full_parses += 1;
-                self.stats.full_parse_time_us += start_time.elapsed().as_micros() as u64;
-                return reparse_fn(&new_source, ReparseContext::Module);
+        if let Some(affected) = self.find_affected_subtree(root, edit)
+            && !affected.path.is_empty()
+            && !matches!(
+                affected.context,
+                ReparseContext::Module | ReparseContext::Unknown
+            )
+            && root.width() as usize == source.len()
+        {
+            let start = affected.start_offset;
+            let end = start + affected.node.width();
+            if let Some(bounds) = Self::fragment_interior(&affected.node)
+                && start + bounds.start() <= edit.range.start()
+                && edit.range.end() <= start + bounds.end()
+                && let Some(fragment) = source.get(start as usize..end as usize)
+            {
+                let local_edit = TextEdit::replace(
+                    TextRange::new(edit.range.start() - start, edit.range.end() - start),
+                    edit.new_text.as_str(),
+                );
+                let text = local_edit.apply(fragment);
+                let replacement = reparse_fn(&text, affected.context);
+                if replacement.kind() == affected.node.kind()
+                    && replacement.width() as usize == text.len()
+                    && let Some(new_bounds) = Self::fragment_interior(&replacement)
+                    && new_bounds.start() == bounds.start()
+                    && replacement.width() - new_bounds.end()
+                        == affected.node.width() - bounds.end()
+                {
+                    let result = self.rebuild_with_replacement(root, &affected.path, replacement);
+                    self.stats.incremental_parses += 1;
+                    self.stats.incremental_time_us += start_time.elapsed().as_micros() as u64;
+                    self.stats.nodes_reused += self.count_shared_nodes(root, &affected.path);
+                    self.stats.nodes_recreated += affected.path.len() as u64 + 1;
+                    self.stats.bytes_saved += source.len().saturating_sub(text.len()) as u64;
+                    return result;
+                }
             }
-        };
-
-        // If edit affects root or path is empty, or context is unknown, full reparse
-        if affected.path.is_empty() || affected.context == ReparseContext::Unknown {
-            let new_source = edit.apply(source);
-            self.stats.full_parses += 1;
-            self.stats.full_parse_time_us += start_time.elapsed().as_micros() as u64;
-            return reparse_fn(&new_source, ReparseContext::Module);
         }
 
-        // Extract the source text for the affected subtree
-        let subtree_start = affected.start_offset as usize;
-        let subtree_end = subtree_start + affected.node.width() as usize;
-
-        // Validate bounds
-        if subtree_end > source.len() {
-            let new_source = edit.apply(source);
-            self.stats.full_parses += 1;
-            self.stats.full_parse_time_us += start_time.elapsed().as_micros() as u64;
-            return reparse_fn(&new_source, ReparseContext::Module);
-        }
-
-        // Apply edit to get new subtree source
-        let subtree_source = &source[subtree_start..subtree_end];
-        let local_edit = TextEdit {
-            range: TextRange::new(
-                edit.range.start().saturating_sub(affected.start_offset),
-                edit.range.end().saturating_sub(affected.start_offset),
-            ),
-            new_text: edit.new_text.clone(),
-        };
-        let new_subtree_source = local_edit.apply(subtree_source);
-
-        // Reparse the subtree with appropriate context
-        let new_subtree = reparse_fn(&new_subtree_source, affected.context);
-
-        // Rebuild the tree with the new subtree
-        let result = self.rebuild_with_replacement(root, &affected.path, new_subtree);
-
-        // Update statistics
-        self.stats.incremental_parses += 1;
-        self.stats.incremental_time_us += start_time.elapsed().as_micros() as u64;
-        self.stats.nodes_reused += self.count_shared_nodes(root, &affected.path);
-        self.stats.nodes_recreated += affected.path.len() as u64 + 1;
-        self.stats.bytes_saved += source.len().saturating_sub(new_subtree_source.len()) as u64;
-
+        let result = reparse_fn(&edit.apply(source), ReparseContext::Module);
+        self.stats.full_parses += 1;
+        self.stats.full_parse_time_us += start_time.elapsed().as_micros() as u64;
         result
     }
 

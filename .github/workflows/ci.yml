@@ -343,16 +343,14 @@ jobs:
         timeout-minutes: 20
         run: cargo test --locked --tests -p verum_codegen -p verum_integration_tests
 
-      # verum_lsp tier: measured green locally 2026-08-07 — 81 tests
-      # across 4 targets, 0.03s wall, zero carve-outs.
-      #
-      # `verum_parser` is NOT here and cannot be yet: 77 of its 78
-      # integration tests pass, and the one that does not
-      # (test_error_recovery_invalid_expression) asserts that `1 ++ 2`
-      # is a syntax error — an open LANGUAGE decision (T0643), since
-      # grammar/verum.ebnf has no `++` while L1/L2 specs depend on it
-      # working. Silencing it would erase the question; adding the
-      # crate red would get the whole tier silenced.
+      # Comparing reconstructed text alone misses shifted token kinds and
+      # extra file roots that accumulate across successive editor changes.
+      - name: Verify lossless proof tokens and incremental editor revisions
+        timeout-minutes: 5
+        run: >
+          cargo test --locked -p verum_parser
+          --test proof_declaration_events --test incremental_proof_replay
+
       - name: Run tests/ for verum_lsp
         timeout-minutes: 15
         run: cargo test --locked --tests -p verum_lsp
