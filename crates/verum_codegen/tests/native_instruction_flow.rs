@@ -415,3 +415,86 @@ fn an_indirect_write_or_conflicting_loop_backedge_invalidates_the_callable() {
         }
     }
 }
+
+#[test]
+fn named_owned_affine_tuple_destructuring_runs_and_drops_once_natively() {
+    let source = r#"
+        fn left_drops(delta: Int) -> Int {
+            static mut LEFT: Int = 0;
+            LEFT += delta;
+            LEFT
+        }
+        fn right_drops(delta: Int) -> Int {
+            static mut RIGHT: Int = 0;
+            RIGHT += delta;
+            RIGHT
+        }
+        type affine Piece is { side: Int, digit: Int };
+        implement Drop for Piece {
+            fn drop(&mut self) {
+                if self.side == 1 { let _ = left_drops(1); } else { let _ = right_drops(1); }
+            }
+        }
+        fn make_pair() -> (Piece, Piece) {
+            (Piece { side: 1, digit: 7 }, Piece { side: 2, digit: 3 })
+        }
+        fn probe() -> Int {
+            let l0 = left_drops(0);
+            let r0 = right_drops(0);
+            let mut sum = 0;
+            {
+                let entry = make_pair();
+                {
+                    let (key, value) = entry;
+                    sum = key.digit * 10 + value.digit;
+                    if left_drops(0) != l0 || right_drops(0) != r0 { return -1; }
+                }
+                if left_drops(0) != l0 + 1 || right_drops(0) != r0 + 1 { return -2; }
+            }
+            if left_drops(0) != l0 + 1 || right_drops(0) != r0 + 1 { return -3; }
+            {
+                let partial = make_pair();
+                {
+                    let (kept, _) = partial;
+                    if kept.digit != 7 || left_drops(0) != l0 + 1 || right_drops(0) != r0 + 1 { return -4; }
+                }
+                if left_drops(0) != l0 + 2 || right_drops(0) != r0 + 1 { return -5; }
+            }
+            if left_drops(0) == l0 + 2 && right_drops(0) == r0 + 2 { sum } else { -6 }
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let mut codegen = verum_vbc::codegen::VbcCodegen::with_config(
+        verum_vbc::codegen::CodegenConfig::new("tuple_native"),
+    );
+    let drop_proto = Parser::new(
+        "module core.base.protocols; public type Drop is protocol { fn drop(&mut self); };",
+    )
+    .parse_module()
+    .unwrap();
+    codegen.collect_unit_declarations(&[&drop_proto, &ast]).unwrap();
+    codegen
+        .compile_unit_items(&[&drop_proto, &ast], verum_vbc::codegen::ItemFailurePolicy::Strict)
+        .unwrap();
+    let module = codegen.finalize_module_from_state().unwrap();
+    let wire = attach_bodies(
+        deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap(),
+    );
+    for module in [module, wire] {
+        let entry = module.find_function_by_name("tuple_native.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(module.clone())).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+        native_library::with_library(
+            &module,
+            &[("tuple_native.probe", "invoke_probe")],
+            |library| {
+                // SAFETY: the emitted adapter exports the source nullary Int signature.
+                let result = unsafe {
+                    library.get::<unsafe extern "C" fn() -> i64>(b"invoke_probe").unwrap()()
+                };
+                assert_eq!(result, 73);
+            },
+        );
+    }
+}

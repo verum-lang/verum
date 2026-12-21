@@ -516,3 +516,195 @@ fn destructuring_the_only_affine_field_moves_cleanup_to_the_returned_owner() {
         assert_eq!(value.try_as_i64(), Some(7));
     }
 }
+
+#[test]
+fn named_owned_affine_tuple_transfers_each_constituent_once() {
+    let body = r#"
+        type PairAlias<T> is T;
+        fn make_pair(a: &mut Count, b: &mut Count) -> (Handle, Handle) {
+            (Handle { counter: a, digit: 7 }, Handle { counter: b, digit: 3 })
+        }
+        fn take_param(entry: (Handle, Handle)) -> Int {
+            let (first, second) = entry;
+            first.digit * 10 + second.digit
+        }
+        fn explode_tuple(entry: (Handle, Handle)) {
+            let (kept, _) = entry;
+            if kept.digit == 7 { @intrinsic("panic_impl", "tuple unwind", "tuples", 1, 0); }
+        }
+        fn probe_named() -> Int {
+            let mut a = Count { value: 0 };
+            let mut b = Count { value: 0 };
+            {
+                let entry = make_pair(&mut a, &mut b);
+                {
+                    let (key, value) = entry;
+                    if key.digit != 7 || value.digit != 3 || a.value != 0 || b.value != 0 { return -1; }
+                }
+                if a.value != 7 || b.value != 3 { return -2; }
+            }
+            if a.value == 7 && b.value == 3 { 73 } else { -3 }
+        }
+        fn probe_alias_and_fresh() -> Int {
+            let mut a = Count { value: 0 };
+            let mut b = Count { value: 0 };
+            {
+                let entry: PairAlias<(Handle, Handle)> = make_pair(&mut a, &mut b);
+                let (key, value): (Handle, Handle) = entry;
+                if key.digit != 7 || value.digit != 3 || a.value != 0 || b.value != 0 { return -1; }
+            }
+            if a.value != 7 || b.value != 3 { return -2; }
+            let mut c = Count { value: 0 };
+            let mut d = Count { value: 0 };
+            {
+                let (k, v) = make_pair(&mut c, &mut d);
+                if k.digit != 7 || v.digit != 3 || c.value != 0 || d.value != 0 { return -3; }
+            }
+            if c.value == 7 && d.value == 3 { 73 } else { -4 }
+        }
+        fn probe_param_and_mixed() -> Int {
+            let mut a = Count { value: 0 };
+            let mut b = Count { value: 0 };
+            let digits = take_param(make_pair(&mut a, &mut b));
+            if digits != 73 || a.value != 7 || b.value != 3 { return -1; }
+            let mut c = Count { value: 0 };
+            {
+                let mixed: (Int, Handle) = (70, Handle { counter: &mut c, digit: 3 });
+                let (n, h) = mixed;
+                if n != 70 || h.digit != 3 || c.value != 0 { return -2; }
+            }
+            if c.value != 3 { return -3; }
+            let mut d = Count { value: 0 };
+            {
+                let labeled: (Text, Handle) = ("key", Handle { counter: &mut d, digit: 9 });
+                let (label, h) = labeled;
+                if label != "key" || h.digit != 9 || d.value != 0 { return -4; }
+            }
+            if d.value == 9 { 73 } else { -5 }
+        }
+        fn probe_partial_branch_shadow_and_unwind() -> Int {
+            let mut a = Count { value: 0 };
+            let mut b = Count { value: 0 };
+            {
+                let entry = make_pair(&mut a, &mut b);
+                {
+                    let (kept, _) = entry;
+                    if kept.digit != 7 || a.value != 0 || b.value != 0 { return -1; }
+                }
+                if a.value != 7 || b.value != 0 { return -2; }
+            }
+            if a.value != 7 || b.value != 3 { return -3; }
+
+            let mut c = Count { value: 0 };
+            let mut d = Count { value: 0 };
+            {
+                let entry = make_pair(&mut c, &mut d);
+                if false {
+                    let (x, y) = entry;
+                    if x.digit == y.digit { return -4; }
+                }
+                if c.value != 0 || d.value != 0 { return -5; }
+            }
+            if c.value != 7 || d.value != 3 { return -6; }
+
+            let mut e = Count { value: 0 };
+            let mut f = Count { value: 0 };
+            {
+                let entry = make_pair(&mut e, &mut f);
+                let (entry, second) = entry;
+                if entry.digit != 7 || second.digit != 3 || e.value != 0 || f.value != 0 { return -7; }
+            }
+            if e.value != 7 || f.value != 3 { return -8; }
+
+            let mut g = Count { value: 0 };
+            let mut h = Count { value: 0 };
+            let caught = try { explode_tuple(make_pair(&mut g, &mut h)); false } recover |_| { true };
+            if !caught || g.value != 7 || h.value != 3 { return -9; }
+
+            let copy_pair = (70, 3);
+            let (p, q) = copy_pair;
+            let (r, s) = copy_pair;
+            if p + q == 73 && r + s == 73 { 73 } else { -10 }
+        }
+    "#;
+    for bootstrap in [false, true] {
+        let source = compile(body, bootstrap);
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+        for (stage, image) in [("source", source), ("wire", wire)] {
+            let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+            vm.run_global_ctors().unwrap();
+            for name in [
+                "probe_named",
+                "probe_alias_and_fresh",
+                "probe_param_and_mixed",
+                "probe_partial_branch_shadow_and_unwind",
+            ] {
+                let entry = vm
+                    .module()
+                    .find_function_by_name(&format!("aggregate_transfer.{name}"))
+                    .unwrap();
+                let value = vm.execute_function(entry).unwrap_or_else(|e| {
+                    panic!("{stage} {name} bootstrap={bootstrap}: {e:?}")
+                });
+                assert_eq!(value.try_as_i64(), Some(73), "{stage} {name} bootstrap={bootstrap}");
+            }
+        }
+    }
+}
+
+#[test]
+fn borrowed_field_and_deref_affine_tuple_destructuring_remain_rejected() {
+    let cases = [
+        (
+            "deref_shared_borrow",
+            r#"
+            fn probe() -> Int {
+                let mut a = Count { value: 0 };
+                let mut b = Count { value: 0 };
+                let entry = (Handle { counter: &mut a, digit: 7 }, Handle { counter: &mut b, digit: 3 });
+                let borrowed = &entry;
+                let (x, y) = *borrowed;
+                x.digit + y.digit
+            }
+            "#,
+        ),
+        (
+            "field_move",
+            r#"
+            type BoxedPair is { pair: (Handle, Handle) };
+            fn probe() -> Int {
+                let mut a = Count { value: 0 };
+                let mut b = Count { value: 0 };
+                let box_pair = BoxedPair {
+                    pair: (Handle { counter: &mut a, digit: 7 }, Handle { counter: &mut b, digit: 3 }),
+                };
+                let (x, y) = box_pair.pair;
+                x.digit + y.digit
+            }
+            "#,
+        ),
+    ];
+    for (name, body) in cases {
+        for bootstrap in [false, true] {
+            let result = try_compile(body, bootstrap);
+            match result {
+                Err(_) => {}
+                Ok(module) => {
+                    let wire = verum_vbc::deserialize::deserialize_module_validated(
+                        &serialize_module(&module).unwrap(),
+                    )
+                    .unwrap();
+                    let probe = wire.find_function_by_name("aggregate_transfer.probe").unwrap();
+                    let err = Interpreter::try_new_validated(Arc::new(wire))
+                        .unwrap()
+                        .execute_function(probe)
+                        .expect_err(&format!("{name} bootstrap={bootstrap} must fail"));
+                    assert!(
+                        format!("{err:?}").contains("InvalidOperand") || format!("{err}").contains("clone") || format!("{err}").contains("exclusive"),
+                        "{name}: unexpected error {err:?}"
+                    );
+                }
+            }
+        }
+    }
+}

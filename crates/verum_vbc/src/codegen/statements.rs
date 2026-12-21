@@ -460,14 +460,27 @@ impl VbcCodegen {
         declared: &crate::types::TypeRef,
     ) -> Option<(Reg, verum_common::List<RecordFieldTransfer>)> {
         use verum_ast::PatternKind;
+        use verum_common::ResourceDiscipline;
         let PatternKind::Tuple(parts) = &pattern.kind else { return None };
-        let crate::types::TypeRef::Tuple(fields) = declared else { return None };
+        let expanded = self.expand_declared_alias(declared.clone())?;
+        let crate::types::TypeRef::Tuple(fields) = &expanded else { return None };
+        if fields.is_empty() {
+            return None;
+        }
         // A used match produces one owned value across its returning arms.
-        // A borrowed tuple or a local read cannot supply this obligation.
-        if fields.is_empty() || self.ctx.registers.is_local_register(reg)
-            || !(self.owns_pattern_temporary(value, reg)
-                || matches!(Self::normalized_place(value).kind, verum_ast::ExprKind::Match { .. }))
-        {
+        // A named affine/linear tuple transfers ownership of its bound
+        // elements in place while leaving skipped elements for lexical cleanup.
+        // A borrowed tuple or an unrestricted local read cannot supply this obligation.
+        let temporary = !self.ctx.registers.is_local_register(reg)
+            && (self.owns_pattern_temporary(value, reg)
+                || matches!(Self::normalized_place(value).kind, verum_ast::ExprKind::Match { .. }));
+        let named = !temporary
+            && matches!(
+                self.value_resource_discipline(&expanded),
+                ResourceDiscipline::Affine | ResourceDiscipline::Linear
+            )
+            && self.consumes_named_place(value, reg);
+        if !temporary && !named {
             return None;
         }
         let layout = verum_ast::pattern::TuplePattern::new(parts).ok()?;
@@ -483,7 +496,8 @@ impl VbcCodegen {
                 _ => return None,
             }
         }
-        Some((self.own_pattern_subject(reg, declared), steps))
+        let root = if temporary { self.own_pattern_subject(reg, &expanded) } else { reg };
+        Some((root, steps))
     }
 
     /// Compute the field paths before emitting mutations. Each frame borrows one
@@ -1583,7 +1597,14 @@ impl VbcCodegen {
                 ..
             }) && value.is_some_and(|expr| self.consumes_named_place(expr, reg));
             let aggregate = value.zip(pattern_declaration.as_ref()).and_then(|(expr, declaration)| {
-                if inferred_copy_type.as_ref() == Some(declaration)
+                let matches_tuple_declaration = inferred_copy_type.as_ref().is_some_and(|inferred| {
+                    inferred == declaration
+                        || self
+                            .expand_declared_alias(inferred.clone())
+                            .zip(self.expand_declared_alias(declaration.clone()))
+                            .is_some_and(|(lhs, rhs)| lhs == rhs)
+                });
+                if matches_tuple_declaration
                     && let Some(tuple) = self.owned_tuple_pattern(pattern, expr, reg, declaration)
                 {
                     return Some(tuple);
