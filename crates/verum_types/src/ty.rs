@@ -194,12 +194,53 @@ pub enum EqTerm {
 impl EqTerm {
     /// Visit embedded type-level endpoints mutably in deterministic order.
     pub(crate) fn for_each_type_mut<'a>(&'a mut self, visit: &mut impl FnMut(&'a mut Type)) {
+        match self {
+            EqTerm::Var(_) | EqTerm::Const(_) | EqTerm::Param { .. } => return,
+            EqTerm::Type(ty) => {
+                visit(ty);
+                return;
+            }
+            _ => {}
+        }
         let mut stack: Vec<&'a mut EqTerm> = vec![self];
         while let Some(node) = stack.pop() {
             match node {
                 EqTerm::Type(ty) => visit(ty),
                 EqTerm::App { func, args } => {
                     for arg in args.iter_mut().rev() {
+                        stack.push(arg);
+                    }
+                    stack.push(func);
+                }
+                EqTerm::Lambda { body, .. } | EqTerm::Proj { pair: body, .. } | EqTerm::Refl(body) => {
+                    stack.push(body);
+                }
+                EqTerm::J { proof, motive, base } => {
+                    stack.push(base);
+                    stack.push(motive);
+                    stack.push(proof);
+                }
+                EqTerm::Var(_) | EqTerm::Const(_) | EqTerm::Param { .. } => {}
+            }
+        }
+    }
+
+    /// Visit embedded type-level endpoints by shared reference in deterministic order.
+    pub(crate) fn for_each_type<'a>(&'a self, visit: &mut impl FnMut(&'a Type)) {
+        match self {
+            EqTerm::Var(_) | EqTerm::Const(_) | EqTerm::Param { .. } => return,
+            EqTerm::Type(ty) => {
+                visit(ty);
+                return;
+            }
+            _ => {}
+        }
+        let mut stack: Vec<&'a EqTerm> = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                EqTerm::Type(ty) => visit(ty),
+                EqTerm::App { func, args } => {
+                    for arg in args.iter().rev() {
                         stack.push(arg);
                     }
                     stack.push(func);
@@ -1599,6 +1640,11 @@ impl Type {
         type_substitution::apply_named(self, subst, Self::MAX_NAMED_SUBSTITUTION_DEPTH)
     }
 
+    /// Replace only `Self` with `receiver` without allocating a substitution map.
+    pub(crate) fn try_substitute_self(&self, receiver: &Type) -> Result<Type, Text> {
+        type_substitution::apply_self(self, receiver, Self::MAX_NAMED_SUBSTITUTION_DEPTH)
+    }
+
     // Root plus the admitted 100 nested edges, independent of the Rust stack.
     const MAX_NAMED_SUBSTITUTION_DEPTH: usize = 101;
 
@@ -1619,7 +1665,7 @@ impl Type {
     ) -> Result<(List<TypeVar>, Map<Text, Type>), Text> {
         let mut scoped = substitution.clone();
         for binder in binders {
-            scoped.remove(&Text::from(format!("{binder}")));
+            scoped.remove(&Text::from(binder.display_str()));
         }
         let mut ranges = Set::new();
         for replacement in scoped.values() {
@@ -1949,14 +1995,20 @@ impl Type {
 
     /// Transfer only the checked computational contract; declaration binders,
     /// receiver substitution, contexts and return types stay with their scheme.
-    pub(crate) fn copy_callable_contract(&mut self, checked: &Self) {
+    /// Returns `true` when either contract field changed.
+    pub(crate) fn copy_callable_contract(&mut self, checked: &Self) -> bool {
         if let (
             Self::Function { property_requirement, properties, .. },
             Self::Function { property_requirement: bound, properties: footprint, .. },
         ) = (self, checked) {
-            *property_requirement = bound.clone();
-            *properties = footprint.clone();
+            let changed = *property_requirement != *bound || *properties != *footprint;
+            if changed {
+                *property_requirement = bound.clone();
+                *properties = footprint.clone();
+            }
+            return changed;
         }
+        false
     }
 
     /// Construct a function with DI contexts and an unknown body footprint.
@@ -2734,6 +2786,48 @@ impl Type {
         self.collect_type_variables(&mut vars, false, None)
             .expect("unbounded variable collection has no depth limit");
         vars
+    }
+
+    /// Zero-allocation check equivalent to `!self.free_vars().is_empty()`.
+    pub(crate) fn has_free_vars(&self) -> bool {
+        match self {
+            Type::Var(_) => return true,
+            Type::Unit
+            | Type::Never
+            | Type::Unknown
+            | Type::Bool
+            | Type::Int
+            | Type::Float
+            | Type::Char
+            | Type::Text
+            | Type::RecordField { .. }
+            | Type::Lifetime { .. }
+            | Type::TypeConstructor { .. }
+            | Type::Interval
+            | Type::Universe { .. }
+            | Type::Prop
+            | Type::Placeholder { .. } => return false,
+            Type::Named { args, .. } | Type::Generic { args, .. } | Type::Tuple(args)
+                if args.is_empty() =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        let mut stack: List<&Type> = List::from_iter([self]);
+        while let Some(node) = stack.pop() {
+            match node {
+                Type::Var(_) => return true,
+                Type::ExtensibleRecord { row_var: Some(_), .. } => return true,
+                Type::Forall { .. } | Type::Exists { .. } => {
+                    if !node.free_vars().is_empty() {
+                        return true;
+                    }
+                }
+                _ => node.for_each_child(|child| stack.push(child)),
+            }
+        }
+        false
     }
 
     /// Shared exhaustive traversal for free-variable queries and fresh binder allocation.
@@ -3756,19 +3850,18 @@ impl TypeVar {
     pub fn id(&self) -> usize {
         self.0
     }
+
+    /// Static display spelling matching `fmt::Display` without heap allocation.
+    #[inline]
+    pub(crate) fn display_str(&self) -> &'static str {
+        const LETTERS: [&str; 8] = ["α", "β", "γ", "δ", "ε", "ζ", "η", "θ"];
+        LETTERS.get(self.0).copied().unwrap_or("_")
+    }
 }
 
 impl fmt::Display for TypeVar {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Use Greek letters for first 8 type variables (common case)
-        let letters = ['α', 'β', 'γ', 'δ', 'ε', 'ζ', 'η', 'θ'];
-        if self.0 < letters.len() {
-            write!(f, "{}", letters[self.0])
-        } else {
-            // For larger IDs, show as inferred type placeholder
-            // This is more user-friendly than internal IDs like τ7610
-            write!(f, "_")
-        }
+        f.write_str(self.display_str())
     }
 }
 

@@ -3,6 +3,128 @@
 use super::Type;
 
 impl Type {
+    /// Visit the same slots and order as `for_each_child_mut` by shared reference.
+    pub(crate) fn for_each_child<'a>(&'a self, mut visit: impl FnMut(&'a Type)) {
+        match self {
+            Type::Neutral(term) => {
+                for operand in &term.operands { visit(operand); }
+                visit(&term.sort);
+            }
+            Type::Function {
+                params,
+                return_type,
+                ..
+            } => {
+                for param in params {
+                    visit(param);
+                }
+                visit(return_type);
+            }
+            Type::Named { args, .. } | Type::Generic { args, .. } | Type::Tuple(args) => {
+                for arg in args {
+                    visit(arg);
+                }
+            }
+            Type::Record(fields)
+            | Type::Variant(fields)
+            | Type::ExtensibleRecord { fields, .. } => {
+                for ty in fields.values() {
+                    visit(ty);
+                }
+            }
+            Type::DynProtocol { bounds } => {
+                for bound in bounds {
+                    for ty in bound.args.iter().chain(bound.associated_types.values()) {
+                        visit(ty);
+                    }
+                }
+            }
+            Type::Array { element, size } => {
+                visit(element);
+                if let Some(super::ArrayLength::Value(value)) = size { visit(value); }
+            }
+            Type::Slice { element }
+            | Type::Tensor { element, .. } => visit(element),
+            Type::Reference { inner, .. }
+            | Type::CheckedReference { inner, .. }
+            | Type::UnsafeReference { inner, .. }
+            | Type::Ownership { inner, .. }
+            | Type::Pointer { inner, .. }
+            | Type::VolatilePointer { inner, .. }
+            | Type::GenRef { inner }
+            | Type::Quantified { inner, .. } => visit(inner),
+            Type::Refined { base, .. } | Type::CapabilityRestricted { base, .. } => visit(base),
+            Type::Exists { body, .. } | Type::Forall { body, .. } => visit(body),
+            Type::Meta { ty, .. } => visit(ty),
+            Type::Eq { ty, lhs, rhs } => {
+                visit(ty);
+                lhs.for_each_type(&mut visit);
+                rhs.for_each_type(&mut visit);
+            }
+            Type::Future { output } => visit(output),
+            Type::Generator {
+                yield_ty,
+                return_ty,
+            } => {
+                visit(yield_ty);
+                visit(return_ty);
+            }
+            Type::TypeApp { constructor, args } => {
+                visit(constructor);
+                for arg in args {
+                    visit(arg);
+                }
+            }
+            Type::Pi {
+                param_type,
+                return_type,
+                ..
+            } => {
+                visit(param_type);
+                visit(return_type);
+            }
+            Type::Sigma {
+                fst_type, snd_type, ..
+            } => {
+                visit(fst_type);
+                visit(snd_type);
+            }
+            Type::PathType { space, .. } => visit(space),
+            Type::Partial { element_type, .. } => visit(element_type),
+            Type::Inductive {
+                params, indices, ..
+            } => {
+                for (_, ty) in params {
+                    visit(ty);
+                }
+                for (_, ty) in indices {
+                    visit(ty);
+                }
+            }
+            Type::Coinductive { params, .. } | Type::HigherInductive { params, .. } => {
+                for (_, ty) in params {
+                    visit(ty);
+                }
+            }
+            Type::Unit
+            | Type::Never
+            | Type::Unknown
+            | Type::Bool
+            | Type::Int
+            | Type::Float
+            | Type::Char
+            | Type::Text
+            | Type::Var(_)
+            | Type::RecordField { .. }
+            | Type::Lifetime { .. }
+            | Type::TypeConstructor { .. }
+            | Type::Interval
+            | Type::Universe { .. }
+            | Type::Prop
+            | Type::Placeholder { .. } => {}
+        }
+    }
+
     /// Visit the same slots and order as `map_children`, without cloning a node.
     /// This lets the substitution machine rebuild results and reprocess owned
     /// type applications while retaining declaration-owned metadata.

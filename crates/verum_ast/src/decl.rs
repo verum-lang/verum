@@ -344,7 +344,7 @@ impl ItemKind {
 ///  body
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
+#[derive(Debug, Clone, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
 pub struct FunctionDecl {
     pub visibility: Visibility,
     pub is_async: bool,
@@ -555,6 +555,40 @@ pub struct FunctionDecl {
     pub attributes: List<Attribute>,
     pub body: Maybe<FunctionBody>,
     pub span: Span,
+}
+
+impl PartialEq for FunctionDecl {
+    fn eq(&self, other: &Self) -> bool {
+        self.span == other.span
+            && self.name == other.name
+            && self.visibility == other.visibility
+            && self.is_async == other.is_async
+            && self.is_meta == other.is_meta
+            && self.stage_level == other.stage_level
+            && self.is_pure == other.is_pure
+            && self.is_generator == other.is_generator
+            && self.is_cofix == other.is_cofix
+            && self.is_unsafe == other.is_unsafe
+            && self.is_transparent == other.is_transparent
+            && self.is_variadic == other.is_variadic
+            && self.params.len() == other.params.len()
+            && self.generics.len() == other.generics.len()
+            && self.body.is_some() == other.body.is_some()
+            && self.extern_abi == other.extern_abi
+            && self.generics == other.generics
+            && self.params == other.params
+            && self.return_type == other.return_type
+            && self.throws_clause == other.throws_clause
+            && self.std_attr == other.std_attr
+            && self.contexts == other.contexts
+            && self.generic_where_clause == other.generic_where_clause
+            && self.meta_where_clause == other.meta_where_clause
+            && self.decreases == other.decreases
+            && self.requires == other.requires
+            && self.ensures == other.ensures
+            && self.attributes == other.attributes
+            && self.body == other.body
+    }
 }
 
 impl FunctionDecl {
@@ -1763,7 +1797,7 @@ impl Spanned for ProtocolItem {
 /// @specialize(when(T: Clone + Send))
 /// implement<T> Protocol for Heap<T> { }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
+#[derive(Debug, Clone, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
 pub struct ImplDecl {
     /// Whether this is an unsafe impl (for unsafe traits like Send, Sync)
     /// Grammar: impl_block = [ attribute ] , [ 'unsafe' ] , 'implement' , ...
@@ -1787,6 +1821,21 @@ pub struct ImplDecl {
 
     pub items: List<ImplItem>,
     pub span: Span,
+}
+
+impl PartialEq for ImplDecl {
+    fn eq(&self, other: &Self) -> bool {
+        self.span == other.span
+            && self.is_unsafe == other.is_unsafe
+            && self.items.len() == other.items.len()
+            && self.generics.len() == other.generics.len()
+            && self.specialize_attr == other.specialize_attr
+            && self.kind == other.kind
+            && self.generics == other.generics
+            && self.generic_where_clause == other.generic_where_clause
+            && self.meta_where_clause == other.meta_where_clause
+            && self.items == other.items
+    }
 }
 
 impl Spanned for ImplDecl {

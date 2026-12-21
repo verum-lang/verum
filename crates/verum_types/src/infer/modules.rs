@@ -13798,8 +13798,11 @@ impl TypeChecker {
     pub(super) fn register_variant_type_name_first_wins(&mut self, sig: Text, type_name: Text) {
         let provisional = self.source_type_registration.depth != 0;
         if provisional {
-            self.source_type_registration.variants.names.entry(sig.clone())
-                .or_insert_with(|| self.variant_type_names.get(&sig).cloned());
+            let previous = self.variant_type_names.get(&sig).cloned();
+            self.source_type_registration
+                .variants
+                .names
+                .push((sig.clone(), previous));
         }
         if let Some(existing) = self.variant_type_names.get(&sig) {
             if existing != &type_name {
@@ -20214,8 +20217,6 @@ impl TypeChecker {
                 // Direct: methods declared on the receiver protocol.
                 if let Maybe::Some(proto) = protocol_checker_guard.get_protocol(recv_name) {
                     if let Some(pm) = proto.methods.get(&method_name) {
-                        let substituted = protocol_checker_guard
-                            .substitute_type_params(&pm.ty, &self_subst);
                         let proto_path = verum_ast::ty::Path::single(verum_ast::Ident::new(
                             verum_common::Text::from(recv_name.as_str()),
                             method.span,
@@ -20230,7 +20231,11 @@ impl TypeChecker {
                             let instance = self.prepare_protocol_method_candidate(
                                 recv_name, owner_arguments, &resolved_ty, &method_name, span,
                             )?;
-                            let signature = instance.as_ref().map_or(substituted, |i| i.ty.clone());
+                            let signature = match &instance {
+                                Some(i) => i.ty.clone(),
+                                None => protocol_checker_guard
+                                    .substitute_type_params(&pm.ty, &self_subst),
+                            };
                             candidates.push((proto_path, signature, instance));
                         }
                     }
@@ -20276,8 +20281,6 @@ impl TypeChecker {
                         continue;
                     }
                     seen_protocols.insert(sub_name.clone());
-                    let substituted =
-                        protocol_checker_guard.substitute_type_params(&sub_ty, &self_subst);
                     let sub_path = verum_ast::ty::Path::single(verum_ast::Ident::new(
                         sub_name,
                         method.span,
@@ -20285,7 +20288,11 @@ impl TypeChecker {
                     let instance = self.prepare_protocol_method_candidate(
                         &self.path_to_string(&sub_path), &[], &resolved_ty, &method_name, span,
                     )?;
-                    let signature = instance.as_ref().map_or(substituted, |i| i.ty.clone());
+                    let signature = match &instance {
+                        Some(i) => i.ty.clone(),
+                        None => protocol_checker_guard
+                            .substitute_type_params(&sub_ty, &self_subst),
+                    };
                     candidates.push((sub_path, signature, instance));
                 }
             }
@@ -20382,8 +20389,6 @@ impl TypeChecker {
                             continue;
                         }
                         seen_protocols.insert(sub_name.clone());
-                        let substituted = protocol_checker_guard
-                            .substitute_type_params(&sub_ty, &self_subst);
                         let sub_path = verum_ast::ty::Path::single(verum_ast::Ident::new(
                             sub_name,
                             method.span,
@@ -20391,7 +20396,11 @@ impl TypeChecker {
                         let instance = self.prepare_protocol_method_candidate(
                             &self.path_to_string(&sub_path), &[], &resolved_ty, &method_name, span,
                         )?;
-                        let signature = instance.as_ref().map_or(substituted, |i| i.ty.clone());
+                        let signature = match &instance {
+                            Some(i) => i.ty.clone(),
+                            None => protocol_checker_guard
+                                .substitute_type_params(&sub_ty, &self_subst),
+                        };
                         candidates.push((sub_path, signature, instance));
                     }
                 }
@@ -20469,110 +20478,66 @@ impl TypeChecker {
                     // }
                     if !seen_protocols.contains(&protocol_key) {
                         seen_protocols.insert(protocol_key.clone());
-                        // CRITICAL FIX: Substitute Self with the receiver type.
-                        // Protocol method signatures use Self as a placeholder (e.g., `fn lt(&self, other: &Self)`).
-                        // We must substitute Self with the actual receiver type before type checking arguments.
-                        // Without this, calls like `level1.lt(&level2)` fail with "expected Self, found Level".
-                        let self_substituted_ty =
-                            self.substitute_self_type(&method_ty, &resolved_ty);
-
-                        // CRITICAL FIX: Substitute type parameters from impl's for_type FIRST.
-                        // For generic impls like `implement<T> Iterator for MaybeIter<T>`,
-                        // when calling on `MaybeIter<&Int>`, we need to substitute T -> &Int
-                        // in the method's return type (e.g., `Maybe<T>` -> `Maybe<&Int>`).
-                        // This MUST happen BEFORE instantiating fresh type variables, otherwise
-                        // the fresh variables won't match the substitution keys.
-                        let param_subst =
-                            Self::build_impl_type_subst(&impl_.for_type, &resolved_ty);
-                        let param_substituted_ty =
-                            self.substitute_type_params(&self_substituted_ty, &param_subst);
-
-                        // CRITICAL FIX: Instantiate fresh type variables for:
-                        // 1. Remaining free TypeVars (from the impl)
-                        // 2. Method-level type parameters stored as Named types
-                        //
-
-                        // Protocol impls store method-level type params (e.g., `I` in
-                        // `fn extend<I: Iterator<Item=T>>`) as Named("I") rather than TypeVars.
-                        // The `free_vars()` method doesn't find Named types, so we must also
-                        // look up the protocol definition to find method-level type param names
-                        // and replace those Named types with fresh TypeVars.
-                        let param_substituted_ty = {
-                            let mut subst = crate::ty::Substitution::new();
-
-                            // Part 1: Handle remaining free TypeVars
-                            let free_vars = param_substituted_ty.free_vars();
-                            for var in free_vars {
-                                let fresh = TypeVar::fresh();
-                                subst.insert(var, Type::Var(fresh));
-                            }
-
-                            // Apply TypeVar substitution first
-                            let ty_after_var_subst = if subst.is_empty() {
-                                param_substituted_ty.clone()
-                            } else {
-                                param_substituted_ty.apply_subst(&subst)
-                            };
-
-                            // Part 2: Handle method-level type params stored as Named types
-                            // Look up the protocol definition to get the method's type_param_names
-                            let mut final_ty = ty_after_var_subst;
-                            // Detect remaining Named types that are unresolved type parameters.
-                            // These are single-segment Named types with no args that look like
-                            // type parameter names (e.g., "I", "T", "U") and weren't already
-                            // substituted by param_subst.
-                            let unresolved_type_params =
-                                self.find_unresolved_type_param_names(&final_ty, &param_subst);
-                            for tp_name in unresolved_type_params {
-                                let fresh = TypeVar::fresh();
-                                final_ty = Self::replace_named_with_var(&final_ty, &tp_name, fresh);
-                            }
-
-                            final_ty
-                        };
-
-                        // CRITICAL FIX: Resolve associated type projections like ::Item<SliceIter<Int>>
-                        // Try to resolve using the implementation's associated_types map first,
-                        // but if empty, try using protocol_checker's knowledge of the concrete type.
-                        let substituted_method_ty = if !impl_.associated_types.is_empty() {
-                            self.resolve_associated_type_projections_with_impl(
-                                &param_substituted_ty,
-                                &impl_.associated_types,
-                                &param_subst,
-                            )
+                        let owner_arguments: List<_> = if impl_.protocol_args.is_empty() {
+                            List::new()
                         } else {
-                            // Fall back to normalizing the type to resolve projections
-                            // This uses the protocol_checker to look up associated types
-                            self.normalize_type(&param_substituted_ty)
+                            let param_subst =
+                                Self::build_impl_type_subst(&impl_.for_type, &resolved_ty);
+                            impl_
+                                .protocol_args
+                                .iter()
+                                .map(|argument| self.substitute_type_params(argument, &param_subst))
+                                .collect()
                         };
-
-                        // #[cfg(debug_assertions)]
-                        // if method_name.as_str() == "next" {
-                        //  eprintln!(
-                        //  "[DEBUG impl_lookup] ADDING to candidates: for_type={:?}",
-                        //  impl_.for_type,
-                        //  );
-                        //  eprintln!(
-                        //  " final_substituted={:?}",
-                        //  substituted_method_ty
-                        //  );
-                        // }
-                        #[cfg(debug_assertions)]
-                        if method_name.as_str() == "partial_cmp" {
-                            // eprintln!(
-                            // "[DEBUG impl_lookup] Found partial_cmp in impl: original_ty={:?}, substituted={:?}",
-                            // method_ty,
-                            // substituted_method_ty
-                            // );
-                        }
-                        let owner_arguments: List<_> = impl_.protocol_args.iter()
-                            .map(|argument| self.substitute_type_params(argument, &param_subst))
-                            .collect();
                         let instance = self.prepare_protocol_method_candidate(
-                            &self.path_to_string(&impl_.protocol), &owner_arguments,
-                            &resolved_ty, &method_name, span,
+                            &self.path_to_string(&impl_.protocol),
+                            &owner_arguments,
+                            &resolved_ty,
+                            &method_name,
+                            span,
                         )?;
-                        let signature = instance.as_ref().map_or(substituted_method_ty, |i| i.ty.clone());
+                        let signature = match &instance {
+                            Some(i) => i.ty.clone(),
+                            None => {
+                                let self_substituted_ty =
+                                    self.substitute_self_type(&method_ty, &resolved_ty);
+                                let param_subst =
+                                    Self::build_impl_type_subst(&impl_.for_type, &resolved_ty);
+                                let param_substituted_ty =
+                                    self.substitute_type_params(&self_substituted_ty, &param_subst);
+                                let param_substituted_ty = {
+                                    let mut subst = crate::ty::Substitution::new();
+                                    let free_vars = param_substituted_ty.free_vars();
+                                    for var in free_vars {
+                                        let fresh = TypeVar::fresh();
+                                        subst.insert(var, Type::Var(fresh));
+                                    }
+                                    let ty_after_var_subst = if subst.is_empty() {
+                                        param_substituted_ty.clone()
+                                    } else {
+                                        param_substituted_ty.apply_subst(&subst)
+                                    };
+                                    let mut final_ty = ty_after_var_subst;
+                                    let unresolved_type_params = self
+                                        .find_unresolved_type_param_names(&final_ty, &param_subst);
+                                    for tp_name in unresolved_type_params {
+                                        let fresh = TypeVar::fresh();
+                                        final_ty =
+                                            Self::replace_named_with_var(&final_ty, &tp_name, fresh);
+                                    }
+                                    final_ty
+                                };
+                                if !impl_.associated_types.is_empty() {
+                                    self.resolve_associated_type_projections_with_impl(
+                                        &param_substituted_ty,
+                                        &impl_.associated_types,
+                                        &param_subst,
+                                    )
+                                } else {
+                                    self.normalize_type(&param_substituted_ty)
+                                }
+                            }
+                        };
                         if own_method_ordinal_here > 0 {
                             overload_candidates.push((source_protocol.clone(), own_method_ordinal_here, signature.clone(), instance.clone()));
                             if let Some(source) = declared_method {
@@ -22456,18 +22421,20 @@ impl TypeChecker {
         if let Type::Named { path, args: owner_arguments } = &protocol_lookup_ty {
             {
                 let protocol_name = self.path_to_string(path);
-                // Check if this is a registered protocol
-                let protocol_opt = self
-                    .protocol_checker
-                    .read()
-                    .get_protocol(&protocol_name)
-                    .cloned();
-                if let Maybe::Some(protocol) = protocol_opt {
-                    // Look up the method in the protocol definition
-                    if let Some(proto_method) = protocol.methods.get(&method_name_text) {
+                let protocol_method = {
+                    let checker = self.protocol_checker.read();
+                    checker.get_protocol(&protocol_name).and_then(|protocol| {
+                        protocol
+                            .methods
+                            .get(&method_name_text)
+                            .map(|m| (protocol.name.clone(), m.clone()))
+                    })
+                };
+                if let Maybe::Some((proto_name, proto_method)) = protocol_method {
+                    {
                         // Found the method in the protocol definition!
                         // Substitute Self with the protocol type for method resolution
-                        let applied = self.applied_protocol_method(proto_method, owner_arguments, &protocol_lookup_ty)?;
+                        let applied = self.applied_protocol_method(&proto_method, owner_arguments, &protocol_lookup_ty)?;
                         let method_ty = self.instantiate_applied_protocol_method(&applied, &protocol_lookup_ty, type_args, span)?;
 
                         if let Type::Function {
@@ -22493,8 +22460,8 @@ impl TypeChecker {
 
                             let resolved_return = self.unifier.apply(return_type);
                             let kind = proto_method.receiver_kind();
-                            let member = self.register_selected_protocol_member(span, &method_ty, proto_method,
-                                &protocol.name, owner_arguments, &protocol_lookup_ty, object)?;
+                            let member = self.register_selected_protocol_member(span, &method_ty, &proto_method,
+                                &proto_name, owner_arguments, &protocol_lookup_ty, object)?;
                             return Ok(Some(InferResult::method(resolved_return, kind).with_bound_member(member)));
                         }
                     }
@@ -22518,10 +22485,13 @@ impl TypeChecker {
                     _ => None,
                 };
                 if let Some(pname) = protocol_name_opt {
-                    let protocol_opt =
-                        self.protocol_checker.read().get_protocol(&pname).cloned();
-                    if let Maybe::Some(protocol) = protocol_opt {
-                        if let Some(proto_method) = protocol.methods.get(&method_name_text) {
+                    let proto_method_opt = self
+                        .protocol_checker
+                        .read()
+                        .get_protocol(&pname)
+                        .and_then(|protocol| protocol.methods.get(&method_name_text).cloned());
+                    if let Maybe::Some(proto_method) = proto_method_opt {
+                        {
                             let owner_arguments = match inner { Type::Named { args, .. } | Type::Generic { args, .. } => args.as_slice(), _ => &[] };
                         let applied = self.applied_protocol_method(&proto_method, owner_arguments, inner)?;
                         let method_ty = self.instantiate_applied_protocol_method(&applied, inner, type_args, span)?;

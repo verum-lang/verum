@@ -26,9 +26,22 @@ mod rules;
 
 #[derive(Default)]
 struct VariantRegistrationJournal {
-    names: Map<Text, Option<Text>>,
-    originals: Map<Text, Option<Type>>,
-    orders: Map<Text, Option<List<Type>>>,
+    active: bool,
+    names: List<(Text, Option<Text>)>,
+    originals: List<(Text, Option<Type>)>,
+    orders: List<(Text, Option<List<Type>>)>,
+    alias_targets: List<(Text, Option<Type>)>,
+    alias_params: List<(Text, Option<List<Text>>)>,
+}
+
+impl VariantRegistrationJournal {
+    fn clear(&mut self) {
+        self.names.clear();
+        self.originals.clear();
+        self.orders.clear();
+        self.alias_targets.clear();
+        self.alias_params.clear();
+    }
 }
 
 /// Unifier performs type unification.
@@ -67,7 +80,7 @@ pub struct Unifier {
     protocol_names: std::collections::HashSet<Text>,
     /// Complete declaration-owned parameter telescopes for sum types.
     variant_parameters: Map<Text, List<Type>>,
-    variant_registration_journal: Option<VariantRegistrationJournal>,
+    variant_registration_journal: VariantRegistrationJournal,
     /// Type alias registry: maps alias names to their target types.
     /// E.g., "Byte" -> Named("UInt8"), enabling transparent unification
     /// through aliases like `type Byte is UInt8;`.
@@ -316,7 +329,7 @@ impl Unifier {
             original_variant_types: Map::new(),
             protocol_names: std::collections::HashSet::new(),
             variant_parameters: Map::new(),
-            variant_registration_journal: None,
+            variant_registration_journal: VariantRegistrationJournal::default(),
             type_aliases,
             type_alias_params: Map::new(),
             array_coercible_types,
@@ -349,7 +362,7 @@ impl Unifier {
             original_variant_types: self.original_variant_types.clone(),
             protocol_names: self.protocol_names.clone(),
             variant_parameters: self.variant_parameters.clone(),
-            variant_registration_journal: None,
+            variant_registration_journal: VariantRegistrationJournal::default(),
             type_aliases: Arc::clone(&self.type_aliases),
             type_alias_params: self.type_alias_params.clone(),
             array_coercible_types: self.array_coercible_types.clone(),
@@ -826,10 +839,18 @@ impl Unifier {
     /// Set the variant type names registry for stdlib-agnostic unification.
     /// This should be called when initializing the unifier with type context data.
     pub fn set_variant_type_names(&mut self, registry: Map<Text, Text>) {
-        if let Some(journal) = &mut self.variant_registration_journal {
-            for signature in self.variant_type_names.keys().chain(registry.keys()) {
-                journal.names.entry(signature.clone())
-                    .or_insert_with(|| self.variant_type_names.get(signature).cloned());
+        if self.variant_registration_journal.active {
+            for (signature, prev) in &self.variant_type_names {
+                self.variant_registration_journal
+                    .names
+                    .push((signature.clone(), Some(prev.clone())));
+            }
+            for signature in registry.keys() {
+                if !self.variant_type_names.contains_key(signature) {
+                    self.variant_registration_journal
+                        .names
+                        .push((signature.clone(), None));
+                }
             }
         }
         self.variant_type_names = registry;
@@ -837,26 +858,32 @@ impl Unifier {
 
     /// Register a variant type name mapping.
     pub fn register_variant_type_name(&mut self, signature: Text, type_name: Text) {
-        if let Some(journal) = &mut self.variant_registration_journal {
-            journal.names.entry(signature.clone())
-                .or_insert_with(|| self.variant_type_names.get(&signature).cloned());
-        }
         // Use entry().or_insert to keep FIRST registration (stdlib types registered first
         // should take precedence). This ensures deterministic variant resolution
         // regardless of module registration order.
-        self.variant_type_names
-            .entry(signature)
-            .or_insert(type_name);
+        if !self.variant_type_names.contains_key(&signature) {
+            if self.variant_registration_journal.active {
+                self.variant_registration_journal
+                    .names
+                    .push((signature.clone(), None));
+            }
+            self.variant_type_names.insert(signature, type_name);
+        }
     }
 
     /// Register the original (unsubstituted) variant type definition.
     /// This is needed for Generic<->Variant unification to properly map type arguments.
     pub fn register_original_variant_type(&mut self, type_name: Text, original_type: Type) {
-        if let Some(journal) = &mut self.variant_registration_journal {
-            journal.originals.entry(type_name.clone())
-                .or_insert_with(|| self.original_variant_types.get(&type_name).cloned());
+        if self.variant_registration_journal.active {
+            let previous = self
+                .original_variant_types
+                .insert(type_name.clone(), original_type);
+            self.variant_registration_journal
+                .originals
+                .push((type_name, previous));
+        } else {
+            self.original_variant_types.insert(type_name, original_type);
         }
-        self.original_variant_types.insert(type_name, original_type);
     }
 
     /// Legacy type-only metadata delegates to the same positional telescope.
@@ -865,11 +892,16 @@ impl Unifier {
     }
 
     pub(crate) fn register_variant_parameters(&mut self, type_name: Text, parameters: List<Type>) {
-        if let Some(journal) = &mut self.variant_registration_journal {
-            journal.orders.entry(type_name.clone())
-                .or_insert_with(|| self.variant_parameters.get(&type_name).cloned());
+        if self.variant_registration_journal.active {
+            let previous = self
+                .variant_parameters
+                .insert(type_name.clone(), parameters);
+            self.variant_registration_journal
+                .orders
+                .push((type_name, previous));
+        } else {
+            self.variant_parameters.insert(type_name, parameters);
         }
-        self.variant_parameters.insert(type_name, parameters);
     }
 
     /// The declaration owns both the sum body and its parameter telescope.
@@ -916,29 +948,56 @@ impl Unifier {
     }
 
     pub(crate) fn begin_variant_registration_journal(&mut self) {
-        debug_assert!(self.variant_registration_journal.is_none());
-        self.variant_registration_journal = Some(VariantRegistrationJournal::default());
+        debug_assert!(!self.variant_registration_journal.active);
+        self.variant_registration_journal.clear();
+        self.variant_registration_journal.active = true;
     }
 
     pub(crate) fn finish_variant_registration_journal(&mut self, commit: bool) {
-        let Some(journal) = self.variant_registration_journal.take() else { return; };
-        if commit { return; }
-        for (name, previous) in journal.names {
+        if !self.variant_registration_journal.active {
+            return;
+        }
+        self.variant_registration_journal.active = false;
+        if commit {
+            self.variant_registration_journal.clear();
+            return;
+        }
+        while let Some((name, previous)) = self.variant_registration_journal.names.pop() {
             match previous {
                 Some(value) => { self.variant_type_names.insert(name, value); }
                 None => { self.variant_type_names.remove(&name); }
             }
         }
-        for (name, previous) in journal.originals {
+        while let Some((name, previous)) = self.variant_registration_journal.originals.pop() {
             match previous {
                 Some(value) => { self.original_variant_types.insert(name, value); }
                 None => { self.original_variant_types.remove(&name); }
             }
         }
-        for (name, previous) in journal.orders {
+        while let Some((name, previous)) = self.variant_registration_journal.orders.pop() {
             match previous {
                 Some(value) => { self.variant_parameters.insert(name, value); }
                 None => { self.variant_parameters.remove(&name); }
+            }
+        }
+        while let Some((name, previous)) = self.variant_registration_journal.alias_targets.pop() {
+            match previous {
+                Some(target) => {
+                    if self.type_aliases.get(&name) != Some(&target) {
+                        Arc::make_mut(&mut self.type_aliases).insert(name, target);
+                    }
+                }
+                None => {
+                    if self.type_aliases.contains_key(&name) {
+                        Arc::make_mut(&mut self.type_aliases).remove(&name);
+                    }
+                }
+            }
+        }
+        while let Some((name, previous)) = self.variant_registration_journal.alias_params.pop() {
+            match previous {
+                Some(params) => { self.type_alias_params.insert(name, params); }
+                None => { self.type_alias_params.remove(&name); }
             }
         }
     }
@@ -956,7 +1015,17 @@ impl Unifier {
             // diagnostic via a dedicated pass.
             return;
         }
-        Arc::make_mut(&mut self.type_aliases).insert(alias_name, target);
+        if self.type_aliases.get(&alias_name) == Some(&target) {
+            return;
+        }
+        if self.variant_registration_journal.active {
+            let previous = Arc::make_mut(&mut self.type_aliases).insert(alias_name.clone(), target);
+            self.variant_registration_journal
+                .alias_targets
+                .push((alias_name, previous));
+        } else {
+            Arc::make_mut(&mut self.type_aliases).insert(alias_name, target);
+        }
     }
 
     pub(crate) fn into_type_aliases(self) -> Arc<Map<Text, Type>> {
@@ -1026,7 +1095,14 @@ impl Unifier {
     }
 
     pub fn register_type_alias_params(&mut self, alias_name: Text, params: List<Text>) {
-        self.type_alias_params.insert(alias_name, params);
+        if self.variant_registration_journal.active {
+            let previous = self.type_alias_params.insert(alias_name.clone(), params);
+            self.variant_registration_journal
+                .alias_params
+                .push((alias_name, previous));
+        } else {
+            self.type_alias_params.insert(alias_name, params);
+        }
     }
 
     /// Preserve one lexical alias while a foreign declaration is registered.
@@ -1042,19 +1118,62 @@ impl Unifier {
         binding: (Option<Type>, Option<List<Text>>),
     ) {
         match binding.0 {
-            Some(target) => { Arc::make_mut(&mut self.type_aliases).insert(name.clone(), target); }
-            None => { Arc::make_mut(&mut self.type_aliases).remove(&name); }
+            Some(target) => {
+                if self.type_aliases.get(&name) != Some(&target) {
+                    let previous = Arc::make_mut(&mut self.type_aliases).insert(name.clone(), target);
+                    if self.variant_registration_journal.active {
+                        self.variant_registration_journal
+                            .alias_targets
+                            .push((name.clone(), previous));
+                    }
+                }
+            }
+            None => {
+                if self.type_aliases.contains_key(&name) {
+                    let previous = Arc::make_mut(&mut self.type_aliases).remove(&name);
+                    if self.variant_registration_journal.active && previous.is_some() {
+                        self.variant_registration_journal
+                            .alias_targets
+                            .push((name.clone(), previous));
+                    }
+                }
+            }
         }
         match binding.1 {
-            Some(parameters) => { self.type_alias_params.insert(name, parameters); }
-            None => { self.type_alias_params.remove(&name); }
+            Some(parameters) => {
+                if self.type_alias_params.get(&name) != Some(&parameters) {
+                    let previous = self.type_alias_params.insert(name.clone(), parameters);
+                    if self.variant_registration_journal.active {
+                        self.variant_registration_journal
+                            .alias_params
+                            .push((name, previous));
+                    }
+                }
+            }
+            None => {
+                if self.type_alias_params.contains_key(&name) {
+                    let previous = self.type_alias_params.remove(&name);
+                    if self.variant_registration_journal.active && previous.is_some() {
+                        self.variant_registration_journal
+                            .alias_params
+                            .push((name, previous));
+                    }
+                }
+            }
         }
     }
 
     /// Remove a type alias (used when user types override stdlib aliases)
     pub fn remove_type_alias(&mut self, alias_name: &str) {
         let key: Text = alias_name.into();
-        Arc::make_mut(&mut self.type_aliases).remove(&key);
+        if self.type_aliases.contains_key(&key) {
+            let previous = Arc::make_mut(&mut self.type_aliases).remove(&key);
+            if self.variant_registration_journal.active && previous.is_some() {
+                self.variant_registration_journal
+                    .alias_targets
+                    .push((key, previous));
+            }
+        }
     }
 
     /// Recursively expand type aliases in a type.

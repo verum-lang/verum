@@ -289,7 +289,6 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) staged_heads: crate::protocol::DeclarationHeads,
     pub depth: usize,
     pub failure: Option<Text>,
-    pub aliases: Map<Text, (Option<Type>, Option<verum_common::List<Text>>)>,
     pub protocols: Map<Text, SourceProtocolRegistration>,
     /// Recursive-group `dyn` obligations deferred until every protocol in the
     /// active source registration transaction has its complete definition.
@@ -324,7 +323,6 @@ impl SourceTypeRegistration {
     ) -> Option<SourceTypeRegistrationSeed> {
         if self.depth != 0
             || !self.pending.is_empty()
-            || !self.aliases.is_empty()
             || !self.protocols.is_empty()
             || self.failure.is_some()
         {
@@ -425,17 +423,29 @@ pub(crate) struct SourceProtocolRegistration {
 
 #[derive(Debug, Default)]
 pub(crate) struct SourceVariantRegistration {
-    pub names: Map<Text, Option<Text>>,
-    pub parents: Map<Text, Option<List<Text>>>,
-    pub records: Map<Text, Option<indexmap::IndexMap<Text, Type>>>,
-    pub paths: Map<Text, Option<List<crate::ty::PathConstructor>>>,
-    pub arities: Map<Text, Option<usize>>,
+    pub names: List<(Text, Option<Text>)>,
+    pub parents: List<(Text, Option<List<Text>>)>,
+    pub records: List<(Text, Option<indexmap::IndexMap<Text, Type>>)>,
+    pub paths: List<(Text, Option<List<crate::ty::PathConstructor>>)>,
+    pub arities: List<(Text, Option<usize>)>,
     pub shared_names: Vec<(Text, Text)>,
     pub collisions: List<(Text, Text, Text)>,
 }
 
-fn restore_entries<T>(target: &mut Map<Text, T>, journal: Map<Text, Option<T>>) {
-    for (name, previous) in journal {
+impl SourceVariantRegistration {
+    fn clear(&mut self) {
+        self.names.clear();
+        self.parents.clear();
+        self.records.clear();
+        self.paths.clear();
+        self.arities.clear();
+        self.shared_names.clear();
+        self.collisions.clear();
+    }
+}
+
+fn restore_entries<T>(target: &mut Map<Text, T>, journal: &mut List<(Text, Option<T>)>) {
+    while let Some((name, previous)) = journal.pop() {
         match previous {
             Some(value) => {
                 target.insert(name, value);
@@ -528,14 +538,6 @@ impl super::TypeChecker {
         self.source_type_registration
             .pending
             .insert(key.clone(), declaration.to_source_declaration());
-        // Direct registration also publishes a local spelling. Keep the first
-        // snapshot when a lazy load re-enters this same declaration.
-        for name in [key.clone(), decl_ref.name.name.clone()] {
-            self.source_type_registration
-                .aliases
-                .entry(name.clone())
-                .or_insert_with(|| self.unifier.alias_binding(name.as_str()));
-        }
         if matches!(
             decl_ref.body,
             verum_ast::TypeDeclBody::Protocol(_) | verum_ast::TypeDeclBody::Coinductive(_)
@@ -549,15 +551,11 @@ impl super::TypeChecker {
                     defaults: self.protocols_with_known_defaults.get(&key).cloned(),
                 });
         }
+        let previous_arity = self.type_generics_count.get(&decl_ref.name.name).copied();
         self.source_type_registration
             .variants
             .arities
-            .entry(decl_ref.name.name.clone())
-            .or_insert_with(|| {
-                self.type_generics_count
-                    .get(&decl_ref.name.name)
-                    .copied()
-            });
+            .push((decl_ref.name.name.clone(), previous_arity));
         self.source_type_registration.depth += 1;
         // Eager preparation and lazy loads share the declaration's lexical
         // imports. A prior consumer may have populated the nominal cache
@@ -595,13 +593,14 @@ impl super::TypeChecker {
         if outermost {
             self.source_type_registration.staged_heads.clear();
             self.source_type_registration.staged_aliases.clear();
-            let pending = std::mem::take(&mut self.source_type_registration.pending);
-            let aliases = std::mem::take(&mut self.source_type_registration.aliases);
-            let constructors = std::mem::take(&mut self.source_type_registration.constructor_values);
-            let protocols = std::mem::take(&mut self.source_type_registration.protocols);
-            let pending_dyn_checks =
-                std::mem::take(&mut self.source_type_registration.pending_dyn_checks);
-            if self.source_type_registration.failure.is_none() {
+            if self.source_type_registration.failure.is_none()
+                && !self.source_type_registration.pending_dyn_checks.is_empty()
+            {
+                let pending_dyn_checks: List<_> = self
+                    .source_type_registration
+                    .pending_dyn_checks
+                    .drain(..)
+                    .collect();
                 for (protocol_name, span, available) in pending_dyn_checks {
                     if let Err(error) = self.check_registered_protocol_object_safety(
                         &protocol_name,
@@ -613,14 +612,14 @@ impl super::TypeChecker {
                         break;
                     }
                 }
+            } else {
+                self.source_type_registration.pending_dyn_checks.clear();
             }
             if let Some(failure) = self.source_type_registration.failure.take() {
                 self.ctx.finish_type_definition_journal(false);
                 self.finish_source_variant_registrations(false);
-                for (name, binding) in aliases {
-                    self.unifier.restore_alias_binding(name, binding);
-                }
-                for (name, binding) in protocols {
+                self.source_type_registration.constructor_values.clear();
+                for (name, binding) in self.source_type_registration.protocols.drain() {
                     for publication in binding.publications.into_iter().rev() {
                         self.protocol_checker
                             .write()
@@ -637,13 +636,13 @@ impl super::TypeChecker {
                         }
                     }
                 }
-                for (key, declaration) in &pending {
+                for (key, declaration) in self.source_type_registration.pending.drain() {
                     // Pass one may precede this transaction. Only this exact
                     // declaration owns its restored forward placeholder. Keep
                     // previously accepted carriers and another owner's local
                     // placeholder; the journal already restored their aliases.
-                    for name in [key, &declaration.name.name] {
-                        if matches!(self.ctx.type_defs.get(name), Some(Type::Placeholder { name: owner, .. }) if owner == key)
+                    for name in [&key, &declaration.name.name] {
+                        if matches!(self.ctx.type_defs.get(name), Some(Type::Placeholder { name: owner, .. }) if owner == &key)
                         {
                             self.ctx.type_defs.remove(name);
                         }
@@ -658,8 +657,10 @@ impl super::TypeChecker {
                     }),
                 };
             }
+            self.source_type_registration.protocols.clear();
             self.ctx.finish_type_definition_journal(true);
             self.finish_source_variant_registrations(true);
+            let pending: List<_> = self.source_type_registration.pending.drain().collect();
             for (key, declaration) in &pending {
                 let (arity, alias) = self.completed_protocol_type_authority(key, declaration);
                 self.protocol_checker.write().register_type_declaration_kind(
@@ -676,7 +677,7 @@ impl super::TypeChecker {
             }
             // Lazy loads may finish inside a temporary value scope. Canonical
             // constructor identity survives it only after the entire load succeeds.
-            for (name, constructor) in constructors {
+            for (name, constructor) in self.source_type_registration.constructor_values.drain() {
                 self.ctx.env.insert_root(name, constructor);
             }
             let dependencies = dependencies.expect("outermost registration observes its dependencies");
@@ -765,51 +766,59 @@ impl super::TypeChecker {
 
     pub(super) fn journal_variant_parent(&mut self, name: &Text) {
         if self.source_type_registration.depth != 0 {
+            let previous = self.variant_constructor_parents.get(name).cloned();
             self.source_type_registration
                 .variants
                 .parents
-                .entry(name.clone())
-                .or_insert_with(|| self.variant_constructor_parents.get(name).cloned());
+                .push((name.clone(), previous));
         }
     }
 
     pub(super) fn journal_variant_record(&mut self, name: &Text) {
         if self.source_type_registration.depth != 0 {
+            let previous = self.variant_record_fields.get(name).cloned();
             self.source_type_registration
                 .variants
                 .records
-                .entry(name.clone())
-                .or_insert_with(|| self.variant_record_fields.get(name).cloned());
+                .push((name.clone(), previous));
         }
     }
 
     pub(super) fn journal_variant_paths(&mut self, name: &Text) {
         if self.source_type_registration.depth != 0 {
+            let previous = self.hit_path_constructors.get(name).cloned();
             self.source_type_registration
                 .variants
                 .paths
-                .entry(name.clone())
-                .or_insert_with(|| self.hit_path_constructors.get(name).cloned());
+                .push((name.clone(), previous));
         }
     }
 
     pub(super) fn finish_source_variant_registrations(&mut self, commit: bool) {
         self.unifier.finish_variant_registration_journal(commit);
-        let journal = std::mem::take(&mut self.source_type_registration.variants);
+        let variants = &mut self.source_type_registration.variants;
         if commit {
             // The shared registry only receives complete declaration groups.
             // No failed group's provisional name can escape to another checker.
-            let mut registry = self.protocol_checker.write();
-            for (signature, name) in journal.shared_names {
-                registry.register_variant_type_name(signature, name);
+            if !variants.shared_names.is_empty() {
+                let mut registry = self.protocol_checker.write();
+                for (signature, name) in variants.shared_names.drain(..) {
+                    registry.register_variant_type_name(signature, name);
+                }
             }
-            self.variant_collision_log.extend(journal.collisions);
+            if !variants.collisions.is_empty() {
+                self.variant_collision_log
+                    .extend(variants.collisions.drain(..));
+            }
+            variants.clear();
         } else {
-            restore_entries(&mut self.variant_type_names, journal.names);
-            restore_entries(&mut self.variant_constructor_parents, journal.parents);
-            restore_entries(&mut self.variant_record_fields, journal.records);
-            restore_entries(&mut self.hit_path_constructors, journal.paths);
-            restore_entries(&mut self.type_generics_count, journal.arities);
+            restore_entries(&mut self.variant_type_names, &mut variants.names);
+            restore_entries(&mut self.variant_constructor_parents, &mut variants.parents);
+            restore_entries(&mut self.variant_record_fields, &mut variants.records);
+            restore_entries(&mut self.hit_path_constructors, &mut variants.paths);
+            restore_entries(&mut self.type_generics_count, &mut variants.arities);
+            variants.shared_names.clear();
+            variants.collisions.clear();
         }
     }
 }

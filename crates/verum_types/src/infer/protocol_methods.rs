@@ -486,27 +486,41 @@ impl TypeChecker {
         impl_variables: &List<TypeVar>,
     ) -> Result<TypeScheme> {
         let applied = self.applied_protocol_method(method, arguments, receiver)?;
+        self.scheme_from_applied_protocol_method(applied, receiver, impl_variables)
+    }
+
+    pub(super) fn scheme_from_applied_protocol_method(
+        &self,
+        mut applied: ProtocolMethod,
+        receiver: &Type,
+        impl_variables: &List<TypeVar>,
+    ) -> Result<TypeScheme> {
+        debug_assert!(applied.scope.as_ref().is_none_or(|s| s.binders.owner.is_empty()));
+        let receiver_kind = applied.receiver_kind();
+        let method_name = applied.name;
         let locals = applied
             .scope
-            .as_ref()
-            .map(|scope| scope.binders.local.clone())
+            .as_mut()
+            .map(|scope| std::mem::take(&mut scope.binders.local))
             .unwrap_or_default();
         let mut variables = impl_variables.clone();
         variables.extend(locals.iter().copied());
         let mut scheme = TypeScheme::poly(variables, applied.ty);
         scheme.impl_var_count = impl_variables.len();
         scheme.impl_self_type = Some(receiver.clone());
-        scheme.receiver_kind = method.receiver_kind();
+        scheme.receiver_kind = receiver_kind;
         scheme.explicit_method_vars = Some(locals.iter()
             .map(|variable| Some(crate::context::GenericBinder::Type(*variable))).collect());
         for (name, variable) in applied.type_param_names.iter().zip(&locals) {
-            if let Some(bound) = applied.type_param_bounds.get(name) {
-                scheme.var_type_bounds.insert(*variable, bound.clone());
+            if let Some(bound) = applied.type_param_bounds.remove(name) {
+                scheme.var_type_bounds.insert(*variable, bound);
             }
         }
         if let Some(mut scope) = applied.scope {
             if !scope.scoped_inputs.is_empty() {
-                scheme.inherited_scoped_inputs = Some(verum_common::Shared::new(scope.scoped_inputs.clone()));
+                scheme.inherited_scoped_inputs = Some(verum_common::Shared::new(
+                    std::mem::take(&mut scope.scoped_inputs),
+                ));
             }
             if scope.checks_pure_callable_results
                 && let Type::Function { return_type, .. } = &scheme.ty
@@ -546,14 +560,16 @@ impl TypeChecker {
             let projection_site = scope.result_factory.as_ref().map(|fact|fact.site)
                 .or_else(||scope.result_mutators.as_ref().map(|source|source.site));
             if let Some(site) = projection_site
-                && !receiver.is_declared_self() && receiver.free_vars().is_empty() {
+                && !receiver.is_declared_self() && !receiver.has_free_vars() {
                     let substitution = crate::ty::Substitution::new();
                     let proof = super::call_obligations::CallProjectionScope {
                         declaration: &scope.where_clauses, caller: None, arguments: &substitution, span: site,
                     };
                     for bound in scope.protocol_bounds.values_mut().flat_map(|bounds| bounds.iter_mut()) {
                         for argument in bound.args.iter_mut().chain(bound.associated_types.values_mut()) {
-                            *argument = self.resolve_call_output_projections(argument, &proof)?;
+                            if self.has_associated_projection(argument) {
+                                *argument = self.resolve_call_output_projections(argument, &proof)?;
+                            }
                         }
                     }
             }
@@ -562,7 +578,7 @@ impl TypeChecker {
                     scheme.receiver_results.push(requirement);
                 }
             }
-            scheme.receiver_results.extend(self.default_mutator_requirements(&scope, receiver, &method.name)?);
+            scheme.receiver_results.extend(self.default_mutator_requirements(&scope, receiver, &method_name)?);
             scheme.var_protocol_bounds = scope.protocol_bounds;
             scheme.where_clauses = scope.where_clauses;
             scheme.type_equalities = scope.type_equalities;
@@ -1012,7 +1028,7 @@ impl TypeChecker {
         else {
             return Ok(None);
         };
-        let scheme = self.inherited_protocol_method_scheme(&method, &[], receiver, &List::new())?;
+        let scheme = self.scheme_from_applied_protocol_method(method, receiver, &List::new())?;
         let mut instance = scheme
             .try_instantiate()
             .map_err(|message| invalid(span, message))?;
@@ -1062,7 +1078,7 @@ impl TypeChecker {
         arguments: &List<verum_ast::GenericArg>,
         span: Span,
     ) -> Result<Type> {
-        let scheme = self.inherited_protocol_method_scheme(method, &[], receiver, &List::new())?;
+        let scheme = self.scheme_from_applied_protocol_method(method.clone(), receiver, &List::new())?;
         let instance = self.instantiate_value_instance(&scheme, span)?;
         for (variable, bounds) in &instance.type_bounds {
             for bound in bounds {

@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 use verum_common::{Heap, List, Maybe, Text};
 
 /// An expression in Verum.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
+#[derive(Debug, Clone, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
@@ -45,6 +45,17 @@ pub struct Expr {
     /// `--verify=runtime` modes).
     #[serde(skip)]
     pub resolved_call_target: Option<ResolvedCallTarget>,
+}
+
+impl PartialEq for Expr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.span == other.span
+            && self.check_eliminated == other.check_eliminated
+            && self.ref_kind == other.ref_kind
+            && self.resolved_call_target == other.resolved_call_target
+            && self.kind == other.kind
+    }
 }
 
 impl Expr {

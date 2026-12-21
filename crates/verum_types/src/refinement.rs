@@ -89,7 +89,7 @@ pub enum RefinementBinding {
 /// Example: `x > 0` for positive integers, `len(s) > 5` for non-empty strings
 ///
 /// Five refinement binding rules: (1) Inline T{pred} with implicit "it", (2) Lambda-style "where |x| pred", (3) Sigma-type "x: T where P(x)", (4) Named predicate "where pred_name", (5) Bare "where pred" (deprecated)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct RefinementPredicate {
     /// Immutable predicate syntax shared by type instances. Keeping the AST
     /// out of the node also keeps primitive and variable types compact.
@@ -114,6 +114,17 @@ pub struct RefinementPredicate {
     /// subject is NAMED (`it`, a lambda parameter, a sigma variable),
     /// which is a separate question from where the predicate came from.
     pub provenance: PredicateProvenance,
+}
+
+impl PartialEq for RefinementPredicate {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.span == other.span
+            && self.provenance == other.provenance
+            && self.binding == other.binding
+            && (Arc::ptr_eq(&self.predicate, &other.predicate)
+                || *self.predicate == *other.predicate)
+    }
 }
 
 /// Where a refinement predicate came from — see

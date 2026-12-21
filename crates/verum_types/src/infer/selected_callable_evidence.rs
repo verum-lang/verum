@@ -2817,7 +2817,8 @@ impl TypeChecker {
             }
             match &entry.kind {
                 ItemKind::Function(function)
-                    if function.span == selected.span && function == selected =>
+                    if std::ptr::eq(function, selected)
+                        || (function.span == selected.span && function == selected) =>
                 {
                     if found.is_some() {
                         return None;
@@ -2831,8 +2832,8 @@ impl TypeChecker {
                 ItemKind::Impl(implementation) => {
                     for (index, entry) in implementation.items.iter().enumerate() {
                         if let ImplItemKind::Function(function) = &entry.kind
-                            && function.span == selected.span
-                            && function == selected
+                            && (std::ptr::eq(function, selected)
+                                || (function.span == selected.span && function == selected))
                             && self.cfg_evaluator.should_include(&entry.attributes)
                         {
                             if !matches!(implementation.kind, ImplKind::Inherent(_))

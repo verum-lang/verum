@@ -787,7 +787,14 @@ impl TypeRegistry {
                 && previous.structural_receiver == structural_receiver
                 && previous.constructed_value == constructed_value);
         let declaration = scheme.and_then(|scheme| scheme.callable_source.clone()).filter(|selected| !span.is_empty()
-            && previous.is_none_or(|target| target.ty == ty && target.declaration.as_ref() == Some(selected)));
+            && previous.is_none_or(|target| {
+                target.ty == ty
+                    && target.declaration.as_ref().is_some_and(|prev| {
+                        prev.0 == selected.0
+                            && (std::ptr::eq(&*prev.1, &*selected.1)
+                                || prev.1 == selected.1)
+                    })
+            }));
         let inherited_scoped_inputs = scheme.and_then(|scheme| scheme.inherited_scoped_inputs.as_ref())
             .filter(|slots| !span.is_empty() && previous.is_none_or(|target| {
                 target.ty == ty && target.inherited_scoped_inputs.as_ref() == Some(*slots)

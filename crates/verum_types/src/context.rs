@@ -621,12 +621,15 @@ impl TypeScheme {
         owner: &Text,
         declaration: &verum_ast::FunctionDecl,
         checked: &Type,
-    ) {
-        if self.callable_source.as_ref().is_some_and(|(source_owner, source)|
-            source_owner == owner && &**source == declaration)
-        {
+    ) -> bool {
+        if self.callable_source.as_ref().is_some_and(|(source_owner, source)| {
+            source_owner == owner
+                && (std::ptr::eq(&**source, declaration) || &**source == declaration)
+        }) {
             self.ty.copy_callable_contract(checked);
+            return true;
         }
+        false
     }
 
     pub fn try_instantiate(&self) -> Result<InstantiatedScheme, Text> {
@@ -3307,11 +3310,22 @@ impl Default for TypeEnv {
 
 #[derive(Debug, Clone, Default)]
 struct TypeDefinitionJournal {
-    types: Map<Text, Option<Type>>,
-    aliases: Map<Text, Option<Type>>,
-    module_types: Map<(ModuleId, Text), Option<Type>>,
-    module_aliases: Map<(ModuleId, Text), Option<Type>>,
-    constructors: Map<Text, Option<List<crate::ty::InductiveConstructor>>>,
+    active: bool,
+    types: List<(Text, Option<Type>)>,
+    aliases: List<(Text, Option<Type>)>,
+    module_types: List<((ModuleId, Text), Option<Type>)>,
+    module_aliases: List<((ModuleId, Text), Option<Type>)>,
+    constructors: List<(Text, Option<List<crate::ty::InductiveConstructor>>)>,
+}
+
+impl TypeDefinitionJournal {
+    fn clear(&mut self) {
+        self.types.clear();
+        self.aliases.clear();
+        self.module_types.clear();
+        self.module_aliases.clear();
+        self.constructors.clear();
+    }
 }
 
 /// Type context for the entire type checker.
@@ -3339,7 +3353,7 @@ pub struct TypeContext {
     builtin_type_definitions: Map<Text, Type>,
     /// Exact writes made while a source declaration and its dependencies load.
     /// This journals type namespaces only, not the complete type checker.
-    type_definition_journal: Option<TypeDefinitionJournal>,
+    type_definition_journal: TypeDefinitionJournal,
     /// Module-qualified type definitions
     /// Maps (module_id, type_name) -> Type
     /// Import and re-export system: "mount module.{item1, item2}" for imports, pub use for re-exports, glob imports — Qualified type lookup
@@ -3443,7 +3457,7 @@ impl TypeContext {
             type_defs: Map::new(),
             type_aliases: Map::new(),
             builtin_type_definitions: Map::new(),
-            type_definition_journal: None,
+            type_definition_journal: TypeDefinitionJournal::default(),
             module_type_defs: Map::new(),
             module_type_aliases: Map::new(),
             protocol_impls: Map::new(),
@@ -3463,13 +3477,16 @@ impl TypeContext {
         constructors: List<crate::ty::InductiveConstructor>,
     ) {
         let type_name = type_name.into();
-        if let Some(journal) = &mut self.type_definition_journal {
-            journal
+        if self.type_definition_journal.active {
+            let previous = self
+                .inductive_constructors
+                .insert(type_name.clone(), constructors);
+            self.type_definition_journal
                 .constructors
-                .entry(type_name.clone())
-                .or_insert_with(|| self.inductive_constructors.get(&type_name).cloned());
+                .push((type_name, previous));
+        } else {
+            self.inductive_constructors.insert(type_name, constructors);
         }
-        self.inductive_constructors.insert(type_name, constructors);
     }
 
     /// Get constructors for an inductive type (for exhaustiveness checking)
@@ -3692,12 +3709,6 @@ impl TypeContext {
     #[track_caller]
     pub fn define_type(&mut self, name: impl Into<Text>, ty: Type) {
         let name = name.into();
-        if let Some(journal) = &mut self.type_definition_journal {
-            journal
-                .types
-                .entry(name.clone())
-                .or_insert_with(|| self.type_defs.get(&name).cloned());
-        }
         if let Some(filter) = crate::env_var_cached!("VERUM_TRACE_DEFTYPE")
             && (filter == "1" || filter == name.as_str())
         {
@@ -3722,22 +3733,30 @@ impl TypeContext {
                 name, prev, ty
             );
         }
-        self.type_defs.insert(name, ty);
+        if self.type_definition_journal.active {
+            let previous = self.type_defs.insert(name.clone(), ty);
+            self.type_definition_journal.types.push((name, previous));
+        } else {
+            self.type_defs.insert(name, ty);
+        }
     }
 
     pub(crate) fn begin_type_definition_journal(&mut self) {
-        debug_assert!(self.type_definition_journal.is_none());
-        self.type_definition_journal = Some(TypeDefinitionJournal::default());
+        debug_assert!(!self.type_definition_journal.active);
+        self.type_definition_journal.clear();
+        self.type_definition_journal.active = true;
     }
 
     pub(crate) fn finish_type_definition_journal(&mut self, commit: bool) {
-        let Some(journal) = self.type_definition_journal.take() else {
-            return;
-        };
-        if commit {
+        if !self.type_definition_journal.active {
             return;
         }
-        for (name, previous) in journal.types {
+        self.type_definition_journal.active = false;
+        if commit {
+            self.type_definition_journal.clear();
+            return;
+        }
+        while let Some((name, previous)) = self.type_definition_journal.types.pop() {
             match previous {
                 Some(ty) => {
                     self.type_defs.insert(name, ty);
@@ -3747,7 +3766,7 @@ impl TypeContext {
                 }
             }
         }
-        for (name, previous) in journal.aliases {
+        while let Some((name, previous)) = self.type_definition_journal.aliases.pop() {
             match previous {
                 Some(ty) => {
                     self.type_aliases.insert(name, ty);
@@ -3757,7 +3776,7 @@ impl TypeContext {
                 }
             }
         }
-        for (name, previous) in journal.module_types {
+        while let Some((name, previous)) = self.type_definition_journal.module_types.pop() {
             match previous {
                 Some(ty) => {
                     self.module_type_defs.insert(name, ty);
@@ -3767,7 +3786,7 @@ impl TypeContext {
                 }
             }
         }
-        for (name, previous) in journal.module_aliases {
+        while let Some((name, previous)) = self.type_definition_journal.module_aliases.pop() {
             match previous {
                 Some(ty) => {
                     self.module_type_aliases.insert(name, ty);
@@ -3777,7 +3796,7 @@ impl TypeContext {
                 }
             }
         }
-        for (name, previous) in journal.constructors {
+        while let Some((name, previous)) = self.type_definition_journal.constructors.pop() {
             match previous {
                 Some(constructors) => {
                     self.inductive_constructors.insert(name, constructors);
@@ -3796,12 +3815,6 @@ impl TypeContext {
     /// parameter name leaks (T0683).
     #[track_caller]
     pub fn remove_type(&mut self, name: &Text) {
-        if let Some(journal) = &mut self.type_definition_journal {
-            journal
-                .types
-                .entry(name.clone())
-                .or_insert_with(|| self.type_defs.get(name).cloned());
-        }
         if let Some(filter) = crate::env_var_cached!("VERUM_TRACE_DEFTYPE")
             && (filter == "1" || filter == name.as_str())
         {
@@ -3816,7 +3829,12 @@ impl TypeContext {
                 std::panic::Location::caller()
             );
         }
-        self.type_defs.remove(name);
+        let previous = self.type_defs.remove(name);
+        if self.type_definition_journal.active && previous.is_some() {
+            self.type_definition_journal
+                .types
+                .push((name.clone(), previous));
+        }
     }
 
     /// Iterate over all type definitions.
@@ -3831,16 +3849,17 @@ impl TypeContext {
     /// Import and re-export system: "mount module.{item1, item2}" for imports, pub use for re-exports, glob imports — Module-qualified type definitions
     pub fn define_module_type(&mut self, module_id: ModuleId, name: impl Into<Text>, ty: Type) {
         let name = name.into();
-        if let Some(journal) = &mut self.type_definition_journal {
-            let key = (module_id, name.clone());
-            journal
-                .module_types
-                .entry(key.clone())
-                .or_insert_with(|| self.module_type_defs.get(&key).cloned());
-        }
         // Store in both qualified and unqualified maps for compatibility
-        self.module_type_defs
-            .insert((module_id, name.clone()), ty.clone());
+        if self.type_definition_journal.active {
+            let key = (module_id, name.clone());
+            let previous = self.module_type_defs.insert(key.clone(), ty.clone());
+            self.type_definition_journal
+                .module_types
+                .push((key, previous));
+        } else {
+            self.module_type_defs
+                .insert((module_id, name.clone()), ty.clone());
+        }
         // Also store unqualified if in current module
         if let Maybe::Some(current) = self.current_module()
             && current == module_id
@@ -4008,25 +4027,23 @@ impl TypeContext {
     /// Register a type alias: `type Alias is Target;`
     pub fn define_alias(&mut self, alias_name: impl Into<Text>, target_type: Type) {
         let alias_name = alias_name.into();
-        if let Some(journal) = &mut self.type_definition_journal {
-            journal
+        if self.type_definition_journal.active {
+            let previous = self.type_aliases.insert(alias_name.clone(), target_type);
+            self.type_definition_journal
                 .aliases
-                .entry(alias_name.clone())
-                .or_insert_with(|| self.type_aliases.get(&alias_name).cloned());
+                .push((alias_name, previous));
+        } else {
+            self.type_aliases.insert(alias_name, target_type);
         }
-        self.type_aliases.insert(alias_name, target_type);
     }
 
     /// Remove a type alias (used when user types override stdlib aliases)
     pub fn remove_alias(&mut self, alias_name: &str) {
         let key: Text = alias_name.into();
-        if let Some(journal) = &mut self.type_definition_journal {
-            journal
-                .aliases
-                .entry(key.clone())
-                .or_insert_with(|| self.type_aliases.get(&key).cloned());
+        let previous = self.type_aliases.remove(&key);
+        if self.type_definition_journal.active && previous.is_some() {
+            self.type_definition_journal.aliases.push((key, previous));
         }
-        self.type_aliases.remove(&key);
     }
 
     /// Register a module-qualified type alias
@@ -4037,15 +4054,18 @@ impl TypeContext {
         target_type: Type,
     ) {
         let alias_name = alias_name.into();
-        if let Some(journal) = &mut self.type_definition_journal {
+        if self.type_definition_journal.active {
             let key = (module_id, alias_name.clone());
-            journal
+            let previous = self
+                .module_type_aliases
+                .insert(key.clone(), target_type.clone());
+            self.type_definition_journal
                 .module_aliases
-                .entry(key.clone())
-                .or_insert_with(|| self.module_type_aliases.get(&key).cloned());
+                .push((key, previous));
+        } else {
+            self.module_type_aliases
+                .insert((module_id, alias_name.clone()), target_type.clone());
         }
-        self.module_type_aliases
-            .insert((module_id, alias_name.clone()), target_type.clone());
 
         // Also store unqualified if in current module
         if let Maybe::Some(current) = self.current_module()

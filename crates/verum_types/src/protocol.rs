@@ -717,11 +717,14 @@ pub struct ProtocolMethodScope {
 }
 
 impl ProtocolMethod {
-    /// Substitute the selected owner's argument roster without freshening local binders.
-    pub fn apply_owner(&self, arguments: &[Type], receiver: &Type) -> Result<Self, Text> {
+    fn build_owner_substitution(
+        &self,
+        arguments: &[Type],
+    ) -> Result<crate::ty::Substitution, Text> {
         if self.scope.is_none() && !arguments.is_empty() {
             return Err("protocol method lacks its declaration-owned signature telescope".into());
         }
+        let mut substitution = crate::ty::Substitution::new();
         if let Some(scope) = &self.scope {
             let expected = scope.binders.owner.len();
             if arguments.len() != expected {
@@ -731,11 +734,6 @@ impl ProtocolMethod {
                 )
                 .into());
             }
-        }
-        let mut applied = self.clone();
-        let mut substitution = crate::ty::Substitution::new();
-        let mut values = Map::new();
-        if let Some(scope) = &self.scope {
             for (position, binder) in &scope.binders.owner {
                 let argument = arguments.get(*position).ok_or_else(|| {
                     Text::from("protocol method application lacks a declared owner argument")
@@ -743,54 +741,182 @@ impl ProtocolMethod {
                 binder.bind_argument(argument, &mut substitution)?;
             }
         }
-        values.insert("Self".into(), receiver.clone());
-        let apply = |ty: &Type| -> std::result::Result<Type, Text> {
-            let ty = ty.try_apply_subst(&substitution)?;
-            ty.try_substitute_params(&values)
-        };
-        applied.ty = apply(&self.ty)?;
-        applied.type_param_bounds = self
-            .type_param_bounds
-            .iter()
-            .map(|(name, bounds)| {
-                Ok((
-                    name.clone(),
-                    bounds.iter().map(&apply).collect::<Result<_, Text>>()?,
-                ))
-            })
-            .collect::<std::result::Result<_, Text>>()?;
-        if let Some(scope) = &mut applied.scope {
-            if let Some(body) = &mut scope.result_mutators {
-                for arg in &mut body.arguments { *arg = apply(arg)?; }
-            }
-            for equality in &mut scope.type_equalities {
-                equality.subject = apply(&equality.subject)?;
-                equality.expected = apply(&equality.expected)?;
-            }
-            for clause in &mut scope.where_clauses {
-                clause.ty = apply(&clause.ty)?;
-                for bound in &mut clause.bounds {
-                    for argument in &mut bound.args {
-                        *argument = apply(argument)?;
-                    }
-                    for argument in bound.associated_types.values_mut() {
-                        *argument = apply(argument)?;
-                    }
-                }
-            }
-            scope.binders.owner.clear();
-            for bounds in scope.protocol_bounds.values_mut() {
-                for bound in bounds {
-                    for argument in &mut bound.args {
-                        *argument = apply(argument)?;
-                    }
-                    for argument in bound.associated_types.values_mut() {
-                        *argument = apply(argument)?;
-                    }
-                }
-            }
+        Ok(substitution)
+    }
+
+    #[inline]
+    fn apply_owner_type(
+        ty: &Type,
+        substitution: &crate::ty::Substitution,
+        receiver: &Type,
+        subst_empty: bool,
+        receiver_is_self: bool,
+    ) -> Result<Type, Text> {
+        if subst_empty && receiver_is_self {
+            return ty.try_substitute_self(receiver);
         }
-        Ok(applied)
+        if subst_empty {
+            return ty.try_substitute_self(receiver);
+        }
+        let ty = ty.try_apply_subst(substitution)?;
+        if receiver_is_self {
+            Ok(ty)
+        } else {
+            ty.try_substitute_self(receiver)
+        }
+    }
+
+    /// Lightweight variant of `apply_owner` that applies owner arguments and
+    /// `Self` to `self.ty` only, avoiding cloning `scope` and `type_param_bounds`.
+    pub fn apply_owner_ty(&self, arguments: &[Type], receiver: &Type) -> Result<Type, Text> {
+        let substitution = self.build_owner_substitution(arguments)?;
+        let subst_empty = substitution.is_empty();
+        let receiver_is_self = receiver.is_declared_self();
+        Self::apply_owner_type(&self.ty, &substitution, receiver, subst_empty, receiver_is_self)
+    }
+
+    /// Substitute the selected owner's argument roster without freshening local binders.
+    pub fn apply_owner(&self, arguments: &[Type], receiver: &Type) -> Result<Self, Text> {
+        let substitution = self.build_owner_substitution(arguments)?;
+        let subst_empty = substitution.is_empty();
+        let receiver_is_self = receiver.is_declared_self();
+        let apply = |ty: &Type| -> std::result::Result<Type, Text> {
+            Self::apply_owner_type(ty, &substitution, receiver, subst_empty, receiver_is_self)
+        };
+        let ty = apply(&self.ty)?;
+        let type_param_bounds = if self.type_param_bounds.is_empty() {
+            Map::new()
+        } else {
+            self.type_param_bounds
+                .iter()
+                .map(|(name, bounds)| {
+                    Ok((
+                        name.clone(),
+                        bounds.iter().map(&apply).collect::<Result<_, Text>>()?,
+                    ))
+                })
+                .collect::<std::result::Result<_, Text>>()?
+        };
+        let scope = match &self.scope {
+            None => None,
+            Some(scope) => {
+                let result_mutators = match &scope.result_mutators {
+                    None => None,
+                    Some(body) => Some(ProtocolResultMutators {
+                        protocol: body.protocol.clone(),
+                        site: body.site,
+                        arguments: body
+                            .arguments
+                            .iter()
+                            .map(&apply)
+                            .collect::<Result<_, Text>>()?,
+                        parameters: body.parameters.clone(),
+                        checked: body.checked.clone(),
+                    }),
+                };
+                let type_equalities = if scope.type_equalities.is_empty() {
+                    List::new()
+                } else {
+                    scope
+                        .type_equalities
+                        .iter()
+                        .map(|equality| {
+                            Ok(crate::context::TypeEquality {
+                                subject: apply(&equality.subject)?,
+                                expected: apply(&equality.expected)?,
+                            })
+                        })
+                        .collect::<Result<_, Text>>()?
+                };
+                let where_clauses = if scope.where_clauses.is_empty() {
+                    List::new()
+                } else {
+                    scope
+                        .where_clauses
+                        .iter()
+                        .map(|clause| {
+                            let bounds = clause
+                                .bounds
+                                .iter()
+                                .map(|bound| {
+                                    let mut next = bound.clone();
+                                    for argument in &mut next.args {
+                                        *argument = apply(argument)?;
+                                    }
+                                    for argument in next.associated_types.values_mut() {
+                                        *argument = apply(argument)?;
+                                    }
+                                    Ok(next)
+                                })
+                                .collect::<Result<_, Text>>()?;
+                            Ok(WhereClause {
+                                ty: apply(&clause.ty)?,
+                                bounds,
+                            })
+                        })
+                        .collect::<Result<_, Text>>()?
+                };
+                let protocol_bounds = if scope.protocol_bounds.is_empty() {
+                    Map::new()
+                } else {
+                    scope
+                        .protocol_bounds
+                        .iter()
+                        .map(|(var, bounds)| {
+                            let next_bounds = bounds
+                                .iter()
+                                .map(|bound| {
+                                    let mut next = bound.clone();
+                                    for argument in &mut next.args {
+                                        *argument = apply(argument)?;
+                                    }
+                                    for argument in next.associated_types.values_mut() {
+                                        *argument = apply(argument)?;
+                                    }
+                                    Ok(next)
+                                })
+                                .collect::<Result<_, Text>>()?;
+                            Ok((*var, next_bounds))
+                        })
+                        .collect::<Result<_, Text>>()?
+                };
+                let mut binders = scope.binders.clone();
+                binders.owner.clear();
+                Some(ProtocolMethodScope {
+                    result_mutators,
+                    checks_consumed_result: scope.checks_consumed_result,
+                    checked_receiver_borrows: scope.checked_receiver_borrows,
+                    scoped_inputs: scope.scoped_inputs.clone(),
+                    checks_implementation_inputs: scope.checks_implementation_inputs,
+                    result_factory: scope.result_factory.clone(),
+                    consumed_results: scope.consumed_results.clone(),
+                    checks_pure_callable_results: scope.checks_pure_callable_results,
+                    borrowed_callback_results: scope.borrowed_callback_results.clone(),
+                    nested_callback_inputs: scope.nested_callback_inputs.clone(),
+                    term_owner: scope.term_owner.clone(),
+                    requires_unsafe: scope.requires_unsafe,
+                    is_generator: scope.is_generator,
+                    extern_abi: scope.extern_abi.clone(),
+                    is_variadic: scope.is_variadic,
+                    binders,
+                    protocol_bounds,
+                    where_clauses,
+                    type_equalities,
+                })
+            }
+        };
+        Ok(Self {
+            scope,
+            name: self.name.clone(),
+            ty,
+            has_default: self.has_default,
+            doc: self.doc.clone(),
+            is_async: self.is_async,
+            context_requirements: self.context_requirements.clone(),
+            type_param_names: self.type_param_names.clone(),
+            type_param_bounds,
+            dispatch: self.dispatch,
+        })
     }
 
     pub fn receiver_kind(&self) -> Option<ReceiverKind> {
@@ -5550,25 +5676,33 @@ impl ProtocolChecker {
         self.protocols.get(&self.make_protocol_key(path))
     }
 
-    pub(crate) fn source_impl(
+    pub(crate) fn source_impl_index(
         &self,
         owner: &Text,
         declaration: &verum_ast::decl::ImplDecl,
-    ) -> crate::Result<Option<&ProtocolImpl>> {
+    ) -> crate::Result<Option<usize>> {
         let Some((original, index)) = self.source_impls.get(&(owner.clone(), declaration.span))
         else {
             return Ok(None);
         };
-        if original.as_ref() == declaration
-            && let Some(implementation) = self.impls.get(*index)
+        if (std::ptr::eq(original.as_ref(), declaration) || original.as_ref() == declaration)
+            && self.impls.get(*index).is_some()
         {
-            return Ok(Some(implementation));
+            return Ok(Some(*index));
         }
         Err(crate::TypeError::OtherWithCodeSpanned {
             code: "E405".into(),
             msg: format!("source implementation in `{owner}` changed after publication").into(),
             span: declaration.span,
         })
+    }
+
+    pub(crate) fn source_impl(
+        &self,
+        owner: &Text,
+        declaration: &verum_ast::decl::ImplDecl,
+    ) -> crate::Result<Option<&ProtocolImpl>> {
+        Ok(self.source_impl_index(owner, declaration)?.and_then(|index| self.impls.get(index)))
     }
 
     pub(crate) fn has_source_impl(
@@ -5643,10 +5777,43 @@ impl ProtocolChecker {
     ) -> crate::Result<()> {
         // Validate the complete source before using its indexed implementation;
         // equal method names or equal receiver types do not establish ownership.
-        if self.source_impl(owner, declaration)?.is_none() { return Ok(()); }
-        let index = self.source_impls[&(owner.clone(), declaration.span)].1;
-        if let Some(target) = self.impls[index].methods.get_mut(&method.name.name) {
-            target.copy_callable_contract(checked);
+        let Some(index) = self.source_impl_index(owner, declaration)? else { return Ok(()); };
+        if let Some(target) = self.impls[index].methods.get_mut(&method.name.name)
+            && target.copy_callable_contract(checked)
+        {
+            self.invalidate_impl_cache();
+        }
+        Ok(())
+    }
+
+    /// Update a method contract for a protocol `ImplDecl` already validated by
+    /// `source_impl_index` at the start of `check_method_sequence`, avoiding
+    /// $O(M^2 \cdot \text{body\_size})$ AST re-comparisons across methods.
+    pub(crate) fn refine_source_method_contract_at(
+        &mut self,
+        owner: &Text,
+        declaration: &verum_ast::decl::ImplDecl,
+        validated_index: Option<usize>,
+        method: &verum_ast::FunctionDecl,
+        checked: &Type,
+    ) -> crate::Result<()> {
+        let index = match validated_index {
+            Some(index)
+                if self
+                    .source_impls
+                    .get(&(owner.clone(), declaration.span))
+                    .is_some_and(|(_, current)| *current == index) =>
+            {
+                index
+            }
+            _ => match self.source_impl_index(owner, declaration)? {
+                Some(index) => index,
+                None => return Ok(()),
+            },
+        };
+        if let Some(target) = self.impls[index].methods.get_mut(&method.name.name)
+            && target.copy_callable_contract(checked)
+        {
             self.invalidate_impl_cache();
         }
         Ok(())

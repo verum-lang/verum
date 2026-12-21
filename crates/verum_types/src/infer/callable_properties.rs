@@ -1173,7 +1173,7 @@ impl TypeChecker {
         if let Some((owner, declaration)) = &scheme.callable_source
             && let Some(Some((source, known))) = self.source_type_registration.static_body_properties
                 .get(&(owner.clone(), declaration.span))
-            && source == declaration
+            && (std::ptr::eq(&**source, &**declaration) || source == declaration)
             && let Type::Function { params, properties, property_requirement, .. } = &mut target
             && properties.is_none() && *property_requirement == PropertyRequirement::Unrestricted
             && params.len() == source.params.len()
@@ -1242,6 +1242,7 @@ impl TypeChecker {
     pub(super) fn publish_checked_method_contract(
         &mut self,
         implementation: &verum_ast::decl::ImplDecl,
+        validated_protocol_impl: Option<usize>,
         declaration: &FunctionDecl,
         checked: &Type,
     ) -> Result<()> {
@@ -1253,14 +1254,24 @@ impl TypeChecker {
             let mut methods = self.inherent_methods.write();
             for (receiver, name) in locations {
                 if let Some(scheme) = methods.get_mut(receiver).and_then(|entries| entries.get_mut(name)) {
-                    scheme.refine_callable_contract(&owner, declaration, checked);
-                    if let Some((actual, source)) = &scheme.callable_source
-                        && actual == &owner && &**source == declaration && !declaration.span.is_empty()
+                    let matched = scheme.refine_callable_contract(&owner, declaration, checked);
+                    if matched
+                        && !declaration.span.is_empty()
+                        && let Some((_, source)) = &scheme.callable_source
                         && let Some(known) = &conditional
                     {
                         let evidence = Some((source.clone(), known.clone()));
                         self.source_type_registration.static_body_properties.entry((owner.clone(), declaration.span))
-                            .and_modify(|previous| { if *previous != evidence { *previous = None; } })
+                            .and_modify(|previous| {
+                                let same = match (previous.as_ref(), evidence.as_ref()) {
+                                    (Some((s1, k1)), Some((s2, k2))) => {
+                                        k1 == k2 && (std::ptr::eq(&**s1, &**s2) || s1 == s2)
+                                    }
+                                    (None, None) => true,
+                                    _ => false,
+                                };
+                                if !same { *previous = None; }
+                            })
                             .or_insert(evidence);
                     }
                 }
@@ -1285,8 +1296,8 @@ impl TypeChecker {
                 self.type_registry
                     .set_forwarded_borrowed_call(declaration.span, forwarder);
             }
-            self.protocol_checker.write().refine_source_method_contract(
-                &owner, implementation, declaration, checked,
+            self.protocol_checker.write().refine_source_method_contract_at(
+                &owner, implementation, validated_protocol_impl, declaration, checked,
             )?;
         }
         Ok(())

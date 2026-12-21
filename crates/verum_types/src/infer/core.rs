@@ -170,18 +170,29 @@ impl TypeChecker {
             // The source declaration owns the contract even when a cached
             // protocol method happens to have the same callable type.
             methods.insert(method_name, scheme);
-        } else if !existing.declared_inherent
+        } else if !existing.declared_inherent {
+            let same_callable_source = match (&scheme.callable_source, &existing.callable_source) {
+                (Some((o1, s1)), Some((o2, s2))) => {
+                    o1 == o2 && (std::ptr::eq(&**s1, &**s2) || s1 == s2)
+                }
+                (None, None) => true,
+                _ => false,
+            };
             // Re-entering the same import can freshen every quantifier of a
             // single implementation. Its lexical identity survives freshening.
-            && !(scheme.protocol_implementation.is_some()
+            let same_protocol_member = scheme.protocol_implementation.is_some()
                 && scheme.protocol_implementation == existing.protocol_implementation
-                && scheme.callable_source.is_some() && scheme.callable_source == existing.callable_source)
-            && (existing.ty != scheme.ty || existing.impl_self_type != scheme.impl_self_type
-                || existing.callable_source != scheme.callable_source)
-        {
-            methods.remove(&method_name);
-            drop(methods_guard);
-            self.inherent_overloaded_methods.insert(overload_key);
+                && scheme.callable_source.is_some()
+                && same_callable_source;
+            if !same_protocol_member
+                && (existing.ty != scheme.ty
+                    || existing.impl_self_type != scheme.impl_self_type
+                    || !same_callable_source)
+            {
+                methods.remove(&method_name);
+                drop(methods_guard);
+                self.inherent_overloaded_methods.insert(overload_key);
+            }
         }
     }
 

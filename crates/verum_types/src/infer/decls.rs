@@ -5702,6 +5702,7 @@ impl TypeChecker {
                 let previous_self_type = self.current_self_type.clone();
                 self.set_current_self_type(Some(resolved_self_type));
                 let preparation = (|| -> Result<()> {
+                let mut cached_default_method_tys: Option<(Vec<(Text, Type)>, usize)> = None;
                 if let Some(type_name_str) = type_name_opt {
                     // COERCION MARKERS FROM USER CODE (T0725).
                     //
@@ -6108,36 +6109,49 @@ impl TypeChecker {
                         .clone()
                         .unwrap_or_else(|| self.ast_to_type(for_type).unwrap_or(Type::Unit));
                     let mut defaults = Vec::new();
+                    let mut default_method_tys: Vec<(Text, Type)> = Vec::new();
+                    // Capture impl-level TypeVars ONCE before iterating default methods.
+                    let impl_type_vars: List<TypeVar> = type_param_names
+                        .iter()
+                        .filter_map(|name| match self.ctx.lookup_type(name.as_str()) {
+                            Option::Some(Type::Var(v)) => Some(*v),
+                            _ => None,
+                        })
+                        .collect();
                     if let Some(proto) = self.protocol_checker.read().get_protocol(&protocol_text)
                     {
                         for (method_name, proto_method) in &proto.methods {
                             // Only register methods with default implementation that
                             // weren't overridden in the impl
                             if proto_method.has_default && !defined_methods.contains(method_name) {
-                                // Capture impl-level TypeVars BEFORE entering the
-                                // method scope. Once we register method params
-                                // (next few lines) any name that matches an
-                                // impl-level param will shadow it in type_defs,
-                                // and a later name-based lookup would pick up the
-                                // method-level var. We therefore resolve impl
-                                // param names to their TypeVars here, while the
-                                // scope still contains only impl-level bindings.
-                                let impl_type_vars: List<TypeVar> = type_param_names
-                                    .iter()
-                                    .filter_map(|name| match self.ctx.lookup_type(name.as_str()) {
-                                        Option::Some(Type::Var(v)) => Some(*v),
-                                        _ => None,
-                                    })
-                                    .collect();
-
+                                let checks_consumed_result = proto_method
+                                    .scope
+                                    .as_ref()
+                                    .is_some_and(|scope| scope.checks_consumed_result);
+                                let has_no_side_conditions = proto_method.scope.as_ref().is_none_or(|scope| {
+                                    scope.result_factory.is_none()
+                                        && scope.result_mutators.is_none()
+                                        && scope.borrowed_callback_results.is_empty()
+                                        && !scope.checks_pure_callable_results
+                                });
+                                if has_no_side_conditions && self.has_associated_projection(&proto_method.ty) {
+                                    // `register_inherited_method` discards any default method
+                                    // whose signature contains an associated projection; compute
+                                    // only `applied.ty` for `ProtocolImpl.methods`.
+                                    let applied_ty = proto_method
+                                        .apply_owner_ty(&resolved_protocol_args, &impl_self_type)
+                                        .map_err(TypeError::Other)?;
+                                    default_method_tys.push((method_name.clone(), applied_ty));
+                                    continue;
+                                }
                                 let mut method_scheme = self.inherited_protocol_method_scheme(
                                     proto_method, &resolved_protocol_args, &impl_self_type, &impl_type_vars,
                                 )?;
                                 Self::attach_implementation_requirements(
                                     &mut method_scheme, &impl_where_clauses, &type_param_fn_bounds,
                                 );
-
-                                defaults.push((method_name.clone(), method_scheme, proto_method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result)));
+                                default_method_tys.push((method_name.clone(), method_scheme.ty.clone()));
+                                defaults.push((method_name.clone(), method_scheme, checks_consumed_result));
                             }
                         }
                     }
@@ -6145,6 +6159,7 @@ impl TypeChecker {
                     for (name, scheme, checks_consumed_result) in defaults {
                         self.register_inherited_method(&type_name_str.as_str().into(), &name, scheme, checks_consumed_result);
                     }
+                    cached_default_method_tys = Some((default_method_tys, defined_methods.len()));
                 }
 
                     // Collect methods from impl items
@@ -6178,26 +6193,35 @@ impl TypeChecker {
                         }
                     }
 
-                    // Add default methods from the protocol
-                    // CRITICAL FIX: Substitute Self with the implementing type when inserting default methods.
-                    // Protocol default methods like `fn max(self, other: Self) -> Self` need Self replaced
-                    // with the actual type (e.g., Int64) so that method lookup returns the correct type.
-                    // Without this, calling Int64.max(other) returns Self instead of Int64.
-                    let protocol_text = protocol_identity.clone();
-                    // Get the implementing type for Self substitution - use current_self_type which was set at line 36161
-                    let impl_self_type = self.current_self_type.clone().unwrap_or_else(|| {
-                        // Fallback: resolve for_type again (shouldn't normally reach here)
-                        self.ast_to_type(for_type).unwrap_or(Type::Unit)
-                    });
-                    if let Maybe::Some(proto) =
-                        self.protocol_checker.read().get_protocol(&protocol_text)
-                    {
-                        for (method_name, proto_method) in &proto.methods {
-                            if proto_method.has_default && !methods.contains_key(method_name) {
-                                // Substitute Self with the implementing type
-                                let substituted_method_ty =
-                                    self.applied_protocol_method(proto_method, &resolved_protocol_args, &impl_self_type)?.ty;
-                                methods.insert(method_name.clone(), substituted_method_ty);
+                    // Add default methods from the protocol (reusing already-applied
+                    // signatures computed above whenever `type_name_opt` was present,
+                    // falling back only when `type_name_opt` was None or an overridden
+                    // method failed param conversion and was omitted from `methods`).
+                    let need_default_scan = match cached_default_method_tys {
+                        Some((default_method_tys, defined_count)) => {
+                            let explicit_count = methods.len();
+                            for (method_name, substituted_method_ty) in default_method_tys {
+                                methods.entry(method_name).or_insert(substituted_method_ty);
+                            }
+                            explicit_count < defined_count
+                        }
+                        None => true,
+                    };
+                    if need_default_scan {
+                        let protocol_text = protocol_identity.clone();
+                        let impl_self_type = self.current_self_type.clone().unwrap_or_else(|| {
+                            self.ast_to_type(for_type).unwrap_or(Type::Unit)
+                        });
+                        if let Maybe::Some(proto) =
+                            self.protocol_checker.read().get_protocol(&protocol_text)
+                        {
+                            for (method_name, proto_method) in &proto.methods {
+                                if proto_method.has_default && !methods.contains_key(method_name) {
+                                    let substituted_method_ty = proto_method
+                                        .apply_owner_ty(&resolved_protocol_args, &impl_self_type)
+                                        .map_err(TypeError::Other)?;
+                                    methods.insert(method_name.clone(), substituted_method_ty);
+                                }
                             }
                         }
                     }
@@ -7283,10 +7307,15 @@ impl TypeChecker {
     ) -> Result<()> {
         use verum_ast::decl::ImplItemKind;
 
+        let validated_protocol_impl = if matches!(implementation.kind, verum_ast::decl::ImplKind::Protocol { .. }) {
+            self.protocol_checker.read().source_impl_index(&self.current_module_path, implementation)?
+        } else {
+            None
+        };
         let mut first_failure = None;
         for item in &implementation.items {
             let ImplItemKind::Function(method) = &item.kind else { continue; };
-            if selected.is_some_and(|selected| selected != method)
+            if selected.is_some_and(|selected| !std::ptr::eq(selected, method) && selected != method)
                 || !self.cfg_evaluator.should_include(&item.attributes) { continue; }
 
             // check_function isolates the lexical environment, body and rigid
@@ -7300,7 +7329,7 @@ impl TypeChecker {
                     && first_failure.is_none()
                     && !self.diagnostics.as_slice()[before..].iter().any(|diagnostic| diagnostic.is_error())
                 {
-                    self.publish_checked_method_contract(implementation, method, &checked)?;
+                    self.publish_checked_method_contract(implementation, validated_protocol_impl, method, &checked)?;
                 }
                 Ok(())
             });
