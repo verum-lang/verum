@@ -10075,7 +10075,84 @@ impl VbcCodegen {
                     contexts: Default::default(),
                 })
             }
-            TypeKind::AssociatedType { .. } | TypeKind::Qualified { .. } | TypeKind::DynProtocol { .. } => {
+            TypeKind::PureCallable(inner) | TypeKind::CallableInput { domain: inner, .. } => {
+                self.explicit_type_witness(inner, expected)
+            }
+            TypeKind::Refined { base, predicate }
+                if predicate.binding.is_some()
+                    && matches!(
+                        &predicate.expr.kind,
+                        verum_ast::ExprKind::Literal(lit)
+                            if matches!(lit.kind, verum_ast::literal::LiteralKind::Bool(true))
+                    ) =>
+            {
+                self.explicit_type_witness(base, expected)
+            }
+            TypeKind::PathType { carrier, .. } => {
+                self.explicit_type_witness(carrier, None)?;
+                Some(TypeRef::Concrete(crate::types::TypeId::UNIT))
+            }
+            TypeKind::Universe { level } => {
+                let valid = level.as_ref().is_none_or(|l| {
+                    let levels = self.active_universe_level_params();
+                    Self::valid_universe_level(l, &levels, 0)
+                });
+                valid.then_some(TypeRef::Concrete(crate::types::TypeId::UNIT))
+            }
+            TypeKind::DependentApp { carrier, value_args } => {
+                if let TypeKind::Path(path) = &carrier.kind && path.is_single() {
+                    let name = Self::extract_type_name_from_ast(carrier);
+                    if self.current_source_substitution.get_value(&name).is_some() {
+                        return None;
+                    }
+                    if let Some(witness) = self.current_source_substitution.get(&name) {
+                        return Some(witness.ty.clone());
+                    }
+                    if self.ctx.generic_type_params.contains(&name) {
+                        return self.ctx.current_generic_param_ids.get(&name)
+                            .map(|id| TypeRef::Generic(TypeParamId(*id)));
+                    }
+                    if self.is_active_type_family_value(&name) {
+                        return Some(TypeRef::Concrete(crate::types::TypeId::UNIT));
+                    }
+                }
+                let base_ty = match &carrier.kind {
+                    TypeKind::Path(_) => carrier.as_ref(),
+                    TypeKind::Generic { base, .. } => base.as_ref(),
+                    _ => return None,
+                };
+                let TypeRef::Concrete(base_id) = self.resolve_query_type(base_ty).ok()? else {
+                    return None;
+                };
+                if base_id == crate::types::TypeId::PTR
+                    || base_id == crate::types::TypeId::RESERVED
+                {
+                    return None;
+                }
+                let desc = self.type_by_id(base_id)?;
+                let source_decl = desc.source_declaration.as_ref()?;
+                if source_decl.value_params.len() != value_args.len() {
+                    return None;
+                }
+                let carrier_witness = self.explicit_type_witness(carrier, expected)?;
+                if matches!(
+                    &source_decl.body,
+                    verum_ast::TypeDeclBody::Alias(target)
+                        if verum_ast::ty::CubicalTypePrimitive::of_target(target).is_some()
+                ) {
+                    return Some(TypeRef::Concrete(crate::types::TypeId::UNIT));
+                }
+                matches!(
+                    desc.kind,
+                    crate::types::TypeKind::Record
+                        | crate::types::TypeKind::Sum
+                        | crate::types::TypeKind::Newtype
+                )
+                .then_some(carrier_witness)
+            }
+            TypeKind::AssociatedType { .. }
+            | TypeKind::Qualified { .. }
+            | TypeKind::DynProtocol { .. } => {
                 self.source_type_in_current_scope(ty)
             }
             TypeKind::Tuple(items) => {

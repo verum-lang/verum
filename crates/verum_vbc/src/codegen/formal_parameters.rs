@@ -464,7 +464,7 @@ impl VbcCodegen {
         self.storage_only_formal_type_with_mode(function, descriptor, signature, ty, false)
     }
 
-    fn type_ends_in_universe(mut ty: &verum_ast::Type) -> bool {
+    pub(super) fn type_ends_in_universe(mut ty: &verum_ast::Type) -> bool {
         use verum_ast::TypeKind;
         for _ in 0..64 {
             match &ty.kind {
@@ -480,7 +480,7 @@ impl VbcCodegen {
         false
     }
 
-    fn valid_universe_level(
+    pub(super) fn valid_universe_level(
         level: &verum_ast::ty::UniverseLevelExpr,
         levels: &std::collections::HashSet<String>,
         depth: usize,
@@ -498,6 +498,81 @@ impl VbcCodegen {
             }
             UniverseLevelExpr::Succ(inner) => Self::valid_universe_level(inner, levels, depth + 1),
         }
+    }
+
+    fn active_enclosing_source_signature(&self) -> Option<&FunctionDecl> {
+        let lookup = |id: crate::module::FunctionId| {
+            self.declared_callable_descriptors
+                .get(&id)
+                .or_else(|| {
+                    self.functions
+                        .iter()
+                        .find(|body| body.descriptor.id == id)
+                        .map(|body| &body.descriptor)
+                })
+                .and_then(|desc| desc.source_signature.as_ref())
+        };
+        if let Some(id) = self.ctx.current_function_id
+            && let Some(sig) = lookup(id)
+        {
+            return Some(sig);
+        }
+        let base_name = self
+            .ctx
+            .current_function
+            .as_deref()?
+            .split("$closure$")
+            .next()?;
+        let info = self.ctx.functions.get(base_name)?;
+        lookup(info.id)
+    }
+
+    pub(super) fn active_universe_level_params(&self) -> std::collections::HashSet<String> {
+        use verum_ast::ty::GenericParamKind;
+        let mut levels = std::collections::HashSet::new();
+        if let Some(signature) = self.active_enclosing_source_signature() {
+            for param in &signature.generics {
+                if let GenericParamKind::Level { name } = &param.kind {
+                    levels.insert(name.name.to_string());
+                }
+            }
+        }
+        levels
+    }
+
+    pub(super) fn is_active_type_family_value(&self, candidate: &str) -> bool {
+        use verum_ast::ty::GenericParamKind;
+        let Some(signature) = self.active_enclosing_source_signature() else {
+            return false;
+        };
+        for param in &signature.generics {
+            match &param.kind {
+                GenericParamKind::HigherKinded { name, .. }
+                | GenericParamKind::KindAnnotated { name, .. }
+                    if name.name.as_str() == candidate
+                        && !self.ctx.current_generic_param_ids.contains_key(candidate) =>
+                {
+                    return true;
+                }
+                GenericParamKind::Const { name, ty }
+                | GenericParamKind::Meta { name, ty, .. }
+                    if name.name.as_str() == candidate && Self::type_ends_in_universe(ty) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        for param in &signature.params {
+            if let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind
+                && let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind
+                && name.name.as_str() == candidate
+                && Self::type_ends_in_universe(ty)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Resolve a storage-only carrier for formal types containing refinements,

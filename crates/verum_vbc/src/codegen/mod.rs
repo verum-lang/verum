@@ -1860,7 +1860,10 @@ impl VbcCodegen {
             // refined it ran three sections and died at the first
             // `starts_with`, with ZERO predicate violations — so nothing
             // was rejected, the type had simply evaporated.
-            verum_ast::TypeKind::CallableInput { domain: base, .. } | verum_ast::TypeKind::Refined { base, .. } => self.type_to_simple_name(base),
+            verum_ast::TypeKind::PureCallable(base)
+            | verum_ast::TypeKind::CallableInput { domain: base, .. }
+            | verum_ast::TypeKind::DependentApp { carrier: base, .. }
+            | verum_ast::TypeKind::Refined { base, .. } => self.type_to_simple_name(base),
             verum_ast::ty::TypeKind::Tuple(_) => "Tuple".to_string(),
             verum_ast::ty::TypeKind::Array { .. } => "Array".to_string(),
             verum_ast::ty::TypeKind::Reference { inner, .. } => {
@@ -23402,7 +23405,10 @@ impl VbcCodegen {
             // refined-typed record fields (META-REFINED-FIELD-FLOATCMP-1).
             // The refinement PREDICATE is not lost: assert emission reads
             // the AST type directly, never this carrier string.
-            TypeKind::PureCallable(base) | TypeKind::CallableInput { domain: base, .. } | TypeKind::Refined { base, .. } => Self::render_type_name(base, qualified_paths, bound_path),
+            TypeKind::PureCallable(base)
+            | TypeKind::CallableInput { domain: base, .. }
+            | TypeKind::DependentApp { carrier: base, .. }
+            | TypeKind::Refined { base, .. } => Self::render_type_name(base, qualified_paths, bound_path),
             TypeKind::Slice(inner) => {
                 format!("[{}]", Self::render_scheme_type_name(inner, qualified_paths, bound_path))
             }
