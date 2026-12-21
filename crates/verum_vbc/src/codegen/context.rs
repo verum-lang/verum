@@ -206,6 +206,17 @@ pub struct CodegenContext {
     /// Current function name (for error messages).
     pub current_function: Option<String>,
 
+    /// Selected callable identity currently being compiled. Prevents bare-name
+    /// collisions in `self.functions` from misattributing another declaration's
+    /// metadata (e.g. a generic stdlib `identity<A>()` colliding with a user
+    /// non-generic `fn identity(...)`).
+    pub(super) current_function_id: Option<FunctionId>,
+
+    /// Selected callable's declared generic parameter IDs (including shadowed
+    /// receiver slots). Read directly by `current_callable_param_ids` instead
+    /// of re-querying `self.functions` by bare name.
+    pub(super) current_function_type_param_ids: Vec<crate::types::TypeParamId>,
+
     /// Whether we're inside a function body.
     pub in_function: bool,
 
@@ -1028,6 +1039,9 @@ pub struct ClosureCompilationContext {
     pub function_return_type_name: verum_common::Maybe<verum_common::Text>,
     /// Exact selected callable result, restored with the enclosing boundary.
     pub(super) function_return_declaration: Option<TypeRef>,
+    /// Selected callable identity and generic parameter roster for the enclosing boundary.
+    pub(super) current_function_id: Option<FunctionId>,
+    pub(super) current_function_type_param_ids: Vec<crate::types::TypeParamId>,
     /// Recovery handlers belong to the enclosing callable's instruction stream.
     pub try_recover_depth: u32,
     pub(super) unwind_cleanup_depth: u32,
@@ -1743,6 +1757,8 @@ impl CodegenContext {
             // without a config checking rather than silently skipping.
             debug_assertions: verum_ast::cfg::TargetConfig::host().debug_assertions,
             current_function: None,
+            current_function_id: None,
+            current_function_type_param_ids: Vec::new(),
             in_function: false,
             return_type: None,
             function_return_type_name: None,
@@ -3005,10 +3021,11 @@ impl CodegenContext {
         self.expected_value_type = None;
         self.expected_value_span = None;
         self.current_function = Some(name.to_string());
+        self.current_function_id = None;
+        self.current_function_type_param_ids.clear();
         self.in_function = true;
         self.return_type = return_type;
-        self.function_return_type_name = self.lookup_function(name)
-            .and_then(|function| function.return_type_name.clone()).map(Into::into);
+        self.function_return_type_name = None;
         self.function_return_declaration = None;
         // T1689: a nested callable cannot throw through its creator's handler.
         self.try_recover_depth = 0;
@@ -3022,11 +3039,24 @@ impl CodegenContext {
         self.stats.functions_compiled += 1;
     }
 
+    /// Records the exact selected callable identity and generic parameter IDs
+    /// immediately after `begin_function`.
+    pub(super) fn set_current_callable(
+        &mut self,
+        id: FunctionId,
+        type_param_ids: Vec<crate::types::TypeParamId>,
+    ) {
+        self.current_function_id = Some(id);
+        self.current_function_type_param_ids = type_param_ids;
+    }
+
     /// Finishes compiling the current function.
     ///
     /// Returns the generated instructions and register count.
     pub fn end_function(&mut self) -> (Vec<Instruction>, u16) {
         self.current_function = None;
+        self.current_function_id = None;
+        self.current_function_type_param_ids.clear();
         self.in_function = false;
         self.return_type = None;
         self.function_return_type_name = None;
@@ -4953,6 +4983,8 @@ impl CodegenContext {
             array_result_facts: self.array_result_facts.clone(),
             function_return_type_name: self.function_return_type_name.clone(),
             function_return_declaration: self.function_return_declaration.clone(),
+            current_function_id: self.current_function_id,
+            current_function_type_param_ids: self.current_function_type_param_ids.clone(),
             try_recover_depth: self.try_recover_depth,
             unwind_cleanup_depth: self.unwind_cleanup_depth,
             current_return_type_name: self.current_return_type_name.clone(),
@@ -4976,6 +5008,8 @@ impl CodegenContext {
         self.label_counter = saved.label_counter;
         self.function_return_type_name = saved.function_return_type_name;
         self.function_return_declaration = saved.function_return_declaration;
+        self.current_function_id = saved.current_function_id;
+        self.current_function_type_param_ids = saved.current_function_type_param_ids;
         self.try_recover_depth = saved.try_recover_depth;
         self.unwind_cleanup_depth = saved.unwind_cleanup_depth;
         self.current_return_type_name = saved.current_return_type_name;
@@ -5156,6 +5190,8 @@ impl CodegenContext {
         self.defer_stack.clear();
         self.defer_stack.push(Vec::new());
         self.current_function = None;
+        self.current_function_id = None;
+        self.current_function_type_param_ids.clear();
         self.in_function = false;
         self.return_type = None;
         self.function_return_type_name = None;

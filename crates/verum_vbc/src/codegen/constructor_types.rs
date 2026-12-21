@@ -338,8 +338,9 @@ impl VbcCodegen {
     /// A closure may have the same lexical parent, but is a different callable.
     pub(super) fn current_result_failure_field(&self, tag: u32) -> Option<TypeRef> {
         use verum_ast::ty::{GenericArg, TypeKind};
-        let function = self.ctx.functions.get(self.ctx.current_function.as_ref()?)?;
-        if Some(function.id) != self.current_source_callable_parent { return None; }
+        let id = self.ctx.current_function_id?;
+        if Some(id) != self.current_source_callable_parent { return None; }
+        let function = self.ctx.lookup_function_by_id(id)?;
         let signature = self.declared_callable_descriptors.get(&function.id)?.source_signature.as_ref()?;
         let TypeKind::Generic { args, .. } = &signature.return_type.as_ref()?.kind else { return None; };
         if !matches!(args.first(), Some(GenericArg::Type(ty)) if matches!(ty.kind, TypeKind::Refined { .. })) {

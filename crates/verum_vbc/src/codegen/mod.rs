@@ -11526,6 +11526,8 @@ impl VbcCodegen {
 
         self.ctx
             .begin_function(&name, &params, func_info.return_type.clone());
+        self.ctx
+            .set_current_callable(func_info.id, func_info.type_param_ids.clone());
 
         // Register parameter types for correct operation selection
         for (param_name, param) in params
@@ -19300,6 +19302,8 @@ impl VbcCodegen {
             &params_with_mutability,
             func_info.return_type.clone(),
         );
+        self.ctx
+            .set_current_callable(func_info.id, func_info.type_param_ids.clone());
 
         // Set current function's return type name for variant disambiguation.
         // When a variant name collides (e.g., "Lt" in both user's "Ordering" and
@@ -19401,7 +19405,9 @@ impl VbcCodegen {
                 // later call sites consult the registry.
                 let _ = gen_tid;
                 func_info.return_type_name = Some("Generator".to_string());
-                if let Some(info) = self.ctx.functions.get_mut(&lookup_name) {
+                if let Some(info) = self.ctx.functions.get_mut(&lookup_name)
+                    && info.id == func_info.id
+                {
                     info.return_type_name = Some("Generator".to_string());
                 }
             }
@@ -19477,6 +19483,8 @@ impl VbcCodegen {
             func, impl_type_name.map(|name| name.as_str()), &self.ctx.generic_type_params_ordered,
         );
         let receiver_generics = caller_generics.clone();
+        self.ctx.current_function_type_param_ids =
+            Self::ordered_generic_param_ids(&receiver_generics, &caller_shadows);
         let declared_ids: verum_common::List<_> = caller_generics.values()
             .chain(caller_shadows.values()).copied().map(crate::types::TypeParamId).collect();
         caller_generics.extend(caller_shadows.clone());

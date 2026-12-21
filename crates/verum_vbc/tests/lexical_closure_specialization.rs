@@ -165,3 +165,113 @@ fn deferred_spawns_specialize_the_selected_body_and_keep_distinct_arguments() {
         assert_eq!(execute(specialized), 11_22_13_24);
     }
 }
+
+#[test]
+fn non_generic_helper_named_like_unrelated_generic_keeps_empty_lexical_witnesses() {
+    // Reproduces T5325: a 0-arity generic `identity<A>()` occupies bare `"identity"` in
+    // `CodegenContext::functions` (lowest-arity winner), while a user non-generic 2-arity
+    // `fn identity(xs, leaf)` lives under `"identity#2"` / scoped_functions. Closures and
+    // spawns inside `fn identity` must emit the exact same empty lexical witnesses as the
+    // distinctly named control `fn fold_meta_payload`.
+    let provider = Parser::new(
+        r#"
+        module provider;
+        public type Marker<A> is { tag: Int };
+        public fn identity<A>() -> Marker<A> { Marker { tag: 0 } }
+        "#,
+    )
+    .parse_module()
+    .unwrap();
+    let client = Parser::new(
+        r#"
+        module lexical;
+        mount provider.identity;
+        type Payload is { code: Int };
+        fn apply_fold(xs: &List<Int>, init: Payload, f: fn(Payload, Int) -> Payload) -> Payload {
+            let mut acc = init;
+            let mut i = 0;
+            while i < xs.len() {
+                acc = f(acc, xs[i]);
+                i = i + 1;
+            }
+            acc
+        }
+        fn identity(xs: &List<Int>, leaf: Payload) -> Payload {
+            apply_fold(xs, leaf, |child, _| child)
+        }
+        fn fold_meta_payload(xs: &List<Int>, leaf: Payload) -> Payload {
+            apply_fold(xs, leaf, |child, _| child)
+        }
+        fn probe() -> Int {
+            let xs = [1, 2, 3];
+            let a = identity(&xs, Payload { code: 41 });
+            let b = fold_meta_payload(&xs, Payload { code: 32 });
+            a.code + b.code
+        }
+        "#,
+    )
+    .parse_module()
+    .unwrap();
+
+    for bootstrap in [false, true] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("lexical"));
+        let module = if bootstrap {
+            codegen.collect_unit_declarations(&[&provider, &client]).unwrap();
+            codegen.resolve_pending_imports();
+            codegen
+                .compile_unit_items(&[&provider, &client], ItemFailurePolicy::Strict)
+                .unwrap();
+            codegen.finalize_module_from_state().unwrap()
+        } else {
+            codegen.collect_unit_declarations(&[&provider, &client]).unwrap();
+            codegen.resolve_pending_imports();
+            codegen
+                .compile_unit_items(&[&provider, &client], ItemFailurePolicy::Strict)
+                .unwrap();
+            codegen.finalize_module().unwrap()
+        };
+        let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+        for image in [module, wire] {
+            let id_fn = image
+                .functions
+                .iter()
+                .find(|f| image.get_string(f.name) == Some("lexical.identity"))
+                .expect("compiled lexical.identity");
+            let ctrl_fn = image
+                .functions
+                .iter()
+                .find(|f| image.get_string(f.name) == Some("lexical.fold_meta_payload"))
+                .expect("compiled lexical.fold_meta_payload");
+            assert!(id_fn.type_params.is_empty(), "non-generic helper must have no type params");
+            assert!(ctrl_fn.type_params.is_empty());
+
+            let extract_closures = |f: &FunctionDescriptor| -> Vec<(Vec<TypeRef>, Vec<TypeParamId>)> {
+                body(&image, f)
+                    .into_iter()
+                    .filter_map(|op| match op {
+                        Instruction::NewClosure {
+                            func_id,
+                            lexical_types,
+                            ..
+                        } => {
+                            let target = image.get_function(verum_vbc::FunctionId(func_id)).unwrap();
+                            let params = target.type_params.iter().map(|p| p.id).collect();
+                            Some((lexical_types, params))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let id_closures = extract_closures(id_fn);
+            let ctrl_closures = extract_closures(ctrl_fn);
+            assert_eq!(id_closures.len(), 1);
+            assert_eq!(id_closures, ctrl_closures, "identity must match fold_meta_payload witnesses");
+            assert!(
+                id_closures[0].0.is_empty() && id_closures[0].1.is_empty(),
+                "non-generic helper closure must carry zero lexical witnesses, got {:?}",
+                id_closures[0]
+            );
+            assert_eq!(execute(image), 73);
+        }
+    }
+}

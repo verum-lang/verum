@@ -31200,8 +31200,16 @@ impl VbcCodegen {
                         // user-side blanket impl that has a `match <fn-typed-
                         // param>(...) { … }` shape).
                         if self.ctx.registers.contains(name.as_str())
-                            && let Some(ref cur_fn) = self.ctx.current_function
-                            && let Some(cur_info) = self.ctx.lookup_function(cur_fn)
+                            && let Some(cur_info) = self
+                                .ctx
+                                .current_function_id
+                                .and_then(|id| self.ctx.lookup_function_by_id(id))
+                                .or_else(|| {
+                                    self.ctx
+                                        .current_function
+                                        .as_deref()
+                                        .and_then(|cur_fn| self.ctx.lookup_function(cur_fn))
+                                })
                             && let Some(idx) = cur_info
                                 .param_names
                                 .iter()
@@ -33775,9 +33783,7 @@ impl VbcCodegen {
     /// Exact lexical witness IDs, including receiver slots hidden by a method
     /// parameter with the same name. Closure binders introduce no new IDs.
     pub(super) fn current_callable_param_ids(&self) -> CodegenResult<Vec<crate::types::TypeParamId>> {
-        let mut ids = self.ctx.current_function.as_ref()
-            .and_then(|name| self.ctx.functions.get(name))
-            .map(|info| info.type_param_ids.clone()).unwrap_or_default();
+        let mut ids = self.ctx.current_function_type_param_ids.clone();
         ids.extend(self.ctx.current_generic_param_ids.values().copied()
             .map(crate::types::TypeParamId));
         // Const witnesses may be absent from older function rosters; resolve
@@ -34198,6 +34204,10 @@ impl VbcCodegen {
             self.ctx.registers.callable_bound_signatures.get(id).map(|result| (*id, result.clone()))
         }).collect();
         self.ctx.begin_function(&closure_name, &all_params, closure_return_type_ref.clone());
+        self.ctx.set_current_callable(
+            crate::module::FunctionId(func_id),
+            lexical_param_ids.to_vec(),
+        );
         // A selected callback signature gives context to its return edges.
         // The emitted body's receipts still determine its inferred signature.
         self.ctx.function_return_declaration = closure_return_type_ref.clone().or(expected_result);
@@ -35926,6 +35936,10 @@ impl VbcCodegen {
         );
         self.ctx
             .begin_function(&spawn_func_name, &capture_names, None);
+        self.ctx.set_current_callable(
+            crate::module::FunctionId(func_id),
+            lexical_param_ids.clone(),
+        );
         self.ctx.registers.emits_owned_parameter_calls = owns_captures;
         self.ctx.bind_captured_array_facts(captured_arrays);
         self.bind_capture_declarations(&capture_names, &capture_types);
@@ -45486,6 +45500,8 @@ impl VbcCodegen {
         let captured_arrays = self.ctx.capture_array_facts(captures.iter().map(String::as_str));
         // Begin generator function compilation
         self.ctx.begin_function(&gen_name, &captures_with_mut, None);
+        self.ctx
+            .set_current_callable(crate::module::FunctionId(func_id), Vec::new());
         self.ctx.bind_captured_array_facts(captured_arrays);
 
         // Mark captured variables
