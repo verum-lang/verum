@@ -684,3 +684,95 @@ fn discovery_separates_nested_package_outputs_from_test_sources() {
             .contains("broken.vr")
     );
 }
+
+#[test]
+fn conflicting_callable_declarations_report_both_physical_locations_in_both_tiers() {
+    let dir = suite();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/main.vr"),
+        "fn helper() -> Int { 10 }\nfn main() { panic(\"application main\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tests/conflict_test.vr"),
+        "// α\n  fn helper() -> Int { 20 }\n@test fn conflicts_with_app_helper() { assert_eq(helper(), 20); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tests/uses_app_test.vr"),
+        "@test fn uses_sole_app_helper() { assert_eq(helper(), 10); }\n",
+    )
+    .unwrap();
+
+    for tier in ["--interp", "--aot"] {
+        let rows = run_tier(&dir, tier, &[], false);
+        summary(&rows, 1, 1);
+
+        let passing = rows
+            .iter()
+            .find(|row| row["event"] == "test" && row["name"] == "uses_app_test::uses_sole_app_helper")
+            .unwrap_or_else(|| panic!("{tier}: missing passing test row in {rows:?}"));
+        assert_eq!(passing["outcome"], "ok", "{tier}: {passing:?}");
+
+        let conflict = rows
+            .iter()
+            .find(|row| row["event"] == "test" && row["name"] == "conflict_test::conflicts_with_app_helper")
+            .unwrap_or_else(|| panic!("{tier}: missing conflict test row in {rows:?}"));
+        assert_eq!(conflict["outcome"], "compile-error", "{tier}: {conflict:?}");
+        let raw_error = conflict["error"]
+            .as_str()
+            .expect("compile-error JSON event must include error string");
+        let normalized = raw_error.replace('\\', "/");
+        assert!(
+            normalized.contains("conflicting callable declarations"),
+            "{tier}: missing conflict heading: {normalized}"
+        );
+        assert!(
+            normalized.contains("src/main.vr:1:4"),
+            "{tier}: missing first physical location src/main.vr:1:4: {normalized}"
+        );
+        assert!(
+            normalized.contains("tests/conflict_test.vr:2:6"),
+            "{tier}: missing second physical location tests/conflict_test.vr:2:6: {normalized}"
+        );
+        assert!(
+            !normalized.contains("FunctionId(") && !normalized.contains("Some("),
+            "{tier}: diagnostic must not expose raw FunctionId or Option debug formatting: {normalized}"
+        );
+        // The qualified callable name must appear once, never repeated twice.
+        let helper_mentions = normalized.matches("`").count();
+        assert_eq!(
+            helper_mentions, 2,
+            "{tier}: expected single backtick-quoted callable name (2 backticks), got {helper_mentions} in: {normalized}"
+        );
+
+        // Pretty human CLI output must also surface both physical locations.
+        let pretty = Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(dir.path())
+            .args([
+                "test",
+                tier,
+                "--test-threads",
+                "1",
+                "--filter",
+                "conflict_test",
+            ])
+            .env("NO_COLOR", "1")
+            .env_remove("VERUM_TEST_INTERP_CHILD")
+            .env_remove("VERUM_TEST_NO_ISOLATE")
+            .output()
+            .unwrap();
+        assert!(!pretty.status.success(), "{tier}: pretty test run must fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&pretty.stdout),
+            String::from_utf8_lossy(&pretty.stderr),
+        )
+        .replace('\\', "/");
+        assert!(
+            combined.contains("src/main.vr:1:4") && combined.contains("tests/conflict_test.vr:2:6"),
+            "{tier}: pretty output missing both locations:\n{combined}"
+        );
+    }
+}

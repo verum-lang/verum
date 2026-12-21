@@ -33,15 +33,94 @@ impl VbcCodegen {
             .unwrap_or_else(|| "<unknown>".into())
     }
 
-    pub(super) fn retain_declared_callable(&mut self, descriptor: FunctionDescriptor) -> CodegenResult<()> {
+    fn format_source_location(&self, span: Option<verum_ast::Span>) -> Option<Text> {
+        let span = span.filter(|span| !span.is_dummy() && !span.is_empty())?;
+        let source = self.source_files.get(&span.file_id)?;
+        let location = source.span_to_line_col(span)?;
+        let file = match &source.path {
+            Some(path) => path.display().to_string(),
+            None => source.name.to_string(),
+        };
+        if file.is_empty() {
+            return None;
+        }
+        Some(format!("{file}:{}:{}", location.line, location.column).into())
+    }
+
+    fn format_conflicting_callable_declarations(
+        &self,
+        previous_owner: Option<&str>,
+        previous_span: Option<verum_ast::Span>,
+        owner: Option<&str>,
+        span: Option<verum_ast::Span>,
+    ) -> String {
+        let previous_location = self.format_source_location(previous_span);
+        let location = self.format_source_location(span);
+        if let (Some(first_name), Some(second_name)) = (previous_owner, owner)
+            && first_name == second_name
+        {
+            return match (previous_location.as_deref(), location.as_deref()) {
+                (Some(first), Some(second)) if first != second => {
+                    format!("conflicting callable declarations for `{first_name}`: {first} and {second}")
+                }
+                (Some(only), _) | (_, Some(only)) => {
+                    format!("conflicting callable declarations for `{first_name}` at {only}")
+                }
+                (None, None) => {
+                    format!("conflicting callable declarations for `{first_name}`")
+                }
+            };
+        }
+        let describe = |name: Option<&str>, loc: Option<&str>| match (name, loc) {
+            (Some(name), Some(loc)) => Some(format!("`{name}` at {loc}")),
+            (Some(name), None) => Some(format!("`{name}`")),
+            (None, Some(loc)) => Some(loc.to_owned()),
+            (None, None) => None,
+        };
+        match (
+            describe(previous_owner, previous_location.as_deref()),
+            describe(owner, location.as_deref()),
+        ) {
+            (Some(first), Some(second)) if first != second => {
+                format!("conflicting callable declarations: {first} and {second}")
+            }
+            (Some(only), _) | (_, Some(only)) => {
+                if previous_owner.is_some() || owner.is_some() {
+                    format!("conflicting callable declarations for {only}")
+                } else {
+                    format!("conflicting callable declarations at {only}")
+                }
+            }
+            (None, None) => "conflicting callable declarations".to_owned(),
+        }
+    }
+
+    pub(super) fn retain_declared_callable(
+        &mut self,
+        descriptor: FunctionDescriptor,
+        source_span: Option<verum_ast::Span>,
+    ) -> CodegenResult<()> {
+        let source_span = source_span.filter(|span| !span.is_dummy() && !span.is_empty());
         if let Some(previous) = self.declared_callable_descriptors.get(&descriptor.id) {
             let previous_owner = self.declared_callable_identity(previous);
             let owner = self.declared_callable_identity(&descriptor);
             if previous_owner != owner || !self.same_declared_callable_contract(previous, &descriptor)?
             {
-                return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(format!(
-                    "conflicting callable declarations for {:?}: {:?} and {:?}", descriptor.id, previous_owner, owner,
-                ))));
+                let previous_span = self.declared_callable_spans.get(&descriptor.id).copied();
+                let message = self.format_conflicting_callable_declarations(
+                    previous_owner.as_deref(),
+                    previous_span,
+                    owner.as_deref(),
+                    source_span,
+                );
+                let error = match source_span.or(previous_span) {
+                    Some(span) => CodegenError::with_span(
+                        CodegenErrorKind::InvalidSourceSignature(message),
+                        span,
+                    ),
+                    None => CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message)),
+                };
+                return Err(error);
             }
         }
         if let Some(scope) = descriptor.source_definition.and_then(|identity| identity.implementation_scope)
@@ -69,7 +148,11 @@ impl VbcCodegen {
             let ids = self.declared_function_value_families.entry(family).or_default();
             if !ids.contains(&descriptor.id) { ids.push(descriptor.id); }
         }
-        self.declared_callable_descriptors.insert(descriptor.id, descriptor);
+        let id = descriptor.id;
+        self.declared_callable_descriptors.insert(id, descriptor);
+        if let Some(span) = source_span {
+            self.declared_callable_spans.entry(id).or_insert(span);
+        }
         Ok(())
     }
 

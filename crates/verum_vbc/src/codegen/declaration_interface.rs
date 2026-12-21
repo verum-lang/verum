@@ -399,7 +399,20 @@ impl VbcCodegen {
                 _ => None,
             }
         }).collect());
-        self.retain_declared_callable(descriptor.clone())?;
+        let source_span = if self.current_deferred_impl.is_some()
+            && self
+                .ctx
+                .lexical_source_module
+                .as_deref()
+                .is_some_and(|owner| !self.unit_module_paths.contains(owner))
+        {
+            None
+        } else {
+            [source.name.span, source.span]
+                .into_iter()
+                .find(|span| !span.is_dummy() && !span.is_empty())
+        };
+        self.retain_declared_callable(descriptor.clone(), source_span)?;
         if self.collecting_declaration_interface {
             self.push_function_dedup(VbcFunction::new(descriptor, List::new().into()));
         }

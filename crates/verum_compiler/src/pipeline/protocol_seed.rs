@@ -179,6 +179,7 @@ impl CompilationPipeline<'_> {
         siblings: &[Arc<Module>],
     ) -> anyhow::Result<()> {
         use verum_vbc::codegen::{CodegenError, SourceMountSession};
+        codegen.register_source_files(self.session.all_sources());
         let Some(root) = self.stdlib_source_root() else {
             self.with_stdlib_protocols(|module, _| codegen.collect_protocol_definitions(module));
             return Ok(());

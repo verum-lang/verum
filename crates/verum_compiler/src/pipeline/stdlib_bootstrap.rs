@@ -2051,6 +2051,7 @@ one module and therefore never seeded",
                 .with_optimization_level(config.optimization_level)
                 .with_target(target.clone()),
         );
+        declarations.register_source_files(self.session.all_sources());
         let sources: Vec<_> = all_modules
             .iter()
             .flat_map(|(_, files)| files.iter().map(|file| (file.owner.as_str(), &file.ast)))
@@ -2496,6 +2497,7 @@ one module and therefore never seeded",
         };
 
         let mut codegen = VbcCodegen::with_config(codegen_config);
+        codegen.register_source_files(self.session.all_sources());
         codegen.set_foreign_interfaces(self.global_foreign_interfaces.clone());
         codegen.set_source_exports(self.global_source_exports.clone());
 

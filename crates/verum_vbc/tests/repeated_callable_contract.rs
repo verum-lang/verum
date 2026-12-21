@@ -352,3 +352,113 @@ fn same_interface_and_compiled_body_have_one_declaration_contract() {
     import_pair(&interface, &compiled, &registered).unwrap();
     import_pair(&wire(&compiled), &wire(&interface), &registered).unwrap();
 }
+
+#[test]
+fn conflicting_callable_declarations_report_physical_locations_and_degrade_cleanly() {
+    use verum_ast::{FileId, SourceFile};
+    use verum_common::Shared;
+
+    let parse_in = |source: &str, file: FileId| {
+        verum_fast_parser::VerumParser::new()
+            .parse_module(verum_lexer::Lexer::new(source, file), file)
+            .unwrap()
+    };
+
+    let main_src = "fn helper() -> Int { 1 }\n";
+    let test_src = "/* α */\n  fn helper() -> Int { 2 }\n";
+    let main_id = FileId::new(10);
+    let test_id = FileId::new(11);
+    let mut main_sf = SourceFile::new(main_id, "src/main.vr".into(), main_src.into());
+    main_sf.path = Some(std::path::PathBuf::from("src/main.vr"));
+    let main_sf = Shared::new(main_sf);
+    let mut test_sf = SourceFile::new(test_id, "tests/conflict_test.vr".into(), test_src.into());
+    test_sf.path = Some(std::path::PathBuf::from("tests/conflict_test.vr"));
+    let test_sf = Shared::new(test_sf);
+
+    let merged = || {
+        let mut combined = parse_in(main_src, main_id);
+        let second = parse_in(test_src, test_id);
+        combined.items.extend(second.items);
+        combined
+    };
+
+    // 1. Both source files registered -> report both exact physical path:line:col locations.
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("fixture"));
+    cg.initialize();
+    cg.register_source_files([main_sf.clone(), test_sf.clone()]);
+    let unit = merged();
+    let err = cg
+        .collect_owned_unit_declarations(&[("fixture", &unit)])
+        .expect_err("conflicting helpers must fail")
+        .to_string();
+    assert!(err.contains("conflicting callable declarations for `fixture.helper`:"), "{err}");
+    assert!(err.contains("src/main.vr:1:4"), "{err}");
+    assert!(err.contains("tests/conflict_test.vr:2:6"), "{err}");
+    assert!(!err.contains("FunctionId(") && !err.contains("Some("), "{err}");
+    assert_eq!(err.matches("fixture.helper").count(), 1, "{err}");
+
+    // 2. Partial provenance (only first file registered) -> report only the known location.
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("fixture"));
+    cg.initialize();
+    cg.register_source_file(main_sf.clone());
+    let unit = merged();
+    let err = cg
+        .collect_owned_unit_declarations(&[("fixture", &unit)])
+        .expect_err("conflicting helpers must fail")
+        .to_string();
+    assert!(err.contains("conflicting callable declarations for `fixture.helper` at src/main.vr:1:4"), "{err}");
+    assert!(!err.contains("conflict_test.vr") && !err.contains("<unknown>") && !err.contains("0:0"), "{err}");
+
+    // 3. Partial provenance (only second file registered) -> report only the known location.
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("fixture"));
+    cg.initialize();
+    cg.register_source_file(test_sf.clone());
+    let unit = merged();
+    let err = cg
+        .collect_owned_unit_declarations(&[("fixture", &unit)])
+        .expect_err("conflicting helpers must fail")
+        .to_string();
+    assert!(err.contains("conflicting callable declarations for `fixture.helper` at tests/conflict_test.vr:2:6"), "{err}");
+    assert!(!err.contains("src/main.vr") && !err.contains("<unknown>") && !err.contains("0:0"), "{err}");
+
+    // 4. Missing provenance (no SourceFiles registered, or empty filename) -> clean fallback.
+    for empty_name in [false, true] {
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("fixture"));
+        cg.initialize();
+        if empty_name {
+            cg.register_source_file(Shared::new(SourceFile::new(main_id, String::new(), main_src.into())));
+        }
+        let unit = merged();
+        let err = cg
+            .collect_owned_unit_declarations(&[("fixture", &unit)])
+            .expect_err("conflicting helpers must fail")
+            .to_string();
+        assert!(err.ends_with("conflicting callable declarations for `fixture.helper`"), "{err}");
+        assert!(!err.contains("FunctionId(") && !err.contains("Some(") && !err.contains("0:0"), "{err}");
+    }
+
+    // 5. Negative control: imported archive descriptor parsed with FileId(0) MUST NOT resolve
+    // against a consumer session's FileId(0) source file.
+    let (first, registered) = interface_at(FIRST, 0);
+    let (second, _) = interface_at(
+        "module fixture.provider; @intrinsic(\"contract_beta\") public fn selected(value: Int = 41)->Int;",
+        0,
+    );
+    let caller = parse_in(CALLER, FileId::new(99));
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("fixture"));
+    cg.initialize();
+    let mut bogus_zero = SourceFile::new(FileId::new(0), "src/unrelated_consumer.vr".into(), "fn unrelated() -> Int { 0 }\n".into());
+    bogus_zero.path = Some(std::path::PathBuf::from("src/unrelated_consumer.vr"));
+    cg.register_source_file(Shared::new(bogus_zero));
+    cg.import_functions(&registered.export_functions());
+    cg.import_bootstrap_nominal_dependencies(&[&caller], &[&first]).unwrap();
+    let err = cg
+        .import_bootstrap_nominal_dependencies(&[&caller], &[&second])
+        .expect_err("changed archive contract must fail")
+        .to_string();
+    assert!(err.contains("conflicting callable declarations for `fixture.provider.selected`"), "{err}");
+    assert!(
+        !err.contains("unrelated_consumer.vr"),
+        "archive FileId(0) must never fabricate a consumer location: {err}"
+    );
+}

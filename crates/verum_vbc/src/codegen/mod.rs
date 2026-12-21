@@ -736,13 +736,15 @@ struct MountedSourceFiles<'a> {
     entry_ids: Set<verum_ast::FileId>,
     session: Option<SourceMountSession<'a>>,
     next_id: u32,
+    sources: Map<verum_ast::FileId, verum_common::Shared<verum_ast::SourceFile>>,
 }
 
 impl<'a> MountedSourceFiles<'a> {
     fn new(root: &str, entry_ids: Set<verum_ast::FileId>, session: Option<SourceMountSession<'a>>) -> CodegenResult<Self> {
         let mut files = Self { filesystem: Default::default(), modules: Vec::new(), owners: Default::default(),
             mount_root: None, headers: Map::new(), directories: Map::new(),
-            inline_globs: Set::new(), qualified_sources: Default::default(), root: None, entry_ids, session, next_id: 0 };
+            inline_globs: Set::new(), qualified_sources: Default::default(), root: None, entry_ids, session, next_id: 0,
+            sources: Map::new() };
         if let Ok(path) = std::fs::canonicalize(root) {
             files.mount_root = Some(path.clone());
             let header = path.join("mod.vr");
@@ -797,16 +799,19 @@ impl<'a> MountedSourceFiles<'a> {
         {
             return Ok(header);
         }
-        let snapshot;
-        let disk;
-        let (source, id) = if let Some(session) = &self.session {
-            snapshot = (session.open)(std::path::Path::new(path))?;
-            (snapshot.source.as_str(), snapshot.id)
+        let snapshot = if let Some(session) = &self.session {
+            (session.open)(std::path::Path::new(path))?
         } else {
-            disk = std::fs::read_to_string(path).map_err(|error|
+            let disk = std::fs::read_to_string(path).map_err(|error|
                 CodegenError::internal(format!("reading mounted file {path}: {error}")))?;
-            (disk.as_str(), self.register()?)
+            let id = self.register()?;
+            let mut file = verum_ast::SourceFile::new(id, path.to_owned(), disk);
+            file.path = Some(std::path::PathBuf::from(path));
+            verum_common::Shared::new(file)
         };
+        let id = snapshot.id;
+        let source = snapshot.source.as_str();
+        self.sources.insert(id, snapshot.clone());
         let start = std::time::Instant::now();
         let module = verum_fast_parser::FastParser::new().parse_module_str(source, id);
         mount_cost::add_parse(source.len(), start.elapsed());
@@ -1491,6 +1496,11 @@ pub struct VbcCodegen {
     collecting_declaration_interface: bool,
     /// Callable contracts retained from actual source or imported declarations.
     declared_callable_descriptors: Map<FunctionId, FunctionDescriptor>,
+    /// Physical source spans for live declarations retained in `declared_callable_descriptors`.
+    /// Never populated for imported archive descriptors (whose FileIds belong to another session).
+    declared_callable_spans: Map<FunctionId, verum_ast::Span>,
+    /// Session-owned source snapshots indexed by FileId for diagnostic location formatting.
+    source_files: Map<verum_ast::FileId, verum_common::Shared<verum_ast::SourceFile>>,
     /// Exact source families; only retain_declared_callable publishes their IDs.
     declared_function_value_families: Map<function_values::FunctionValueFamily, verum_common::List<FunctionId>>,
     /// Lookup index only; retained descriptors own all definition evidence.
@@ -2833,6 +2843,8 @@ impl VbcCodegen {
             static_cell_types: Default::default(),
             collecting_declaration_interface: false,
             declared_callable_descriptors: Map::new(),
+            declared_callable_spans: Map::new(),
+            source_files: Map::new(),
             declared_function_value_families: Map::new(),
             declared_impl_definitions: Map::new(),
             declared_callable_defaults: Map::new(),
@@ -9602,6 +9614,7 @@ impl VbcCodegen {
         let graph: Vec<_> = entries.iter().map(|&(module, _)| (parent.as_str(), module))
             .chain(files.iter().copied()).collect();
         let collect = std::time::Instant::now();
+        self.register_source_files(imported.sources.into_values());
         let previous = std::mem::replace(&mut self.mounted_file_owners, imported.owners);
         let prior_files = std::mem::replace(&mut self.qualified_call_files, scoped);
         // A mounted source can refer back to the entry file. Publish that
@@ -10002,6 +10015,7 @@ impl VbcCodegen {
         fresh.set_prefer_existing_functions(self.ctx.prefer_existing_functions);
         fresh.set_propagate_test_attr(self.propagate_test_attr);
         fresh.set_foreign_interfaces(self.foreign_interfaces.clone());
+        fresh.source_files = self.source_files.clone();
         if let Some(exports) = self.dependency_source_exports.clone() {
             fresh.set_source_exports(exports);
         }
@@ -15403,6 +15417,21 @@ impl VbcCodegen {
         self.foreign_interfaces = interfaces;
     }
 
+    /// Register a physical source snapshot for diagnostic location reporting.
+    pub fn register_source_file(&mut self, source: verum_common::Shared<verum_ast::SourceFile>) {
+        self.source_files.insert(source.id, source);
+    }
+
+    /// Register physical source snapshots for diagnostic location reporting.
+    pub fn register_source_files(
+        &mut self,
+        sources: impl IntoIterator<Item = verum_common::Shared<verum_ast::SourceFile>>,
+    ) {
+        for source in sources {
+            self.register_source_file(source);
+        }
+    }
+
     fn resolve_foreign_symbol(&mut self, key: &str) -> Option<FfiSymbolId> {
         if let Some(symbol) = self.get_ffi_symbol_id(key) {
             return Some(symbol);
@@ -20769,6 +20798,12 @@ impl VbcCodegen {
         });
         descriptor.source_signature = Some(proof_signature);
         self.declared_callable_descriptors.insert(id, descriptor.clone());
+        if let Some(source_span) = [decl_ident.span, span]
+            .into_iter()
+            .find(|s| !s.is_dummy() && !s.is_empty())
+        {
+            self.declared_callable_spans.entry(id).or_insert(source_span);
+        }
         let vbc_func = VbcFunction::new(descriptor, instructions);
         self.push_function_dedup(vbc_func);
         Ok(())
@@ -26697,7 +26732,7 @@ impl VbcCodegen {
             let parent = source.declaration_identity.as_ref().and_then(|identity| identity.lexical_parent)
                 .and_then(|parent| func_id_remap.get(&parent.0).copied());
             if let Err(error) = self.import_forward_declaration(archive_module, source, FunctionId(local), &type_id_remap, parent)
-                .and_then(|descriptor| self.retain_declared_callable(descriptor)) {
+                .and_then(|descriptor| self.retain_declared_callable(descriptor, None)) {
                 self.record_source_declaration_error(error);
                 return 0;
             }

@@ -1533,7 +1533,7 @@ impl VbcCodegen {
                 let parameters = descriptor.params.iter().map(|param| param.type_ref.clone()).collect();
                 let semantic_params = descriptor.semantic_params.clone();
                 let remapped_semantic_return = descriptor.semantic_return.clone();
-                self.retain_declared_callable(descriptor)?;
+                self.retain_declared_callable(descriptor, None)?;
                 let roster = self.imported_callable_generic_roster(
                     module, function, remap, spawned.entry(mi).or_default(), &mut declarations,
                 );
