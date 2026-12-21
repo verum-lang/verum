@@ -441,6 +441,14 @@ fn source_owner_slot(
             "{owner} slot requires its complete live allocation"
         )));
     };
+    if !matches!(op, Op::HeapSlotDrop | Op::SharedSlotDrop)
+        && super::ffi_extended::cbgr_user_header_generation(state, address as i64)
+            .is_some_and(|(generation, _)| generation == 0)
+    {
+        return Err(invalid(&format!(
+            "{owner} slot requires an active allocation"
+        )));
+    }
     let source = if matches!(op, Op::HeapSlotInit | Op::SharedSlotInit) {
         Some(read_reg(state)?)
     } else {

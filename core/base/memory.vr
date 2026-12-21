@@ -29,6 +29,7 @@ module core.base.memory;
 mount super.super.mem.allocator.{
     cbgr_alloc, cbgr_alloc_zeroed, cbgr_dealloc, cbgr_realloc, AllocError,
 };
+mount super.super.mem.hazard.{hazard_domain_active, retire_cbgr_with_drop};
 // HEADER_SIZE is the byte offset from a CBGR user-pointer to its
 // AllocationHeader.  Pre-fix this file hardcoded `- 32` at 7 sites
 // (is_valid / is_allocated / is_freed / current_epoch / capabilities /
@@ -467,15 +468,27 @@ implement<T> DerefMut for Heap<T> {
 implement<T> Drop for Heap<T> {
     fn drop(&mut self) {
         unsafe {
-            // The allocation retains the concrete destructor across protocol erasure.
-            @intrinsic("heap_slot_drop", self.ptr);
-            // Free the memory (increments generation for CBGR invalidation)
-            match cbgr_dealloc(self.ptr as &unsafe Byte) {
-                Result.Ok(()) => {}
-                Result.Err(_) => {
-                    // Deallocation failure in drop is problematic
-                    // In production, we might log this but not panic
+            if !hazard_domain_active() {
+                // Fast path when no hazard domain has been initialized:
+                // the allocation retains the concrete destructor across protocol erasure.
+                @intrinsic("heap_slot_drop", self.ptr);
+                // Free the memory (increments generation for CBGR invalidation)
+                match cbgr_dealloc(self.ptr as &unsafe Byte) {
+                    Result.Ok(()) => {}
+                    Result.Err(_) => {
+                        // Deallocation failure in drop is problematic
+                        // In production, we might log this but not panic
+                    }
                 }
+            } else {
+                // Hazard-coordinated retirement (T4534): revoke generation first,
+                // and defer both payload destruction and physical release while any
+                // live ThinRefGuard / HazardGuard protects `self.ptr`.
+                retire_cbgr_with_drop(self.ptr as &unsafe Byte, |raw: &unsafe Byte| {
+                    unsafe {
+                        @intrinsic("heap_slot_drop", raw as &unsafe mut T);
+                    }
+                });
             }
         }
     }

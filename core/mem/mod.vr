@@ -111,8 +111,8 @@ public mount .header.{
     MemValidationError, ValidationError,
 };
 
-/// ThinRef for sized types (16 bytes).
-public mount .thin_ref.{ThinRef};
+/// ThinRef for sized types (16 bytes) and its scoped hazard guard.
+public mount .thin_ref.{ThinRef, ThinRefGuard};
 
 /// FatRef for unsized types (32 bytes).
 public mount .fat_ref.{FatRef};

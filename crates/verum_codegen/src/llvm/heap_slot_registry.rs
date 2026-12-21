@@ -25,6 +25,8 @@ pub(super) enum Action {
     Retire,
     Validate,
     Revoke,
+    DropRead,
+    DropExchange,
 }
 
 pub(super) fn call<'ctx>(
@@ -380,13 +382,24 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
     let generation = b
         .build_load(small, field(c, &b, node, generation_offset)?, "generation")
         .or_llvm_err()?;
-    let active = b
+    let active_gen = b
         .build_int_compare(
             IntPredicate::NE,
             generation.into_int_value(),
             small.const_zero(),
             "live_allocation",
         )
+        .or_llvm_err()?;
+    let is_drop_read = action(Action::DropRead)?;
+    let is_drop_exchange = action(Action::DropExchange)?;
+    let is_drop_action = b
+        .build_or(is_drop_read, is_drop_exchange, "is_drop_action")
+        .or_llvm_err()?;
+    // Deferred hazard-protected Heap<T>.drop runs after Action::Revoke zeroed
+    // header.generation; allow DropRead/DropExchange on live bucket nodes while
+    // keeping non-drop Read/Exchange/Init strictly gated on generation != 0.
+    let active = b
+        .build_or(active_gen, is_drop_action, "active_or_dropping")
         .or_llvm_err()?;
     let extent_offset = (PREFIX + verum_common::layout::ALLOCATION_HEADER_SIZE_OFFSET) as i64;
     let extent = b
@@ -415,8 +428,11 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
     let same = b
         .build_int_compare(IntPredicate::EQ, current, expected, "expected_state")
         .or_llvm_err()?;
+    let is_exchange = b
+        .build_or(action(Action::Exchange)?, is_drop_exchange, "is_any_exchange")
+        .or_llvm_err()?;
     let change = b
-        .build_and(action(Action::Exchange)?, same, "change_state")
+        .build_and(is_exchange, same, "change_state")
         .or_llvm_err()?;
     let result = b
         .build_select(change, new_value, current, "new_state")

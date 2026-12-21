@@ -24,9 +24,10 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
         ("intrinsics/memory.vr", "slice_len slice_as_ptr forget"),
         ("base/memory.vr", "drop replace swap Shared SharedInner Shared<T>.new Shared<T>.borrow Clone@Shared<T>.clone Drop@Shared<T>.drop release_shared_allocation"),
         ("mem/allocator.vr", "AllocError AllocError.message cbgr_alloc cbgr_dealloc"),
+        ("mem/hazard.vr", "HAZARD_POINTERS_PER_THREAD MAX_THREADS WORD_BYTES ROW_BYTES TABLE RETIRED_HEAD RETIRED_COUNT current_table hazard_domain_active is_hazard_protected noop_retired_drop RetiredNode enqueue retire_cbgr_raw retire_cbgr_with_drop"),
         ("mem/header.vr", "HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET"),
-        ("intrinsics/atomic.vr", "atomic_load_u32 atomic_store_u32 atomic_fetch_add_u32 atomic_fetch_sub_u32 fence_order ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_fence MemoryOrder ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE"),
-        ("intrinsics/runtime/cbgr.vr", "cbgr_deallocate"),
+        ("intrinsics/atomic.vr", "atomic_load_u32 atomic_store_u32 atomic_fetch_add_u32 atomic_fetch_sub_u32 atomic_load_u64 atomic_cas_u64 atomic_fetch_add_u64 fence_order ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_fence MemoryOrder ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE"),
+        ("intrinsics/runtime/cbgr.vr", "cbgr_allocate cbgr_deallocate cbgr_invalidate"),
         ("intrinsics/runtime/text.vr", "text_byte_len text_as_bytes"),
     ];
     let mut units: verum_common::List<_> = sources.iter().enumerate().map(|(i, (p, names))|

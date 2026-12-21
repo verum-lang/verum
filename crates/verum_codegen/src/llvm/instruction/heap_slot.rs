@@ -172,11 +172,16 @@ fn exchange<'ctx>(
     expected: IntValue<'ctx>,
     next: IntValue<'ctx>,
     bytes: u64,
+    allow_revoked: bool,
 ) -> Result<()> {
     let prior = registry::call(
         ctx.get_module(),
         ctx.builder(),
-        registry::Action::Exchange,
+        if allow_revoked {
+            registry::Action::DropExchange
+        } else {
+            registry::Action::Exchange
+        },
         pointer,
         expected,
         next,
@@ -207,6 +212,7 @@ fn take<'ctx>(
     issued: IntValue<'ctx>,
     ty: &TypeRef,
     layout: Layout,
+    allow_revoked: bool,
 ) -> Result<BasicValueEnum<'ctx>> {
     let word = ctx.types().i64_type();
     let bytes = payload_width(
@@ -230,7 +236,7 @@ fn take<'ctx>(
             layout.offset() + verum_common::layout::VALUE_SLOT_SIZE,
         ),
     };
-    exchange(layout, ctx, pointer, issued, busy, extent)?;
+    exchange(layout, ctx, pointer, issued, busy, extent, allow_revoked)?;
     let payload = layout.payload(ctx, pointer)?;
     let value = ctx
         .builder()
@@ -239,7 +245,7 @@ fn take<'ctx>(
     ctx.builder()
         .build_store(payload, storage.const_zero())
         .or_llvm_err()?;
-    exchange(layout, ctx, pointer, busy, vacant, extent)?;
+    exchange(layout, ctx, pointer, busy, vacant, extent, allow_revoked)?;
     Ok(value)
 }
 
@@ -289,10 +295,15 @@ pub(super) fn lower<'ctx>(
     let raw = word.const_int(registry::RAW, false);
     let vacant = word.const_int(registry::TAKEN, false);
     let busy = word.const_int(registry::BUSY, false);
+    let is_drop = matches!(action, HeapSlotAction::Drop | HeapSlotAction::SharedDrop);
     let issued = registry::call(
         ctx.get_module(),
         ctx.builder(),
-        registry::Action::Read,
+        if is_drop {
+            registry::Action::DropRead
+        } else {
+            registry::Action::Read
+        },
         pointer,
         word.const_zero(),
         word.const_zero(),
@@ -319,7 +330,7 @@ pub(super) fn lower<'ctx>(
                 .or_llvm_err()?,
         };
         require(ctx, allowed, layout)?;
-        exchange(layout, ctx, pointer, issued, busy, extent)?;
+        exchange(layout, ctx, pointer, issued, busy, extent, false)?;
         if layout == Layout::Shared {
             // SAFETY: The exclusive claim covers both counter slots and the payload.
             let weak = unsafe {
@@ -345,7 +356,7 @@ pub(super) fn lower<'ctx>(
         ctx.builder()
             .build_store(layout.payload(ctx, pointer)?, value)
             .or_llvm_err()?;
-        exchange(layout, ctx, pointer, busy, tag, extent)?;
+        exchange(layout, ctx, pointer, busy, tag, extent, false)?;
         ctx.set_register(dst.0, word.const_zero().into());
         return Ok(());
     }
@@ -375,7 +386,7 @@ pub(super) fn lower<'ctx>(
         return Ok(());
     }
     if action == HeapSlotAction::TryReleaseCallable {
-        exchange(layout, ctx, pointer, issued, busy, bytes)?;
+        exchange(layout, ctx, pointer, issued, busy, bytes, false)?;
         let released = super::callable_lifecycle::try_release_slot(ctx, pointer, requested)?;
         let done = ctx
             .builder()
@@ -391,7 +402,7 @@ pub(super) fn lower<'ctx>(
             .build_select(done, vacant, issued, "heap_callable_owner")
             .or_llvm_err()?
             .into_int_value();
-        exchange(layout, ctx, pointer, busy, next, bytes)?;
+        exchange(layout, ctx, pointer, busy, next, bytes, false)?;
         ctx.set_register(dst.0, released.into());
         return Ok(());
     }
@@ -414,7 +425,7 @@ pub(super) fn lower<'ctx>(
                 }
             }
         }
-        let value = take(ctx, pointer, issued, requested, layout)?;
+        let value = take(ctx, pointer, issued, requested, layout, false)?;
         ctx.set_register(dst.0, value);
         return Ok(());
     }
@@ -444,7 +455,7 @@ pub(super) fn lower<'ctx>(
             ctx.builder().position_at_end(selected);
             let plan = verum_vbc::drop_plan::build(module, ty)
                 .map_err(LlvmLoweringError::UnprovenOwnedDestruction)?;
-            let value = take(ctx, pointer, issued, ty, layout)?;
+            let value = take(ctx, pointer, issued, ty, layout, true)?;
             super::drop_typed::emit(ctx, value, &plan)?;
             ctx.builder()
                 .build_unconditional_branch(end)
@@ -456,7 +467,7 @@ pub(super) fn lower<'ctx>(
     } else {
         let plan = verum_vbc::drop_plan::build(module, requested)
             .map_err(LlvmLoweringError::UnprovenOwnedDestruction)?;
-        let value = take(ctx, pointer, issued, requested, layout)?;
+        let value = take(ctx, pointer, issued, requested, layout, true)?;
         super::drop_typed::emit(ctx, value, &plan)?;
     }
     ctx.set_register(dst.0, word.const_zero().into());

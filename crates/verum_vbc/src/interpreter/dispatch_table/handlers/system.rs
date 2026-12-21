@@ -416,6 +416,32 @@ fn atomic_scalar_cell(
     Ok((address, storage))
 }
 
+fn atomic_int_operand(
+    state: &InterpreterState,
+    value: Value,
+    size: u8,
+    got: &'static str,
+    operation: &'static str,
+) -> InterpreterResult<i64> {
+    if let Some(integer) = value.try_as_i64() {
+        return Ok(integer);
+    }
+    if size == 8 && value.is_regular_ptr() && !value.is_nil() {
+        let raw_ptr = value.as_ptr::<u8>();
+        if !state
+            .heap
+            .contains(raw_ptr as *const crate::interpreter::heap::ObjectHeader)
+        {
+            return Ok(raw_ptr as usize as i64);
+        }
+    }
+    Err(InterpreterError::TypeMismatch {
+        expected: "integer",
+        got,
+        operation,
+    })
+}
+
 /// AtomicStore (0xE4)
 pub(in super::super) fn handle_atomic_store(
     state: &mut InterpreterState,
@@ -427,11 +453,7 @@ pub(in super::super) fn handle_atomic_store(
 
     let reference = state.get_reg(ptr_reg);
     let operand = state.get_reg(val_reg);
-    let val = operand.try_as_i64().ok_or(InterpreterError::TypeMismatch {
-        expected: "integer",
-        got: "non-integer operand",
-        operation: "atomic store",
-    })?;
+    let val = atomic_int_operand(state, operand, size, "non-integer operand", "atomic store")?;
 
     let (ptr, storage) = atomic_cell(state, reference, size, Capabilities::WRITE)?;
 
@@ -485,22 +507,21 @@ pub(in super::super) fn handle_atomic_cas(
     let size = read_u8(state)?;
 
     let reference = state.get_reg(ptr_reg);
-    let expected = state
-        .get_reg(expected_reg)
-        .try_as_i64()
-        .ok_or(InterpreterError::TypeMismatch {
-            expected: "integer",
-            got: "non-integer expected operand",
-            operation: "atomic compare-exchange",
-        })?;
+    let expected = atomic_int_operand(
+        state,
+        state.get_reg(expected_reg),
+        size,
+        "non-integer expected operand",
+        "atomic compare-exchange",
+    )?;
     let desired_value = state.get_reg(desired_reg);
-    let desired = desired_value
-        .try_as_i64()
-        .ok_or(InterpreterError::TypeMismatch {
-            expected: "integer",
-            got: "non-integer desired operand",
-            operation: "atomic compare-exchange",
-        })?;
+    let desired = atomic_int_operand(
+        state,
+        desired_value,
+        size,
+        "non-integer desired operand",
+        "atomic compare-exchange",
+    )?;
 
     let (ptr, storage) = atomic_cell(state, reference, size, Capabilities::READ | Capabilities::WRITE)?;
 
@@ -626,14 +647,17 @@ pub(in super::super) fn handle_atomic_rmw(
     let reference = state.get_reg(ptr);
     let incoming = state.get_reg(value);
     let operand = if cell.boolean() {
-        incoming.try_as_bool().map(i64::from)
+        incoming
+            .try_as_bool()
+            .map(i64::from)
+            .ok_or(InterpreterError::TypeMismatch {
+                expected: "Bool",
+                got: "incompatible scalar",
+                operation: "atomic RMW",
+            })?
     } else {
-        incoming.try_as_i64()
-    }.ok_or(InterpreterError::TypeMismatch {
-        expected: if cell.boolean() { "Bool" } else { "integer" },
-        got: "incompatible scalar",
-        operation: "atomic RMW",
-    })?;
+        atomic_int_operand(state, incoming, cell.width(), "incompatible scalar", "atomic RMW")?
+    };
     let (ptr, storage) = atomic_scalar_cell(state, reference, cell.width(),
         Capabilities::READ | Capabilities::WRITE, cell.boolean())?;
 

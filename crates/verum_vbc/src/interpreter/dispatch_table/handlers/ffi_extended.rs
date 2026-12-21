@@ -2337,9 +2337,11 @@ pub(super) fn cbgr_header_generation_epoch(user: i64) -> (i64, i64) {
     }
 }
 
-/// Retire borrow access without releasing allocator ownership. The header stays
-/// tracked until deallocation, while the live extent and all derived tickets
-/// disappear together. No later projection may revive retired storage.
+/// Retire new generation-checked access without releasing allocator ownership.
+/// The header and bridge extent remain tracked until `cbgr_user_deallocate`
+/// runs after all active hazard guards have released, while `generation = 0`
+/// (SeqCst) immediately rejects any new `cbgr_validate_ref` or non-drop Heap
+/// slot operation (T4534).
 pub(super) fn cbgr_user_invalidate(state: &mut InterpreterState, user: i64) -> Option<usize> {
     use std::sync::atomic::{AtomicU32, Ordering};
     use verum_common::layout as l;
@@ -2355,15 +2357,32 @@ pub(super) fn cbgr_user_invalidate(state: &mut InterpreterState, user: i64) -> O
     // operation holds exclusive interpreter state through all retirement steps.
     unsafe {
         (&*((header_addr + l::ALLOCATION_HEADER_GENERATION_OFFSET as usize) as *const AtomicU32))
-            .store(verum_common::cbgr::GEN_UNALLOCATED, Ordering::Release);
+            .store(verum_common::cbgr::GEN_UNALLOCATED, Ordering::SeqCst);
     }
-    state.heap.revoke_projections(user as usize);
-    state.heap_cell_elements.remove(&(user as usize));
-    state.source_heap_slots.remove(&(user as usize));
-    state.cbgr_bridge_extents.remove(&(user as usize));
-    state.cbgr_mutable_ptrs.remove(&(user as usize));
-    state.cbgr_ref_creation_epoch.remove(&(user as usize));
     Some(header_addr)
+}
+
+/// Read the current `(generation, epoch)` of a live bridge allocation header,
+/// or `None` if `user` is not a tracked CBGR bridge allocation.
+pub(super) fn cbgr_user_header_generation(state: &InterpreterState, user: i64) -> Option<(u32, u16)> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use verum_common::layout as l;
+    let hdr = l::ALLOCATION_HEADER_SIZE as usize;
+    if user <= 0 || (user as usize) < hdr {
+        return None;
+    }
+    let header_addr = user as usize - hdr;
+    if !state.cbgr_allocations.contains(&header_addr) {
+        return None;
+    }
+    // SAFETY: live allocator membership proves a valid, aligned 32-byte header.
+    unsafe {
+        let generation = (&*((header_addr + l::ALLOCATION_HEADER_GENERATION_OFFSET as usize)
+            as *const AtomicU32))
+            .load(Ordering::Acquire);
+        let epoch = *((header_addr + l::ALLOCATION_HEADER_EPOCH_OFFSET as usize) as *const u16);
+        Some((generation, epoch))
+    }
 }
 
 /// Free a `cbgr_user_allocate` block. Defensive no-op on unknown pointers and
@@ -2374,6 +2393,12 @@ pub(super) fn cbgr_user_deallocate(state: &mut InterpreterState, user: i64) {
         return;
     };
     state.cbgr_allocations.remove(&header_addr);
+    state.heap.revoke_projections(user as usize);
+    state.heap_cell_elements.remove(&(user as usize));
+    state.source_heap_slots.remove(&(user as usize));
+    state.cbgr_bridge_extents.remove(&(user as usize));
+    state.cbgr_mutable_ptrs.remove(&(user as usize));
+    state.cbgr_ref_creation_epoch.remove(&(user as usize));
     // SAFETY: liveness gated by the tracked-set removal above; the header
     // fields were written by `cbgr_user_allocate`.
     unsafe {

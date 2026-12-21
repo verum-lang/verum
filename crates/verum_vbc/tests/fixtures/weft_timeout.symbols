@@ -15,7 +15,7 @@ mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc cbgr_try_
 intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr __load_byte __store_byte __load_u32 __store_u32
 intrinsics/arithmetic.vr checked_mul checked_add wrapping_mul wrapping_add normalize_wrapping_word eq mount:Integer mount:Maybe mount:shl mount:ashr mount:lshr saturating_mul saturating_add
 intrinsics/atomic.vr atomic_store_u32 ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_fetch_add_u64 atomic_load_u8 atomic_cas_u64 atomic_load_u64 atomic_load_u32 atomic_fetch_add_u32 atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order atomic_store_u8 atomic_cas_u32 atomic_store_u64 atomic_fetch_sub_u64 atomic_exchange_u8 compiler_fence atomic_cas_u8
-intrinsics/runtime/cbgr.vr cbgr_deallocate
+intrinsics/runtime/cbgr.vr cbgr_deallocate cbgr_allocate cbgr_invalidate
 mem/header.vr HEADER_SIZE AllocationHeader GEN_OFFSET EPOCH_CAPS_OFFSET
 intrinsics/bitwise.vr rotl rotate_left rotate_right shl ashr lshr
 net/addr.vr SocketAddr SocketAddrV4 SocketAddrV6 Ipv4Addr Ipv6Addr IpAddr
@@ -58,3 +58,4 @@ runtime/thread.vr ThreadJoinHandle ThreadStart
 net/weft/timeout.vr TimeoutLayer TimeoutLayer.ms TimeoutLayer.secs TimeoutLayer.new Layer<H>@TimeoutLayer.wrap Layer@TimeoutLayer.wrap TimeoutHandler invoke Handler@TimeoutHandler<H>.handle
 text/binary64.vr extended_decimal_magnitude adjusted_decimal_point multiply_add bit_length shift_left compare_limbs subtract_limbs
 async/nursery.vr NurseryError
+mem/hazard.vr HAZARD_POINTERS_PER_THREAD MAX_THREADS WORD_BYTES ROW_BYTES TABLE RETIRED_HEAD RETIRED_COUNT current_table hazard_domain_active is_hazard_protected noop_retired_drop RetiredNode enqueue retire_cbgr_raw retire_cbgr_with_drop

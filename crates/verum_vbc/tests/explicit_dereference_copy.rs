@@ -40,14 +40,20 @@ const RESOURCE_UNITS: &[(&str, &str)] = &[
     ("intrinsics/bitwise.vr", "rotl shl ashr lshr"),
     ("intrinsics/atomic.vr", concat!(
         "ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST ",
-        "atomic_load_u32 atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order",
+        "atomic_load_u32 atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order ",
+        "atomic_load_u64 atomic_cas_u64 atomic_fetch_add_u64",
     )),
     ("intrinsics/memory.vr", concat!(
         "null_ptr_mut ptr_write ptr_read list_storage_stride list_storage_read ",
         "list_storage_write list_storage_resize",
     )),
-    ("intrinsics/runtime/cbgr.vr", "cbgr_deallocate"),
-    ("mem/allocator.vr", "AllocError AllocError.message cbgr_alloc cbgr_dealloc mount:cbgr_deallocate"),
+    ("intrinsics/runtime/cbgr.vr", "cbgr_allocate cbgr_deallocate cbgr_invalidate"),
+    ("mem/hazard.vr", concat!(
+        "HAZARD_POINTERS_PER_THREAD MAX_THREADS WORD_BYTES ROW_BYTES TABLE RETIRED_HEAD ",
+        "RETIRED_COUNT current_table hazard_domain_active is_hazard_protected ",
+        "noop_retired_drop RetiredNode enqueue retire_cbgr_raw retire_cbgr_with_drop",
+    )),
+    ("mem/allocator.vr", "AllocError AllocError.message cbgr_alloc cbgr_dealloc mount:cbgr_deallocate mount:retire_cbgr_raw"),
     ("base/memory.vr", concat!(
         "try_alloc dealloc Shared SharedInner Shared<T>.new Shared<T>.strong_count ",
         "Shared<T>.get Shared<T>.ptr_eq Deref@Shared<T>.deref Clone@Shared<T>.clone ",

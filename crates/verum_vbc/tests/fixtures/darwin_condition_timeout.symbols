@@ -1,7 +1,9 @@
 base/protocols.vr Drop
 base/result.vr Result Result<T,E>.is_err
-intrinsics/runtime/cbgr.vr cbgr_deallocate
+intrinsics/runtime/cbgr.vr cbgr_deallocate cbgr_allocate cbgr_invalidate
 mem/allocator.vr AllocError cbgr_alloc_zeroed cbgr_dealloc
 sys/darwin/thread.vr DarwinThreadError DarwinMutex DarwinMutex.new DarwinMutex.lock DarwinMutex.try_lock DarwinMutex.unlock Drop@DarwinMutex.drop DarwinCondvar DarwinCondvar.new DarwinCondvar.wait_timeout Drop@DarwinCondvar.drop
 sys/darwin/libsystem.vr PthreadMutex PthreadMutexAttr PthreadCond PthreadCondAttr DarwinTimespec pthread_mutex_init pthread_mutex_lock pthread_mutex_trylock pthread_mutex_unlock pthread_mutex_destroy pthread_cond_init pthread_cond_timedwait pthread_cond_destroy clock_gettime_ffi CLOCK_REALTIME CLOCK_MONOTONIC errno __error
 sys/darwin/errno.vr ENOMEM EINVAL ETIMEDOUT
+mem/hazard.vr HAZARD_POINTERS_PER_THREAD MAX_THREADS WORD_BYTES ROW_BYTES TABLE RETIRED_HEAD RETIRED_COUNT current_table hazard_domain_active is_hazard_protected noop_retired_drop RetiredNode enqueue retire_cbgr_raw retire_cbgr_with_drop
+intrinsics/atomic.vr ORDERING_ACQUIRE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u64 atomic_cas_u64 atomic_fetch_add_u64

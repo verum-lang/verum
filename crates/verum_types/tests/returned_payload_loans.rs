@@ -1823,3 +1823,65 @@ fn temporary_slice_and_pattern_borrows_allow_scoped_use_and_reject_escapes() {
         );
     }
 }
+
+#[test]
+fn thin_ref_guard_binds_derived_borrows_to_guard_scope() {
+    let declarations = r#"
+        type Drop is protocol { fn drop(&mut self); };
+        type Deref is protocol { type Target; fn deref(&self) -> &Self.Target; };
+        type Result<T, E> is Ok(T) | Err(E);
+        implement<T, E> Result<T, E> {
+            fn unwrap(self) -> T { match self { Result.Ok(v) => v, Result.Err(_) => panic("err") } }
+        }
+        type affine HazardGuard is { slot: Int };
+        implement Drop for HazardGuard { fn drop(&mut self) {} }
+        type affine ThinRefGuard<T> is { ptr: &unsafe T, guard: HazardGuard };
+        implement<T> Deref for ThinRefGuard<T> {
+            type Target = T;
+            fn deref(&self) -> &T { unsafe { &*self.ptr } }
+        }
+        implement<T> ThinRefGuard<T> {
+            fn as_ref(&self) -> &T { unsafe { &*self.ptr } }
+        }
+        implement<T> Drop for ThinRefGuard<T> { fn drop(&mut self) {} }
+        type ThinRef<T> is { ptr: &unsafe T };
+        implement<T> ThinRef<T> {
+            fn try_deref(&self) -> Result<ThinRefGuard<T>, Int> {
+                Result.Ok(ThinRefGuard { ptr: self.ptr, guard: HazardGuard { slot: 0 } })
+            }
+        }
+        fn deref_thin<T>(handle: &ThinRef<T>) -> Result<ThinRefGuard<T>, Int> { handle.try_deref() }
+    "#;
+
+    let valid = diagnostics(
+        declarations,
+        r#"
+            fn read_scoped(handle: &ThinRef<Int>) -> Int {
+                let guard = deref_thin(handle).unwrap();
+                let a: Int = *guard;
+                let b: Int = *guard.as_ref();
+                a + b
+            }
+        "#,
+    );
+    assert!(valid.is_empty(), "scoped ThinRefGuard reads should pass: {valid:?}");
+
+    for (label, caller) in [
+        (
+            "returning &*guard beyond ThinRefGuard scope",
+            r#"fn escape_deref(handle: &ThinRef<Int>) -> &Int { let guard = deref_thin(handle).unwrap(); &*guard }"#,
+        ),
+        (
+            "returning guard.as_ref() beyond ThinRefGuard scope",
+            r#"fn escape_as_ref(handle: &ThinRef<Int>) -> &Int { let guard = handle.try_deref().unwrap(); guard.as_ref() }"#,
+        ),
+    ] {
+        let errors = diagnostics(declarations, caller);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("does not live long enough")),
+            "{label}: expected E312 borrow escape rejection, got: {errors:?}"
+        );
+    }
+}

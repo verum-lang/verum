@@ -52,6 +52,7 @@
 )
 module core.mem.thin_ref;
 mount core.base.memory.Heap;
+mount core.base.protocols.{Deref, Drop};
 mount core.intrinsics.runtime.cbgr.cbgr_validate_ref;
 mount super.header.{AllocationHeader, HEADER_SIZE, GEN_UNALLOCATED};
 mount super.capability.{
@@ -295,44 +296,32 @@ implement<T> ThinRef<T> {
         unsafe { self.validate_fast() }
     }
 
-    /// Tier 3: Minimal validation (AOT) - ~3ns
-    /// Only null check for compiler-proven paths.
+    /// Tier 3: Full generation+epoch validation on AOT under the locked
+    /// allocation registry (T2719 / T4534 — never bypass validation with null-only).
     @inline
     fn validate_tier3(&self) -> Result<(), UseAfterFreeError> {
-        if (*self).is_null() {
-            Result.Err(UseAfterFreeError.null_pointer(T.name))
-        } else {
-            Result.Ok(())
-        }
+        self.validate()
     }
 
     // =========================================================================
     // Dereference Operations
     // =========================================================================
 
-    /// Dereference with generation check.
+    /// Dereference with hazard-protected generation check (T4534).
     ///
-
-    /// This is the primary safe access method. It:
-    /// 1. Acquires a hazard pointer to prevent deallocation
-    /// 2. Validates generation and epoch
-    /// 3. Checks read capability
-    /// 4. Returns reference to data
-    ///
-
-    /// # Performance
-    ///
-
-    /// ~15-20ns total (hazard + validation + capability check)
+    /// Returns a scoped `ThinRefGuard<T>` that retains its published hazard slot
+    /// across every read through `*guard` / `guard.as_ref()` until dropped:
+    /// 1. Rejects null pointers and missing read capability before acquiring a slot
+    /// 2. Publishes a hazard pointer (`SeqCst`) BEFORE validating metadata
+    /// 3. Validates generation and epoch across all tiers (including AOT)
+    /// 4. Returns `ThinRefGuard<T>` holding the live hazard publication
     @inline
-    public fn try_deref(&self) -> Result<&T, UseAfterFreeError> {
-        // Acquire hazard pointer BEFORE validation (prevents race)
-        let _guard = acquire_hazard(self.ptr as &unsafe Byte);
+    public fn try_deref(&self) -> Result<ThinRefGuard<T>, UseAfterFreeError> {
+        if (*self).is_null() {
+            return Result.Err(UseAfterFreeError.null_pointer(T.name));
+        }
 
-        // Validate generation/epoch
-        self.validate_for_tier()?;
-
-        // Check read capability
+        // Check read capability before publishing a hazard slot
         if !self.can_read() {
             return Result.Err(UseAfterFreeError.capability_violation(
                 "read",
@@ -340,8 +329,14 @@ implement<T> ThinRef<T> {
             ));
         }
 
-        // Safe to dereference
-        unsafe { Result.Ok(&*self.ptr) }
+        // Acquire hazard pointer BEFORE validation (Dekker ordering prevents race)
+        let guard = acquire_hazard(self.ptr as &unsafe Byte);
+
+        // Validate generation/epoch against live allocation registry
+        self.validate_for_tier()?;
+
+        // Keep `guard` alive inside the returned scoped guard across all reads
+        Result.Ok(ThinRefGuard { ptr: self.ptr, guard: guard })
     }
 
     /// Validate the snapshot and lend the matching owner's value to the callback.
@@ -567,6 +562,58 @@ unsafe implement<T: Send> Send for ThinRef<T> {}
 unsafe implement<T: Sync> Sync for ThinRef<T> {}
 
 // =============================================================================
+// ThinRefGuard — Scoped Hazard-Protected Access (T4534)
+// =============================================================================
+
+/// Scoped guard that keeps the target's hazard publication alive throughout
+/// checked `ThinRef<T>` access.
+///
+/// The underlying allocation cannot be destroyed or reused until this guard
+/// drops. Borrows obtained through `*guard` or `guard.as_ref()` are statically
+/// bound to the lifetime of the guard.
+public type affine ThinRefGuard<T> is {
+    ptr: &unsafe T,
+    guard: HazardGuard,
+};
+
+implement<T> Deref for ThinRefGuard<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        unsafe { &*self.ptr }
+    }
+}
+
+implement<T> ThinRefGuard<T> {
+    /// Borrow the protected target for the lifetime of this guard.
+    @inline
+    public fn as_ref(&self) -> &T {
+        unsafe { &*self.ptr }
+    }
+
+    /// Return the protected raw pointer.
+    @inline
+    public fn as_ptr(&self) -> &unsafe T {
+        self.ptr
+    }
+
+    /// Explicitly release the hazard publication.
+    @inline
+    public fn release(self) {
+        drop(self);
+    }
+}
+
+implement<T> Drop for ThinRefGuard<T> {
+    fn drop(&mut self) {
+        // Explicit Drop binds derived borrows to this guard's scope and
+        // deterministically releases the hazard publication, triggering
+        // reclamation of any deferred retirements once unpinned.
+        self.guard.release_in_place();
+    }
+}
+
+// =============================================================================
 // Convenience Functions
 // =============================================================================
 
@@ -585,12 +632,12 @@ public unsafe fn thin_ref_from_heap<T>(owner: Heap<T>, capabilities: UInt16) -> 
     (owner, snapshot)
 }
 
-/// Validate a ThinRef and return the inner reference.
+/// Validate a ThinRef and return a scoped hazard-protected guard.
 ///
 
 /// Convenience function for common validate-then-deref pattern.
 @inline
-public fn deref_thin<T>(thin: &ThinRef<T>) -> Result<&T, UseAfterFreeError> {
+public fn deref_thin<T>(thin: &ThinRef<T>) -> Result<ThinRefGuard<T>, UseAfterFreeError> {
     thin.try_deref()
 }
 

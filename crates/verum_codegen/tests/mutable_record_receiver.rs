@@ -149,7 +149,9 @@ fn returned_raw_records_keep_their_word_layout_for_reads_and_writes() {
         "base/result.vr Result\n",
         "base/memory.vr alloc dealloc\n",
         "mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc\n",
-        "intrinsics/runtime/cbgr.vr cbgr_deallocate\n",
+        "mem/hazard.vr HAZARD_POINTERS_PER_THREAD MAX_THREADS WORD_BYTES ROW_BYTES TABLE RETIRED_HEAD RETIRED_COUNT current_table hazard_domain_active is_hazard_protected noop_retired_drop RetiredNode enqueue retire_cbgr_raw retire_cbgr_with_drop\n",
+        "intrinsics/atomic.vr ORDERING_ACQUIRE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u64 atomic_cas_u64 atomic_fetch_add_u64\n",
+        "intrinsics/runtime/cbgr.vr cbgr_allocate cbgr_deallocate cbgr_invalidate\n",
     );
     let module = joined_task::module_from_units(symbols, "base/protocols.vr",
         include_str!("fixtures/returned_record_layout.vr"), &[]);

@@ -1,12 +1,12 @@
 base/memory.vr Shared SharedInner Shared<T>.new Clone@Shared<T>.clone Drop@Shared<T>.drop release_shared_allocation alloc try_alloc is_null
-intrinsics/runtime/cbgr.vr cbgr_deallocate
+intrinsics/runtime/cbgr.vr cbgr_deallocate cbgr_allocate cbgr_invalidate
 mem/allocator.vr cbgr_alloc cbgr_dealloc AllocError AllocError.message
 intrinsics/memory.vr ptr_write ptr_read ptr_offset ptr_is_null null_ptr null_ptr_mut drop_in_place
 base/primitives.vr Clone@Byte.clone
 mac/hmac.vr hmac_sha256
 security/kdf/hkdf.vr hkdf_extract_sha256 mount:hmac_sha256 mount:HmacSha256 mount:HmacSha384 mount:List
 base/result.vr Result<T,E>.is_ok
-intrinsics/atomic.vr atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order ORDERING_RELAXED ORDERING_RELEASE ORDERING_ACQUIRE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u32 atomic_fetch_add_u32
+intrinsics/atomic.vr atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order ORDERING_RELAXED ORDERING_RELEASE ORDERING_ACQUIRE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u32 atomic_fetch_add_u32 atomic_load_u64 atomic_cas_u64 atomic_fetch_add_u64
 net/quic/transport/abstraction.vr TransportError mount:SocketAddr
 net/quic/version.vr VERSION_1
 net/quic/connection_id.vr ConnectionId CidError MAX_CID_LEN ConnectionId.empty ConnectionId.from_bytes ConnectionId.as_slice ConnectionId.len ConnectionId.eq
@@ -20,3 +20,4 @@ net/quic/connection_sm/mod.vr mount:QuicSpaceKeys
 net/quic/connection_sm/aead.vr PacketKey PacketKey.from_bytes QuicSpaceKeys QuicSpaceKeys.from_derived packet_iv QuicAeadError build_nonce seal open
 net/quic/connection_sm/retry.vr RetryAcceptOutcome RetryAcceptOutcome.into_parts RetryError retry_pseudo accept_retry build_server_retry
 net/quic/transport/listener.vr ListenerError server_initial_protection mount:TransportError mount:ConnectionId mount:QuicSpaceKeys mount:VERSION_1 mount:derive_initial_secrets mount:parse_long_prefix
+mem/hazard.vr HAZARD_POINTERS_PER_THREAD MAX_THREADS WORD_BYTES ROW_BYTES TABLE RETIRED_HEAD RETIRED_COUNT current_table hazard_domain_active is_hazard_protected noop_retired_drop RetiredNode enqueue retire_cbgr_raw retire_cbgr_with_drop

@@ -19,6 +19,7 @@ module core.mem.allocator;
 mount super.header.{AllocationHeader, HEADER_SIZE, GEN_INITIAL};
 mount super.capability.{CAP_READ, CAP_WRITE, CAP_OWNED};
 mount super.epoch.{GLOBAL_EPOCH};
+mount super.hazard.retire_cbgr_raw;
 
 // Import intrinsics as functions
 mount core.intrinsics.runtime.cbgr.{cbgr_deallocate, cbgr_new_generation};
@@ -1010,7 +1011,10 @@ public unsafe fn cbgr_dealloc(ptr: &unsafe Byte) -> Result<(), AllocError> {
     // header-model bridge the allocation came from (`cbgr_deallocate`,
     // sub-op CbgrDeallocUser — a no-op on untracked pointers, keeping the
     // leak-over-double-free policy for foreign blocks).
-    cbgr_deallocate(ptr as Int);
+    // Route release through the hazard-aware retirement protocol (T4534):
+    // fast-paths directly to `cbgr_deallocate` when no hazard domain is active,
+    // and defers physical deallocation while any live `HazardGuard` pins `ptr`.
+    retire_cbgr_raw(ptr);
     Result.Ok(())
 }
 

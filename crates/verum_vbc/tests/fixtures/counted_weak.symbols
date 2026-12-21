@@ -5,6 +5,7 @@ base/maybe.vr Maybe Maybe<T>.unwrap Maybe<T>.is_none Maybe<T>.is_some Maybe<T>.a
 base/result.vr Result
 base/protocols.vr Clone Drop Deref
 mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc
-intrinsics/runtime/cbgr.vr cbgr_deallocate
+intrinsics/runtime/cbgr.vr cbgr_deallocate cbgr_allocate cbgr_invalidate
 intrinsics/memory.vr ptr_write ptr_read drop_in_place
-intrinsics/atomic.vr ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u32 atomic_cas_u32 atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order
+intrinsics/atomic.vr ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u32 atomic_cas_u32 atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order atomic_load_u64 atomic_cas_u64 atomic_fetch_add_u64
+mem/hazard.vr HAZARD_POINTERS_PER_THREAD MAX_THREADS WORD_BYTES ROW_BYTES TABLE RETIRED_HEAD RETIRED_COUNT current_table hazard_domain_active is_hazard_protected noop_retired_drop RetiredNode enqueue retire_cbgr_raw retire_cbgr_with_drop

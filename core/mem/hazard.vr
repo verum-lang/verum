@@ -12,9 +12,8 @@ mount core.intrinsics.atomic.{
     atomic_fetch_and_u64, atomic_fetch_or_u64, atomic_fetch_sub_u64,
     atomic_load_u64, atomic_store_u64,
 };
-mount core.intrinsics.runtime.cbgr.{cbgr_allocate, cbgr_deallocate};
-mount core.intrinsics.runtime.mem_raw.memzero;
-mount core.sys.common.{os_alloc, os_free};
+mount core.intrinsics.runtime.cbgr.{cbgr_allocate, cbgr_deallocate, cbgr_invalidate};
+mount core.intrinsics.runtime.os.{__alloc_zeroed_raw, __dealloc_raw};
 
 public const HAZARD_POINTERS_PER_THREAD: Int = 8;
 public const RETIRED_THRESHOLD: Int = 64;
@@ -52,19 +51,46 @@ fn current_table() -> Int {
     unsafe { atomic_load_u64(&TABLE as *const UInt64, ORDERING_SEQ_CST) as Int }
 }
 
+/// Fast-path predicate: true once any thread has published a hazard pointer.
+public fn hazard_domain_active() -> Bool {
+    current_table() != 0
+}
+
+fn is_hazard_protected(target: Int) -> Bool {
+    let table = current_table();
+    if table == 0 || target == 0 { return false; }
+    let mut index = 0;
+    while index < MAX_THREADS {
+        let row = table + index * ROW_BYTES;
+        let state = atomic_load_u64(row as *const UInt64, ORDERING_SEQ_CST);
+        if state != 0 {
+            let mut slot = 0;
+            while slot < HAZARD_POINTERS_PER_THREAD {
+                let address = atomic_load_u64(
+                    (row + (slot + 1) * WORD_BYTES) as *const UInt64,
+                    ORDERING_SEQ_CST,
+                ) as Int;
+                if address == target { return true; }
+                slot += 1;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
 fn ensure_table() -> Int {
     let current = current_table();
     if current != 0 { return current; }
-    let fresh = match os_alloc(TABLE_BYTES, 64) {
-        Maybe.Some(memory) => memory,
-        Maybe.None => panic("Cannot allocate the hazard pointer table"),
-    };
-    memzero(fresh as Int, TABLE_BYTES);
+    let fresh = __alloc_zeroed_raw(TABLE_BYTES, 64);
+    if fresh == 0 {
+        panic("Cannot allocate the hazard pointer table");
+    }
     let (actual, installed) = unsafe {
         atomic_cas_u64(&mut TABLE as *mut UInt64, 0, fresh as UInt64, ORDERING_SEQ_CST, ORDERING_SEQ_CST)
     };
-    if installed { return fresh as Int; }
-    unsafe { os_free(fresh, TABLE_BYTES); }
+    if installed { return fresh; }
+    __dealloc_raw(fresh, TABLE_BYTES, 64);
     actual as Int
 }
 
@@ -102,15 +128,25 @@ implement HazardGuard {
     }
 
     public fn release(self) { drop(self); }
-}
 
-implement Drop for HazardGuard {
-    fn drop(&mut self) {
+    /// Clear this publication in place and reclaim any unpinned retirements.
+    /// Idempotent so wrapper drops (`ThinRefGuard<T>`) can release the hazard
+    /// slot deterministically without double-clearing.
+    public fn release_in_place(&mut self) {
         let row = self.row;
         if row == 0 { return; }
         self.row = 0;
         atomic_store_u64(slot_address(row, self.slot) as *mut UInt64, 0, ORDERING_SEQ_CST);
         atomic_fetch_and_u64(row as *mut UInt64, !(1_u64 << self.slot), ORDERING_SEQ_CST);
+        if unsafe { atomic_load_u64(&RETIRED_COUNT as *const UInt64, ORDERING_SEQ_CST) } != 0 {
+            force_reclaim_all();
+        }
+    }
+}
+
+implement Drop for HazardGuard {
+    fn drop(&mut self) {
+        self.release_in_place();
     }
 }
 
@@ -153,8 +189,15 @@ fn scan_hazards() -> (List<Int>, Int) {
 
 // Only the owner of a detached chain writes its links. Publishing a node
 // transfers it to the process-wide retirement list.
+fn noop_retired_drop(_raw: &unsafe Byte) {}
+
 @repr(C)
-type RetiredNode is { next: UInt64, address: UInt64 };
+type RetiredNode is {
+    next: UInt64,
+    address: UInt64,
+    has_drop: UInt64,
+    drop_fn: fn(&unsafe Byte),
+};
 
 fn enqueue(node: *mut RetiredNode) {
     loop {
@@ -172,31 +215,95 @@ fn enqueue(node: *mut RetiredNode) {
 /// and retire it exactly once after removing it from shared publication.
 public unsafe fn retire_hazard(ptr: &unsafe Byte, size: Int) {
     if ptr as Int == 0 || size <= 0 { panic("Cannot retire an empty CBGR allocation"); }
+    cbgr_invalidate(ptr as Int);
     let address = cbgr_allocate(RetiredNode.size, WORD_BYTES);
     if address == 0 { panic("Cannot allocate a hazard retirement record"); }
     let node = address as *mut RetiredNode;
-    unsafe { (*node).address = ptr as UInt64; }
-    let previous = unsafe { atomic_fetch_add_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_RELAXED) };
+    unsafe {
+        (*node).next = 0;
+        (*node).address = ptr as UInt64;
+        (*node).has_drop = 0;
+        (*node).drop_fn = noop_retired_drop;
+    }
+    let previous = unsafe { atomic_fetch_add_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_SEQ_CST) };
     enqueue(node);
     if previous + 1 >= RETIRED_THRESHOLD as UInt64 { force_reclaim_all(); }
+}
+
+/// Hazard-aware retirement for raw CBGR allocator deallocations (`cbgr_dealloc`).
+/// Fast-paths directly to `cbgr_deallocate` when no hazard domain is active;
+/// otherwise revokes generation (`SeqCst`) and defers physical deallocation if
+/// any live `HazardGuard` protects `ptr`.
+public unsafe fn retire_cbgr_raw(ptr: &unsafe Byte) {
+    let target = ptr as Int;
+    if target == 0 { return; }
+    if current_table() == 0 {
+        cbgr_deallocate(target);
+        return;
+    }
+    cbgr_invalidate(target);
+    if !is_hazard_protected(target) {
+        cbgr_deallocate(target);
+        return;
+    }
+    let address = cbgr_allocate(RetiredNode.size, WORD_BYTES);
+    if address == 0 { panic("Cannot allocate a hazard retirement record"); }
+    let node = address as *mut RetiredNode;
+    unsafe {
+        (*node).next = 0;
+        (*node).address = target as UInt64;
+        (*node).has_drop = 0;
+        (*node).drop_fn = noop_retired_drop;
+    }
+    let _ = unsafe { atomic_fetch_add_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_SEQ_CST) };
+    enqueue(node);
+}
+
+/// Hazard-aware retirement for `Heap<T>.drop`: revokes generation (`SeqCst`)
+/// first, then defers both payload destruction (`drop_fn`) and physical
+/// deallocation while any live `HazardGuard` protects `ptr`.
+public unsafe fn retire_cbgr_with_drop(ptr: &unsafe Byte, drop_fn: fn(&unsafe Byte)) {
+    let target = ptr as Int;
+    if target == 0 { return; }
+    cbgr_invalidate(target);
+    if !is_hazard_protected(target) {
+        drop_fn(ptr);
+        cbgr_deallocate(target);
+        return;
+    }
+    let address = cbgr_allocate(RetiredNode.size, WORD_BYTES);
+    if address == 0 { panic("Cannot allocate a hazard retirement record"); }
+    let node = address as *mut RetiredNode;
+    unsafe {
+        (*node).next = 0;
+        (*node).address = target as UInt64;
+        (*node).has_drop = 1;
+        (*node).drop_fn = drop_fn;
+    }
+    let _ = unsafe { atomic_fetch_add_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_SEQ_CST) };
+    enqueue(node);
 }
 
 /// Scan one batch from all threads. A concurrent retire joins the next batch.
 public fn force_reclaim_all() {
     let mut head = unsafe { atomic_exchange_u64(&mut RETIRED_HEAD as *mut UInt64, 0, ORDERING_ACQ_REL) };
     if head == 0 { return; }
-    let (protected, _) = scan_hazards();
     while head != 0 {
         let node = head as *mut RetiredNode;
         head = unsafe { (*node).next };
         let address = unsafe { (*node).address } as Int;
-        if protected.contains(&address) {
+        if is_hazard_protected(address) {
             enqueue(node);
         } else {
+            let has_drop = unsafe { (*node).has_drop };
+            if has_drop != 0 {
+                let drop_fn = unsafe { (*node).drop_fn };
+                drop_fn(address as &unsafe Byte);
+            }
             unsafe {
                 cbgr_deallocate(address);
                 cbgr_deallocate(node as Int);
-                atomic_fetch_sub_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_RELAXED);
+                atomic_fetch_sub_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_SEQ_CST);
             }
         }
     }
