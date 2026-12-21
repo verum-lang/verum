@@ -105,6 +105,12 @@ impl TypeChecker {
                 } else {
                     verum_common::qualified_name::qualify_module_name(owner_mod, type_name)
                 };
+                if index
+                    .type_dir_entry(owner.as_str())
+                    .is_some_and(|entry| !entry.is_public)
+                {
+                    continue;
+                }
                 let mut constructors = verum_common::List::new();
                 let param_to_var = crate::infer::helpers::metadata_variant_parameters_from_parts(
                     self,
@@ -224,9 +230,24 @@ impl TypeChecker {
             // Declaration-bearing variants register constructors through the
             // source loader. Rebuilding them from erased payload strings can
             // republish fields even after that declaration failed to load.
-            if type_desc.source_declaration.is_some() {
+            // Private/visibility-restricted descriptors must never mint bare
+            // variant constructors in eager or lazy mode.
+            if type_desc.source_declaration.is_some()
+                || type_desc.declared_visibility() != verum_ast::Visibility::Public
+            {
                 continue;
             }
+            let type_name = if type_name.contains(".")
+                && !type_desc.name.contains(".")
+                && metadata
+                    .types
+                    .get(&type_desc.name)
+                    .is_none_or(|bare| bare.declared_visibility() != verum_ast::Visibility::Public)
+            {
+                &type_desc.name
+            } else {
+                type_name
+            };
             if let TypeDescriptorKind::Variant { cases } = &type_desc.kind {
                 let mut constructors = verum_common::List::new();
 

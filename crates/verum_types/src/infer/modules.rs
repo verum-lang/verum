@@ -2109,30 +2109,8 @@ impl TypeChecker {
                         _ => None,
                     };
                     let register_name = local_name.unwrap_or(item_name);
+                    let had_explicit = self.explicit_imports.contains(register_name);
                     self.explicit_imports.insert(register_name.to_string());
-
-                    // §Y close: track the source module path under
-                    // `imported_names` so `lookup_record_type` can
-                    // prefer the mount-scoped qualified type over the
-                    // last-write-wins bare-name slot in `type_defs`.
-                    //
-                    // Previously `imported_names` was populated only by
-                    // the inline-module path
-                    // (`register_imported_item_from_inline_module`),
-                    // leaving every cross-file `mount foo.{Bar}` without
-                    // a recorded provenance.  This funnel makes the
-                    // mount-source visible to the bare-name resolver
-                    // regardless of whether `foo` is inline-declared or
-                    // file-backed.
-                    {
-                        let name_text = verum_common::Text::from(register_name);
-                        let source = verum_common::Text::from(format!(
-                            "cog.{}",
-                            module_path.as_str()
-                        ));
-                        // IMPORT-SOURCE-FUNNEL-1.
-                        self.record_import_source(name_text, source);
-                    }
 
                     // Honour `mount X.Y as Z;` at the leaf level — the
                     // parser mirrors the outer `MountDecl.alias` onto
@@ -2144,14 +2122,14 @@ impl TypeChecker {
                     // tries to resolve `Z` and fails with `unbound
                     // variable: Z` even though the underlying item is
                     // wired through.
-                    if let Some(alias_str) = local_name {
+                    let import_result = if let Some(alias_str) = local_name {
                         self.import_item_from_module_with_alias_and_span(
                             &module_path,
                             item_name,
                             Some(alias_str),
                             registry,
                             import.tree.span,
-                        )?;
+                        )
                     } else {
                         // Use span-aware import for proper error reporting
                         self.import_item_from_module_with_span(
@@ -2159,7 +2137,26 @@ impl TypeChecker {
                             item_name,
                             registry,
                             import.tree.span,
-                        )?;
+                        )
+                    };
+                    if let Err(err) = import_result {
+                        if !had_explicit {
+                            self.explicit_imports.remove(register_name);
+                        }
+                        return Err(err);
+                    }
+
+                    // §Y close: track the source module path under
+                    // `imported_names` only after the import actually succeeded
+                    // (a refused private/missing mount must never pollute provenance).
+                    {
+                        let name_text = verum_common::Text::from(register_name);
+                        let source = verum_common::Text::from(format!(
+                            "cog.{}",
+                            module_path.as_str()
+                        ));
+                        // IMPORT-SOURCE-FUNNEL-1.
+                        self.record_import_source(name_text, source);
                     }
                 } else {
                     // T1011: the arm that was missing. A path with no dot
@@ -2638,7 +2635,8 @@ impl TypeChecker {
                         .ensure_visible_mounted_type_loaded_qualified(
                             item_name,
                             module_path.as_str(),
-                        )
+                            import_span.unwrap_or_else(Span::dummy),
+                        )?
                         .map(|ty| {
                             // Publish under the LOCAL name so
                             // `mount m.{X as Y}` binds `Y`, matching
@@ -3644,6 +3642,49 @@ impl TypeChecker {
                 }
             }
 
+            // Archive-only type resolution (applies to both explicit mounts and
+            // archive-only globs). Propagate VisibilityError distinctly from
+            // ImportItemNotFound so mounting a private metadata-only type never
+            // degrades into either missing-item or a silent Ok(()).
+            {
+                let span = import_span.unwrap_or_else(Span::dummy);
+                if let Some(ty) = self.ensure_visible_mounted_type_loaded_qualified(
+                    item_name,
+                    module_path.as_str(),
+                    span,
+                )? {
+                    let contested = self.mounted_type_name_is_contested(
+                        item_name,
+                        module_path.as_str(),
+                    )?;
+                    let ty = match &ty {
+                        Type::Named { path, args }
+                            if args.is_empty()
+                                && (bind_name != item_name || contested)
+                                && path.segments.len() == 1
+                                && matches!(path.segments.first(),
+                                    Some(verum_ast::ty::PathSegment::Name(id))
+                                        if id.name.as_str() == item_name)
+                                && std::env::var_os(
+                                    "VERUM_NO_MOUNT_RENAME_QUALIFY").is_none() =>
+                        {
+                            Type::Named {
+                                path: verum_ast::ty::Path::single(
+                                    verum_ast::ty::Ident::new(
+                                        format!("{}.{}", module_path.as_str(), item_name),
+                                        verum_ast::Span::dummy(),
+                                    ),
+                                ),
+                                args: List::new(),
+                            }
+                        }
+                        _ => ty,
+                    };
+                    self.ctx.define_type(bind_name, ty);
+                    return Ok(());
+                }
+            }
+
             // Module still not found - return error if span is provided (user import)
             if let Some(span) = import_span {
                 // T0528 — BAKED-ARCHIVE drop site (second half of the
@@ -3731,9 +3772,11 @@ impl TypeChecker {
                             canonical = src.as_str().to_string();
                         }
                     }
-                    if let Some(ty) =
-                        self.ensure_visible_mounted_type_loaded_qualified(&load_name, &canonical)
-                    {
+                    if let Some(ty) = self.ensure_visible_mounted_type_loaded_qualified(
+                        &load_name,
+                        &canonical,
+                        span,
+                    )? {
                         let bind = local_name.unwrap_or(item_name);
                         self.ctx.define_type(bind, ty);
                         return Ok(());
@@ -3890,13 +3933,25 @@ impl TypeChecker {
         };
         let reexports = metadata.module_reexports().get(&canonical_key);
         if let Some(leaves) = reexports {
-            for (local, _true_name, _src) in leaves.iter() {
+            for (local, true_name, src) in leaves.iter() {
+                let target_key: Text = format!("{src}.{true_name}").into();
+                if let Some(desc) =
+                    Self::metadata_type_with_declaring_key(metadata.as_ref(), &target_key)
+                    && self
+                        .check_archived_type_visibility(desc, src, true_name, Span::dummy())
+                        .is_err()
+                {
+                    continue;
+                }
                 if seen.insert(local.clone()) {
                     items.push(local.clone());
                 }
             }
         }
-        if items.is_empty() && reexports.is_none() {
+        let known_private_module = !metadata.contains_type(canonical)
+            && !metadata.contains_protocol(canonical)
+            && (metadata.has_type_prefix(canonical) || metadata.has_fn_prefix(canonical));
+        if items.is_empty() && reexports.is_none() && !known_private_module {
             return None;
         }
         Some(items)
@@ -4042,6 +4097,9 @@ impl TypeChecker {
             return Map::new();
         };
         for td in in_mem.types.values() {
+            if td.declared_visibility() != verum_ast::Visibility::Public {
+                continue;
+            }
             let owner = match &td.origin_module_path {
                 Maybe::Some(om) => om,
                 Maybe::None => &td.module_path,
@@ -4110,7 +4168,7 @@ impl TypeChecker {
             let lo_key = Text::from(lo.as_str());
             let hi_key = Text::from(hi.as_str());
             for (key, fd) in in_mem.functions.range(lo_key..hi_key) {
-                if !matches!(fd.parent_type, Maybe::None) {
+                if !matches!(fd.parent_type, Maybe::None) || !fd.is_public {
                     continue;
                 }
                 let leaf = &key.as_str()[lo.len()..];
@@ -4488,7 +4546,8 @@ impl TypeChecker {
                             if let Some(ty) = self.ensure_visible_mounted_type_loaded_qualified(
                                 item_name,
                                 resolved_module_path.as_str(),
-                            ) {
+                                import_span.unwrap_or_else(Span::dummy),
+                            )? {
                                 self.ctx.define_type(register_name, ty);
                                 registered_successfully = true;
                             } else if self.core_metadata.is_some() {
@@ -9199,7 +9258,11 @@ impl TypeChecker {
         // only the implicit prelude. Functions never need it — they come
         // from a range query over the qualified keys, which is O(log n + k)
         // and always cheap.
-        let needs_type_index = already_bound.is_empty();
+        let needs_type_index = already_bound.is_empty()
+            || self.core_metadata.as_ref().is_some_and(|m| {
+                m.own_surface_types().is_some()
+                    || m.as_in_memory().is_some_and(|im| im.types.len() <= 256)
+            });
         for name in self
             .metadata_own_surface_inner(module_path.as_str(), needs_type_index)
             .unwrap_or_default()
@@ -13407,8 +13470,10 @@ impl TypeChecker {
         if canonical.is_empty() || canonical == "cog" {
             return scoped_fallback;
         }
-        let loaded =
-            self.ensure_mounted_type_loaded_with_parameter_key(name, canonical.as_str());
+        let loaded = self
+            .load_mounted_type_checked(name, canonical.as_str(), true, Span::dummy())
+            .ok()
+            .flatten();
         if trace {
             eprintln!(
                 "[mount-auth] '{}': metadata loader (canonical='{}') -> {:?} (fallback: {:?})",

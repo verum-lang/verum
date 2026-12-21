@@ -2274,20 +2274,39 @@ impl TypeChecker {
 
         if let Some(in_mem) = metadata.as_in_memory() {
             for (alias_name, td) in in_mem.types.iter() {
+                if td.declared_visibility() != verum_ast::Visibility::Public {
+                    continue;
+                }
+                let bare_shadowed_by_private = alias_name.contains(".")
+                    && !td.name.contains(".")
+                    && in_mem
+                        .types
+                        .get(&td.name)
+                        .is_none_or(|bare| bare.declared_visibility() != verum_ast::Visibility::Public);
                 if td.source_declaration.is_some() {
                     if matches!(td.kind, crate::core_metadata::TypeDescriptorKind::Alias { .. }) {
                         self.register_metadata_source_type(alias_name, td);
+                        if bare_shadowed_by_private {
+                            self.register_metadata_source_type(&td.name, td);
+                        }
                     }
                     continue;
                 }
                 self.register_metadata_alias(alias_name, td);
+                if bare_shadowed_by_private {
+                    self.register_metadata_alias(&td.name, td);
+                }
             }
         } else if let Some(summaries) = metadata.alias_summaries() {
             // Register ABI-only aliases from the directory in 0 shards.
             // Source-declaration aliases are demand-loaded when referenced by
             // the user module, function return types, or match scrutinees.
             for summary in summaries {
-                if !summary.has_source_decl {
+                if !summary.has_source_decl
+                    && metadata
+                        .type_dir_entry(summary.declaring_key.as_str())
+                        .is_none_or(|e| e.is_public)
+                {
                     self.register_metadata_alias_summary(summary, &metadata);
                 }
             }
@@ -3031,7 +3050,9 @@ impl TypeChecker {
         // A private declaration remains nameable inside its own declaring
         // module (and wherever its restricted visibility reaches): that is
         // where its inherent and protocol implementations are checked.
-        let declared_here = !type_desc.is_public && {
+        let is_unconditionally_public =
+            type_desc.declared_visibility() == verum_ast::Visibility::Public;
+        let declared_here = !is_unconditionally_public && {
             let owner = type_desc
                 .origin_module_path
                 .as_ref()
@@ -3043,7 +3064,7 @@ impl TypeChecker {
                     .check_archived_type_visibility(type_desc, &owner, &type_desc.name, Span::dummy())
                     .is_ok()
         };
-        let (descriptor_key, type_desc) = if type_desc.is_public || declared_here {
+        let (descriptor_key, type_desc) = if is_unconditionally_public || declared_here {
             (name.clone(), type_desc)
         } else {
             match metadata.find_public_homonym(name.as_str()) {
@@ -3560,18 +3581,28 @@ impl TypeChecker {
         &mut self,
         name: &str,
         canonical_module: &str,
-    ) -> Option<Type> {
-        let (ty, key) = self.load_mounted_type(name, canonical_module, true)?;
+        span: Span,
+    ) -> Result<Option<Type>> {
+        let Some((ty, key)) = self.load_mounted_type_checked(name, canonical_module, true, span)?
+        else {
+            return Ok(None);
+        };
         if matches!(ty, Type::Variant(_)) {
             // A mount carries the selected sum's identity, not just its payload
             // map. Renames must retain that owner for construction and patterns.
-            let descriptor = self.core_metadata.as_ref()?.get_type(key.as_str())?;
-            return Some(Type::Named {
+            let Some(descriptor) = self
+                .core_metadata
+                .as_ref()
+                .and_then(|md| md.get_type(key.as_str()))
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(Type::Named {
                 path: Self::text_to_path(&Self::metadata_declaring_key(descriptor)),
                 args: List::new(),
-            });
+            }));
         }
-        Some(ty)
+        Ok(Some(ty))
     }
 
     /// Keep the selected registration key with its template. A same-owner
@@ -3591,9 +3622,21 @@ impl TypeChecker {
         canonical_module: &str,
         require_visible: bool,
     ) -> Option<(Type, Text)> {
+        self.load_mounted_type_checked(name, canonical_module, require_visible, Span::dummy())
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn load_mounted_type_checked(
+        &mut self,
+        name: &str,
+        canonical_module: &str,
+        require_visible: bool,
+        span: Span,
+    ) -> Result<Option<(Type, Text)>> {
         let metadata = match &self.core_metadata {
             Maybe::Some(m) => m.clone(),
-            Maybe::None => return None,
+            Maybe::None => return Ok(None),
         };
         let direct_key: Text =
             format!("{}.{}", canonical_module, name).into();
@@ -3604,45 +3647,55 @@ impl TypeChecker {
             .reexport_source_module_for(canonical_module, name)
             .unwrap_or_else(|| (name.into(), canonical_module.into()));
         let owning_key: Text = format!("{declared_module}.{declared_name}").into();
-        let desc = Self::metadata_type_with_declaring_key(metadata.as_ref(), &owning_key)?.clone();
+        let Some(desc) =
+            Self::metadata_type_with_declaring_key(metadata.as_ref(), &owning_key).cloned()
+        else {
+            return Ok(None);
+        };
         if require_visible {
-            self.check_archived_type_visibility(&desc, &declared_module, &declared_name, Span::dummy()).ok()?;
+            self.check_archived_type_visibility(&desc, &declared_module, &declared_name, span)?;
         }
         self.register_metadata_resource_discipline(&desc);
+        let is_unconditionally_public =
+            desc.declared_visibility() == verum_ast::Visibility::Public;
         if desc.source_declaration.is_some() {
-            let loaded = self.register_metadata_source_type(&direct_key, &desc);
+            let loaded = if is_unconditionally_public {
+                self.register_metadata_source_type(&direct_key, &desc)
+            } else {
+                match self.load_metadata_source_type(&desc) {
+                    Ok(loaded) => Some(loaded),
+                    Err(error) => {
+                        self.deferred_soundness_errors.push(error);
+                        None
+                    }
+                }
+            };
             if loaded.is_some() {
                 // A mounted nominal declaration includes its methods and
                 // implementation obligations. Reuse the ordinary lazy drain;
                 // loading only the shape leaves associated projections inert.
                 self.ensure_stdlib_type_loaded_transitive(&owning_key);
             }
-            return loaded;
+            return Ok(loaded);
         }
         self.register_metadata_record_shape(&desc);
         self.register_metadata_type_authority(&desc);
 
-        // Run the standard SIMPLE-name lazy load first (bounded
-        // transitive drain, mirror of `resolve_type_name` step 1.5).
-        // This preserves every bare-keyed auxiliary registration the
-        // flat path would have produced — `__struct_fields_<name>`,
-        // variant-constructor signatures, inherent methods, protocol
-        // impls, transitive dependency types.  Idempotent.  In the
-        // non-colliding case (metadata's simple slot holds this same
-        // descriptor) the qualified `define_type` below is the only
-        // net addition; in the colliding case the bare slots behave
-        // exactly as today while the RESOLUTION (our return value +
-        // the qualified keys) is mount-accurate.
+        // Run the standard SIMPLE-name lazy load only for unconditionally public
+        // declarations. Private carriers must stay scoped to their canonical
+        // declaring owner and never mint bare flat names or field/param tables.
         let name_text = declared_name;
         let mut pending: Vec<Text> = Vec::new();
-        self.ensure_stdlib_type_loaded(&name_text, &mut pending);
-        let mut bound = 256usize;
-        while let Some(next) = pending.pop() {
-            bound = bound.saturating_sub(1);
-            if bound == 0 {
-                break;
+        if is_unconditionally_public {
+            self.ensure_stdlib_type_loaded(&name_text, &mut pending);
+            let mut bound = 256usize;
+            while let Some(next) = pending.pop() {
+                bound = bound.saturating_sub(1);
+                if bound == 0 {
+                    break;
+                }
+                self.ensure_stdlib_type_loaded(&next, &mut pending);
             }
-            self.ensure_stdlib_type_loaded(&next, &mut pending);
         }
 
         // Non-colliding fast path: when the metadata SIMPLE slot
@@ -3692,7 +3745,8 @@ impl TypeChecker {
         // declaration key. The bare context slot can still hold a language
         // placeholder or a homonym in the consuming file even when both
         // archive indices name the same declaration.
-        if !matches!(desc.kind, crate::core_metadata::TypeDescriptorKind::Alias { .. })
+        if is_unconditionally_public
+            && !matches!(desc.kind, crate::core_metadata::TypeDescriptorKind::Alias { .. })
             && let Some(simple_desc) = metadata.get_type(name_text.as_str())
             && Self::metadata_declaring_key(simple_desc) == Self::metadata_declaring_key(&desc)
             && std::mem::discriminant(&simple_desc.kind)
@@ -3722,11 +3776,11 @@ impl TypeChecker {
                 }) {
                     let ty = existing.clone();
                     self.register_metadata_parameters(&name_text, &desc);
-                    return Some((ty, name_text));
+                    return Ok(Some((ty, name_text)));
                 }
             } else {
                 self.register_metadata_parameters(&name_text, &desc);
-                return Some((self.type_descriptor_to_type(&desc), name_text));
+                return Ok(Some((self.type_descriptor_to_type(&desc), name_text)));
             }
         }
 
@@ -3847,7 +3901,7 @@ impl TypeChecker {
                 }
             }
         }
-        Some((ty, owning_key))
+        Ok(Some((ty, owning_key)))
     }
 
     fn protocol_methods_from_metadata(
@@ -6084,19 +6138,114 @@ impl TypeChecker {
         // appended in alphabetical order so we still register every type.
         let ordered_types = Self::stdlib_iteration_order(metadata);
         for (name, type_desc) in ordered_types {
+            let is_public = type_desc.declared_visibility() == verum_ast::Visibility::Public;
+            let canonical_key = Self::metadata_declaring_key(type_desc);
+            self.register_metadata_resource_discipline(type_desc);
+            if !is_public {
+                // Honor private and visibility-restricted metadata descriptors
+                // in eager mode just as in lazy mode: retain canonical owner
+                // metadata so owner-local code and inferred public signatures
+                // still resolve fields/methods, without ever minting bare flat
+                // names, aliases, constructors, or flat field tables.
+                if type_desc.source_declaration.is_some() {
+                    // Defer private source-backed descriptors to demand-time so
+                    // eager construction before `set_module_registry_direct` does
+                    // not record stale empty-registry dependency observations or
+                    // publish bare names.
+                    continue;
+                }
+                self.register_metadata_record_shape(type_desc);
+                self.register_metadata_type_authority(type_desc);
+                self.register_metadata_parameters(&canonical_key, type_desc);
+                if matches!(
+                    type_desc.kind,
+                    crate::core_metadata::TypeDescriptorKind::Alias { .. }
+                ) {
+                    self.register_metadata_alias(&canonical_key, type_desc);
+                }
+                let ty = self.type_descriptor_to_type(type_desc);
+                self.register_metadata_nominal_parameter_slots(&canonical_key, type_desc, &ty);
+                if canonical_key.contains(".") {
+                    self.ctx.define_type(canonical_key.clone(), ty.clone());
+                }
+                if !type_desc.generic_params.is_empty() {
+                    self.type_generics_count
+                        .insert(canonical_key.clone(), type_desc.generic_params.len());
+                }
+                if !type_desc.is_transparent_wrapper
+                    && let TypeDescriptorKind::Record { fields } = &type_desc.kind
+                    && !fields.is_empty()
+                    && let Some((owner_mod, leaf)) = canonical_key.rsplit_once('.')
+                {
+                    let fields_key: verum_common::Text =
+                        format!("{owner_mod}.__struct_fields_{leaf}").into();
+                    if self.ctx.lookup_type(fields_key.as_str()).is_none() {
+                        let mut field_map: indexmap::IndexMap<verum_common::Text, Type> =
+                            indexmap::IndexMap::new();
+                        for f in fields.iter() {
+                            let field_ty = if f.ty.is_empty() {
+                                Type::Var(crate::ty::TypeVar::fresh())
+                            } else {
+                                super::helpers::parse_metadata_member_type(
+                                    f.ty.as_str(),
+                                    type_desc,
+                                    self.core_metadata.as_deref(),
+                                )
+                            };
+                            field_map.insert(f.name.clone(), field_ty);
+                        }
+                        self.ctx
+                            .define_type(fields_key, Type::Record(field_map));
+                    }
+                }
+                if type_desc.is_transparent_wrapper
+                    && let TypeDescriptorKind::Record { fields } = &type_desc.kind
+                    && let Some(first_field) = fields.first()
+                    && !first_field.ty.is_empty()
+                {
+                    let inner_ty = parse_descriptor_type_string(first_field.ty.as_str());
+                    if let Some((owner_mod, leaf)) = canonical_key.rsplit_once('.') {
+                        let inner_key = format!("{owner_mod}.__newtype_inner_{leaf}");
+                        self.ctx.define_type(
+                            verum_common::Text::from(inner_key.as_str()),
+                            inner_ty.clone(),
+                        );
+                    }
+                    let inner_key = format!("__newtype_inner_{canonical_key}");
+                    self.ctx.define_type(
+                        verum_common::Text::from(inner_key.as_str()),
+                        inner_ty,
+                    );
+                }
+                continue;
+            }
+            let bare_shadowed_by_private = name.contains(".")
+                && !type_desc.name.contains(".")
+                && metadata
+                    .types
+                    .get(&type_desc.name)
+                    .is_none_or(|bare| bare.declared_visibility() != verum_ast::Visibility::Public)
+                && self.ctx.lookup_type(type_desc.name.as_str()).is_none()
+                && self.ctx.builtin_type_definition(type_desc.name.as_str()).is_none();
             let declaring_key = self.metadata_registration_key(name, type_desc);
             let name = declaring_key.as_ref().unwrap_or(name);
-            self.register_metadata_resource_discipline(type_desc);
             if type_desc.source_declaration.is_some() {
                 self.register_metadata_source_type(name, type_desc);
+                if bare_shadowed_by_private {
+                    self.register_metadata_source_type(&type_desc.name, type_desc);
+                }
                 continue;
             }
             self.register_metadata_record_shape(type_desc);
-        self.register_metadata_type_authority(type_desc);
+            self.register_metadata_type_authority(type_desc);
             // Publish defaults before the generic-sum branch can finish this
             // descriptor. Eager and lazy registration share the same contract.
             self.register_metadata_parameters(name, type_desc);
             self.register_metadata_alias(name, type_desc);
+            if bare_shadowed_by_private {
+                self.register_metadata_parameters(&type_desc.name, type_desc);
+                self.register_metadata_alias(&type_desc.name, type_desc);
+            }
             // Convert core_metadata::TypeDescriptor to Type
             let ty = self.type_descriptor_to_type(type_desc);
             self.register_metadata_nominal_parameter_slots(name, type_desc, &ty);
@@ -6106,6 +6255,13 @@ impl TypeChecker {
             self.ctx
                 .env
                 .insert(name.clone(), TypeScheme::mono(ty.clone()));
+            if bare_shadowed_by_private {
+                self.register_metadata_nominal_parameter_slots(&type_desc.name, type_desc, &ty);
+                self.ctx.define_type(type_desc.name.clone(), ty.clone());
+                self.ctx
+                    .env
+                    .insert(type_desc.name.clone(), TypeScheme::mono(ty.clone()));
+            }
 
             // A non-generic sum has an empty parameter telescope, not an
             // absent one. Share the lazy producer so both loaders retain the
@@ -6116,10 +6272,20 @@ impl TypeChecker {
                 register_variant_signature_for_lazy(
                     self, name, type_desc, cases, &mut pending_payload_deps,
                 );
+                if bare_shadowed_by_private {
+                    register_variant_signature_for_lazy(
+                        self, &type_desc.name, type_desc, cases, &mut pending_payload_deps,
+                    );
+                }
                 if !type_desc.generic_params.is_empty() {
                     self.register_metadata_parameters(name, type_desc);
                     self.type_generics_count
                         .insert(name.clone(), type_desc.generic_params.len());
+                    if bare_shadowed_by_private {
+                        self.register_metadata_parameters(&type_desc.name, type_desc);
+                        self.type_generics_count
+                            .insert(type_desc.name.clone(), type_desc.generic_params.len());
+                    }
                 }
                 continue;
             }
@@ -6128,6 +6294,10 @@ impl TypeChecker {
             if !type_desc.generic_params.is_empty() {
                 self.type_generics_count
                     .insert(name.clone(), type_desc.generic_params.len());
+                if bare_shadowed_by_private {
+                    self.type_generics_count
+                        .insert(type_desc.name.clone(), type_desc.generic_params.len());
+                }
             }
 
             // FUNDAMENTAL #3 — mirror the lazy loader's
@@ -6146,7 +6316,12 @@ impl TypeChecker {
                 let inner_ty = parse_descriptor_type_string(first_field.ty.as_str());
                 let inner_key = format!("__newtype_inner_{}", name);
                 self.ctx
-                    .define_type(verum_common::Text::from(inner_key.as_str()), inner_ty);
+                    .define_type(verum_common::Text::from(inner_key.as_str()), inner_ty.clone());
+                if bare_shadowed_by_private {
+                    let bare_key = format!("__newtype_inner_{}", type_desc.name);
+                    self.ctx
+                        .define_type(verum_common::Text::from(bare_key.as_str()), inner_ty);
+                }
             }
 
             // **`__struct_fields_<name>` for non-transparent Record
@@ -6174,7 +6349,15 @@ impl TypeChecker {
                         field_map.insert(f.name.clone(), field_ty);
                     }
                     self.ctx
-                        .define_type(struct_key_text, Type::Record(field_map));
+                        .define_type(struct_key_text, Type::Record(field_map.clone()));
+                    if bare_shadowed_by_private {
+                        let bare_struct_key = format!("__struct_fields_{}", type_desc.name);
+                        let bare_struct_key_text = verum_common::Text::from(bare_struct_key.as_str());
+                        if self.ctx.lookup_type(bare_struct_key_text.as_str()).is_none() {
+                            self.ctx
+                                .define_type(bare_struct_key_text, Type::Record(field_map));
+                        }
+                    }
                 }
             }
         }

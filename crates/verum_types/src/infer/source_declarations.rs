@@ -696,7 +696,7 @@ impl TypeChecker {
             if let Some(resolved) = self.resolve_qualified_source_type_with_parameter_key(&key, span)? {
                 return Ok(Some(resolved));
             }
-            return self.load_mounted_type(leaf, declared_owner, true)
+            return self.load_mounted_type_checked(leaf, declared_owner, true, span)?
                 .map(Some)
                 .ok_or(TypeError::TypeNotFound { name: head.into(), span });
         };
@@ -727,7 +727,7 @@ impl TypeChecker {
         {
             return Ok(Some(resolved));
         }
-        self.load_mounted_type(leaf, module, true)
+        self.load_mounted_type_checked(leaf, module, true, span)?
             .map(Some)
             .ok_or(TypeError::TypeNotFound { name: path, span })
     }

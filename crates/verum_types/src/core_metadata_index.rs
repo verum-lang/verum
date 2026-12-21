@@ -779,7 +779,10 @@ impl CoreMetadataIndex {
             return m
                 .types
                 .iter()
-                .filter(|(k, td)| td.is_public && k.as_str().ends_with(&suffix))
+                .filter(|(k, td)| {
+                    td.declared_visibility() == verum_ast::Visibility::Public
+                        && k.as_str().ends_with(&suffix)
+                })
                 .min_by_key(|(k, _)| k.as_str())
                 .map(|(k, td)| (k.clone(), td));
         }
@@ -1611,7 +1614,8 @@ pub fn encode_metadata_v2(metadata: &CoreMetadata) -> Result<Vec<u8>, Text> {
             TypeDescriptorKind::Alias { target } => (true, Some(target.clone())),
             _ => (false, None),
         };
-        if is_alias {
+        let is_unconditionally_public = td.declared_visibility() == verum_ast::Visibility::Public;
+        if is_alias && is_unconditionally_public {
             alias_summaries.push(DirectoryAliasSummary {
                 key: key.clone(),
                 declaring_key: declaring_key.clone(),
@@ -1641,7 +1645,7 @@ pub fn encode_metadata_v2(metadata: &CoreMetadata) -> Result<Vec<u8>, Text> {
             module_path: Text::from(owner_mod),
             shard_id: sid,
             generic_arity: td.generic_params.len() as u16,
-            is_public: td.is_public,
+            is_public: is_unconditionally_public,
             is_alias,
             alias_target,
             has_source_decl: td.source_declaration.is_some(),
@@ -1651,7 +1655,9 @@ pub fn encode_metadata_v2(metadata: &CoreMetadata) -> Result<Vec<u8>, Text> {
 
     let mut variant_ctors: List<DirectoryVariantSummary> = List::new();
     for (type_name, td) in stdlib_type_order(metadata) {
-        if td.source_declaration.is_some() {
+        if td.source_declaration.is_some()
+            || td.declared_visibility() != verum_ast::Visibility::Public
+        {
             continue;
         }
         if let TypeDescriptorKind::Variant { cases } = &td.kind {
@@ -1736,8 +1742,10 @@ pub fn encode_metadata_v2(metadata: &CoreMetadata) -> Result<Vec<u8>, Text> {
         record_key_prefixes(key.as_str(), &mut type_key_prefixes);
         let owner_mod = item_owner_module(&td.module_path, &td.origin_module_path);
         record_owned_ns(key.as_str(), owner_mod, &mut owned_module_namespaces);
-        let raw_owner = td.origin_module_path.as_ref().unwrap_or(&td.module_path);
-        push_own_surface(&mut own_surface_types_buckets, raw_owner, &td.name);
+        if td.declared_visibility() == verum_ast::Visibility::Public {
+            let raw_owner = td.origin_module_path.as_ref().unwrap_or(&td.module_path);
+            push_own_surface(&mut own_surface_types_buckets, raw_owner, &td.name);
+        }
     }
     for pd in metadata.protocols.values() {
         let raw_owner = pd.origin_module_path.as_ref().unwrap_or(&pd.module_path);
@@ -1767,7 +1775,7 @@ pub fn encode_metadata_v2(metadata: &CoreMetadata) -> Result<Vec<u8>, Text> {
 
         let k = key.as_str();
         if let Some((prefix, leaf)) = k.rsplit_once('.') {
-            if fd.parent_type.is_none() && !leaf.is_empty() {
+            if fd.parent_type.is_none() && fd.is_public && !leaf.is_empty() {
                 own_surface_free_fns_set
                     .entry(Text::from(prefix))
                     .or_default()
