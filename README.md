@@ -9,6 +9,7 @@
 [Documentation](https://verum-lang.org/docs/intro) ·
 [Get started](https://verum-lang.org/docs/getting-started/installation) ·
 [Studio](https://verum-lang.org/docs/tooling/studio) ·
+[VS Code extension](https://marketplace.visualstudio.com/items?itemName=MaximSereda.verum-vscode) ·
 [Blog](https://verum-lang.org/blog)
 
 </div>
@@ -53,6 +54,11 @@ Start with the [language tour](https://verum-lang.org/docs/getting-started/tour)
 and [installation guide](https://verum-lang.org/docs/getting-started/installation).
 The [verification guide](https://verum-lang.org/docs/verification/gradual-verification)
 explains the proof and checking workflows.
+
+For VS Code 1.150 or later, install **Verum for VS Code** from the Marketplace
+or run `code --install-extension MaximSereda.verum-vscode`. Open a `.vr` file
+to start the language server. See the [editor setup guide](https://verum-lang.org/docs/tooling/vscode-extension/)
+for configuration and troubleshooting.
 
 For the implementation, see [the grammar](grammar/verum.ebnf),
 [compiler and tools](crates/), [standard library](core/) and

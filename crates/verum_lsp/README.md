@@ -29,34 +29,26 @@ A production-ready Language Server Protocol implementation for the Verum program
 
 ## Installation
 
-### Building from Source
-
-```bash
-cd crates/verum_lsp
-cargo build --release
-```
-
-The binary will be available at `target/release/verum-lsp`.
-
-### System Requirements
-
-- Rust 1.75 or higher
-- LLVM 21.1 (for code generation features)
-- Built-in Verum formal verification engine (included)
+[Install the Verum CLI](https://verum-lang.org/docs/getting-started/installation/)
+and check that `verum lsp --help` works in your terminal. The CLI hosts the
+language server implemented by this crate.
 
 ## Usage
 
 ### VS Code
 
-1. Install the Verum VS Code extension (coming soon)
-2. The extension will automatically start the LSP server
+1. Install [Verum for VS Code](https://marketplace.visualstudio.com/items?itemName=MaximSereda.verum-vscode)
+   or run `code --install-extension MaximSereda.verum-vscode`.
+2. Open a `.vr` file. The extension starts `verum lsp --transport stdio`.
+   If VS Code cannot find `verum`, set `verum.lsp.serverPath` to the absolute
+   path of the executable. See the [extension guide](https://verum-lang.org/docs/tooling/vscode-extension/).
 
 ### Manual Configuration
 
 Start the server manually:
 
 ```bash
-verum-lsp
+verum lsp --transport stdio
 ```
 
 The server communicates via JSON-RPC over stdin/stdout.
@@ -72,7 +64,7 @@ local configs = require('lspconfig.configs')
 if not configs.vr_lsp then
   configs.vr_lsp = {
     default_config = {
-      cmd = {'verum-lsp'},
+      cmd = {'verum', 'lsp'},
       filetypes = {'verum', 'ver'},
       root_dir = lspconfig.util.root_pattern('.git', 'Cargo.toml'),
       settings = {},
@@ -89,7 +81,7 @@ lspconfig.vr_lsp.setup{}
 (add-to-list 'lsp-language-id-configuration '(verum-mode . "verum"))
 
 (lsp-register-client
- (make-lsp-client :new-connection (lsp-stdio-connection "verum-lsp")
+ (make-lsp-client :new-connection (lsp-stdio-connection '("verum" "lsp"))
                   :major-modes '(verum-mode)
                   :server-id 'verum-lsp))
 ```
@@ -103,7 +95,7 @@ Add to your LSP settings:
   "clients": {
     "verum-lsp": {
       "enabled": true,
-      "command": ["verum-lsp"],
+      "command": ["verum", "lsp"],
       "selector": "source.vr"
     }
   }

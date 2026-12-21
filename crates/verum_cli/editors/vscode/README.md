@@ -1,6 +1,25 @@
-# Verum Language Support for VS Code
+# Verum for VS Code
 
-Official VS Code extension for the Verum programming language.
+Install [Verum for VS Code](https://marketplace.visualstudio.com/items?itemName=MaximSereda.verum-vscode)
+from the Marketplace or run this command in a terminal.
+
+```sh
+code --install-extension MaximSereda.verum-vscode
+```
+
+Use VS Code 1.150 or later. [Install the Verum CLI](https://verum-lang.org/docs/getting-started/installation/)
+and open a `.vr` file. If VS Code cannot find the CLI, set `verum.lsp.serverPath`
+to the absolute path of the `verum` executable.
+
+See the [extension guide](https://verum-lang.org/docs/tooling/vscode-extension/)
+for configuration and the [extension repository](https://github.com/verum-lang/vscode-extension)
+for source, build instructions and [issue reports](https://github.com/verum-lang/vscode-extension/issues).
+
+## Local editor prototype
+
+This directory contains a separate prototype. The sections below describe
+its settings and commands. Keep it in a separate development profile because
+both extensions register the same language and file extension.
 
 ## Features
 
@@ -34,21 +53,6 @@ Official VS Code extension for the Verum programming language.
 
 - Verum toolchain installed (`verum --version`)
 - VS Code 1.75.0 or higher
-
-## Installation
-
-### From VS Code Marketplace
-1. Open VS Code
-2. Press `Ctrl+P` (or `Cmd+P` on macOS)
-3. Type `ext install verum-lang.vr` (package name remains for backwards compatibility)
-
-### From Source
-```bash
-cd crates/verum_cli/editors/vscode
-npm install
-npm run compile
-code --install-extension .
-```
 
 ## Configuration
 
@@ -154,7 +158,8 @@ View logs in Output panel: View → Output → Select "Verum Language Server"
 
 ## Contributing
 
-Contributions welcome! Please see [CONTRIBUTING.md](../../CONTRIBUTING.md) for guidelines.
+For changes to the published extension, see the
+[extension repository](https://github.com/verum-lang/vscode-extension).
 
 ## License
 
@@ -163,6 +168,6 @@ MIT OR Apache-2.0
 ## Links
 
 - [Verum Language](https://verum-lang.org)
-- [Documentation](https://docs.vr-lang.org)
+- [Extension documentation](https://verum-lang.org/docs/tooling/vscode-extension/)
 - [GitHub Repository](https://github.com/verum-lang/verum)
 - [Report Issues](https://github.com/verum-lang/verum/issues)

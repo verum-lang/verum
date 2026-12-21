@@ -911,15 +911,17 @@ The CLI must support standard CI/CD workflows:
 
 ### Editor Integration
 
-Support for major editors via LSP:
+Install [Verum for VS Code](https://marketplace.visualstudio.com/items?itemName=MaximSereda.verum-vscode)
+and put the `verum` executable on your `PATH`. To format Verum files on save,
+add these entries to VS Code's `settings.json`.
 
 ```json
-// VS Code settings.json
 {
   "verum.lsp.enable": true,
-  "verum.lsp.showCostHints": true,
-  "verum.validation.mode": "incremental",
-  "verum.format.onSave": true
+  "[verum]": {
+    "editor.defaultFormatter": "MaximSereda.verum-vscode",
+    "editor.formatOnSave": true
+  }
 }
 ```
 
@@ -1012,7 +1014,7 @@ error[E0308]: Refinement constraint not satisfied
 **Goal:** IDE integration and tooling
 
 - [ ] `verum lsp` implementation
-- [ ] VS Code extension
+- [x] [Verum for VS Code](https://marketplace.visualstudio.com/items?itemName=MaximSereda.verum-vscode)
 - [ ] `verum fmt` formatter
 - [ ] `verum lint` linter
 - [ ] `verum doc` with cost annotations
