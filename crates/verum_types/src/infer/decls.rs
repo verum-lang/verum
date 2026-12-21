@@ -2158,6 +2158,7 @@ impl TypeChecker {
                         protocol.methods.keys().cloned().collect(),
                     ),
                 );
+                let protocol_key = protocol.name.clone();
                 // Capture the predecessor and installed identity atomically with
                 // this write. A failed recursive load must not undo another
                 // checker's later publication of the same protocol name.
@@ -2194,8 +2195,24 @@ impl TypeChecker {
 
                 // Context type system integration: context requirements tracked in function types, checked at call sites — Type System Integration
                 // Injectable bindings publish with the completed source
-                // transaction, never while dependency registration is partial.
-                if !protocol_body.is_context {
+                // transaction (depth > 0), or directly when registered outside
+                // a nested transaction (depth == 0).
+                if protocol_body.is_context {
+                    if self.source_type_registration.depth == 0 {
+                        self.publish_context_protocol_binding(
+                            type_decl,
+                            &protocol_key,
+                            protocol_key.clone(),
+                        );
+                        if protocol_key != type_name {
+                            self.publish_context_protocol_binding(
+                                type_decl,
+                                &protocol_key,
+                                type_name,
+                            );
+                        }
+                    }
+                } else {
                     // Register as constraint protocol for better error messages
                     self.context_resolver
                         .register_constraint_protocol(type_name);
@@ -3464,6 +3481,7 @@ impl TypeChecker {
                         protocol.methods.keys().cloned().collect(),
                     ),
                 );
+                let protocol_key = protocol.name.clone();
                 self.protocol_checker
                     .write()
                     .register_protocol(protocol)
@@ -3474,7 +3492,22 @@ impl TypeChecker {
                     })?;
 
                 // Register as context or constraint protocol based on is_context flag
-                if !protocol_body.is_context {
+                if protocol_body.is_context {
+                    if self.source_type_registration.depth == 0 {
+                        self.publish_context_protocol_binding(
+                            type_decl,
+                            &protocol_key,
+                            protocol_key.clone(),
+                        );
+                        if protocol_key != type_name {
+                            self.publish_context_protocol_binding(
+                                type_decl,
+                                &protocol_key,
+                                type_name.clone(),
+                            );
+                        }
+                    }
+                } else {
                     // Register as constraint protocol for better error messages
                     self.context_resolver
                         .register_constraint_protocol(type_name.clone());

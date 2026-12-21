@@ -9651,6 +9651,29 @@ impl TypeChecker {
                                 ));
                             }
                         }
+                        // A protocol has no record fields; never fabricate a fresh
+                        // inference variable for an unknown member on a protocol
+                        // receiver (T2245).
+                        {
+                            let registry = self.protocol_checker.read();
+                            let canonical_key = match &normalized_ty {
+                                Type::Named { path, .. } => self.path_to_string(path),
+                                _ => type_name.clone(),
+                            };
+                            if registry.has_protocol(&type_name)
+                                || registry.has_protocol(&canonical_key)
+                            {
+                                return Err(TypeError::OtherWithCodeSpanned {
+                                    code: "E103".into(),
+                                    msg: format!(
+                                        "unknown member '{}' on protocol '{}'",
+                                        field.name, type_name
+                                    )
+                                    .into(),
+                                    span: field.span,
+                                });
+                            }
+                        }
                         // Field set UNKNOWN, or the member is a valid method-as-
                         // value (UFCS): stay lenient (fresh var) to continue
                         // inference — unchanged from the pre-T0563 behavior.

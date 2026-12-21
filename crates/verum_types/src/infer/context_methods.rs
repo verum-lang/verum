@@ -292,6 +292,15 @@ impl TypeChecker {
                 let selected = self.path_to_string(path);
                 (selected == *identity || selected.as_str() == name).then_some(identity)
             }
+            None if name == identity.as_str()
+                && self
+                    .protocol_checker
+                    .read()
+                    .get_protocol_definition(identity)
+                    .is_some_and(|p| p.is_injectable()) =>
+            {
+                Some(identity)
+            }
             None => None,
             _ => None,
         }
@@ -349,9 +358,7 @@ impl TypeChecker {
         let ExprKind::Path(path) = &receiver.kind else {
             return Ok(None);
         };
-        let Some(ident) = path.as_ident() else {
-            return Ok(None);
-        };
+        let receiver_key = self.path_to_string(path);
         let requirement = self
             .current_source_contexts
             .iter()
@@ -361,17 +368,14 @@ impl TypeChecker {
                         .alias
                         .as_ref()
                         .or(requirement.name.as_ref())
-                        .is_some_and(|alias| alias.name == ident.name)
-                        || requirement
-                            .path
-                            .as_ident()
-                            .is_some_and(|name| name.name == ident.name))
+                        .is_some_and(|alias| alias.name == receiver_key)
+                        || self.path_to_string(&requirement.path) == receiver_key)
             })
             .cloned();
         let context_name = requirement
             .as_ref()
-            .and_then(|r| r.path.as_ident())
-            .map_or_else(|| ident.name.clone(), |name| name.name.clone());
+            .map(|r| self.path_to_string(&r.path))
+            .unwrap_or_else(|| receiver_key.clone());
         if self.user_type_shadows_context(&context_name) {
             return Ok(None);
         }

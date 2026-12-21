@@ -7223,10 +7223,35 @@ impl TypeChecker {
             };
             if self.context_resolver.is_defined_context(name.as_str())
                 || self.context_resolver.is_group(name.as_str())
+                || self.context_resolver.is_constraint_protocol(&name)
             {
                 continue;
             }
             if let Some(ty) = self.ctx.lookup_type(name.as_str()).cloned() {
+                // Plain constraint protocols (`type P is protocol { ... }` without
+                // `context`) are NOT injectable contexts and must never enter
+                // `using [...]` via type-environment auto-registration (T2245).
+                let is_non_injectable_protocol = {
+                    let registry = self.protocol_checker.read();
+                    let lookup_non_injectable = |key: &str| {
+                        registry
+                            .get_protocol_definition(key)
+                            .is_some_and(|p| !p.is_injectable())
+                    };
+                    let by_name = lookup_non_injectable(name.as_str());
+                    let by_ty = match &ty {
+                        Type::Named { path, .. } => {
+                            let canonical = self.path_to_string(path);
+                            lookup_non_injectable(canonical.as_str())
+                        }
+                        Type::Generic { name: g, .. } => lookup_non_injectable(g.as_str()),
+                        _ => false,
+                    };
+                    by_name || by_ty
+                };
+                if is_non_injectable_protocol {
+                    continue;
+                }
                 self.context_resolver
                     .register_context_type(name.clone(), ty);
             }

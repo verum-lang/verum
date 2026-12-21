@@ -178,7 +178,7 @@ impl TypeChecker {
         }
         for item in &module.items {
             if let ItemKind::Protocol(decl) = &item.kind {
-                if let Err(error) = self.register_protocol(decl) {
+                if let Err(error) = self.register_protocol_decl_item(decl) {
                     errors.push(error);
                 }
             }
