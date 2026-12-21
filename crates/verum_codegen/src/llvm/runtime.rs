@@ -16728,8 +16728,6 @@ impl<'ctx> RuntimeLowering<'ctx> {
             }
         }
 
-        let i8_type = self.context.i8_type();
-        let i32_type = self.context.i32_type();
         let i64_type = self.context.i64_type();
         let ptr_type = self.context.ptr_type(AddressSpace::default());
         let void_type = self.context.void_type();
@@ -16739,6 +16737,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .unwrap_or_else(|| module.add_function(name, fn_type, None));
         func.set_linkage(verum_llvm::module::Linkage::Internal);
 
+        super::heap_slot_registry::emit(module)?;
         let entry = self.context.append_basic_block(func, "entry");
         let builder = self.context.create_builder();
         builder.position_at_end(entry);
@@ -16748,34 +16747,17 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .or_internal("missing param 0")?
             .into_pointer_value();
 
-        // if (!ptr) return
-        let is_null = builder.build_is_null(ptr, "is_null").or_llvm_err()?;
-        let do_inv = self.context.append_basic_block(func, "do_inv");
-        let ret_bb = self.context.append_basic_block(func, "ret");
-        builder
-            .build_conditional_branch(is_null, ret_bb, do_inv)
-            .or_llvm_err()?;
-
-        builder.position_at_end(ret_bb);
-        builder.build_return(None).or_llvm_err()?;
-
-        builder.position_at_end(do_inv);
-        let header = self.emit_cbgr_get_header(&builder, ptr)?;
-        // header->generation = 0 (canonical layout, gen@8)
-        // SAFETY: fixed in-header offset.
-        let gen_ptr = unsafe {
-            builder
-                .build_gep(
-                    i8_type,
-                    header,
-                    &[i64_type.const_int(Self::AOT_HDR_GENERATION_OFFSET, false)],
-                    "gen_ptr",
-                )
-                .or_llvm_err()?
-        };
-        builder.build_store(gen_ptr, i32_type.const_zero()).or_llvm_err()?
-            .set_atomic_ordering(verum_llvm::AtomicOrdering::Release)
-            .map_err(|_| LlvmLoweringError::internal("invalidate generation ordering"))?;
+        // Registry-locked revocation zeroes header.generation without unlinking
+        // or touching released memory (T2719 / T4534).
+        let _ = super::heap_slot_registry::call(
+            module,
+            &builder,
+            super::heap_slot_registry::Action::Revoke,
+            ptr,
+            i64_type.const_zero(),
+            i64_type.const_zero(),
+            0,
+        )?;
         builder.build_return(None).or_llvm_err()?;
         Ok(())
     }

@@ -471,6 +471,12 @@ impl<'ctx> CbgrLowering<'ctx> {
         let packed = builder
             .build_or(epoch, generation, "cbgr.generation_epoch")
             .or_llvm_err()?;
+        let required_caps = c
+            .i64_type()
+            .const_int(u64::from(required & 0xFFFF) << 48, false);
+        let packed = builder
+            .build_or(packed, required_caps, "cbgr.generation_epoch_caps")
+            .or_llvm_err()?;
         let address = builder
             .build_ptr_to_int(pointer, c.i64_type(), "cbgr.address")
             .or_llvm_err()?;
@@ -480,53 +486,14 @@ impl<'ctx> CbgrLowering<'ctx> {
             c.bool_type()
                 .fn_type(&[c.i64_type().into(), c.i64_type().into()], false),
         );
-        let live = builder
-            .build_call(validate, &[address.into(), packed.into()], "cbgr.live")
+        // Registry-locked validation verifies live allocation membership,
+        // generation, epoch, and required capability bits atomically without
+        // dereferencing released header storage (T2719).
+        let valid = builder
+            .build_call(validate, &[address.into(), packed.into()], "cbgr.valid")
             .or_llvm_err()?
             .basic_value_or("CBGR validity")?
             .into_int_value();
-        // SAFETY: this branch has a nonnull reference into an allocation whose
-        // metadata remains addressable by the caller's lifetime contract.
-        let caps_pointer = unsafe {
-            builder
-                .build_gep(
-                    c.i8_type(),
-                    pointer,
-                    &[c.i64_type().const_int(
-                        (verum_common::layout::ALLOCATION_HEADER_CAPABILITIES_OFFSET as i64
-                            - verum_common::layout::ALLOCATION_HEADER_SIZE as i64)
-                            as u64,
-                        true,
-                    )],
-                    "cbgr.current_caps_pointer",
-                )
-                .or_llvm_err()?
-        };
-        let current_caps = builder
-            .build_load(c.i16_type(), caps_pointer, "cbgr.current_caps")
-            .or_llvm_err()?;
-        current_caps
-            .as_instruction_value()
-            .or_internal("current capability load")?
-            .set_atomic_ordering(AtomicOrdering::Acquire)
-            .map_err(|_| LlvmLoweringError::internal("current capability ordering"))?;
-        let current_caps = builder
-            .build_int_z_extend(
-                current_caps.into_int_value(),
-                c.i32_type(),
-                "cbgr.current_caps32",
-            )
-            .or_llvm_err()?;
-        let mask = c.i32_type().const_int(u64::from(required), false);
-        let current = builder
-            .build_and(current_caps, mask, "cbgr.current_required")
-            .or_llvm_err()?;
-        let current_ok = builder
-            .build_int_compare(IntPredicate::EQ, current, mask, "cbgr.current_authority")
-            .or_llvm_err()?;
-        let valid = builder
-            .build_and(live, current_ok, "cbgr.valid")
-            .or_llvm_err()?;
         builder.build_unconditional_branch(done).or_llvm_err()?;
         builder.position_at_end(done);
         let result = builder

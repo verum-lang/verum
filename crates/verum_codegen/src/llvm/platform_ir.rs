@@ -4313,7 +4313,6 @@ impl<'ctx> PlatformIR<'ctx> {
         let builder = ctx.create_builder();
 
         let i32_type = ctx.i32_type();
-        let i16_type = ctx.i16_type();
 
         // Helper: ensure verum_cbgr_validate_ref is declared
         let validate_fn_type = i1_type.fn_type(&[i64_type.into(), i64_type.into()], false);
@@ -4468,16 +4467,19 @@ impl<'ctx> PlatformIR<'ctx> {
         //
 
         // expected_gen_epoch packing:
-        //  bits 0..31 = expected generation (i32)
+        //  bits 0..31  = expected generation (i32)
         //  bits 32..47 = expected epoch (i16)
+        //  bits 48..63 = required capabilities (i16; 0 = generation+epoch only)
         //
-
-        // Returns (actual_gen == expected_gen) && (actual_epoch == expected_epoch)
+        // Delegates to verum.heap.slot.transition(Action::Validate) so membership
+        // in the live allocation registry is established under the bucket lock
+        // before any header field is read (T2719).
         {
             let fn_type = i1_type.fn_type(&[i64_type.into(), i64_type.into()], false);
             let func = self.get_or_declare_fn(module, "verum_cbgr_validate_ref", fn_type);
             if func.count_basic_blocks() > 0 { /* already emitted */
             } else {
+                super::heap_slot_registry::emit(module)?;
                 let entry = ctx.append_basic_block(func, "entry");
                 builder.position_at_end(entry);
 
@@ -4490,97 +4492,26 @@ impl<'ctx> PlatformIR<'ctx> {
                     .or_internal("missing param 1")?
                     .into_int_value();
 
-                // Extract expected generation (low 32 bits)
-                let expected_gen = builder
-                    .build_int_truncate(expected_packed, i32_type, "expected_gen")
+                let user_ptr_ptr = builder
+                    .build_int_to_ptr(user_ptr, ptr_type, "user_ptr_ptr")
                     .or_llvm_err()?;
-
-                // Extract expected epoch (bits 32..47)
-                let shifted = builder
-                    .build_right_shift(
-                        expected_packed,
-                        i64_type.const_int(verum_common::layout::EPOCH_CAPS_BITS as u64, false),
-                        false,
-                        "shifted",
+                let valid_word = super::heap_slot_registry::call(
+                    module,
+                    &builder,
+                    super::heap_slot_registry::Action::Validate,
+                    user_ptr_ptr,
+                    expected_packed,
+                    i64_type.const_zero(),
+                    0,
+                )?;
+                let result = builder
+                    .build_int_compare(
+                        IntPredicate::NE,
+                        valid_word,
+                        i64_type.const_zero(),
+                        "valid",
                     )
                     .or_llvm_err()?;
-                let expected_epoch = builder
-                    .build_int_truncate(shifted, i16_type, "expected_epoch")
-                    .or_llvm_err()?;
-
-                // header_ptr = user_ptr - 32 (HEADER_SIZE)
-                let header_ptr_int = builder
-                    .build_int_sub(user_ptr, i64_type.const_int(verum_common::layout::ALLOCATION_HEADER_SIZE, false), "header_ptr_int")
-                    .or_llvm_err()?;
-                let header_ptr = builder
-                    .build_int_to_ptr(header_ptr_int, ptr_type, "header_ptr")
-                    .or_llvm_err()?;
-
-                // Load actual_gen from the canonical gen@8 slot. This
-                // function used to read gen@0/epoch@4 — an arrangement
-                // shared only with create_thin_ref, under which the
-                // "epoch" compared was the low half of the allocation
-                // SIZE both times: the epoch check passed vacuously and
-                // an epoch revocation was invisible to Tier-1 (T0846
-                // layer 2).
-                let i8_type = ctx.i8_type();
-                // SAFETY: fixed in-header offset within the 32-byte header.
-                let gen_ptr = unsafe {
-                    builder
-                        .build_in_bounds_gep(
-                            i8_type,
-                            header_ptr,
-                            &[i64_type.const_int(
-                                verum_common::layout::ALLOCATION_HEADER_GENERATION_OFFSET,
-                                false,
-                            )],
-                            "gen_ptr",
-                        )
-                        .or_llvm_err()?
-                };
-                let actual_gen = builder
-                    .build_load(i32_type, gen_ptr, "actual_gen")
-                    .or_llvm_err()?;
-                actual_gen.as_instruction_value().or_internal("actual_gen atomic load")?
-                    .set_atomic_ordering(verum_llvm::AtomicOrdering::Acquire)
-                    .map_err(|_| super::error::LlvmLoweringError::internal("actual_gen atomic ordering"))?;
-                let actual_gen = actual_gen.into_int_value();
-
-                // Load actual_epoch from the canonical epoch@12 slot
-                // SAFETY: fixed in-header offset within the 32-byte header.
-                let epoch_ptr = unsafe {
-                    builder
-                        .build_in_bounds_gep(
-                            i8_type,
-                            header_ptr,
-                            &[i64_type.const_int(
-                                verum_common::layout::ALLOCATION_HEADER_EPOCH_OFFSET,
-                                false,
-                            )],
-                            "epoch_ptr",
-                        )
-                        .or_llvm_err()?
-                };
-                let actual_epoch = builder
-                    .build_load(i16_type, epoch_ptr, "actual_epoch")
-                    .or_llvm_err()?;
-                actual_epoch.as_instruction_value().or_internal("actual_epoch atomic load")?
-                    .set_atomic_ordering(verum_llvm::AtomicOrdering::Monotonic)
-                    .map_err(|_| super::error::LlvmLoweringError::internal("actual_epoch atomic ordering"))?;
-                let actual_epoch = actual_epoch.into_int_value();
-
-                // Compare: gen_ok = (actual_gen == expected_gen)
-                let gen_ok = builder
-                    .build_int_compare(IntPredicate::EQ, actual_gen, expected_gen, "gen_ok")
-                    .or_llvm_err()?;
-
-                // Compare: epoch_ok = (actual_epoch == expected_epoch)
-                let epoch_ok = builder
-                    .build_int_compare(IntPredicate::EQ, actual_epoch, expected_epoch, "epoch_ok")
-                    .or_llvm_err()?;
-
-                // result = gen_ok && epoch_ok
-                let result = builder.build_and(gen_ok, epoch_ok, "valid").or_llvm_err()?;
                 builder.build_return(Some(&result)).or_llvm_err()?;
             }
         }

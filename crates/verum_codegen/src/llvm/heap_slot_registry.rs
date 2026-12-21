@@ -7,7 +7,7 @@ use verum_llvm::{
     builder::Builder,
     context::ContextRef,
     module::{Linkage, Module},
-    values::{IntValue, PointerValue},
+    values::{BasicValue, IntValue, PointerValue},
 };
 
 pub(super) const NAME: &str = "verum.heap.slot.transition";
@@ -23,6 +23,8 @@ pub(super) enum Action {
     Read,
     Exchange,
     Retire,
+    Validate,
+    Revoke,
 }
 
 pub(super) fn call<'ctx>(
@@ -113,11 +115,16 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
     let scan = block("scan");
     let compare = block("compare");
     let found = block("found");
+    let validate = block("validate");
+    let check_revoke = block("check_revoke");
+    let revoke = block("revoke");
+    let slot_action = block("slot_action");
     let retire = block("retire");
     let verify = block("verify");
     let live = block("live");
     let absent = block("absent");
     let finish = block("finish");
+    let early_zero = block("early_zero");
     b.position_at_end(entry);
     let address = f
         .get_first_param()
@@ -149,6 +156,30 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
         .or_llvm_err()
     };
     let addr = b.build_ptr_to_int(address, word, "address").or_llvm_err()?;
+    let displacement = (PREFIX + verum_common::layout::ALLOCATION_HEADER_SIZE) as i64;
+    let is_publish = action(Action::Publish)?;
+    let low_addr = b
+        .build_int_compare(
+            IntPredicate::ULT,
+            addr,
+            word.const_int(displacement as u64, false),
+            "low_address",
+        )
+        .or_llvm_err()?;
+    let skip_lock = b
+        .build_and(
+            low_addr,
+            b.build_not(is_publish, "not_publish").or_llvm_err()?,
+            "skip_lock",
+        )
+        .or_llvm_err()?;
+    let hash_block = block("hash");
+    b.build_conditional_branch(skip_lock, early_zero, hash_block)
+        .or_llvm_err()?;
+    b.position_at_end(early_zero);
+    b.build_return(Some(&word.const_zero())).or_llvm_err()?;
+
+    b.position_at_end(hash_block);
     let pages = b
         .build_right_shift(addr, word.const_int(12, false), false, "pages")
         .or_llvm_err()?;
@@ -190,10 +221,9 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
     b.build_conditional_branch(acquired, locked, acquire)
         .or_llvm_err()?;
     b.position_at_end(locked);
-    b.build_conditional_branch(action(Action::Publish)?, publish, scan)
+    b.build_conditional_branch(is_publish, publish, scan)
         .or_llvm_err()?;
 
-    let displacement = (PREFIX + verum_common::layout::ALLOCATION_HEADER_SIZE) as i64;
     b.position_at_end(publish);
     let fresh = field(c, &b, address, -displacement)?;
     let previous = b.build_load(p, head, "previous_head").or_llvm_err()?;
@@ -223,6 +253,99 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
     b.build_conditional_branch(matches, found, scan)
         .or_llvm_err()?;
     b.position_at_end(found);
+    b.build_conditional_branch(action(Action::Validate)?, validate, check_revoke)
+        .or_llvm_err()?;
+
+    // Action::Validate — verify generation, epoch, and required capability bits
+    // while holding the bucket lock so concurrent retirement cannot unmap the header.
+    let generation_offset =
+        (PREFIX + verum_common::layout::ALLOCATION_HEADER_GENERATION_OFFSET) as i64;
+    let epoch_offset = (PREFIX + verum_common::layout::ALLOCATION_HEADER_EPOCH_OFFSET) as i64;
+    let caps_offset =
+        (PREFIX + verum_common::layout::ALLOCATION_HEADER_CAPABILITIES_OFFSET) as i64;
+    let i16_ty = c.i16_type();
+    b.position_at_end(validate);
+    let expected_gen = b
+        .build_int_truncate(expected, small, "expected_gen")
+        .or_llvm_err()?;
+    let epoch_shift = b
+        .build_right_shift(
+            expected,
+            word.const_int(verum_common::layout::EPOCH_CAPS_BITS as u64, false),
+            false,
+            "epoch_shift",
+        )
+        .or_llvm_err()?;
+    let expected_epoch = b
+        .build_int_truncate(epoch_shift, i16_ty, "expected_epoch")
+        .or_llvm_err()?;
+    let caps_shift = b
+        .build_right_shift(expected, word.const_int(48, false), false, "caps_shift")
+        .or_llvm_err()?;
+    let required_caps = b
+        .build_int_truncate(caps_shift, i16_ty, "required_caps")
+        .or_llvm_err()?;
+    let actual_gen = b
+        .build_load(small, field(c, &b, node, generation_offset)?, "actual_gen")
+        .or_llvm_err()?;
+    actual_gen
+        .as_instruction_value()
+        .or_internal("validate generation load")?
+        .set_atomic_ordering(AtomicOrdering::Acquire)
+        .map_err(|_| LlvmLoweringError::internal("validate generation ordering"))?;
+    let actual_gen = actual_gen.into_int_value();
+    let actual_epoch = b
+        .build_load(i16_ty, field(c, &b, node, epoch_offset)?, "actual_epoch")
+        .or_llvm_err()?;
+    actual_epoch
+        .as_instruction_value()
+        .or_internal("validate epoch load")?
+        .set_atomic_ordering(AtomicOrdering::Monotonic)
+        .map_err(|_| LlvmLoweringError::internal("validate epoch ordering"))?;
+    let actual_epoch = actual_epoch.into_int_value();
+    let actual_caps = b
+        .build_load(i16_ty, field(c, &b, node, caps_offset)?, "actual_caps")
+        .or_llvm_err()?;
+    actual_caps
+        .as_instruction_value()
+        .or_internal("validate caps load")?
+        .set_atomic_ordering(AtomicOrdering::Acquire)
+        .map_err(|_| LlvmLoweringError::internal("validate caps ordering"))?;
+    let actual_caps = actual_caps.into_int_value();
+    let gen_nonzero = b
+        .build_int_compare(IntPredicate::NE, actual_gen, small.const_zero(), "gen_nonzero")
+        .or_llvm_err()?;
+    let gen_eq = b
+        .build_int_compare(IntPredicate::EQ, actual_gen, expected_gen, "gen_eq")
+        .or_llvm_err()?;
+    let epoch_eq = b
+        .build_int_compare(IntPredicate::EQ, actual_epoch, expected_epoch, "epoch_eq")
+        .or_llvm_err()?;
+    let caps_masked = b
+        .build_and(actual_caps, required_caps, "caps_masked")
+        .or_llvm_err()?;
+    let caps_eq = b
+        .build_int_compare(IntPredicate::EQ, caps_masked, required_caps, "caps_eq")
+        .or_llvm_err()?;
+    let gen_ok = b.build_and(gen_nonzero, gen_eq, "gen_ok").or_llvm_err()?;
+    let meta_ok = b.build_and(gen_ok, epoch_eq, "meta_ok").or_llvm_err()?;
+    let all_ok = b.build_and(meta_ok, caps_eq, "all_ok").or_llvm_err()?;
+    let valid_word = b.build_int_z_extend(all_ok, word, "valid_word").or_llvm_err()?;
+    b.build_unconditional_branch(finish).or_llvm_err()?;
+
+    // Action::Revoke — atomically zero generation without unlinking or freeing.
+    b.position_at_end(check_revoke);
+    b.build_conditional_branch(action(Action::Revoke)?, revoke, slot_action)
+        .or_llvm_err()?;
+    b.position_at_end(revoke);
+    b.build_store(field(c, &b, node, generation_offset)?, small.const_zero())
+        .or_llvm_err()?
+        .set_atomic_ordering(AtomicOrdering::SequentiallyConsistent)
+        .map_err(|_| LlvmLoweringError::internal("revoke generation ordering"))?;
+    let revoked_one = word.const_int(1, false);
+    b.build_unconditional_branch(finish).or_llvm_err()?;
+
+    b.position_at_end(slot_action);
     let slot = field(c, &b, node, 8)?;
     let current = b
         .build_load(word, slot, "allocated_element")
@@ -254,8 +377,6 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
     b.build_store(link_addr, next).or_llvm_err()?;
     b.build_unconditional_branch(finish).or_llvm_err()?;
     b.position_at_end(verify);
-    let generation_offset =
-        (PREFIX + verum_common::layout::ALLOCATION_HEADER_GENERATION_OFFSET) as i64;
     let generation = b
         .build_load(small, field(c, &b, node, generation_offset)?, "generation")
         .or_llvm_err()?;
@@ -308,6 +429,8 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
     let result = b.build_phi(word, "original_state").or_llvm_err()?;
     result.add_incoming(&[
         (&raw, publish),
+        (&valid_word, validate),
+        (&revoked_one, revoke),
         (&current, retire),
         (&current, live),
         (&word.const_zero(), absent),
