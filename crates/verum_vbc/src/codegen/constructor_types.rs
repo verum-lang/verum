@@ -1664,6 +1664,7 @@ impl VbcCodegen {
         // A checked call can adapt the outer reference carrier. Its witness
         // still describes the same pointee. Keep nested qualifiers exact and
         // never infer write capability from an immutable argument.
+        let mut widened_ref_pointee = None;
         let (formal, actual) = if let Some((pointee, _)) = self.bind_implicit_call_borrow(formal, actual, bindings) {
             (pointee, actual)
         } else if let (TypeRef::Reference { inner: expected, mutability: expected_access, .. },
@@ -1672,7 +1673,19 @@ impl VbcCodegen {
             if *expected_access == Mutability::Mutable && *supplied_access != Mutability::Mutable {
                 return None;
             }
-            (expected.as_ref(), supplied.as_ref())
+            if *expected_access == Mutability::Immutable
+                && let (TypeRef::Concrete(formal_id), Some(actual_id)) = (expected.as_ref(), supplied.base_type_id())
+                && self.type_by_id(*formal_id).is_none_or(|d| d.kind != TypeKind::Alias)
+                && self.type_by_id(actual_id).is_some_and(|d| d.kind == TypeKind::Alias)
+            {
+                widened_ref_pointee = self
+                    .expand_declared_alias(supplied.as_ref().clone())
+                    .filter(|base| base == expected.as_ref());
+            }
+            (
+                expected.as_ref(),
+                widened_ref_pointee.as_ref().unwrap_or(supplied.as_ref()),
+            )
         } else {
             (formal, actual)
         };

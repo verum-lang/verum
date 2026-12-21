@@ -949,6 +949,46 @@ impl TypeRef {
         }
     }
 
+    /// Expand a single alias hop, preserving outer reference qualifiers and
+    /// substituting declared type arguments. Returns `None` if `self` does not
+    /// head an alias or has an arity mismatch / missing target.
+    pub(crate) fn expand_alias_once<'a>(
+        &self,
+        mut lookup: impl FnMut(TypeId) -> Option<&'a TypeDescriptor>,
+    ) -> Option<Self> {
+        let mut cursor = self;
+        let mut references = smallvec::SmallVec::<[(CbgrTier, Mutability); 2]>::new();
+        while let TypeRef::Reference {
+            inner,
+            tier,
+            mutability,
+        } = cursor
+        {
+            references.push((*tier, *mutability));
+            cursor = inner.as_ref();
+        }
+        let (base, args) = match cursor {
+            TypeRef::Concrete(id) => (*id, &[][..]),
+            TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
+            _ => return None,
+        };
+        let descriptor = lookup(base).filter(|ty| ty.kind == TypeKind::Alias)?;
+        if args.len() != descriptor.type_params.len() {
+            return None;
+        }
+        let mut expanded = crate::mono::TypeSubstitution::new(&descriptor.type_params, args)
+            .apply(descriptor.alias_target.as_ref()?)
+            .ok()?;
+        for (tier, mutability) in references.into_iter().rev() {
+            expanded = TypeRef::Reference {
+                inner: Box::new(expanded),
+                tier,
+                mutability,
+            };
+        }
+        Some(expanded)
+    }
+
     /// Follow only selected alias declarations. Substitutions retain the caller's
     /// parameters and reference capabilities. A cycle or incomplete alias refuses.
     pub(crate) fn expand_aliases_while<'a>(
@@ -1569,6 +1609,35 @@ pub struct TypeDescriptor {
 }
 
 impl TypeDescriptor {
+    /// Whether this descriptor declares a refined alias (`type Label is Text { ... };`
+    /// or dependent sigma type) whose nominal identity must be preserved for
+    /// custom generic protocol dispatch (T2676).
+    pub fn is_refined_alias(&self) -> bool {
+        self.kind == TypeKind::Alias
+            && self.source_declaration.as_ref().is_some_and(|source| {
+                match &source.body {
+                    verum_ast::TypeDeclBody::Alias(target) => {
+                        matches!(target.kind, verum_ast::ty::TypeKind::Refined { .. })
+                    }
+                    verum_ast::TypeDeclBody::SigmaTuple(..) => true,
+                    _ => false,
+                }
+            })
+    }
+
+    /// Whether an alias carries no refinement and no own/pending implementations,
+    /// so normalizing it directly to its target cannot erase a nominal receiver
+    /// witness (T2676).
+    pub fn is_transparent_identity_alias(&self, has_pending_impls: bool) -> bool {
+        self.kind == TypeKind::Alias
+            && !self.is_refined_alias()
+            && self.protocols.is_empty()
+            && self.blanket_implementations.is_empty()
+            && self.source_inherent_implementations.is_empty()
+            && !has_pending_impls
+            && !(self.alias_target.is_none() && self.alias_storage_target().is_some())
+    }
+
     /// The cubical interval retains its declared type identity on the wire.
     /// The endpoint instructions transfer one integer register at the ABI.
     pub fn alias_storage_target(&self) -> Option<&TypeRef> {

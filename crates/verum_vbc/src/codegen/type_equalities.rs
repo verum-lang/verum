@@ -128,14 +128,22 @@ impl<'a> Normalizer<'a> {
         if matches!(&ty, TypeRef::Concrete(_) | TypeRef::Instantiated { .. })
             && ty.base_type_id().and_then(|id| self.codegen.type_by_id(id))
                 .is_some_and(|declaration| {
-                    declaration.kind == crate::types::TypeKind::Alias
-                        && !(declaration.alias_target.is_none()
-                            && declaration.alias_storage_target().is_some())
+                    declaration.is_transparent_identity_alias(
+                        self.codegen
+                            .pending_implementation_attachments
+                            .contains_key(&declaration.id),
+                    )
                 })
         {
-            let expanded = self.codegen.expand_declared_alias(ty.clone())
-                .ok_or_else(|| invalid("declared type equality requires a complete acyclic alias application"))?;
-            return self.resolve(&expanded, binders, depth + 1);
+            let expanded = ty
+                .expand_alias_once(|id| self.codegen.type_by_id(id))
+                .ok_or_else(|| {
+                    invalid("declared type equality requires a complete acyclic alias application")
+                })?;
+            self.active.push((ty, binders));
+            let resolved = self.resolve(&expanded, binders, depth + 1);
+            self.active.pop();
+            return resolved;
         }
         let Some(equalities) = self.equalities else { return Ok(ty); };
         if let TypeRef::AssociatedProjection { qualifier: None, .. } = &ty

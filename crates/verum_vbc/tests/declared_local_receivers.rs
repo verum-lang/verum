@@ -75,3 +75,120 @@ fn a_refined_integer_observes_its_declared_base_borrow() {
         }
     "#);
 }
+
+#[test]
+fn generic_protocol_dispatch_preserves_refined_text_receiver_and_base_delegation() {
+    run(r#"
+        module app;
+        type Observe is protocol { fn observe(&self) -> Int; };
+        type Label is Text { true };
+        type AliasToLabel is Label;
+        implement Observe for Text {
+            fn observe(&self) -> Int { 72 }
+        }
+        implement Observe for Label {
+            fn observe(&self) -> Int {
+                let base: &Text = self;
+                base.observe() + 1
+            }
+        }
+        fn read<T: Observe>(value: &T) -> Int {
+            value.observe()
+        }
+        fn outer<U: Observe>(value: &U) -> Int {
+            read(value)
+        }
+        fn main() -> Int {
+            let value: Label = "id";
+            let aliased: AliasToLabel = "id";
+            let raw: Text = "id";
+            assert_eq(read(&raw), 72);
+            assert_eq(read(&value), 73);
+            assert_eq(read<Label>(&value), 73);
+            assert_eq(outer(&value), 73);
+            read(&aliased)
+        }
+    "#);
+}
+
+#[test]
+fn generic_protocol_dispatch_preserves_refined_int_receiver_even_when_impl_follows_main() {
+    run(r#"
+        module app;
+        type Observe is protocol { fn observe(&self) -> Int; };
+        type Positive is Int { self > 0 };
+        fn read<T: Observe>(value: &T) -> Int {
+            value.observe()
+        }
+        fn main() -> Int {
+            let pos: Positive = 72;
+            let raw: Int = 72;
+            assert_eq(read(&raw), 72);
+            read(&pos)
+        }
+        implement Observe for Int {
+            fn observe(&self) -> Int { *self }
+        }
+        implement Observe for Positive {
+            fn observe(&self) -> Int {
+                let base: &Int = self;
+                base.observe() + 1
+            }
+        }
+    "#);
+}
+
+#[test]
+fn generic_protocol_dispatch_inherits_base_protocol_when_refined_alias_implements_other_protocol() {
+    run(r#"
+        module app;
+        type Observe is protocol { fn observe(&self) -> Int; };
+        type Tag is protocol { fn tag(&self) -> Int; };
+        type Label is Text { true };
+        implement Observe for Text {
+            fn observe(&self) -> Int { 73 }
+        }
+        implement Tag for Label {
+            fn tag(&self) -> Int { 11 }
+        }
+        fn read<T: Observe>(value: &T) -> Int {
+            value.observe()
+        }
+        fn main() -> Int {
+            let value: Label = "id";
+            read(&value)
+        }
+    "#);
+}
+
+#[test]
+fn undeclared_protocol_on_refined_alias_does_not_hijack_inherent_or_other_protocol_method() {
+    let source = r#"
+        module app;
+        type Observe is protocol { fn observe(&self) -> Int; };
+        type Other is protocol { fn observe(&self) -> Int; };
+        type Unobserved is Text { true };
+        implement Unobserved {
+            fn observe(&self) -> Int { 99 }
+        }
+        implement Other for Unobserved {
+            fn observe(&self) -> Int { 88 }
+        }
+        fn read<T: Observe>(value: &T) -> Int {
+            value.observe()
+        }
+        fn main() -> Int {
+            let value: Unobserved = "id";
+            read(&value)
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("app"));
+    let module = compiler.compile_module(&ast).unwrap();
+    let entry = module.find_function_by_name("app.main").unwrap();
+    let result = Interpreter::new(module.into()).execute_function(entry);
+    assert!(
+        result.is_err(),
+        "undeclared Observe on Unobserved must fail dispatch instead of running inherent/Other observe, got {result:?}"
+    );
+}

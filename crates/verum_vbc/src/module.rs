@@ -2396,49 +2396,55 @@ impl VbcModule {
                 "no implementation of declared protocol member `{qualifier}.{member}` for {}",
                 self.display_type_ref(receiver)
             );
-            // An alias can survive as the exact argument of a generic
-            // function, even when its implementation is structural. Resolve
-            // only transparent aliases without their own implementation
-            // rows. Never cross an explicit implementation or a newtype.
-            let expanded;
-            let transparent = |ty: &crate::types::TypeDescriptor| {
-                ty.protocols.is_empty() && ty.blanket_implementations.is_empty()
-            };
-            let receiver = if matches!(receiver, TypeRef::Concrete(_) | TypeRef::Instantiated { .. })
-                && let Some(alias) = receiver.base_type_id().and_then(|id| self.get_type(id))
-                && alias.kind == crate::types::TypeKind::Alias && transparent(alias)
-            {
-                expanded = receiver.clone()
-                    .expand_aliases_while(|id| self.get_type(id), transparent)
-                    .ok_or_else(missing)?;
-                &expanded
-            } else {
-                receiver
-            };
-            let resolve = |head| self.bound_protocol_candidate(
-                head, receiver, qualifier, member, argc, applied, method_arguments,
-            );
-            let target = if let Some(kind) = receiver.structural_receiver_kind() {
-                let mut selected = None;
-                for &head in self.types.lookup_index().structural.get(&kind).into_iter().flatten() {
-                    if let Some(candidate) = resolve(head)? {
-                        let function = self.get_function(candidate.0).ok_or_else(missing)?;
-                        if function.parent_type != Some(head)
-                            || function.source_receiver.as_ref().and_then(TypeRef::structural_receiver_kind) != Some(kind)
-                        {
-                            return Err(format!("structural protocol member `{qualifier}.{member}` lacks its declared receiver"));
+            // Probe the nominal receiver before stepping through any alias hops.
+            // A refined or impl-bearing alias's own protocol implementation always
+            // takes precedence over its base type; if absent on the alias itself,
+            // step one alias hop at a time (bounded, cycle-checked) without ever
+            // falling back to bare method-name specialization (T2676).
+            let mut current = receiver.clone();
+            let mut seen_aliases = verum_common::Set::new();
+            for _ in 0..=crate::types::MAX_TYPE_REF_DEPTH {
+                let target = if let Some(kind) = current.structural_receiver_kind() {
+                    let mut selected = None;
+                    for &head in self.types.lookup_index().structural.get(&kind).into_iter().flatten() {
+                        if let Some(candidate) = self.bound_protocol_candidate(
+                            head, &current, qualifier, member, argc, applied, method_arguments,
+                        )? {
+                            let function = self.get_function(candidate.0).ok_or_else(missing)?;
+                            if function.parent_type != Some(head)
+                                || function.source_receiver.as_ref().and_then(TypeRef::structural_receiver_kind) != Some(kind)
+                            {
+                                return Err(format!("structural protocol member `{qualifier}.{member}` lacks its declared receiver"));
+                            }
+                            if selected.as_ref().is_some_and(|previous| previous != &candidate) {
+                                return Err(format!("multiple structural implementations of `{qualifier}.{member}` apply to {current:?}"));
+                            }
+                            selected = Some(candidate);
                         }
-                        if selected.as_ref().is_some_and(|previous| previous != &candidate) {
-                            return Err(format!("multiple structural implementations of `{qualifier}.{member}` apply to {receiver:?}"));
-                        }
-                        selected = Some(candidate);
                     }
+                    selected
+                } else if let Some(head) = current.base_type_id() {
+                    self.bound_protocol_candidate(
+                        head, &current, qualifier, member, argc, applied, method_arguments,
+                    )?
+                } else {
+                    None
+                };
+                if let Some(found) = target {
+                    return Ok(Some(found));
                 }
-                selected
-            } else {
-                resolve(receiver.base_type_id().ok_or_else(missing)?)?
-            };
-            return target.map(Some).ok_or_else(missing);
+                if matches!(&current, TypeRef::Concrete(_) | TypeRef::Instantiated { .. })
+                    && let Some(id) = current.base_type_id()
+                    && self.get_type(id).is_some_and(|ty| ty.kind == crate::types::TypeKind::Alias)
+                    && seen_aliases.insert(id)
+                    && let Some(next) = current.expand_alias_once(|tid| self.get_type(tid))
+                {
+                    current = next;
+                    continue;
+                }
+                break;
+            }
+            return Err(missing());
         }
         if applied.is_some() { return Err("applied receiver requires a qualified protocol member".into()); }
         Ok(None)
