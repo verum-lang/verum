@@ -1410,7 +1410,7 @@ impl VbcCodegen {
                 .and_then(|declaration| declaration.params.get(index))
                 .is_some_and(|parameter| parameter.default.is_some());
             let expression = self.declared_callable_defaults.get(&info.id)
-                .and_then(|defaults| defaults.get(index)).is_some_and(Option::is_some);
+                .and_then(|scope| scope.defaults.get(index)).is_some_and(Option::is_some);
             if !constant && !expression { return Err(missing(index)); }
         }
         if info.type_param_ids.is_empty() { return Ok(bindings); }
@@ -1537,7 +1537,7 @@ impl VbcCodegen {
             if !formal.is_generic() { continue; }
             let expected = fully_bound(formal, &bindings).then(|| bindings.apply(formal).ok()).flatten();
             let contextual_literal = expected.as_ref().and_then(|expected|
-                self.declared_callable_defaults.get(&info.id)?.get(index)?.as_ref()
+                self.declared_callable_defaults.get(&info.id)?.defaults.get(index)?.as_ref()
                     .and_then(|expression| self.contextual_numeric_literal(expression, expected)));
             let actual = match contextual_literal {
                 Some(literal) => literal.ok_or_else(|| missing(index))?,

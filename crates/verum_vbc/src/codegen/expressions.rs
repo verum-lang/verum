@@ -2890,7 +2890,9 @@ impl VbcCodegen {
                         _ => primary,
                     }
                 }).or_else(|| {
-                    if self.lowering_static_initializer { return None; }
+                    if self.lowering_static_initializer || self.ctx.lexical_source_module.is_some() {
+                        return None;
+                    }
                     let is_const_shaped = !name.is_empty()
                         && name.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
                         && name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
@@ -8042,6 +8044,12 @@ impl VbcCodegen {
                 .or_else(|| self.lookup_source_function(&func_name, args.len())
                     .filter(|info| is_free_fn(info))
                     .map(|info| (func_name.clone(), info.clone())))
+                .or_else(|| {
+                    self.ctx
+                        .lookup_function_in_scope(&func_name)
+                        .filter(|info| is_free_fn(info) && args.len() < info.param_count)
+                        .map(|info| (func_name.clone(), info.clone()))
+                })
         });
         let (resolved_name, func_info) = match retained_lexical_lookup.unwrap_or_else(|| lexical_scoped_lookup
             .filter(|(_, info)| is_free_fn(info))
@@ -8782,17 +8790,58 @@ impl VbcCodegen {
                         declarations.push(Some(carrier));
                     }
                     arg_results.push(default_reg);
-                } else if let Some(dexpr) = declared_defaults.as_ref()
-                    .and_then(|defaults| defaults.get(slot)).and_then(Option::as_ref)
-                {
-                    let default_start = self.ctx.instructions.len();
-                    let r = self.compile_invocation_operand(dexpr,
-                        contexts.as_ref().and_then(|types| types.get(slot)?.as_ref()))?
-                        .or_internal("default argument has no value")?;
+                } else if let Some((scope, dexpr)) = declared_defaults.as_ref().and_then(|scope| {
+                    scope
+                        .defaults
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .map(|expr| (scope, expr))
+                }) {
+                    let expected = contexts
+                        .as_ref()
+                        .and_then(|types| types.get(slot)?.as_ref());
+                    let (r, captured_ty) = self.with_default_argument_scope(func_info.id, scope, |this| {
+                        let default_start = this.ctx.instructions.len();
+                        let reg = this
+                            .compile_invocation_operand(dexpr, expected)?
+                            .or_internal("default argument has no value")?;
+                        let captured = if generic_operand_declarations.is_some() {
+                            this.copy_source_type(
+                                dexpr,
+                                reg,
+                                default_start,
+                                this.ctx.instructions.len(),
+                            )
+                        } else {
+                            None
+                        };
+                        Ok((reg, captured))
+                    })?;
                     if let Some(declarations) = generic_operand_declarations.as_mut() {
-                        declarations.push(self.copy_source_type(dexpr, r, default_start, self.ctx.instructions.len()));
+                        declarations.push(captured_ty);
                     }
                     arg_results.push(r);
+                } else if self
+                    .declared_callable_descriptors
+                    .get(&func_info.id)
+                    .and_then(|declaration| declaration.source_signature.as_ref())
+                    .and_then(|sig| sig.params.get(slot))
+                    .is_some_and(|p| {
+                        matches!(
+                            &p.kind,
+                            verum_ast::FunctionParamKind::Regular {
+                                default_value: verum_common::Maybe::Some(_),
+                                ..
+                            }
+                        )
+                    })
+                {
+                    return Err(CodegenError::new(
+                        CodegenErrorKind::InvalidSourceSignature(format!(
+                            "non-literal default argument for parameter {} of `{func_name}` requires its defining lexical scope and cannot be replayed from an archive",
+                            slot + 1
+                        )),
+                    ));
                 } else {
                     return Err(CodegenError::new(CodegenErrorKind::WrongArgumentCount {
                         expected: func_info.param_count,

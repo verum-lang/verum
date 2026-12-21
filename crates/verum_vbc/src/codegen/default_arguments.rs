@@ -38,7 +38,131 @@ fn suffix_matches_carrier(suffix: &IntSuffix, carrier: TypeId) -> bool {
     }
 }
 
+const MAX_DEFAULT_ELABORATION_DEPTH: usize = 8;
+
+/// Captured lexical declaration scope for evaluating non-literal default
+/// argument expressions without capturing caller locals, caller modules,
+/// caller return hints, or caller generic bindings (T2318).
+#[derive(Clone)]
+pub(super) struct DeclaredDefaultScope {
+    pub(super) owner_module: Option<String>,
+    pub(super) callable_parent: Option<crate::module::FunctionId>,
+    pub(super) lexical_constants: Vec<super::ConstantScope>,
+    pub(super) impl_receiver: Option<super::ImplReceiverWitness>,
+    pub(super) impl_type_name: Option<String>,
+    pub(super) source_substitution: super::source_substitution::SourceTypeSubstitution,
+    pub(super) defaults: verum_common::List<Option<verum_ast::Expr>>,
+}
+
 impl VbcCodegen {
+    /// Elaborate a non-literal default argument expression inside the callee's
+    /// defining lexical scope while keeping instruction emission and temporary
+    /// register allocation in the active caller frame.
+    pub(super) fn with_default_argument_scope<T>(
+        &mut self,
+        callee_id: crate::module::FunctionId,
+        scope: &DeclaredDefaultScope,
+        lower: impl FnOnce(&mut Self) -> CodegenResult<T>,
+    ) -> CodegenResult<T> {
+        if self.active_default_elaborations.contains(&callee_id) {
+            return Err(CodegenError::new(
+                CodegenErrorKind::InvalidSourceSignature(
+                    "cyclic default argument elaboration is not allowed".into(),
+                ),
+            ));
+        }
+        if self.active_default_elaborations.len() >= MAX_DEFAULT_ELABORATION_DEPTH {
+            return Err(CodegenError::new(
+                CodegenErrorKind::InvalidSourceSignature(
+                    "default argument elaboration exceeded maximum nesting depth".into(),
+                ),
+            ));
+        }
+        self.active_default_elaborations.push(callee_id);
+        let restore_names = self.ctx.registers.suspend_named_bindings();
+        let saved = Box::new((
+            std::mem::replace(
+                &mut self.lexical_constant_scopes,
+                scope.lexical_constants.clone(),
+            ),
+            std::mem::replace(&mut self.current_source_callable_parent, scope.callable_parent),
+            self.ctx.current_function.take(),
+            self.current_fn_lookup_name.take(),
+            std::mem::take(&mut self.ctx.variable_types),
+            std::mem::take(&mut self.ctx.constant_types),
+            std::mem::take(&mut self.ctx.variable_type_names),
+            std::mem::take(&mut self.ctx.reference_bindings),
+            self.ctx.current_return_type_name.take(),
+            self.ctx.current_return_type_full.take(),
+            self.ctx.current_return_type_inner.take(),
+            self.ctx.current_return_fn_arity.take(),
+            self.ctx.expected_value_type.take(),
+            self.ctx.expected_value_span.take(),
+            self.ctx.expected_fn_value_arity.take(),
+            std::mem::take(&mut self.ctx.current_generic_param_ids),
+            std::mem::take(&mut self.ctx.generic_type_params),
+            std::mem::take(&mut self.ctx.const_generic_params),
+            std::mem::take(&mut self.ctx.generic_type_params_ordered),
+            std::mem::replace(&mut self.current_impl_receiver, scope.impl_receiver.clone()),
+            std::mem::replace(&mut self.ctx.current_impl_type_name, scope.impl_type_name.clone()),
+        ));
+
+        let result = self.with_protocol_source_scope(
+            scope.owner_module.clone(),
+            scope.source_substitution.clone(),
+            None,
+            lower,
+        );
+
+        let (
+            constant_scopes,
+            callable_parent,
+            current_function,
+            fn_lookup_name,
+            variables,
+            constants,
+            names,
+            references,
+            ret_name,
+            ret_full,
+            ret_inner,
+            ret_fn_arity,
+            expected_val,
+            expected_span,
+            expected_fn_arity,
+            ids,
+            type_parameters,
+            value_parameters,
+            order,
+            receiver,
+            receiver_name,
+        ) = *saved;
+        self.ctx.current_impl_type_name = receiver_name;
+        self.current_impl_receiver = receiver;
+        self.ctx.generic_type_params_ordered = order;
+        self.ctx.const_generic_params = value_parameters;
+        self.ctx.generic_type_params = type_parameters;
+        self.ctx.current_generic_param_ids = ids;
+        self.ctx.expected_fn_value_arity = expected_fn_arity;
+        self.ctx.expected_value_span = expected_span;
+        self.ctx.expected_value_type = expected_val;
+        self.ctx.current_return_fn_arity = ret_fn_arity;
+        self.ctx.current_return_type_inner = ret_inner;
+        self.ctx.current_return_type_full = ret_full;
+        self.ctx.current_return_type_name = ret_name;
+        self.ctx.reference_bindings = references;
+        self.ctx.variable_type_names = names;
+        self.ctx.constant_types = constants;
+        self.ctx.variable_types = variables;
+        self.current_fn_lookup_name = fn_lookup_name;
+        self.ctx.current_function = current_function;
+        self.current_source_callable_parent = callable_parent;
+        self.lexical_constant_scopes = constant_scopes;
+        restore_names(&mut self.ctx.registers);
+        self.active_default_elaborations.pop();
+        result
+    }
+
     /// Choose the authoritative semantic carrier for a parameter's serialized
     /// default. Never consults textual `type_name` hints, and never infers an
     /// integer domain from the erased `TypeId::PTR` ABI slot.

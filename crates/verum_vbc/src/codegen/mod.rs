@@ -1505,7 +1505,8 @@ pub struct VbcCodegen {
     declared_function_value_families: Map<function_values::FunctionValueFamily, verum_common::List<FunctionId>>,
     /// Lookup index only; retained descriptors own all definition evidence.
     declared_impl_definitions: Map<(Text, Text, [u8; 32]), verum_common::List<FunctionId>>,
-    declared_callable_defaults: Map<FunctionId, verum_common::List<Option<verum_ast::Expr>>>,
+    declared_callable_defaults: Map<FunctionId, default_arguments::DeclaredDefaultScope>,
+    active_default_elaborations: verum_common::List<FunctionId>,
 }
 
 /// Configuration for code generation.
@@ -2848,6 +2849,7 @@ impl VbcCodegen {
             declared_function_value_families: Map::new(),
             declared_impl_definitions: Map::new(),
             declared_callable_defaults: Map::new(),
+            active_default_elaborations: verum_common::List::new(),
             propagate_test_attr: true,
             current_return_ast_type: None,
             current_fn_lookup_name: None,
@@ -11062,27 +11064,6 @@ impl VbcCodegen {
         // call sites can inject omitted trailing args. Without this the
         // typechecker admitted the short call and the callee silently
         // read nil for every defaulted parameter it wasn't given.
-        let param_defaults: Vec<Option<verum_ast::Expr>> = func
-            .params
-            .iter()
-            .map(|p| {
-                if let verum_ast::decl::FunctionParamKind::Regular {
-                    default_value: verum_common::Maybe::Some(expr),
-                    ..
-                } = &p.kind
-                {
-                    Some(expr.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if param_defaults.iter().any(|d| d.is_some()) {
-            self.ctx
-                .function_param_defaults
-                .insert(name.clone(), param_defaults);
-        }
-
         // For each parameter, extract the closure-arg return-type
         // simple-name when the parameter is function-typed (directly
         // `fn(...) -> X`, or via a generic-param bound that resolves

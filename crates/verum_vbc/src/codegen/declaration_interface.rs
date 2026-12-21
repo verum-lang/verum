@@ -398,12 +398,32 @@ impl VbcCodegen {
         for context in &info.contexts {
             descriptor.contexts.push(self.declared_context_ref(context)?);
         }
-        self.declared_callable_defaults.insert(info.id, source.params.iter().map(|parameter| {
-            match &parameter.kind {
-                FunctionParamKind::Regular { default_value, .. } => default_value.clone(),
-                _ => None,
-            }
-        }).collect());
+        let default_owner = self
+            .ctx
+            .current_source_module
+            .clone()
+            .or_else(|| (!self.config.module_name.is_empty()).then(|| self.config.module_name.clone()));
+        self.declared_callable_defaults.insert(
+            info.id,
+            super::default_arguments::DeclaredDefaultScope {
+                owner_module: default_owner,
+                callable_parent: self.current_source_callable_parent,
+                lexical_constants: self.lexical_constant_scopes.clone(),
+                impl_receiver: self.current_impl_receiver.clone(),
+                impl_type_name: parent
+                    .map(str::to_owned)
+                    .or_else(|| self.ctx.current_impl_type_name.clone()),
+                source_substitution: self.current_source_substitution.clone(),
+                defaults: source
+                    .params
+                    .iter()
+                    .map(|parameter| match &parameter.kind {
+                        FunctionParamKind::Regular { default_value, .. } => default_value.clone(),
+                        _ => None,
+                    })
+                    .collect(),
+            },
+        );
         let source_span = if self.current_deferred_impl.is_some()
             && self
                 .ctx
