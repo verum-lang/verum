@@ -8,6 +8,8 @@ mount core.mem.arena.ArenaConfig;
 mount core.database.common.arena.{SpindleArena, ArenaPhase};
 mount core.database.common.types.ArenaWireBuf;
 mount core.database.postgres.wire.backend.parse_data_row_arena;
+mount core.database.postgres.wire.codec.{PG_TYPE_INT4, PG_TYPE_BYTEA};
+mount core.database.postgres.wire.typed.{TypedValue, decode_typed};
 
 fn probe_growth_and_owner() -> Int {
     let mut a = SpindleArena.with_config(ArenaPhase.ApConnection, 7, ArenaConfig.custom(512, 8192, 200));
@@ -109,9 +111,95 @@ fn probe_empty_regions_across_rewind() -> Int {
     1
 }
 
+fn probe_data_row_growth_and_decode() -> Int {
+    // Tight 64-byte initial chunk forces growth within Row 1 and again on Row 2.
+    let mut arena = SpindleArena.with_config(
+        ArenaPhase.ApConnection,
+        9,
+        ArenaConfig.custom(64, 8192, 200),
+    );
+    let formats: List<Int> = [1, 1];
+
+    // Row 1: col 0 = 4-byte BE int4 (42), col 1 = 80-byte binary payload (forces growth to chunk 1).
+    let mut frame1: List<Byte> = [
+        0_u8, 2_u8,
+        0_u8, 0_u8, 0_u8, 4_u8, 0_u8, 0_u8, 0_u8, 42_u8,
+        0_u8, 0_u8, 0_u8, 80_u8,
+    ];
+    let mut i = 0;
+    while i < 80 {
+        frame1.push(((i * 3 + 7) & 255) as Byte);
+        i = i + 1;
+    }
+    let row1 = match parse_data_row_arena(frame1, &formats, &mut arena) {
+        Result.Ok(r) => r,
+        Result.Err(_) => return 0,
+    };
+    assert(arena.capacity() > 64);
+
+    // Row 2: col 0 = 4-byte BE int4 (1001), col 1 = 160-byte binary payload (forces growth to chunk 2).
+    let mut frame2: List<Byte> = [
+        0_u8, 2_u8,
+        0_u8, 0_u8, 0_u8, 4_u8, 0_u8, 0_u8, 3_u8, 233_u8,
+        0_u8, 0_u8, 0_u8, 160_u8,
+    ];
+    let mut j = 0;
+    while j < 160 {
+        frame2.push(((j * 5 + 11) & 255) as Byte);
+        j = j + 1;
+    }
+    let row2 = match parse_data_row_arena(frame2, &formats, &mut arena) {
+        Result.Ok(r) => r,
+        Result.Err(_) => return 0,
+    };
+
+    // Both rows stay live across multiple chunk growths.
+    assert(!row1.is_stale(&arena));
+    assert(!row2.is_stale(&arena));
+    let r1_col0 = row1.slice(0).unwrap();
+    let r1_col1 = row1.slice(1).unwrap();
+    let r2_col0 = row2.slice(0).unwrap();
+    let r2_col1 = row2.slice(1).unwrap();
+
+    match decode_typed(PG_TYPE_INT4, &r1_col0, &arena) {
+        Result.Ok(TypedValue.TvInt4(v)) => assert(v == 42),
+        _ => return 0,
+    }
+    match decode_typed(PG_TYPE_INT4, &r2_col0, &arena) {
+        Result.Ok(TypedValue.TvInt4(v)) => assert(v == 1001),
+        _ => return 0,
+    }
+    match decode_typed(PG_TYPE_BYTEA, &r1_col1, &arena) {
+        Result.Ok(TypedValue.TvBytea(bytes)) => {
+            assert(bytes.len() == 80);
+            assert((bytes[0] as Int) == 7);
+            assert((bytes[79] as Int) == ((79 * 3 + 7) & 255));
+        }
+        _ => return 0,
+    }
+    match decode_typed(PG_TYPE_BYTEA, &r2_col1, &arena) {
+        Result.Ok(TypedValue.TvBytea(bytes)) => {
+            assert(bytes.len() == 160);
+            assert((bytes[0] as Int) == 11);
+            assert((bytes[159] as Int) == ((159 * 5 + 11) & 255));
+        }
+        _ => return 0,
+    }
+
+    // Reset invalidates every decoded row and slice across all retired + active chunks.
+    arena.reset();
+    assert(row1.is_stale(&arena) && row2.is_stale(&arena));
+    assert(r1_col0.is_stale(&arena) && r1_col1.is_stale(&arena));
+    assert(r2_col0.is_stale(&arena) && r2_col1.is_stale(&arena));
+    assert(r1_col1.byte_at(0, &arena).is_none());
+    arena.destroy();
+    1
+}
+
 fn main() {
     assert(probe_growth_and_owner() == 1);
     assert(probe_rewind_and_reuse() == 1);
     assert(probe_data_row_ownership() == 1);
     assert(probe_empty_regions_across_rewind() == 1);
+    assert(probe_data_row_growth_and_decode() == 1);
 }

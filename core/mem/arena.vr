@@ -261,6 +261,7 @@ public(in core) type ArenaRegion is {
     owner: Shared<Byte>,
     generation: Int,
     revision: Int,
+    chunk: Int,
     offset: Int,
     length: Int,
     allocation: Int,
@@ -270,7 +271,8 @@ implement Clone for ArenaRegion {
     fn clone(&self) -> ArenaRegion {
         ArenaRegion {
             owner: self.owner.clone(), generation: self.generation,
-            revision: self.revision, offset: self.offset, length: self.length, allocation: self.allocation,
+            revision: self.revision, chunk: self.chunk, offset: self.offset,
+            length: self.length, allocation: self.allocation,
         }
     }
 }
@@ -278,12 +280,19 @@ implement Clone for ArenaRegion {
 implement ArenaRegion {
     public(in core) fn same_allocation(&self, other: &ArenaRegion) -> Bool {
         self.owner.ptr_eq(&other.owner) && self.generation == other.generation
-            && self.revision == other.revision && self.offset == other.offset
+            && self.revision == other.revision && self.chunk == other.chunk
+            && self.offset == other.offset
             && self.length == other.length && self.allocation == other.allocation
     }
 }
 
 type ArenaCut is { first_allocation: Int, revision: Int };
+
+type ArenaChunk is {
+    buffer: Int,
+    capacity: Int,
+    used: Int,
+};
 
 /// A region allocator with O(1) mass invalidation via shared generation counter.
 ///
@@ -324,11 +333,17 @@ public type GenerationalArena is {
     // Sorted rewind boundaries. Slots above cut_count are reused across resets.
     cuts: List<ArenaCut>,
     cut_count: Int,
-    /// Raw pointer to the contiguous memory block.
+    /// Pinned chunks retired during growth; kept live until restore, reset, or destroy.
+    retired_chunks: List<ArenaChunk>,
+    /// Combined byte capacity of all retired chunks.
+    retired_capacity: Int,
+    /// Combined bytes allocated across all retired chunks.
+    retired_used: Int,
+    /// Raw pointer to the active contiguous memory block.
     buffer: Int,
-    /// Total capacity of the buffer in bytes.
+    /// Capacity of the active buffer in bytes.
     capacity: Int,
-    /// Number of bytes currently allocated (bump pointer offset).
+    /// Number of bytes currently allocated in the active buffer (bump pointer offset).
     used: Int,
     /// Shared generation counter — ALL refs into this arena check this value.
     /// Incremented on reset() to invalidate all outstanding references.
@@ -354,22 +369,29 @@ implement GenerationalArena {
     /// Create a new arena with explicit configuration.
     public fn with_config(config: ArenaConfig) -> GenerationalArena {
         let cap = config.initial_capacity;
+        let mask = ARENA_ALIGNMENT - 1;
         let actual_cap = if cap < ARENA_ALIGNMENT {
             ARENA_ALIGNMENT
         } else {
-            let mask = ARENA_ALIGNMENT - 1;
-            (cap + mask) & (~mask)
+            match cap.checked_add(mask) {
+                Maybe.Some(v) => v & (~mask),
+                Maybe.None => 0,
+            }
         };
 
-        let buf = __alloc_zeroed_raw(actual_cap, 8);
+        let buf = if actual_cap > 0 { __alloc_zeroed_raw(actual_cap, 8) } else { 0 };
+        let final_cap = if buf != 0 { actual_cap } else { 0 };
 
         GenerationalArena {
             owner: Shared.new(0_u8),
             revision: 0,
             cuts: [],
             cut_count: 0,
+            retired_chunks: [],
+            retired_capacity: 0,
+            retired_used: 0,
             buffer: buf,
-            capacity: actual_cap,
+            capacity: final_cap,
             used: 0,
             generation: ARENA_GEN_INITIAL,
             alloc_count: 0,
@@ -388,8 +410,9 @@ implement GenerationalArena {
     /// Time complexity: O(1) — just a pointer bump and alignment adjustment.
     ///
 
-    /// A raw address expires if the backing storage grows, its allocation is
-    /// rewound, or the arena is reset or destroyed. Region handles follow growth.
+    /// Growth pins previous chunks in place instead of relocating or freeing
+    /// them, so raw addresses and region handles remain valid until rewound
+    /// via `restore()`, reset via `reset()`, or freed via `destroy()`.
     public fn alloc(&mut self, size: Int) -> Int {
         if self.alloc_count == Int.MAX { return 0; }
         if self.buffer == 0 {
@@ -422,51 +445,72 @@ implement GenerationalArena {
         };
 
         if end > self.capacity {
-            // Try to grow if config allows
-            if self.config.max_capacity > 0 && self.capacity < self.config.max_capacity {
-                let new_cap = self.capacity * self.config.growth_factor / 100;
-                let target = if new_cap < end { end * 2 } else { new_cap };
-                let capped = if self.config.max_capacity > 0 && target > self.config.max_capacity {
-                    self.config.max_capacity
-                } else {
-                    target
-                };
+            // Grow by allocating a fresh chunk and pinning the current chunk
+            // in place so every prior raw pointer and ArenaRegion stays valid
+            // at its exact address until restore(), reset(), or destroy().
+            let aligned_size = match size.checked_add(mask) {
+                Maybe.Some(v) => v & (~mask),
+                Maybe.None    => return 0,
+            };
+            let min_chunk = if aligned_size < ARENA_ALIGNMENT { ARENA_ALIGNMENT } else { aligned_size };
+            let next_retired_cap = match self.retired_capacity.checked_add(self.capacity) {
+                Maybe.Some(v) => v,
+                Maybe.None    => return 0,
+            };
+            let next_retired_used = match self.retired_used.checked_add(self.used) {
+                Maybe.Some(v) => v,
+                Maybe.None    => return 0,
+            };
 
-                if capped >= end {
-                    let new_buf = __alloc_zeroed_raw(capped, 8);
-                    if new_buf != 0 {
-                        // Copy existing data to new buffer.
-                        // Earlier revisions used a manual
-                        // 8-byte i64 load/store loop bounded by
-                        // `i < self.used`; this read up to 7
-                        // bytes past `used` when `used` was not
-                        // a multiple of 8 (always within
-                        // `capacity`, so memory-safe, but
-                        // wrote 7 bytes of stale tail data
-                        // into the new buffer past the
-                        // logical fill mark — defeating the
-                        // `__alloc_zeroed_raw` zero-init for
-                        // those bytes if any caller expected
-                        // post-grow tail to be clean).
-                        // `memcpy` honours `self.used` exactly
-                        // and is also lowered to LLVM's
-                        // memcpy intrinsic for optimal
-                        // bandwidth (rep movsb / NEON / SVE).
-                        memcpy_addr(new_buf, self.buffer, self.used);
-                        // Free old buffer
-                        __dealloc_raw(self.buffer, self.capacity, 8);
-                        self.buffer = new_buf;
-                        self.capacity = capped;
-                        // Fall through to allocate
-                    } else {
-                        return 0;
-                    }
-                } else {
-                    return 0;
-                }
-            } else {
+            // max_capacity == 0 means no upper limit (see ArenaConfig).
+            let has_limit = self.config.max_capacity > 0;
+            if has_limit && next_retired_cap >= self.config.max_capacity {
                 return 0;
             }
+            let budget = if has_limit { self.config.max_capacity - next_retired_cap } else { 0 };
+            if has_limit && budget < min_chunk {
+                return 0;
+            }
+
+            let factor = if self.config.growth_factor > 100 { self.config.growth_factor } else { 100 };
+            let grown = match self.capacity.checked_mul(factor) {
+                Maybe.Some(v) => v / 100,
+                Maybe.None    => self.capacity,
+            };
+            let raw_desired = if grown > min_chunk { grown } else { min_chunk };
+            let desired = match raw_desired.checked_add(mask) {
+                Maybe.Some(v) => v & (~mask),
+                Maybe.None    => min_chunk,
+            };
+            let chunk_cap = if has_limit && desired > budget {
+                budget & (~mask)
+            } else {
+                desired
+            };
+            if chunk_cap < min_chunk {
+                return 0;
+            }
+            if next_retired_cap.checked_add(chunk_cap).is_none() {
+                return 0;
+            }
+
+            let new_buf = __alloc_zeroed_raw(chunk_cap, 8);
+            if new_buf == 0 {
+                return 0;
+            }
+
+            self.retired_chunks.push(ArenaChunk {
+                buffer: self.buffer,
+                capacity: self.capacity,
+                used: self.used,
+            });
+            self.retired_capacity = next_retired_cap;
+            self.retired_used = next_retired_used;
+            self.buffer = new_buf;
+            self.capacity = chunk_cap;
+            self.used = size;
+            self.alloc_count = self.alloc_count + 1;
+            return new_buf;
         }
 
         let ptr = self.buffer + aligned_offset;
@@ -551,6 +595,18 @@ implement GenerationalArena {
     /// Any subsequent CBGR dereference of a pre-reset ThinRef will fail the
     /// generation check and raise UseAfterFreeError.
     public fn reset(&mut self) {
+        while self.retired_chunks.len() > 0 {
+            match self.retired_chunks.pop() {
+                Maybe.Some(chunk) => {
+                    if chunk.buffer != 0 {
+                        __dealloc_raw(chunk.buffer, chunk.capacity, 8);
+                    }
+                }
+                Maybe.None => break,
+            }
+        }
+        self.retired_capacity = 0;
+        self.retired_used = 0;
         self.advance_generation();
         self.used = 0;
         self.alloc_count = 0;
@@ -566,7 +622,7 @@ implement GenerationalArena {
         self.revision = 0;
     }
 
-    /// Allocate a relocatable region. An empty region needs no storage.
+    /// Allocate a pinned region handle. An empty region needs no storage.
     public(in core) fn allocate_region(&mut self, size: Int) -> Maybe<ArenaRegion> {
         if size < 0 || self.buffer == 0 { return Maybe.None; }
         let offset = if size == 0 {
@@ -580,7 +636,8 @@ implement GenerationalArena {
         };
         Maybe.Some(ArenaRegion {
             owner: self.owner.clone(), generation: self.generation,
-            revision: self.revision, offset: offset, length: size, allocation: self.alloc_count - 1,
+            revision: self.revision, chunk: self.retired_chunks.len(),
+            offset: offset, length: size, allocation: self.alloc_count - 1,
         })
     }
 
@@ -600,19 +657,32 @@ implement GenerationalArena {
         if count == 0 { 0 } else { self.cuts[count - 1].revision }
     }
 
-    /// Resolve against the current backing buffer. A rewind never revives a
+    /// Resolve against the pinned backing chunk. A rewind never revives a
     /// discarded allocation, even if later allocations reuse its entire range.
     public(in core) fn region_address(&self, region: &ArenaRegion) -> Maybe<Int> {
         if self.buffer == 0 || !self.owner.ptr_eq(&region.owner)
             || region.generation != self.generation || region.allocation >= self.alloc_count
-            || region.offset > self.used
-            || region.length > self.used - region.offset {
+            || region.chunk < 0 || region.offset < 0 || region.length < 0 {
             return Maybe.None;
         }
         if region.revision != self.revision && region.revision < self.revision_at(region.allocation) {
             return Maybe.None;
         }
-        Maybe.Some(self.buffer + region.offset)
+        let retired_len = self.retired_chunks.len();
+        if region.chunk == retired_len {
+            if region.offset > self.used || region.length > self.used - region.offset {
+                return Maybe.None;
+            }
+            return Maybe.Some(self.buffer + region.offset);
+        }
+        if region.chunk < retired_len {
+            let chunk = self.retired_chunks[region.chunk];
+            if chunk.buffer == 0 || region.offset > chunk.used || region.length > chunk.used - region.offset {
+                return Maybe.None;
+            }
+            return Maybe.Some(chunk.buffer + region.offset);
+        }
+        Maybe.None
     }
 
     /// Get the current generation counter.
@@ -624,14 +694,14 @@ implement GenerationalArena {
         self.generation
     }
 
-    /// Get the number of bytes currently in use.
+    /// Get the number of bytes currently in use across all chunks.
     public fn used(&self) -> Int {
-        self.used
+        self.retired_used + self.used
     }
 
-    /// Get the total capacity of the arena in bytes.
+    /// Get the total capacity of the arena in bytes across all chunks.
     public fn capacity(&self) -> Int {
-        self.capacity
+        self.retired_capacity + self.capacity
     }
 
     /// Get the number of individual allocations since last reset.
@@ -644,7 +714,7 @@ implement GenerationalArena {
         self.reset_count
     }
 
-    /// Get the number of bytes remaining before the arena is full.
+    /// Get the number of bytes remaining in the active chunk before growth.
     public fn remaining(&self) -> Int {
         self.capacity - self.used
     }
@@ -654,26 +724,55 @@ implement GenerationalArena {
         self.buffer == 0
     }
 
-    /// Check if a raw pointer falls within this arena's buffer range.
+    /// Check if a raw pointer falls within any live chunk of this arena.
     ///
 
     /// This does NOT validate generation — use CBGR ThinRef for that.
     /// This only checks address containment.
     public fn contains_ptr(&self, ptr: Int) -> Bool {
-        ptr >= self.buffer && ptr < self.buffer + self.capacity
+        if self.buffer != 0 && ptr >= self.buffer && ptr < self.buffer + self.capacity {
+            return true;
+        }
+        let mut i = 0;
+        let r_len = self.retired_chunks.len();
+        while i < r_len {
+            let chunk = self.retired_chunks[i];
+            if chunk.buffer != 0 && ptr >= chunk.buffer && ptr < chunk.buffer + chunk.capacity {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
     }
 
-    /// Destroy the arena and free the underlying memory buffer.
+    /// Destroy the arena and free the underlying memory buffers.
     ///
 
     /// After destroy(), the arena is unusable. All pointers into the
     /// arena become dangling (caught by CBGR generation check).
     public fn destroy(&mut self) {
+        let mut freed = false;
+        while self.retired_chunks.len() > 0 {
+            match self.retired_chunks.pop() {
+                Maybe.Some(chunk) => {
+                    if chunk.buffer != 0 {
+                        __dealloc_raw(chunk.buffer, chunk.capacity, 8);
+                        freed = true;
+                    }
+                }
+                Maybe.None => break,
+            }
+        }
+        self.retired_capacity = 0;
+        self.retired_used = 0;
         if self.buffer != 0 {
             __dealloc_raw(self.buffer, self.capacity, 8);
             self.buffer = 0;
             self.capacity = 0;
             self.used = 0;
+            freed = true;
+        }
+        if freed {
             self.advance_generation();
             self.alloc_count = 0;
         }
@@ -695,8 +794,12 @@ implement GenerationalArena {
 public type ArenaSnapshot is {
     owner: Shared<Byte>,
     revision: Int,
-    /// Saved used-bytes offset.
+    /// Saved total used-bytes across all chunks.
     used: Int,
+    /// Saved chunk index (number of retired chunks at snapshot time).
+    chunk: Int,
+    /// Saved bump-pointer offset within the active chunk at snapshot time.
+    chunk_used: Int,
     /// Saved allocation count.
     alloc_count: Int,
     /// Generation at snapshot time (for validation).
@@ -709,7 +812,9 @@ implement GenerationalArena {
         ArenaSnapshot {
             owner: self.owner.clone(),
             revision: self.revision,
-            used: self.used,
+            used: self.retired_used + self.used,
+            chunk: self.retired_chunks.len(),
+            chunk_used: self.used,
             alloc_count: self.alloc_count,
             generation: self.generation,
         }
@@ -717,8 +822,13 @@ implement GenerationalArena {
 
     /// True while the entire prefix recorded by this snapshot still exists.
     public(in core) fn contains_snapshot(&self, snap: &ArenaSnapshot) -> Bool {
+        let total_used = self.retired_used + self.used;
+        let retired_len = self.retired_chunks.len();
         self.buffer != 0 && self.owner.ptr_eq(&snap.owner) && snap.generation == self.generation
-            && snap.used <= self.used && snap.alloc_count <= self.alloc_count
+            && snap.chunk >= 0 && snap.chunk <= retired_len
+            && snap.chunk_used >= 0
+            && snap.used <= total_used && snap.alloc_count <= self.alloc_count
+            && (snap.chunk < retired_len || snap.chunk_used <= self.used)
             && (snap.revision == self.revision || snap.alloc_count == 0
                 || snap.revision >= self.revision_at(snap.alloc_count - 1))
     }
@@ -738,7 +848,43 @@ implement GenerationalArena {
             self.cut_count = index + 1;
             self.revision = next;
         }
-        self.used = snap.used;
+        if snap.chunk < self.retired_chunks.len() {
+            if self.buffer != 0 {
+                __dealloc_raw(self.buffer, self.capacity, 8);
+                self.buffer = 0;
+                self.capacity = 0;
+            }
+            while self.retired_chunks.len() > snap.chunk + 1 {
+                match self.retired_chunks.pop() {
+                    Maybe.Some(chunk) => {
+                        if chunk.buffer != 0 {
+                            __dealloc_raw(chunk.buffer, chunk.capacity, 8);
+                        }
+                    }
+                    Maybe.None => break,
+                }
+            }
+            match self.retired_chunks.pop() {
+                Maybe.Some(target) => {
+                    self.buffer = target.buffer;
+                    self.capacity = target.capacity;
+                }
+                Maybe.None => {}
+            }
+            let mut r_cap = 0;
+            let mut r_used = 0;
+            let mut i = 0;
+            let r_len = self.retired_chunks.len();
+            while i < r_len {
+                let c = self.retired_chunks[i];
+                r_cap = r_cap + c.capacity;
+                r_used = r_used + c.used;
+                i = i + 1;
+            }
+            self.retired_capacity = r_cap;
+            self.retired_used = r_used;
+        }
+        self.used = snap.chunk_used;
         self.alloc_count = snap.alloc_count;
         true
     }

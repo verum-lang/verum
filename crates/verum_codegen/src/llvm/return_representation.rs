@@ -3063,6 +3063,11 @@ pub(super) fn apply<'ctx>(
             refined.insert(id, analysis.analyze(id, fd, instructions, Some(cells)));
         }
     }
+    let parameter_uses: Map<u32, List<u8>> = analysis
+        .cache
+        .iter()
+        .map(|(&func_id, facts)| (func_id, facts.parameter_uses.clone()))
+        .collect();
     for id in ids {
         let body_sites = &sites[&id];
         let Some(facts) = refined.remove(&id).or_else(|| analysis.cache.remove(&id)) else {
@@ -3120,6 +3125,29 @@ pub(super) fn apply<'ctx>(
                     // A list slot is still a place after an opaque operation.
                     // Only the container has a recorded object view.
                     I::Len { arr, .. } | I::GetE { arr, .. } | I::SetE { arr, .. } => *arr,
+                    // Field and element projections observe the record/container
+                    // object even after an opaque call clears forward dataflow.
+                    I::CbgrExtended { sub_op, operands }
+                        if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField.to_byte() =>
+                    {
+                        let ([_, base], _) =
+                            verum_vbc::encoding::decode_record_field_projection(operands, &mut 0).ok()?;
+                        base
+                    }
+                    I::CbgrExtended { sub_op, operands }
+                        if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefListElement.to_byte() =>
+                    {
+                        let ([_, container, _], _) =
+                            verum_vbc::encoding::decode_element_projection(operands, &mut 0).ok()?;
+                        container
+                    }
+                    I::FfiExtended { sub_op, operands }
+                        if *sub_op == verum_vbc::instruction::SystemSubOpcode::StructFieldAddr as u8 =>
+                    {
+                        let ([_, base], _, _) =
+                            verum_vbc::encoding::decode_field_address(operands, &mut 0).ok()?;
+                        base
+                    }
                     I::MemExtended { sub_op, operands } if *sub_op == Mem::Replace as u8 => {
                         let [_, place, _] = super::instruction::exact_operand_registers(operands).ok()?;
                         place
@@ -3137,23 +3165,45 @@ pub(super) fn apply<'ctx>(
             if let Some(arguments) = facts.field_spills.get(&call.instruction).and_then(|bodies| bodies.get(target)) {
                 field_spills::plan(call, arguments, &mut spill_edits);
             }
-            let Some(arguments) = facts.call_inputs.get(&call.instruction).and_then(|bodies| bodies.get(target)) else {
+            let call_args = facts
+                .call_inputs
+                .get(&call.instruction)
+                .and_then(|bodies| bodies.get(target));
+            let incoming_cells = incoming.get(&id);
+            if call_args.is_none() && incoming_cells.is_none() {
                 continue;
-            };
+            }
+            let target_uses = parameter_uses.get(target);
             // This is the actual emitted argument list, after static receiver
             // omission and ABI adaptation, not a reconstructed VBC arg range.
             let instruction = unsafe { InstructionValue::new(call.call.as_value_ref()) };
-            for (&index, &indexed) in arguments {
-                let Some(argument) = call.arguments.get(index) else {
+            for (index, argument) in call.arguments.iter().enumerate() {
+                let Some(value) = instruction
+                    .get_operand(index as u32)
+                    .and_then(|operand| operand.value())
+                else {
                     continue;
                 };
-                let value = instruction
-                    .get_operand(index as u32)
-                    .and_then(|operand| operand.value());
-                if let Some(value) = value {
-                    if value.as_value_ref() == argument.value.as_value_ref() {
-                        plans.push((instruction, Some(index as u32), value, indexed));
+                if value.as_value_ref() != argument.value.as_value_ref() {
+                    continue;
+                }
+                let indexed = call_args.and_then(|args| args.get(&index).copied()).or_else(|| {
+                    let cells = incoming_cells?;
+                    if !matches!(argument.view, ArgumentView::Register(_)) {
+                        return None;
                     }
+                    if target_uses?.get(index).copied() != Some(1) {
+                        return None;
+                    }
+                    let parameter = foreign_records::original_parameter(
+                        instruction,
+                        value,
+                        &mut observation_budget,
+                    )?;
+                    cells.get(&parameter).copied()
+                });
+                if let Some(indexed) = indexed {
+                    plans.push((instruction, Some(index as u32), value, indexed));
                 }
             }
         }
