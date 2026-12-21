@@ -1064,6 +1064,12 @@ pub struct VbcCodegen {
     ffi_record_layouts: Map<TypeId, NativeRecordLayout>,
     /// Fixed C arrays have a structural element layout and extent.
     ffi_array_layouts: Map<Text, u16>,
+    /// Declared AST targets for aliases and transparent newtypes, keyed by nominal TypeId.
+    ffi_type_targets: Map<TypeId, (Text, verum_ast::ty::Type)>,
+    /// Declared native record ASTs across the compilation unit, keyed by nominal TypeId.
+    ffi_record_decls: Map<TypeId, (Text, verum_ast::decl::TypeDecl)>,
+    /// Declared integer C-enum representations (`@repr(UInt8)`, etc.), keyed by nominal TypeId.
+    ffi_enum_ctypes: Map<TypeId, CType>,
 
     /// Pending import aliases to resolve after all declarations are collected.
     /// Maps (qualified_path, alias_name) pairs for deferred resolution.
@@ -2573,6 +2579,9 @@ impl VbcCodegen {
             ffi_layouts: Vec::new(),
             ffi_record_layouts: Map::new(),
             ffi_array_layouts: Map::new(),
+            ffi_type_targets: Map::new(),
+            ffi_record_decls: Map::new(),
+            ffi_enum_ctypes: Map::new(),
             // Deferred imports for multi-file modules
             pending_imports: Vec::new(),
             mount_aliases_buffer: Vec::new(),
@@ -9245,6 +9254,81 @@ impl VbcCodegen {
                 }
             }
         }
+        // Record full AST targets (aliases, transparent newtypes, records, and
+        // integer-repr enums) across top-level and inline modules via an
+        // explicit worklist so FFI layout resolution expands fixed arrays,
+        // nested records, and cross-module aliases faithfully.
+        let saved_alias_scope = self.alias_scope.clone();
+        let mut worklist: verum_common::List<(Text, &[Item])> = verum_common::List::new();
+        worklist.push((Text::from(owner.as_str()), module.items.as_slice()));
+        while let Some((scope, items)) = worklist.pop() {
+            self.alias_scope = Some(verum_ast::decl::locally_visible_type_names(items));
+            for item in items {
+                if !self.should_compile_item(item) {
+                    continue;
+                }
+                match &item.kind {
+                    ItemKind::Type(type_decl) => {
+                        let qualified = crate::module::qualify_module_name(
+                            scope.as_str(),
+                            type_decl.name.name.as_str(),
+                        );
+                        let Some(tid) = self.type_name_to_id.get(&qualified).copied() else {
+                            continue;
+                        };
+                        match &type_decl.body {
+                            verum_ast::decl::TypeDeclBody::Record(_) => {
+                                self.ffi_record_decls
+                                    .insert(tid, (scope.clone(), type_decl.clone()));
+                            }
+                            verum_ast::decl::TypeDeclBody::Alias(target_ty) => {
+                                self.ffi_type_targets
+                                    .insert(tid, (scope.clone(), target_ty.clone()));
+                            }
+                            verum_ast::decl::TypeDeclBody::Newtype(inner_ty) => {
+                                self.ffi_type_targets
+                                    .insert(tid, (scope.clone(), inner_ty.clone()));
+                            }
+                            verum_ast::decl::TypeDeclBody::Tuple(elems) if elems.len() == 1 => {
+                                self.ffi_type_targets
+                                    .insert(tid, (scope.clone(), elems[0].clone()));
+                            }
+                            verum_ast::decl::TypeDeclBody::Variant(variants) => {
+                                if let Some(target) = self.declared_alias_target_name(type_decl) {
+                                    let target_ident =
+                                        verum_ast::Ident::new(target, type_decl.span);
+                                    let target_ty = verum_ast::ty::Type::new(
+                                        verum_ast::ty::TypeKind::Path(
+                                            verum_ast::ty::Path::from_ident(target_ident),
+                                        ),
+                                        type_decl.span,
+                                    );
+                                    self.ffi_type_targets.insert(tid, (scope.clone(), target_ty));
+                                } else if variants.iter().all(|v| v.data.is_none())
+                                    && let Some(ctype) =
+                                        Self::enum_repr_ctype(&type_decl.attributes)
+                                {
+                                    self.ffi_enum_ctypes.insert(tid, ctype);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ItemKind::Module(mod_decl) => {
+                        if let verum_common::Maybe::Some(ref inner_items) = mod_decl.items {
+                            let child = if scope.is_empty() {
+                                Text::from(mod_decl.name.name.as_str())
+                            } else {
+                                Text::from(format!("{scope}.{}", mod_decl.name.name))
+                            };
+                            worklist.push((child, inner_items.as_slice()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.alias_scope = saved_alias_scope;
     }
 
     /// Collects all declarations from an AST module without compiling.
@@ -13921,7 +14005,7 @@ impl VbcCodegen {
 
 
             // Also create FfiSymbol entry with error protocol from the AST
-            let signature = self.create_ffi_signature_from_boundary(ffi_func);
+            let signature = self.create_ffi_signature_from_boundary(ffi_func)?;
             let (error_protocol, error_sentinel) =
                 Self::map_ast_error_protocol(&ffi_func.error_protocol);
             let memory_effects = Self::map_ast_memory_effects(&ffi_func.memory_effects);
@@ -14109,30 +14193,39 @@ impl VbcCodegen {
     fn create_ffi_signature_from_boundary(
         &self,
         func: &verum_ast::ffi::FFIFunction,
-    ) -> FfiSignature {
-        let param_types: smallvec::SmallVec<[CType; 4]> = func
-            .signature
-            .params
-            .iter()
-            .map(|(_name, ty)| self.verum_type_to_ctype(&verum_common::Maybe::Some(ty.clone())))
-            .collect();
-        let return_type = self.verum_type_to_ctype(&verum_common::Maybe::Some(
-            func.signature.return_type.clone(),
-        ));
-        let mut sig = FfiSignature::new(return_type, param_types);
-        sig.is_variadic = func.signature.is_variadic;
-        // `FfiSignature::new` leaves `fixed_param_count` at 0, and the
-        // interpreter feeds exactly that field to `ffi_prep_cif_var` as
-        // `nfixed`. A variadic boundary declaration built here therefore
-        // said "ZERO fixed parameters", which on arm64 Apple puts EVERY
-        // argument — the leading pointer included — into the stack area
-        // the callee reads its varargs from. The extern-block path next
-        // door has always set this from `params.len()`; the boundary path
-        // never did. `...` is not pushed into `params` by the parser
-        // (`parse_function_params_with_variadic` sets the flag and
-        // breaks), so the length IS the fixed count.
-        sig.fixed_param_count = func.signature.params.len() as u8;
-        sig
+    ) -> CodegenResult<FfiSignature> {
+        let scope = self.lexical_type_scope();
+        let (expanded_ret, _) = self.expand_ffi_type(&func.signature.return_type, scope)?;
+        if matches!(expanded_ret.kind, verum_ast::ty::TypeKind::Array { .. }) {
+            return Err(CodegenError::unsupported_expr(
+                "native FFI signatures cannot pass or return fixed arrays by value; pass a pointer or reference instead",
+            ));
+        }
+        let mut param_types: smallvec::SmallVec<[CType; 4]> = smallvec::SmallVec::new();
+        let mut param_layout_indices: smallvec::SmallVec<[Option<u16>; 4]> =
+            smallvec::SmallVec::new();
+        for (_name, ty) in func.signature.params.iter() {
+            let (expanded_param, _) = self.expand_ffi_type(ty, scope)?;
+            if matches!(expanded_param.kind, verum_ast::ty::TypeKind::Array { .. }) {
+                return Err(CodegenError::unsupported_expr(
+                    "native FFI signatures cannot pass or return fixed arrays by value; pass a pointer or reference instead",
+                ));
+            }
+            let param_ty = verum_common::Maybe::Some(ty.clone());
+            param_types.push(self.verum_type_to_ctype(&param_ty));
+            param_layout_indices.push(self.get_struct_layout_index(&param_ty));
+        }
+        let ret_ty = verum_common::Maybe::Some(func.signature.return_type.clone());
+        let return_type = self.verum_type_to_ctype(&ret_ty);
+        let return_layout_idx = self.get_struct_layout_index(&ret_ty);
+        Ok(FfiSignature {
+            return_type,
+            param_types,
+            is_variadic: func.signature.is_variadic,
+            fixed_param_count: func.signature.params.len() as u8,
+            return_layout_idx,
+            param_layout_indices,
+        })
     }
 
     /// Registers functions from an extern block declaration.
@@ -14187,7 +14280,7 @@ impl VbcCodegen {
 
         for func in extern_block.functions.iter() {
             // Create FFI signature from function parameters and return type
-            let signature = self.create_ffi_signature(func);
+            let signature = self.create_ffi_signature(func)?;
             // FunctionDecl uses extern_abi (e.g., "C", "stdcall") — map to convention.
             // Defaults to C calling convention for extern blocks.
             let convention = self.extern_abi_to_convention(&func.extern_abi);
@@ -14574,7 +14667,12 @@ impl VbcCodegen {
         if in_progress.len() >= 8 {
             return Err(CodegenError::unsupported_expr("native aggregate nesting exceeds 8 levels"));
         }
-        in_progress.push(type_name.into());
+        let owner = self.ctx.current_source_module.as_deref().unwrap_or(&self.config.module_name);
+        let identity = crate::module::qualify_module_name(owner, type_name);
+        let record_id = self.type_name_to_id.get(&identity).copied().ok_or_else(||
+            CodegenError::unsupported_expr(format!("native record {identity} has no declared type")))?;
+        let active_key = Text::from(format!("type#{}", record_id.0));
+        in_progress.push(active_key);
 
         // Calculate C-compatible layout
         let mut layout_fields = verum_common::List::new();
@@ -14632,82 +14730,12 @@ impl VbcCodegen {
         let mut layout = FfiStructLayout::new(struct_name_id, current_offset, max_align);
         layout.fields = layout_fields.into();
 
-        let owner = self.ctx.current_source_module.as_deref().unwrap_or(&self.config.module_name);
-        let identity = crate::module::qualify_module_name(owner, type_name);
-        let id = self.type_name_to_id.get(&identity).copied().ok_or_else(||
-            CodegenError::unsupported_expr(format!("native record {identity} has no declared type")))?;
-        self.ffi_record_layouts.insert(id, NativeRecordLayout { index: layout_idx, declared_repr_c: false });
+        self.ffi_record_layouts.insert(record_id, NativeRecordLayout { index: layout_idx, declared_repr_c: false });
         self.ffi_layouts.push(layout);
         self.validate_ffi_layout_depth(layout_idx)?;
 
         in_progress.pop();
         Ok(layout_idx)
-    }
-
-    /// The `ffi_layouts` index of a field's nested record layout, or
-    /// `None` for every field that is not a struct by value.
-    ///
-    /// Uses the same declaration authority as field sizing, retained for
-    /// the marshaller instead of the layout arithmetic: it needs to reach
-    /// the nested layout's FIELDS to copy them, not just its size.
-    fn ffi_nested_layout_index(&self, c_type: CType, ty: &verum_ast::ty::Type) -> Option<u16> {
-        if c_type == CType::StructValue
-            && let Some(name) = Self::ffi_referenced_struct_name(ty)
-            && let Some(layout) = self.ffi_record_layout(&name)
-        {
-            return Some(layout.index);
-        }
-        None
-    }
-
-    /// If `ty` names a struct-shaped type at an FFI boundary — either a bare
-    /// record path (`MachTimebaseInfo`, by-value) or a reference / raw pointer
-    /// to one (`&mut MachTimebaseInfo`, by-pointer) — return that type's name.
-    ///
-    /// This mirrors exactly the two arms of [`Self::verum_type_to_ctype`] that
-    /// can produce `CType::StructValue` / `CType::StructPtr`
-    /// (`TypeKind::Path` and `TypeKind::Reference | TypeKind::Pointer` whose
-    /// inner is a `Path`). Keeping the shapes in lock-step guarantees the
-    /// pre-pass generates a layout for precisely the types that the C-type
-    /// mapper will later try to resolve as structs.
-    fn ffi_referenced_struct_name(ty: &verum_ast::ty::Type) -> Option<String> {
-        use verum_ast::ty::TypeKind;
-        match &ty.kind {
-            TypeKind::Path(path) => Some(path.to_string()),
-            // ALL THREE REFERENCE TIERS, not just the default one. CBGR
-            // spells a reference three ways — `&T`, `&checked T`,
-            // `&unsafe T` — and the AST gives each its own variant
-            // (`Reference`, `CheckedReference`, `UnsafeReference`).
-            // Matching only the first is why #32's fix reached
-            // `mach_timebase_info(info: &mut MachTimebaseInfo)` and did
-            // NOT reach `fstat(fd: Int32, buf: &unsafe DarwinStat)`.
-            //
-            // Measured 2026-09-10 (T1192): with the tier-2 spelling the
-            // parameter collapsed to `CType::Ptr`, the marshaller handed C
-            // the raw heap-object pointer, and `fstat(2)` wrote `struct
-            // stat` starting at the OBJECT HEADER. The proof is a number:
-            // the panic reported `type_id=16777230` and the file's own
-            // `st_dev` is 16777230 — the first field of `struct stat`
-            // landing exactly on the first field of `ObjectHeader`.
-            //
-            // Seven sites in `core/` use this spelling with a record, all
-            // in `core/sys/darwin/libsystem.vr`: DarwinStat x3 (fstat,
-            // stat, lstat), KEvent, KEvent64, DIR, Dirent. Only `Dirent`
-            // escaped, because it carries `@repr(C)` and so got a layout
-            // from the OTHER registration path — which is why T0916 looked
-            // like an attribute problem and was closed by adding one.
-            TypeKind::Reference { inner, .. }
-            | TypeKind::CheckedReference { inner, .. }
-            | TypeKind::UnsafeReference { inner, .. }
-            | TypeKind::Pointer { inner, .. } => {
-                if let TypeKind::Path(path) = &inner.kind {
-                    Some(path.to_string())
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
     }
 
     fn local_native_records<'a>(
@@ -14756,74 +14784,174 @@ impl VbcCodegen {
     fn pregenerate_ffi_struct_layouts(&mut self, module: &Module) -> CodegenResult<()> {
         use verum_ast::decl::FunctionParamKind;
 
-        // 1. Index this module's record type declarations by name (respecting
-        //    @cfg gating so we don't materialise a cross-platform record).
-        let records = self.local_native_records(&module.items);
-        let mut needed = verum_common::Set::new();
-        if records.is_empty() {
+        if self.ffi_record_decls.is_empty() {
             return Ok(());
         }
 
-        // Ordinary records also need a native layout if an extern signature uses them.
-        let mut note = |ty: &verum_ast::ty::Type| {
-            if let Some(name) = Self::ffi_referenced_struct_name(ty)
-                && records.get_borrowed(name.as_str()).is_some()
-            {
-                needed.insert(Text::from(name));
-            }
-        };
-        for item in module.items.iter() {
-            if !self.should_compile_item(item) {
-                continue;
-            }
-            match &item.kind {
-                // `@ffi("lib") extern { ... }` blocks.
-                ItemKind::FFIBoundary(boundary) => {
-                    for func in boundary.functions.iter() {
-                        for (_ident, ty) in func.signature.params.iter() {
-                            note(ty);
-                        }
-                        note(&func.signature.return_type);
-                    }
+        let root_scope = self.source_file_owner(module, &self.config.module_name);
+        let mut needed: Map<TypeId, Text> = Map::new();
+        let mut worklist: verum_common::List<(Text, &[Item])> = verum_common::List::new();
+        worklist.push((Text::from(root_scope.as_str()), module.items.as_slice()));
+
+        while let Some((scope, items)) = worklist.pop() {
+            for item in items.iter() {
+                if !self.should_compile_item(item) {
+                    continue;
                 }
-                // `extern "C" { ... }` blocks (kernel-intrinsic FFI).
-                ItemKind::ExternBlock(extern_block) => {
-                    for func in extern_block.functions.iter() {
-                        for param in func.params.iter() {
-                            if let FunctionParamKind::Regular { ty, .. } = &param.kind {
-                                note(ty);
+                match &item.kind {
+                    // `@ffi("lib") extern { ... }` blocks.
+                    ItemKind::FFIBoundary(boundary) => {
+                        for func in boundary.functions.iter() {
+                            for (_ident, ty) in func.signature.params.iter() {
+                                if let Some(tid) =
+                                    self.resolve_ffi_referenced_record_id(ty, scope.as_str())?
+                                {
+                                    let key = self
+                                        .ffi_record_decls
+                                        .get(&tid)
+                                        .map(|(s, r)| {
+                                            Text::from(crate::module::qualify_module_name(
+                                                s.as_str(),
+                                                r.name.as_str(),
+                                            ))
+                                        })
+                                        .unwrap_or_else(|| Text::from(format!("type#{}", tid.0)));
+                                    needed.entry(tid).or_insert(key);
+                                }
+                            }
+                            if let Some(tid) = self.resolve_ffi_referenced_record_id(
+                                &func.signature.return_type,
+                                scope.as_str(),
+                            )? {
+                                let key = self
+                                    .ffi_record_decls
+                                    .get(&tid)
+                                    .map(|(s, r)| {
+                                        Text::from(crate::module::qualify_module_name(
+                                            s.as_str(),
+                                            r.name.as_str(),
+                                        ))
+                                    })
+                                    .unwrap_or_else(|| Text::from(format!("type#{}", tid.0)));
+                                needed.entry(tid).or_insert(key);
                             }
                         }
-                        if let verum_common::Maybe::Some(ret_ty) = &func.return_type {
-                            note(ret_ty);
+                    }
+                    // `extern "C" { ... }` blocks (kernel-intrinsic FFI).
+                    ItemKind::ExternBlock(extern_block) => {
+                        for func in extern_block.functions.iter() {
+                            for param in func.params.iter() {
+                                if let FunctionParamKind::Regular { ty, .. } = &param.kind
+                                    && let Some(tid) =
+                                        self.resolve_ffi_referenced_record_id(ty, scope.as_str())?
+                                {
+                                    let key = self
+                                        .ffi_record_decls
+                                        .get(&tid)
+                                        .map(|(s, r)| {
+                                            Text::from(crate::module::qualify_module_name(
+                                                s.as_str(),
+                                                r.name.as_str(),
+                                            ))
+                                        })
+                                        .unwrap_or_else(|| Text::from(format!("type#{}", tid.0)));
+                                    needed.entry(tid).or_insert(key);
+                                }
+                            }
+                            if let verum_common::Maybe::Some(ret_ty) = &func.return_type
+                                && let Some(tid) =
+                                    self.resolve_ffi_referenced_record_id(ret_ty, scope.as_str())?
+                            {
+                                let key = self
+                                    .ffi_record_decls
+                                    .get(&tid)
+                                    .map(|(s, r)| {
+                                        Text::from(crate::module::qualify_module_name(
+                                            s.as_str(),
+                                            r.name.as_str(),
+                                        ))
+                                    })
+                                    .unwrap_or_else(|| Text::from(format!("type#{}", tid.0)));
+                                needed.entry(tid).or_insert(key);
+                            }
                         }
                     }
+                    // Single-function `@ffi("...") extern fn ...;` declarations.
+                    ItemKind::Function(func) if func.extern_abi.is_some() => {
+                        for param in func.params.iter() {
+                            if let FunctionParamKind::Regular { ty, .. } = &param.kind
+                                && let Some(tid) =
+                                    self.resolve_ffi_referenced_record_id(ty, scope.as_str())?
+                            {
+                                let key = self
+                                    .ffi_record_decls
+                                    .get(&tid)
+                                    .map(|(s, r)| {
+                                        Text::from(crate::module::qualify_module_name(
+                                            s.as_str(),
+                                            r.name.as_str(),
+                                        ))
+                                    })
+                                    .unwrap_or_else(|| Text::from(format!("type#{}", tid.0)));
+                                needed.entry(tid).or_insert(key);
+                            }
+                        }
+                        if let verum_common::Maybe::Some(ret_ty) = &func.return_type
+                            && let Some(tid) =
+                                self.resolve_ffi_referenced_record_id(ret_ty, scope.as_str())?
+                        {
+                            let key = self
+                                .ffi_record_decls
+                                .get(&tid)
+                                .map(|(s, r)| {
+                                    Text::from(crate::module::qualify_module_name(
+                                        s.as_str(),
+                                        r.name.as_str(),
+                                    ))
+                                })
+                                .unwrap_or_else(|| Text::from(format!("type#{}", tid.0)));
+                            needed.entry(tid).or_insert(key);
+                        }
+                    }
+                    // Nested inline `module inner { ... }` blocks.
+                    ItemKind::Module(mod_decl) => {
+                        if let verum_common::Maybe::Some(ref inner_items) = mod_decl.items {
+                            let child = if scope.is_empty() {
+                                Text::from(mod_decl.name.name.as_str())
+                            } else {
+                                Text::from(format!("{scope}.{}", mod_decl.name.name))
+                            };
+                            worklist.push((child, inner_items.as_slice()));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
-        // 3. Generate a layout for each referenced record not already present
-        //    (idempotent w.r.t. the Pass 2 @repr(C) generation site).
-        //
-        //    SORTED, and that is not tidiness. `needed` is a `HashSet`, whose
-        //    iteration order Rust randomises per process. A record with a
-        //    record-typed field is sized from its registered native layout, so hash order
-        //    decided whether the NESTED type's layout existed yet when the
-        //    OUTER type was laid out — nested first gave `CType::StructValue`,
-        //    outer first gave `CType::Ptr`, and the two answers are eight
-        //    bytes apart per field. One binary, one source file, two layouts,
-        //    chosen by the hasher's seed. Sorting removes the seed from the
-        //    output; the recursion inside `generate_ffi_struct_layout`
-        //    removes the ORDER from it, so neither alone is load-bearing and
-        //    both are cheap (T1359).
-        let mut ordered: verum_common::List<_> = needed.into_iter().collect();
-        ordered.sort();
-        for name in ordered {
-            if self.ffi_record_layout(name.as_str()).is_none()
-                && let Some(record) = records.get(&name)
+        // Deterministic layout order independent of HashMap iteration seed (T1359).
+        let mut ordered: verum_common::List<(Text, TypeId)> = needed
+            .into_iter()
+            .map(|(tid, key)| (key, tid))
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.0.cmp(&b.1.0)));
+
+        let empty_siblings = Map::new();
+        for (_key, tid) in ordered {
+            if !self.ffi_record_layouts.contains_key(&tid)
+                && let Some((decl_scope, record)) = self.ffi_record_decls.get(&tid).cloned()
             {
-                self.generate_ffi_struct_layout(record, &records, &mut verum_common::List::new())?;
+                let prev = std::mem::replace(
+                    &mut self.ctx.current_source_module,
+                    Some(decl_scope.to_string()),
+                );
+                let result = self.generate_ffi_struct_layout(
+                    &record,
+                    &empty_siblings,
+                    &mut verum_common::List::new(),
+                );
+                self.ctx.current_source_module = prev;
+                result?;
             }
         }
         Ok(())
@@ -14892,7 +15020,7 @@ impl VbcCodegen {
         };
 
         // Create FFI signature from function parameters and return type
-        let signature = self.create_ffi_signature(func);
+        let signature = self.create_ffi_signature(func)?;
         let convention = self.extern_abi_to_convention(&func.extern_abi);
 
         // Create FFI symbol entry
@@ -14924,9 +15052,19 @@ impl VbcCodegen {
     }
 
     /// Creates an FFI signature from a function declaration.
-    fn create_ffi_signature(&self, func: &FunctionDecl) -> FfiSignature {
+    fn create_ffi_signature(&self, func: &FunctionDecl) -> CodegenResult<FfiSignature> {
         use smallvec::SmallVec;
         use verum_ast::decl::FunctionParamKind;
+
+        let scope = self.lexical_type_scope();
+        if let verum_common::Maybe::Some(ret_ty) = &func.return_type {
+            let (expanded_ret, _) = self.expand_ffi_type(ret_ty, scope)?;
+            if matches!(expanded_ret.kind, verum_ast::ty::TypeKind::Array { .. }) {
+                return Err(CodegenError::unsupported_expr(
+                    "native FFI signatures cannot pass or return fixed arrays by value; pass a pointer or reference instead",
+                ));
+            }
+        }
 
         // Map return type
         let return_type = self.verum_type_to_ctype(&func.return_type);
@@ -14940,21 +15078,29 @@ impl VbcCodegen {
 
         for param in func.params.iter() {
             let param_ty = match &param.kind {
-                FunctionParamKind::Regular { ty, .. } => verum_common::Maybe::Some(ty.clone()),
+                FunctionParamKind::Regular { ty, .. } => {
+                    let (expanded_param, _) = self.expand_ffi_type(ty, scope)?;
+                    if matches!(expanded_param.kind, verum_ast::ty::TypeKind::Array { .. }) {
+                        return Err(CodegenError::unsupported_expr(
+                            "native FFI signatures cannot pass or return fixed arrays by value; pass a pointer or reference instead",
+                        ));
+                    }
+                    verum_common::Maybe::Some(ty.clone())
+                }
                 _ => verum_common::Maybe::None, // Self parameters
             };
             param_types.push(self.verum_type_to_ctype(&param_ty));
             param_layout_indices.push(self.get_struct_layout_index(&param_ty));
         }
 
-        FfiSignature {
+        Ok(FfiSignature {
             return_type,
             param_types,
             is_variadic: func.is_variadic,
             fixed_param_count: func.params.len() as u8,
             return_layout_idx,
             param_layout_indices,
-        }
+        })
     }
 
     /// Registers callback signature symbols for function pointer parameters.
@@ -15045,62 +15191,37 @@ impl VbcCodegen {
         match ty {
             verum_common::Maybe::None => CType::Void,
             verum_common::Maybe::Some(t) => {
-                match &t.kind {
+                let scope = self.lexical_type_scope();
+                let (expanded, expanded_scope) = self
+                    .expand_ffi_type(t, scope)
+                    .unwrap_or_else(|_| (t.clone(), Text::from(scope)));
+                match &expanded.kind {
                     TypeKind::Path(path) => {
                         let name = path.to_string();
 
-                        // Check if this is a @repr(C) struct type
-                        if self.ffi_record_layout(&name).is_some() {
+                        // Check if this is a native record type in its resolved scope.
+                        if let Some(tid) =
+                            self.nominal_type_id_in_scope(&name, expanded_scope.as_str())
+                        {
+                            if self.ffi_record_layouts.contains_key(&tid) {
+                                return CType::StructValue;
+                            }
+                            if let Some(&enum_ctype) = self.ffi_enum_ctypes.get(&tid) {
+                                return enum_ctype;
+                            }
+                        } else if self.ffi_record_layout(&name).is_some() {
                             return CType::StructValue;
                         }
 
                         // A typedef such as a pthread key has its underlying scalar ABI
                         // even when an extern declaration spells the local alias.
-                        match self.resolve_type_alias(&name).as_str() {
-                            // Signed integers — canonical Verum +
-                            // width-tagged + legacy uppercase-short +
-                            // Rust-style lowercase aliases. Drift
-                            // between this FFI C-type table and the
-                            // canonical `NUMERIC_ALIAS_MATRIX` in
-                            // verum_common would silently route an
-                            // un-mapped alias to `CType::Ptr`,
-                            // producing wrong FFI argument codegen
-                            // (e.g. a `USize` argument passed as a
-                            // pointer when the C ABI expects a 64-bit
-                            // unsigned register).
-                            "Int" | "Int64" | "I64" | "i64" => CType::I64,
-                            "Int32" | "I32" | "i32" => CType::I32,
-                            "Int16" | "I16" | "i16" => CType::I16,
-                            "Int8" | "I8" | "i8" => CType::I8,
-                            // Unsigned integers
-                            "UInt" | "UInt64" | "U64" | "u64" => CType::U64,
-                            "UInt32" | "U32" | "u32" => CType::U32,
-                            "UInt16" | "U16" | "u16" => CType::U16,
-                            "UInt8" | "U8" | "u8" | "Byte" => CType::U8,
-                            // Pointer-sized integers (canonical Verum
-                            // capitalisations + legacy uppercase-short
-                            // + Rust-style lowercase + the
-                            // `IntSize`/`UIntSize` prior canonical
-                            // spellings — all alias to the same
-                            // 64-bit width on every supported target).
-                            "ISize" | "IntSize" | "Isize" | "isize" => CType::Ssize,
-                            "USize" | "UIntSize" | "Usize" | "usize" => CType::Size,
-                            // Floating point
-                            "Float" | "Float64" | "F64" | "f64" => CType::F64,
-                            "Float32" | "F32" | "f32" => CType::F32,
-                            // Boolean
-                            "Bool" | "bool" => CType::Bool,
-                            // Character — Verum's Char is a 32-bit
-                            // Unicode codepoint, ABI-equivalent to a
-                            // `wchar_t` / `uint32_t` slot at the FFI
-                            // boundary (most C ABIs treat `char`
-                            // arguments as int-promoted; the wider
-                            // Char→u32 mapping preserves the bit
-                            // pattern without sign extension).
-                            "Char" | "char" => CType::U32,
-                            // Unit type
+                        let resolved = self.resolve_type_alias(&name);
+                        if let Some(scalar) = Self::scalar_name_to_ctype(&resolved) {
+                            return scalar;
+                        }
+                        match resolved.as_str() {
                             "()" | "Unit" => CType::Void,
-                            _ => CType::Ptr, // Unknown types become pointers
+                            _ => CType::Ptr, // Opaque foreign types become pointers
                         }
                     }
                     // Primitive type variants
@@ -15118,11 +15239,19 @@ impl VbcCodegen {
                     TypeKind::Reference { inner, .. }
                     | TypeKind::CheckedReference { inner, .. }
                     | TypeKind::UnsafeReference { inner, .. }
-                    | TypeKind::Pointer { inner, .. } => {
-                        // Check if the inner type is a @repr(C) struct - use StructPtr
-                        if let TypeKind::Path(path) = &inner.kind {
+                    | TypeKind::Pointer { inner, .. }
+                    | TypeKind::VolatilePointer { inner, .. } => {
+                        let (expanded_inner, inner_scope) = self
+                            .expand_ffi_type(inner, expanded_scope.as_str())
+                            .unwrap_or_else(|_| ((**inner).clone(), expanded_scope.clone()));
+                        // Check if the inner type is a native struct - use StructPtr
+                        if let TypeKind::Path(path) = &expanded_inner.kind {
                             let name = path.to_string();
-                            if self.ffi_record_layout(&name).is_some() {
+                            if self
+                                .nominal_type_id_in_scope(&name, inner_scope.as_str())
+                                .is_some_and(|tid| self.ffi_record_layouts.contains_key(&tid))
+                                || self.ffi_record_layout(&name).is_some()
+                            {
                                 return CType::StructPtr;
                             }
                         }
@@ -15136,8 +15265,8 @@ impl VbcCodegen {
         }
     }
 
-    /// Gets the layout index for a @repr(C) struct type.
-    /// Handles both direct struct types and references to struct types.
+    /// Gets the layout index for a native struct type.
+    /// Handles both direct struct types, references/pointers, and aliases to structs.
     fn get_struct_layout_index(
         &self,
         ty: &verum_common::Maybe<verum_ast::ty::Type>,
@@ -15147,25 +15276,34 @@ impl VbcCodegen {
         match ty {
             verum_common::Maybe::None => None,
             verum_common::Maybe::Some(t) => {
-                match &t.kind {
+                let scope = self.lexical_type_scope();
+                let (expanded, expanded_scope) = self
+                    .expand_ffi_type(t, scope)
+                    .unwrap_or_else(|_| (t.clone(), Text::from(scope)));
+                match &expanded.kind {
                     // Direct struct type
                     TypeKind::Path(path) => {
                         let name = path.to_string();
-                        self.ffi_record_layout(&name).map(|layout| layout.index)
+                        self.nominal_type_id_in_scope(&name, expanded_scope.as_str())
+                            .and_then(|tid| self.ffi_record_layouts.get(&tid))
+                            .or_else(|| self.ffi_record_layout(&name))
+                            .map(|layout| layout.index)
                     }
-                    // Reference to struct type - extract the inner type.
-                    // All three CBGR tiers, for the reason spelled out at
-                    // `ffi_referenced_struct_name`: `&unsafe <record>` is a
-                    // separate AST variant, and matching only the default
-                    // tier is what let `fstat`'s buffer reach C as a bare
-                    // pointer to the object HEADER.
+                    // Reference/pointer to struct type - extract and expand the inner type.
                     TypeKind::Reference { inner, .. }
                     | TypeKind::CheckedReference { inner, .. }
                     | TypeKind::UnsafeReference { inner, .. }
-                    | TypeKind::Pointer { inner, .. } => {
-                        if let TypeKind::Path(path) = &inner.kind {
+                    | TypeKind::Pointer { inner, .. }
+                    | TypeKind::VolatilePointer { inner, .. } => {
+                        let (expanded_inner, inner_scope) = self
+                            .expand_ffi_type(inner, expanded_scope.as_str())
+                            .unwrap_or_else(|_| ((**inner).clone(), expanded_scope.clone()));
+                        if let TypeKind::Path(path) = &expanded_inner.kind {
                             let name = path.to_string();
-                            self.ffi_record_layout(&name).map(|layout| layout.index)
+                            self.nominal_type_id_in_scope(&name, inner_scope.as_str())
+                                .and_then(|tid| self.ffi_record_layouts.get(&tid))
+                                .or_else(|| self.ffi_record_layout(&name))
+                                .map(|layout| layout.index)
                         } else {
                             None
                         }

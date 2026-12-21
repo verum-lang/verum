@@ -520,3 +520,226 @@ fn windows_file_information_uses_dword_fields_and_signed_handles() {
         }
     }
 }
+
+#[test]
+fn darwin_and_linux_termios_layouts_match_sdk_and_uapi_through_aliases_and_externs() {
+    use verum_vbc::module::CType;
+
+    let source = r#"
+        type DarwinCc is [Byte; 20];
+        type DarwinTermios is {
+            c_iflag: UInt64,
+            c_oflag: UInt64,
+            c_cflag: UInt64,
+            c_lflag: UInt64,
+            c_cc: DarwinCc,
+            c_ispeed: UInt64,
+            c_ospeed: UInt64,
+        };
+        type DarwinTermiosAlias is DarwinTermios;
+
+        @ffi("libSystem.B.dylib")
+        extern fn tcgetattr_darwin(fd: Int32, out: &mut DarwinTermiosAlias) -> Int32;
+
+        module linux_uapi {
+            type FlagWord is UInt32;
+            type LinuxCc is [Byte; 19];
+            type LinuxTermios is {
+                c_iflag: FlagWord,
+                c_oflag: FlagWord,
+                c_cflag: FlagWord,
+                c_lflag: FlagWord,
+                c_line: Byte,
+                c_cc: LinuxCc,
+            };
+            extern "C" {
+                fn tcgetattr_linux(fd: Int32, out: &mut LinuxTermios) -> Int32;
+                fn ioctl_buf_ref(fd: Int32, req: UInt64, buf: &mut [Byte; 36]) -> Int32;
+                fn ioctl_buf_ptr(fd: Int32, req: UInt64, buf: *mut LinuxCc) -> Int32;
+            }
+        }
+
+        fn make_darwin_termios() -> DarwinTermios {
+            DarwinTermios {
+                c_iflag: 0x1122334455667788 as UInt64,
+                c_oflag: 2 as UInt64,
+                c_cflag: 3 as UInt64,
+                c_lflag: 4 as UInt64,
+                c_cc: [
+                    1 as Byte, 2 as Byte, 3 as Byte, 4 as Byte, 5 as Byte,
+                    6 as Byte, 7 as Byte, 8 as Byte, 9 as Byte, 10 as Byte,
+                    11 as Byte, 12 as Byte, 13 as Byte, 14 as Byte, 15 as Byte,
+                    16 as Byte, 17 as Byte, 18 as Byte, 19 as Byte, 20 as Byte,
+                ],
+                c_ispeed: 38400 as UInt64,
+                c_ospeed: 115200 as UInt64,
+            }
+        }
+    "#;
+
+    let compiled = compile(source);
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&compiled).unwrap(),
+    )
+    .unwrap();
+
+    for module in [compiled, wire] {
+        // Darwin termios: 72 bytes, align 8, offsets [0, 8, 16, 24, 32, 56, 64]
+        let darwin_sym = module
+            .get_ffi_symbol(module.find_ffi_symbol("tcgetattr_darwin").unwrap())
+            .unwrap();
+        assert_eq!(
+            darwin_sym.signature.param_types.as_slice(),
+            &[CType::I32, CType::StructPtr]
+        );
+        let darwin_layout =
+            &module.ffi_layouts[usize::from(darwin_sym.signature.param_layout_indices[1].unwrap())];
+        assert_eq!((darwin_layout.size, darwin_layout.align), (72, 8));
+        let darwin_offsets: Vec<u32> = darwin_layout.fields.iter().map(|f| f.offset).collect();
+        assert_eq!(darwin_offsets, vec![0, 8, 16, 24, 32, 56, 64]);
+        assert_eq!(darwin_layout.fields[4].c_type, CType::StructValue);
+        assert_eq!(darwin_layout.fields[4].size, 20);
+        let darwin_cc = &module.ffi_layouts[usize::from(darwin_layout.fields[4].nested_layout.unwrap())];
+        assert_eq!(darwin_cc.verum_type, Some(TypeId::ARRAY));
+        assert_eq!(darwin_cc.fields.len(), 20);
+
+        // Linux TCGETS termios: 36 bytes, align 4, offsets [0, 4, 8, 12, 16, 17]
+        let linux_sym = module
+            .get_ffi_symbol(module.find_ffi_symbol("tcgetattr_linux").unwrap())
+            .unwrap();
+        assert_eq!(
+            linux_sym.signature.param_types.as_slice(),
+            &[CType::I32, CType::StructPtr]
+        );
+        let linux_layout =
+            &module.ffi_layouts[usize::from(linux_sym.signature.param_layout_indices[1].unwrap())];
+        assert_eq!((linux_layout.size, linux_layout.align), (36, 4));
+        let linux_offsets: Vec<u32> = linux_layout.fields.iter().map(|f| f.offset).collect();
+        assert_eq!(linux_offsets, vec![0, 4, 8, 12, 16, 17]);
+        assert_eq!(linux_layout.fields[5].c_type, CType::StructValue);
+        assert_eq!(linux_layout.fields[5].size, 19);
+        let linux_cc = &module.ffi_layouts[usize::from(linux_layout.fields[5].nested_layout.unwrap())];
+        assert_eq!(linux_cc.verum_type, Some(TypeId::ARRAY));
+        assert_eq!(linux_cc.fields.len(), 19);
+
+        // Pointer-to-array parameters remain valid CType::Ptr.
+        for sym_name in ["ioctl_buf_ref", "ioctl_buf_ptr"] {
+            let sym = module
+                .get_ffi_symbol(module.find_ffi_symbol(sym_name).unwrap())
+                .unwrap();
+            assert_eq!(
+                sym.signature.param_types.as_slice(),
+                &[CType::I32, CType::U64, CType::Ptr],
+                "{sym_name}"
+            );
+        }
+
+        // Round-trip marshalling on live VM DarwinTermios object (iterative worklist).
+        let darwin_layout = darwin_layout.clone();
+        let entry = module.find_function_by_name("make_darwin_termios").unwrap();
+        let arc = Arc::new(module);
+        let mut vm = Interpreter::new(arc.clone());
+        let obj = vm.execute_function(entry).unwrap();
+        let mut bytes = [0u8; 72];
+        // SAFETY: vm owns obj for the full roundtrip and bytes matches layout.size (72).
+        unsafe {
+            marshal_verum_struct_to_c(&darwin_layout, &arc.ffi_layouts, obj.as_ptr(), &mut bytes)
+        }
+        .unwrap();
+        assert_eq!(u64::from_ne_bytes(bytes[0..8].try_into().unwrap()), 0x1122334455667788);
+        assert_eq!(&bytes[32..52], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+        assert_eq!(u64::from_ne_bytes(bytes[56..64].try_into().unwrap()), 38400);
+        assert_eq!(u64::from_ne_bytes(bytes[64..72].try_into().unwrap()), 115200);
+
+        bytes[32] = 99;
+        bytes[51] = 200;
+        bytes[64..72].copy_from_slice(&230400_u64.to_ne_bytes());
+        // SAFETY: same live VM allocation and 72-byte native buffer.
+        unsafe {
+            marshal_c_to_verum_struct_at(
+                &darwin_layout,
+                &arc.ffi_layouts,
+                bytes.as_ptr(),
+                bytes.len(),
+                obj.as_ptr(),
+                0,
+                0,
+            );
+        }
+        let mut roundtrip = [0u8; 72];
+        // SAFETY: same live VM allocation and 72-byte native buffer.
+        unsafe {
+            marshal_verum_struct_to_c(
+                &darwin_layout,
+                &arc.ffi_layouts,
+                obj.as_ptr(),
+                &mut roundtrip,
+            )
+        }
+        .unwrap();
+        assert_eq!(roundtrip, bytes);
+    }
+}
+
+#[test]
+fn unsupported_ffi_record_fields_and_by_value_array_signatures_fail_closed() {
+    let cases = [
+        (
+            "tuple field",
+            "@repr(C) type Bad is { a: (Int32, Int32) };",
+        ),
+        (
+            "slice field",
+            "@repr(C) type Bad is { a: [Byte] };",
+        ),
+        (
+            "text field",
+            "@repr(C) type Bad is { a: Text };",
+        ),
+        (
+            "generic field",
+            "type Boxed<T> is { v: T }; @repr(C) type Bad is { a: Boxed<Int32> };",
+        ),
+        (
+            "unresolved field",
+            "@repr(C) type Bad is { a: NonExistentType };",
+        ),
+        (
+            "non-repr sum field",
+            "type Flag is On | Off; @repr(C) type Bad is { a: Flag };",
+        ),
+        (
+            "cyclic alias field",
+            "type LoopA is LoopB; type LoopB is LoopA; @repr(C) type Bad is { a: LoopA };",
+        ),
+        (
+            "recursive record through alias",
+            "type SelfRef is Node; @repr(C) type Node is { next: SelfRef };",
+        ),
+        (
+            "extern-discovered unannotated unsupported field",
+            "type Bad is { a: (Int32, Int32) }; extern \"C\" { fn f(b: &mut Bad) -> Int32; }",
+        ),
+        (
+            "by-value fixed array extern param",
+            "extern \"C\" { fn f(buf: [Byte; 20]) -> Int32; }",
+        ),
+        (
+            "by-value aliased fixed array extern param",
+            "type Cc is [Byte; 20]; extern \"C\" { fn f(buf: Cc) -> Int32; }",
+        ),
+        (
+            "by-value fixed array extern return",
+            "type Cc is [Byte; 20]; @ffi(\"libSystem.B.dylib\") extern fn f() -> Cc;",
+        ),
+    ];
+
+    for (label, source) in cases {
+        let ast = Parser::new(source).parse_module().expect(label);
+        let result = VbcCodegen::new().compile_module(&ast);
+        assert!(
+            result.is_err(),
+            "expected fail-closed compile error for `{label}`, but succeeded"
+        );
+    }
+}

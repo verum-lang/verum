@@ -126,3 +126,112 @@ fn only_a_proven_null_can_skip_an_unsupported_borrowed_record_layout() {
         }
     }
 }
+
+#[test]
+fn native_by_value_struct_return_and_variadic_or_indirect_aggregates_are_refused() {
+    use verum_vbc::{
+        bytecode::encode_instructions,
+        instruction::{Instruction, Reg, SystemSubOpcode},
+    };
+
+    // 1. Direct CallFfiC returning a struct by value must refuse AOT lowering.
+    let by_val_ret_src = r#"
+        @repr(C) type Pair is { a: Int32, b: Int64 };
+        extern "C" { fn make_pair() -> Pair; }
+        fn main() -> Int32 {
+            let _p = unsafe { make_pair() };
+            0 as Int32
+        }
+    "#;
+    let by_val_ret = VbcCodegen::new()
+        .compile_module(&Parser::new(by_val_ret_src).parse_module().unwrap())
+        .unwrap();
+    {
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("by-val-ret").with_debug_info(false),
+        );
+        let error = lower
+            .lower_module(&by_val_ret)
+            .expect_err("by-value aggregate return must refuse AOT");
+        assert!(
+            error
+                .to_string()
+                .contains("native FFI aggregate requires field adaptation"),
+            "{error}"
+        );
+    }
+
+    // 2. CallFfiVariadic and CallFfiIndirect with non-slot-compatible StructPtr
+    //    parameter must also refuse AOT lowering (source + wire).
+    let base_src = r#"
+        @repr(C) type Packed is { a: Int32 };
+        extern "C" { fn foreign_agg(p: &unsafe Packed, ...) -> Int32; }
+        fn main() -> Int32 { 0 as Int32 }
+    "#;
+    let template = VbcCodegen::new()
+        .compile_module(&Parser::new(base_src).parse_module().unwrap())
+        .unwrap();
+    let sym_idx = template.find_ffi_symbol("foreign_agg").unwrap().0.to_le_bytes();
+
+    for (label, sub_op, operands) in [
+        (
+            "variadic",
+            SystemSubOpcode::CallFfiVariadic,
+            vec![sym_idx[0], sym_idx[1], sym_idx[2], sym_idx[3], 1, 0, 1, 0],
+        ),
+        (
+            "indirect",
+            SystemSubOpcode::CallFfiIndirect,
+            vec![0, sym_idx[0], sym_idx[1], sym_idx[2], sym_idx[3], 1, 2, 1],
+        ),
+    ] {
+        let mut module = template.clone();
+        let main_id = module.find_function_by_name("main").unwrap();
+        let instrs = vec![
+            Instruction::LoadSmallI { dst: Reg(0), value: 0 },
+            Instruction::LoadSmallI { dst: Reg(1), value: 0 },
+            Instruction::FfiExtended {
+                sub_op: sub_op as u8,
+                operands,
+            },
+            Instruction::Ret { value: Reg(1) },
+        ];
+        {
+            let desc = module.get_function_mut(main_id).unwrap();
+            desc.register_count = 4;
+            desc.instructions = Some(instrs);
+        }
+        module.bytecode.clear();
+        for f in &mut module.functions {
+            f.bytecode_offset = module.bytecode.len() as u32;
+            if let Some(ref ops) = f.instructions {
+                f.bytecode_length = encode_instructions(ops, &mut module.bytecode) as u32;
+            } else {
+                f.bytecode_length = 0;
+            }
+        }
+        let wire = verum_vbc::deserialize::deserialize_module_validated(
+            &verum_vbc::serialize::serialize_module(&module).unwrap(),
+        )
+        .unwrap();
+
+        for image in [&module, &wire] {
+            let context = Context::create();
+            let mut lower = VbcToLlvmLowering::new(
+                &context,
+                LoweringConfig::debug(label).with_debug_info(false),
+            );
+            let error = lower
+                .lower_module(image)
+                .expect_err(&format!("{label} FFI aggregate must refuse AOT"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("native FFI aggregate requires field adaptation"),
+                "{label}: {error}"
+            );
+        }
+    }
+}

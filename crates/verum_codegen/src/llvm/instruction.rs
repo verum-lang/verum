@@ -34442,6 +34442,8 @@ fn lower_ffi_extended<'ctx>(
                 .get_ffi_symbol(FfiSymbolId(symbol_idx))
                 .or_internal_else(|| format!("FFI symbol {} not found", symbol_idx))?;
 
+            check_ffi_aggregate_support(vbc_module, ffi_symbol, true)?;
+
             // Get symbol name
             let symbol_name = vbc_module.strings.get(ffi_symbol.name).or_internal("FFI symbol name not in string table")?;
 
@@ -34939,6 +34941,8 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
                 .get_ffi_symbol(FfiSymbolId(symbol_idx))
                 .or_internal_else(|| format!("FFI symbol {} not found", symbol_idx))?;
 
+            check_ffi_aggregate_support(vbc_module, ffi_symbol, false)?;
+
             let symbol_name = vbc_module.strings.get(ffi_symbol.name).or_internal("FFI symbol name not in string table")?;
 
             // Build function type (only fixed params in signature, variadic marker)
@@ -35071,6 +35075,8 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
                         signature_idx
                     ))?;
 
+            check_ffi_aggregate_support(vbc_module, ffi_symbol, false)?;
+
             // Build function type from signature
             let llvm_ctx = ctx.llvm_context();
             let ret_type = ctype_to_llvm_type(llvm_ctx, ffi_symbol.signature.return_type);
@@ -35184,6 +35190,8 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             let ffi_symbol = vbc_module
                 .get_ffi_symbol(FfiSymbolId(symbol_idx))
                 .or_internal_else(|| format!("FFI symbol {} not found", symbol_idx))?;
+
+            check_ffi_aggregate_support(vbc_module, ffi_symbol, false)?;
 
             let symbol_name = vbc_module.strings.get(ffi_symbol.name).or_internal("FFI symbol name not in string table")?;
 
@@ -35750,6 +35758,53 @@ fn ctype_to_llvm_type<'ctx>(
         // This is a simplification; full struct lowering requires layout metadata
         CType::StructValue => Some(ctx.ptr_type(AddressSpace::default()).into()),
     }
+}
+
+/// Fail-closed check for native AOT FFI aggregate arguments and returns.
+///
+/// Direct `CallFfiC` handles per-parameter `StructPtr` adaptation (or rejects
+/// unsupported `StructPtr`/`StructValue` parameters inline); variadic and
+/// indirect calls have no field-adaptation path at all, and by-value aggregate
+/// returns are never lowered to LLVM's opaque `ptr` placeholder.
+fn check_ffi_aggregate_support(
+    vbc_module: &verum_vbc::VbcModule,
+    ffi_symbol: &verum_vbc::module::FfiSymbol,
+    allow_direct_struct_ptr_adaptation: bool,
+) -> Result<()> {
+    let sig = &ffi_symbol.signature;
+    if sig.return_type == CType::StructValue {
+        return Err(LlvmLoweringError::unsupported(
+            "native FFI aggregate requires field adaptation; by-value aggregate return is supported by the interpreter only",
+        ));
+    }
+    if !allow_direct_struct_ptr_adaptation {
+        for (i, &param_ty) in sig.param_types.iter().enumerate() {
+            let layout_idx = sig.param_layout_indices.get(i).copied().flatten();
+            if param_ty == CType::StructValue {
+                return Err(LlvmLoweringError::unsupported(
+                    "native FFI aggregate requires field adaptation; this layout is supported by the interpreter only",
+                ));
+            }
+            if param_ty == CType::StructPtr || layout_idx.is_some() {
+                let slot_compatible = layout_idx
+                    .and_then(|idx| vbc_module.ffi_layouts.get(idx as usize))
+                    .is_some_and(|layout| {
+                        !layout.fields.is_empty()
+                            && layout.fields.iter().enumerate().all(|(k, field)| {
+                                field.offset as usize == k * 8
+                                    && field.size == 8
+                                    && field.c_type != CType::StructValue
+                            })
+                    });
+                if !slot_compatible {
+                    return Err(LlvmLoweringError::unsupported(
+                        "native FFI aggregate requires field adaptation; this layout is supported by the interpreter only",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================

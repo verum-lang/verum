@@ -1486,76 +1486,88 @@ pub unsafe fn marshal_verum_struct_to_c_at(
     base_off: usize,
     depth: u32,
 ) {
-    // SAFETY: see the function contract.
+    // SAFETY: see the function contract. Traversal uses an explicit bounded
+    // worklist so deeply nested aggregates never amplify native stack depth.
     unsafe {
-        let Some(slots) = super::aggregate_storage::Slots::new(layout, obj_ptr) else {
-            trace_nested_skip("storage", 0, depth, "aggregate carrier does not match its layout");
-            return;
-        };
-        // The Verum-side slot index is the field's DECLARED POSITION (heap
-        // objects store fields contiguously at HEADER + pos*sizeof(Value), the
-        // same order `resolve_field_index` / GetF use). `field.name` is a
-        // GLOBAL interned field id (see the NOTE on `intern_field_name` in
-        // codegen) — NOT the per-type position — so it must never be used as
-        // the slot index. `layout.fields` is built in declared order, so the
-        // enumeration index is exactly the object slot; `field.offset` remains
-        // the (independent) packed C-struct byte offset. (#32)
-        for (slot, field) in layout.fields.iter().enumerate() {
-            let Some(off) = base_off.checked_add(field.offset as usize) else {
+        let mut pending: verum_common::List<(
+            &crate::module::FfiStructLayout,
+            *const u8,
+            usize,
+            u32,
+        )> = verum_common::List::new();
+        pending.push((layout, obj_ptr, base_off, depth));
+        while let Some((cur_layout, cur_obj, cur_base, cur_depth)) = pending.pop() {
+            let Some(slots) = super::aggregate_storage::Slots::new(cur_layout, cur_obj) else {
+                trace_nested_skip(
+                    "storage",
+                    0,
+                    cur_depth,
+                    "aggregate carrier does not match its layout",
+                );
                 continue;
             };
-            // Field offsets originate in the serialized ABI layout.
-            if off.saturating_add(field.size as usize) > buf_len {
-                continue;
-            }
-
-            // The RECEIVER's bound, which is a different question from the
-            // buffer's above: that one asks whether the C side has room,
-            // this one whether the Verum object has the slot at all.
-            let Some(field_value) = slots.read(slot, field.c_type) else {
-                trace_nested_skip("storage", slot, depth, "invalid native element width");
-                continue;
-            };
-
-            // A record-typed field is a heap object of its own: the slot
-            // holds a POINTER to it, not its bytes. C wants the bytes
-            // inline, so follow the pointer and lay the nested record out
-            // at this field's offset. Skipping it (the pre-T1359
-            // behaviour, `CType::StructValue => {}`) is why a
-            // `DarwinStat.st_mtime` reached `fstat` as sixteen zero bytes.
-            if field.c_type == crate::module::CType::StructValue {
-                if depth >= MAX_FFI_STRUCT_NESTING {
-                    trace_nested_skip("to_c", slot, depth, "nesting depth cap");
+            // The Verum-side slot index is the field's DECLARED POSITION (heap
+            // objects store fields contiguously at HEADER + pos*sizeof(Value), the
+            // same order `resolve_field_index` / GetF use). `field.name` is a
+            // GLOBAL interned field id (see the NOTE on `intern_field_name` in
+            // codegen) — NOT the per-type position — so it must never be used as
+            // the slot index. `layout.fields` is built in declared order, so the
+            // enumeration index is exactly the object slot; `field.offset` remains
+            // the (independent) packed C-struct byte offset. (#32)
+            for (slot, field) in cur_layout.fields.iter().enumerate() {
+                let Some(off) = cur_base.checked_add(field.offset as usize) else {
+                    continue;
+                };
+                // Field offsets originate in the serialized ABI layout.
+                if off.saturating_add(field.size as usize) > buf_len {
                     continue;
                 }
-                match field.nested_layout.and_then(|i| layouts.get(i as usize)) {
-                    None => trace_nested_skip("to_c", slot, depth, "no nested layout on the field"),
-                    Some(nested) if !field_value.is_ptr() || field_value.is_nil() => {
-                        let _ = nested;
-                        trace_nested_skip("to_c", slot, depth, "slot holds no object");
+
+                // The RECEIVER's bound, which is a different question from the
+                // buffer's above: that one asks whether the C side has room,
+                // this one whether the Verum object has the slot at all.
+                let Some(field_value) = slots.read(slot, field.c_type) else {
+                    trace_nested_skip("storage", slot, cur_depth, "invalid native element width");
+                    continue;
+                };
+
+                // A record-typed or inline-array field is a heap object of its
+                // own: the slot holds a POINTER to it, not its bytes. C wants
+                // the bytes inline, so enqueue the nested aggregate at this
+                // field's offset.
+                if field.c_type == crate::module::CType::StructValue {
+                    if cur_depth >= MAX_FFI_STRUCT_NESTING {
+                        trace_nested_skip("to_c", slot, cur_depth, "nesting depth cap");
+                        continue;
                     }
-                    Some(nested) => {
-                        let nested_obj = field_value.as_ptr::<u8>();
-                        if nested_obj.is_null() {
-                            trace_nested_skip("to_c", slot, depth, "slot holds a null pointer");
-                        } else {
-                            marshal_verum_struct_to_c_at(
-                                nested,
-                                layouts,
-                                nested_obj,
-                                buf,
-                                buf_len,
-                                off,
-                                depth + 1,
-                            );
+                    match field.nested_layout.and_then(|i| layouts.get(i as usize)) {
+                        None => {
+                            trace_nested_skip("to_c", slot, cur_depth, "no nested layout on the field")
+                        }
+                        Some(nested) if !field_value.is_ptr() || field_value.is_nil() => {
+                            let _ = nested;
+                            trace_nested_skip("to_c", slot, cur_depth, "slot holds no object");
+                        }
+                        Some(nested) => {
+                            let nested_obj = field_value.as_ptr::<u8>();
+                            if nested_obj.is_null() {
+                                trace_nested_skip(
+                                    "to_c",
+                                    slot,
+                                    cur_depth,
+                                    "slot holds a null pointer",
+                                );
+                            } else {
+                                pending.push((nested, nested_obj, off, cur_depth + 1));
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            let bytes = std::slice::from_raw_parts_mut(buf.add(off), field.size as usize);
-            super::write_native_scalar(field.c_type, field_value, bytes);
+                let bytes = std::slice::from_raw_parts_mut(buf.add(off), field.size as usize);
+                super::write_native_scalar(field.c_type, field_value, bytes);
+            }
         }
     }
 }
@@ -1607,73 +1619,85 @@ pub unsafe fn marshal_c_to_verum_struct_at(
     base_off: usize,
     depth: u32,
 ) {
-    // SAFETY: see the function contract.
+    // SAFETY: see the function contract. Traversal uses an explicit bounded
+    // worklist so deeply nested aggregates never amplify native stack depth.
     unsafe {
-        let Some(slots) = super::aggregate_storage::Slots::new(layout, obj_ptr) else {
-            trace_nested_skip("storage", 0, depth, "aggregate carrier does not match its layout");
-            return;
-        };
-        // See `marshal_verum_struct_to_c`: the Verum-side slot is the field's
-        // declared position (enumeration index), NOT the global interned
-        // `field.name` id. `field.offset` is the packed C-struct byte offset
-        // the kernel wrote through. (#32)
-        for (slot, field) in layout.fields.iter().enumerate() {
-            let Some(off) = base_off.checked_add(field.offset as usize) else {
+        let mut pending: verum_common::List<(
+            &crate::module::FfiStructLayout,
+            *mut u8,
+            usize,
+            u32,
+        )> = verum_common::List::new();
+        pending.push((layout, obj_ptr, base_off, depth));
+        while let Some((cur_layout, cur_obj, cur_base, cur_depth)) = pending.pop() {
+            let Some(slots) = super::aggregate_storage::Slots::new(cur_layout, cur_obj) else {
+                trace_nested_skip(
+                    "storage",
+                    0,
+                    cur_depth,
+                    "aggregate carrier does not match its layout",
+                );
                 continue;
             };
-            if off.saturating_add(field.size as usize) > buf_len {
-                continue;
-            }
-
-            // The receiver's bound. This leg WRITES, so an unbounded walk
-            // here is not a stray read but heap corruption.
-            let Some(field_value) = slots.read(slot, field.c_type) else {
-                trace_nested_skip("storage", slot, depth, "invalid native element width");
-                continue;
-            };
-
-            // The nested record already exists as a heap object — the
-            // caller built it before the call — so write THROUGH the slot's
-            // pointer rather than replacing the slot. Replacing it would
-            // hand the caller a different object than the one they passed,
-            // which is not what `&mut record` means on either side of the
-            // boundary.
-            if field.c_type == crate::module::CType::StructValue {
-                if depth >= MAX_FFI_STRUCT_NESTING {
-                    trace_nested_skip("from_c", slot, depth, "nesting depth cap");
+            // See `marshal_verum_struct_to_c`: the Verum-side slot is the field's
+            // declared position (enumeration index), NOT the global interned
+            // `field.name` id. `field.offset` is the packed C-struct byte offset
+            // the kernel wrote through. (#32)
+            for (slot, field) in cur_layout.fields.iter().enumerate() {
+                let Some(off) = cur_base.checked_add(field.offset as usize) else {
+                    continue;
+                };
+                if off.saturating_add(field.size as usize) > buf_len {
                     continue;
                 }
-                let existing = field_value;
-                match field.nested_layout.and_then(|i| layouts.get(i as usize)) {
-                    None => {
-                        trace_nested_skip("from_c", slot, depth, "no nested layout on the field")
+
+                // The receiver's bound. This leg WRITES, so an unbounded walk
+                // here is not a stray read but heap corruption.
+                let Some(field_value) = slots.read(slot, field.c_type) else {
+                    trace_nested_skip("storage", slot, cur_depth, "invalid native element width");
+                    continue;
+                };
+
+                // The nested record or inline array already exists as a heap
+                // object — the caller built it before the call — so write
+                // THROUGH the slot's pointer rather than replacing the slot.
+                if field.c_type == crate::module::CType::StructValue {
+                    if cur_depth >= MAX_FFI_STRUCT_NESTING {
+                        trace_nested_skip("from_c", slot, cur_depth, "nesting depth cap");
+                        continue;
                     }
-                    Some(nested) if !existing.is_ptr() || existing.is_nil() => {
-                        let _ = nested;
-                        trace_nested_skip("from_c", slot, depth, "slot holds no object");
-                    }
-                    Some(nested) => {
-                        let nested_obj = existing.as_ptr::<u8>();
-                        if nested_obj.is_null() {
-                            trace_nested_skip("from_c", slot, depth, "slot holds a null pointer");
-                        } else {
-                            marshal_c_to_verum_struct_at(
-                                nested,
-                                layouts,
-                                buf,
-                                buf_len,
-                                nested_obj,
-                                off,
-                                depth + 1,
-                            );
+                    let existing = field_value;
+                    match field.nested_layout.and_then(|i| layouts.get(i as usize)) {
+                        None => trace_nested_skip(
+                            "from_c",
+                            slot,
+                            cur_depth,
+                            "no nested layout on the field",
+                        ),
+                        Some(nested) if !existing.is_ptr() || existing.is_nil() => {
+                            let _ = nested;
+                            trace_nested_skip("from_c", slot, cur_depth, "slot holds no object");
+                        }
+                        Some(nested) => {
+                            let nested_obj = existing.as_ptr::<u8>();
+                            if nested_obj.is_null() {
+                                trace_nested_skip(
+                                    "from_c",
+                                    slot,
+                                    cur_depth,
+                                    "slot holds a null pointer",
+                                );
+                            } else {
+                                pending.push((nested, nested_obj, off, cur_depth + 1));
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            let bytes = std::slice::from_raw_parts(buf.add(off), field.size as usize);
-            slots.write(slot, field.c_type, bytes);
+                let bytes = std::slice::from_raw_parts(buf.add(off), field.size as usize);
+                slots.write(slot, field.c_type, bytes);
+            }
         }
     }
 }
