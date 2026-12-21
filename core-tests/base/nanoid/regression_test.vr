@@ -40,7 +40,11 @@ fn regression_pin_generate_with_alphabet_panic_stub() {
     // Smallest input that hits the early-return short-circuit at
     // nanoid.vr:138 — alpha_size = 0 forces the `return Text.from("")`
     // path, which is the lenient-stubbed branch.
-    let empty: &[Byte] = "".as_bytes();
+    // Valid scoped consumption of a temporary Text's byte slice, plus
+    // a named Text owner whose slice does not outlive its referent.
+    let _ = generate_with_alphabet("".as_bytes(), 21);
+    let empty_text: Text = "";
+    let empty: &[Byte] = empty_text.as_bytes();
     let _ = generate_with_alphabet(empty, 21);
 }
 

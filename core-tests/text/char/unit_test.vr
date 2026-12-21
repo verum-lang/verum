@@ -365,20 +365,23 @@ fn test_char_pattern_match_self() {
 
 @test
 fn test_any_of_match_present() {
-    let p = char_any_of(&['a', 'e', 'i', 'o', 'u']);
+    let vowels = ['a', 'e', 'i', 'o', 'u'];
+    let p = char_any_of(&vowels);
     assert(p.matches('e'));
 }
 
 @test
 fn test_any_of_match_absent() {
-    let p = char_any_of(&['a', 'e', 'i', 'o', 'u']);
+    let vowels = ['a', 'e', 'i', 'o', 'u'];
+    let p = char_any_of(&vowels);
     assert(!p.matches('z'));
 }
 
 @test
 fn test_any_of_alias() {
-    let p1 = char_any_of(&['x', 'y']);
-    let p2 = any_of(&['x', 'y']);
+    let chars = ['x', 'y'];
+    let p1 = char_any_of(&chars);
+    let p2 = any_of(&chars);
     assert(p1.matches('x'));
     assert(p2.matches('x'));
     assert(!p1.matches('a'));

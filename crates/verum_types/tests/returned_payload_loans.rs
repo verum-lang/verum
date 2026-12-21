@@ -1758,3 +1758,68 @@ fn an_exclusive_field_result_rejects_a_competing_reader() {
         assert!(errors.iter().any(|e|e.contains("cannot borrow")), "{caller}: {errors:?}");
     }
 }
+
+#[test]
+fn temporary_slice_and_pattern_borrows_allow_scoped_use_and_reject_escapes() {
+    let declarations = r#"
+        type TextBuf is { data: [Byte; 1] };
+        implement TextBuf {
+            fn empty() -> TextBuf { TextBuf { data: [0] } }
+            fn as_bytes(&self) -> &[Byte] { &self.data }
+        }
+        fn consume_bytes(bytes: &[Byte]) -> Int { 1 }
+
+        type AnyChar is { chars: &[Char] };
+        implement AnyChar {
+            fn matches(&self, c: Char) -> Bool { true }
+        }
+        fn char_any_of(chars: &[Char]) -> AnyChar { AnyChar { chars: chars } }
+    "#;
+
+    // Valid scoped consumption and named-owner borrows must type-check cleanly.
+    let valid = diagnostics(
+        declarations,
+        r#"
+            fn valid_cases() -> Bool {
+                let _n1 = consume_bytes(TextBuf.empty().as_bytes());
+                let owned = TextBuf.empty();
+                let borrowed: &[Byte] = owned.as_bytes();
+                let _n2 = consume_bytes(borrowed);
+
+                let m1 = char_any_of(&['a', 'e', 'i']).matches('a');
+                let vowels: [Char; 3] = ['a', 'e', 'i'];
+                let pat = char_any_of(&vowels);
+                m1 && pat.matches('e')
+            }
+        "#,
+    );
+    assert!(valid.is_empty(), "expected valid scoped/named borrows, got: {valid:?}");
+
+    // Genuine temporary escapes and local-owner escapes must be rejected with E312.
+    for (label, caller) in [
+        (
+            "binding slice borrowed from temporary receiver",
+            r#"fn bad() -> Int { let s: &[Byte] = TextBuf.empty().as_bytes(); consume_bytes(s) }"#,
+        ),
+        (
+            "returning slice borrowed from temporary receiver",
+            r#"fn bad() -> &[Byte] { TextBuf.empty().as_bytes() }"#,
+        ),
+        (
+            "binding pattern holding borrow of temporary array",
+            r#"fn bad() -> Bool { let pat = char_any_of(&['a', 'e', 'i']); pat.matches('a') }"#,
+        ),
+        (
+            "returning pattern holding borrow of local array",
+            r#"fn bad() -> AnyChar { let vowels: [Char; 3] = ['a', 'e', 'i']; char_any_of(&vowels) }"#,
+        ),
+    ] {
+        let errors = diagnostics(declarations, caller);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("does not live long enough")),
+            "{label}: expected temporary/local escape rejection, got: {errors:?}"
+        );
+    }
+}
