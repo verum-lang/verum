@@ -1153,21 +1153,34 @@ fn decode_ptr(encoded: UInt64, key: UInt64) -> UInt64 {
 /// selected key, so retrying the entropy source cannot invalidate existing links.
 public fn init_encoding_keys() {
     if unsafe { atomic_load_u64(&ENCODE_KEY as *const UInt64, ORDERING_ACQUIRE) } != 0 { return; }
-    let mut bytes: [Byte; 8] = [0_u8; 8];
-    if let Result.Ok(()) = random_bytes(&mut bytes[..]) {
-        let mut key: UInt64 = 0;
-        let mut index = 0;
-        while index < 8 {
-            key = (key << 8) | (bytes[index] as UInt64);
-            index = index + 1;
-        }
-        if key != 0 {
-            unsafe {
-                atomic_compare_exchange_u64(&mut ENCODE_KEY as *mut UInt64, 0, key,
-                    ORDERING_ACQ_REL, ORDERING_ACQUIRE);
+    let mut attempt = 0;
+    while attempt < 2 {
+        let mut bytes: [Byte; 8] = [0_u8; 8];
+        if let Result.Ok(()) = random_bytes(&mut bytes[..]) {
+            let mut key: UInt64 = 0;
+            let mut index = 0;
+            while index < 8 {
+                key = (key << 8) | (bytes[index] as UInt64);
+                index = index + 1;
             }
+            if key != 0 {
+                unsafe {
+                    atomic_compare_exchange_u64(&mut ENCODE_KEY as *mut UInt64, 0, key,
+                        ORDERING_ACQ_REL, ORDERING_ACQUIRE);
+                }
+                return;
+            }
+        } else {
+            return;
         }
+        attempt = attempt + 1;
     }
+}
+
+/// Report whether the process heap pointer-encoding key has been seeded from
+/// the OS entropy source without disclosing any key bits.
+public fn encoding_keys_are_seeded() -> Bool {
+    unsafe { atomic_load_u64(&ENCODE_KEY as *const UInt64, ORDERING_ACQUIRE) != 0 }
 }
 
 // =============================================================================

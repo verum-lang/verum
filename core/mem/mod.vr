@@ -198,6 +198,7 @@ public mount core.intrinsics.runtime.mem_raw.*;
 public mount .heap.{
     LocalHeap, HeapPageHeader, PageQueue, HeapStats, HeapError,
     get_heap, init_thread_heap, shutdown_thread_heap,
+    init_encoding_keys, encoding_keys_are_seeded,
     heap_alloc, heap_alloc_zeroed, heap_free, heap_free_validated,
     get_heap_stats,
     // PAGE_HEADER_SIZE now lives in `core.mem.size_class` (re-exported

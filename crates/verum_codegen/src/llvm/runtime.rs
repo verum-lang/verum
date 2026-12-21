@@ -8644,14 +8644,27 @@ impl<'ctx> RuntimeLowering<'ctx> {
         }
 
         // verum_sys_getentropy(buf: ptr, len: i64) -> i64
-        // Fill with zeros as a safe default (proper entropy would need arc4random/getrandom)
+        // Target-triple OS CSPRNG (T0807): returns 0 on success, negative errno on failure.
+        // - len == 0 -> 0 immediately
+        // - len < 0 || len > 256 -> -5 (-EIO)
+        // - buf == null -> -14 (-EFAULT)
+        // - Darwin: libSystem `getentropy(buf, len)` + `__error()` on failure
+        // - Linux: direct `SYS_getrandom` syscall loop retrying `-EINTR` (no libc)
+        // - Windows: `ProcessPrng(buf, len)`
+        // - Other targets: -38 (-ENOSYS)
         {
             let fn_type = i64_type.fn_type(&[ptr_type.into(), i64_type.into()], false);
             let func = super::error::get_or_declare_function(module, "verum_sys_getentropy", fn_type);
             if func.count_basic_blocks() == 0 {
                 let entry = self.context.append_basic_block(func, "entry");
+                let zero_bb = self.context.append_basic_block(func, "len_zero");
+                let range_bb = self.context.append_basic_block(func, "check_range");
+                let null_bb = self.context.append_basic_block(func, "check_null");
+                let bad_len_bb = self.context.append_basic_block(func, "bad_len");
+                let bad_buf_bb = self.context.append_basic_block(func, "bad_buf");
+                let draw_bb = self.context.append_basic_block(func, "draw_entropy");
                 let builder = self.context.create_builder();
-                builder.position_at_end(entry);
+
                 let buf = func
                     .get_nth_param(0)
                     .or_internal("missing param 0")?
@@ -8660,18 +8673,205 @@ impl<'ctx> RuntimeLowering<'ctx> {
                     .get_nth_param(1)
                     .or_internal("missing param 1")?
                     .into_int_value();
-                let memset_fn = self.get_or_declare_memset(module)?;
-                // Fill with 0 (safe default — proper entropy not critical for now)
-                builder
-                    .build_call(
-                        memset_fn,
-                        &[buf.into(), i32_type.const_zero().into(), len.into()],
-                        "",
-                    )
+
+                let zero = i64_type.const_zero();
+                let max_len = i64_type.const_int(256, false);
+
+                builder.position_at_end(entry);
+                let is_zero = builder
+                    .build_int_compare(verum_llvm::IntPredicate::EQ, len, zero, "is_zero")
                     .or_llvm_err()?;
                 builder
-                    .build_return(Some(&i64_type.const_zero()))
+                    .build_conditional_branch(is_zero, zero_bb, range_bb)
                     .or_llvm_err()?;
+
+                builder.position_at_end(zero_bb);
+                builder.build_return(Some(&zero)).or_llvm_err()?;
+
+                builder.position_at_end(range_bb);
+                let is_neg = builder
+                    .build_int_compare(verum_llvm::IntPredicate::SLT, len, zero, "is_neg")
+                    .or_llvm_err()?;
+                let too_big = builder
+                    .build_int_compare(verum_llvm::IntPredicate::SGT, len, max_len, "too_big")
+                    .or_llvm_err()?;
+                let invalid_len = builder
+                    .build_or(is_neg, too_big, "invalid_len")
+                    .or_llvm_err()?;
+                builder
+                    .build_conditional_branch(invalid_len, bad_len_bb, null_bb)
+                    .or_llvm_err()?;
+
+                builder.position_at_end(bad_len_bb);
+                let eio = i64_type.const_int((-5i64) as u64, true);
+                builder.build_return(Some(&eio)).or_llvm_err()?;
+
+                builder.position_at_end(null_bb);
+                let is_null = builder.build_is_null(buf, "buf_is_null").or_llvm_err()?;
+                builder
+                    .build_conditional_branch(is_null, bad_buf_bb, draw_bb)
+                    .or_llvm_err()?;
+
+                builder.position_at_end(bad_buf_bb);
+                let efault = i64_type.const_int((-14i64) as u64, true);
+                builder.build_return(Some(&efault)).or_llvm_err()?;
+
+                builder.position_at_end(draw_bb);
+                if target_is_darwin(module) {
+                    let ge_type = i32_type.fn_type(&[ptr_type.into(), i64_type.into()], false);
+                    let ge = super::error::get_or_declare_function(module, "getentropy", ge_type);
+                    let ret = builder
+                        .build_call(ge, &[buf.into(), len.into()], "ge_ret")
+                        .or_llvm_err()?
+                        .basic_value_or("getentropy returned void")?
+                        .into_int_value();
+                    let ok_bb = self.context.append_basic_block(func, "darwin_ok");
+                    let err_bb = self.context.append_basic_block(func, "darwin_err");
+                    let is_ok = builder
+                        .build_int_compare(
+                            verum_llvm::IntPredicate::EQ,
+                            ret,
+                            i32_type.const_zero(),
+                            "ge_ok",
+                        )
+                        .or_llvm_err()?;
+                    builder
+                        .build_conditional_branch(is_ok, ok_bb, err_bb)
+                        .or_llvm_err()?;
+
+                    builder.position_at_end(ok_bb);
+                    builder.build_return(Some(&zero)).or_llvm_err()?;
+
+                    builder.position_at_end(err_bb);
+                    let err_fn_ty = ptr_type.fn_type(&[], false);
+                    let err_fn =
+                        super::error::get_or_declare_function(module, "__error", err_fn_ty);
+                    let err_ptr = builder
+                        .build_call(err_fn, &[], "errno_ptr")
+                        .or_llvm_err()?
+                        .basic_value_or("__error returned void")?
+                        .into_pointer_value();
+                    let err_i32 = builder
+                        .build_load(i32_type, err_ptr, "errno_val")
+                        .or_llvm_err()?
+                        .into_int_value();
+                    let err_i64 = builder
+                        .build_int_s_extend(err_i32, i64_type, "errno_i64")
+                        .or_llvm_err()?;
+                    let err_pos = builder
+                        .build_int_compare(verum_llvm::IntPredicate::SGT, err_i64, zero, "err_pos")
+                        .or_llvm_err()?;
+                    let neg_err = builder
+                        .build_int_sub(zero, err_i64, "neg_errno")
+                        .or_llvm_err()?;
+                    let final_err = builder
+                        .build_select(err_pos, neg_err, eio, "final_err")
+                        .or_llvm_err()?;
+                    builder.build_return(Some(&final_err)).or_llvm_err()?;
+                } else if target_is_linux(module) {
+                    let sys_num: u64 = if target_is_aarch64(module) {
+                        verum_common::linux_syscalls::aarch64::SYS_GETRANDOM
+                    } else {
+                        verum_common::linux_syscalls::x86_64::SYS_GETRANDOM
+                    };
+                    let base_addr = builder
+                        .build_ptr_to_int(buf, i64_type, "base_addr")
+                        .or_llvm_err()?;
+                    let filled_slot = builder.build_alloca(i64_type, "filled").or_llvm_err()?;
+                    builder.build_store(filled_slot, zero).or_llvm_err()?;
+
+                    let loop_bb = self.context.append_basic_block(func, "gr_loop");
+                    let step_bb = self.context.append_basic_block(func, "gr_step");
+                    let nonpos_bb = self.context.append_basic_block(func, "gr_nonpos");
+                    let err_bb = self.context.append_basic_block(func, "gr_err");
+                    let done_bb = self.context.append_basic_block(func, "gr_done");
+                    builder.build_unconditional_branch(loop_bb).or_llvm_err()?;
+
+                    builder.position_at_end(loop_bb);
+                    let filled = builder
+                        .build_load(i64_type, filled_slot, "cur_filled")
+                        .or_llvm_err()?
+                        .into_int_value();
+                    let remaining = builder
+                        .build_int_sub(len, filled, "remaining")
+                        .or_llvm_err()?;
+                    let cur_addr = builder
+                        .build_int_add(base_addr, filled, "cur_addr")
+                        .or_llvm_err()?;
+                    let n = self.emit_linux_syscall(
+                        &builder,
+                        module,
+                        sys_num,
+                        &[cur_addr, remaining, zero],
+                    )?;
+                    let is_pos = builder
+                        .build_int_compare(verum_llvm::IntPredicate::SGT, n, zero, "gr_pos")
+                        .or_llvm_err()?;
+                    builder
+                        .build_conditional_branch(is_pos, step_bb, nonpos_bb)
+                        .or_llvm_err()?;
+
+                    builder.position_at_end(step_bb);
+                    let next_filled = builder
+                        .build_int_add(filled, n, "next_filled")
+                        .or_llvm_err()?;
+                    builder.build_store(filled_slot, next_filled).or_llvm_err()?;
+                    let finished = builder
+                        .build_int_compare(
+                            verum_llvm::IntPredicate::SGE,
+                            next_filled,
+                            len,
+                            "gr_finished",
+                        )
+                        .or_llvm_err()?;
+                    builder
+                        .build_conditional_branch(finished, done_bb, loop_bb)
+                        .or_llvm_err()?;
+
+                    builder.position_at_end(nonpos_bb);
+                    let eintr = i64_type.const_int((-4i64) as u64, true);
+                    let is_eintr = builder
+                        .build_int_compare(verum_llvm::IntPredicate::EQ, n, eintr, "gr_eintr")
+                        .or_llvm_err()?;
+                    builder
+                        .build_conditional_branch(is_eintr, loop_bb, err_bb)
+                        .or_llvm_err()?;
+
+                    builder.position_at_end(err_bb);
+                    let n_is_zero = builder
+                        .build_int_compare(verum_llvm::IntPredicate::EQ, n, zero, "gr_zero")
+                        .or_llvm_err()?;
+                    let err_ret = builder
+                        .build_select(n_is_zero, eio, n, "gr_err_ret")
+                        .or_llvm_err()?;
+                    builder.build_return(Some(&err_ret)).or_llvm_err()?;
+
+                    builder.position_at_end(done_bb);
+                    builder.build_return(Some(&zero)).or_llvm_err()?;
+                } else if target_is_windows(module) {
+                    let pp_type = i32_type.fn_type(&[ptr_type.into(), i64_type.into()], false);
+                    let pp = super::error::get_or_declare_function(module, "ProcessPrng", pp_type);
+                    let ret = builder
+                        .build_call(pp, &[buf.into(), len.into()], "pp_ret")
+                        .or_llvm_err()?
+                        .basic_value_or("ProcessPrng returned void")?
+                        .into_int_value();
+                    let is_ok = builder
+                        .build_int_compare(
+                            verum_llvm::IntPredicate::NE,
+                            ret,
+                            i32_type.const_zero(),
+                            "pp_ok",
+                        )
+                        .or_llvm_err()?;
+                    let final_ret = builder
+                        .build_select(is_ok, zero, eio, "pp_result")
+                        .or_llvm_err()?;
+                    builder.build_return(Some(&final_ret)).or_llvm_err()?;
+                } else {
+                    let enosys = i64_type.const_int((-38i64) as u64, true);
+                    builder.build_return(Some(&enosys)).or_llvm_err()?;
+                }
             }
         }
         Ok(())

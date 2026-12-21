@@ -3,7 +3,7 @@ use smallvec::{SmallVec, smallvec};
 use verum_common::{Maybe, Set};
 use verum_vbc::{
     encoding::{PackedArrayLayout, SliceProjectionLayout, decode_reg},
-    instruction::{CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg, RegRange},
+    instruction::{ArithSubOpcode, CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg, RegRange},
 };
 
 #[derive(Clone, Copy, Default)]
@@ -107,7 +107,26 @@ impl Operands {
             | I::New { dst, .. }
             | I::MakeVariant { dst, .. }
             | I::MakeVariantTyped { dst, .. }
+            | I::StaticSlotRef { dst, .. }
+            | I::ProgramStaticGet { dst, .. }
             | I::Len { dst, .. } => Overwrite(*dst),
+            I::ProgramStaticSet { value, .. } => {
+                escapes.push(*value);
+                None
+            }
+            I::AtomicLoad { dst, ptr, .. } => {
+                escapes.push(*ptr);
+                Overwrite(*dst)
+            }
+            I::AtomicStore { ptr, val, .. } => {
+                escapes = smallvec![*ptr, *val];
+                None
+            }
+            I::AtomicCas { dst, ptr, expected, desired, .. } => {
+                escapes = smallvec![*ptr, *expected, *desired];
+                Overwrite(*dst)
+            }
+            I::AtomicFence { .. } => None,
             I::Mov { dst, src } => Move(*dst, *src),
             I::Pack { dst, src_start, count } => {
                 // Tuple formation publishes the inputs before replacing dst,
@@ -227,6 +246,20 @@ impl Operands {
                 let (dst, _) = verum_vbc::encoding::decode_x25519_operands(operands, &mut 0).ok()?;
                 Allocate(dst)
             }
+            I::MemExtended { sub_op, operands }
+                if matches!(
+                    MemSubOpcode::from_byte(*sub_op),
+                    Some(MemSubOpcode::StaticMutAddr | MemSubOpcode::StaticMutAddrSized)
+                ) =>
+            {
+                let mut cursor = 0;
+                let dst = decode_reg(operands, &mut cursor).ok()?;
+                let trailing = if *sub_op == MemSubOpcode::StaticMutAddrSized.to_byte() { 4 } else { 2 };
+                if cursor + trailing != operands.len() {
+                    return Option::None;
+                }
+                Overwrite(dst)
+            }
             I::MemExtended { sub_op, operands } if *sub_op == MemSubOpcode::NewByteList.to_byte() => {
                 let mut cursor = 0;
                 let dst = decode_reg(operands, &mut cursor).ok()?;
@@ -261,6 +294,21 @@ impl Operands {
                     }
                     _ => return Option::None,
                 }
+            }
+            I::ArithExtended { sub_op, operands }
+                if matches!(
+                    ArithSubOpcode::from_byte(*sub_op),
+                    Some(ArithSubOpcode::SextI | ArithSubOpcode::ZextI)
+                ) =>
+            {
+                let mut cursor = 0;
+                let dst = decode_reg(operands, &mut cursor).ok()?;
+                let src = decode_reg(operands, &mut cursor).ok()?;
+                if cursor + 2 != operands.len() {
+                    return Option::None;
+                }
+                escapes.push(src);
+                Overwrite(dst)
             }
             I::CbgrExtended { sub_op, operands } => {
                 let mut cursor = 0;

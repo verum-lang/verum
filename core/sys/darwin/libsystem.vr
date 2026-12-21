@@ -1533,18 +1533,8 @@ pub(in core.sys.darwin) fn random_u64() -> UInt64 {
 }
 
 /// Get entropy (cryptographic random bytes)
-@intrinsic("sys_getentropy")
 public fn safe_getentropy(buf: &unsafe Byte, len: Int) -> Result<(), OSError> {
-    if len > 256 {
-        return Result.Err(OSError.new(5, "getentropy: max 256 bytes"));
-    }
-    let result = unsafe { getentropy(buf, len) };
-    if result < 0 {
-        let err = errno();
-        Result.Err(OSError.new(err, errno_to_message(err)))
-    } else {
-        Result.Ok(())
-    }
+    @intrinsic("sys_getentropy", buf, len)
 }
 
 /// Create kqueue (safe wrapper)

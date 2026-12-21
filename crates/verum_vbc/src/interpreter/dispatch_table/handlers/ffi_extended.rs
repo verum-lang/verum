@@ -2737,9 +2737,14 @@ pub(in super::super) fn make_oserror_variant_with_msg(
     let code_val = Value::from_i64(code as i64);
 
     // Allocate the OSError record: { code: Int, message: Text }
+    // Resolve the module's declared `core.sys.common.OSError` TypeId so
+    // `DropTyped` nominal-owner validation succeeds when the error drops.
+    let os_error_tid = super::heap_helpers::lookup_type_id_by_name(state, "core.sys.common.OSError")
+        .or_else(|| super::heap_helpers::lookup_type_id_by_name(state, "OSError"))
+        .unwrap_or(TypeId(TypeId::FIRST_USER + 100));
     let os_error_size = 2 * std::mem::size_of::<Value>(); // 2 fields
     let os_error_obj = state.heap.alloc_with_init(
-        TypeId(TypeId::FIRST_USER + 100), // OS error type
+        os_error_tid,
         os_error_size,
         |data| {
             let ptr = data.as_mut_ptr();
@@ -2779,20 +2784,18 @@ pub(in super::super) fn make_result_ok_ptr(
     )
 }
 
-/// Construct a Result::Ok(()) variant.
+/// Construct a `Result::Ok(())` variant.
 ///
-/// Anchored to `TypeId::RESULT` so the heap header carries the
-/// canonical typed id — mirrors `make_result_variant`'s typed
-/// allocation, so Display renders "Ok" via Result's descriptor
-/// directly instead of falling through the synthetic-id global
-/// tag-scan in `format_variant_for_print_depth`.
+/// Anchored to `TypeId::RESULT` with 1 payload slot (`Value::unit()`) so the
+/// allocated extent matches `Result<T, E>`'s declared `Ok(T)` layout for both
+/// `DropTyped` extent verification and `Display` rendering.
 pub(in super::super) fn make_result_ok_unit(
     state: &mut InterpreterState,
 ) -> InterpreterResult<Value> {
-    super::method_dispatch::alloc_unit_variant(
+    super::method_dispatch::make_result_variant(
         state,
-        crate::types::TypeId::RESULT,
         verum_common::well_known_types::result_success_tag(),
+        Value::unit(),
     )
 }
 

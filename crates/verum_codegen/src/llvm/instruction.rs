@@ -32947,28 +32947,158 @@ fn lower_sys_extended<'ctx>(
         }
 
         Some(SysSubOpcode::GetEntropy) => {
-            // getentropy(buf, length) -> 0 on success
-            if operands.len() < 3 {
-                return Err(LlvmLoweringError::internal(
-                    "SysGetentropy: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let buf = ctx.get_register(op_reg(operands, 1))?;
-            let length = ctx.get_register(op_reg(operands, 2))?;
-            let module = ctx.get_module();
+            // getentropy(buf, length) -> Result<(), OSError> (T0807)
+            let mut cursor = 0;
+            let dst_reg = read_reg_varlen(operands, &mut cursor)?;
+            let buf_reg = read_reg_varlen(operands, &mut cursor)?;
+            let len_reg = read_reg_varlen(operands, &mut cursor)?;
+            let buf_val = ctx.get_register(buf_reg)?;
+            let len_val = ctx.get_register(len_reg)?;
             let ptr_ty = ctx.types().ptr_type();
             let i64_ty = ctx.types().i64_type();
+            let buf_ptr = match buf_val {
+                BasicValueEnum::PointerValue(p) => p,
+                BasicValueEnum::IntValue(i) => ctx
+                    .builder()
+                    .build_int_to_ptr(i, ptr_ty, "getentropy_buf")
+                    .or_llvm_err()?,
+                _ => ptr_ty.const_null(),
+            };
+            let len_i64 = as_i64(ctx, len_val, "getentropy_len")?;
+            let module = ctx.get_module();
             let fn_type = i64_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false);
-            let getentropy_fn = module
-                .get_function("verum_sys_getentropy")
-                .unwrap_or_else(|| module.add_function("verum_sys_getentropy", fn_type, None));
-            let result = ctx
+            let getentropy_fn = super::error::get_or_declare_function(
+                &module,
+                "verum_sys_getentropy",
+                fn_type,
+            );
+            let rc = ctx
                 .builder()
-                .build_call(getentropy_fn, &[buf.into(), length.into()], "getentropy")
+                .build_call(
+                    getentropy_fn,
+                    &[buf_ptr.into(), len_i64.into()],
+                    "getentropy_rc",
+                )
                 .or_llvm_err()?
-            .basic_value_or("SysGetentropy: expected return value")?;
-            ctx.set_register(dst_reg, result);
+                .basic_value_or("SysGetentropy: expected return value")?
+                .into_int_value();
+
+            let zero = i64_ty.const_zero();
+            let is_ok = ctx
+                .builder()
+                .build_int_compare(IntPredicate::EQ, rc, zero, "getentropy_ok")
+                .or_llvm_err()?;
+
+            let current_fn = ctx.function();
+            let ok_bb = ctx
+                .llvm_context()
+                .append_basic_block(current_fn, "getentropy_ok_bb");
+            let err_bb = ctx
+                .llvm_context()
+                .append_basic_block(current_fn, "getentropy_err_bb");
+            let merge_bb = ctx
+                .llvm_context()
+                .append_basic_block(current_fn, "getentropy_merge_bb");
+
+            ctx.builder()
+                .build_conditional_branch(is_ok, ok_bb, err_bb)
+                .or_llvm_err()?;
+
+            let runtime = RuntimeLowering::new(ctx.llvm_context());
+            let ok_tag = verum_common::well_known_types::result_success_tag();
+            let err_tag = verum_common::well_known_types::result_error_tag();
+
+            // Ok(())
+            ctx.builder().position_at_end(ok_bb);
+            let ok_var = runtime.lower_make_typed_variant(
+                ctx.builder(),
+                &module,
+                TypeId::RESULT,
+                ok_tag,
+                1,
+            )?;
+            runtime.lower_set_variant_data(ctx.builder(), ok_var, 0, zero)?;
+            let ok_int = ctx
+                .builder()
+                .build_ptr_to_int(ok_var, i64_ty, "getentropy_ok_i64")
+                .or_llvm_err()?;
+            let ok_pred = ctx.builder().get_insert_block().unwrap_or(ok_bb);
+            ctx.builder()
+                .build_unconditional_branch(merge_bb)
+                .or_llvm_err()?;
+
+            // Err(OSError { code: -rc, message: "getentropy failed" })
+            ctx.builder().position_at_end(err_bb);
+            let code_i64 = ctx
+                .builder()
+                .build_int_sub(zero, rc, "getentropy_errno")
+                .or_llvm_err()?;
+            let msg_cstr = ctx
+                .builder()
+                .build_global_string_ptr("getentropy failed", "getentropy_err_msg")
+                .or_llvm_err()?
+                .as_pointer_value();
+            let text_from_cstr_ty = i64_ty.fn_type(&[ptr_ty.into()], false);
+            let text_from_cstr_fn = super::error::get_or_declare_function(
+                &module,
+                "verum_text_from_cstr",
+                text_from_cstr_ty,
+            );
+            let msg_text = ctx
+                .builder()
+                .build_call(text_from_cstr_fn, &[msg_cstr.into()], "getentropy_msg_text")
+                .or_llvm_err()?
+                .basic_value_or("verum_text_from_cstr returned void")?
+                .into_int_value();
+            let os_error_tid = ctx
+                .vbc_module()
+                .and_then(|m| {
+                    m.types.iter().find_map(|td| {
+                        let name = m.get_string(td.name)?;
+                        if name == "OSError" || name.ends_with(".OSError") {
+                            Some(td.id.0)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or(TypeId::FIRST_USER + 100);
+            let os_error_ptr = runtime.lower_pack_typed(
+                ctx.builder(),
+                &module,
+                &[code_i64, msg_text],
+                os_error_tid,
+            )?;
+            let os_error_i64 = ctx
+                .builder()
+                .build_ptr_to_int(os_error_ptr, i64_ty, "getentropy_oserror_i64")
+                .or_llvm_err()?;
+            let err_var = runtime.lower_make_typed_variant(
+                ctx.builder(),
+                &module,
+                TypeId::RESULT,
+                err_tag,
+                1,
+            )?;
+            runtime.lower_set_variant_data(ctx.builder(), err_var, 0, os_error_i64)?;
+            let err_int = ctx
+                .builder()
+                .build_ptr_to_int(err_var, i64_ty, "getentropy_err_i64")
+                .or_llvm_err()?;
+            let err_pred = ctx.builder().get_insert_block().unwrap_or(err_bb);
+            ctx.builder()
+                .build_unconditional_branch(merge_bb)
+                .or_llvm_err()?;
+
+            ctx.builder().position_at_end(merge_bb);
+            let phi = ctx
+                .builder()
+                .build_phi(i64_ty, "getentropy_result")
+                .or_llvm_err()?;
+            phi.add_incoming(&[(&ok_int, ok_pred), (&err_int, err_pred)]);
+            ctx.set_register(dst_reg, phi.as_basic_value());
+            ctx.mark_variant_register(dst_reg);
+            ctx.set_obj_alloc_size(dst_reg, RuntimeLowering::OBJECT_HEADER_SIZE + 16);
             Ok(())
         }
 

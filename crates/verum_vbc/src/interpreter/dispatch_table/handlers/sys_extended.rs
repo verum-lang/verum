@@ -349,9 +349,15 @@ fn sys_extended_body(
             };
             let len = state.get_reg(len_reg).as_i64();
 
-            if len > 256 {
-                // getentropy has a 256-byte limit
+            if len < 0 || len > 256 {
+                // getentropy has a [0, 256]-byte limit
                 let err_obj = make_oserror_variant_with_msg(state, 5, "getentropy: max 256 bytes")?;
+                state.set_reg(dst, err_obj);
+            } else if len == 0 {
+                let ok_obj = make_result_ok_unit(state)?;
+                state.set_reg(dst, ok_obj);
+            } else if buf == 0 {
+                let err_obj = make_oserror_variant_with_msg(state, 14, "getentropy: null buffer")?;
                 state.set_reg(dst, err_obj);
             } else {
                 // ONE entropy implementation (crate::entropy). This
