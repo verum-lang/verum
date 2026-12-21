@@ -5155,8 +5155,19 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.require_field_copies(
             llvm_fn, field_reads, field_body.is_some(), vbc_func.descriptor.id,
         );
-        self.native_calls.require_byte_views(llvm_fn, std::mem::take(&mut ctx.array_storage.byte_reads),
-            &ctx.array_storage.read_storage);
+        let mut byte_reads = std::mem::take(&mut ctx.array_storage.byte_reads);
+        let slice_reads = std::mem::take(&mut ctx.array_storage.slice_reads);
+        for reg in std::mem::take(&mut ctx.array_storage.used_slice_reads) {
+            if let Some(&count) = slice_reads.get(&reg) {
+                byte_reads.entry(reg).or_insert(count);
+                ctx.array_storage
+                    .read_storage
+                    .entry(reg)
+                    .or_insert(super::array_storage::ReadStorage::Cell(1));
+            }
+        }
+        self.native_calls.require_byte_views(llvm_fn, byte_reads, &ctx.array_storage.read_storage);
+        self.native_calls.register_slice_readers(llvm_fn, slice_reads);
         self.native_calls.require_reader_calls(
             llvm_fn,
             std::mem::take(&mut ctx.array_storage.verified_reader_calls),

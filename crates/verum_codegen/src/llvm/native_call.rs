@@ -237,7 +237,12 @@ pub(crate) struct NativeCallAuthority<'ctx> {
     field_sources: Map<u32, (FunctionValue<'ctx>, verum_vbc::FunctionId)>,
     field_copies: List<(Text, u32, List<super::vbc_lowering::instruction_flow::parameter_fields::Requirement>)>,
     byte_reads: List<(Text, u32, Map<verum_vbc::Reg, (u64, super::array_storage::ReadStorage)>)>,
-    reader_calls: List<(Text, u32, Map<usize, (usize, verum_vbc::FunctionId, u64)>)>,
+    slice_readers: List<(Text, u32, Map<verum_vbc::Reg, u64>)>,
+    reader_calls: List<(
+        Text,
+        u32,
+        Map<usize, (usize, verum_vbc::FunctionId, u64, super::array_storage::ByteReaderKind)>,
+    )>,
     byte_copies: List<(Text, u32,
         verum_common::Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
         verum_common::Set<(usize, verum_vbc::Reg)>,
@@ -368,6 +373,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         self.runtime_arrays.clear();
         self.field_copies.clear();
         self.byte_reads.clear();
+        self.slice_readers.clear();
         self.reader_calls.clear();
         self.byte_copies.clear();
         self.list_slots.clear();

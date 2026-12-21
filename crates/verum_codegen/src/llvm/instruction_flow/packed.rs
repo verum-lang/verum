@@ -1062,7 +1062,7 @@ impl InstructionFlow {
             let operands = if cleanup_control {
                 Some(Operands::default())
             } else {
-                Operands::decode(op)
+                Operands::for_returned_projection(op)
             };
             if let Some(operands) = &operands
                 && operands.takes_places

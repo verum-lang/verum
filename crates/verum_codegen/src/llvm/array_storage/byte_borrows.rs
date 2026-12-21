@@ -29,6 +29,402 @@ pub(super) fn reads(
     inspect(module, body, parameters, true)
 }
 
+/// Identify read-only `[Byte; N]` parameters that are consumed solely through
+/// provably in-bounds shared dynamic-layout `RefSlice` views (`&arr[start..end]`,
+/// `stride == 0` so native lowering dispatches through the canonical `FatRef`
+/// cell arm) whose derived slice registers never escape, mutate, or return.
+///
+/// Separate from `reads` (`GetE` cell readers) so callers of slice helpers
+/// (e.g. `arr32_to_list` using `out.extend_from_slice(&arr[..])`) can pass
+/// proven `ViewStorage::Cell(1)` FatRef views from `packed_return_borrows`
+/// without forcing non-packed callers of other helpers into `byte_reads`.
+pub(super) fn slice_readers(
+    module: &VbcModule,
+    body: &[I],
+    parameters: &[ParamDescriptor],
+    return_type: &TypeRef,
+) -> Maybe<Map<Reg, u64>> {
+    use verum_vbc::encoding::{ProjectionAccess, SliceProjectionLayout};
+    use verum_vbc::instruction::{BinaryIntOp, CbgrSubOpcode};
+    if body.is_empty()
+        || body.len() > 4096
+        || matches!(return_type, TypeRef::Reference { .. } | TypeRef::Slice(_))
+        || !parameters.iter().any(|p| {
+            !p.is_mut
+                && matches!(
+                    super::normalize_byte_array(Some(module), &p.type_ref).as_ref(),
+                    TypeRef::Array { element, length }
+                        if matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8)) && *length > 0
+                )
+        })
+        || !body.iter().any(|op| {
+            matches!(op, I::CbgrExtended { sub_op, .. } if *sub_op == CbgrSubOpcode::RefSlice.to_byte())
+        })
+    {
+        return None;
+    }
+    let flow = super::super::vbc_lowering::instruction_flow::InstructionFlow::build(module, body).ok()?;
+    let mut inputs = Set::new();
+    let mut counts = Map::new();
+    let mut slice_ref_pcs: Map<usize, Reg> = Map::new();
+    let mut consts: Map<Reg, i64> = Map::new();
+    for (pc, op) in body.iter().enumerate() {
+        if flow.starts.binary_search(&pc).is_ok() {
+            consts.clear();
+        }
+        if let I::CbgrExtended { sub_op, operands } = op
+            && *sub_op == CbgrSubOpcode::RefSlice.to_byte()
+            && let Ok(([dst, source, start, len], layout)) =
+                SliceProjectionLayout::decode(operands, &mut 0)
+            && let Some(formal) = parameters.get(usize::from(source.0))
+            && let TypeRef::Array { element, length } =
+                super::normalize_byte_array(Some(module), &formal.type_ref).as_ref()
+            && matches!(element.as_ref(), TypeRef::Concrete(TypeId::U8))
+            && *length > 0
+        {
+            // Require `stride == 0` so `RefSlice` dispatches through the
+            // canonical FatRef `cell_bb` arm (unwrapping `word0` data_ptr and
+            // `elem = 1`) rather than treating the FatRef address as raw bytes.
+            if formal.is_mut
+                || layout.access != ProjectionAccess::Shared
+                || layout.stride != 0
+                || dst == source
+                || start == source
+                || len == source
+            {
+                return None;
+            }
+            let (&s, &l) = (consts.get(&start)?, consts.get(&len)?);
+            if s < 0
+                || l < 0
+                || (s as u64)
+                    .checked_add(l as u64)
+                    .is_none_or(|end| end > *length)
+            {
+                return None;
+            }
+            inputs.insert(source);
+            if inputs.len() > 64 {
+                return None;
+            }
+            counts.insert(source, *length);
+            slice_ref_pcs.insert(pc, dst);
+        }
+        match op {
+            I::LoadI { dst, value } => {
+                consts.insert(*dst, *value);
+            }
+            I::LoadSmallI { dst, value } => {
+                consts.insert(*dst, i64::from(*value));
+            }
+            I::Mov { dst, src } => {
+                let val = consts.get(src).copied();
+                consts.remove(dst);
+                if let Some(v) = val {
+                    consts.insert(*dst, v);
+                }
+            }
+            I::BinaryI { op: bop, dst, a, b } => {
+                let val = match (consts.get(a), consts.get(b), bop) {
+                    (Some(&x), Some(&y), BinaryIntOp::Add) => x.checked_add(y),
+                    (Some(&x), Some(&y), BinaryIntOp::Sub) => x.checked_sub(y),
+                    _ => None,
+                };
+                consts.remove(dst);
+                if let Some(v) = val {
+                    consts.insert(*dst, v);
+                }
+            }
+            _ => {
+                if let Some(roles) = Operands::for_returned_projection(op) {
+                    use super::operands::Assignment;
+                    match roles.assignment {
+                        Assignment::None => {}
+                        Assignment::Overwrite(r) | Assignment::Allocate(r) => {
+                            consts.remove(&r);
+                        }
+                        Assignment::OverwritePair(a, b) => {
+                            consts.remove(&a);
+                            consts.remove(&b);
+                        }
+                        Assignment::OverwriteRange(range) => {
+                            for r in range.iter() {
+                                consts.remove(&r);
+                            }
+                        }
+                        Assignment::Move(dst, _) => {
+                            consts.remove(&dst);
+                        }
+                    }
+                } else {
+                    consts.clear();
+                }
+            }
+        }
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    // Verify the borrowed `[Byte; N]` parameter itself is never touched by any
+    // instruction other than the verified in-bounds shared `RefSlice` sites.
+    for (pc, op) in body.iter().enumerate() {
+        if slice_ref_pcs.contains_key(&pc) {
+            continue;
+        }
+        match op {
+            I::Jmp { .. }
+            | I::Nop
+            | I::RetV
+            | I::Panic { .. }
+            | I::TryBegin { .. }
+            | I::TryEnd
+            | I::RethrowException => {}
+            I::JmpIf { cond, .. } | I::JmpNot { cond, .. } if !inputs.contains(cond) => {}
+            I::JmpCmp { a, b, .. } if !inputs.contains(a) && !inputs.contains(b) => {}
+            I::Deref { dst, ref_reg } if !inputs.contains(dst) && !inputs.contains(ref_reg) => {}
+            I::ChkRef { ref_reg } if !inputs.contains(ref_reg) => {}
+            I::Len { dst, arr, .. } if !inputs.contains(dst) && !inputs.contains(arr) => {}
+            I::Ret { value } if !inputs.contains(value) => {}
+            I::CloneTyped { type_ref, .. }
+                if allows_general_clone(Some(module), type_ref)
+                    && preserves_inputs(op, &inputs, true)? => {}
+            I::Pack { .. }
+            | I::Unpack { .. }
+            | I::UnaryI { .. }
+            | I::LoadK { .. }
+            | I::LoadNil { .. }
+            | I::Not { .. }
+            | I::NewList { .. }
+            | I::ListPush { .. }
+            | I::InitMemory { .. }
+            | I::LocalStorage { .. }
+            | I::Assert { .. }
+            | I::BoundedInteger { .. }
+            | I::RemQuo { .. }
+            | I::ScalarBitcast { .. }
+            | I::GetF { .. }
+            | I::GetFieldNamed { .. }
+            | I::GetTag { .. }
+            | I::MakeVariant { .. }
+            | I::MakeVariantTyped { .. }
+            | I::SetVariantData { .. }
+            | I::Ref { .. }
+            | I::RefMut { .. }
+            | I::RefLocal { .. }
+            | I::RefObj { .. }
+            | I::RefChecked { .. }
+            | I::RefUnsafe { .. }
+            | I::CallG { .. }
+            | I::BindProtocolReceiver { .. }
+            | I::SetCallWitness { .. }
+            | I::LoadI { .. }
+            | I::LoadSmallI { .. }
+            | I::LoadUnit { .. }
+            | I::LoadTrue { .. }
+            | I::LoadFalse { .. }
+            | I::GetE { .. }
+            | I::CmpI { .. }
+            | I::CmpU { .. }
+            | I::BinaryI { .. }
+            | I::Bitwise { .. }
+            | I::CvtBI { .. }
+            | I::CvtToI { .. }
+            | I::New { .. }
+            | I::SetF { .. }
+            | I::IterNew { .. }
+            | I::IterNext { .. }
+            | I::BindMethodReceiver { .. }
+            | I::Call { .. }
+            | I::CallM { .. }
+            | I::IsVar { .. }
+            | I::AsVar { .. }
+            | I::GetVariantData { .. }
+            | I::DropRef { .. }
+            | I::DropTyped { .. }
+            | I::MemExtended { .. }
+            | I::CbgrExtended { .. }
+            | I::Mov { .. }
+                if preserves_inputs(op, &inputs, true)? => {}
+            I::SetE { arr, .. }
+                if !inputs.contains(arr) && preserves_inputs(op, &inputs, true)? => {}
+            _ => return None,
+        }
+    }
+    // Flow-sensitively verify that derived slice registers never escape into
+    // return values, stored fields/containers, mutable borrows, or DropTyped.
+    let mut escaped = false;
+    flow.propagate(
+        body,
+        Set::<Reg>::new(),
+        &Set::new(),
+        |block, live| {
+            use super::operands::Assignment;
+            for pc in block {
+                if escaped {
+                    return;
+                }
+                let op = &body[pc];
+                if let Some(&dst) = slice_ref_pcs.get(&pc) {
+                    if live.len() >= 64 {
+                        escaped = true;
+                        return;
+                    }
+                    live.insert(dst);
+                    continue;
+                }
+                match op {
+                    I::Mov { dst, src } => {
+                        let is_slice = live.contains(src);
+                        live.remove(dst);
+                        if is_slice {
+                            live.insert(*dst);
+                        }
+                    }
+                    I::CbgrExtended { sub_op, operands }
+                        if *sub_op == CbgrSubOpcode::CapAttenuate.to_byte() =>
+                    {
+                        if let Ok(Some([dst, src])) =
+                            crate::llvm::instruction::place_alias(*sub_op, operands)
+                        {
+                            let is_slice = live.contains(&src);
+                            live.remove(&dst);
+                            if is_slice {
+                                live.insert(dst);
+                            }
+                        } else {
+                            escaped = true;
+                        }
+                    }
+                    I::Ret { value } if live.contains(value) => {
+                        escaped = true;
+                    }
+                    I::DropTyped { src, .. } if live.contains(src) => {
+                        escaped = true;
+                    }
+                    I::SetF { value, .. }
+                    | I::SetFieldNamed { value, .. }
+                    | I::SetVariantData { value, .. }
+                    | I::SetE { value, .. }
+                    | I::ListPush { val: value, .. }
+                    | I::ProgramStaticSet { value, .. }
+                    | I::AtomicStore { val: value, .. }
+                    | I::AtomicCas { desired: value, .. }
+                        if live.contains(value) =>
+                    {
+                        escaped = true;
+                    }
+                    I::Pack { src_start, count, .. }
+                        if verum_vbc::instruction::RegRange::new(*src_start, *count)
+                            .iter()
+                            .any(|r| live.contains(&r)) =>
+                    {
+                        escaped = true;
+                    }
+                    I::Ref { src, .. }
+                    | I::RefMut { src, .. }
+                    | I::RefLocal { src, .. }
+                    | I::RefObj { src, .. }
+                    | I::RefChecked { src, .. }
+                    | I::RefUnsafe { src, .. }
+                    | I::LocalStorage { local: src, .. }
+                        if live.contains(src) =>
+                    {
+                        escaped = true;
+                    }
+                    I::CallM { dst, receiver, args, .. } => {
+                        if live.contains(receiver) {
+                            escaped = true;
+                            return;
+                        }
+                        let passed_slice = args.iter().any(|r| live.contains(&r));
+                        live.remove(dst);
+                        if passed_slice {
+                            // Conservatively taint `dst` in case the callee
+                            // returns a slice derived from the argument; killed
+                            // on overwrite before `Ret`.
+                            live.insert(*dst);
+                        }
+                    }
+                    I::Call { dst, args, .. } | I::CallG { dst, args, .. } => {
+                        let passed_slice = args.iter().any(|r| live.contains(&r));
+                        live.remove(dst);
+                        if passed_slice {
+                            live.insert(*dst);
+                        }
+                    }
+                    I::TryBegin { .. }
+                    | I::TryEnd
+                    | I::RethrowException
+                    | I::Jmp { .. }
+                    | I::JmpIf { .. }
+                    | I::JmpNot { .. }
+                    | I::JmpCmp { .. }
+                    | I::Nop
+                    | I::RetV
+                    | I::Ret { .. }
+                    | I::Panic { .. }
+                    | I::SetCallWitness { .. }
+                    | I::BindMethodReceiver { .. }
+                    | I::BindProtocolReceiver { .. } => {}
+                    _ => {
+                        let Some(roles) = Operands::for_returned_projection(op) else {
+                            escaped = true;
+                            return;
+                        };
+                        // Reject any other operation that reads a live slice
+                        // except read-only `GetE` / `Len` / `SliceLen` / `DropRef`.
+                        let allow_read = matches!(
+                            op,
+                            I::GetE { .. } | I::Len { .. } | I::DropRef { .. }
+                        ) || matches!(
+                            op,
+                            I::CbgrExtended { sub_op, .. }
+                                if *sub_op == CbgrSubOpcode::SliceLen.to_byte()
+                        );
+                        if !allow_read
+                            && (roles.escapes.iter().any(|r| live.contains(r))
+                                || roles.projection.is_some_and(|r| live.contains(&r))
+                                || roles.packed_base.is_some_and(|r| live.contains(&r)))
+                        {
+                            escaped = true;
+                            return;
+                        }
+                        match roles.assignment {
+                            Assignment::None => {}
+                            Assignment::Overwrite(r) | Assignment::Allocate(r) => {
+                                live.remove(&r);
+                            }
+                            Assignment::OverwritePair(a, b) => {
+                                live.remove(&a);
+                                live.remove(&b);
+                            }
+                            Assignment::OverwriteRange(range) => {
+                                for r in range.iter() {
+                                    live.remove(&r);
+                                }
+                            }
+                            Assignment::Move(dst, src) => {
+                                let is_slice = live.contains(&src);
+                                live.remove(&dst);
+                                if is_slice {
+                                    live.insert(dst);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        |prior, incoming| {
+            let before = prior.len();
+            prior.extend(incoming.iter().copied());
+            prior.len() != before
+        },
+    )
+    .ok()?;
+    (!escaped).then_some(counts)
+}
+
 fn inspect(
     module: Option<&VbcModule>,
     body: &[I],
@@ -219,7 +615,9 @@ fn preserves_inputs(op: &I, inputs: &Set<Reg>, general: bool) -> Maybe<bool> {
             return None;
         }
         I::MemExtended { sub_op, .. } => {
-            verum_vbc::encoding::PackedArrayLayout::for_subopcode(*sub_op)?;
+            if *sub_op != verum_vbc::instruction::MemSubOpcode::NewByteList.to_byte() {
+                verum_vbc::encoding::PackedArrayLayout::for_subopcode(*sub_op)?;
+            }
         }
         _ => {}
     }

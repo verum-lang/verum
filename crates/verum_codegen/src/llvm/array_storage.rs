@@ -72,6 +72,10 @@ pub(super) struct ArrayReturns<'ctx> {
     /// Selected source callees proven by `byte_borrows::reads` to perform only
     /// read-only `GetE` on Cell(1) `[Byte; count]` parameters.
     pub byte_readers: Map<FunctionValue<'ctx>, (verum_vbc::module::FunctionId, Map<usize, u64>)>,
+    /// Selected source callees proven by `byte_borrows::slice_readers` to read
+    /// `[Byte; count]` parameters solely via in-bounds shared stride-1 `RefSlice`.
+    pub slice_byte_readers:
+        Map<FunctionValue<'ctx>, (verum_vbc::module::FunctionId, Map<usize, u64>)>,
 }
 
 /// Direct Text extent queries read the Text header. In mixed bodies
@@ -260,16 +264,31 @@ pub(super) fn selected_source_returns<'ctx>(
             && module
                 .get_function(descriptor.id)
                 .is_some_and(|d| std::ptr::eq(d, descriptor))
-            && let Some((counts, modes)) =
-                byte_borrows::reads(Some(module), body, &descriptor.params)
         {
-            let cell1: Map<usize, u64> = counts
-                .into_iter()
-                .filter(|(reg, _)| modes.get(reg) == Some(&ReadStorage::Cell(1)))
-                .map(|(reg, count)| (usize::from(reg.0), count))
-                .collect();
-            if !cell1.is_empty() {
-                returns.byte_readers.insert(target, (descriptor.id, cell1));
+            if let Some((counts, modes)) =
+                byte_borrows::reads(Some(module), body, &descriptor.params)
+            {
+                let cell1: Map<usize, u64> = counts
+                    .into_iter()
+                    .filter(|(reg, _)| modes.get(reg) == Some(&ReadStorage::Cell(1)))
+                    .map(|(reg, count)| (usize::from(reg.0), count))
+                    .collect();
+                if !cell1.is_empty() {
+                    returns.byte_readers.insert(target, (descriptor.id, cell1));
+                }
+            } else if let Some(counts) = byte_borrows::slice_readers(
+                module,
+                body,
+                &descriptor.params,
+                &descriptor.return_type,
+            ) {
+                let raw: Map<usize, u64> = counts
+                    .into_iter()
+                    .map(|(reg, count)| (usize::from(reg.0), count))
+                    .collect();
+                if !raw.is_empty() {
+                    returns.slice_byte_readers.insert(target, (descriptor.id, raw));
+                }
             }
         }
         match normalize_byte_array(Some(module), &descriptor.return_type).as_ref() {
@@ -438,6 +457,14 @@ pub(crate) enum ViewStorage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ByteReaderKind {
+    /// Verified read-only `GetE` parameter (`byte_reads` with `ReadStorage::Cell(1)`).
+    Cell,
+    /// Verified read-only `RefSlice` (`stride == 0, Shared`) parameter (`slice_readers`).
+    Slice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ByteView {
     pub(super) storage: ViewStorage,
     pub(super) count: u64,
@@ -454,6 +481,8 @@ pub(super) struct ArrayStorage {
     // do not advance them; finish_instruction performs one atomic transfer.
     facts: ArrayResultFacts,
     pub(super) byte_reads: Map<Reg, u64>,
+    pub(super) slice_reads: Map<Reg, u64>,
+    pub(super) used_slice_reads: Set<Reg>,
     pub(super) read_storage: Map<Reg, ReadStorage>,
     pub(super) list_borrows: Map<usize, (Reg, ByteView)>,
     pub(super) byte_copy: Maybe<byte_copies::ByteCopy>,
@@ -482,9 +511,10 @@ pub(super) struct ArrayStorage {
     // container operation, field copy or separate array-valued call.
     private_byte_output: Maybe<Reg>,
     pub(super) projection_calls: Map<usize, (Reg, verum_vbc::module::FunctionId)>,
-    /// Verified read-only `byte_reads` call edges (`call_pc -> (arg_index, callee_id, count)`)
+    /// Verified read-only byte-reader call edges (`call_pc -> (arg_index, callee_id, count, kind)`)
     /// whose preceding `Ref` in `list_borrows` was treated as non-escaping for its packed producer.
-    pub(super) verified_reader_calls: Map<usize, (usize, verum_vbc::module::FunctionId, u64)>,
+    pub(super) verified_reader_calls:
+        Map<usize, (usize, verum_vbc::module::FunctionId, u64, ByteReaderKind)>,
     // A read-only call can coexist with unrelated generic operations. The
     // corresponding native edge in projection_calls must still be discharged.
     closed_reads: Map<usize, packed_returns::ProjectedReturn>,

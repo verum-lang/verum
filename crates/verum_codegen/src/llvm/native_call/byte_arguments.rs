@@ -1,7 +1,7 @@
 //! Final admission of deferred private byte-view reads. A stale callee,
 //! an unrecorded caller or a changed argument invalidates the whole proof.
 use super::{NativeCallAuthority, NativeCallReceipt, ReferenceSiteKind, ResultView};
-use crate::llvm::array_storage::{ReadStorage, ViewStorage};
+use crate::llvm::array_storage::{ByteReaderKind, ReadStorage, ViewStorage};
 use crate::llvm::{error::LlvmLoweringError, return_representation::all_uses_are_calls};
 use verum_common::{List, Map, Set, Text};
 use verum_llvm::values::{AsValueRef, FunctionValue, InstructionValue};
@@ -28,10 +28,21 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         }
     }
 
+    pub(in crate::llvm) fn register_slice_readers(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        reads: Map<Reg, u64>,
+    ) {
+        if !reads.is_empty() {
+            let name: Text = function.get_name().to_string_lossy().as_ref().into();
+            self.slice_readers.push((name, self.next_instance, reads));
+        }
+    }
+
     pub(in crate::llvm) fn require_reader_calls(
         &mut self,
         function: FunctionValue<'ctx>,
-        calls: Map<usize, (usize, verum_vbc::FunctionId, u64)>,
+        calls: Map<usize, (usize, verum_vbc::FunctionId, u64, ByteReaderKind)>,
     ) {
         if !calls.is_empty() {
             let name: Text = function.get_name().to_string_lossy().as_ref().into();
@@ -186,6 +197,21 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 .iter()
                 .map(|(_, instance, reads)| (*instance, reads))
                 .collect();
+            let slice_specs: Map<_, _> = self
+                .slice_readers
+                .iter()
+                .map(|(_, instance, reads)| (*instance, reads))
+                .collect();
+            let mut reader_proven = Map::new();
+            for (_, instance, _) in &self.reader_calls {
+                if let Some(body) = by_id.get(instance) {
+                    for site in &body.reference_sites {
+                        if let ReferenceSiteKind::WholeByteView { register, view } = site.kind {
+                            reader_proven.insert((*instance, site.instruction, register), view);
+                        }
+                    }
+                }
+            }
             for (name, instance, required_calls) in &self.reader_calls {
                 if self
                     .bodies
@@ -197,7 +223,9 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     ));
                 }
                 let outgoing = calls.get(instance);
-                for (&call_pc, &(arg_index, expected_callee, expected_count)) in required_calls {
+                for (&call_pc, &(arg_index, expected_callee, expected_count, expected_kind)) in
+                    required_calls
+                {
                     let fail = || {
                         LlvmLoweringError::UnprovenArrayStorage(
                             format!(
@@ -218,10 +246,38 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     {
                         return Err(fail());
                     }
-                    let reads = read_specs.get(callee_instance).ok_or_else(fail)?;
                     let param = u16::try_from(arg_index).map(Reg).map_err(|_| fail())?;
-                    if reads.get(&param) != Some(&(expected_count, ReadStorage::Cell(1))) {
-                        return Err(fail());
+                    match expected_kind {
+                        ByteReaderKind::Cell => {
+                            let reads = read_specs.get(callee_instance).ok_or_else(fail)?;
+                            if reads.get(&param) != Some(&(expected_count, ReadStorage::Cell(1))) {
+                                return Err(fail());
+                            }
+                        }
+                        ByteReaderKind::Slice => {
+                            let reads = slice_specs.get(callee_instance).ok_or_else(fail)?;
+                            if reads.get(&param) != Some(&expected_count) {
+                                return Err(fail());
+                            }
+                            let arg = edge.arguments.get(arg_index).ok_or_else(fail)?;
+                            // SAFETY: This call came from the live body snapshot.
+                            let call = unsafe { InstructionValue::new(edge.call.as_value_ref()) };
+                            let current = call
+                                .get_operand(u32::from(param.0))
+                                .and_then(|op| op.value())
+                                .ok_or_else(fail)?;
+                            if current.as_value_ref() != arg.value.as_value_ref() {
+                                return Err(fail());
+                            }
+                            let source = arg.carrier_register().ok_or_else(fail)?;
+                            let view = reader_proven
+                                .get(&(*instance, edge.instruction, source))
+                                .ok_or_else(fail)?;
+                            if view.count != expected_count || view.storage != ViewStorage::Cell(1)
+                            {
+                                return Err(fail());
+                            }
+                        }
                     }
                 }
             }

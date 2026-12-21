@@ -25324,6 +25324,13 @@ fn lower_cbgr_extended<'ctx>(
             let static_elem = match ctx.array_storage_fact(source) {
                 Some(ArrayResultFact::Packed { width, .. }) => width as u16,
                 Some(ArrayResultFact::List) => 0,
+                _ if layout.stride == 0
+                    && layout.access == verum_vbc::encoding::ProjectionAccess::Shared
+                    && ctx.array_storage.slice_reads.contains_key(&source) =>
+                {
+                    ctx.array_storage.used_slice_reads.insert(source);
+                    0
+                }
                 _ if ctx.is_array_value(source) => {
                     return Err(LlvmLoweringError::UnprovenArrayStorage(
                         format!("RefSlice r{} has no selected array storage in {}", source.0, ctx.function_name()).into(),

@@ -855,7 +855,7 @@ impl InstructionFlow {
     /// Propagate facts through the same reachable blocks used by the emitter.
     /// Recovery has a separate entry state: the throwing instruction can be
     /// anywhere inside the protected body.
-    fn propagate<State: Clone>(
+    pub(in crate::llvm) fn propagate<State: Clone>(
         &self,
         instructions: &[Instruction],
         entry: State,

@@ -3290,13 +3290,30 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                         return None;
                     }
                     let target = self.resolve_func_id(callee.id.0)?;
-                    let (reader_id, params) = returns.byte_readers.get(&target)?;
-                    if *reader_id != callee.id {
-                        return None;
+                    if let Some((reader_id, params)) = returns.byte_readers.get(&target)
+                        && *reader_id == callee.id
+                        && let Some(&count) = params.get(&arg_index)
+                    {
+                        return Some((*reader_id, count, super::array_storage::ByteReaderKind::Cell));
                     }
-                    params.get(&arg_index).copied().map(|count| (*reader_id, count))
+                    if let Some((reader_id, params)) = returns.slice_byte_readers.get(&target)
+                        && *reader_id == callee.id
+                        && let Some(&count) = params.get(&arg_index)
+                    {
+                        return Some((*reader_id, count, super::array_storage::ByteReaderKind::Slice));
+                    }
+                    None
                 },
             )?;
+        }
+        if let Some((reader_id, params)) = returns.slice_byte_readers.get(&self.function())
+            && self.vbc_function_id == Some(*reader_id)
+        {
+            for (&arg_index, &count) in params {
+                if let Ok(reg) = u16::try_from(arg_index) {
+                    storage.slice_reads.insert(Reg(reg), count);
+                }
+            }
         }
         if let Some(&copy) = returns.copies.get(&self.function())
             && let (Some(module), Some(id)) = (self.vbc_module(), self.vbc_function_id)

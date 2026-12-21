@@ -3289,16 +3289,52 @@ fn returned_packed_array_survives_verified_readonly_byte_borrow_and_rejects_unve
             &body,
             &mut inputs,
             |id, arity| (id == 41 && arity == 1).then_some(proof),
-            |id, arity, arg| (id == 77 && arity == 1 && arg == 0).then_some((reader_id, 32)),
+            |id, arity, arg| {
+                (id == 77 && arity == 1 && arg == 0)
+                    .then_some((reader_id, 32, ByteReaderKind::Cell))
+            },
         )
         .unwrap();
     assert_eq!(inputs.get(&11), Some(&(Reg(2), Some(proof.fact))));
     assert!(storage.list_borrows.contains_key(&2));
     assert!(storage.list_borrows.contains_key(&7));
-    assert_eq!(storage.verified_reader_calls.get(&4), Some(&(0, reader_id, 32)));
-    assert_eq!(storage.verified_reader_calls.get(&9), Some(&(0, reader_id, 32)));
+    assert_eq!(
+        storage.verified_reader_calls.get(&4),
+        Some(&(0, reader_id, 32, ByteReaderKind::Cell))
+    );
+    assert_eq!(
+        storage.verified_reader_calls.get(&9),
+        Some(&(0, reader_id, 32, ByteReaderKind::Cell))
+    );
     storage.selected_call_result(0, Reg(1), None, Some(&proof)).unwrap();
     storage.selected_call_result(5, Reg(6), None, Some(&proof)).unwrap();
+
+    // Positive (slice_readers / Cell(1)): verified RefSlice byte reader records ByteReaderKind::Slice
+    // while keeping ViewStorage::Cell(1) FatRef so RefSlice dispatches via cell_bb.
+    let mut slice_storage = ArrayStorage::for_body(&body, &[]);
+    let mut slice_inputs = ContainerInputs::new();
+    slice_storage
+        .returned_projections(
+            &flow,
+            &body,
+            &mut slice_inputs,
+            |id, arity| (id == 41 && arity == 1).then_some(proof),
+            |id, arity, arg| {
+                (id == 77 && arity == 1 && arg == 0)
+                    .then_some((reader_id, 32, ByteReaderKind::Slice))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        slice_storage.list_borrows.get(&2).map(|(_, v)| v.storage),
+        Some(ViewStorage::Cell(1))
+    );
+    assert_eq!(
+        slice_storage.verified_reader_calls.get(&4),
+        Some(&(0, reader_id, 32, ByteReaderKind::Slice))
+    );
+    slice_storage.selected_call_result(0, Reg(1), None, Some(&proof)).unwrap();
+    slice_storage.selected_call_result(5, Reg(6), None, Some(&proof)).unwrap();
 
     // Negative 1: unverified callee (byte_reader returns None) rejects GetE and closed_reads.
     let mut unverified = ArrayStorage::for_body(&body, &[]);
@@ -3326,7 +3362,10 @@ fn returned_packed_array_survives_verified_readonly_byte_borrow_and_rejects_unve
             &body,
             &mut wrong_inputs,
             |id, arity| (id == 41 && arity == 1).then_some(proof),
-            |id, arity, arg| (id == 77 && arity == 1 && arg == 0).then_some((reader_id, 16)),
+            |id, arity, arg| {
+                (id == 77 && arity == 1 && arg == 0)
+                    .then_some((reader_id, 16, ByteReaderKind::Cell))
+            },
         )
         .unwrap();
     assert!(wrong_inputs.is_empty());
@@ -3349,10 +3388,93 @@ fn returned_packed_array_survives_verified_readonly_byte_borrow_and_rejects_unve
                 &bad_body,
                 &mut bad_inputs,
                 |id, arity| (id == 41 && arity == 1).then_some(proof),
-                |id, arity, arg| (id == 77 && arity == 1 && arg == 0).then_some((reader_id, 32)),
+                |id, arity, arg| {
+                    (id == 77 && arity == 1 && arg == 0)
+                        .then_some((reader_id, 32, ByteReaderKind::Cell))
+                },
             )
             .unwrap();
         assert!(bad_inputs.is_empty());
         assert!(rejected.selected_call_result(0, Reg(1), None, Some(&proof)).is_err());
     }
+}
+
+#[test]
+fn slice_readers_admits_arr32_to_list_shape_and_rejects_escapes_and_oob() {
+    use verum_vbc::encoding::{ProjectionAccess, SliceProjectionLayout, encode_reg};
+    use verum_vbc::instruction::{BinaryIntOp, CbgrSubOpcode, Instruction as I, MemSubOpcode, RegRange};
+    use verum_vbc::module::ParamDescriptor;
+    use verum_vbc::types::{StringId, TypeId, TypeRef};
+
+    let module = VbcModule::new("slice_reader_test".to_string());
+    let params = vec![ParamDescriptor {
+        name: StringId::EMPTY,
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::U8)),
+            length: 32,
+        },
+        is_mut: false,
+        default: None,
+        type_name: StringId::EMPTY,
+    }];
+    let make_body = |len_val: i64, access: ProjectionAccess, stride: u16, ret_reg: Reg| {
+        let mut ops = Vec::new();
+        for r in [Reg(5), Reg(0), Reg(1), Reg(4)] {
+            encode_reg(r, &mut ops);
+        }
+        SliceProjectionLayout { access, stride }.encode(&mut ops);
+        let mut list_ops = Vec::new();
+        encode_reg(Reg(2), &mut list_ops);
+        encode_reg(Reg(1), &mut list_ops);
+        vec![
+            I::LoadI { dst: Reg(1), value: 32 },
+            I::MemExtended { sub_op: MemSubOpcode::NewByteList.to_byte(), operands: list_ops },
+            I::Mov { dst: Reg(3), src: Reg(2) },
+            I::TryBegin { handler_offset: 11 },
+            I::LoadSmallI { dst: Reg(1), value: 0 },
+            I::LoadI { dst: Reg(5), value: len_val },
+            I::BinaryI { op: BinaryIntOp::Sub, dst: Reg(4), a: Reg(5), b: Reg(1) },
+            I::CbgrExtended { sub_op: CbgrSubOpcode::RefSlice.to_byte(), operands: ops },
+            I::Mov { dst: Reg(6), src: Reg(5) },
+            I::RefLocal { dst: Reg(4), src: Reg(3) },
+            I::SetCallWitness { type_args: vec![TypeRef::Concrete(TypeId::U8)] },
+            I::CallM {
+                dst: Reg(5),
+                receiver: Reg(4),
+                method_id: 0,
+                args: RegRange::new(Reg(6), 1),
+            },
+            I::Mov { dst: Reg(5), src: ret_reg },
+            I::TryEnd,
+            I::Jmp { offset: 3 },
+            I::DropTyped { src: Reg(3), type_ref: TypeRef::Concrete(TypeId::LIST) },
+            I::RethrowException,
+            I::Ret { value: Reg(5) },
+        ]
+    };
+    let list_ret = TypeRef::Concrete(TypeId::LIST);
+    // Positive: exact arr32_to_list shape (NewByteList + TryBegin + 0..32 shared stride-0 RefSlice into extend_from_slice).
+    let good = make_body(32, ProjectionAccess::Shared, 0, Reg(3));
+    let found = byte_borrows::slice_readers(&module, &good, &params, &list_ret).unwrap();
+    assert_eq!(found.get(&Reg(0)), Some(&32));
+    // Negative 1: out-of-bounds slice (33 > 32) rejected.
+    let oob = make_body(33, ProjectionAccess::Shared, 0, Reg(3));
+    assert!(byte_borrows::slice_readers(&module, &oob, &params, &list_ret).is_none());
+    // Negative 2: non-shared (Inherit) RefSlice rejected.
+    let inherited = make_body(32, ProjectionAccess::Inherit, 0, Reg(3));
+    assert!(byte_borrows::slice_readers(&module, &inherited, &params, &list_ret).is_none());
+    // Negative 3: static stride != 0 rejected (would bypass FatRef cell_bb unwrapping).
+    let raw_stride = make_body(32, ProjectionAccess::Shared, 1, Reg(3));
+    assert!(byte_borrows::slice_readers(&module, &raw_stride, &params, &list_ret).is_none());
+    // Negative 4: returning derived slice (r6) rejected.
+    let leak_ret = make_body(32, ProjectionAccess::Shared, 0, Reg(6));
+    assert!(byte_borrows::slice_readers(&module, &leak_ret, &params, &list_ret).is_none());
+    // Negative 5: Slice return type rejected.
+    assert!(byte_borrows::slice_readers(
+        &module,
+        &good,
+        &params,
+        &TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8))),
+    )
+    .is_none());
 }

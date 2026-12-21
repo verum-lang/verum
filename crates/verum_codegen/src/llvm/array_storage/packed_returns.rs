@@ -205,7 +205,7 @@ impl ArrayStorage {
         body: &[I],
         inputs: &mut ContainerInputs,
         selected: impl Fn(u32, u8) -> Maybe<ProjectedReturn>,
-        byte_reader: impl Fn(u32, u8, usize) -> Maybe<(FunctionId, u64)>,
+        byte_reader: impl Fn(u32, u8, usize) -> Maybe<(FunctionId, u64, super::ByteReaderKind)>,
     ) -> Result<()> {
         let reads = self.has_generic_access && !self.straight_line;
         if body.len() > 4096
@@ -223,7 +223,10 @@ impl ArrayStorage {
             return Ok(());
         }
         let mut safe_borrows = verum_common::Set::new();
-        let mut borrow_readers: Map<usize, (usize, usize, usize, FunctionId, u64)> = Map::new();
+        let mut borrow_readers: Map<
+            usize,
+            (usize, usize, usize, FunctionId, u64, super::ByteReaderKind),
+        > = Map::new();
         if body.iter().any(|op| matches!(op, I::Ref { .. })) {
             let mut packed_calls = Map::new();
             for (pc, op) in body.iter().enumerate() {
@@ -246,14 +249,14 @@ impl ArrayStorage {
                         self.projection_calls.insert(site, (call_dst, target));
                         self.list_borrows.insert(ref_pc, (base, view));
                         if let I::Call { func_id, args, .. } = &body[consumer_pc]
-                            && let Some((reader_id, reader_count)) =
+                            && let Some((reader_id, reader_count, reader_kind)) =
                                 byte_reader(*func_id, args.count, arg_index)
                             && reader_count == view.count
                         {
                             safe_borrows.insert(ref_pc);
                             borrow_readers.insert(
                                 ref_pc,
-                                (site, consumer_pc, arg_index, reader_id, reader_count),
+                                (site, consumer_pc, arg_index, reader_id, reader_count, reader_kind),
                             );
                         }
                     }
@@ -329,17 +332,19 @@ impl ArrayStorage {
                 relied_sites.insert(site);
             }
         }
-        for (site, consumer_pc, arg_index, reader_id, reader_count) in borrow_readers.values().copied() {
+        for (site, consumer_pc, arg_index, reader_id, reader_count, reader_storage) in
+            borrow_readers.values().copied()
+        {
             if relied_sites.contains(&site) {
                 if let Some(prior) = self.verified_reader_calls.get(&consumer_pc)
-                    && *prior != (arg_index, reader_id, reader_count)
+                    && *prior != (arg_index, reader_id, reader_count, reader_storage)
                 {
                     return Err(LlvmLoweringError::UnprovenArrayStorage(
                         "conflicting verified byte reader call edge".into(),
                     ));
                 }
                 self.verified_reader_calls
-                    .insert(consumer_pc, (arg_index, reader_id, reader_count));
+                    .insert(consumer_pc, (arg_index, reader_id, reader_count, reader_storage));
             }
         }
         Ok(())
