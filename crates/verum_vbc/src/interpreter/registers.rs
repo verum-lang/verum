@@ -32,6 +32,9 @@ const INITIAL_CAPACITY: usize = 1024;
 /// Maximum register file size (to prevent runaway allocation).
 pub const MAX_SIZE: usize = 16 * 1024 * 1024; // 16M registers = 128MB
 
+/// Bounded ring of recently retired exposed scalar cell addresses for UAF detection.
+const MAX_RETIRED_SCALAR_ADDRESSES: usize = 4096;
+
 /// Maximum generation value before overflow triggers epoch advancement.
 /// Matches spec: GEN_MAX = 0xFFFF_FFFE (leaves room for wraparound detection).
 pub const GEN_MAX: u32 = 0xFFFF_FFFE;
@@ -71,6 +74,12 @@ pub struct RegisterFile {
     /// Register storage.
     registers: Vec<Value>,
     native_scalars: verum_common::Map<u32, native_scalar::NativeScalarCell>,
+    /// Live exposed native scalar cell addresses -> declared `(CType, width)`.
+    live_scalar_addresses: verum_common::Map<usize, (crate::module::CType, u8)>,
+    /// Bounded set + ring of retired exposed scalar addresses to detect raw UAF.
+    retired_scalar_addresses: verum_common::Set<usize>,
+    retired_scalar_ring: verum_common::List<usize>,
+    retired_scalar_cursor: usize,
 
     /// CBGR generation counter per register slot.
     /// Parallel to `registers`: `slot_generations[i]` is the generation for `registers[i]`.
@@ -111,6 +120,10 @@ impl RegisterFile {
         Self {
             registers: vec![Value::unit(); capacity],
             native_scalars: verum_common::Map::new(),
+            live_scalar_addresses: verum_common::Map::new(),
+            retired_scalar_addresses: verum_common::Set::new(),
+            retired_scalar_ring: verum_common::List::new(),
+            retired_scalar_cursor: 0,
             slot_generations: vec![GEN_INITIAL; capacity],
             slot_epochs: vec![0u16; capacity],
             top: 0,
@@ -199,21 +212,41 @@ impl RegisterFile {
         );
         // Bump generations of popped slots to invalidate captured CBGR refs
         if let Some(pages) = &mut self.pages {
+            let mut retired = verum_common::List::new();
             for range in pages.ranges(base as usize, self.top) {
                 if !self.native_scalars.is_empty() {
-                    self.native_scalars.retain(|slot, _| !range.contains(&(*slot as usize)));
+                    self.native_scalars.retain(|slot, cell| {
+                        let drop_it = range.contains(&(*slot as usize));
+                        if drop_it {
+                            retired.push(cell.address() as usize);
+                        }
+                        !drop_it
+                    });
                 }
                 for generation in &mut self.slot_generations[range] {
                     *generation = generation.wrapping_add(1);
                 }
             }
             pages.truncate(base as usize);
+            for addr in retired {
+                self.retire_scalar_address(addr);
+            }
         } else {
+            let mut retired = verum_common::List::new();
             if !self.native_scalars.is_empty() {
-                self.native_scalars.retain(|slot, _| *slot < base);
+                self.native_scalars.retain(|slot, cell| {
+                    let drop_it = *slot >= base;
+                    if drop_it {
+                        retired.push(cell.address() as usize);
+                    }
+                    !drop_it
+                });
             }
             for generation in &mut self.slot_generations[base as usize..self.top] {
                 *generation = generation.wrapping_add(1);
+            }
+            for addr in retired {
+                self.retire_scalar_address(addr);
             }
         }
         self.top = base as usize;
@@ -358,13 +391,38 @@ impl RegisterFile {
         self.native_scalars.get(&(index as u32)).map_or(ordinary, |cell| cell.read())
     }
 
+    fn record_live_scalar_address(&mut self, addr: usize, kind: crate::module::CType, width: u8) {
+        self.retired_scalar_addresses.remove(&addr);
+        self.live_scalar_addresses.insert(addr, (kind, width));
+    }
+
+    fn retire_scalar_address(&mut self, addr: usize) {
+        self.live_scalar_addresses.remove(&addr);
+        if !self.retired_scalar_addresses.insert(addr) {
+            return;
+        }
+        if self.retired_scalar_ring.len() < MAX_RETIRED_SCALAR_ADDRESSES {
+            self.retired_scalar_ring.push(addr);
+        } else {
+            let evicted = self.retired_scalar_ring[self.retired_scalar_cursor];
+            self.retired_scalar_ring[self.retired_scalar_cursor] = addr;
+            self.retired_scalar_cursor =
+                (self.retired_scalar_cursor + 1) % MAX_RETIRED_SCALAR_ADDRESSES;
+            if evicted != addr {
+                self.retired_scalar_addresses.remove(&evicted);
+            }
+        }
+    }
+
     #[inline]
     fn scalar_write(&mut self, index: usize, value: Value) {
         if self.native_scalars.is_empty() { return; }
         let index = index as u32;
         // A slot reused for a different language value ends the scalar's lifetime.
         if self.native_scalars.get_mut(&index).is_some_and(|cell| !cell.write(value)) {
-            self.native_scalars.remove(&index);
+            if let Some(cell) = self.native_scalars.remove(&index) {
+                self.retire_scalar_address(cell.address() as usize);
+            }
         }
     }
 
@@ -374,7 +432,9 @@ impl RegisterFile {
         if !self.is_live_slot(index) { return None; }
         if !self.native_scalars.contains_key(&index) {
             let cell = native_scalar::NativeScalarCell::new(kind, width, self.registers[index as usize])?;
+            let addr = cell.address() as usize;
             self.native_scalars.insert(index, cell);
+            self.record_live_scalar_address(addr, kind, width);
         }
         let cell = self.native_scalars.get_mut(&index)?;
         (cell.layout() == (kind, width)).then(|| cell.address())
@@ -384,6 +444,14 @@ impl RegisterFile {
         let cell = self.native_scalars.get_mut(&index)?;
         let (kind, width) = cell.layout();
         Some((cell.address(), kind, width))
+    }
+
+    pub(super) fn exposed_scalar_at(&self, address: usize) -> Option<(crate::module::CType, u8)> {
+        self.live_scalar_addresses.get(&address).copied()
+    }
+
+    pub(super) fn is_retired_scalar_address(&self, address: usize) -> bool {
+        self.retired_scalar_addresses.contains(&address)
     }
 
     /// Sets a register value by absolute index (no base offset).
@@ -429,7 +497,9 @@ impl RegisterFile {
     pub fn bump_generation(&mut self, abs_index: u32) {
         if !self.native_scalars.is_empty() {
             if let Some(cell) = self.native_scalars.remove(&abs_index) {
+                let addr = cell.address() as usize;
                 self.registers[abs_index as usize] = cell.read();
+                self.retire_scalar_address(addr);
             }
         }
         let idx = abs_index as usize;
@@ -512,7 +582,17 @@ impl RegisterFile {
     /// Clears all registers (resets top to 0).
     pub fn clear(&mut self) {
         self.pop_frame(0);
-        self.native_scalars.clear();
+        if !self.native_scalars.is_empty() {
+            let retired: verum_common::List<usize> = self
+                .native_scalars
+                .values()
+                .map(|cell| cell.address() as usize)
+                .collect();
+            self.native_scalars.clear();
+            for addr in retired {
+                self.retire_scalar_address(addr);
+            }
+        }
         self.pages = None;
     }
 

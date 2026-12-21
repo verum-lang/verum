@@ -303,7 +303,18 @@ fn scalar_cell(
             (address, IntegerWordStorage::at(state, address))
         } else {
             let address = if reference.is_regular_ptr() {
-                reference.as_ptr::<u8>() as usize
+                let raw_ptr = reference.as_ptr::<u8>();
+                if state
+                    .heap
+                    .contains(raw_ptr as *const crate::interpreter::heap::ObjectHeader)
+                {
+                    return Err(InterpreterError::TypeMismatch {
+                        expected: "integer cell address",
+                        got: "managed heap object",
+                        operation: "integer cell access",
+                    });
+                }
+                raw_ptr as usize
             } else if reference.is_nil() {
                 return Err(InterpreterError::NullPointer);
             } else {
@@ -312,11 +323,41 @@ fn scalar_cell(
                     got: "non-address",
                     operation: "integer cell access",
                 })?;
-                usize::try_from(raw).map_err(|_| InterpreterError::InvalidOperand {
+                let addr = usize::try_from(raw).map_err(|_| InterpreterError::InvalidOperand {
                     message: "integer cell address is outside the native address range".into(),
-                })?
+                })?;
+                if addr >= 0x1000
+                    && addr.is_multiple_of(std::mem::align_of::<crate::interpreter::heap::ObjectHeader>())
+                    && state
+                        .heap
+                        .contains(addr as *const crate::interpreter::heap::ObjectHeader)
+                {
+                    return Err(InterpreterError::TypeMismatch {
+                        expected: "integer cell address",
+                        got: "managed heap object",
+                        operation: "integer cell access",
+                    });
+                }
+                addr
             };
-            (address, IntegerWordStorage::at(state, address))
+            if let Some((kind, bytes)) = state.registers.exposed_scalar_at(address) {
+                if bytes != size
+                    || (kind == crate::module::CType::Bool) != boolean
+                    || matches!(kind, crate::module::CType::F32 | crate::module::CType::F64)
+                {
+                    return Err(InterpreterError::InvalidOperand {
+                        message: "integer width or type differs from the addressed scalar".into(),
+                    });
+                }
+                (address, IntegerWordStorage::MachineWord)
+            } else if state.registers.is_retired_scalar_address(address) {
+                return Err(InterpreterError::CbgrViolation {
+                    kind: crate::interpreter::error::CbgrViolationKind::UseAfterFree,
+                    ptr: address,
+                });
+            } else {
+                (address, IntegerWordStorage::at(state, address))
+            }
         };
     if address < 0x1000 {
         return Err(InterpreterError::NullPointer);
@@ -346,14 +387,27 @@ fn atomic_scalar_cell(
             message: format!("misaligned atomic access: ptr=0x{address:x}, size={size}"),
         });
     }
-    if matches!(storage, IntegerWordStorage::ValueField) && size < 8 {
+    if matches!(storage, IntegerWordStorage::ValueField) {
         // SAFETY: this live managed cell owns a complete aligned Value.
         // Validate its tag atomically at the same width as all updates.
         let slot = unsafe { &*(address as *const std::sync::atomic::AtomicU64) };
         let value = Value::from_bits(slot.load(std::sync::atomic::Ordering::Relaxed));
-        if !(if boolean { value.is_bool() } else { value.is_inline_int() }) {
+        let compatible = if boolean {
+            value.is_bool()
+        } else if size < 8 {
+            value.is_inline_int()
+        } else {
+            value.try_as_i64().is_some()
+        };
+        if !compatible {
             return Err(InterpreterError::TypeMismatch {
-                expected: if boolean { "Bool" } else { "narrow inline integer" },
+                expected: if boolean {
+                    "Bool"
+                } else if size < 8 {
+                    "narrow inline integer"
+                } else {
+                    "64-bit integer"
+                },
                 got: "incompatible managed slot",
                 operation: "atomic access",
             });
@@ -373,7 +427,11 @@ pub(in super::super) fn handle_atomic_store(
 
     let reference = state.get_reg(ptr_reg);
     let operand = state.get_reg(val_reg);
-    let val = operand.as_i64();
+    let val = operand.try_as_i64().ok_or(InterpreterError::TypeMismatch {
+        expected: "integer",
+        got: "non-integer operand",
+        operation: "atomic store",
+    })?;
 
     let (ptr, storage) = atomic_cell(state, reference, size, Capabilities::WRITE)?;
 
@@ -427,9 +485,22 @@ pub(in super::super) fn handle_atomic_cas(
     let size = read_u8(state)?;
 
     let reference = state.get_reg(ptr_reg);
-    let expected = state.get_reg(expected_reg).as_i64();
+    let expected = state
+        .get_reg(expected_reg)
+        .try_as_i64()
+        .ok_or(InterpreterError::TypeMismatch {
+            expected: "integer",
+            got: "non-integer expected operand",
+            operation: "atomic compare-exchange",
+        })?;
     let desired_value = state.get_reg(desired_reg);
-    let desired = desired_value.as_i64();
+    let desired = desired_value
+        .try_as_i64()
+        .ok_or(InterpreterError::TypeMismatch {
+            expected: "integer",
+            got: "non-integer desired operand",
+            operation: "atomic compare-exchange",
+        })?;
 
     let (ptr, storage) = atomic_cell(state, reference, size, Capabilities::READ | Capabilities::WRITE)?;
 

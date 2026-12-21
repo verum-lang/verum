@@ -12,7 +12,7 @@ use verum_llvm::{
 };
 use verum_vbc::{
     Instruction, Reg, encoding::decode_reg,
-    instruction::{CbgrSubOpcode as Cbgr, MemSubOpcode},
+    instruction::{CbgrSubOpcode as Cbgr, MemSubOpcode, SyncSubOpcode},
     value::Capabilities,
 };
 
@@ -90,6 +90,14 @@ fn write_operand(instruction: &Instruction) -> Option<Reg> {
         Instruction::DerefMut { ref_reg, .. } => Some(*ref_reg),
         Instruction::RetainCopy { counter, .. } => Some(*counter),
         Instruction::PtrWriteRecord { address, .. } => Some(*address),
+        Instruction::AtomicStore { ptr, .. } | Instruction::AtomicCas { ptr, .. } => Some(*ptr),
+        Instruction::SyncExtended { sub_op, operands }
+            if *sub_op == SyncSubOpcode::AtomicRmw as u8 =>
+        {
+            let mut pos = 0;
+            decode_reg(operands, &mut pos).ok()?;
+            decode_reg(operands, &mut pos).ok()
+        }
         Instruction::MemExtended { sub_op, operands } => {
             use MemSubOpcode as Mem;
 

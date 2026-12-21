@@ -185,3 +185,98 @@ fn mutable_checked_and_unsafe_borrows_keep_their_wire_permissions() {
         assert!(diagnostic.contains("CBGR: write through a read-only reference"), "{diagnostic}");
     }
 }
+
+#[test]
+fn atomic_writes_check_readonly_local_borrow_grants_and_preserve_mutable_register_storage() {
+    // Positive: local & record-field atomic load/CAS/store across call boundaries on both tiers.
+    let positive = r#"
+        @intrinsic("atomic_load_u32")
+        fn atomic_load_u32(ptr: *const UInt32, order: UInt8) -> UInt32;
+        @intrinsic("atomic_store_u32")
+        fn atomic_store_u32(ptr: *mut UInt32, val: UInt32, order: UInt8);
+        @intrinsic("atomic_cas_u32")
+        fn atomic_cas_u32(ptr: *mut UInt32, expected: UInt32, desired: UInt32,
+                          success_order: UInt8, failure_order: UInt8) -> (UInt32, Bool);
+
+        type Counter is { guard: UInt32, count: UInt32 };
+
+        fn bump_u32(ptr: *mut UInt32, delta: UInt32) -> UInt32 {
+            let cur = atomic_load_u32(ptr as *const UInt32, 1_u8);
+            let (old, ok) = atomic_cas_u32(ptr, cur, cur + delta, 3_u8, 0_u8);
+            if !ok || old != cur { return 0_u32; }
+            atomic_store_u32(ptr, cur + delta + 1_u32, 2_u8);
+            atomic_load_u32(ptr as *const UInt32, 1_u8)
+        }
+
+        fn main() -> Int {
+            let mut local: UInt32 = 10_u32;
+            let a = bump_u32(&mut local as *mut UInt32, 20_u32);
+            if a != 31_u32 || local != 31_u32 { return 1; }
+
+            let mut counter = Counter { guard: 99_u32, count: 11_u32 };
+            let b = bump_u32(&mut counter.count as *mut UInt32, 30_u32);
+            if b != 42_u32 || counter.count != 42_u32 || counter.guard != 99_u32 { return 2; }
+            (a + b) as Int
+        }
+    "#;
+    let pos_mod = source_image::module(positive);
+    let pos_entry = pos_mod.find_function_by_name("main").unwrap();
+    let mut vm = verum_vbc::interpreter::Interpreter::new(pos_mod.clone().into());
+    assert_eq!(vm.execute_function(pos_entry).unwrap().try_as_i64(), Some(73));
+    source_image::run_module(pos_mod, |_| {});
+
+    // Negative: atomic store, CAS, and RMW through a shared borrow cast to *mut must abort on Tier 1
+    // and return CapabilityDenied on Tier 0.
+    for (name, call_body) in [
+        (
+            "atomic_store_u32",
+            "atomic_store_u32(address, 73_u32, 2_u8);",
+        ),
+        (
+            "atomic_cas_u32",
+            "let _ = atomic_cas_u32(address, 11_u32, 73_u32, 3_u8, 0_u8);",
+        ),
+        (
+            "atomic_fetch_add_u32",
+            "let _ = atomic_fetch_add_u32(address, 1_u32, 3_u8);",
+        ),
+    ] {
+        let source = format!(
+            r#"
+            @intrinsic("atomic_store_u32")
+            fn atomic_store_u32(ptr: *mut UInt32, val: UInt32, order: UInt8);
+            @intrinsic("atomic_cas_u32")
+            fn atomic_cas_u32(ptr: *mut UInt32, expected: UInt32, desired: UInt32,
+                              success_order: UInt8, failure_order: UInt8) -> (UInt32, Bool);
+            @intrinsic("atomic_fetch_add_u32")
+            fn atomic_fetch_add_u32(ptr: *mut UInt32, val: UInt32, order: UInt8) -> UInt32;
+
+            fn main() -> Int {{
+                let original: UInt32 = 11_u32;
+                let reader = &original;
+                let address = reader as *mut UInt32;
+                unsafe {{ {call_body} }}
+                original as Int
+            }}
+        "#
+        );
+        let module = source_image::module(&source);
+        let entry = module.find_function_by_name("main").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::new(module.clone().into());
+        assert!(
+            matches!(
+                vm.execute_function(entry),
+                Err(verum_vbc::interpreter::InterpreterError::CapabilityDenied { .. })
+            ),
+            "{name}: Tier-0 must deny atomic write through shared borrow"
+        );
+        let child = source_image::execute_module(module, |_| {});
+        assert!(!child.status.success(), "{name}: Tier-1 must abort");
+        let diagnostic = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            diagnostic.contains("CBGR: write through a read-only reference"),
+            "{name}: {:?} {diagnostic}",
+            child.status
+        );
+    }
+}
