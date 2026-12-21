@@ -205,6 +205,7 @@ impl ArrayStorage {
         body: &[I],
         inputs: &mut ContainerInputs,
         selected: impl Fn(u32, u8) -> Maybe<ProjectedReturn>,
+        byte_reader: impl Fn(u32, u8, usize) -> Maybe<(FunctionId, u64)>,
     ) -> Result<()> {
         let reads = self.has_generic_access && !self.straight_line;
         if body.len() > 4096
@@ -221,7 +222,48 @@ impl ArrayStorage {
         {
             return Ok(());
         }
-        for (pc, (reg, site)) in flow.returned_projection_sources(body)? {
+        let mut safe_borrows = verum_common::Set::new();
+        let mut borrow_readers: Map<usize, (usize, usize, usize, FunctionId, u64)> = Map::new();
+        if body.iter().any(|op| matches!(op, I::Ref { .. })) {
+            let mut packed_calls = Map::new();
+            for (pc, op) in body.iter().enumerate() {
+                if let I::Call { func_id, args, dst } = op
+                    && let Some(producer) = selected(*func_id, args.count)
+                    && let ArrayResultFact::Packed {
+                        width: 1,
+                        float: false,
+                        count,
+                    } = producer.fact
+                {
+                    packed_calls.insert(pc, (*dst, producer.target, count));
+                }
+            }
+            if !packed_calls.is_empty() {
+                for (ref_pc, (base, view, site, call_dst, target, consumer_pc, arg_index)) in
+                    flow.packed_return_borrows(body, &packed_calls)?
+                {
+                    if !self.list_borrows.contains_key(&ref_pc) {
+                        self.projection_calls.insert(site, (call_dst, target));
+                        self.list_borrows.insert(ref_pc, (base, view));
+                        if let I::Call { func_id, args, .. } = &body[consumer_pc]
+                            && let Some((reader_id, reader_count)) =
+                                byte_reader(*func_id, args.count, arg_index)
+                            && reader_count == view.count
+                        {
+                            safe_borrows.insert(ref_pc);
+                            borrow_readers.insert(
+                                ref_pc,
+                                (site, consumer_pc, arg_index, reader_id, reader_count),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let (projections, closed_borrows) =
+            flow.returned_projection_sources_with_borrows(body, &safe_borrows)?;
+        let mut relied_sites = verum_common::Set::new();
+        for (pc, (reg, site)) in projections {
             let read = matches!(body[pc], I::GetE { .. });
             if read && !reads {
                 continue;
@@ -260,32 +302,44 @@ impl ArrayStorage {
             if read {
                 self.closed_reads.insert(site, producer);
             }
+            relied_sites.insert(site);
             self.projection_calls.insert(site, (*dst, producer.target));
             inputs.insert(pc, (reg, Some(producer.fact)));
         }
-        if body.iter().any(|op| matches!(op, I::Ref { .. })) {
-            let mut packed_calls = Map::new();
-            for (pc, op) in body.iter().enumerate() {
-                if let I::Call { func_id, args, dst } = op
-                    && let Some(producer) = selected(*func_id, args.count)
-                    && let ArrayResultFact::Packed {
+        if reads {
+            for site in closed_borrows {
+                let I::Call { func_id, args, dst } = &body[site] else {
+                    continue;
+                };
+                let Some(producer) = selected(*func_id, args.count) else {
+                    continue;
+                };
+                if !matches!(
+                    producer.fact,
+                    ArrayResultFact::Packed {
                         width: 1,
                         float: false,
-                        count,
-                    } = producer.fact
-                {
-                    packed_calls.insert(pc, (*dst, producer.target, count));
-                }
-            }
-            if !packed_calls.is_empty() {
-                for (ref_pc, (base, view, site, call_dst, target)) in
-                    flow.packed_return_borrows(body, &packed_calls)?
-                {
-                    if !self.list_borrows.contains_key(&ref_pc) {
-                        self.projection_calls.insert(site, (call_dst, target));
-                        self.list_borrows.insert(ref_pc, (base, view));
+                        ..
                     }
+                ) {
+                    continue;
                 }
+                self.closed_reads.insert(site, producer);
+                self.projection_calls.insert(site, (*dst, producer.target));
+                relied_sites.insert(site);
+            }
+        }
+        for (site, consumer_pc, arg_index, reader_id, reader_count) in borrow_readers.values().copied() {
+            if relied_sites.contains(&site) {
+                if let Some(prior) = self.verified_reader_calls.get(&consumer_pc)
+                    && *prior != (arg_index, reader_id, reader_count)
+                {
+                    return Err(LlvmLoweringError::UnprovenArrayStorage(
+                        "conflicting verified byte reader call edge".into(),
+                    ));
+                }
+                self.verified_reader_calls
+                    .insert(consumer_pc, (arg_index, reader_id, reader_count));
             }
         }
         Ok(())

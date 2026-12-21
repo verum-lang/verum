@@ -2146,9 +2146,13 @@ fn closed_read_authority_binds_call_destination_and_evidence_at_one_site() {
     let mut inputs = ContainerInputs::new();
     let mut storage = ArrayStorage::for_body(&body, &[]);
     storage
-        .returned_projections(&flow, &body, &mut inputs, |id, arity| {
-            (id == 41 && arity == 1).then_some(proof)
-        })
+        .returned_projections(
+            &flow,
+            &body,
+            &mut inputs,
+            |id, arity| (id == 41 && arity == 1).then_some(proof),
+            |_, _, _| None,
+        )
         .unwrap();
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs.get(&2), Some(&(Reg(4), Some(proof.fact))));
@@ -2186,7 +2190,9 @@ fn closed_read_authority_binds_call_destination_and_evidence_at_one_site() {
     assert_eq!(storage.get(Reg(4)), None);
     let mut missing = ArrayStorage::for_body(&body, &[]);
     let mut none = ContainerInputs::new();
-    missing.returned_projections(&flow, &body, &mut none, |_, _| None).unwrap();
+    missing
+        .returned_projections(&flow, &body, &mut none, |_, _| None, |_, _, _| None)
+        .unwrap();
     assert!(none.is_empty());
     assert!(missing.selected_call_result(0, Reg(3), None, Some(&proof)).is_err());
 }
@@ -2492,11 +2498,17 @@ fn returned_list_word_is_confined_to_one_selected_read_origin() {
         let flow = InstructionFlow::build(&module, &body).unwrap();
         let mut inputs = ContainerInputs::new();
         storage
-            .returned_projections(&flow, &body, &mut inputs, |id, arity| match (id, arity) {
-                (40, 0) => Some(list),
-                (41, 0) => Some(packed),
-                _ => None,
-            })
+            .returned_projections(
+                &flow,
+                &body,
+                &mut inputs,
+                |id, arity| match (id, arity) {
+                    (40, 0) => Some(list),
+                    (41, 0) => Some(packed),
+                    _ => None,
+                },
+                |_, _, _| None,
+            )
             .unwrap();
         (storage, inputs)
     };
@@ -3071,4 +3083,276 @@ fn unresolved_generic_type_layout_terminates_reachability_before_dead_packed_arr
         err.to_string().contains("no proof of separate storage"),
         "{err}"
     );
+}
+
+#[test]
+fn acyclic_clone_before_ref_proves_packed_while_prior_or_looped_ref_rejects() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        encoding::encode_reg,
+        instruction::{Instruction as I, MemSubOpcode},
+        types::{TypeId, TypeRef},
+    };
+
+    let module = VbcModule::new("blake3_clone".into());
+    let u32_8 = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::U32)),
+        length: 8,
+    };
+    let mut new_typed_ops = Vec::new();
+    encode_reg(Reg(4), &mut new_typed_ops);
+    encode_reg(Reg(1), &mut new_typed_ops);
+    new_typed_ops.push(4); // format: width=4 (U32), float=false
+    encode_reg(Reg(2), &mut new_typed_ops);
+    let new_typed = I::MemExtended {
+        sub_op: MemSubOpcode::NewTypedArray.to_byte(),
+        operands: new_typed_ops,
+    };
+    let clone_op = I::CloneTyped {
+        dst: Reg(5),
+        src: Reg(4),
+        type_ref: u32_8,
+    };
+    let expected = ArrayResultFact::Packed {
+        width: 4,
+        float: false,
+        count: 8,
+    };
+
+    // Positive: acyclic `NewTypedArray r4 -> CloneTyped(r5, r4) -> Ref(r6, r4)`
+    // matches `Blake3.new` copying `key` before passing `&key` downstream.
+    let acyclic = [
+        I::LoadSmallI { dst: Reg(1), value: 8 },
+        I::LoadSmallI { dst: Reg(2), value: 0 },
+        new_typed.clone(),
+        clone_op.clone(),
+        I::Ref { dst: Reg(6), src: Reg(4) },
+        I::Ret { value: Reg(5) },
+    ];
+    let flow = InstructionFlow::build(&module, &acyclic).unwrap();
+    let (inputs, _) = flow.packed_projections(&acyclic, &ContainerInputs::new()).unwrap();
+    assert_eq!(inputs.get(&3), Some(&(Reg(4), Some(expected))));
+
+    // Negative 1: taking `&r4` BEFORE `NewTypedArray r4` exposes r4's stack slot.
+    let prior_ref = [
+        I::Ref { dst: Reg(6), src: Reg(4) },
+        I::LoadSmallI { dst: Reg(1), value: 8 },
+        I::LoadSmallI { dst: Reg(2), value: 0 },
+        new_typed.clone(),
+        clone_op.clone(),
+        I::Ret { value: Reg(5) },
+    ];
+    let flow = InstructionFlow::build(&module, &prior_ref).unwrap();
+    let (inputs, _) = flow.packed_projections(&prior_ref, &ContainerInputs::new()).unwrap();
+    assert_eq!(inputs.get(&4), Some(&(Reg(4), None)));
+
+    // Negative 2: loop backedge from after `Ref(r6, r4)` back to `NewTypedArray r4`
+    // propagates `r4` into `exposed_places` on iteration 2 and retracts the proof.
+    let looped = [
+        I::LoadSmallI { dst: Reg(1), value: 8 },
+        I::LoadSmallI { dst: Reg(2), value: 0 },
+        new_typed,
+        clone_op,
+        I::Ref { dst: Reg(6), src: Reg(4) },
+        I::JmpIf { cond: Reg(0), offset: -3 },
+        I::Ret { value: Reg(5) },
+    ];
+    let flow = InstructionFlow::build(&module, &looped).unwrap();
+    let (inputs, _) = flow.packed_projections(&looped, &ContainerInputs::new()).unwrap();
+    assert_eq!(inputs.get(&3), Some(&(Reg(4), None)));
+
+    // Positive (Blake3.new shape): NewList -> Call -> GetE -> ListPush -> Mov
+    // -> TryBegin (rethrow-only cleanup) -> New -> CloneTyped([U32; 8]) -> Ref.
+    let u32_8 = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::U32)),
+        length: 8,
+    };
+    let list_builder = [
+        I::NewList { dst: Reg(0), capacity_hint: 8 },
+        I::Call {
+            dst: Reg(1),
+            func_id: 99,
+            args: verum_vbc::instruction::RegRange::new(Reg(0), 0),
+        },
+        I::LoadSmallI { dst: Reg(2), value: 0 },
+        I::GetE { dst: Reg(3), arr: Reg(1), idx: Reg(2) },
+        I::ListPush { list: Reg(0), val: Reg(3) },
+        I::Mov { dst: Reg(4), src: Reg(0) },
+        I::TryBegin { handler_offset: 6 },
+        I::CloneTyped { dst: Reg(5), src: Reg(4), type_ref: u32_8.clone() },
+        I::Ref { dst: Reg(6), src: Reg(4) },
+        I::DropTyped { src: Reg(4), type_ref: u32_8.clone() },
+        I::TryEnd,
+        I::Jmp { offset: 3 },
+        I::DropTyped { src: Reg(4), type_ref: u32_8.clone() },
+        I::RethrowException,
+        I::Ret { value: Reg(5) },
+    ];
+    let flow = InstructionFlow::build(&module, &list_builder).unwrap();
+    let (inputs, _) = flow.packed_projections(&list_builder, &ContainerInputs::new()).unwrap();
+    assert_eq!(inputs.get(&7), Some(&(Reg(4), Some(ArrayResultFact::List))));
+
+    // Negative: mixing NewList and NewTypedArray on joined paths into CloneTyped
+    // produces unknown geometry (None), refusing any unchecked copy fallback.
+    let mut mixed_ops = Vec::new();
+    encode_reg(Reg(4), &mut mixed_ops);
+    encode_reg(Reg(1), &mut mixed_ops);
+    mixed_ops.push(4);
+    encode_reg(Reg(2), &mut mixed_ops);
+    let mixed = [
+        I::LoadSmallI { dst: Reg(1), value: 8 },
+        I::LoadSmallI { dst: Reg(2), value: 0 },
+        I::JmpIf { cond: Reg(0), offset: 3 },
+        I::NewList { dst: Reg(4), capacity_hint: 8 },
+        I::Jmp { offset: 2 },
+        I::MemExtended { sub_op: MemSubOpcode::NewTypedArray.to_byte(), operands: mixed_ops },
+        I::CloneTyped { dst: Reg(5), src: Reg(4), type_ref: u32_8 },
+        I::Ret { value: Reg(5) },
+    ];
+    let flow = InstructionFlow::build(&module, &mixed).unwrap();
+    let (inputs, _) = flow.packed_projections(&mixed, &ContainerInputs::new()).unwrap();
+    assert_eq!(inputs.get(&6), Some(&(Reg(4), None)));
+}
+
+#[test]
+fn returned_packed_array_survives_verified_readonly_byte_borrow_and_rejects_unverified_or_mutating_use() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        FunctionId,
+        instruction::{Instruction as I, RegRange},
+        types::{TypeId, TypeRef},
+    };
+
+    let module = VbcModule::new("caching_sha2_borrows".into());
+    let u8_32 = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::U8)),
+        length: 32,
+    };
+    let proof = packed_returns::ProjectedReturn {
+        target: FunctionId(41),
+        fact: ArrayResultFact::Packed {
+            width: 1,
+            float: false,
+            count: 32,
+        },
+        edge: None,
+        receiver: None,
+    };
+    let reader_id = FunctionId(77);
+    let make_body = |extra: I| {
+        vec![
+            // Producer A (pc 0): borrowed read-only by reader (pc 4) AND read by GetE (pc 11).
+            I::Call {
+                dst: Reg(1),
+                func_id: 41,
+                args: RegRange::new(Reg(0), 1),
+            },
+            I::Mov { dst: Reg(2), src: Reg(1) },
+            I::Ref { dst: Reg(3), src: Reg(2) },
+            I::Mov { dst: Reg(4), src: Reg(3) },
+            I::Call {
+                dst: Reg(5),
+                func_id: 77,
+                args: RegRange::new(Reg(4), 1),
+            },
+            // Producer B (pc 5): borrowed read-only by reader (pc 9) with NO GetE, only DropTyped.
+            I::Call {
+                dst: Reg(6),
+                func_id: 41,
+                args: RegRange::new(Reg(0), 1),
+            },
+            I::Mov { dst: Reg(7), src: Reg(6) },
+            I::Ref { dst: Reg(8), src: Reg(7) },
+            I::Mov { dst: Reg(9), src: Reg(8) },
+            I::Call {
+                dst: Reg(10),
+                func_id: 77,
+                args: RegRange::new(Reg(9), 1),
+            },
+            I::JmpIf { cond: Reg(0), offset: 2 },
+            I::GetE { dst: Reg(11), arr: Reg(2), idx: Reg(0) },
+            extra,
+            I::DropTyped { src: Reg(7), type_ref: u8_32.clone() },
+            I::DropTyped { src: Reg(2), type_ref: u8_32.clone() },
+            I::Ret { value: Reg(11) },
+        ]
+    };
+
+    // Positive: verified read-only `byte_reads` callee admits both producers and the GetE read.
+    let body = make_body(I::Nop);
+    let flow = InstructionFlow::build(&module, &body).unwrap();
+    let mut storage = ArrayStorage::for_body(&body, &[]);
+    let mut inputs = ContainerInputs::new();
+    storage
+        .returned_projections(
+            &flow,
+            &body,
+            &mut inputs,
+            |id, arity| (id == 41 && arity == 1).then_some(proof),
+            |id, arity, arg| (id == 77 && arity == 1 && arg == 0).then_some((reader_id, 32)),
+        )
+        .unwrap();
+    assert_eq!(inputs.get(&11), Some(&(Reg(2), Some(proof.fact))));
+    assert!(storage.list_borrows.contains_key(&2));
+    assert!(storage.list_borrows.contains_key(&7));
+    assert_eq!(storage.verified_reader_calls.get(&4), Some(&(0, reader_id, 32)));
+    assert_eq!(storage.verified_reader_calls.get(&9), Some(&(0, reader_id, 32)));
+    storage.selected_call_result(0, Reg(1), None, Some(&proof)).unwrap();
+    storage.selected_call_result(5, Reg(6), None, Some(&proof)).unwrap();
+
+    // Negative 1: unverified callee (byte_reader returns None) rejects GetE and closed_reads.
+    let mut unverified = ArrayStorage::for_body(&body, &[]);
+    let mut unverified_inputs = ContainerInputs::new();
+    unverified
+        .returned_projections(
+            &flow,
+            &body,
+            &mut unverified_inputs,
+            |id, arity| (id == 41 && arity == 1).then_some(proof),
+            |_, _, _| None,
+        )
+        .unwrap();
+    assert!(unverified_inputs.is_empty());
+    assert!(unverified.verified_reader_calls.is_empty());
+    assert!(unverified.selected_call_result(0, Reg(1), None, Some(&proof)).is_err());
+    assert!(unverified.selected_call_result(5, Reg(6), None, Some(&proof)).is_err());
+
+    // Negative 2: mismatched byte count (16 != 32) rejects GetE and closed_reads.
+    let mut wrong_count = ArrayStorage::for_body(&body, &[]);
+    let mut wrong_inputs = ContainerInputs::new();
+    wrong_count
+        .returned_projections(
+            &flow,
+            &body,
+            &mut wrong_inputs,
+            |id, arity| (id == 41 && arity == 1).then_some(proof),
+            |id, arity, arg| (id == 77 && arity == 1 && arg == 0).then_some((reader_id, 16)),
+        )
+        .unwrap();
+    assert!(wrong_inputs.is_empty());
+    assert!(wrong_count.verified_reader_calls.is_empty());
+    assert!(wrong_count.selected_call_result(0, Reg(1), None, Some(&proof)).is_err());
+
+    // Negative 3: later mutation or unverified escape withdraws BOTH GetE and closed_reads.
+    for bad_op in [
+        I::SetE { arr: Reg(2), idx: Reg(0), value: Reg(11) },
+        I::RefLocal { dst: Reg(12), src: Reg(2) },
+        I::Ret { value: Reg(2) },
+    ] {
+        let bad_body = make_body(bad_op);
+        let bad_flow = InstructionFlow::build(&module, &bad_body).unwrap();
+        let mut rejected = ArrayStorage::for_body(&bad_body, &[]);
+        let mut bad_inputs = ContainerInputs::new();
+        rejected
+            .returned_projections(
+                &bad_flow,
+                &bad_body,
+                &mut bad_inputs,
+                |id, arity| (id == 41 && arity == 1).then_some(proof),
+                |id, arity, arg| (id == 77 && arity == 1 && arg == 0).then_some((reader_id, 32)),
+            )
+            .unwrap();
+        assert!(bad_inputs.is_empty());
+        assert!(rejected.selected_call_result(0, Reg(1), None, Some(&proof)).is_err());
+    }
 }

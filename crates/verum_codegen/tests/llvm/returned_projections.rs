@@ -262,4 +262,33 @@ fn loop_reads_are_bound_to_one_private_result_despite_other_containers() {
     let mut bad = body.clone();
     bad[14] = I::Ret { value: Reg(3) };
     assert!(projections(&bad).is_empty());
+
+    // RefListElement on an unrelated container preserves a returned array's
+    // checked GetE reads, while projecting the returned array itself or a
+    // malformed encoding rejects.
+    let mut with_elem = body.to_vec();
+    with_elem.insert(
+        2,
+        I::CbgrExtended {
+            sub_op: C::RefListElement.to_byte(),
+            operands: vec![9, 8, 1, 1],
+        },
+    );
+    let elem_uses = projections(&with_elem);
+    assert_eq!(elem_uses.get(&7), Some(&(Reg(4), 3)));
+    assert_eq!(elem_uses.get(&14), Some(&(Reg(4), 3)));
+
+    let mut bad_elem = with_elem.clone();
+    bad_elem[2] = I::CbgrExtended {
+        sub_op: C::RefListElement.to_byte(),
+        operands: vec![9, 8, 1, 1, 0], // trailing garbage
+    };
+    assert!(projections(&bad_elem).is_empty());
+
+    let mut escape_elem = body.to_vec();
+    escape_elem[7] = I::CbgrExtended {
+        sub_op: C::RefListElement.to_byte(),
+        operands: vec![9, 4, 1, 1], // exposes returned array r4
+    };
+    assert!(projections(&escape_elem).is_empty());
 }

@@ -69,6 +69,9 @@ pub(super) struct ArrayReturns<'ctx> {
     pub text: Set<u32>,
     /// Closed-world concrete record `[Byte; N]` fields proven packed everywhere.
     pub sealed_record_fields: sealed_fields::SealedRecordFields,
+    /// Selected source callees proven by `byte_borrows::reads` to perform only
+    /// read-only `GetE` on Cell(1) `[Byte; count]` parameters.
+    pub byte_readers: Map<FunctionValue<'ctx>, (verum_vbc::module::FunctionId, Map<usize, u64>)>,
 }
 
 /// Direct Text extent queries read the Text header. In mixed bodies
@@ -241,6 +244,33 @@ pub(super) fn selected_source_returns<'ctx>(
             && !target.get_type().is_var_arg()
         {
             returns.copies.insert(target, copy);
+        }
+        if !target.get_type().is_var_arg()
+            && descriptor.calling_convention == verum_vbc::module::CallingConvention::C
+            && descriptor.contexts.is_empty()
+            && descriptor.closure_capture_count.is_none()
+            && !descriptor.is_generic
+            && descriptor.type_params.is_empty()
+            && descriptor.invocation_type_params == 0
+            && !descriptor.is_generator
+            && !descriptor.is_gpu_only
+            && descriptor.suspend_point_count == 0
+            && !descriptor.requires_intrinsic_implementation()
+            && descriptor.has_definition()
+            && module
+                .get_function(descriptor.id)
+                .is_some_and(|d| std::ptr::eq(d, descriptor))
+            && let Some((counts, modes)) =
+                byte_borrows::reads(Some(module), body, &descriptor.params)
+        {
+            let cell1: Map<usize, u64> = counts
+                .into_iter()
+                .filter(|(reg, _)| modes.get(reg) == Some(&ReadStorage::Cell(1)))
+                .map(|(reg, count)| (usize::from(reg.0), count))
+                .collect();
+            if !cell1.is_empty() {
+                returns.byte_readers.insert(target, (descriptor.id, cell1));
+            }
         }
         match normalize_byte_array(Some(module), &descriptor.return_type).as_ref() {
             TypeRef::Array { .. } => {
@@ -452,6 +482,9 @@ pub(super) struct ArrayStorage {
     // container operation, field copy or separate array-valued call.
     private_byte_output: Maybe<Reg>,
     pub(super) projection_calls: Map<usize, (Reg, verum_vbc::module::FunctionId)>,
+    /// Verified read-only `byte_reads` call edges (`call_pc -> (arg_index, callee_id, count)`)
+    /// whose preceding `Ref` in `list_borrows` was treated as non-escaping for its packed producer.
+    pub(super) verified_reader_calls: Map<usize, (usize, verum_vbc::module::FunctionId, u64)>,
     // A read-only call can coexist with unrelated generic operations. The
     // corresponding native edge in projection_calls must still be discharged.
     closed_reads: Map<usize, packed_returns::ProjectedReturn>,

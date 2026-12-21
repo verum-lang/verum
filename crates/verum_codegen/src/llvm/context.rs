@@ -3273,12 +3273,30 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 storage.admit_byte_output(flow, body, parameters.len(), proof)?;
             }
             storage.has_projection_slots = own.is_some_and(|proof| proof.receiver.is_some());
-            storage.returned_projections(flow, body, inputs, |id, arity| {
-                let callee = self.resolve_call_declaration(id).ok()?;
-                let target = self.resolve_func_id(callee.id.0)?;
-                let proof = returns.projections.get(&target)?;
-                (proof.target == callee.id && callee.params.len() == usize::from(arity)).then_some(*proof)
-            })?;
+            storage.returned_projections(
+                flow,
+                body,
+                inputs,
+                |id, arity| {
+                    let callee = self.resolve_call_declaration(id).ok()?;
+                    let target = self.resolve_func_id(callee.id.0)?;
+                    let proof = returns.projections.get(&target)?;
+                    (proof.target == callee.id && callee.params.len() == usize::from(arity))
+                        .then_some(*proof)
+                },
+                |id, arity, arg_index| {
+                    let callee = self.resolve_call_declaration(id).ok()?;
+                    if callee.params.len() != usize::from(arity) {
+                        return None;
+                    }
+                    let target = self.resolve_func_id(callee.id.0)?;
+                    let (reader_id, params) = returns.byte_readers.get(&target)?;
+                    if *reader_id != callee.id {
+                        return None;
+                    }
+                    params.get(&arg_index).copied().map(|count| (*reader_id, count))
+                },
+            )?;
         }
         if let Some(&copy) = returns.copies.get(&self.function())
             && let (Some(module), Some(id)) = (self.vbc_module(), self.vbc_function_id)

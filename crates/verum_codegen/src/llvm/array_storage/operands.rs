@@ -70,6 +70,18 @@ impl Operands {
         let mut result = Self::default();
         let mut cursor = 0;
         result.assignment = match CbgrSubOpcode::from_byte(*sub_op)? {
+            CbgrSubOpcode::RefListElement => {
+                let ([dst, container, index], _) =
+                    verum_vbc::encoding::decode_element_projection(operands, &mut cursor).ok()?;
+                if cursor != operands.len() {
+                    return None;
+                }
+                // An element projection exposes its container and index, not the
+                // address of the register holding the container.
+                result.escapes.push(container);
+                result.escapes.push(index);
+                Assignment::Overwrite(dst)
+            }
             CbgrSubOpcode::RefField => {
                 let ([dst, base], _) = verum_vbc::encoding::decode_record_field_projection(
                     operands, &mut cursor,

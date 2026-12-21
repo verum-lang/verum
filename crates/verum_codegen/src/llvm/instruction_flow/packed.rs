@@ -15,13 +15,19 @@ use verum_vbc::{
 /// authorizes a projection. Possible aliases still invalidate it on release.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Origins {
-    possible: u16,
-    exact: u16,
+    possible: u64,
+    exact: u64,
 }
 
 type Slots = Map<Reg, Origins>;
 
-fn invalidate(slots: &mut Slots, released: u16) {
+#[derive(Clone, Default)]
+struct FlowState {
+    slots: Slots,
+    exposed_places: Set<Reg>,
+}
+
+fn invalidate(slots: &mut Slots, released: u64) {
     if released != 0 {
         for origin in slots.values_mut() {
             if origin.exact & released != 0 {
@@ -57,6 +63,16 @@ fn merge(previous: &mut Slots, incoming: &Slots) -> bool {
     changed
 }
 
+fn merge_state(previous: &mut FlowState, incoming: &FlowState) -> bool {
+    let mut changed = merge(&mut previous.slots, &incoming.slots);
+    for &reg in &incoming.exposed_places {
+        if previous.exposed_places.insert(reg) {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Symbolic call sites carry no layout. Only a separately checked native
 /// producer can discharge a call dependency, at the exact use or return.
 #[derive(Default)]
@@ -64,6 +80,7 @@ struct PackedTrace {
     pub inputs: ContainerInputs,
     pub slots: Set<(usize, Reg)>,
     pub projections: Map<usize, (Reg, usize)>,
+    pub closed_borrows: Set<usize>,
     pub returned: Maybe<(usize, Maybe<ArrayResultFact>, Maybe<(usize, Reg)>)>,
 }
 
@@ -83,7 +100,7 @@ impl InstructionFlow {
         body: &[I],
         field_inputs: &ContainerInputs,
     ) -> Result<(ContainerInputs, Set<(usize, Reg)>)> {
-        let trace = self.trace_packed(body, TraceKind::Local, Some(field_inputs))?;
+        let trace = self.trace_packed(body, TraceKind::Local, Some(field_inputs), None)?;
         Ok((trace.inputs, trace.slots))
     }
 
@@ -91,21 +108,31 @@ impl InstructionFlow {
         &self,
         body: &[I],
     ) -> Result<Maybe<(usize, Maybe<ArrayResultFact>, Maybe<(usize, Reg)>)>> {
-        Ok(self.trace_packed(body, TraceKind::Return, None)?.returned)
+        Ok(self.trace_packed(body, TraceKind::Return, None, None)?.returned)
     }
 
+    #[cfg(test)]
     pub(in crate::llvm) fn returned_projection_sources(
         &self,
         body: &[I],
     ) -> Result<Map<usize, (Reg, usize)>> {
-        Ok(self.trace_packed(body, TraceKind::Call, None)?.projections)
+        Ok(self.trace_packed(body, TraceKind::Call, None, None)?.projections)
+    }
+
+    pub(in crate::llvm) fn returned_projection_sources_with_borrows(
+        &self,
+        body: &[I],
+        safe_borrows: &Set<usize>,
+    ) -> Result<(Map<usize, (Reg, usize)>, Set<usize>)> {
+        let trace = self.trace_packed(body, TraceKind::Call, None, Some(safe_borrows))?;
+        Ok((trace.projections, trace.closed_borrows))
     }
 
     pub(in crate::llvm) fn method_read_sources(
         &self,
         body: &[I],
     ) -> Result<Map<usize, (Reg, usize)>> {
-        Ok(self.trace_packed(body, TraceKind::Method, None)?.projections)
+        Ok(self.trace_packed(body, TraceKind::Method, None, None)?.projections)
     }
 
     fn trace_packed(
@@ -113,9 +140,20 @@ impl InstructionFlow {
         body: &[I],
         kind: TraceKind,
         field_inputs: Maybe<&ContainerInputs>,
+        safe_borrows: Maybe<&Set<usize>>,
     ) -> Result<PackedTrace> {
         let include_calls = kind != TraceKind::Local;
         let track_return = kind == TraceKind::Return;
+        let track_local_lists = kind == TraceKind::Local
+            && body.iter().any(|op| {
+                matches!(
+                    op,
+                    I::CloneTyped {
+                        type_ref: verum_vbc::types::TypeRef::Array { .. },
+                        ..
+                    }
+                )
+            });
         let mut trace = PackedTrace::default();
         if body.len() > 4096 || body.is_empty() {
             return Ok(trace);
@@ -132,6 +170,7 @@ impl InstructionFlow {
                             if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray)))
                         || matches!(op, I::InitMemory { type_ref: verum_vbc::types::TypeRef::Array { element, .. }, .. }
                             if verum_vbc::array_storage::PackedElement::for_element(element).is_some())
+                        || (track_local_lists && matches!(op, I::NewList { .. }))
                 }))
         {
             return Ok(trace);
@@ -157,15 +196,16 @@ impl InstructionFlow {
         // also depends on *all* uses of the call result. No alias may reach
         // an unclassified read, escape or store anywhere on the CFG.
         let check_reads = include_calls && !track_return
-            && body.iter().any(|op| matches!(op, I::GetE { .. }));
-        let mut rejected = 0u16;
+            && (body.iter().any(|op| matches!(op, I::GetE { .. }))
+                || safe_borrows.is_some_and(|s| !s.is_empty()));
+        let mut rejected = 0u64;
         let inputs = &mut trace.inputs;
         let mut operations = List::with_capacity(body.len());
         let mut allocations = Map::new();
         let mut shapes = List::new();
-        let mut exposed = Set::new();
         let mut receivers = Map::new();
         let mut obligations = Map::new();
+        let mut borrow_producers = Map::new();
         let mut local = ArrayResultFacts::default();
         let cleanups = super::unwind_cleanup_ranges(body);
         for (pc, op) in body.iter().enumerate() {
@@ -192,7 +232,7 @@ impl InstructionFlow {
                 // An opaque instruction may expose any place. Its successors
                 // cannot acquire new authority, even from a fresh allocation.
                 // Earlier projections are unaffected unless a path leads back.
-                rejected = u16::MAX;
+                rejected = u64::MAX;
                 local.clear();
                 operations.push(None);
                 continue;
@@ -237,39 +277,44 @@ impl InstructionFlow {
                 }
             } else if include_calls && let I::Call { dst, .. } = op {
                 operands.assignment = Assignment::Allocate(*dst);
+            } else if track_local_lists && let I::NewList { dst, .. } = op {
+                operands.assignment = Assignment::Allocate(*dst);
             }
             if let Assignment::Allocate(dst) = operands.assignment {
-                if shapes.len() >= u16::BITS as usize {
+                if shapes.len() >= u64::BITS as usize {
                     return Ok(PackedTrace::default());
                 }
-                allocations.insert(pc, 1u16 << shapes.len());
+                allocations.insert(pc, 1u64 << shapes.len());
                 let prior = receivers.get(&dst).copied().map(|site| (site, dst));
                 let shape = if matches!(op, I::Call { .. } | I::CallM { .. }) {
                     None
+                } else if track_local_lists && matches!(op, I::NewList { .. }) {
+                    Some(ArrayResultFact::List)
                 } else {
                     local.get(dst)
                 };
                 shapes.push((shape, prior, pc));
             }
-            if let I::CallM { receiver, args, .. } = op {
+            if let I::CallM { receiver, .. } = op {
                 // A previous method receiver is the only address exposure
                 // that can be disproved from the final LLVM alloca. Passing
-                // the same register among the arguments remains an escape.
+                // the same register among the arguments remains an escape
+                // tracked flow-sensitively in `exposed_places`.
                 receivers.entry(*receiver).or_insert(pc);
-                exposed.extend(args.iter());
-            } else if operands.takes_places {
-                exposed.extend(operands.escapes.iter().copied());
             }
             operations.push(Some(operands));
         }
         self.propagate(
             body,
-            Some(Slots::new()),
+            Some(FlowState::default()),
             &None,
             |block, state| {
                 for pc in block {
                     // A new predecessor can invalidate a tentative use.
-                    if include_calls { trace.projections.remove(&pc); }
+                    if include_calls {
+                        trace.projections.remove(&pc);
+                        borrow_producers.remove(&pc);
+                    }
                     if exit.is_some_and(|(end, _)| end == pc) {
                         trace.returned = None;
                     }
@@ -277,13 +322,14 @@ impl InstructionFlow {
                         *state = None;
                         continue;
                     };
-                    let Some(slots) = state.as_mut() else {
+                    let Some(flow_state) = state.as_mut() else {
                         // Retract a tentative result if a later predecessor
                         // reaches this block through an opaque instruction.
                         inputs.remove(&pc);
                         obligations.remove(&pc);
                         continue;
                     };
+                    let slots = &mut flow_state.slots;
                     if let Some((end, reg)) = exit && end == pc
                         && let Some(origin) = slots.get(&reg)
                         && let Some(site) = origin.exact.checked_ilog2()
@@ -329,56 +375,90 @@ impl InstructionFlow {
                             inputs.remove(&pc);
                         }
                     }
-                    let released = op
-                        .escapes
-                        .iter()
-                        .filter_map(|r| slots.get(r))
-                        .fold(0, |mask, origin| mask | origin.possible);
-                    if check_reads {
-                        // A typed drop ends liveness. Keep its possible bit:
-                        // a subsequent read of any stale alias must reject
-                        // the site, including earlier, individually safe reads.
-                        if !matches!(body[pc], I::DropTyped { .. }) {
-                            rejected |= released;
+                    let is_safe_borrow = safe_borrows.is_some_and(|s| s.contains(&pc))
+                        && matches!(body[pc], I::Ref { .. });
+                    if is_safe_borrow {
+                        if let I::Ref { src, .. } = body[pc]
+                            && let Some(origin) = slots.get(&src)
+                        {
+                            if let Some(bit) = origin.exact.checked_ilog2() {
+                                let producer = shapes[bit as usize].2;
+                                if matches!(body[producer], I::Call { .. }) {
+                                    borrow_producers.insert(pc, producer);
+                                }
+                            } else {
+                                rejected |= origin.possible;
+                            }
                         }
-                        let possible = |r: Reg| slots.get(&r).map_or(0, |o| o.possible);
-                        for &base in op.projection.iter().chain(op.packed_base.iter()) {
-                            rejected |= possible(base);
-                        }
-                        match body[pc] {
-                            I::GetE { arr, .. } => {
-                                if let Some(origin) = slots.get(&arr) {
-                                    if let Some(bit) = origin.exact.checked_ilog2() {
-                                        let producer = shapes[bit as usize].2;
-                                        // The method fact arrives during emission, not in
-                                        // a summary. No earlier PC may consume it, even
-                                        // when an out-of-order jump dominates that read.
-                                        if kind == TraceKind::Method && producer >= pc {
+                    } else {
+                        let released = if let I::ListPush { list, val } = &body[pc]
+                            && track_local_lists
+                            && val != list
+                            && slots
+                                .get(list)
+                                .and_then(|o| o.exact.checked_ilog2())
+                                .is_some_and(|site| {
+                                    shapes[site as usize].0 == Some(ArrayResultFact::List)
+                                })
+                        {
+                            slots.get(val).map_or(0, |origin| origin.possible)
+                        } else {
+                            op.escapes
+                                .iter()
+                                .filter_map(|r| slots.get(r))
+                                .fold(0, |mask, origin| mask | origin.possible)
+                        };
+                        if check_reads {
+                            // A typed drop ends liveness. Keep its possible bit:
+                            // a subsequent read of any stale alias must reject
+                            // the site, including earlier, individually safe reads.
+                            if !matches!(body[pc], I::DropTyped { .. }) {
+                                rejected |= released;
+                            }
+                            let possible = |r: Reg| slots.get(&r).map_or(0, |o| o.possible);
+                            for &base in op.projection.iter().chain(op.packed_base.iter()) {
+                                rejected |= possible(base);
+                            }
+                            match body[pc] {
+                                I::GetE { arr, .. } => {
+                                    if let Some(origin) = slots.get(&arr) {
+                                        if let Some(bit) = origin.exact.checked_ilog2() {
+                                            let producer = shapes[bit as usize].2;
+                                            // The method fact arrives during emission, not in
+                                            // a summary. No earlier PC may consume it, even
+                                            // when an out-of-order jump dominates that read.
+                                            if kind == TraceKind::Method && producer >= pc {
+                                                rejected |= origin.possible;
+                                            } else if matches!(body[producer], I::Call { .. } | I::CallM { .. }) {
+                                                trace.projections.insert(pc, (arr, producer));
+                                            }
+                                        } else {
                                             rejected |= origin.possible;
-                                        } else if matches!(body[producer], I::Call { .. } | I::CallM { .. }) {
-                                            trace.projections.insert(pc, (arr, producer));
                                         }
-                                    } else {
-                                        rejected |= origin.possible;
                                     }
                                 }
+                                I::Len { arr, .. } | I::SetE { arr, .. }
+                                | I::Ret { value: arr }
+                                | I::JmpIf { cond: arr, .. } | I::JmpNot { cond: arr, .. } => {
+                                    rejected |= possible(arr);
+                                }
+                                I::JmpCmp { a, b, .. } => rejected |= possible(a) | possible(b),
+                                // These forms have inputs outside the operand
+                                // roles tracked for a returned array.
+                                I::MemExtended { sub_op, .. }
+                                    if sub_op == MemSubOpcode::X25519ScalarMult.to_byte() => rejected = u64::MAX,
+                                I::CbgrExtended { sub_op, .. }
+                                    if sub_op == CbgrSubOpcode::SliceLen.to_byte() => rejected = u64::MAX,
+                                _ => {}
                             }
-                            I::Len { arr, .. } | I::SetE { arr, .. }
-                            | I::Ret { value: arr }
-                            | I::JmpIf { cond: arr, .. } | I::JmpNot { cond: arr, .. } => {
-                                rejected |= possible(arr);
-                            }
-                            I::JmpCmp { a, b, .. } => rejected |= possible(a) | possible(b),
-                            // These forms have inputs outside the operand
-                            // roles tracked for a returned array.
-                            I::MemExtended { sub_op, .. }
-                                if sub_op == MemSubOpcode::X25519ScalarMult.to_byte() => rejected = u16::MAX,
-                            I::CbgrExtended { sub_op, .. }
-                                if sub_op == CbgrSubOpcode::SliceLen.to_byte() => rejected = u16::MAX,
-                            _ => {}
+                        }
+                        invalidate(slots, released);
+                        if let I::CallM { args, .. } = &body[pc] {
+                            flow_state.exposed_places.extend(args.iter());
+                        } else if op.takes_places {
+                            flow_state.exposed_places.extend(op.escapes.iter().copied());
                         }
                     }
-                    invalidate(slots, released);
                     // A slice does not replace the storage, but it may
                     // escape. Do not certify such a result as private.
                     if track_return && let Some(base) = op.projection
@@ -429,7 +509,7 @@ impl InstructionFlow {
                         let checked_exit = exit.is_some_and(|(_, reg)| reg == dst)
                             && matches!(op.assignment, Assignment::Move(..))
                             && receivers.get(&dst).is_some_and(|site| *site < pc);
-                        if exposed.contains(&dst) || (reused && !fresh && !checked_exit) {
+                        if flow_state.exposed_places.contains(&dst) || (reused && !fresh && !checked_exit) {
                             rejected |= value.possible;
                             invalidate(slots, value.possible);
                         }
@@ -437,7 +517,7 @@ impl InstructionFlow {
                 }
             },
             |previous, incoming| match (previous.as_mut(), incoming) {
-                (Some(prior), Some(next)) => merge(prior, next),
+                (Some(prior), Some(next)) => merge_state(prior, next),
                 (Some(_), None) => {
                     *previous = None;
                     true
@@ -449,6 +529,13 @@ impl InstructionFlow {
             trace.projections.retain(|pc, (_, site)| {
                 !matches!(body[*pc], I::GetE { .. }) || allocations[site] & rejected == 0
             });
+        }
+        if check_reads {
+            for &site in borrow_producers.values() {
+                if allocations[&site] & rejected == 0 {
+                    trace.closed_borrows.insert(site);
+                }
+            }
         }
         trace.slots = obligations.values().copied().collect();
         Ok(trace)
@@ -695,28 +782,28 @@ impl InstructionFlow {
 /// Track the immediate argument preparation, not merely the register that
 /// happened to carry a borrow. No second operand of this call may reach
 /// the owner, even through a possible alias on one incoming branch.
-fn sole_list_argument(
+fn sole_list_argument_site(
     tail: &[I],
     slots: &Slots,
-    bit: u16,
+    bit: u64,
     reference: Reg,
     exposed: &Set<Reg>,
-) -> bool {
+) -> Maybe<(usize, usize)> {
     let owner = |reg: Reg| {
         slots
             .get(&reg)
             .is_some_and(|origin| origin.possible & bit != 0)
     };
     if owner(reference) || exposed.contains(&reference) {
-        return false;
+        return None;
     }
     let mut views = Set::from_iter([reference]);
-    for op in tail.iter().take(64) {
+    for (offset, op) in tail.iter().take(64).enumerate() {
         match op {
             I::Mov { dst, src } if !owner(*src) && !owner(*dst) => {
                 if views.contains(src) {
                     if exposed.contains(dst) {
-                        return false;
+                        return None;
                     }
                     views.insert(*dst);
                 } else {
@@ -731,14 +818,33 @@ fn sole_list_argument(
                     .is_none()
                     || args.iter().any(owner)
                 {
-                    return false;
+                    return None;
                 }
-                return args.iter().filter(|arg| views.contains(arg)).count() == 1;
+                let mut matched = None;
+                for (index, arg) in args.iter().enumerate() {
+                    if views.contains(&arg) {
+                        if matched.is_some() {
+                            return None;
+                        }
+                        matched = Some(index);
+                    }
+                }
+                return matched.map(|index| (offset, index));
             }
-            _ => return false,
+            _ => return None,
         }
     }
-    false
+    None
+}
+
+fn sole_list_argument(
+    tail: &[I],
+    slots: &Slots,
+    bit: u64,
+    reference: Reg,
+    exposed: &Set<Reg>,
+) -> bool {
+    sole_list_argument_site(tail, slots, bit, reference, exposed).is_some()
 }
 
 impl InstructionFlow {
@@ -753,7 +859,7 @@ impl InstructionFlow {
         use crate::llvm::array_storage::{ByteInitializer, ByteView, ViewStorage};
         let mut inputs = Map::new();
         if calls.is_empty()
-            || calls.len() > u16::BITS as usize
+            || calls.len() > u64::BITS as usize
             || body.len() > 4096
             || !body.iter().any(|op| matches!(op, I::Ref { .. }))
         {
@@ -768,7 +874,7 @@ impl InstructionFlow {
                 && let Some(source) = calls.get(&pc)
                 && source.maximum == u64::from(u8::MAX)
             {
-                sites.insert(pc, 1u16 << shapes.len());
+                sites.insert(pc, 1u64 << shapes.len());
                 shapes.push(ByteView {
                     count: source.length,
                     storage: ViewStorage::List {
@@ -819,7 +925,7 @@ impl InstructionFlow {
                         && sole_list_argument(
                             &body[pc + 1..end],
                             slots,
-                            1u16 << site,
+                            1u64 << site,
                             dst,
                             &exposed,
                         )
@@ -910,13 +1016,15 @@ impl InstructionFlow {
                 usize,
                 Reg,
                 verum_vbc::module::FunctionId,
+                usize,
+                usize,
             ),
         >,
     > {
         use crate::llvm::array_storage::{ByteView, ViewStorage};
         let mut inputs = Map::new();
         if calls.is_empty()
-            || calls.len() > u16::BITS as usize
+            || calls.len() > u64::BITS as usize
             || body.len() > 4096
             || !body.iter().any(|op| matches!(op, I::Ref { .. }))
         {
@@ -932,7 +1040,7 @@ impl InstructionFlow {
                 && let Some(&(call_dst, target, count)) = calls.get(&pc)
                 && *dst == call_dst
             {
-                sites.insert(pc, 1u16 << shapes.len());
+                sites.insert(pc, 1u64 << shapes.len());
                 shapes.push((
                     ByteView {
                         count,
@@ -987,16 +1095,17 @@ impl InstructionFlow {
                         && let Some(site) = slots
                             .get(&src)
                             .and_then(|origin| origin.exact.checked_ilog2())
-                        && sole_list_argument(
+                        && let Some((call_offset, arg_index)) = sole_list_argument_site(
                             &body[pc + 1..end],
                             slots,
-                            1u16 << site,
+                            1u64 << site,
                             dst,
                             &exposed,
                         )
                     {
                         let (view, call_pc, call_dst, target) = shapes[site as usize];
-                        inputs.insert(pc, (src, view, call_pc, call_dst, target));
+                        let consumer_pc = pc + 1 + call_offset;
+                        inputs.insert(pc, (src, view, call_pc, call_dst, target, consumer_pc, arg_index));
                     }
                     let mut released = op
                         .escapes

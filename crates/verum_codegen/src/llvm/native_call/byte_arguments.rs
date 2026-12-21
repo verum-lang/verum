@@ -28,11 +28,22 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         }
     }
 
+    pub(in crate::llvm) fn require_reader_calls(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        calls: Map<usize, (usize, verum_vbc::FunctionId, u64)>,
+    ) {
+        if !calls.is_empty() {
+            let name: Text = function.get_name().to_string_lossy().as_ref().into();
+            self.reader_calls.push((name, self.next_instance, calls));
+        }
+    }
+
     pub(in crate::llvm) fn verify_byte_views(
         &self,
         calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
     ) -> crate::llvm::Result<()> {
-        if self.byte_reads.is_empty() {
+        if self.byte_reads.is_empty() && self.reader_calls.is_empty() {
             return Ok(());
         }
         let required: Set<_> = self
@@ -166,6 +177,53 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             }
             if !all_uses_are_calls(body.function, &users) {
                 return Err(fail());
+            }
+        }
+        if !self.reader_calls.is_empty() {
+            let by_id: Map<_, _> = self.bodies.values().map(|b| (b.instance, b)).collect();
+            let read_specs: Map<_, _> = self
+                .byte_reads
+                .iter()
+                .map(|(_, instance, reads)| (*instance, reads))
+                .collect();
+            for (name, instance, required_calls) in &self.reader_calls {
+                if self
+                    .bodies
+                    .get(name)
+                    .is_none_or(|caller| caller.instance != *instance)
+                {
+                    return Err(LlvmLoweringError::UnprovenArrayStorage(
+                        format!("{name}: stale verified byte reader caller").into(),
+                    ));
+                }
+                let outgoing = calls.get(instance);
+                for (&call_pc, &(arg_index, expected_callee, expected_count)) in required_calls {
+                    let fail = || {
+                        LlvmLoweringError::UnprovenArrayStorage(
+                            format!(
+                                "{name} at VBC instruction {call_pc}: borrowed byte array lost its verified read-only callee"
+                            )
+                            .into(),
+                        )
+                    };
+                    let edges = outgoing.ok_or_else(fail)?;
+                    let mut matches = edges.iter().filter(|(_, edge)| edge.instruction == call_pc);
+                    let (callee_instance, edge) = matches.next().ok_or_else(fail)?;
+                    if matches.next().is_some() {
+                        return Err(fail());
+                    }
+                    let target = by_id.get(callee_instance).ok_or_else(fail)?;
+                    if target.declaration != expected_callee
+                        || edge.call.get_called_fn_value() != Some(target.function)
+                    {
+                        return Err(fail());
+                    }
+                    let reads = read_specs.get(callee_instance).ok_or_else(fail)?;
+                    let param = u16::try_from(arg_index).map(Reg).map_err(|_| fail())?;
+                    if reads.get(&param) != Some(&(expected_count, ReadStorage::Cell(1))) {
+                        return Err(fail());
+                    }
+                }
             }
         }
         Ok(())
