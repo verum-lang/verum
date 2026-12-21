@@ -27375,6 +27375,12 @@ impl VbcCodegen {
         // Qualified syntax may start with a mounted namespace alias. The
         // selected declaration owns allocation, fields and generic application
         // just as it does for an unqualified imported record.
+        let alias_application = self
+            .nominal_type_id(&dot_name)
+            .and_then(|id| self.type_by_id(id))
+            .filter(|desc| desc.kind == crate::types::TypeKind::Alias)
+            .and_then(|desc| desc.alias_target.clone())
+            .and_then(|target| self.expand_declared_alias(target));
         let record_key = self.resolve_record_type_key(&dot_name)?
             .unwrap_or_else(|| dot_name.clone());
         let literal_field_names: std::collections::HashSet<&str> = fields
@@ -27419,8 +27425,9 @@ impl VbcCodegen {
                 .and_then(|desc| {
                     let parent = self.type_declaration_identity(desc)?.into_string();
                     let variant = desc.variants.iter().find(|v| {
-                        self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
-                            == Some(variant_name.as_str())
+                        v.kind == crate::types::VariantKind::Record
+                            && self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
+                                == Some(variant_name.as_str())
                             && v.fields.len() == fields.len()
                             && literal_field_names.iter().all(|fname| {
                                 v.fields.iter().any(|vf| {
@@ -27459,6 +27466,53 @@ impl VbcCodegen {
         } else {
             None
         };
+        let variant_is_record_shaped = |parent: Option<&str>, simple: &str, tag: u32| -> bool {
+            let check_desc = |desc: &crate::types::TypeDescriptor| -> Option<bool> {
+                if desc.kind != crate::types::TypeKind::Sum {
+                    return None;
+                }
+                desc.variants
+                    .iter()
+                    .find(|v| {
+                        v.tag == tag
+                            && self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
+                                == Some(simple)
+                    })
+                    .map(|v| v.kind == crate::types::VariantKind::Record)
+            };
+            if let Some(parent_name) = parent {
+                if let Some(tid) = self.nominal_type_id(parent_name)
+                    && let Some(desc) = self.type_by_id(tid)
+                    && let Some(is_rec) = check_desc(desc)
+                {
+                    return is_rec;
+                }
+                for desc in self.types.iter() {
+                    let tn = self.ctx.strings.get(desc.name.0 as usize).map(String::as_str);
+                    if tn == Some(parent_name)
+                        || tn.and_then(|s| s.rsplit(['.', ':']).next())
+                            == Some(parent_name.rsplit(['.', ':']).next().unwrap_or(parent_name))
+                    {
+                        if let Some(is_rec) = check_desc(desc) {
+                            return is_rec;
+                        }
+                    }
+                }
+            }
+            // If we have a matching sum descriptor for an unqualified simple name,
+            // reject when every matching descriptor declares a non-record variant.
+            let mut saw_any = false;
+            for desc in self.types.iter() {
+                if let Some(is_rec) = check_desc(desc) {
+                    saw_any = true;
+                    if is_rec {
+                        return true;
+                    }
+                }
+            }
+            !saw_any
+        };
+        let simple_variant = variant_name.rsplit("::").next().unwrap_or(&variant_name);
         let variant_tag = if scoped_tag.is_some() {
             scoped_tag
         } else if simple_resolves_to_record {
@@ -27466,11 +27520,23 @@ impl VbcCodegen {
         } else {
             self.ctx
                 .lookup_function_in_scope(&variant_name)
-                .and_then(|info| info.variant_tag)
+                .and_then(|info| {
+                    let tag = info.variant_tag?;
+                    variant_is_record_shaped(info.parent_type_name.as_deref(), simple_variant, tag)
+                        .then_some(tag)
+                })
                 .or_else(|| {
                     self.ctx
                         .lookup_function_in_scope(&dot_name)
-                        .and_then(|info| info.variant_tag)
+                        .and_then(|info| {
+                            let tag = info.variant_tag?;
+                            variant_is_record_shaped(
+                                info.parent_type_name.as_deref(),
+                                simple_variant,
+                                tag,
+                            )
+                            .then_some(tag)
+                        })
                 })
                 .or_else(|| {
                     // Try simple name (last segment)
@@ -27478,14 +27544,22 @@ impl VbcCodegen {
                         .rsplit("::")
                         .next()
                         .and_then(|simple| self.ctx.lookup_function_in_scope(simple))
-                        .and_then(|info| info.variant_tag)
+                        .and_then(|info| {
+                            let tag = info.variant_tag?;
+                            variant_is_record_shaped(
+                                info.parent_type_name.as_deref(),
+                                simple_variant,
+                                tag,
+                            )
+                            .then_some(tag)
+                        })
                 })
                 .or_else(|| {
                     // Simple name not found (likely in collision set).
-                    // Try to disambiguate using field count.
+                    // Try to disambiguate using field count, requiring a record-shaped variant.
                     let simple = variant_name.rsplit("::").next().unwrap_or(&variant_name);
-                    self.ctx
-                        .find_variant_by_suffix_and_args(simple, fields.len())
+                    let tag = self.ctx.find_variant_by_suffix_and_args(simple, fields.len())?;
+                    variant_is_record_shaped(None, simple, tag).then_some(tag)
                 })
                 .or_else(|| {
                     // Final fallback: scan the codegen's `TypeDescriptor`
@@ -27496,28 +27570,21 @@ impl VbcCodegen {
                     // pushes variant ctors into `ctx.functions`) only runs
                     // for types whose `compile_type_decl` was invoked. The
                     // type-table scan covers exactly that gap.
-                    //
-                    // Without this branch, qualified variant literals like
-                    // `ShellError.SpawnFailed { command, reason }` fell
-                    // through to the plain-record path below, allocated a
-                    // type=0 New, and resolved field indices via the
-                    // global interned-name id table — which produced
-                    // out-of-bounds SetField at runtime (field index = the
-                    // interned name id, not the variant's positional slot).
                     let last_dot_or_colon = dot_name.rfind('.');
                     if let Some(idx) = last_dot_or_colon {
                         let parent_path = &dot_name[..idx];
                         let last = &dot_name[idx + 1..];
                         if let Some((tag, parent_canonical, decl_field_names)) =
                             self.find_variant_in_type_descriptors(parent_path, last)
+                            && variant_is_record_shaped(Some(&parent_canonical), last, tag)
                         {
                             descriptor_match = Some((parent_canonical, decl_field_names));
                             return Some(tag);
                         }
                     } else if !path_is_qualified {
                         // Unqualified record variant inside its declaring module:
-                        // check local sum descriptors for a unique variant with
-                        // matching name and declared field set.
+                        // check local sum descriptors for a unique record-shaped
+                        // variant with matching name and declared field set.
                         let current_owner = self
                             .ctx
                             .current_source_module
@@ -27537,8 +27604,9 @@ impl VbcCodegen {
                                 continue;
                             }
                             for v in &desc.variants {
-                                if self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
-                                    != Some(variant_name.as_str())
+                                if v.kind != crate::types::VariantKind::Record
+                                    || self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
+                                        != Some(variant_name.as_str())
                                     || v.fields.len() != fields.len()
                                 {
                                     continue;
@@ -27715,180 +27783,105 @@ impl VbcCodegen {
                 compiled?;
             }
         } else {
-            // Plain record/struct
-            if base.is_none() {
-                // Look up TypeId for proper Drop dispatch.
-                // Use the §F-resolved concrete name when the literal
-                // path was `Self`; otherwise the raw path string —
-                // re-keyed to the module-qualified registration when the
-                // simple name lost the cross-module first-wins race
-                // (META-GROUP-XMODULE-1).
-                let type_name = record_key.clone();
-                let mut type_id_opt = self.type_name_to_id.get(&type_name).copied();
-                // T1369 — what the emitted `New { type_id }` actually
-                // reads, at the moment a literal is compiled.
-                if crate::codegen::trace_type_binding(&type_name) {
-                    eprintln!(
-                        "[type-claim] READ   name={} id={:?} layout={:?}",
-                        type_name,
-                        type_id_opt.map(|i| i.0),
-                        self.type_field_layouts.get(&type_name).map(|f| f.len())
-                    );
-                }
-
-                // **Cross-module record-construction TypeId synthesis**
-                // (closes XMOD-RECNEW-UNIT-1 / iterator-adapter `NEW ()`).
-                //
-                // During stdlib bootstrap, a module that constructs a record
-                // whose type is DEFINED in another module — canonical case:
-                // the `Iterator` protocol default combinators monomorphised
-                // onto a concrete iterator, e.g. `ListIter.enumerate`'s
-                // `EnumerateIter { iter: self, index: 0 }` where
-                // `EnumerateIter` lives in `core.base.iterator` — only
-                // receives the cross-module type's FIELD LAYOUT (shared
-                // TypeId-free via `import_type_layouts`), never its TypeId.
-                // `type_name_to_id` therefore misses → `type_id = 0` →
-                // `New { type_id: 0 }` (an untyped `()` heap object). The
-                // header then carries no concrete type, so every later
-                // `.next()` / method dispatch on the value fails to recover
-                // the receiver type and routes to the lowest-id same-named
-                // method (`SignalStream.next`) → infinite recursion / SIGSEGV.
-                //
-                // Fix: when the literal names a record whose LAYOUT is known
-                // but whose id is not, allocate a fresh module-local TypeId
-                // and push a `Record` descriptor under the SAME simple name.
-                // The archive body-merge builds its type-id remap BY NAME
-                // (`merge_archive_function_bodies`: archive `ty.name` →
-                // user-codegen `type_name_to_id[name]`), so this local id is
-                // remapped to the canonical descriptor at load — no
-                // `external_type_names` machinery needed. Mirrors the stub
-                // registration in `generate_*`/`register_archive_type`.
-                if type_id_opt.is_none_or(|id| id.0 == 0) {
-                    let base = Self::strip_generic_args(&type_name).to_string();
-                    let matches_sum_variant = !path_is_qualified
-                        && self.types.iter().any(|t| {
-                            t.kind == crate::types::TypeKind::Sum
-                                && t.variants.iter().any(|v| {
-                                    self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
-                                        == Some(base.as_str())
-                                })
-                        });
-                    if !matches_sum_variant
-                        && let Some(field_names) =
-                            self.type_field_layouts.get(&base).filter(|f| !f.is_empty()).cloned()
-                        && !self.type_name_to_id.contains_key(&base)
-                        && base
-                            .chars()
-                            .next()
-                            .map(|c| c.is_ascii_uppercase())
-                            .unwrap_or(false)
-                    {
-                        let new_id = self.alloc_user_type_id();
-                        let name_sid =
-                            crate::types::StringId(self.ctx.intern_string_raw(&base));
-                        let fields: smallvec::SmallVec<[crate::types::FieldDescriptor; 4]> =
-                            field_names
-                                .iter()
-                                .map(|fname| crate::types::FieldDescriptor {
-                                    name: crate::types::StringId(
-                                        self.ctx.intern_string_raw(fname),
-                                    ),
-                                    // type_ref/offset are irrelevant here:
-                                    // the archive body-merge remaps this
-                                    // descriptor BY NAME, and the canonical
-                                    // cross-module descriptor supplies the
-                                    // real layout. Default = Concrete(UNIT).
-                                    ..Default::default()
-                                })
-                                .collect();
-                        let desc = crate::types::TypeDescriptor {
-                            id: new_id,
-                            name: name_sid,
-                            kind: crate::types::TypeKind::Record,
-                            fields,
-                            ..Default::default()
-                        };
-                        self.type_name_to_id.insert(base.clone(), new_id);
-                        self.push_type_dedupe(desc);
-                        type_id_opt = Some(new_id);
-                    }
-                }
-                let type_id = type_id_opt.map(|id| id.0).unwrap_or(0);
-
-                // **Architectural rule** (closes task #16 consumer side):
-                // resolve `field_count` from the canonical TypeDescriptor
-                // via `type_name_to_id → types[]` (the **TypeDescriptor's
-                // own `fields.len()`**) BEFORE falling back to the
-                // simple-name `type_field_layouts` cache.  The cache is
-                // a flat name→layout map that has historically been
-                // polluted by sibling sum-types whose record-style
-                // variants share the host record's simple name
-                // (`CompletionOp.Timeout { ts }` vs
-                // `core.async.timer.Timeout<F> { future, sleep,
-                // completed }`).  The TypeDescriptor lookup is the
-                // single source of truth: each type has its own
-                // descriptor, and a variant-payload field set never
-                // contaminates the parent record's descriptor.
-                //
-                // The fallback chain (most→least authoritative):
-                //   1. TypeDescriptor.fields.len() — declared field count
-                //      from the type's own descriptor
-                //   2. type_field_count(simple_name) — flat cache (cheap
-                //      lookup; may be wrong under pollution)
-                //   3. fields.len() — the literal's own field count
-                //      (correct for record construction but not declared
-                //      layout)
-                let alloc_slots = type_id_opt
-                    .and_then(|tid| self.type_by_id(tid))
-                    .filter(|td| matches!(td.kind, crate::types::TypeKind::Record))
-                    .filter(|td| !td.fields.is_empty())
-                    .map(|td| td.fields.len() as u32)
-                    .or_else(|| self.type_field_count(&type_name))
-                    .unwrap_or(fields.len() as u32)
-                    // **Allocation floor** — the heap object MUST have at
-                    // least as many 8-byte slots as the largest field index
-                    // any `SetF` will write. `compute_field_offset()` places
-                    // writes by the field's position in `type_field_layouts`,
-                    // so the allocation can never be smaller than that layout's
-                    // length; and a base-less record literal initialises every
-                    // declared field, so it can never be smaller than the
-                    // literal's own field count either. Without this floor an
-                    // UNDER-COUNTING descriptor/cache silently under-allocates:
-                    // `core.collections.ListIter<T> { ptr: &unsafe T, end:
-                    // &unsafe T }` resolved to 1 slot (its two `&unsafe T`
-                    // fields were mis-counted), so `New` malloc'd 24+8 bytes
-                    // while `SetF end` (index 1) wrote at offset 24+8 — one
-                    // slot PAST the object. The interpreter tolerates it
-                    // (slots grow lazily); AOT's fixed `verum_checked_malloc`
-                    // does not, so `end`/`ptr` read back garbage and
-                    // `for x in xs.iter()` SIGSEGV'd at Tier-1. Taking the max
-                    // only ever GROWS the allocation, so correctly-counted
-                    // records are unaffected.
-                    .max(
-                        self.type_field_layouts
-                            .get(&type_name)
-                            .map(|f| f.len() as u32)
-                            .unwrap_or(0),
-                    )
-                    .max(if base.is_none() {
-                        fields.len() as u32
-                    } else {
-                        0
-                    });
-
-                self.ctx.emit(Instruction::New {
-                    dst: result,
-                    type_id,
-                    field_count: alloc_slots,
-                });
+            // Plain record/struct (T2191): resolve and validate the declared
+            // nominal record owner BEFORE emitting any `Instruction::New` or
+            // compiling field/base expressions so an unresolved or non-record
+            // constructor can never synthesize an anonymous `type_id: 0` object.
+            let type_name = record_key.clone();
+            let mut type_id_opt = self.type_name_to_id.get(&type_name).copied();
+            if crate::codegen::trace_type_binding(&type_name) {
+                eprintln!(
+                    "[type-claim] READ   name={} id={:?} layout={:?}",
+                    type_name,
+                    type_id_opt.map(|i| i.0),
+                    self.type_field_layouts.get(&type_name).map(|f| f.len())
+                );
             }
 
-            // Use type name from path for field index resolution.
-            // §F: when the literal path was `Self`, this is the
-            // resolved concrete impl type so field indices map to the
-            // real layout instead of the global intern fallback.
-            // META-GROUP-XMODULE-1: `record_key` carries the module-
-            // qualified re-key when the simple name collided.
+            // Cross-module record-construction TypeId synthesis for stdlib
+            // bootstrap records whose declared layout was imported via
+            // `import_type_layouts` without a local `TypeDescriptor`.
+            if type_id_opt.is_none_or(|id| id.0 == 0) {
+                let base_name = Self::strip_generic_args(&type_name).to_string();
+                let matches_sum_variant = !path_is_qualified
+                    && self.types.iter().any(|t| {
+                        t.kind == crate::types::TypeKind::Sum
+                            && t.variants.iter().any(|v| {
+                                self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
+                                    == Some(base_name.as_str())
+                            })
+                    });
+                if !matches_sum_variant
+                    && let Some(field_names) =
+                        self.type_field_layouts.get(&base_name).filter(|f| !f.is_empty()).cloned()
+                    && !self.type_name_to_id.contains_key(&base_name)
+                    && base_name
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_uppercase())
+                        .unwrap_or(false)
+                {
+                    let new_id = self.alloc_user_type_id();
+                    let name_sid =
+                        crate::types::StringId(self.ctx.intern_string_raw(&base_name));
+                    let fields: smallvec::SmallVec<[crate::types::FieldDescriptor; 4]> =
+                        field_names
+                            .iter()
+                            .map(|fname| crate::types::FieldDescriptor {
+                                name: crate::types::StringId(
+                                    self.ctx.intern_string_raw(fname),
+                                ),
+                                ..Default::default()
+                            })
+                            .collect();
+                    let desc = crate::types::TypeDescriptor {
+                        id: new_id,
+                        name: name_sid,
+                        kind: crate::types::TypeKind::Record,
+                        fields,
+                        ..Default::default()
+                    };
+                    self.type_name_to_id.insert(base_name.clone(), new_id);
+                    self.push_type_dedupe(desc);
+                    type_id_opt = Some(new_id);
+                }
+            }
+
+            // Resolve nominal owner and follow transparent type aliases to the
+            // underlying declared `TypeKind::Record`.
+            let raw_owner = self.nominal_type_id(&type_name).or(type_id_opt);
+            let Some(raw_owner_id) = raw_owner.filter(|id| id.0 != 0) else {
+                self.ctx.free_temp(result);
+                return Err(CodegenError::with_span(
+                    CodegenErrorKind::InvalidSourceSignature(format!(
+                        "unknown named record constructor `{dot_name}`"
+                    )),
+                    path.span,
+                ));
+            };
+            let alias_expanded = self
+                .type_by_id(raw_owner_id)
+                .filter(|desc| desc.kind == crate::types::TypeKind::Alias)
+                .and_then(|_| {
+                    self.expand_declared_alias(crate::types::TypeRef::Concrete(raw_owner_id))
+                });
+            let owner_id = alias_expanded
+                .as_ref()
+                .and_then(crate::types::TypeRef::base_type_id)
+                .unwrap_or(raw_owner_id);
+            let owner_is_record = self
+                .type_by_id(owner_id)
+                .is_some_and(|desc| desc.kind == crate::types::TypeKind::Record);
+            if !owner_is_record || owner_id.0 == 0 {
+                self.ctx.free_temp(result);
+                return Err(CodegenError::with_span(
+                    CodegenErrorKind::InvalidSourceSignature(format!(
+                        "`{dot_name}` is not a declared record type"
+                    )),
+                    path.span,
+                ));
+            }
+
             let base_value = if let Some(expr) = base {
                 let start = self.ctx.instructions.len();
                 let value = self.compile_expr(expr)?.or_internal("record base has no value")?;
@@ -27897,29 +27890,79 @@ impl VbcCodegen {
             } else {
                 None
             };
-            let type_name = record_key.clone();
+
             // Only the selected record's own application can instantiate its
             // field types. A same-spelled formal of the caller has no authority.
-            let applied_owner = self.nominal_type_id(&type_name).and_then(|owner| {
-                expected
-                    .or_else(|| base_value.as_ref().and_then(|(_, _, ty)| ty.as_ref()))
-                    .filter(|ty| ty.base_type_id() == Some(owner))
-                    .cloned()
-                    .or_else(|| {
-                        self.type_by_id(owner)
-                            .filter(|declaration| declaration.type_params.is_empty())
-                            .map(|_| crate::types::TypeRef::Concrete(owner))
-                    })
-            });
+            let expected_expanded = expected.and_then(|ty| self.expand_declared_alias(ty.clone()));
+            let base_expanded = base_value
+                .as_ref()
+                .and_then(|(_, _, ty)| ty.as_ref())
+                .and_then(|ty| self.expand_declared_alias(ty.clone()));
+            let applied_owner = expected_expanded
+                .as_ref()
+                .or(base_expanded.as_ref())
+                .filter(|ty| ty.base_type_id() == Some(owner_id))
+                .cloned()
+                .or_else(|| alias_application.filter(|ty| ty.base_type_id() == Some(owner_id)))
+                .or_else(|| alias_expanded.filter(|ty| ty.base_type_id() == Some(owner_id)))
+                .or_else(|| {
+                    self.type_by_id(owner_id)
+                        .filter(|declaration| declaration.type_params.is_empty())
+                        .map(|_| crate::types::TypeRef::Concrete(owner_id))
+                });
 
-            let applied_owner = applied_owner.ok_or_else(|| CodegenError::new(
-                CodegenErrorKind::InvalidSourceSignature(
-                    "record construction requires its complete declared owner application".into())))?;
+            let Some(applied_owner) = applied_owner else {
+                if let Some((_, value, _)) = base_value {
+                    self.ctx.free_temp(value);
+                }
+                self.ctx.free_temp(result);
+                return Err(CodegenError::with_span(
+                    CodegenErrorKind::InvalidSourceSignature(
+                        "record construction requires its complete declared owner application"
+                            .into(),
+                    ),
+                    path.span,
+                ));
+            };
+
+            if base_value.is_none() {
+                let alloc_slots = self
+                    .type_by_id(owner_id)
+                    .filter(|td| matches!(td.kind, crate::types::TypeKind::Record))
+                    .filter(|td| !td.fields.is_empty())
+                    .map(|td| td.fields.len() as u32)
+                    .or_else(|| self.type_field_count(&type_name))
+                    .unwrap_or(fields.len() as u32)
+                    .max(
+                        self.type_field_layouts
+                            .get(&type_name)
+                            .map(|f| f.len() as u32)
+                            .unwrap_or(0),
+                    )
+                    .max(fields.len() as u32);
+
+                self.ctx.emit(Instruction::New {
+                    dst: result,
+                    type_id: owner_id.0,
+                    field_count: alloc_slots,
+                });
+            }
 
             if let Some((expr, value, declared)) = base_value {
-                if declared.as_ref().is_some_and(|ty| ty != &applied_owner) {
-                    return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
-                        "record update base has a different declared owner".into()), expr.span));
+                let declared_expanded = declared
+                    .as_ref()
+                    .and_then(|ty| self.expand_declared_alias(ty.clone()));
+                if declared_expanded
+                    .as_ref()
+                    .or(declared.as_ref())
+                    .is_some_and(|ty| ty != &applied_owner)
+                {
+                    return Err(CodegenError::with_span(
+                        CodegenErrorKind::InvalidSourceSignature(
+                            "record update base has a different declared owner".into(),
+                        ),
+                        expr.span,
+                    ));
                 }
                 // The base becomes the initialized destination before any field
                 // expression runs. A local place copies, an owned temporary moves.
