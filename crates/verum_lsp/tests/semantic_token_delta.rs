@@ -6,6 +6,7 @@ use verum_lsp::{Backend, SemanticTokenProvider};
 
 const ORIGINAL: &str = "fn run(x: Int) {\n  print(x);\n}";
 const EDITED: &str = "fn run(x: Int) {\n  /* 😀 */ print(x + 7);\n}";
+const PROOF: &str = "@verify(certified)\npublic theorem bound(n: Int):\n    n >= 0 -> good(n)\n{ proof { have h: good(1) by smt; smt } }\nfn good(n: Int) -> Bool { n >= 0 }";
 
 fn uri() -> Url {
     Url::parse("file:///verum-semantic-token-test.vr").unwrap()
@@ -189,7 +190,16 @@ fn full_and_delta_reconstruct_wire_integers_across_edits_and_clear() {
             .unwrap()
             .clone();
         let mut id = first.result_id.unwrap();
-        for (version, source) in [(2, EDITED), (3, ORIGINAL), (4, ""), (5, EDITED)] {
+        for (version, source) in [
+            (2, EDITED),
+            (3, ORIGINAL),
+            (4, ""),
+            (5, EDITED),
+            (6, PROOF),
+            (7, "@verify(certified)\npublic theorem bound("),
+            (8, PROOF),
+            (9, ORIGINAL),
+        ] {
             change(server, version, source).await;
             // An intervening viewport request must not replace the client's base.
             let request = SemanticTokensRangeParams {

@@ -203,3 +203,146 @@ fn filtering_cached_full_tokens_matches_a_fresh_range() {
         assert_eq!(filtered, fresh.data);
     }
 }
+
+fn expect_word(tokens: &[Span], src: &str, line: u32, word: &str, role: Role, modifiers: u32) {
+    let row = src.lines().nth(line as usize).unwrap();
+    let mut matches = row.match_indices(word).peekable();
+    assert!(matches.peek().is_some(), "{word:?} in {row:?}");
+    for (index, _) in matches {
+        let col = row[..index].encode_utf16().count() as u32;
+        let span = at(tokens, line, col);
+        assert_eq!(
+            (span.len, span.role, span.modifiers),
+            (word.encode_utf16().count() as u32, role as u32, modifiers),
+            "{word:?} at {line}:{col}"
+        );
+    }
+}
+
+#[test]
+fn attributed_proof_uses_distinct_roles_across_declarations_and_multiline_steps() {
+    let src = "type Carrier is ();
+@verify(certified)
+public theorem same(): Carrier == Carrier { proof by reflexivity }
+@verify(certified)
+public theorem bounds(
+    limit: Int,
+):
+    // α 🧭
+    ((limit >= 0) -> fits /* check */ (fits(limit)))
+{
+    proof {
+        have h_ok: fits(2) by smt;
+        smt
+    }
+}
+public pure fn fits(limit: Int) -> Bool { limit >= 0 }";
+    let tokens = spans(src, None);
+    let decl = 1 << Modifier::Declaration as u32;
+    let def = decl | (1 << Modifier::Definition as u32);
+    for (line, word, role, mods) in [
+        (0, "Carrier", Role::Type, def),
+        (1, "verify", Role::Decorator, 0),
+        (2, "theorem", Role::Keyword, decl),
+        (2, "same", Role::Function, def),
+        (2, "Carrier", Role::Type, 0),
+        (2, "==", Role::Operator, 0),
+        (2, "proof", Role::Keyword, 0),
+        (2, "by", Role::Keyword, 0),
+        (2, "reflexivity", Role::Keyword, 0),
+        (3, "verify", Role::Decorator, 0),
+        (4, "public", Role::Modifier, 0),
+        (4, "bounds", Role::Function, def),
+        (5, "limit", Role::Parameter, decl),
+        (5, "Int", Role::Type, 0),
+        (8, "limit", Role::Variable, 0),
+        (8, "->", Role::Operator, 0),
+        (8, "fits", Role::Function, 0),
+        (10, "proof", Role::Keyword, 0),
+        (11, "have", Role::Keyword, 0),
+        (11, "h_ok", Role::Variable, decl),
+        (11, "fits", Role::Function, 0),
+        (11, "2", Role::Number, 0),
+        (11, "by", Role::Keyword, 0),
+        (11, "smt", Role::Keyword, 0),
+        (12, "smt", Role::Keyword, 0),
+        (15, "fits", Role::Function, def),
+    ] {
+        expect_word(&tokens, src, line, word, role, mods);
+    }
+    for t in tokens {
+        let row = src.lines().nth(t.start.line as usize).unwrap();
+        let text: List<_> = row
+            .encode_utf16()
+            .skip(t.start.character as usize)
+            .take(t.len as usize)
+            .collect();
+        assert_eq!(text.len(), t.len as usize, "{t:?}");
+        if text.len() == 1 {
+            assert!(!"(){}[];:,.".encode_utf16().any(|c| c == text[0]), "{t:?}");
+        }
+    }
+}
+
+#[test]
+fn proof_context_respects_binders_and_does_not_color_unrelated_names_as_tactics() {
+    let src = "type Carrier is ();
+lemma locally(Carrier: Int): Carrier == Carrier { proof by refl }
+axiom boundary(x: Int) ensures x == x;
+theorem use_type(): Carrier == Carrier { proof by custom }
+theorem field_read(x: Carrier): x.reflexivity == reflexivity(x) { proof by refl }
+fn reflexivity(x: Carrier) -> Int { 0 }";
+    let tokens = spans(src, None);
+    let decl = 1 << Modifier::Declaration as u32;
+    let def = decl | (1 << Modifier::Definition as u32);
+    expect_word(&tokens, src, 1, "locally", Role::Function, def);
+    for (i, (col, _)) in src
+        .lines()
+        .nth(1)
+        .unwrap()
+        .match_indices("Carrier")
+        .enumerate()
+    {
+        let t = at(&tokens, 1, col as u32);
+        let expected = if i == 0 {
+            Role::Parameter
+        } else {
+            Role::Variable
+        };
+        assert_eq!(t.role, expected as u32);
+    }
+    expect_word(&tokens, src, 2, "boundary", Role::Function, decl);
+    expect_word(&tokens, src, 3, "Carrier", Role::Type, 0);
+    expect_word(&tokens, src, 3, "custom", Role::Function, 0);
+    let row = src.lines().nth(4).unwrap();
+    for (col, role) in [
+        (row.find("reflexivity").unwrap(), Role::Property),
+        (row.rfind("reflexivity").unwrap(), Role::Function),
+    ] {
+        assert_eq!(at(&tokens, 4, col as u32).role, role as u32);
+    }
+    expect_word(&tokens, src, 5, "reflexivity", Role::Function, def);
+}
+
+#[test]
+fn proof_parameter_role_stops_at_the_binding_pattern() {
+    let src =
+        "theorem typed(map_value: fn(Int) -> Int, p: &checked Int): true { proof by trivial }";
+    let tokens = spans(src, None);
+    expect_word(
+        &tokens,
+        src,
+        0,
+        "map_value",
+        Role::Parameter,
+        1 << Modifier::Declaration as u32,
+    );
+    expect_word(&tokens, src, 0, "Int", Role::Type, 0);
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|t| t.role == Role::Parameter as u32)
+            .count(),
+        2,
+    );
+}

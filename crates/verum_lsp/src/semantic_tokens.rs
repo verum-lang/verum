@@ -11,7 +11,7 @@
 
 use tower_lsp::lsp_types::*;
 use verum_ast::FileId;
-use verum_common::{List, Maybe};
+use verum_common::{List, Maybe, Set};
 use verum_parser::syntax_bridge::EventBasedParser;
 use verum_syntax::{GreenChild, GreenNode, SyntaxKind};
 
@@ -178,21 +178,44 @@ impl SemanticTokenProvider {
     fn collect_tokens(&self, root: &GreenNode, source: &str, stream: &mut TokenStream) {
         let mut stack = List::new();
         stack.push(Frame::new(root, None));
+        let mut names = ProofNames::default();
         let mut index = LineIndex::new(source);
         let mut offset = 0;
         while let Some(frame) = stack.last_mut() {
             let Some(child) = frame.children.next() else {
+                if is_proof_declaration(frame.kind) {
+                    names.in_declaration = false;
+                }
                 stack.pop();
                 continue;
             };
+            let previous = frame.previous;
+            if !child.kind().is_trivia() {
+                frame.previous = Some(child.kind());
+            }
             match child {
                 GreenChild::Node(node) => {
+                    if is_proof_declaration(node.kind()) {
+                        names.enter(root);
+                    }
                     let child_frame = Frame::new(node, frame.context);
                     stack.push(child_frame);
                 }
                 GreenChild::Token(token) => {
-                    let role =
-                        self.classify_token_with_context(token.kind(), frame.kind, frame.context);
+                    let role = if token.kind() == SyntaxKind::IDENT
+                        && matches!(frame.context, Some(NodeContext::Proof))
+                    {
+                        Some(names.identifier(token.text(), previous, frame))
+                    } else {
+                        if token.kind() == SyntaxKind::IDENT
+                            && frame.context == Some(NodeContext::Parameter)
+                            && frame.kind == SyntaxKind::IDENT_PAT
+                            && names.in_declaration
+                        {
+                            names.bound.insert(token.text());
+                        }
+                        self.classify_token_with_context(token.kind(), frame.kind, frame.context)
+                    };
                     let Some((role, modifiers)) = role else {
                         offset += token.width();
                         continue;
@@ -441,7 +464,7 @@ impl SemanticTokenProvider {
                 }
             }
 
-            Some(NodeContext::Parameter) => {
+            Some(NodeContext::Parameter) if parent_kind == SyntaxKind::IDENT_PAT => {
                 return Some((
                     SemanticTokenType::Parameter,
                     1 << SemanticTokenModifier::Declaration as u32,
@@ -480,7 +503,7 @@ impl SemanticTokenProvider {
                 return Some((SemanticTokenType::Property, 0));
             }
 
-            Some(NodeContext::TypePath) => {
+            Some(NodeContext::TypePath | NodeContext::ReferenceType) => {
                 return Some((SemanticTokenType::Type, 0));
             }
 
@@ -593,12 +616,7 @@ enum NodeContext {
     MatchArm,
     ForLoop,
     // Proof constructs
-    TheoremDef,
-    LemmaDef,
-    AxiomDef,
-    CorollaryDef,
-    ProofBlock,
-    CalcChain,
+    Proof,
     // Context system
     ContextDef,
     UsingClause,
@@ -609,11 +627,101 @@ enum NodeContext {
 
 // ==================== Internal Types ====================
 
+fn is_proof_declaration(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::THEOREM_DEF
+            | SyntaxKind::LEMMA_DEF
+            | SyntaxKind::AXIOM_DEF
+            | SyntaxKind::COROLLARY_DEF
+    )
+}
+
+/// The IDE tree preserves the proposition and proof as a flat sequence of
+/// semantic siblings. Resolve only the names we can identify from this tree.
+/// Borrow the lexemes and build the document's type index once, on demand.
+#[derive(Default)]
+struct ProofNames<'a> {
+    types: Maybe<Set<&'a str>>,
+    bound: Set<&'a str>,
+    in_declaration: bool,
+}
+
+impl<'a> ProofNames<'a> {
+    fn enter(&mut self, root: &'a GreenNode) {
+        self.in_declaration = true;
+        self.bound.clear();
+        self.types.get_or_insert_with(|| {
+            root.children()
+                .iter()
+                .filter_map(GreenChild::as_node)
+                .filter(|node| node.kind() == SyntaxKind::TYPE_DEF)
+                .filter_map(|node| {
+                    node.children()
+                        .iter()
+                        .filter_map(GreenChild::as_token)
+                        .find(|token| token.kind() == SyntaxKind::IDENT)
+                        .map(|token| token.text())
+                })
+                .collect()
+        });
+    }
+
+    fn identifier(
+        &mut self,
+        text: &'a str,
+        previous: Maybe<SyntaxKind>,
+        frame: &Frame<'_>,
+    ) -> (SemanticTokenType, u32) {
+        use self::SemanticTokenType as Role;
+        use SyntaxKind as K;
+        let declaration = 1 << SemanticTokenModifier::Declaration as u32;
+        match previous {
+            Some(K::THEOREM_KW | K::LEMMA_KW | K::COROLLARY_KW) => (
+                Role::Function,
+                declaration | (1 << SemanticTokenModifier::Definition as u32),
+            ),
+            Some(K::AXIOM_KW) => (Role::Function, declaration),
+            Some(K::HAVE_KW | K::LET_KW) => {
+                self.bound.insert(text);
+                (Role::Variable, declaration)
+            }
+            Some(K::BY_KW) if matches!(text, "reflexivity" | "refl") => (Role::Keyword, 0),
+            Some(K::BY_KW) => (Role::Function, 0),
+            _ => {
+                let call = frame
+                    .children
+                    .as_slice()
+                    .iter()
+                    .map(GreenChild::kind)
+                    .find(|kind| !kind.is_trivia())
+                    == Some(K::L_PAREN);
+                let role = match (previous, call) {
+                    (Some(K::DOT), true) => Role::Method,
+                    (Some(K::DOT), false) => Role::Property,
+                    (_, true) => Role::Function,
+                    _ if self
+                        .types
+                        .as_ref()
+                        .is_some_and(|types| types.contains(&text))
+                        && !self.bound.contains(&text) =>
+                    {
+                        Role::Type
+                    }
+                    _ => Role::Variable,
+                };
+                (role, 0)
+            }
+        }
+    }
+}
+
 /// An iterator borrows the immutable tree. Stack space is bounded by tree depth.
 struct Frame<'a> {
     children: std::slice::Iter<'a, GreenChild>,
     kind: SyntaxKind,
     context: Maybe<NodeContext>,
+    previous: Maybe<SyntaxKind>,
 }
 
 impl<'a> Frame<'a> {
@@ -631,7 +739,7 @@ impl<'a> Frame<'a> {
             SyntaxKind::CALL_EXPR => Some(NodeContext::CallExpr),
             SyntaxKind::METHOD_CALL_EXPR => Some(NodeContext::MethodCallExpr),
             SyntaxKind::FIELD_EXPR => Some(NodeContext::FieldAccess),
-            SyntaxKind::PATH_TYPE => Some(NodeContext::TypePath),
+            SyntaxKind::PATH_TYPE | SyntaxKind::FUNCTION_TYPE => Some(NodeContext::TypePath),
             SyntaxKind::REFERENCE_TYPE => Some(NodeContext::ReferenceType),
             SyntaxKind::GENERIC_TYPE => Some(NodeContext::TypePath),
             SyntaxKind::ATTRIBUTE => Some(NodeContext::Attribute),
@@ -645,12 +753,8 @@ impl<'a> Frame<'a> {
             SyntaxKind::MATCH_ARM => Some(NodeContext::MatchArm),
             SyntaxKind::FOR_EXPR => Some(NodeContext::ForLoop),
             // Proof constructs
-            SyntaxKind::THEOREM_DEF => Some(NodeContext::TheoremDef),
-            SyntaxKind::LEMMA_DEF => Some(NodeContext::LemmaDef),
-            SyntaxKind::AXIOM_DEF => Some(NodeContext::AxiomDef),
-            SyntaxKind::COROLLARY_DEF => Some(NodeContext::CorollaryDef),
-            SyntaxKind::PROOF_BLOCK => Some(NodeContext::ProofBlock),
-            SyntaxKind::CALC_BLOCK => Some(NodeContext::CalcChain),
+            kind if is_proof_declaration(kind) => Some(NodeContext::Proof),
+            SyntaxKind::PROOF_BLOCK | SyntaxKind::CALC_BLOCK => Some(NodeContext::Proof),
             // Context system
             SyntaxKind::CONTEXT_DEF => Some(NodeContext::ContextDef),
             // An argument is its own expression, not the callee.
@@ -662,6 +766,7 @@ impl<'a> Frame<'a> {
             children: node.children().iter(),
             kind: node.kind(),
             context,
+            previous: None,
         }
     }
 }
