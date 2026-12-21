@@ -1,4 +1,7 @@
 #[allow(dead_code)]
+#[path = "checked_stdlib.rs"]
+mod checked_stdlib;
+#[allow(dead_code)]
 #[path = "selected_stdlib.rs"]
 mod selected_stdlib;
 
@@ -19,6 +22,7 @@ pub fn module(symbols: &str, client: &str) -> verum_vbc::VbcModule {
     units.push(FastParser::new()
         .parse_module_str(client, FileId::new(100))
         .unwrap());
+    checked_stdlib::check_pure_declarations(&mut units);
     let inputs: verum_common::List<_> = units.iter().collect();
     let mut codegen = VbcCodegen::new();
     codegen.initialize();

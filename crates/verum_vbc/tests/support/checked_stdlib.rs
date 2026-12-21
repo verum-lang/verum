@@ -33,6 +33,8 @@ pub(super) fn check_pure_declarations_for_target(
             "core.async.task" => &["BlockingJob"],
             "core.async.executor" => &["SetOutput"],
             "core.base.protocols" => &["Clone"],
+            "core.base.result" => &["Result"],
+            "core.base.maybe" => &["Maybe"],
             "core.text.text" => &["Text"],
             "core.intrinsics.runtime.text" => &[],
             "core.collections.list" => &["List"],
@@ -53,7 +55,13 @@ pub(super) fn check_pure_declarations_for_target(
                     ItemKind::Function(f) => {
                         supplies_purity(f)
                             || (owner == "core.intrinsics.runtime.text"
-                                && f.name.as_str() == "text_copy")
+                                && matches!(
+                                    f.name.as_str(),
+                                    "text_copy"
+                                        | "text_byte_len"
+                                        | "text_capacity"
+                                        | "text_as_bytes"
+                                ))
                             || (owner == "core.async.executor"
                                 && f.name.as_str() == "read_blocking_output")
                     }
@@ -65,14 +73,20 @@ pub(super) fn check_pure_declarations_for_target(
                         !decl.items.is_empty()
                     }
                     ItemKind::Mount(m) => {
-                        // Text.from is checked against the imported intrinsic,
-                        // including when reached through Clone for Text.
+                        // Text pure methods are checked against their imported
+                        // runtime intrinsics, including when reached through Clone.
                         if owner == "core.text.text" {
                             if let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind {
                                 if prefix.last_segment_name() == "text" {
                                     trees.retain(|child| {
                                         matches!(&child.kind, MountTreeKind::Path(path)
-                                            if path.last_segment_name() == "text_copy")
+                                            if matches!(
+                                                path.last_segment_name(),
+                                                "text_copy"
+                                                    | "text_byte_len"
+                                                    | "text_capacity"
+                                                    | "text_as_bytes"
+                                            ))
                                     });
                                     return !trees.is_empty();
                                 }
@@ -87,19 +101,38 @@ pub(super) fn check_pure_declarations_for_target(
                     _ => false,
                 }
         });
-        // core.prelude reexports core.base.protocols.*. Import just the
-        // selected header into this partial image, never a synthetic type.
-        if owner == "core.text.text"
-            && verum_ast::prelude::implicit_prelude_path(unit).is_some()
-            && projection.items.iter().any(|item| matches!(&item.kind,
-                ItemKind::Impl(decl) if matches!(&decl.kind, verum_ast::decl::ImplKind::Protocol { protocol, .. } if protocol.to_string() == "Clone")))
-        {
-            let header = verum_fast_parser::FastParser::new()
-                .parse_module_str("mount core.base.protocols.Clone;", unit.file_id)
-                .expect("prelude protocol import");
-            projection.items.extend(header.items);
+        // core.prelude reexports core.base.protocols.* and core.base.maybe.Maybe.
+        // Import only the selected headers present in this partial image, never synthetic types.
+        if verum_ast::prelude::implicit_prelude_path(unit).is_some() {
+            if owner == "core.text.text"
+                && projection.items.iter().any(|item| matches!(&item.kind,
+                    ItemKind::Impl(decl) if matches!(&decl.kind, verum_ast::decl::ImplKind::Protocol { protocol, .. } if protocol.to_string() == "Clone")))
+            {
+                let header = verum_fast_parser::FastParser::new()
+                    .parse_module_str("mount core.base.protocols.Clone;", unit.file_id)
+                    .expect("prelude protocol import");
+                projection.items.extend(header.items);
+            }
+            if matches!(owner, "core.text.text" | "core.collections.list") {
+                let has_maybe_module = units.iter().any(|candidate| {
+                    candidate.items.iter().any(|item| matches!(&item.kind,
+                        ItemKind::Module(m) if m.items.is_none() && m.name.as_str() == "core.base.maybe"))
+                        && candidate.items.iter().any(|item| matches!(&item.kind,
+                            ItemKind::Type(decl) if decl.name.as_str() == "Maybe"))
+                });
+                if has_maybe_module {
+                    let header = verum_fast_parser::FastParser::new()
+                        .parse_module_str("mount core.base.maybe.Maybe;", unit.file_id)
+                        .expect("prelude Maybe import");
+                    projection.items.extend(header.items);
+                }
+            }
         }
-        if projection.items.is_empty() {
+        if !projection
+            .items
+            .iter()
+            .any(|item| !matches!(item.kind, ItemKind::Mount(_) | ItemKind::Module(_)))
+        {
             continue;
         }
         let path = ModulePath::from_str(owner);
