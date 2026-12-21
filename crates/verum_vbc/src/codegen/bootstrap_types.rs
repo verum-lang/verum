@@ -1349,22 +1349,26 @@ impl VbcCodegen {
                     *target = tr(target);
                 }
             }
-            ty.drop_fn = ty
-                .drop_fn
-                .and_then(|id| {
-                    nom_catalog
-                        .bootstrap_function_name(mi, id)
-                        .and_then(|name| self.ctx.functions.get(name))
-                        .map(|info| info.id.0)
-                });
-            ty.clone_fn = ty
-                .clone_fn
-                .and_then(|id| {
-                    nom_catalog
-                        .bootstrap_function_name(mi, id)
-                        .and_then(|name| self.ctx.functions.get(name))
-                        .map(|info| info.id.0)
-                });
+            ty.drop_fn = ty.drop_fn.and_then(|id| {
+                let name = nom_catalog.bootstrap_function_name(mi, id)?;
+                let target = self.ctx.functions.get(name)?;
+                self.ctx
+                    .resolved_name_by_id
+                    .borrow_mut()
+                    .entry(target.id.0)
+                    .or_insert_with(|| name.to_owned());
+                Some(target.id.0)
+            });
+            ty.clone_fn = ty.clone_fn.and_then(|id| {
+                let name = nom_catalog.bootstrap_function_name(mi, id)?;
+                let target = self.ctx.functions.get(name)?;
+                self.ctx
+                    .resolved_name_by_id
+                    .borrow_mut()
+                    .entry(target.id.0)
+                    .or_insert_with(|| name.to_owned());
+                Some(target.id.0)
+            });
             let owner = ty
                 .origin_module
                 .and_then(|id| module.strings.get(id))
@@ -1888,18 +1892,64 @@ impl VbcCodegen {
         for member in &protocol.variants {
             let slot = member.tag as usize;
             let Some(&id) = row.methods.get(slot).filter(|id| **id != u32::MAX) else { continue };
-            let Some(function) = nom_catalog.function_by_id(mi, id) else { continue };
-            if !Self::implementation_declares_slot_with_protocol(
-                module, receiver, row, member, declaration, function, Some(protocol),
-            ) {
-                continue;
-            }
-            if let Some(target) = function_identity(module, function).and_then(|key| self.ctx.functions.get(&key)) {
+            if let Some(function) = nom_catalog.function_by_id(mi, id) {
+                if !Self::implementation_declares_slot_with_protocol(
+                    module, receiver, row, member, declaration, function, Some(protocol),
+                ) {
+                    continue;
+                }
+                if let Some(key) = function_identity(module, function)
+                    && let Some(target) = self.ctx.functions.get(&key)
+                {
+                    self.ctx
+                        .resolved_name_by_id
+                        .borrow_mut()
+                        .entry(target.id.0)
+                        .or_insert_with(|| key.clone());
+                    slots[slot] = target.id.0;
+                }
+            } else if let Some(ext_name) = nom_catalog.bootstrap_function_name(mi, id)
+                && Self::external_slot_matches_receiver_member(module, receiver, member, ext_name)
+                && let Some(target) = self.ctx.functions.get(ext_name)
+            {
+                self.ctx
+                    .resolved_name_by_id
+                    .borrow_mut()
+                    .entry(target.id.0)
+                    .or_insert_with(|| ext_name.to_owned());
                 slots[slot] = target.id.0;
             }
         }
         if slots.iter().all(|&slot| slot == u32::MAX) { slots.clear(); }
         Ok(slots)
+    }
+
+    fn external_slot_matches_receiver_member(
+        module: &VbcModule,
+        receiver: &TypeDescriptor,
+        member: &crate::types::VariantDescriptor,
+        ext_name: &str,
+    ) -> bool {
+        let Some(member_name) = module.strings.get(member.name) else {
+            return false;
+        };
+        let Some(receiver_name) = module.strings.get(receiver.name) else {
+            return false;
+        };
+        let suffix = format!(".{member_name}");
+        let Some(prefix) = ext_name.strip_suffix(&suffix) else {
+            return false;
+        };
+        if prefix == receiver_name {
+            return true;
+        }
+        let owner = receiver
+            .origin_module
+            .and_then(|id| module.strings.get(id))
+            .unwrap_or(&module.name);
+        !owner.is_empty()
+            && !receiver_name.contains('.')
+            && prefix == format!("{owner}.{receiver_name}")
     }
 
     /// A source-local function ID is only a hint. Transfer a slot
@@ -1920,14 +1970,37 @@ impl VbcCodegen {
         for member in &protocol.variants {
             let slot = member.tag as usize;
             let Some(&id) = row.methods.get(slot).filter(|id| **id != u32::MAX) else { continue };
-            let Some(function) = module.get_function(FunctionId(id)).filter(|f| f.id.0 == id)
-                .or_else(|| module.functions.iter().find(|f| f.id.0 == id)) else { continue };
-            if !Self::implementation_declares_slot_with_protocol(
-                module, receiver, row, member, declaration, function, Some(protocol),
-            ) {
-                continue;
-            }
-            if let Some(target) = function_identity(module, function).and_then(|key| self.ctx.functions.get(&key)) {
+            if let Some(function) = module.get_function(FunctionId(id)).filter(|f| f.id.0 == id)
+                .or_else(|| module.functions.iter().find(|f| f.id.0 == id))
+            {
+                if !Self::implementation_declares_slot_with_protocol(
+                    module, receiver, row, member, declaration, function, Some(protocol),
+                ) {
+                    continue;
+                }
+                if let Some(key) = function_identity(module, function)
+                    && let Some(target) = self.ctx.functions.get(&key)
+                {
+                    self.ctx
+                        .resolved_name_by_id
+                        .borrow_mut()
+                        .entry(target.id.0)
+                        .or_insert_with(|| key.clone());
+                    slots[slot] = target.id.0;
+                }
+            } else if let Some(ext_name) = module
+                .external_function_names
+                .iter()
+                .find(|(fid, _)| fid.0 == id)
+                .and_then(|(_, sid)| module.strings.get(*sid))
+                && Self::external_slot_matches_receiver_member(module, receiver, member, ext_name)
+                && let Some(target) = self.ctx.functions.get(ext_name)
+            {
+                self.ctx
+                    .resolved_name_by_id
+                    .borrow_mut()
+                    .entry(target.id.0)
+                    .or_insert_with(|| ext_name.to_owned());
                 slots[slot] = target.id.0;
             }
         }

@@ -1808,6 +1808,41 @@ impl VbcModule {
         self.resolve_band_id(id).unwrap_or(FunctionId(id))
     }
 
+    /// Rewrite resolved symbolic cross-module function IDs inside type
+    /// descriptors (`drop_fn`, `clone_fn`, `protocols[*].methods`, and
+    /// `blanket_implementations[*].methods`) to their concrete table IDs (T2405).
+    pub(crate) fn rewrite_resolved_type_hooks(&mut self) {
+        if self.resolved_band_map.is_empty() {
+            return;
+        }
+        let map = &self.resolved_band_map;
+        for ty in &mut self.types {
+            if let Some(id) = ty.drop_fn
+                && let Some(&resolved) = map.get(&id)
+            {
+                ty.drop_fn = Some(resolved.0);
+            }
+            if let Some(id) = ty.clone_fn
+                && let Some(&resolved) = map.get(&id)
+            {
+                ty.clone_fn = Some(resolved.0);
+            }
+            for row in ty
+                .protocols
+                .iter_mut()
+                .chain(&mut ty.blanket_implementations)
+            {
+                for slot in &mut row.methods {
+                    if *slot != u32::MAX
+                        && let Some(&resolved) = map.get(slot)
+                    {
+                        *slot = resolved.0;
+                    }
+                }
+            }
+        }
+    }
+
     /// Bind a row in the current table. A verified local ID can distinguish
     /// overloads. A foreign or pre-compaction ID cannot vote for a body.
     fn local_mount_target(&self, hint: FunctionId, canonical: StringId) -> ExternalTarget {

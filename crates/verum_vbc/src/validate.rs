@@ -151,6 +151,11 @@ impl<'a> Validator<'a> {
         // 2. String table validation
         self.validate_string_table();
 
+        // Initialize verified external call targets BEFORE validating type
+        // descriptors so `drop_fn`, `clone_fn`, and protocol method slots are
+        // checked against the same declared binding authority (T2405).
+        self.call_targets = verified_call_targets(self.module, self.unit);
+
         // 3. Type table validation
         self.validate_types();
 
@@ -303,6 +308,19 @@ impl<'a> Validator<'a> {
             }
             for argument in &application.arguments { self.validate_type_ref(argument, 0); }
         }
+        // Validate lifetime hooks and protocol vtable slots against concrete
+        // functions or verified external symbol bindings (T2405).
+        if let Some(id) = desc.drop_fn {
+            self.validate_type_function_slot(id);
+        }
+        if let Some(id) = desc.clone_fn {
+            self.validate_type_function_slot(id);
+        }
+        for row in desc.protocols.iter().chain(&desc.blanket_implementations) {
+            for &id in &row.methods {
+                self.validate_type_function_slot(id);
+            }
+        }
         // Validate size/alignment
         if desc.alignment > 0 && !desc.alignment.is_power_of_two() {
             self.errors.push(VbcError::InvalidHeader {
@@ -310,6 +328,22 @@ impl<'a> Validator<'a> {
                 offset: 0,
             });
         }
+    }
+
+    fn validate_type_function_slot(&mut self, id: u32) {
+        if id == u32::MAX {
+            return;
+        }
+        if (id as usize) < self.module.functions.len() {
+            return;
+        }
+        if matches!(
+            self.call_targets.get(&id),
+            Some(ExternalTarget::Defined(_)) | Some(ExternalTarget::Imported)
+        ) {
+            return;
+        }
+        self.errors.push(VbcError::InvalidFunctionId(id));
     }
 
     fn validate_variants(&mut self, desc: &TypeDescriptor) {
@@ -685,7 +719,6 @@ impl<'a> Validator<'a> {
     /// trusted-source loads (e.g. self-emitted bytecode in the same
     /// process).
     fn validate_bytecode(&mut self) {
-        self.call_targets = verified_call_targets(self.module, self.unit);
         if self.unit == Unit::ArchiveMember {
             // Validate even unused imports in wire order for deterministic diagnostics.
             for (id, _) in &self.module.external_function_names {

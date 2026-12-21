@@ -2086,7 +2086,8 @@ pub(in super::super) fn handle_drop_ref(
             let drop_info = type_desc_idx
                 .and_then(|type_idx| state.module.types.get(type_idx))
                 .and_then(|type_desc| type_desc.drop_fn)
-                .and_then(|drop_fn_id| {
+                .and_then(|raw_drop_fn_id| {
+                    let drop_fn_id = state.module.resolved_function_id(raw_drop_fn_id).0;
                     state
                         .module
                         .functions

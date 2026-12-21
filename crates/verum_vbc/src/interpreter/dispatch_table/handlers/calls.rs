@@ -984,7 +984,7 @@ fn resolve_vtable_method(
                 num_fields: protocol_impl.methods.len() as u16,
             })?;
 
-    Ok(FunctionId(func_id_raw))
+    Ok(state.module.resolved_function_id(func_id_raw))
 }
 
 /// Returns the builtin TypeId for a primitive Value.

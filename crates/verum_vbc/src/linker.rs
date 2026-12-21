@@ -95,6 +95,16 @@ pub enum LinkError {
     },
     /// The implementation bound references strings of the wrong grammatical kind.
     InvalidImplementationBound,
+    /// Two linked archive entries provided conflicting concrete hooks or
+    /// protocol method implementations for the same declaration slot (T2405).
+    ConflictingImplementation {
+        /// Hook or slot category ("drop_fn", "clone_fn", "protocol_method").
+        kind: &'static str,
+        /// Existing concrete function ID already bound to the slot.
+        existing: u32,
+        /// Conflicting incoming concrete function ID.
+        incoming: u32,
+    },
     /// The bytecode instruction stream couldn't be decoded — a length
     /// prefix said `N` bytes but only `M < N` were available.
     TruncatedBytecode {
@@ -109,6 +119,15 @@ impl std::fmt::Display for LinkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidImplementationBound => write!(f, "invalid implementation function-bound declaration"),
+            Self::ConflictingImplementation {
+                kind,
+                existing,
+                incoming,
+            } => write!(
+                f,
+                "linker: conflicting concrete {} implementations (#{} vs #{})",
+                kind, existing, incoming
+            ),
             Self::UnhandledInstruction { opcode, offset } => write!(
                 f,
                 "linker: unhandled instruction opcode 0x{:02x} at bytecode offset {}",
@@ -341,6 +360,82 @@ fn should_upgrade_descriptor(existing: &TypeDescriptor, incoming: &TypeDescripto
             || incoming.alias_target.is_some())
 }
 
+fn is_concrete_function_slot(id: u32) -> bool {
+    id != u32::MAX
+        && !crate::stub_ranges::is_stub_id(id)
+        && !crate::stub_ranges::in_xmod_call_band(id)
+        && !crate::stub_ranges::is_remap_poison(id)
+        && id < crate::stub_ranges::XMOD_FRESH_BAND_BASE
+}
+
+fn merge_hook_slot(
+    existing: &mut Option<u32>,
+    incoming: Option<u32>,
+    kind: &'static str,
+) -> Result<(), LinkError> {
+    match (*existing, incoming) {
+        (_, None) => Ok(()),
+        (None, Some(inc)) => {
+            *existing = Some(inc);
+            Ok(())
+        }
+        (Some(cur), Some(inc)) => {
+            if cur == inc {
+                Ok(())
+            } else if !is_concrete_function_slot(cur) && is_concrete_function_slot(inc) {
+                *existing = Some(inc);
+                Ok(())
+            } else if is_concrete_function_slot(cur) && !is_concrete_function_slot(inc) {
+                Ok(())
+            } else if is_concrete_function_slot(cur) && is_concrete_function_slot(inc) {
+                Err(LinkError::ConflictingImplementation {
+                    kind,
+                    existing: cur,
+                    incoming: inc,
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn merge_protocol_row_into(
+    target: &mut [crate::types::ProtocolImpl],
+    imp: &crate::types::ProtocolImpl,
+) -> Result<bool, LinkError> {
+    if let Some(existing) = target.iter_mut().find(|existing| {
+        *existing == imp
+            || (existing.protocol == imp.protocol
+                && existing.application == imp.application
+                && existing.source_implementation == imp.source_implementation)
+    }) {
+        if imp.methods.len() > existing.methods.len() {
+            existing.methods.resize(imp.methods.len(), u32::MAX);
+        }
+        for (cur, &inc) in existing.methods.iter_mut().zip(&imp.methods) {
+            if *cur == u32::MAX {
+                *cur = inc;
+            } else if inc == u32::MAX || *cur == inc {
+                // Identical or absent incoming slot; preserve current.
+            } else if !is_concrete_function_slot(*cur) && is_concrete_function_slot(inc) {
+                *cur = inc;
+            } else if is_concrete_function_slot(*cur) && !is_concrete_function_slot(inc) {
+                // Concrete slot beats symbolic slot.
+            } else if is_concrete_function_slot(*cur) && is_concrete_function_slot(inc) {
+                return Err(LinkError::ConflictingImplementation {
+                    kind: "protocol_method",
+                    existing: *cur,
+                    incoming: inc,
+                });
+            }
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 fn merge_protocol_impl_rows(
     target: &mut TypeDescriptor,
     drop_fn: Option<u32>,
@@ -348,30 +443,16 @@ fn merge_protocol_impl_rows(
     protocols: &[crate::types::ProtocolImpl],
     blanket_implementations: &[crate::types::ProtocolImpl],
     source_inherent_implementations: &[verum_ast::source_implementation::AssociatedImplementationSource],
-) {
-    target.drop_fn = target.drop_fn.or(drop_fn);
-    target.clone_fn = target.clone_fn.or(clone_fn);
+) -> Result<(), LinkError> {
+    merge_hook_slot(&mut target.drop_fn, drop_fn, "drop_fn")?;
+    merge_hook_slot(&mut target.clone_fn, clone_fn, "clone_fn")?;
     for imp in protocols {
-        let duplicate = target.protocols.iter().any(|existing| {
-            existing == imp
-                || (existing.protocol == imp.protocol
-                    && existing.application.is_some()
-                    && existing.application == imp.application
-                    && existing.source_implementation == imp.source_implementation)
-        });
-        if !duplicate {
+        if !merge_protocol_row_into(&mut target.protocols, imp)? {
             target.protocols.push(imp.clone());
         }
     }
     for imp in blanket_implementations {
-        let duplicate = target.blanket_implementations.iter().any(|existing| {
-            existing == imp
-                || (existing.protocol == imp.protocol
-                    && existing.application.is_some()
-                    && existing.application == imp.application
-                    && existing.source_implementation == imp.source_implementation)
-        });
-        if !duplicate {
+        if !merge_protocol_row_into(&mut target.blanket_implementations, imp)? {
             target.blanket_implementations.push(imp.clone());
         }
     }
@@ -380,6 +461,7 @@ fn merge_protocol_impl_rows(
             target.source_inherent_implementations.push(src_impl.clone());
         }
     }
+    Ok(())
 }
 
 fn qualified_type_name(origin: Option<&str>, name: &str) -> String {
@@ -889,7 +971,7 @@ impl VbcLinker {
                         &old_protocols,
                         &old_blankets,
                         &old_inherents,
-                    );
+                    )?;
                     *existing = new_desc;
                 } else {
                     merge_protocol_impl_rows(
@@ -899,7 +981,7 @@ impl VbcLinker {
                         &new_desc.protocols,
                         &new_desc.blanket_implementations,
                         &new_desc.source_inherent_implementations,
-                    );
+                    )?;
                 }
             } else {
                 let slot = self.out.types.len();
@@ -1109,6 +1191,7 @@ impl VbcLinker {
     pub fn finalize(mut self) -> VbcModule {
         self.out.finalize_header();
         self.out.resolve_external_bands();
+        self.out.rewrite_resolved_type_hooks();
         self.out
     }
 
@@ -1193,9 +1276,11 @@ impl VbcLinker {
             for (_, binding) in &mut proto_impl.associated_types {
                 *binding = self.remap_type_ref(binding, remap)?;
             }
-            // methods: stored as Vec<u32> of FunctionId.0 values.
+            // methods: stored as Vec<u32> of FunctionId.0 values (`u32::MAX` = empty slot).
             for mid in proto_impl.methods.iter_mut() {
-                *mid = remap.map_function(FunctionId(*mid))?.0;
+                if *mid != u32::MAX {
+                    *mid = remap.map_function(FunctionId(*mid))?.0;
+                }
             }
         }
         // drop_fn / clone_fn: stored as Option<u32> (FunctionId.0).

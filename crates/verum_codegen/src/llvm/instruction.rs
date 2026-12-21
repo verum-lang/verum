@@ -15746,7 +15746,8 @@ fn lower_call_method<'ctx>(
                             if fn_id == u32::MAX {
                                 continue;
                             }
-                            if let Some(fn_desc) = vbc.get_function(FunctionId(fn_id)) {
+                            let resolved_fn_id = vbc.resolved_function_id(fn_id);
+                            if let Some(fn_desc) = vbc.get_function(resolved_fn_id) {
                                 let fname = vbc.get_string(fn_desc.name).unwrap_or("");
                                 // Match "Circle.area" when method_name is "area"
                                 // NAME-AUTHORITATIVE GUARD (TYPE-ID-COLLISION-6):
