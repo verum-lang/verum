@@ -44473,6 +44473,10 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
             // Heap object or inline struct — value IS the pointer. Pass through.
             let ptr = as_ptr(ctx, ctx.get_register(src.0)?, "ptr")?;
             ctx.set_register(dst.0, ptr.into());
+            ctx.record_reference_site(super::native_call::ReferenceSiteKind::PassthroughOutput {
+                register: dst.0,
+                source: src.0,
+            });
             if ctx.array_storage.has_byte_lists {
                 ctx.record_reference_site(super::native_call::ReferenceSiteKind::SharedObjectWord {
                     register: dst.0,
@@ -44733,14 +44737,13 @@ fn lower_storage_borrow<'ctx>(
                     .build_ptr_to_int(alloca_ptr, ctx.types().i64_type(), "refmut_alloca")
                     .or_llvm_err()?;
                 ctx.set_register(dst.0, slot_i64.into());
-                if referent == BorrowStorage::ForcedLocal {
-                    // Retain the exact storage cell. An address-shaped register
-                    // or a scalar encoding cannot identify this alloca later.
-                    ctx.record_reference_site_at(
-                        super::native_call::ReferenceSiteKind::SlotOutput(dst.0),
-                        alloca_ptr.as_instruction_value(),
-                    );
-                }
+                // Retain the exact storage cell whenever this instruction emits
+                // the local alloca address. An address-shaped register or scalar
+                // encoding cannot identify this alloca later.
+                ctx.record_reference_site_at(
+                    super::native_call::ReferenceSiteKind::SlotOutput(dst.0),
+                    alloca_ptr.as_instruction_value(),
+                );
                 // #18: scalar-slot ref — mark for compare-time deref
                 // (deref_if_lone_ref), mirroring scalar-&-param marking.
                 ctx.mark_ref_param_register(dst.0);

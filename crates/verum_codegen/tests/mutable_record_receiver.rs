@@ -159,3 +159,91 @@ fn returned_raw_records_keep_their_word_layout_for_reads_and_writes() {
     let run = source_image::execute_module(wire, |_| {});
     assert_eq!(run.status.code(), Some(0), "{}", Text::from_utf8_lossy(&run.stderr));
 }
+
+#[test]
+fn borrowed_tuple_storage_preserves_updates_reads_and_replacements_natively() {
+    let source = r#"
+        type RowCount is { total: Int };
+
+        implement RowCount {
+            fn record(&mut self, value: Int) { self.total = value; }
+            fn read(&self) -> Int { self.total }
+        }
+
+        fn selected_count<'a>(rows: &'a mut List<(Int, RowCount)>, which: Int) -> &'a mut RowCount {
+            &mut rows[which].1
+        }
+
+        fn shared_count<'a>(rows: &'a List<(Int, RowCount)>, which: Int) -> &'a RowCount {
+            &rows[which].1
+        }
+
+        fn direct_count<'a>(row: &'a mut (Int, RowCount)) -> &'a mut RowCount {
+            &mut row.1
+        }
+
+        fn direct_shared<'a>(row: &'a (Int, RowCount)) -> &'a RowCount {
+            &row.1
+        }
+
+        fn named_count<'a>(row: &'a mut (Int, RowCount)) -> Maybe<&'a mut RowCount> {
+            Maybe.Some(&mut row.1)
+        }
+
+        fn named_tag<'a>(row: &'a mut (Int, RowCount)) -> Maybe<&'a mut Int> {
+            Maybe.Some(&mut row.0)
+        }
+
+        fn main() -> Int {
+            let mut rows: List<(Int, RowCount)> = [
+                (11, RowCount { total: 17 }),
+                (33, RowCount { total: 42 }),
+            ];
+            selected_count(&mut rows, 1).record(73);
+            if shared_count(&rows, 1).total != 73 { return 1; }
+            if shared_count(&rows, 1).read() != 73 { return 2; }
+            if selected_count(&mut rows, 1).read() != 73 { return 3; }
+
+            match named_count(&mut rows[0]) {
+                Maybe.Some(count) => count.record(19),
+                Maybe.None => return 4,
+            }
+            if shared_count(&rows, 0).total != 19 || rows[0].0 != 11 || rows[1].0 != 33 {
+                return 5;
+            }
+
+            // Whole-value replacement and scalar field write through returned variant borrows.
+            match named_count(&mut rows[0]) {
+                Maybe.Some(count) => *count = RowCount { total: 88 },
+                Maybe.None => return 6,
+            }
+            match named_tag(&mut rows[0]) {
+                Maybe.Some(tag) => *tag = 99,
+                Maybe.None => return 7,
+            }
+            if rows[0].0 != 99 || rows[0].1.total != 88 || rows[1].0 != 33 || rows[1].1.total != 73 {
+                return 8;
+            }
+
+            // Direct stack-local tuple (not inside a List).
+            let mut local: (Int, RowCount) = (5, RowCount { total: 10 });
+            direct_count(&mut local).record(61);
+            if direct_shared(&local).read() != 61 { return 9; }
+            match named_count(&mut local) {
+                Maybe.Some(count) => *count = RowCount { total: 73 },
+                Maybe.None => return 10,
+            }
+            match named_tag(&mut local) {
+                Maybe.Some(tag) => *tag = 21,
+                Maybe.None => return 11,
+            }
+            if local.0 != 21 || local.1.read() != 73 { return 12; }
+            shared_count(&rows, 1).read()
+        }
+    "#;
+    let module = joined_task::module_from_units("base/maybe.vr Maybe", "base/maybe.vr", source, &[]);
+    joined_task::check_both_images(module.clone(), "core.base.maybe.main", 73);
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    source_image::run_module(wire, |_| {});
+}

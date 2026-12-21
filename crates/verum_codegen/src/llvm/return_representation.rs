@@ -1995,12 +1995,37 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     state.invalidate_storage();
                 }
                 I::Ref { dst, src } => {
-                    use_input(*src, 8, &state);
-                    let shared_slot = sites.get(&pc).is_some_and(|sites| {
-                        sites.contains(&ReferenceSiteKind::FreshSharedSpill(dst.0))
-                            || sites.contains(&ReferenceSiteKind::SlotOutput(dst.0))
-                    });
-                    write = Some((*dst, if shared_slot { R::SharedLocalSlot } else { R::Unknown }));
+                    let value = if sites.get(&pc).is_some_and(|sites| {
+                        sites.contains(&ReferenceSiteKind::PassthroughOutput {
+                            register: dst.0,
+                            source: src.0,
+                        })
+                    }) {
+                        written_origin = state.parameter_origins.get(&src.0).cloned();
+                        match state.raw(*src) {
+                            R::ObjectFieldSlot | R::ReadOnlyFieldSlot | R::Slot => {
+                                R::ReadOnlyFieldSlot
+                            }
+                            R::MutableLocalSlot | R::SharedLocalSlot => R::SharedLocalSlot,
+                            R::IndexedSlot => {
+                                use_input(*src, 8, &state);
+                                R::Unknown
+                            }
+                            other => other,
+                        }
+                    } else {
+                        use_input(*src, 8, &state);
+                        let shared_slot = sites.get(&pc).is_some_and(|sites| {
+                            sites.contains(&ReferenceSiteKind::FreshSharedSpill(dst.0))
+                                || sites.contains(&ReferenceSiteKind::SlotOutput(dst.0))
+                        });
+                        if shared_slot {
+                            R::SharedLocalSlot
+                        } else {
+                            R::Unknown
+                        }
+                    };
+                    write = Some((*dst, value));
                 }
                 I::CmpG { dst, a, b, .. } => {
                     use_input(*a, 8, &state);
@@ -2048,7 +2073,14 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         state.raw(*src)
                     } else {
                         use_input(*src, 8, &state);
-                        R::Unknown
+                        if sites
+                            .get(&pc)
+                            .is_some_and(|sites| sites.contains(&ReferenceSiteKind::SlotOutput(dst.0)))
+                        {
+                            R::MutableLocalSlot
+                        } else {
+                            R::Unknown
+                        }
                     };
                     write = Some((*dst, value));
                 }

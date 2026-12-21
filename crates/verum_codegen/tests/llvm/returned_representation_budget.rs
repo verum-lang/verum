@@ -2047,3 +2047,93 @@ fn t4800_unmodified_heap_slot_survives_recovering_callback_and_nested_cleanup() 
         "post-merge read after nested cleanup + outer try/recover must preserve R::Slot"
     );
 }
+
+#[test]
+fn shared_ref_passthrough_attenuates_writable_slots_to_read_only() {
+    let ast = verum_fast_parser::Parser::new("fn relay(owner: Int) -> Int { owner }")
+        .parse_module()
+        .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("relay").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    // Case 1: RefField (ObjectFieldSlot) -> Ref (PassthroughOutput) -> ReadOnlyFieldSlot
+    {
+        let fd = module.get_function_mut(id).unwrap();
+        fd.register_count = 6;
+        fd.instructions = Some(vec![
+            I::CbgrExtended {
+                sub_op: verum_vbc::instruction::CbgrSubOpcode::RefField.to_byte(),
+                operands: vec![1, 0, 1],
+            },
+            I::Ref {
+                dst: Reg(2),
+                src: Reg(1),
+            },
+            I::Ret { value: Reg(2) },
+        ]);
+        let sites = Map::from_iter([(
+            id.0,
+            List::from_iter([
+                ReferenceSite {
+                    instruction: 0,
+                    kind: ReferenceSiteKind::FieldOutput {
+                        register: 1,
+                        base: 0,
+                        slot: true,
+                    },
+                    anchor: None,
+                },
+                ReferenceSite {
+                    instruction: 1,
+                    kind: ReferenceSiteKind::PassthroughOutput {
+                        register: 2,
+                        source: 1,
+                    },
+                    anchor: None,
+                },
+            ]),
+        )]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(facts.result, R::ReadOnlyFieldSlot);
+        assert!(!facts.result.permits_object_view());
+    }
+    // Case 2: RefMut (SlotOutput -> MutableLocalSlot) -> Ref (PassthroughOutput) -> SharedLocalSlot
+    {
+        let fd = module.get_function_mut(id).unwrap();
+        fd.register_count = 6;
+        fd.instructions = Some(vec![
+            I::RefMut {
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            I::Ref {
+                dst: Reg(2),
+                src: Reg(1),
+            },
+            I::Ret { value: Reg(2) },
+        ]);
+        let sites = Map::from_iter([(
+            id.0,
+            List::from_iter([
+                ReferenceSite {
+                    instruction: 0,
+                    kind: ReferenceSiteKind::SlotOutput(1),
+                    anchor: None,
+                },
+                ReferenceSite {
+                    instruction: 1,
+                    kind: ReferenceSiteKind::PassthroughOutput {
+                        register: 2,
+                        source: 1,
+                    },
+                    anchor: None,
+                },
+            ]),
+        )]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        assert_eq!(facts.result, R::SharedLocalSlot);
+        assert!(!facts.result.permits_object_view());
+    }
+}

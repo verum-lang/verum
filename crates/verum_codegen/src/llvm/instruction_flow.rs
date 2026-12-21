@@ -509,6 +509,52 @@ fn overwrites_register(op: &Instruction, target: verum_vbc::Reg) -> bool {
     }
 }
 
+/// Follow a variant carrier along the CFG to test whether it reaches `Ret`
+/// directly or packed inside an enclosing variant. Bounded identically to
+/// `field_borrow_needs_address`.
+fn register_reaches_return(
+    body: &[Instruction],
+    start_pc: usize,
+    seed: verum_vbc::Reg,
+) -> Result<bool> {
+    use verum_vbc::Instruction as I;
+
+    const MAX_ALIAS_STATES: usize = 262_144;
+    let start = (start_pc, seed);
+    let mut pending = List::from_iter([start]);
+    let mut visited = verum_common::Set::from_iter([start]);
+    while let Some((pc, live)) = pending.pop() {
+        let Some(op) = body.get(pc) else { continue };
+        let mut copied_to = None;
+        match op {
+            I::Ret { value } if *value == live => return Ok(true),
+            I::Mov { dst, src } if *src == live => copied_to = Some(*dst),
+            I::SetVariantData { variant, value, .. } if *value == live => {
+                copied_to = Some(*variant);
+            }
+            I::DropTyped { src, .. } | I::DropRef { src } if *src == live => continue,
+            _ if overwrites_register(op, live) => continue,
+            _ => {}
+        }
+        let mut exhausted = false;
+        Edges::of(op).successors(pc, body.len(), |next| {
+            for reg in std::iter::once(live).chain(copied_to) {
+                if !exhausted && visited.insert((next, reg)) {
+                    if visited.len() > MAX_ALIAS_STATES {
+                        exhausted = true;
+                        break;
+                    }
+                    pending.push((next, reg));
+                }
+            }
+        })?;
+        if exhausted {
+            return Err(LlvmLoweringError::unsupported("native field-borrow analysis limit"));
+        }
+    }
+    Ok(false)
+}
+
 /// Follow this particular field borrow, including copies that survive a write
 /// to the original register. A write kills the old value only on its own path.
 /// Each reachable (instruction, alias register) pair is queued at most once.
@@ -529,6 +575,11 @@ pub(in crate::llvm) fn field_borrow_needs_address(
         match op {
             I::Ret { value } if *value == live => return Ok(true),
             I::Deref { ref_reg, .. } if *ref_reg == live => return Ok(true),
+            I::SetVariantData { variant, value, .. } if *value == live => {
+                if register_reaches_return(body, pc + 1, *variant)? {
+                    return Ok(true);
+                }
+            }
             I::Mov { dst, src } if *src == live => copied_to = Some(*dst),
             I::CbgrExtended { sub_op, operands }
                 if let Ok(Some([dst, src])) = super::super::instruction::place_alias(*sub_op, operands) =>
