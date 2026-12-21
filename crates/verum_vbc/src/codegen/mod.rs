@@ -18494,7 +18494,13 @@ impl VbcCodegen {
         {
             let name = path.to_string().replace("::", ".");
             if let Some(alias) = self.selected_language_alias_in_scope(&name, scope) {
-                return self.language_alias_type_ref(alias);
+                let resolved = self.language_alias_type_ref(alias)?;
+                return Ok(match resolved {
+                    TypeRef::Concrete(id) if preserve_refs => {
+                        TypeRef::Concrete(id.declared_scalar_identity(&name))
+                    }
+                    other => other,
+                });
             }
             let id = self.nominal_type_id_in_scope(&name, scope)
                 .filter(|_| self.nominal_path_is_declared_in_scope(ty, scope))
@@ -20343,7 +20349,9 @@ impl VbcCodegen {
             func, &render_generic_param_map,
             &descriptor.type_params.iter().map(|p| p.id).collect::<verum_common::List<_>>(),
         ).or_else(|| self.can_infer_source_result(func).then_some(inferred_result).flatten());
-        for ((param_name, is_mut), param) in params_with_mutability.iter().zip(func.params.iter()) {
+        for (index, ((param_name, is_mut), param)) in
+            params_with_mutability.iter().zip(func.params.iter()).enumerate()
+        {
             let type_ref = self.resolve_descriptor_param_type_ref(
                 param,
                 func,
@@ -20352,9 +20360,14 @@ impl VbcCodegen {
                 parameter_abi,
             )?;
             let param_name_id = StringId(self.intern_string(param_name));
-            // BAKED-DEFAULT-ARG-1: carry literal defaults through the
-            // (previously dormant) descriptor channel.
-            let default = self.param_default_const_id(param, &type_ref)?;
+            // BAKED-DEFAULT-ARG-1 / T2325: carry literal defaults validated
+            // against the declaration's semantic carrier rather than erased PTR.
+            let semantic_ty = descriptor
+                .semantic_params
+                .as_ref()
+                .and_then(|params| params.get(index))
+                .and_then(Option::as_ref);
+            let default = self.param_default_const_id(param, semantic_ty, &type_ref)?;
             // Preserve the source receiver even when its implementation target
             // or ABI carrier cannot distinguish a copy from an exclusive borrow.
             let type_name = self.resolve_descriptor_param_type_name(param);
@@ -20946,7 +20959,10 @@ impl VbcCodegen {
         // variants — see that site's comment for the targeted-fix
         // rationale (closes task #11 panic-stub path without regressing
         // value-self semantics).
-        for ((param_name, is_mut), param) in params_with_mutability.iter().zip(func.params.iter()) {
+        descriptor.semantic_params = self.ctx.semantic_fn_params.get(&func_info.id).cloned();
+        for (index, ((param_name, is_mut), param)) in
+            params_with_mutability.iter().zip(func.params.iter()).enumerate()
+        {
             use verum_ast::FunctionParamKind;
             use crate::types::{CbgrTier, Mutability};
             let type_ref = match &param.kind {
@@ -20975,9 +20991,14 @@ impl VbcCodegen {
                 | FunctionParamKind::SelfRefUnsafe => TypeRef::Concrete(TypeId::UNIT),
             };
             let param_name_id = StringId(self.intern_string(param_name));
-            // BAKED-DEFAULT-ARG-1: carry literal defaults (see the
-            // primary compile_function site).
-            let default = self.param_default_const_id(param, &type_ref)?;
+            // BAKED-DEFAULT-ARG-1 / T2325: carry literal defaults validated
+            // against the declaration's semantic carrier (see compile_function).
+            let semantic_ty = descriptor
+                .semantic_params
+                .as_ref()
+                .and_then(|params| params.get(index))
+                .and_then(Option::as_ref);
+            let default = self.param_default_const_id(param, semantic_ty, &type_ref)?;
             descriptor.params.push(ParamDescriptor {
                 name: param_name_id,
                 type_ref,

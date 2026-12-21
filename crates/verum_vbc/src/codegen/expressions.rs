@@ -8737,17 +8737,49 @@ impl VbcCodegen {
                 let slot = arg_results.len();
                 // Literal defaults carry consumer-pool constant IDs from the
                 // selected declaration, including through archive imports.
-                if let Some(parameter) = self.declared_callable_descriptors.get(&func_info.id)
-                    .and_then(|declaration| declaration.params.get(slot))
-                    .filter(|parameter| parameter.default.is_some()).cloned()
+                if let Some((parameter, semantic_ty, declared_has_default)) = self
+                    .declared_callable_descriptors
+                    .get(&func_info.id)
+                    .and_then(|declaration| {
+                        let parameter = declaration
+                            .params
+                            .get(slot)
+                            .filter(|parameter| parameter.default.is_some())?
+                            .clone();
+                        let semantic_ty = declaration
+                            .semantic_params
+                            .as_ref()
+                            .and_then(|params| params.get(slot))
+                            .and_then(Option::as_ref)
+                            .cloned();
+                        let declared_has_default = declaration
+                            .source_signature
+                            .as_ref()
+                            .and_then(|sig| sig.params.get(slot))
+                            .map(|p| {
+                                matches!(
+                                    &p.kind,
+                                    verum_ast::FunctionParamKind::Regular {
+                                        default_value: verum_common::Maybe::Some(_),
+                                        ..
+                                    }
+                                )
+                            });
+                        Some((parameter, semantic_ty, declared_has_default))
+                    })
                 {
                     let default_reg = self.ctx.alloc_temp();
-                    let load = self.load_parameter_default(default_reg, &parameter)?;
+                    let (load, carrier) = self.load_parameter_default(
+                        default_reg,
+                        &parameter,
+                        semantic_ty.as_ref(),
+                        declared_has_default,
+                    )?;
                     self.ctx.emit(load);
                     if let Some(declarations) = generic_operand_declarations.as_mut() {
                         // load_parameter_default validated the actual constant
-                        // against this exact declaration's scalar carrier.
-                        declarations.push(Some(parameter.type_ref.clone()));
+                        // against this exact declaration's semantic scalar carrier.
+                        declarations.push(Some(carrier));
                     }
                     arg_results.push(default_reg);
                 } else if let Some(dexpr) = declared_defaults.as_ref()

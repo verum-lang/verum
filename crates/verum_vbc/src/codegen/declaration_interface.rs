@@ -356,7 +356,12 @@ impl VbcCodegen {
                     &self_type_ref,
                     parameter_abi,
                 )?;
-                let default = self.param_default_const_id(parameter, &type_ref)?;
+                let semantic_ty = descriptor
+                    .semantic_params
+                    .as_ref()
+                    .and_then(|params| params.get(index))
+                    .and_then(Option::as_ref);
+                let default = self.param_default_const_id(parameter, semantic_ty, &type_ref)?;
                 let type_name = self.resolve_descriptor_param_type_name(parameter);
                 descriptor.params.push(ParamDescriptor {
                     name: StringId(self.intern_string(&info.param_names[index])),

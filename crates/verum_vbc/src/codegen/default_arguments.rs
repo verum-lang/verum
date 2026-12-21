@@ -22,11 +22,45 @@ fn invalid(ty: &TypeRef) -> CodegenError {
     )))
 }
 
+fn suffix_matches_carrier(suffix: &IntSuffix, carrier: TypeId) -> bool {
+    match suffix {
+        IntSuffix::I8 => carrier == TypeId::I8,
+        IntSuffix::I16 => carrier == TypeId::I16,
+        IntSuffix::I32 => carrier == TypeId::I32,
+        IntSuffix::I64 | IntSuffix::Isize => carrier == TypeId::INT || carrier == TypeId::I64,
+        IntSuffix::I128 => carrier == TypeId::I128,
+        IntSuffix::U8 => carrier == TypeId::U8,
+        IntSuffix::U16 => carrier == TypeId::U16,
+        IntSuffix::U32 => carrier == TypeId::U32,
+        IntSuffix::U64 | IntSuffix::Usize => carrier == TypeId::U64,
+        IntSuffix::U128 => carrier == TypeId::U128,
+        IntSuffix::Custom(_) => false,
+    }
+}
+
 impl VbcCodegen {
+    /// Choose the authoritative semantic carrier for a parameter's serialized
+    /// default. Never consults textual `type_name` hints, and never infers an
+    /// integer domain from the erased `TypeId::PTR` ABI slot.
+    fn declared_default_carrier(
+        &self,
+        semantic_ty: Option<&TypeRef>,
+        abi_ty: &TypeRef,
+    ) -> Option<TypeRef> {
+        if let Some(ty) = semantic_ty {
+            return Some(ty.clone());
+        }
+        if *abi_ty == TypeRef::Concrete(TypeId::PTR) {
+            return None;
+        }
+        Some(abi_ty.clone())
+    }
+
     pub(super) fn param_default_const_id(
         &mut self,
         parameter: &FunctionParam,
-        ty: &TypeRef,
+        semantic_ty: Option<&TypeRef>,
+        abi_ty: &TypeRef,
     ) -> CodegenResult<Option<ConstId>> {
         let FunctionParamKind::Regular {
             default_value: Some(expression),
@@ -35,16 +69,17 @@ impl VbcCodegen {
         else {
             return Ok(None);
         };
+        let selected = self.declared_default_carrier(semantic_ty, abi_ty);
         // Open/generic carriers retain their source expression. This stage has
         // no instantiated type authority with which to serialize a constant.
-        let Some(TypeRef::Concrete(carrier)) = self.runtime_value_carrier(ty) else {
+        if selected.as_ref().is_some_and(TypeRef::is_generic) {
             return Ok(None);
-        };
+        }
         let mut expression = expression;
         let mut negations = 0usize;
         let literal = loop {
             if negations > 128 {
-                return Err(invalid(ty));
+                return Err(invalid(selected.as_ref().unwrap_or(abi_ty)));
             }
             match &expression.kind {
                 ExprKind::Literal(literal) => break literal,
@@ -59,41 +94,61 @@ impl VbcCodegen {
                 _ => return Ok(None),
             }
         };
+        let is_scalar_literal = match &literal.kind {
+            LiteralKind::Int(integer) => {
+                !integer.suffix.as_ref().is_some_and(IntSuffix::is_custom)
+            }
+            LiteralKind::Float(value) => !value
+                .suffix
+                .as_ref()
+                .is_some_and(|suffix| suffix.is_custom()),
+            LiteralKind::Bool(_) | LiteralKind::Text(_) => true,
+            _ => false,
+        };
+        if !is_scalar_literal {
+            // Aggregates, suffix-defined values and syntax-valued defaults use
+            // their existing source lowering, never an invented constant kind.
+            return Ok(None);
+        }
+        let Some(selected) = selected else {
+            return Err(invalid(abi_ty));
+        };
+        let Some(TypeRef::Concrete(carrier)) = self
+            .runtime_value_carrier(&selected)
+            .filter(|ty| *ty != TypeRef::Concrete(TypeId::PTR))
+        else {
+            return Err(invalid(&selected));
+        };
         let negate = negations % 2 == 1;
         let value = match &literal.kind {
-            LiteralKind::Int(integer)
-                if !integer.suffix.as_ref().is_some_and(IntSuffix::is_custom) =>
-            {
+            LiteralKind::Int(integer) => {
+                if let Some(suffix) = &integer.suffix
+                    && !suffix_matches_carrier(suffix, carrier)
+                {
+                    return Err(invalid(&selected));
+                }
                 // Parser integer nodes retain the nonnegative token magnitude
                 // as a u128 bit pattern; unary minus is a separate AST node.
                 // Materialized negative values use the same canonical shape.
                 let mut value = IntegerValue::Unsigned(integer.value as u128);
                 for _ in 0..negations {
                     value = match value {
-                        IntegerValue::Signed(value) => {
-                            IntegerValue::Signed(value.checked_neg().ok_or_else(|| invalid(ty))?)
-                        }
+                        IntegerValue::Signed(value) => IntegerValue::Signed(
+                            value.checked_neg().ok_or_else(|| invalid(&selected))?,
+                        ),
                         IntegerValue::Unsigned(value) if value == 1u128 << 127 => {
                             IntegerValue::Signed(i128::MIN)
                         }
                         IntegerValue::Unsigned(value) if value <= i128::MAX as u128 => {
                             IntegerValue::Signed(-(value as i128))
                         }
-                        _ => return Err(invalid(ty)),
+                        _ => return Err(invalid(&selected)),
                     };
                 }
-                Self::integer_default(value, carrier).ok_or_else(|| invalid(ty))?
+                Self::integer_default(value, carrier).ok_or_else(|| invalid(&selected))?
             }
             LiteralKind::Bool(value) if negations == 0 && carrier == TypeId::BOOL => {
                 ConstantEntry::Int(i64::from(*value))
-            }
-            LiteralKind::Float(value)
-                if value
-                    .suffix
-                    .as_ref()
-                    .is_some_and(|suffix| suffix.is_custom()) =>
-            {
-                return Ok(None);
             }
             LiteralKind::Float(value) if carrier.is_float() => {
                 ConstantEntry::Float(if negate { -value.value } else { value.value })
@@ -101,12 +156,7 @@ impl VbcCodegen {
             LiteralKind::Text(value) if negations == 0 && carrier == TypeId::TEXT => {
                 return Ok(Some(self.ctx.add_const_string(value.as_str())));
             }
-            LiteralKind::Bool(_) | LiteralKind::Float(_) | LiteralKind::Text(_) => {
-                return Err(invalid(ty));
-            }
-            // Aggregates, suffix-defined values and syntax-valued defaults use
-            // their existing source lowering, never an invented constant kind.
-            _ => return Ok(None),
+            _ => return Err(invalid(&selected)),
         };
         Ok(Some(self.intern_default(value)))
     }
@@ -158,27 +208,38 @@ impl VbcCodegen {
         &mut self,
         dst: Reg,
         parameter: &ParamDescriptor,
-    ) -> CodegenResult<Instruction> {
+        semantic_ty: Option<&TypeRef>,
+        declared_has_default: Option<bool>,
+    ) -> CodegenResult<(Instruction, TypeRef)> {
+        if declared_has_default == Some(false) {
+            return Err(invalid(semantic_ty.unwrap_or(&parameter.type_ref)));
+        }
         let id = parameter
             .default
-            .ok_or_else(|| invalid(&parameter.type_ref))?;
+            .ok_or_else(|| invalid(semantic_ty.unwrap_or(&parameter.type_ref)))?;
         let value = self
             .ctx
             .constants
             .get(id.0 as usize)
             .cloned()
+            .ok_or_else(|| invalid(semantic_ty.unwrap_or(&parameter.type_ref)))?;
+        let selected = self
+            .declared_default_carrier(semantic_ty, &parameter.type_ref)
             .ok_or_else(|| invalid(&parameter.type_ref))?;
-        let Some(TypeRef::Concrete(carrier)) = self.runtime_value_carrier(&parameter.type_ref)
+        let Some(TypeRef::Concrete(carrier)) = self
+            .runtime_value_carrier(&selected)
+            .filter(|ty| *ty != TypeRef::Concrete(TypeId::PTR))
         else {
-            return Err(invalid(&parameter.type_ref));
+            return Err(invalid(&selected));
         };
         if carrier == TypeId::BOOL {
             let ConstantEntry::Int(value @ (0 | 1)) = value else {
-                return Err(invalid(&parameter.type_ref));
+                return Err(invalid(&selected));
             };
-            return Ok(
-                self.load_scalar_constant(dst, verum_ast::checked_const::Scalar::Bool(value == 1))
-            );
+            return Ok((
+                self.load_scalar_constant(dst, verum_ast::checked_const::Scalar::Bool(value == 1)),
+                selected,
+            ));
         }
         let normalized = match value {
             ConstantEntry::Int(value) => {
@@ -189,7 +250,7 @@ impl VbcCodegen {
                 } else {
                     IntegerValue::Signed(value as i128)
                 };
-                Self::integer_default(value, carrier).ok_or_else(|| invalid(&parameter.type_ref))?
+                Self::integer_default(value, carrier).ok_or_else(|| invalid(&selected))?
             }
             ConstantEntry::Int128 { raw, signed } => Self::integer_default(
                 if signed {
@@ -199,24 +260,33 @@ impl VbcCodegen {
                 },
                 carrier,
             )
-            .ok_or_else(|| invalid(&parameter.type_ref))?,
+            .ok_or_else(|| invalid(&selected))?,
             ConstantEntry::Float(_) if carrier.is_float() => {
-                return Ok(Instruction::LoadK {
-                    dst,
-                    const_id: id.0,
-                });
+                return Ok((
+                    Instruction::LoadK {
+                        dst,
+                        const_id: id.0,
+                    },
+                    selected,
+                ));
             }
             ConstantEntry::String(_) if carrier == TypeId::TEXT => {
-                return Ok(Instruction::LoadK {
-                    dst,
-                    const_id: id.0,
-                });
+                return Ok((
+                    Instruction::LoadK {
+                        dst,
+                        const_id: id.0,
+                    },
+                    selected,
+                ));
             }
-            _ => return Err(invalid(&parameter.type_ref)),
+            _ => return Err(invalid(&selected)),
         };
-        Ok(Instruction::LoadK {
-            dst,
-            const_id: self.intern_default(normalized).0,
-        })
+        Ok((
+            Instruction::LoadK {
+                dst,
+                const_id: self.intern_default(normalized).0,
+            },
+            selected,
+        ))
     }
 }

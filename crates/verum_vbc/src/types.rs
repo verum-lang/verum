@@ -410,7 +410,6 @@ impl TypeId {
     /// source spelling accompanies its shared pointer-width ABI carrier.
     pub(crate) fn declared_scalar_identity(self, source_name: &str) -> Self {
         if self == Self::PTR
-            && Self::from_well_known_scalar_name(source_name) == Some(Self::PTR)
             && let Some(identity) = Self::from_well_known_scalar_name(
                 verum_common::well_known_types::type_names::canonical_identity_name(source_name),
             )

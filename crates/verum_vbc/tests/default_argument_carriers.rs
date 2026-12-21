@@ -267,10 +267,95 @@ fn signed_wide_boundaries_and_nested_negation_are_checked() {
     }
 }
 #[test]
-fn erased_pointer_carrier_is_not_integer_authority() {
-    // These source domains all erase to PTR. Until the descriptor preserves
-    // their semantic distinction, serializing a scalar default must refuse.
-    for ty in ["*const Int", "USize", "ISize"] {
+fn pointer_width_integer_defaults_preserve_semantic_carriers_and_bounds() {
+    for (ty, literal, expected_bits) in [
+        ("USize", "0", 0i64),
+        ("USize", "42", 42),
+        ("USize", "7_usize", 7),
+        ("USize", "18446744073709551615", u64::MAX as i64),
+        ("USize", "18446744073709551615_usize", u64::MAX as i64),
+        ("UIntSize", "9223372036854775813", 9223372036854775813u64 as i64),
+        ("usize", "12345", 12345),
+        ("ISize", "0", 0),
+        ("ISize", "-7", -7),
+        ("ISize", "-7_isize", -7),
+        ("ISize", "-9223372036854775808", i64::MIN),
+        ("ISize", "9223372036854775807", i64::MAX),
+        ("IntSize", "-42", -42),
+        ("isize", "99", 99),
+    ] {
+        run(
+            &format!(
+                "fn selected(value:{ty}={literal})->{ty}{{value}} fn probe()->{ty}{{selected()}}"
+            ),
+            |value| {
+                assert!(
+                    value.is_int() && !value.is_boxed_i128() && value.as_i64() == expected_bits,
+                    "{ty}={literal}: {value:?}"
+                )
+            },
+        );
+    }
+
+    // Transparent type alias over USize preserves semantic carrier across source + wire.
+    run(
+        "type MySize is USize; fn selected(value:MySize=18446744073709551615)->MySize{value} fn probe()->MySize{selected()}",
+        |value| {
+            assert!(
+                value.is_int() && !value.is_boxed_i128() && value.as_i64() == u64::MAX as i64,
+                "MySize alias: {value:?}"
+            )
+        },
+    );
+
+    // Wire + body import preserves USize/ISize defaults across module boundaries.
+    for (ty, literal, expected_bits) in [
+        ("USize", "18446744073709551615", u64::MAX as i64),
+        ("ISize", "-9223372036854775808", i64::MIN),
+        ("USize", "7_usize", 7),
+        ("ISize", "-7_isize", -7),
+    ] {
+        check(
+            imported(ty, literal, None).unwrap(),
+            "fixture.consumer.probe",
+            |value| {
+                assert!(
+                    value.is_int() && !value.is_boxed_i128() && value.as_i64() == expected_bits,
+                    "imported {ty}={literal}: {value:?}"
+                )
+            },
+        );
+    }
+}
+
+#[test]
+fn pointer_width_integer_defaults_reject_out_of_range_and_mismatched_suffixes() {
+    for source in [
+        "fn selected(value:USize=-1)->USize{value}",
+        "fn selected(value:USize=18446744073709551616)->USize{value}",
+        "fn selected(value:USize=7_i64)->USize{value}",
+        "fn selected(value:USize=-1_isize)->USize{value}",
+        "fn selected(value:ISize=9223372036854775808)->ISize{value}",
+        "fn selected(value:ISize=-9223372036854775809)->ISize{value}",
+        "fn selected(value:ISize=7_u64)->ISize{value}",
+        "fn selected(value:ISize=7_usize)->ISize{value}",
+    ] {
+        let parsed = Parser::new(source).parse_module().unwrap();
+        let error = codegen("fixture")
+            .compile_module(&parsed)
+            .expect_err(source);
+        assert!(
+            error.to_string().contains("constant default"),
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn raw_pointer_carriers_cannot_authorize_scalar_literal_defaults() {
+    // Raw pointers and unsafe references erase to PTR in ABI slots, but their
+    // semantic carrier is a pointer/reference — never an integer domain.
+    for ty in ["*const Int", "*mut Byte", "&unsafe Int"] {
         let source = format!("fn selected(value:{ty}=0)->{ty}{{value}}");
         let parsed = Parser::new(&source).parse_module().unwrap();
         let error = codegen("fixture")
@@ -285,7 +370,8 @@ fn erased_pointer_carrier_is_not_integer_authority() {
 
 #[test]
 fn forged_type_name_cannot_authorize_erased_pointer_default() {
-    for spelling in ["USize", "Int", "UInt64"] {
+    for spelling in ["USize", "ISize", "Int", "UInt64"] {
+        // Case 1: required USize parameter with injected archive default payload.
         let error = imported_modified(
             "USize",
             "module fixture.provider; public fn selected(value:USize)->USize{value}",
@@ -303,10 +389,70 @@ fn forged_type_name_cannot_authorize_erased_pointer_default() {
                 selected.params[0].type_name = type_name;
             },
         )
-        .expect_err("textual label authorized an erased carrier");
+        .expect_err("textual label authorized an injected default on required param");
         assert!(
             error.to_string().contains("constant default"),
-            "{spelling}: {error}"
+            "injected {spelling}: {error}"
+        );
+
+        // Case 2: erased PTR with stripped semantic_params + forged type_name.
+        let error = imported_modified(
+            "USize",
+            "module fixture.provider; public fn selected(value:USize=7)->USize{value}",
+            |library| {
+                let type_name = library.strings.intern(spelling);
+                let selected = library
+                    .functions
+                    .iter_mut()
+                    .find(|f| f.params.len() == 1)
+                    .unwrap();
+                selected.semantic_params = None;
+                selected.params[0].type_name = type_name;
+            },
+        )
+        .expect_err("textual label authorized an erased PTR carrier without semantic_params");
+        assert!(
+            error.to_string().contains("constant default"),
+            "stripped {spelling}: {error}"
+        );
+
+        // Case 3: raw pointer parameter with forged default + forged type_name.
+        let error = imported_modified(
+            "*const Int",
+            "module fixture.provider; public fn selected(value:*const Int)->*const Int{value}",
+            |library| {
+                let type_name = library.strings.intern(spelling);
+                let constant = verum_vbc::module::ConstId(library.constants.len() as u32);
+                library.constants.push(Constant::Int(0));
+                library.header.constant_pool_count = library.constants.len() as u32;
+                let selected = library
+                    .functions
+                    .iter_mut()
+                    .find(|f| f.params.len() == 1)
+                    .unwrap();
+                selected.params[0].default = Some(constant);
+                selected.params[0].type_name = type_name;
+            },
+        )
+        .expect_err("textual label authorized a raw-pointer default");
+        assert!(
+            error.to_string().contains("constant default"),
+            "raw-ptr {spelling}: {error}"
         );
     }
+
+    // Case 4: tampered negative 128-bit constant injected into USize default.
+    let error = imported(
+        "USize",
+        "7",
+        Some(Constant::Int128 {
+            raw: (-1i128) as u128,
+            signed: true,
+        }),
+    )
+    .expect_err("negative signed 128-bit payload admitted for USize");
+    assert!(
+        error.to_string().contains("constant default"),
+        "tampered i128: {error}"
+    );
 }
