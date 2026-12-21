@@ -492,6 +492,22 @@ pub enum ProtocolConstraints {
 }
 
 impl ProtocolConstraints {
+    /// Construct a declaration-owned telescope with `param_count` unconstrained
+    /// type parameters (used for built-in/standard and marker protocols so
+    /// universal obligation checking can instantiate `Self` and arguments without
+    /// hitting `ProtocolConstraints::Unknown`).
+    pub fn declared_simple(param_count: usize) -> Self {
+        Self::Declared {
+            self_type: crate::ty::TypeVar::fresh(),
+            parameters: (0..param_count)
+                .map(|_| crate::context::GenericBinder::Type(crate::ty::TypeVar::fresh()))
+                .collect(),
+            defaults: (0..param_count).map(|_| Maybe::None).collect(),
+            parameter_bounds: List::new(),
+            callable_bounds: List::new(),
+        }
+    }
+
     /// Instantiate the declaring Self and the exact type/value identities in source order.
     pub(crate) fn application(&self, receiver: &Type, arguments: &[Type]) -> Result<Substitution, Text> {
         let Self::Declared { self_type, parameters, .. } = self else {
@@ -1948,6 +1964,14 @@ impl ImplOverlapIndex {
         match (!unfiltered).then(|| Self::nominal_head(target)).flatten() {
             Some(head) => self.nominal.entry(head).or_default().push(index),
             None => self.other.push(index),
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.all.retain(|&i| i != index);
+        self.other.retain(|&i| i != index);
+        for bucket in self.nominal.values_mut() {
+            bucket.retain(|&i| i != index);
         }
     }
 
@@ -4042,6 +4066,16 @@ impl ProtocolChecker {
         // Tensor protocol: operations on Tensor<T, Shape> including element-wise ops, reductions, reshaping with compile-time shape validation — Tensor Literal Protocol
         crate::tensor_protocol::register_tensor_literal_protocol(self);
 
+        // Ensure every built-in/standard protocol carries a declaration-owned
+        // telescope so universal superprotocol obligation checking (`T2586`) can
+        // instantiate `Self` and type parameters without rejecting standard
+        // protocols as `ProtocolConstraints::Unknown`.
+        for proto in self.protocols.values_mut() {
+            if matches!(proto.constraints, ProtocolConstraints::Unknown) {
+                proto.constraints = ProtocolConstraints::declared_simple(proto.type_params.len());
+            }
+        }
+
         // Register standard implementations for primitive types
         self.register_standard_implementations();
 
@@ -5641,6 +5675,51 @@ impl ProtocolChecker {
         );
         self.source_impl_owners.entry(declaration.span).or_default().push(owner.clone());
         Ok(())
+    }
+
+    /// Retract a previously published source implementation when validation
+    /// (such as superprotocol obligation checking, `T2586`) fails. Removes the
+    /// entry from all lookup indices and tombstones the slot in `self.impls`
+    /// without shifting indices of any other registered implementation.
+    pub(crate) fn retract_source_impl(&mut self, owner: &Text, span: Span) -> bool {
+        let Some((_decl, idx)) = self.source_impls.remove(&(owner.clone(), span)) else {
+            return false;
+        };
+        if let Some(owners) = self.source_impl_owners.get_mut(&span) {
+            owners.retain(|o| o != owner);
+            if owners.is_empty() {
+                self.source_impl_owners.remove(&span);
+            }
+        }
+        if let Some(impl_) = self.impls.get(idx) {
+            let type_key = self.make_type_key(&impl_.for_type);
+            let full_protocol_key = self.make_full_protocol_key(&impl_.protocol, &impl_.protocol_args);
+            let bare_protocol_key = self.make_protocol_key(&impl_.protocol);
+            if let Some(bucket) = self.impls_by_type_key.get_mut(&type_key) {
+                bucket.retain(|&i| i != idx);
+            }
+            if let Some(bucket) = self.impls_by_protocol_key.get_mut(&bare_protocol_key) {
+                bucket.retain(|&i| i != idx);
+            }
+            if let Some(bucket) = self.impl_index.get_mut(&(type_key, full_protocol_key)) {
+                bucket.retain(|&i| i != idx);
+            }
+            if let Some(overlap) = self.impls_by_protocol.get_mut(&bare_protocol_key) {
+                overlap.remove(idx);
+            }
+        }
+        if let Some(slot) = self.impls.get_mut(idx) {
+            slot.protocol = Path::single(Ident::new("$retracted", Span::default()));
+            slot.for_type = Type::Never;
+            slot.protocol_args.clear();
+            slot.where_clauses.clear();
+            slot.methods.clear();
+            slot.associated_types.clear();
+            slot.associated_consts.clear();
+            slot.type_param_fn_bounds.clear();
+        }
+        self.invalidate_impl_cache();
+        true
     }
 
     /// Register an implementation with coherence checking.
@@ -7538,67 +7617,106 @@ impl ProtocolChecker {
         self.derivable.contains(protocol)
     }
 
-    /// Check if protocol inherits from another (transitive)
+    /// Check if protocol inherits from another (transitive), using a bounded
+    /// iterative worklist and canonical protocol keys (`make_protocol_key`).
     pub fn inherits_from(&self, protocol: &Text, super_protocol: &Text) -> bool {
         if protocol == super_protocol {
             return true;
         }
+        const MAX_STEPS: usize = 1024;
+        let mut worklist: List<Text> = List::new();
+        let mut visited: Set<Text> = Set::new();
+        worklist.push(protocol.clone());
+        let mut steps = 0usize;
 
-        if let Some(proto) = self.protocols.get(protocol) {
-            // Check direct superprotocols
-            for super_bound in proto.super_protocols.iter() {
-                if let Some(super_name) = super_bound.protocol.as_ident().map(|i| i.as_str()) {
-                    let super_name_text: Text = super_name.into();
-                    // Recursive check for transitive inheritance
-                    if self.inherits_from(&super_name_text, super_protocol) {
+        while let Some(current) = worklist.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            steps += 1;
+            if steps > MAX_STEPS {
+                break;
+            }
+            if let Some(proto) = self.protocols.get(&current) {
+                for super_bound in proto.super_protocols.iter() {
+                    let super_key = self.make_protocol_key(&super_bound.protocol);
+                    if super_key == *super_protocol {
                         return true;
+                    }
+                    if !visited.contains(&super_key) {
+                        worklist.push(super_key);
                     }
                 }
             }
         }
-
         false
     }
 
     /// Check for cycles in the protocol inheritance hierarchy.
     ///
-    /// Uses DFS with a "currently on stack" set to detect back-edges.
-    /// Called during protocol registration so cycles are caught early.
+    /// Uses a bounded explicit iterative DFS stack (`Enter`/`Leave` frames, no
+    /// native Rust recursion) keyed by canonical `make_protocol_key` so
+    /// qualified and re-exported superprotocol cycles are caught reliably.
     pub fn check_hierarchy_cycles(&self, protocol: &Text) -> Result<(), ProtocolError> {
-        let mut stack = Set::new();
-        self.detect_cycle_dfs(protocol, &mut stack, &mut Set::new())
-    }
-
-    fn detect_cycle_dfs(
-        &self,
-        current: &Text,
-        stack: &mut Set<Text>,
-        visited: &mut Set<Text>,
-    ) -> Result<(), ProtocolError> {
-        if stack.contains(current) {
-            // Back-edge found -- collect the cycle members from the stack
-            return Err(ProtocolError::CyclicInheritance {
-                protocol: current.clone(),
-                cycle: stack.iter().cloned().collect(),
-            });
+        const MAX_STEPS: usize = 2048;
+        enum Frame {
+            Enter(Text),
+            Leave(Text),
         }
-        if visited.contains(current) {
-            // Already fully explored via another path -- no cycle here
-            return Ok(());
-        }
-        stack.insert(current.clone());
+        let mut stack: List<Frame> = List::new();
+        let mut active: Set<Text> = Set::new();
+        let mut active_order: List<Text> = List::new();
+        let mut visited: Set<Text> = Set::new();
+        stack.push(Frame::Enter(protocol.clone()));
+        let mut steps = 0usize;
 
-        if let Some(proto) = self.protocols.get(current) {
-            for super_bound in proto.super_protocols.iter() {
-                if let Some(super_name) = super_bound.protocol.as_ident().map(|i| i.as_str()) {
-                    let super_text: Text = super_name.into();
-                    self.detect_cycle_dfs(&super_text, stack, visited)?;
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Leave(name) => {
+                    active.remove(&name);
+                    if let Some(pos) = active_order.iter().rposition(|n| n == &name) {
+                        active_order.remove(pos);
+                    }
+                    visited.insert(name);
+                }
+                Frame::Enter(current) => {
+                    if active.contains(&current) {
+                        return Err(ProtocolError::CyclicInheritance {
+                            protocol: current,
+                            cycle: active_order,
+                        });
+                    }
+                    if visited.contains(&current) {
+                        continue;
+                    }
+                    steps += 1;
+                    if steps > MAX_STEPS {
+                        return Err(ProtocolError::CyclicInheritance {
+                            protocol: current,
+                            cycle: active_order,
+                        });
+                    }
+                    active.insert(current.clone());
+                    active_order.push(current.clone());
+                    stack.push(Frame::Leave(current.clone()));
+
+                    if let Some(proto) = self.protocols.get(&current) {
+                        for super_bound in proto.super_protocols.iter().rev() {
+                            let super_key = self.make_protocol_key(&super_bound.protocol);
+                            if active.contains(&super_key) {
+                                return Err(ProtocolError::CyclicInheritance {
+                                    protocol: super_key,
+                                    cycle: active_order,
+                                });
+                            }
+                            if !visited.contains(&super_key) {
+                                stack.push(Frame::Enter(super_key));
+                            }
+                        }
+                    }
                 }
             }
         }
-
-        stack.remove(current);
-        visited.insert(current.clone());
         Ok(())
     }
 
@@ -7871,12 +7989,33 @@ impl ProtocolChecker {
     ///
     /// Multi-protocol bounds: combining multiple protocol constraints (T: Display + Debug) — Negative Bounds
     pub fn check_bounds(&self, ty: &Type, bounds: &[ProtocolBound]) -> Result<(), ProtocolError> {
-        for bound in bounds {
+        const MAX_WORKLIST_STEPS: usize = 512;
+        let mut worklist: List<ProtocolBound> = bounds.iter().rev().cloned().collect();
+        let mut visited: Set<Text> = Set::new();
+        let mut steps = 0usize;
+
+        while let Some(bound) = worklist.pop() {
+            steps += 1;
+            if steps > MAX_WORKLIST_STEPS {
+                return Err(ProtocolError::BoundNotSatisfied {
+                    ty: ty.clone(),
+                    protocol: bound.protocol.clone(),
+                });
+            }
             if matches!(ty, Type::DynProtocol { .. }) {
-                self.check_universal_bounds(ty, std::slice::from_ref(bound), &[])
+                self.check_universal_bounds(ty, std::slice::from_ref(&bound), &[])
                     .map_err(|_| ProtocolError::BoundNotSatisfied {
-                        ty: ty.clone(), protocol: bound.protocol.clone(),
+                        ty: ty.clone(),
+                        protocol: bound.protocol.clone(),
                     })?;
+                continue;
+            }
+            let visit_key = Text::from(format!(
+                "{}:{}",
+                if bound.is_negative { "!" } else { "+" },
+                self.make_full_protocol_key(&bound.protocol, &bound.args),
+            ));
+            if !visited.insert(visit_key) {
                 continue;
             }
             let _guard =
@@ -7887,7 +8026,7 @@ impl ProtocolChecker {
                     })?;
             if bound.is_negative {
                 use crate::specialization_selection::NegativeBoundResult;
-                match self.concrete_negative_bound(ty, bound) {
+                match self.concrete_negative_bound(ty, &bound) {
                     NegativeBoundResult::Satisfied => {}
                     NegativeBoundResult::Violated => {
                         return Err(ProtocolError::NegativeBoundViolated {
@@ -7903,7 +8042,7 @@ impl ProtocolChecker {
                     }
                 }
             } else {
-                if !self.implements_protocol_application(ty, bound) {
+                if !self.implements_protocol_application(ty, &bound) {
                     return Err(ProtocolError::BoundNotSatisfied {
                         ty: ty.clone(),
                         protocol: bound.protocol.clone(),
@@ -7925,12 +8064,29 @@ impl ProtocolChecker {
                     }
                 }
 
-                // Check super-protocol bounds (inheritance)
-                if let Some(protocol_name) = bound.protocol.as_ident().map(|i| i.as_str())
-                    && let Some(protocol) = self.protocols.get(&protocol_name.into())
+                // Check transitive super-protocol bounds using canonical protocol keys
+                // and substituting generic owner arguments when declared.
+                let protocol_key = self.make_protocol_key(&bound.protocol);
+                if let Some(protocol) = self.protocols.get(&protocol_key)
+                    && !protocol.super_protocols.is_empty()
                 {
-                    // Avoid cloning by checking bounds directly on the slice
-                    self.check_bounds(ty, &protocol.super_protocols)?;
+                    let subst = protocol
+                        .constraints
+                        .application(ty, &bound.args)
+                        .ok();
+                    for super_bound in protocol.super_protocols.iter().rev() {
+                        let instantiated = if let Some(ref s) = subst {
+                            super_bound.try_apply_subst(s).map_err(|_| {
+                                ProtocolError::BoundNotSatisfied {
+                                    ty: ty.clone(),
+                                    protocol: super_bound.protocol.clone(),
+                                }
+                            })?
+                        } else {
+                            super_bound.clone()
+                        };
+                        worklist.push(instantiated);
+                    }
                 }
             }
         }
@@ -7968,15 +8124,13 @@ impl ProtocolChecker {
                 let Some(impl_) = self.impls.get(idx) else {
                     continue;
                 };
-                if let Some(impl_protocol_name) = impl_.protocol.as_ident().map(|i| i.as_str()) {
-                    let impl_proto_text: Text = impl_protocol_name.into();
-                    if self.inherits_from(&impl_proto_text, protocol_name)
-                        && self
-                            .find_impl_for_instantiation(ty, &impl_.protocol, &impl_.protocol_args)
-                            .is_some()
-                    {
-                        return Ok(true);
-                    }
+                let impl_proto_key = self.make_protocol_key(&impl_.protocol);
+                if self.inherits_from(&impl_proto_key, protocol_name)
+                    && self
+                        .find_impl_for_instantiation(ty, &impl_.protocol, &impl_.protocol_args)
+                        .is_some()
+                {
+                    return Ok(true);
                 }
             }
         }

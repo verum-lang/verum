@@ -628,7 +628,7 @@ pub fn register_send_sync_protocols(checker: &mut ProtocolChecker) {
     for name in verum_common::well_known_types::MARKER_PROTOCOL_NAMES {
         let proto = Protocol {
             source_parameters: None,
-            constraints: Default::default(),
+            constraints: crate::protocol::ProtocolConstraints::declared_simple(0),
             name: (*name).into(),
             kind: crate::protocol::ProtocolKind::Constraint,
             type_params: List::new(),

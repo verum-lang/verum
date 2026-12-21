@@ -3951,10 +3951,12 @@ impl TypeChecker {
         }
 
         let methods = Self::protocol_methods_from_metadata(protocol_desc);
+        let (constraints, super_protocols) =
+            Self::metadata_protocol_telescope_and_supers(protocol_desc);
 
         let protocol = Protocol {
             source_parameters: None,
-            constraints: Default::default(),
+            constraints,
             name: name.clone(),
             kind: crate::protocol::ProtocolKind::Constraint,
             type_params: protocol_desc
@@ -3965,12 +3967,7 @@ impl TypeChecker {
                     bounds: g
                         .bounds
                         .iter()
-                        .map(|b| crate::protocol::ProtocolBound {
-                            associated_types: Default::default(),
-                            protocol: Self::text_to_path(b),
-                            args: List::new(),
-                            is_negative: false,
-                        })
+                        .map(|b| Self::parse_metadata_protocol_bound(b, &Map::new(), None))
                         .collect(),
                     default: g.default.as_ref().map(|d| Type::Named {
                         path: Self::text_to_path(d),
@@ -3992,22 +3989,196 @@ impl TypeChecker {
                 merged
             },
             associated_consts: existing_assoc_consts,
-            super_protocols: protocol_desc
-                .super_protocols
-                .iter()
-                .map(|sp| crate::protocol::ProtocolBound {
-                    associated_types: Default::default(),
-                    protocol: Self::text_to_path(sp),
-                    args: List::new(),
-                    is_negative: false,
-                })
-                .collect(),
+            super_protocols,
             specialization_info: Maybe::None,
             defining_crate: Maybe::None,
             span: Span::default(),
         };
         self.unifier.register_protocol_name(protocol.name.as_str());
         let _ = self.protocol_checker.write().register_protocol(protocol);
+    }
+
+    /// Build a declaration-owned `ProtocolConstraints::Declared` telescope and
+    /// instantiated superprotocol bounds (preserving generic arguments) from an
+    /// archived `ProtocolDescriptor` (`T2586`).
+    fn metadata_protocol_telescope_and_supers(
+        protocol_desc: &crate::core_metadata::ProtocolDescriptor,
+    ) -> (
+        crate::protocol::ProtocolConstraints,
+        List<crate::protocol::ProtocolBound>,
+    ) {
+        let self_var = TypeVar::fresh();
+        let mut param_map: Map<Text, Type> = Map::new();
+        let mut parameters: List<crate::context::GenericBinder> = List::new();
+        let mut defaults: List<Maybe<Type>> = List::new();
+        let mut parameter_bounds: List<crate::protocol::WhereClause> = List::new();
+
+        for g in protocol_desc.generic_params.iter() {
+            let tv = TypeVar::fresh();
+            param_map.insert(g.name.clone(), Type::Var(tv));
+            parameters.push(crate::context::GenericBinder::Type(tv));
+        }
+        for g in protocol_desc.generic_params.iter() {
+            defaults.push(g.default.as_ref().map(|d| {
+                Self::parse_metadata_type_arg(d.as_str(), &param_map, Some(self_var))
+            }));
+            if !g.bounds.is_empty()
+                && let Some(param_ty) = param_map.get(&g.name)
+            {
+                let bounds: List<crate::protocol::ProtocolBound> = g
+                    .bounds
+                    .iter()
+                    .map(|b| Self::parse_metadata_protocol_bound(b, &param_map, Some(self_var)))
+                    .collect();
+                parameter_bounds.push(crate::protocol::WhereClause {
+                    ty: param_ty.clone(),
+                    bounds,
+                });
+            }
+        }
+        let super_protocols: List<crate::protocol::ProtocolBound> = protocol_desc
+            .super_protocols
+            .iter()
+            .map(|sp| Self::parse_metadata_protocol_bound(sp, &param_map, Some(self_var)))
+            .collect();
+        let constraints = crate::protocol::ProtocolConstraints::Declared {
+            self_type: self_var,
+            parameters,
+            defaults,
+            parameter_bounds,
+            callable_bounds: List::new(),
+        };
+        (constraints, super_protocols)
+    }
+
+    fn parse_metadata_protocol_bound(
+        raw: &Text,
+        param_map: &Map<Text, Type>,
+        self_var: Option<TypeVar>,
+    ) -> crate::protocol::ProtocolBound {
+        let trimmed = raw.as_str().trim();
+        let (is_negative, body) = match trimmed.strip_prefix('!') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed),
+        };
+        if let Some(open) = body.find('<')
+            && body.ends_with('>')
+        {
+            let head = body[..open].trim();
+            let inner = &body[open + 1..body.len() - 1];
+            let mut args = List::new();
+            let mut associated_types = Map::new();
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            let push_part = |part: &str,
+                             args: &mut List<Type>,
+                             assoc: &mut Map<Text, Type>| {
+                let p = part.trim();
+                if p.is_empty() {
+                    return;
+                }
+                if let Some((lhs, rhs)) = p.split_once('=')
+                    && !lhs.contains('<')
+                    && !lhs.contains('(')
+                {
+                    assoc.insert(
+                        Text::from(lhs.trim()),
+                        Self::parse_metadata_type_arg(rhs.trim(), param_map, self_var),
+                    );
+                } else {
+                    args.push(Self::parse_metadata_type_arg(p, param_map, self_var));
+                }
+            };
+            for (idx, ch) in inner.char_indices() {
+                match ch {
+                    '<' | '(' | '[' => depth += 1,
+                    '>' | ')' | ']' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        push_part(&inner[start..idx], &mut args, &mut associated_types);
+                        start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            push_part(&inner[start..], &mut args, &mut associated_types);
+            crate::protocol::ProtocolBound {
+                associated_types,
+                protocol: Self::text_to_path(&Text::from(head)),
+                args,
+                is_negative,
+            }
+        } else {
+            crate::protocol::ProtocolBound {
+                associated_types: Map::new(),
+                protocol: Self::text_to_path(&Text::from(body)),
+                args: List::new(),
+                is_negative,
+            }
+        }
+    }
+
+    fn parse_metadata_type_arg(
+        raw: &str,
+        param_map: &Map<Text, Type>,
+        self_var: Option<TypeVar>,
+    ) -> Type {
+        let trimmed = raw.trim();
+        if trimmed == "Self"
+            && let Some(sv) = self_var
+        {
+            return Type::Var(sv);
+        }
+        if let Some(ty) = param_map.get(&Text::from(trimmed)) {
+            return ty.clone();
+        }
+        match trimmed {
+            "Int" => Type::Int,
+            "Float" => Type::Float,
+            "Bool" => Type::Bool,
+            "Char" => Type::Char,
+            "Text" => Type::Text,
+            "Unit" | "()" => Type::Unit,
+            _ => {
+                if let Some(open) = trimmed.find('<')
+                    && trimmed.ends_with('>')
+                {
+                    let head = trimmed[..open].trim();
+                    let inner = &trimmed[open + 1..trimmed.len() - 1];
+                    let mut args = List::new();
+                    let mut depth = 0usize;
+                    let mut start = 0usize;
+                    for (idx, ch) in inner.char_indices() {
+                        match ch {
+                            '<' | '(' | '[' => depth += 1,
+                            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+                            ',' if depth == 0 => {
+                                let part = inner[start..idx].trim();
+                                if !part.is_empty() {
+                                    args.push(Self::parse_metadata_type_arg(
+                                        part, param_map, self_var,
+                                    ));
+                                }
+                                start = idx + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let tail = inner[start..].trim();
+                    if !tail.is_empty() {
+                        args.push(Self::parse_metadata_type_arg(tail, param_map, self_var));
+                    }
+                    Type::Named {
+                        path: Self::text_to_path(&Text::from(head)),
+                        args,
+                    }
+                } else {
+                    Type::Named {
+                        path: Self::text_to_path(&Text::from(trimmed)),
+                        args: List::new(),
+                    }
+                }
+            }
+        }
     }
 
     /// Register every protocol implementation in
@@ -6020,11 +6191,13 @@ impl TypeChecker {
                 continue;
             }
             let methods = Self::protocol_methods_from_metadata(protocol_desc);
+            let (constraints, super_protocols) =
+                Self::metadata_protocol_telescope_and_supers(protocol_desc);
 
             // Create Protocol struct
             let protocol = Protocol {
                 source_parameters: None,
-                constraints: Default::default(),
+                constraints,
                 name: name.clone(),
                 kind: crate::protocol::ProtocolKind::Constraint,
                 type_params: protocol_desc
@@ -6035,12 +6208,7 @@ impl TypeChecker {
                         bounds: g
                             .bounds
                             .iter()
-                            .map(|b| crate::protocol::ProtocolBound {
-                                associated_types: Default::default(),
-                                protocol: Self::text_to_path(b),
-                                args: verum_common::List::new(),
-                                is_negative: false,
-                            })
+                            .map(|b| Self::parse_metadata_protocol_bound(b, &Map::new(), None))
                             .collect(),
                         default: g.default.as_ref().map(|d| Type::Named {
                             path: Self::text_to_path(d),
@@ -6051,16 +6219,7 @@ impl TypeChecker {
                 methods,
                 associated_types: Self::assoc_types_from_metadata(protocol_desc),
                 associated_consts: verum_common::Map::new(),
-                super_protocols: protocol_desc
-                    .super_protocols
-                    .iter()
-                    .map(|sp| crate::protocol::ProtocolBound {
-                        associated_types: Default::default(),
-                        protocol: Self::text_to_path(sp),
-                        args: verum_common::List::new(),
-                        is_negative: false,
-                    })
-                    .collect(),
+                super_protocols,
                 specialization_info: verum_common::Maybe::None,
                 defining_crate: verum_common::Maybe::None,
                 span: Span::default(),

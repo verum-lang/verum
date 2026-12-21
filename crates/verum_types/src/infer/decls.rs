@@ -2170,7 +2170,13 @@ impl TypeChecker {
                         })?;
                     binding.publications.push(publication);
                 } else {
-                    let _ = registry.register_protocol(protocol);
+                    registry.register_protocol(protocol).map_err(|error| {
+                        TypeError::OtherWithCodeSpanned {
+                            code: Text::from("E405"),
+                            msg: error.to_string().into(),
+                            span: type_decl.span,
+                        }
+                    })?;
                 }
                 drop(registry);
 
@@ -3458,7 +3464,14 @@ impl TypeChecker {
                         protocol.methods.keys().cloned().collect(),
                     ),
                 );
-                let _ = self.protocol_checker.write().register_protocol(protocol);
+                self.protocol_checker
+                    .write()
+                    .register_protocol(protocol)
+                    .map_err(|error| TypeError::OtherWithCodeSpanned {
+                        code: Text::from("E405"),
+                        msg: error.to_string().into(),
+                        span: type_decl.span,
+                    })?;
 
                 // Register as context or constraint protocol based on is_context flag
                 if !protocol_body.is_context {
@@ -6960,15 +6973,164 @@ impl TypeChecker {
             let previous_rigid = checker.unifier.rigid_snapshot();
             let bodies = checker.check_impl_method_bodies(declaration, owner, selected);
             checker.unifier.exit_rigid_scope(previous_rigid);
-            bodies?;
-            checker.check_protocol_impl_is_complete(declaration);
-            Ok(())
+            // T2586: enforce superprotocol obligations unconditionally on full
+            // protocol implementations, even if a method body failed, and
+            // retract invalid publications so downstream consumers never see an
+            // unproved protocol witness.
+            let super_outcome = if selected.is_none() {
+                checker.check_protocol_impl_superprotocols(declaration)
+            } else {
+                Ok(())
+            };
+            if selected.is_none() {
+                checker.check_protocol_impl_is_complete(declaration);
+            }
+            match (bodies, super_outcome) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Ok(()), Err(super_err)) => Err(super_err),
+                (Err(body_err), Ok(())) => Err(body_err),
+                (Err(body_err), Err(super_err)) => {
+                    checker.push_diagnostic_for(super_err);
+                    Err(body_err)
+                }
+            }
         });
         if selected.is_none() && result.is_ok() {
             self.type_registry.complete_implementation_applications(declaration);
         }
         self.ctx.env.restore_scope_depth(depth);
         result
+    }
+
+    /// Validate that every direct and transitive superprotocol obligation of a
+    /// `implement P for T` block is satisfied by `T` under the block's declared
+    /// `where` clauses and callable bounds (`T2586`). Retracts the published
+    /// `ProtocolImpl` on failure so downstream bounds cannot observe an
+    /// unsound witness.
+    fn check_protocol_impl_superprotocols(
+        &mut self,
+        impl_decl: &verum_ast::decl::ImplDecl,
+    ) -> Result<()> {
+        use verum_ast::decl::ImplKind;
+        let ImplKind::Protocol { protocol, .. } = &impl_decl.kind else {
+            return Ok(());
+        };
+        let proto_ident = self.resolve_protocol_conformance_identity(protocol)?;
+
+        let registered = {
+            let guard = self.protocol_checker.read();
+            guard.source_impl(&self.current_module_path, impl_decl)?.cloned()
+        };
+        let Some(protocol_impl) = registered else {
+            return Ok(());
+        };
+
+        // Ensure lazy stdlib impls for the target type and superprotocol
+        // definitions are loaded before judging obligations.
+        if self.core_metadata.is_some() {
+            let target_name = match &protocol_impl.for_type {
+                Type::Named { path, .. } => Some(self.path_to_string(path)),
+                Type::Int => Some(Text::from("Int")),
+                Type::Float => Some(Text::from("Float")),
+                Type::Bool => Some(Text::from("Bool")),
+                Type::Char => Some(Text::from("Char")),
+                Type::Text => Some(Text::from("Text")),
+                _ => None,
+            };
+            if let Some(tname) = target_name {
+                let _ = self.register_stdlib_impls_for_target(&tname);
+            }
+        }
+
+        let (super_bounds, constraints) = {
+            let guard = self.protocol_checker.read();
+            let Maybe::Some(proto) = guard.get_protocol(&proto_ident) else {
+                return Ok(());
+            };
+            (proto.super_protocols.clone(), proto.constraints.clone())
+        };
+        if super_bounds.is_empty() {
+            return Ok(());
+        }
+
+        // Load any unloaded superprotocol declarations into protocol_checker.
+        for sb in super_bounds.iter() {
+            let _ = self.resolve_protocol_conformance_identity(&sb.protocol);
+        }
+
+        let substitution = match constraints
+            .application(&protocol_impl.for_type, &protocol_impl.protocol_args)
+        {
+            Ok(subst) => Some(subst),
+            Err(_) if protocol_impl.protocol_args.is_empty() => None,
+            Err(reason) => {
+                self.protocol_checker
+                    .write()
+                    .retract_source_impl(&self.current_module_path, impl_decl.span);
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: Text::from("E405"),
+                    msg: Text::from(format!(
+                        "`implement {} for {}` cannot instantiate superprotocol obligations: {}",
+                        proto_ident,
+                        protocol_impl.for_type.to_text(),
+                        reason,
+                    )),
+                    span: impl_decl.span,
+                });
+            }
+        };
+
+        let mut instantiated_supers: List<crate::protocol::ProtocolBound> = List::new();
+        for sb in super_bounds.iter() {
+            let bound = if let Some(ref subst) = substitution {
+                sb.try_apply_subst(subst).map_err(|reason| {
+                    self.protocol_checker
+                        .write()
+                        .retract_source_impl(&self.current_module_path, impl_decl.span);
+                    TypeError::OtherWithCodeSpanned {
+                        code: Text::from("E405"),
+                        msg: Text::from(format!(
+                            "`implement {} for {}` failed to instantiate superprotocol `{}`: {}",
+                            proto_ident,
+                            protocol_impl.for_type.to_text(),
+                            sb.protocol,
+                            reason,
+                        )),
+                        span: impl_decl.span,
+                    }
+                })?
+            } else {
+                sb.clone()
+            };
+            instantiated_supers.push(bound);
+        }
+
+        let check_res = {
+            let guard = self.protocol_checker.read();
+            guard.check_universal_bounds_with_callables(
+                &protocol_impl.for_type,
+                &instantiated_supers,
+                &protocol_impl.where_clauses,
+                &protocol_impl.type_param_fn_bounds,
+            )
+        };
+
+        if let Err(reason) = check_res {
+            self.protocol_checker
+                .write()
+                .retract_source_impl(&self.current_module_path, impl_decl.span);
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: Text::from("E405"),
+                msg: Text::from(format!(
+                    "`implement {} for {}` violates superprotocol obligation: {}",
+                    proto_ident,
+                    protocol_impl.for_type.to_text(),
+                    reason,
+                )),
+                span: impl_decl.span,
+            });
+        }
+        Ok(())
     }
 
     /// Inner implementation of check_impl_block
