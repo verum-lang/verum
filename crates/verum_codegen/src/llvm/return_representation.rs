@@ -1244,6 +1244,27 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(index, 8, &state);
                     write = Some((dst, R::Value));
                 }
+                // from_slice reads two independent sequences (or scalar
+                // inputs) and a dtype, then copies into fresh tensor storage.
+                // These words are opaque here. They do not consume unrelated
+                // parameters used to project fields before or after the copy.
+                I::TensorExtended { sub_op, operands }
+                    if *sub_op == TensorSubOpcode::FromSliceArgs.to_byte() =>
+                {
+                    let Ok(registers) = super::instruction::exact_operand_registers::<4>(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if registers.iter().any(|r| r.0 > Reg::MAX || r.0 >= fd.register_count)
+                        || registers.iter().copied().map(verum_vbc::encoding::reg_size).sum::<usize>() != operands.len()
+                    {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    let [dst, values, shape, dtype] = registers;
+                    for source in [values, shape, dtype] {
+                        use_input(source, 8, &state);
+                    }
+                    write = Some((dst, R::Value));
+                }
                 I::ListPush { list, val } => {
                     // The selected list operation may grow its backing store and
                     // retain the appended word. Its receiver may already have

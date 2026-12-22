@@ -40,6 +40,51 @@ fn scalar_read_preserves_the_outer_record_dependency_only_for_an_exact_operand_l
 }
 
 #[test]
+fn tensor_from_slice_observes_only_its_sequence_shape_and_dtype() {
+    use verum_vbc::intrinsics::registry::{CodegenStrategy, INTRINSIC_REGISTRY};
+    let ast = verum_fast_parser::Parser::new(
+        "fn rebuild(owner: Int, values: Int, shape: Int, dtype: Int) -> Int { owner }",
+    ).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("rebuild").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for name in ["TENSOR_FROM_SLICE", "TENSOR_FROM_DATA"] {
+        let entry = INTRINSIC_REGISTRY.lookup(name).unwrap();
+        let CodegenStrategy::TensorExtendedOpcode(op) = &entry.strategy else {
+            panic!("{name} must lower to a tensor instruction");
+        };
+        assert_eq!(*op, TensorSubOpcode::FromSliceArgs);
+        for (operands, expected) in [
+            (vec![6, 1, 2, 3], Some([1, 8, 8, 8])),
+            (vec![0x81, 44, 1, 2, 3], Some([1, 8, 8, 8])),
+            (vec![6, 0, 2, 3], Some([9, 0, 8, 8])),
+            (vec![6, 1, 0, 3], Some([9, 8, 0, 8])),
+            (vec![6, 1, 2, 0], Some([9, 8, 8, 0])),
+            (vec![6, 1, 2], None),
+            (vec![6, 1, 2, 3, 4], None),
+            (vec![6, 0x80, 1, 2, 3], None),
+            (vec![0x81, 45, 1, 2, 3], None),
+        ] {
+            let f = module.functions.iter_mut().find(|f| f.id == id).unwrap();
+            f.register_count = 301;
+            f.instructions = Some(vec![
+                I::GetF { dst: Reg(4), obj: Reg(0), field_idx: 0 },
+                I::TensorExtended { sub_op: op.to_byte(), operands },
+                I::GetF { dst: Reg(5), obj: Reg(0), field_idx: 1 },
+                I::Ret { value: Reg(5) },
+            ]);
+            let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+            if let Some(uses) = expected {
+                assert_eq!(facts.parameter_uses.as_slice(), uses, "{name}");
+                assert!(!facts.may_write);
+            } else {
+                assert!(facts.parameter_uses.is_empty(), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
 fn iteration_forgets_both_destinations_but_keeps_unrelated_parameter_origins() {
     let ast = verum_fast_parser::Parser::new("fn step(owner: Int, range: Int) -> Int { owner }")
         .parse_module().unwrap();

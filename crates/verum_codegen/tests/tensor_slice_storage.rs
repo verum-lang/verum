@@ -23,6 +23,40 @@ fn from_slice_materializes_every_real_lane_in_both_tiers() {
 }
 
 #[test]
+fn rebuilding_a_tensor_reads_the_current_record_through_shared_and_mutable_callers() {
+    let module = image(r#"
+        type Payload is { stamp: Int, storage: TensorStorage };
+        type Envelope is { data: Payload, mirror: Int };
+        fn stamp(x: &Envelope) -> Int { x.data.stamp }
+        fn rebuilt(x: &Envelope, values: &[Float], shape: &[USize]) -> Envelope {
+            let old = stamp(x);
+            let storage: TensorStorage = @vbc(TENSOR_FROM_SLICE, values, shape, 1);
+            Envelope { data: Payload { stamp: old + 1, storage }, mirror: stamp(x) }
+        }
+        fn publish(x: &mut Envelope, values: &[Float], shape: &[USize]) {
+            *x = rebuilt(x, values, shape);
+        }
+        fn main() -> Int {
+            let storage: TensorStorage = @vbc(TENSOR_FILL, 2, 3.0, 1);
+            let fixed = Envelope { data: Payload { stamp: 16, storage }, mirror: 15 };
+            let mut active = rebuilt(&fixed, &[1.0, 2.0], &[2]);
+            assert(active.data.stamp == 17 && active.mirror == 16);
+            publish(&mut active, &[4.0, 5.0], &[2]);
+            assert(active.data.stamp == 18 && active.mirror == 17);
+            assert(@vbc(TENSOR_GET_SCALAR, active.data.storage, 1) == 5.0);
+            assert(@vbc(TENSOR_GET_SCALAR, fixed.data.storage, 1) == 3.0);
+            73
+        }"#);
+    joined_task::check_both_images(module.clone(), "core.math.tensor.main", 73);
+    #[cfg(target_os = "macos")]
+    {
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        source_image::run_module(wire, |_| {});
+    }
+}
+
+#[test]
 fn from_slice_rejects_length_mismatches_before_reading_input() {
     for shape in ["&[2, 2]", "&[1]", "&[0]", "&[]"] {
         let source = format!(
