@@ -1415,10 +1415,6 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         Ok(())
     }
 
-    pub(super) fn record_selected_callable(&mut self, register: Reg, target: verum_vbc::module::FunctionId) {
-        self.record_callable_producer(register, CallableProducer { target, lexical: Default::default(), owned_captures: None, captured: Default::default() });
-    }
-
     pub(super) fn clear_callable_producers(&mut self) {
         self.selected_callable_targets.clear();
     }

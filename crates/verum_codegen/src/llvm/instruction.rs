@@ -4469,14 +4469,10 @@ fn lower_instruction_impl<'ctx>(
             // Fallback: allocate for 8 fields (64 bytes) to avoid buffer overflow
             // from subsequent SetF instructions writing past the header.
             let tid_g = TypeId(*type_id);
-            let (field_count, is_text_type) = if let Some(vbc_mod) = ctx.vbc_module() {
-                let fc = vbc_mod.get_type_field_count(tid_g).unwrap_or(8);
-                let type_name = vbc_mod.get_type_name(tid_g).unwrap_or_default();
-                (fc, tid_g == TypeId::TEXT)
-            } else {
-                (8, tid_g == TypeId::TEXT)
-            };
-            if is_text_type {
+            let field_count = ctx.vbc_module()
+                .and_then(|module| module.get_type_field_count(tid_g))
+                .unwrap_or(8);
+            if tid_g == TypeId::TEXT {
                 return Err(LlvmLoweringError::unsupported(
                     "Text storage must be constructed by its owning intrinsic"));
             } else {
@@ -37172,7 +37168,6 @@ fn lower_ctx_check_negative<'ctx>(
     func_name_id: u32,
 ) -> Result<()> {
     let llvm_ctx = ctx.llvm_context();
-    let i64_type = ctx.types().i64_type();
     let module = ctx.get_module();
     // Same dense slot mapping as lower_ctx_get / lower_ctx_provide —
     // negative checks must query the SAME key the provide installed.

@@ -10,7 +10,7 @@ use verum_llvm::{
     IntPredicate,
     context::Context,
     values::{
-        AsValueRef, BasicValue, BasicValueEnum, InstructionOpcode, InstructionValue, PointerValue,
+        AsValueRef, BasicValueEnum, InstructionOpcode, InstructionValue, PointerValue,
     },
 };
 use verum_vbc::types::{Mutability, TypeRef};

@@ -1637,7 +1637,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             let Some(desc) = defaults.next() else { break; };
             let target = self.functions[&desc.id.0];
             if self.callable_entries.borrow().selected(desc.id) || !desc.type_params.is_empty() {
-                let mut refusal = FunctionContext::with_vbc_module(self.context, &self.module, vbc_module,
+                let refusal = FunctionContext::with_vbc_module(self.context, &self.module, vbc_module,
                     target, target.get_name().to_string_lossy().as_ref());
                 let entry = self.context.append_basic_block(target, "unproved_callable_entry");
                 refusal.position_at_end(entry);

@@ -465,7 +465,15 @@ fn compile_cpp_binding_with_defines(
     defines: &[&str],
 ) {
     let mut build = cc::Build::new();
-    build.cpp(true).file(source).include(include_dir);
+    build.cpp(true).file(source);
+    // Only the installed SDK is external. Keep the binding translation unit
+    // and its local headers under cc's normal project warning policy.
+    let compiler = build.get_compiler();
+    if !compiler.is_like_msvc() && (compiler.is_like_gnu() || compiler.is_like_clang()) {
+        build.flag("-isystem").flag(include_dir);
+    } else {
+        build.include(include_dir);
+    }
     for def in defines {
         build.define(def, None);
     }

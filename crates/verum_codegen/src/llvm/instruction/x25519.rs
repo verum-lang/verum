@@ -1,6 +1,5 @@
 use super::{BuildExt, CallSiteExt, FunctionContext, LlvmLoweringError, OptionExt, Result};
 use verum_llvm::memory_buffer::MemoryBuffer;
-use verum_llvm::types::BasicType;
 use verum_llvm::values::{ArrayValue, FunctionValue};
 
 fn runtime<'ctx>(ctx: &FunctionContext<'_, 'ctx>) -> Result<FunctionValue<'ctx>> {
