@@ -16,6 +16,7 @@ use verum_ast::{BinOp, Expr, ExprKind, Module, Path, PathSegment, UnOp};
 use verum_common::Maybe;
 use verum_proof::proof_checker::{Certificate, DataConstructor, Level, Term};
 
+pub mod coverage;
 mod obligations;
 pub mod proof;
 use obligations::{CallRequirement, Candidate};
@@ -68,6 +69,8 @@ struct Function {
     requires_count: usize,
     ensures_count: usize,
 }
+type Emit<'a> = dyn FnMut(&[Term], Term, &ObligationBinding) -> Result<()> + 'a;
+
 struct Elab<'a> {
     source: &'a str,
     source_hash: String,
@@ -78,8 +81,8 @@ struct Elab<'a> {
     active: BTreeSet<String>,
     dependencies: BTreeSet<String>,
     remaining: usize,
-    remaining_cases: usize,
-    candidates: Vec<Candidate>,
+    emit: &'a mut Emit<'a>,
+    obligations: Vec<ObligationBinding>,
 }
 fn unsupported(message: impl Into<String>) -> Error {
     Error::Unsupported(message.into())
@@ -425,31 +428,8 @@ impl Elab<'_> {
         predicate: Term,
         binding: ObligationBinding,
     ) -> Result<()> {
-        let count = input_cases(domains)?;
-        if count > self.remaining_cases || count > proof::MAX_LEAVES {
-            let exhausted = if count > self.remaining_cases {
-                "total case budget"
-            } else {
-                "per-obligation leaf budget"
-            };
-            return Err(Error::Inconclusive {
-                code: "finite_case_limit",
-                message: format!(
-                    "{:?} obligation in {} needs {count} cases, {} remaining of {MAX_TOTAL_CASES} total ({} per obligation), exceeds {exhausted}",
-                    binding.kind,
-                    binding.owner.declaration,
-                    self.remaining_cases,
-                    proof::MAX_LEAVES,
-                ),
-            });
-        }
-        self.remaining_cases -= count;
-        let certificate =
-            proof::certificate(domains, &abstract_over(domains, predicate), &boolean())?;
-        self.candidates.push(Candidate {
-            binding,
-            certificate,
-        });
+        (self.emit)(domains, predicate, &binding)?;
+        self.obligations.push(binding);
         Ok(())
     }
     fn calls(
@@ -815,6 +795,57 @@ impl Elab<'_> {
 }
 
 pub fn elaborate(source: &str, module: &Module, selected: &str) -> Result<Artifact> {
+    let mut remaining_cases = MAX_TOTAL_CASES;
+    let mut candidates = Vec::new();
+    let (source, implementation) = collect(
+        source,
+        module,
+        selected,
+        &mut |domains, predicate, binding| {
+            let count = input_cases(domains)?;
+            if count > remaining_cases || count > proof::MAX_LEAVES {
+                let exhausted = if count > remaining_cases {
+                    "total case budget"
+                } else {
+                    "per-obligation leaf budget"
+                };
+                return Err(Error::Inconclusive {
+                    code: "finite_case_limit",
+                    message: format!(
+                        "{:?} obligation in {} needs {count} cases, {} remaining of {MAX_TOTAL_CASES} total ({} per obligation), exceeds {exhausted}",
+                        binding.kind,
+                        binding.owner.declaration,
+                        remaining_cases,
+                        proof::MAX_LEAVES,
+                    ),
+                });
+            }
+            remaining_cases -= count;
+            let certificate =
+                proof::certificate(domains, &abstract_over(domains, predicate), &boolean())?;
+            candidates.push(Candidate {
+                binding: binding.clone(),
+                certificate,
+            });
+            Ok(())
+        },
+    )?;
+    Ok(Artifact {
+        certificate: obligations::bundle(&candidates),
+        source,
+        implementation,
+        candidates,
+    })
+}
+
+// Both proof transports use this one traversal. A branch cannot elide a
+// helper precondition, a guarded call or the selected contract.
+fn collect(
+    source: &str,
+    module: &Module,
+    selected: &str,
+    emit: &mut Emit<'_>,
+) -> Result<(SourceBinding, ImplementationBinding)> {
     if !module.attributes.is_empty() {
         return Err(unsupported("module attributes"));
     }
@@ -843,8 +874,8 @@ pub fn elaborate(source: &str, module: &Module, selected: &str) -> Result<Artifa
         active: BTreeSet::new(),
         dependencies: BTreeSet::new(),
         remaining: 20_000,
-        remaining_cases: MAX_TOTAL_CASES,
-        candidates: Vec::new(),
+        emit,
+        obligations: Vec::new(),
     };
     let f = e.function(selected)?;
     let item = *e
@@ -857,7 +888,6 @@ pub fn elaborate(source: &str, module: &Module, selected: &str) -> Result<Artifa
     if decl.ensures.is_empty() {
         return Err(unsupported("at least one explicit postcondition required"));
     }
-    let certificate = obligations::bundle(&e.candidates);
     let input_cases = input_cases(&f.domains)?;
     let function_type = f
         .domains
@@ -869,10 +899,9 @@ pub fn elaborate(source: &str, module: &Module, selected: &str) -> Result<Artifa
         .iter()
         .map(|n| e.binding(n))
         .collect::<Result<_>>()?;
-    Ok(Artifact {
-        certificate,
-        source: e.binding(selected)?,
-        implementation: ImplementationBinding {
+    Ok((
+        e.binding(selected)?,
+        ImplementationBinding {
             semantics: PROFILE.into(),
             function: f.term,
             function_type,
@@ -880,8 +909,7 @@ pub fn elaborate(source: &str, module: &Module, selected: &str) -> Result<Artifa
             input_cases,
             requires_count: f.requires_count,
             ensures_count: f.ensures_count,
-            obligations: e.candidates.iter().map(|c| c.binding.clone()).collect(),
+            obligations: e.obligations,
         },
-        candidates: e.candidates,
-    })
+    ))
 }

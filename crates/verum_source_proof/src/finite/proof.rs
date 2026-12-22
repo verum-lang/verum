@@ -5,10 +5,11 @@
 //! constructor case ends in reflexivity at `true`; the native checkers must
 //! establish that the corresponding predicate application reduces to `true`.
 use crate::scoped::Error;
+use verum_common::List;
 use verum_proof::proof_checker::{self as kernel, Certificate, Context, Term};
 
 pub(super) const MAX_LEAVES: usize = 4096;
-const MAX_PARAMETERS: usize = 64;
+pub(super) const MAX_PARAMETERS: usize = 64;
 
 fn exhausted(message: &str) -> Error {
     Error::Inconclusive {
@@ -17,7 +18,7 @@ fn exhausted(message: &str) -> Error {
     }
 }
 
-fn constructors(domain: &Term) -> Result<usize, Error> {
+pub(super) fn constructors(domain: &Term) -> Result<usize, Error> {
     match domain {
         Term::Data {
             indices,
@@ -38,7 +39,7 @@ fn constructors(domain: &Term) -> Result<usize, Error> {
     }
 }
 
-fn value(domain: &Term, constructor: usize) -> Term {
+pub(super) fn value(domain: &Term, constructor: usize) -> Term {
     Term::Construct {
         data: Box::new(domain.clone()),
         constructor,
@@ -48,7 +49,7 @@ fn value(domain: &Term, constructor: usize) -> Term {
 
 /// The predicate is shared in an outer `Let`. `depth` counts the intervening
 /// term binders, while the new Pi telescope introduces `domains.len()` more.
-fn goal(domains: &[Term], prefix: &[Term], boolean: &Term, depth: usize) -> Term {
+pub(super) fn goal(domains: &[Term], prefix: &[Term], boolean: &Term, depth: usize) -> Term {
     let mut application = Term::var(depth + domains.len());
     for argument in prefix {
         application = Term::app(application, argument.clone());
@@ -62,10 +63,10 @@ fn goal(domains: &[Term], prefix: &[Term], boolean: &Term, depth: usize) -> Term
     )
 }
 
-fn induction(
+pub(super) fn induction(
     domains: &[Term],
     arities: &[usize],
-    prefix: &mut Vec<Term>,
+    prefix: &mut List<Term>,
     boolean: &Term,
     depth: usize,
 ) -> Term {
@@ -142,7 +143,7 @@ pub fn certificate(
         body: Box::new(body),
     };
     Ok(Certificate {
-        term: shared(induction(domains, &arities, &mut Vec::new(), boolean, 0)),
+        term: shared(induction(domains, &arities, &mut List::new(), boolean, 0)),
         claimed_type: shared(goal(domains, &[], boolean, 0)),
         metadata: Default::default(),
     })
