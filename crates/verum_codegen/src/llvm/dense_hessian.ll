@@ -72,40 +72,30 @@ free:
   %width = call i64 @hess_node_size()
   %bytes = mul i64 %width, %cap
   call void @verum_dealloc(ptr %nodes,i64 %bytes)
+  call void @scalar_detach()
+  br label %done
+done:
+  ret void
+}
+
+define internal void @scalar_detach() {
   store ptr null, ptr @hess_nodes
   store ptr null, ptr @hess_owner
   store i64 0, ptr @hess_capacity
   store i64 0, ptr @hess_count
   store i64 0, ptr @hess_inputs
   store i64 0, ptr @__verum_hessian_id
-  br label %done
-done:
   ret void
 }
 
-define hidden i64 @__verum_hessian_begin(ptr %owner) {
+define internal i64 @scalar_open(ptr %owner, i64 %n) {
 entry:
   %active = load i64, ptr @__verum_hessian_id
   %closed = icmp eq i64 %active, 0
   %next = load i64, ptr @hess_sequence
   %hasid = icmp ult i64 %next, 4294967295
   %available = and i1 %closed, %hasid
-  br i1 %available, label %layout, label %fail
-layout:
-  %shape = call {i1,ptr,i64} @verum_list_storage_address_checked(ptr %owner,i64 0,i64 0)
-  %good = extractvalue {i1,ptr,i64} %shape, 0
-  %width = extractvalue {i1,ptr,i64} %shape, 2
-  %slots = icmp eq i64 %width, 8
-  %ok = and i1 %good, %slots
-  br i1 %ok, label %length, label %fail
-length:
-  %lp = getelementptr i8, ptr %owner, i64 LIST_LENGTH
-  %n = load i64, ptr %lp
-  %fits = icmp ult i64 %n, NODE_LIMIT
-  br i1 %fits, label %point_values, label %fail
-point_values:
-  %scalars=call i1 @hess_finite_list(ptr %owner,i64 %n)
-  br i1 %scalars,label %allocation,label %fail
+  br i1 %available, label %allocation, label %fail
 allocation:
   %size = add i64 %n, 1
   %allocated = call i1 @hess_reserve(i64 %size)
@@ -122,13 +112,41 @@ fail:
   ret i64 0
 }
 
+define hidden i64 @__verum_hessian_begin(ptr %owner) {
+entry:
+  %vector = icmp ne ptr %owner, null
+  br i1 %vector, label %layout, label %fail
+layout:
+  %shape = call {i1,ptr,i64} @verum_list_storage_address_checked(ptr %owner,i64 0,i64 0)
+  %good = extractvalue {i1,ptr,i64} %shape, 0
+  %width = extractvalue {i1,ptr,i64} %shape, 2
+  %slots = icmp eq i64 %width, 8
+  %ok = and i1 %good, %slots
+  br i1 %ok, label %length, label %fail
+length:
+  %lp = getelementptr i8, ptr %owner, i64 LIST_LENGTH
+  %n = load i64, ptr %lp
+  %fits = icmp ult i64 %n, NODE_LIMIT
+  br i1 %fits, label %point_values, label %fail
+point_values:
+  %scalars=call i1 @hess_finite_list(ptr %owner,i64 %n)
+  br i1 %scalars,label %allocation,label %fail
+allocation:
+  %handle = call i64 @scalar_open(ptr %owner, i64 %n)
+  ret i64 %handle
+fail:
+  ret i64 0
+}
+
 define hidden i64 @__verum_hessian_coordinate(ptr %owner, i64 %index) {
 entry:
   %point = load ptr, ptr @hess_owner
   %id = load i64, ptr @__verum_hessian_id
   %open = icmp ne i64 %id, 0
   %same = icmp eq ptr %point, %owner
-  %record = and i1 %open, %same
+  %vector = icmp ne ptr %point, null
+  %matching = and i1 %open, %same
+  %record = and i1 %vector, %matching
   %n = load i64, ptr @hess_inputs
   %in = icmp ult i64 %index, %n
   %yes = and i1 %record, %in
@@ -209,12 +227,64 @@ define hidden ptr @__verum_hessian_product(i64 %scope,i64 %output,ptr %direction
   %vector = call ptr @hess_finish(i64 %scope,i64 %output,ptr %direction,i1 true)
   ret ptr %vector
 }
+; Each application has an independent cotangent. Accumulate both edges
+; separately even when the same parent occurs twice, as in x*x.
+define internal void @scalar_sweep(ptr %base, i64 %count, i64 %n, i64 %output, double %weight) {
+entry:
+  br label %reset
+reset:
+  %i = phi i64 [0,%entry],[%next,%clear]
+  %needed = icmp ult i64 %i,%count
+  br i1 %needed, label %clear, label %seed
+clear:
+  %slot = getelementptr %HessNode, ptr %base, i64 %i, i32 7
+  store double 0.0, ptr %slot
+  %next = add i64 %i,1
+  br label %reset
+seed:
+  %seedp = getelementptr %HessNode, ptr %base, i64 %output, i32 7
+  %seedval = icmp ne i64 %output,0
+  %seedweight = select i1 %seedval, double %weight, double 0.0
+  store double %seedweight, ptr %seedp
+  br label %adj_test
+adj_test:
+  %top = phi i64 [%count,%seed],[%j,%adj_next]
+  %j = sub i64 %top,1
+  %more = icmp ugt i64 %j,%n
+  br i1 %more,label %adj,label %done
+adj:
+  %node = getelementptr %HessNode, ptr %base, i64 %j
+  %v = load %HessNode, ptr %node
+  %w = extractvalue %HessNode %v,7
+  %nonzero = fcmp une double %w,0.0
+  br i1 %nonzero,label %adj_apply,label %adj_next
+adj_apply:
+  %la = extractvalue %HessNode %v,0
+  %lb = extractvalue %HessNode %v,1
+  %ja = extractvalue %HessNode %v,2
+  %jb = extractvalue %HessNode %v,3
+  %aw = fmul double %w,%ja
+  %bw = fmul double %w,%jb
+  %wa = getelementptr %HessNode, ptr %base, i64 %la,i32 7
+  %wb = getelementptr %HessNode, ptr %base, i64 %lb,i32 7
+  call void @hess_add(ptr %wa,double %aw)
+  call void @hess_add(ptr %wb,double %bw)
+  br label %adj_next
+adj_next:
+  br label %adj_test
+done:
+  ret void
+}
+
 define internal ptr @hess_finish(i64 %scope, i64 %output, ptr %direction, i1 %product) {
 entry:
   %active = load i64, ptr @__verum_hessian_id
   %same = icmp eq i64 %active, %scope
   %open = icmp ne i64 %active, 0
-  %proper = and i1 %same,%open
+  %owner = load ptr, ptr @hess_owner
+  %vector = icmp ne ptr %owner, null
+  %matching = and i1 %same,%open
+  %proper = and i1 %matching,%vector
   %count = load i64, ptr @hess_count
   %covers = icmp ult i64 %output,%count
   %valid = and i1 %proper,%covers
@@ -258,38 +328,10 @@ result_extent:
   br i1 %ok,label %seed,label %fail
 seed:
   %data = extractvalue {i1,ptr,i64} %ref,1
-  %seedp = getelementptr %HessNode, ptr %base, i64 %output, i32 7
-  %seedval = icmp ne i64 %output,0
-  %seedweight = select i1 %seedval, double 1.0, double 0.0
-  store double %seedweight, ptr %seedp
-  br label %adj_test
-adj_test:
-  %top = phi i64 [%count,%seed],[%j,%adj_next]
-  %j = sub i64 %top,1
-  %more = icmp ugt i64 %j,%n
-  br i1 %more,label %adj,label %row_test
-adj:
-  %node = getelementptr %HessNode, ptr %base, i64 %j
-  %v = load %HessNode, ptr %node
-  %w = extractvalue %HessNode %v,7
-  %nonzero = fcmp une double %w,0.0
-  br i1 %nonzero,label %adj_apply,label %adj_next
-adj_apply:
-  %la = extractvalue %HessNode %v,0
-  %lb = extractvalue %HessNode %v,1
-  %ja = extractvalue %HessNode %v,2
-  %jb = extractvalue %HessNode %v,3
-  %aw = fmul double %w,%ja
-  %bw = fmul double %w,%jb
-  %wa = getelementptr %HessNode, ptr %base, i64 %la,i32 7
-  %wb = getelementptr %HessNode, ptr %base, i64 %lb,i32 7
-  call void @hess_add(ptr %wa,double %aw)
-  call void @hess_add(ptr %wb,double %bw)
-  br label %adj_next
-adj_next:
-  br label %adj_test
+  call void @scalar_sweep(ptr %base, i64 %count, i64 %n, i64 %output, double 1.0)
+  br label %row_test
 row_test:
-  %row = phi i64 [0,%adj_test],[%nextrow,%row_next]
+  %row = phi i64 [0,%seed],[%nextrow,%row_next]
   %more_rows = icmp ult i64 %row,%rows
   br i1 %more_rows,label %clear_test,label %done
 clear_test:

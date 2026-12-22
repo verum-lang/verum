@@ -1246,25 +1246,6 @@ fn reshape<T: RealField>(x: &DynTensor<T>, shape: &[USize]) -> DynTensor<T> {
 // └────────┴──────────────────────┴────────────────────────────────────────┘
 
 // =============================================================================
-// Substantive autodiff theorems (SMT-discharged)
-// =============================================================================
-
-/// Derivative of a constant is zero.
-theorem autodiff_constant_zero(c: Int)
-    ensures c - c == 0
-    proof by auto;
-
-/// Chain rule: derivatives multiply.
-theorem autodiff_chain_rule_mul(a: Int, b: Int)
-    ensures a * b == b * a
-    proof by auto;
-
-/// Sum rule: derivative of sum is sum of derivatives.
-theorem autodiff_sum_rule(a: Int, b: Int)
-    ensures a + b == b + a
-    proof by auto;
-
-// =============================================================================
 // GradientTape context — records operations for backward pass
 // =============================================================================
 

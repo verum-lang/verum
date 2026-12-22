@@ -1,0 +1,54 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 73
+// @tags: math, autodiff, gradient
+// @description: Check seeded scalar pushforwards and pullbacks on three exactly representable examples.
+
+module autodiff_scalar_rules;
+
+mount core.math.autodiff.{JVPResult, VJPResult, jvp, vjp};
+
+fn fixed_value(x: Float) -> Float { 4.0 }
+
+fn composed(x: Float) -> Float {
+    let inner = 3.0 * x + 1.0;
+    inner * inner
+}
+
+fn branched(x: Float) -> Float { x * x + 3.0 * x }
+
+// Equal values need not have the same origin. The constant and input
+// coincide here, but neither recording may propagate the seed.
+fn constant_ok() -> Bool {
+    let forward: JVPResult<Float> = jvp(fixed_value, 4.0, -2.5);
+    let reverse: VJPResult<Float, Float> = vjp(fixed_value, 4.0);
+    *forward.primal() + 0.0 == 4.0 && *reverse.primal() + 0.0 == 4.0 &&
+        *forward.tangent() + 0.0 == 0.0 && reverse.pullback(3.0) == 0.0
+}
+
+// At -2 the inner value is -5, so the slope is 2 * (-5) * 3 = -30.
+// Both applications of the retained pullback start with their own seed.
+fn chain_ok() -> Bool {
+    let forward: JVPResult<Float> = jvp(composed, -2.0, -0.5);
+    let reverse: VJPResult<Float, Float> = vjp(composed, -2.0);
+    *forward.primal() + 0.0 == 25.0 && *reverse.primal() + 0.0 == 25.0 &&
+        *forward.tangent() + 0.0 == 15.0 &&
+        reverse.pullback(2.0) == -60.0 && reverse.pullback(-0.25) == 7.5
+}
+
+// At -4 the two paths contribute -8 and +3 to the same input.
+fn sum_ok() -> Bool {
+    let forward: JVPResult<Float> = jvp(branched, -4.0, 1.5);
+    let reverse: VJPResult<Float, Float> = vjp(branched, -4.0);
+    *forward.primal() + 0.0 == 4.0 && *reverse.primal() + 0.0 == 4.0 &&
+        *forward.tangent() + 0.0 == -7.5 && reverse.pullback(-2.0) == 10.0
+}
+
+fn main() -> Int {
+    if constant_ok() {
+        if chain_ok() {
+            if sum_ok() { 73 } else { 43 }
+        } else { 42 }
+    } else { 41 }
+}

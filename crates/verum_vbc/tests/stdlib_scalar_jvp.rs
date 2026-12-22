@@ -2,17 +2,52 @@
 
 #[path = "fixtures/scalar_jvp.rs"]
 mod source;
+#[path = "fixtures/scalar_examples.rs"]
+mod examples;
 use verum_vbc::{
     deserialize::deserialize_module_validated, interpreter::Interpreter,
     serialize::serialize_module,
 };
 
 #[test]
+fn scalar_rules_distinguish_equal_primals_with_different_derivatives() {
+    use verum_vbc::Value;
+
+    let program = source::program(&[("autodiff_scalar_rules", examples::RULES)]);
+    let wire = deserialize_module_validated(&serialize_module(&program).unwrap()).unwrap();
+    for module in [program, wire] {
+        let main = module.find_function_by_name("autodiff_scalar_rules.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(73));
+    }
+
+    // Change the differentiated function, keeping its primal at the test
+    // point. The corresponding derivative check must reject each mutation.
+    for (name, x, primal, original, replacement, status) in [
+        ("fixed_value", 4.0, 4.0, "{ 4.0 }", "{ x }", 41),
+        ("composed", -2.0, 25.0, "3.0 * x + 1.0", "2.0 * x - 1.0", 42),
+        ("branched", -4.0, 4.0, "x * x + 3.0 * x", "x * x - 12.0", 43),
+    ] {
+        assert_eq!(examples::RULES.matches(original).count(), 1);
+        let changed = examples::RULES.replace(original, replacement);
+        let module = source::program(&[("autodiff_scalar_rules", &changed)]);
+        let main = module.find_function_by_name("autodiff_scalar_rules.main").unwrap();
+        let function = module.find_function_by_name(&format!("autodiff_scalar_rules.{name}")).unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        let value = vm.execute_function_with_args(function, &[Value::from_f64(x)]).unwrap();
+        assert_eq!(value.try_as_f64(), Some(primal), "{name}");
+        assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(status), "{name}");
+    }
+}
+
+#[test]
 fn a_failed_nested_recording_releases_its_scope_before_the_next_request() {
     let module = source::program(&[
-        ("autodiff_scalar_jvp", source::NUMERICAL),
-        ("autodiff_nested_jvp", source::NESTED),
-        ("autodiff_jvp_carrier", source::COMPOSITE),
+        ("autodiff_scalar_jvp", examples::NUMERICAL),
+        ("autodiff_nested_jvp", examples::NESTED),
+        ("autodiff_jvp_carrier", examples::COMPOSITE),
     ]);
     let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
     for (tier, module) in [("source", module), ("wire", wire)] {
@@ -89,8 +124,19 @@ fn forward_result_validates_its_envelope_registers_and_minimum_reader() {
     }
     raw.push(0);
     assert!(decode_jvp_registers(&raw).is_err());
-    let source = source::program(&[("autodiff_scalar_jvp", source::NUMERICAL)]);
+    // Isolate the wire-version boundary for JVP. The public gradient scope
+    // fixture also uses scoped receiver borrows, which require a newer reader.
+    let ast = verum_fast_parser::Parser::new(r#"
+        module raw_jvp;
+        fn main() -> Float {
+            let x = 3.0;
+            let scope: Int = @vbc(JVP_BEGIN, x, 2.0);
+            @vbc(JVP_END, scope, x * x)
+        }
+    "#).parse_module().unwrap();
+    let source = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
     let mut bytes = serialize_module(&source).unwrap();
+    deserialize_module_validated(&bytes).expect("the current reader accepts the seeded JVP");
     bytes[6..8].copy_from_slice(&(verum_vbc::format::FORWARD_TANGENT_VERSION - 1).to_le_bytes());
     let error = deserialize_module_validated(&bytes).unwrap_err();
     assert!(

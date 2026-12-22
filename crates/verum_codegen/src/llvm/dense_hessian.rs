@@ -25,8 +25,13 @@ pub(super) fn unary(byte: u8) -> Option<verum_vbc::instruction::UnaryFloatOp> {
         _ => return None,
     })
 }
-pub(super) fn install<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Result<()> {
-    let ir = include_str!("dense_hessian.ll")
+pub(super) fn install<'ctx>(context: &'ctx Context, module: &Module<'ctx>, reverse: bool) -> Result<()> {
+    let mut ir = verum_common::Text::from(include_str!("dense_hessian.ll"));
+    if reverse {
+        ir.push_str(include_str!("reverse_tape.ll"));
+    }
+    let ir = ir
+        .replace("STORAGE_LIMIT", &verum_common::layout::MAX_ALLOCATION_SIZE.to_string())
         .replace(
             "NODE_LIMIT",
             &(verum_vbc::interpreter::autodiff::MAX_TRACKED_TENSORS + 1).to_string(),
@@ -42,7 +47,7 @@ pub(super) fn install<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Re
         .replace("LIST_ENCODING", &verum_vbc::TypeId::LIST.0.to_string());
     let buffer = MemoryBuffer::create_from_memory_range_copy(
         ir.as_bytes(),
-        "second-order scalar differentiation",
+        "scalar differentiation tape",
     );
     let guards = context
         .create_module_from_ir(buffer)

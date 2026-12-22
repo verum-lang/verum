@@ -2,10 +2,6 @@
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
 
-pub const NUMERICAL: &str = include_str!("../../../../vcs/specs/core/math/autodiff_scalar_jvp.vr");
-pub const NESTED: &str = include_str!("../../../../vcs/specs/core/math/autodiff_nested_jvp.vr");
-pub const COMPOSITE: &str = include_str!("../../../../vcs/specs/core/math/autodiff_jvp_carrier.vr");
-
 pub fn program(clients: &[(&str, &str)]) -> verum_vbc::VbcModule {
     use verum_ast::FileId;
     use verum_common::{List, Text};

@@ -8730,20 +8730,12 @@ fn lower_instruction_impl<'ctx>(
         // ====================================================================
         // Gradient / Autodiff — calls LLVM IR gradient tape functions
         // ====================================================================
-        Instruction::GradBegin { mode, .. } => {
-            let i64_ty = ctx.types().i64_type();
-            let mode_val = match mode {
-                verum_vbc::instruction::GradMode::Reverse => i64_ty.const_int(0, false),
-                verum_vbc::instruction::GradMode::Forward => i64_ty.const_int(1, false),
-                verum_vbc::instruction::GradMode::Auto => i64_ty.const_int(0, false),
-            };
-            call_tensor_runtime_void(ctx, "verum_grad_begin", &[mode_val])?;
-            Ok(())
-        }
-        Instruction::GradEnd { .. } => {
-            call_tensor_runtime_void(ctx, "verum_grad_end", &[])?;
-            Ok(())
-        }
+        Instruction::GradBegin { scope_id, mode, wrt } => ctx.forward_tangents
+            .ok_or_else(|| LlvmLoweringError::unsupported("reverse mode requires a scalar recording frame"))?
+            .begin_reverse(ctx, *scope_id, *mode, wrt),
+        Instruction::GradEnd { scope_id, output, grad_out, grad_regs } => ctx.forward_tangents
+            .ok_or_else(|| LlvmLoweringError::unsupported("reverse mode requires a scalar recording frame"))?
+            .end_reverse(ctx, *scope_id, *output, *grad_out, grad_regs),
         Instruction::GradCheckpoint { .. } => {
             // Checkpoint returns a position ID but we don't use it yet
             Ok(())
@@ -40111,6 +40103,14 @@ fn lower_tensor_extended<'ctx>(
         return Err(unsupported_rdma(ctx, op.mnemonic()));
     }
 
+    // Validate the complete variable-width envelope before legacy tensor
+    // handling, including empty and truncated payloads.
+    if matches!(decoded, Some(TensorSubOpcode::ModuleBackward)) {
+        return ctx.forward_tangents
+            .ok_or_else(|| LlvmLoweringError::unsupported("a pullback requires a scalar recording frame"))?
+            .backward(ctx, operands);
+    }
+
     // RANDOM_FLOAT_01 has no shape or dtype operands. Validate its destination
     // before the legacy empty-operand handling for tensor operations.
     if sub_op == TensorSubOpcode::RandomFloat01 as u8 {
@@ -40856,17 +40856,6 @@ fn lower_tensor_extended<'ctx>(
         Some(TensorSubOpcode::SetGrad) => {
             ctx.set_register(dst_reg, i64_ty.const_zero().into());
         }
-        Some(TensorSubOpcode::ModuleBackward) => {
-            let module_h = get_arg(ctx, 0)?;
-            let result = call_tensor_runtime_i64(
-                ctx,
-                "verum_ml_module_backward",
-                &[module_h, i64_ty.const_zero()],
-                "backward",
-            )?;
-            ctx.set_register(dst_reg, result.into());
-        }
-
         // ==================================================================
         // Actor/Mesh (0xD6-0xD7)
         // ==================================================================

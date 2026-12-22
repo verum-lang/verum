@@ -1,7 +1,5 @@
 module guard_native;
-fn main() -> Int {
-    let x = -3.0;
-    let seed: Int = @vbc(JVP_BEGIN, x, -2.0);
+fn guarded_curve(x: Float) -> Float {
     let quiet: Int = @vbc(GRAD_SCOPE_PUSH, false);
     let detached = x*x;
     let active: Int = @vbc(GRAD_SCOPE_PUSH, true);
@@ -13,7 +11,18 @@ fn main() -> Int {
     @vbc(GRAD_SCOPE_POP, nested);
     @vbc(GRAD_SCOPE_POP, inference);
     @vbc(GRAD_SCOPE_POP, quiet);
-    let out = detached + tracked + fixed + 2.0*x;
+    detached + tracked + fixed + 2.0*x
+}
+
+fn main() -> Int {
+    let x = -3.0;
+    let seed: Int = @vbc(JVP_BEGIN, x, -2.0);
+    let out = guarded_curve(x);
     let tangent: Float = @vbc(JVP_END, seed, out);
-    if out == 3.0 && tangent == 8.0 { 73 } else { 41 }
+    @vbc(GRAD_BEGIN, x);
+    let primal = guarded_curve(x);
+    let tape: Int = @vbc(GRAD_END, primal);
+    let a: Float = @vbc(GRAD_BACKWARD, tape, -2.0);
+    let b: Float = @vbc(GRAD_BACKWARD, tape, 0.25);
+    if out == 3.0 && tangent == 8.0 && primal == 3.0 && a == 8.0 && b == -1.0 { 73 } else { 41 }
 }

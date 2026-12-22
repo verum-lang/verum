@@ -137,9 +137,6 @@ impl<'ctx> TensorIR<'ctx> {
         // Math wrapper functions (call LLVM intrinsics)
         self.emit_math_wrappers(module)?;
 
-        // Autodiff gradient tape
-        self.emit_grad_tape(module);
-
         // Bridge / utility
         self.emit_tensor_fill_scalar(module)?;
 
@@ -2983,65 +2980,6 @@ impl<'ctx> TensorIR<'ctx> {
     }
 
     // ========================================================================
-    // BATCH 5: Autodiff gradient tape (declarations only — complex state)
-    // ========================================================================
-
-    fn emit_grad_tape(&self, module: &Module<'ctx>) {
-        let ctx = self.context;
-        let _i64_type = ctx.i64_type();
-        let i32_type = ctx.i32_type();
-        let f64_type = ctx.f64_type();
-        let void_type = ctx.void_type();
-
-        // verum_grad_begin(mode: i32) -> void
-        let fn_begin = void_type.fn_type(&[i32_type.into()], false);
-        self.get_or_declare(module, "verum_grad_begin", fn_begin);
-
-        // verum_grad_end() -> void
-        let fn_end = void_type.fn_type(&[], false);
-        self.get_or_declare(module, "verum_grad_end", fn_end);
-
-        // verum_grad_var(value: f64) -> i32
-        let fn_var = i32_type.fn_type(&[f64_type.into()], false);
-        self.get_or_declare(module, "verum_grad_var", fn_var);
-
-        // verum_grad_get(id: i32) -> f64
-        let fn_get = f64_type.fn_type(&[i32_type.into()], false);
-        self.get_or_declare(module, "verum_grad_get", fn_get);
-
-        // verum_grad_set(id: i32, value: f64) -> void
-        let fn_set = void_type.fn_type(&[i32_type.into(), f64_type.into()], false);
-        self.get_or_declare(module, "verum_grad_set", fn_set);
-
-        // Various grad ops: verum_grad_add/sub/mul/div etc.
-        let fn_binop = i32_type.fn_type(&[i32_type.into(), i32_type.into()], false);
-        for name in &[
-            "verum_grad_add",
-            "verum_grad_sub",
-            "verum_grad_mul",
-            "verum_grad_div",
-            "verum_grad_pow",
-        ] {
-            self.get_or_declare(module, name, fn_binop);
-        }
-
-        let fn_unop = i32_type.fn_type(&[i32_type.into()], false);
-        for name in &[
-            "verum_grad_neg",
-            "verum_grad_sin",
-            "verum_grad_cos",
-            "verum_grad_exp",
-            "verum_grad_log",
-            "verum_grad_sqrt",
-            "verum_grad_tanh",
-            "verum_grad_relu",
-            "verum_grad_sigmoid",
-        ] {
-            self.get_or_declare(module, name, fn_unop);
-        }
-    }
-
-    // ========================================================================
     // Bridge / utility functions
     // ========================================================================
 
@@ -3389,9 +3327,6 @@ impl<'ctx> TensorIR<'ctx> {
         // ML stubs
         let fn_ml_grad = i64_type.fn_type(&[i64_type.into()], false);
         self.get_or_declare(module, "verum_ml_get_grad", fn_ml_grad);
-
-        let fn_ml_backward = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        self.get_or_declare(module, "verum_ml_module_backward", fn_ml_backward);
 
         // Regex engine
         let fn_regex_2 = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);

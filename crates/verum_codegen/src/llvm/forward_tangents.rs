@@ -20,6 +20,9 @@ use verum_vbc::{
     types::{TypeId, TypeRef},
 };
 
+#[path = "reverse_tape.rs"]
+mod reverse_tape;
+
 const ACTIVE: &str = "__verum_forward_active";
 const LAST: &str = "__verum_forward_last";
 const CALL: &str = "__verum_forward_call";
@@ -75,8 +78,12 @@ pub(super) fn install<'ctx>(
     let mut needed = false;
     let mut guards = false;
     let mut hessian = false;
+    let mut reverse = false;
     for function in source.functions.iter().filter(|f| reachable(f.id.0)) {
         let mut observe = |instruction: &Instruction| {
+            reverse |= matches!(instruction, Instruction::GradBegin { .. } | Instruction::GradEnd { .. })
+                || matches!(instruction, Instruction::TensorExtended { sub_op, .. }
+                    if *sub_op == verum_vbc::instruction::TensorSubOpcode::ModuleBackward as u8);
             if let Instruction::Raw { opcode: Opcode::MlExtended, data } = instruction {
                 needed |= operation(data).is_some();
                 hessian |= super::dense_hessian::operation(data);
@@ -97,7 +104,7 @@ pub(super) fn install<'ctx>(
                 observe(&instruction);
             }
         }
-        if needed && guards { break; }
+        if needed && guards && hessian && reverse { break; }
     }
     if guards {
         if source.header.version_minor < verum_vbc::format::GRAD_RECORDING_GUARD_VERSION {
@@ -111,16 +118,18 @@ pub(super) fn install<'ctx>(
                 "vector Hessian operations require VBC 2.125",
             ));
         }
-        super::dense_hessian::install(context, module)?;
     }
-    if needed || hessian {
+    if hessian || reverse {
+        super::dense_hessian::install(context, module, reverse)?;
+    }
+    if needed || hessian || reverse {
         let word = context.i64_type();
         for name in [ACTIVE, LAST] {
             let global = module.add_global(word, None, name);
             global.set_initializer(&word.const_zero());
             local_to_thread(module, global);
         }
-        let cells = cell_type(context, hessian).array_type(CALL_CELLS);
+        let cells = cell_type(context, hessian || reverse).array_type(CALL_CELLS);
         let global = module.add_global(cells, None, CALL);
         global.set_initializer(&cells.const_zero());
         local_to_thread(module, global);
@@ -320,7 +329,7 @@ impl<'ctx> Frame<'ctx> {
         guard(
             ctx,
             closed,
-            "forward scope left its owning frame before completion",
+            "gradient scope left its owning frame before completion",
         )
     }
     fn package(
@@ -401,27 +410,18 @@ impl<'ctx> Frame<'ctx> {
             .into_float_value())
     }
     fn require_float(&self, ctx: &FunctionContext<'_, 'ctx>, r: Reg) -> Result<()> {
+        self.require_scalar(ctx, r, "forward-mode differentiation requires a Float primal, tangent and output")
+    }
+    fn require_scalar(&self, ctx: &FunctionContext<'_, 'ctx>, r: Reg, reason: &str) -> Result<()> {
         let real = ctx
             .builder()
             .build_extract_value(self.reg(ctx, r)?, 2, "jvp_is_float")
             .or_llvm_err()?
             .into_int_value();
-        guard(
-            ctx,
-            real,
-            "forward-mode differentiation requires a Float primal, tangent and output",
-        )
+        guard(ctx, real, reason)
     }
     fn refuse_active(&self, ctx: &FunctionContext<'_, 'ctx>, reason: &str) -> Result<()> {
-        let inactive = ctx
-            .builder()
-            .build_int_compare(
-                IntPredicate::EQ,
-                self.scope(ctx)?,
-                ctx.types().i64_type().const_zero(),
-                "jvp_inactive",
-            )
-            .or_llvm_err()?;
+        let inactive = self.scalar_inactive(ctx)?;
         let disabled = ctx.builder().build_not(super::recording_guards::enabled(ctx)?, "grad_disabled").or_llvm_err()?;
         let allowed = ctx.builder().build_or(inactive, disabled, "jvp_suspended_or_inactive").or_llvm_err()?;
         guard(ctx, allowed, reason)
@@ -986,6 +986,23 @@ impl<'ctx> Frame<'ctx> {
         )
     }
 
+    // An ordinary record may carry control data (for example an integer
+    // recording token). Without field-level adjoints, a live scalar may
+    // not enter that storage. A zero tangent still has an active origin.
+    fn require_untracked(
+        &self,
+        ctx: &FunctionContext<'_, 'ctx>,
+        src: Reg,
+    ) -> Result<()> {
+        self.reject_hessian_store(ctx, src)?;
+        let (live, _) = self.tangent(ctx, self.reg(ctx, src)?, self.scope(ctx)?)?;
+        let recording = ctx.builder().build_and(
+            live, super::recording_guards::enabled(ctx)?, "tracked_storage_source"
+        ).or_llvm_err()?;
+        let safe = ctx.builder().build_not(recording, "untracked_storage_source").or_llvm_err()?;
+        guard(ctx, safe, "cannot carry a differentiated Float through this storage operation")
+    }
+
     pub(super) fn before(
         &self,
         ctx: &mut FunctionContext<'_, 'ctx>,
@@ -994,10 +1011,8 @@ impl<'ctx> Frame<'ctx> {
         use Instruction::*;
         if ctx.get_module().get_global("__verum_hessian_id").is_some() {
             match op {
-                SetF { value, .. }
-                | SetE { value, .. }
+                SetE { value, .. }
                 | ProgramStaticSet { value, .. }
-                | SetFieldNamed { value, .. }
                 | SetVariantData { value, .. }
                 | ListPush { val: value, .. } => self.reject_hessian_store(ctx, *value)?,
                 NewClosure { captures, .. } => {
@@ -1033,6 +1048,31 @@ impl<'ctx> Frame<'ctx> {
             }
         }
         Ok(match op {
+            GradBegin { .. } | GradEnd { .. } => Transfer::None,
+            // New allocates empty storage. The paired write cannot silently
+            // drop a dependency, and the read must have a non-scalar owner.
+            New { .. } => Transfer::None,
+            SetF { value, .. } | SetFieldNamed { value, .. } => {
+                self.require_untracked(ctx, *value)?;
+                Transfer::None
+            }
+            GetF { obj, .. } | GetFieldNamed { obj, .. } => {
+                self.require_untracked(ctx, *obj)?;
+                Transfer::None
+            }
+            // A user destructor enters a real call frame, even though VBC has
+            // no Call here. Its receiver must not inherit an earlier argument.
+            DropTyped { src, type_ref }
+                if !verum_vbc::drop_plan::has_trivial_cleanup(type_ref) =>
+            {
+                self.arguments(ctx, std::iter::once(*src))?;
+                Transfer::None
+            }
+            TensorExtended { sub_op, .. }
+                if *sub_op == verum_vbc::instruction::TensorSubOpcode::ModuleBackward as u8 =>
+            {
+                Transfer::None
+            }
             GetE{dst,arr,idx} if ctx.get_module().get_global("__verum_hessian_id").is_some() => {
                 let receiver=ctx.reference_value_view(arr.0,ctx.get_register(arr.0)?)?;
                 let owner=super::instruction::as_ptr(ctx,receiver,"hessian_index_owner")?;
@@ -1181,15 +1221,7 @@ impl<'ctx> Frame<'ctx> {
                         "jvp_selected_return",
                     )
                     .or_llvm_err()?;
-                let inactive = ctx
-                    .builder()
-                    .build_int_compare(
-                        IntPredicate::EQ,
-                        self.scope(ctx)?,
-                        stamp.get_type().const_zero(),
-                        "jvp_return_inactive",
-                    )
-                    .or_llvm_err()?;
+                let inactive = self.scalar_inactive(ctx)?;
                 guard(
                     ctx,
                     ctx.builder()
