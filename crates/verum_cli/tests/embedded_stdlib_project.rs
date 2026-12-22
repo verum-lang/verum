@@ -72,6 +72,47 @@ fn invoke(root: &Path, args: &[&str], success: bool) -> (Text, Text) {
 }
 
 #[test]
+fn archived_context_provider_resolves_list_in_the_declaring_file() {
+    // The client deliberately shadows List. The provider uses the actual
+    // collection through a local alias, while Random.bytes uses its own mount.
+    let source = r#"
+module probe.context_scope;
+mount core.collections.list.List as Sequence;
+mount core.context.random.Random;
+
+type List<T> is { first: T };
+type Source is { data: Sequence<Byte> };
+
+implement Source {
+    public fn int(&self, max: Int) -> Int { 0 }
+    public fn int_range(&self, min: Int, max: Int) -> Int { min }
+    public fn float(&self) -> Float { 0.5 }
+    public fn bool(&self) -> Bool { true }
+    public fn bytes(&self, count: Int) -> Sequence<Byte> { self.data }
+}
+
+fn install(provider: Source) { provide Random = provider; }
+fn main() -> Int { 0 }
+"#;
+    for (output, expected_error) in [
+        ("Sequence<Byte>", None),
+        ("List<Byte>", Some("probe.context_scope.List<Byte>")),
+        ("Sequence<Bool>", Some("core.collections.list.List<Bool>")),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("entry.vr"), source.replace("Sequence<Byte>", output)).unwrap();
+        let (_, err) = invoke(root, &["check", "entry.vr"], expected_error.is_none());
+        if let Some(actual) = expected_error {
+            assert!(err.contains("error<E400>"), "{err}");
+            assert!(err.contains("core.collections.list.List<Byte>"), "{err}");
+            assert!(err.contains(actual), "{err}");
+            assert!(!err.contains("error<E101>"), "{err}");
+        }
+    }
+}
+
+#[test]
 fn check_and_run_project_with_nested_results_from_the_embedded_library() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();

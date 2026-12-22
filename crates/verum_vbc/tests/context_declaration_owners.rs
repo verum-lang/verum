@@ -60,6 +60,44 @@ fn pair(left: &verum_ast::Module, right: &verum_ast::Module, semantic: bool) {
     }
 }
 #[test]
+fn context_only_files_keep_their_own_signature_imports_in_archive_members() {
+    // Both mounted types must be available when the interface resolves
+    // the return types. The two contexts themselves own no type declarations.
+    let list = ast("module core.collections.list; public type List<T> is { item: T };");
+    let buffer = ast("module other.sequence; public type Buffer<T> is { item: T };");
+    use verum_common::Text;
+    let left = ast(
+        "module fixture.left; mount core.collections.list.{List};
+         public context ByteSource { fn bytes(count: Int) -> List<Byte>; }",
+    );
+    let right = ast(
+        "module fixture.right; mount other.sequence.Buffer as List;
+         public context ByteSource { fn bytes(count: Int) -> List<Byte>; }",
+    );
+    for sources in [
+        [("bundle", &list), ("bundle", &buffer), ("bundle", &left), ("bundle", &right)],
+        [("bundle", &buffer), ("bundle", &list), ("bundle", &right), ("bundle", &left)],
+    ] {
+        let interface = VbcCodegen::with_config(CodegenConfig::new("bundle"))
+            .collect_owned_declaration_interface(&sources)
+            .unwrap();
+        for bytes in [
+            verum_vbc::serialize::serialize_module(&interface).unwrap(),
+            verum_vbc::serialize::serialize_archive_member(&interface).unwrap(),
+        ] {
+            let module = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+            for (owner, expected) in [
+                ("fixture.left", "core.collections.list.List"),
+                ("fixture.right", "other.sequence.Buffer"),
+            ] {
+                let scope = module.declaration_type_bindings.get(&Text::from(owner)).unwrap();
+                assert_eq!(scope.get(&Text::from("List")).unwrap().as_deref(), Some(expected));
+            }
+        }
+    }
+}
+
+#[test]
 fn context_and_protocol_same_leaf_keep_distinct_owners_in_either_order() {
     pair(
         &ast("public context MessagePortFixture { fn send(value: Int); }"),

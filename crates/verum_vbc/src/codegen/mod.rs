@@ -7859,6 +7859,14 @@ impl VbcCodegen {
         // that protocol. Only a source-owned default body needs its lexical scope.
         owners.extend(self.protocol_registry.values().filter(|protocol| !protocol.default_methods.is_empty())
             .map(|protocol| Text::from(protocol.source_module.as_str())));
+        // A context-only file emits a protocol ABI descriptor, not a source
+        // type declaration or a free function. Its method signatures are
+        // replayed from the archived context declaration and need the same
+        // lexical mounts as any other signature. Use the exact declaration
+        // keys, never the caller's imports or a matching protocol name.
+        owners.extend(self.source_context_declarations.keys().filter_map(|key| {
+            key.rsplit_once('.').map(|(owner, _)| Text::from(owner))
+        }));
         let string = |id: StringId| self.ctx.strings.get(id.0 as usize).map(String::as_str);
         let invalid = |message: Text| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into_string()));
         for descriptor in &self.types {
