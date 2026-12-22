@@ -26,6 +26,46 @@ fn reduction_shapes_values_and_types_survive_the_wire() {
 }
 
 #[test]
+fn borrowed_tensor_scalar_reads_survive_forwarding_from_a_rebound_record() {
+    let module = image(
+        r#"
+        type Packet is { count: Int, storage: TensorStorage };
+        type Envelope is { data: Packet, marker: Int };
+        fn filled_pair(n: Float) -> Envelope {
+            let storage: TensorStorage = @vbc(TENSOR_FILL, 2, n, 1);
+            Envelope { data: Packet { count: 2, storage }, marker: 17 }
+        }
+        fn read_cell(x: &Envelope, index: Int) -> Float {
+            @vbc(TENSOR_GET_SCALAR, x.data.storage, index)
+        }
+        fn pair_sum(x: &Envelope) -> Float {
+            let mut total: Float = 0.0;
+            for i in 0..x.data.count {
+                total += read_cell(x, i);
+            }
+            total
+        }
+        fn replace_pair(x: &mut Envelope) -> Float {
+            let before = pair_sum(x);
+            *x = filled_pair(4.25);
+            before + pair_sum(x)
+        }
+        fn main() -> Int {
+            let fixed = filled_pair(-3.0);
+            let mut changed = filled_pair(1.25);
+            assert(read_cell(&fixed, 0) == -3.0);
+            assert(replace_pair(&mut changed) == 11.0);
+            assert(read_cell(&changed, 1) == 4.25 && changed.marker == 17);
+            assert(read_cell(&fixed, 1) == -3.0);
+            73
+        }"#,
+    );
+    joined_task::check_both_images(module.clone(), "core.math.tensor.main", 73);
+    #[cfg(target_os = "macos")]
+    source_image::run_module(wire(&module), |_| {});
+}
+
+#[test]
 fn invalid_operations_axes_dtypes_and_empty_extrema_are_rejected() {
     let invalid = "cannot reduce this tensor axis or element type";
     for (expression, expected) in [

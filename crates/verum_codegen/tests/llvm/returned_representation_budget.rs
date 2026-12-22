@@ -2,31 +2,39 @@ use super::*;
 
 #[test]
 fn scalar_read_preserves_the_outer_record_dependency_only_for_an_exact_operand_list() {
-    use verum_vbc::instruction::TensorSubOpcode;
+    use verum_vbc::intrinsics::registry::{CodegenStrategy, INTRINSIC_REGISTRY};
+    let scalar = INTRINSIC_REGISTRY.lookup("TENSOR_GET_SCALAR").unwrap();
+    let CodegenStrategy::TensorExtendedOpcode(source_op) = &scalar.strategy else {
+        panic!("TENSOR_GET_SCALAR must lower to a tensor instruction");
+    };
+    assert_eq!(*source_op, TensorSubOpcode::GetElementFromArgs);
     let ast = verum_fast_parser::Parser::new("fn load(owner: Int, index: Int) -> Int { owner }")
         .parse_module().unwrap();
     let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
     let id = module.find_function_by_name("load").unwrap();
     let calls = Map::from_iter([(id.0, List::new())]);
-    for (operands, valid) in [
-        (vec![4, 3, 1], true),
-        (vec![4, 3], false),
-        (vec![4, 3, 1, 2], false),
-    ] {
-        let f = module.functions.iter_mut().find(|f| f.id == id).unwrap();
-        f.register_count = 5;
-        f.instructions = Some(vec![
-            I::GetF { dst: Reg(2), obj: Reg(0), field_idx: 0 },
-            I::GetF { dst: Reg(3), obj: Reg(2), field_idx: 4 },
-            I::TensorExtended { sub_op: TensorSubOpcode::GetScalar.to_byte(), operands },
-            I::Ret { value: Reg(4) },
-        ]);
-        let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
-        if valid {
-            assert_eq!(facts.parameter_uses.as_slice(), [1, 8]);
-            assert!(!facts.may_write);
-        } else {
-            assert!(facts.parameter_uses.is_empty());
+    for operation in [*source_op, TensorSubOpcode::GetScalar] {
+        for (operands, valid) in [
+            (vec![4, 3, 1], true),
+            (vec![4, 3], false),
+            (vec![4, 3, 1, 2], false),
+            (vec![4, 0x80, 3, 1], false),
+        ] {
+            let f = module.functions.iter_mut().find(|f| f.id == id).unwrap();
+            f.register_count = 5;
+            f.instructions = Some(vec![
+                I::GetF { dst: Reg(2), obj: Reg(0), field_idx: 0 },
+                I::GetF { dst: Reg(3), obj: Reg(2), field_idx: 4 },
+                I::TensorExtended { sub_op: operation.to_byte(), operands },
+                I::Ret { value: Reg(4) },
+            ]);
+            let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+            if valid {
+                assert_eq!(facts.parameter_uses.as_slice(), [1, 8], "{operation:?}");
+                assert!(!facts.may_write);
+            } else {
+                assert!(facts.parameter_uses.is_empty(), "{operation:?}");
+            }
         }
     }
 }

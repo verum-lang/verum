@@ -9,7 +9,7 @@ use super::native_call::{
 use verum_common::{Heap, List, Map, OrderedMap, Set};
 use verum_vbc::{
     Instruction as I, Reg,
-    instruction::{MemSubOpcode as Mem, SysSubOpcode as Sys, TextCategory, TextSubOpcode},
+    instruction::{MemSubOpcode as Mem, SysSubOpcode as Sys, TensorSubOpcode, TextCategory, TextSubOpcode},
     module::{FunctionDescriptor, FunctionId, VbcModule},
     types::{TypeId, TypeRef},
 };
@@ -1229,10 +1229,15 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 // index. Its floating result carries no reference. In
                 // particular it cannot consume a slot used to read a field
                 // of the outer record earlier in this function.
+                // The registry emits GetElementFromArgs for TENSOR_GET_SCALAR.
+                // Both scalar-read encodings have the same three-register ABI.
                 I::TensorExtended { sub_op, operands }
-                    if *sub_op == verum_vbc::instruction::TensorSubOpcode::GetScalar.to_byte() =>
+                    if matches!(TensorSubOpcode::from_byte(*sub_op),
+                        Some(TensorSubOpcode::GetElementFromArgs | TensorSubOpcode::GetScalar)) =>
                 {
-                    let Ok([dst, handle, index]) = super::instruction::exact_operand_registers(operands) else {
+                    let Ok([dst, handle, index]) =
+                        verum_vbc::encoding::decode_tensor_scalar_operands(operands, &mut 0)
+                    else {
                         return BodyFacts::unknown(instructions.len());
                     };
                     use_input(handle, 8, &state);
