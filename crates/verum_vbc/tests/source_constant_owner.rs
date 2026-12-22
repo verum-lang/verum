@@ -140,6 +140,45 @@ fn mounted_associated_constants_keep_their_value_and_declared_type() {
 }
 
 #[test]
+fn folded_associated_constants_keep_signed_and_unsigned_pointer_width_declarations() {
+    use verum_vbc::{TypeId, TypeRef, copy_plan};
+
+    let source = Parser::new(r#"
+        module limits;
+        type Bounds is {};
+        implement Bounds {
+            public const LOW: ISize = -9223372036854775808;
+            public const COUNT: USize = 9;
+        }
+        fn check(low: ISize, count: USize) -> Int {
+            if low < 0 { count as Int } else { 0 }
+        }
+        fn probe() -> Int { check(Bounds.LOW, Bounds.COUNT) }
+    "#).parse_module().unwrap();
+    let mut codegen = VbcCodegen::new();
+    codegen.collect_unit_declarations(&[&source]).unwrap();
+    codegen.compile_unit_items(&[&source], ItemFailurePolicy::Strict).unwrap();
+    let module = codegen.finalize_module().unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [module, wire] {
+        for (name, scalar) in [
+            ("limits.Bounds.LOW", TypeId::INT),
+            ("limits.Bounds.COUNT", TypeId::U64),
+        ] {
+            let id = image.find_function_by_name(name).unwrap();
+            let constant = image.get_function(id).unwrap();
+            assert_eq!(constant.return_type, TypeRef::Concrete(TypeId::PTR));
+            assert_eq!(constant.semantic_return, Some(TypeRef::Concrete(scalar)));
+            assert!(copy_plan::build(&image, &constant.return_type).is_err());
+        }
+        let entry = image.find_function_by_name("limits.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(9));
+    }
+}
+
+#[test]
 fn a_shadowed_type_alias_cannot_supply_a_missing_borrowed_field() {
     use verum_ast::FileId;
     use verum_fast_parser::FastParser;

@@ -337,17 +337,6 @@ fn fn_takes_self_mut_ref(
         .is_some_and(|p| param_is_mut_self_ref(p, module))
 }
 
-/// Constant expressions take their declaration directly from FunctionInfo.
-/// Ordinary calls have separate ABI and callable-signature paths.
-fn binding_result_type(function: &verum_vbc::FunctionDescriptor) -> TypeRef {
-    if function.is_const && function.params.is_empty()
-        && let Some(declared) = &function.semantic_return
-    {
-        return declared.clone();
-    }
-    function.return_type.clone()
-}
-
 fn merge_module_and_simple_name(module_name: &str, simple_name: &str) -> String {
     verum_vbc::module::qualify_module_name(module_name, simple_name)
 }
@@ -668,7 +657,7 @@ fn register_module(
             contexts: fn_desc.contexts.iter()
                 .map(|&reference| archived_context(module, fn_desc, reference, lookup).map(str::to_owned))
                 .collect::<Result<_, _>>()?,
-            return_type: Some(binding_result_type(fn_desc)),
+            return_type: Some(fn_desc.binding_result_type().clone()),
             yield_type: fn_desc.yield_type.clone(),
             intrinsic_name,
             variant_tag,
@@ -7663,7 +7652,7 @@ fn register_module_filtered(
             contexts: fn_desc.contexts.iter()
                 .map(|&reference| archived_context(module, fn_desc, reference, lookup).map(str::to_owned))
                 .collect::<Result<_, _>>()?,
-            return_type: Some(binding_result_type(fn_desc)),
+            return_type: Some(fn_desc.binding_result_type().clone()),
             yield_type: fn_desc.yield_type.clone(),
             intrinsic_name,
             variant_tag,

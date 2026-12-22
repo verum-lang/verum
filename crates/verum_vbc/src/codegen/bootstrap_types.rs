@@ -1532,7 +1532,7 @@ impl VbcCodegen {
                 // The forward descriptor already owns consumer-pool types. Reuse its
                 // projections for the lookup tables rather than walking the producer's
                 // type graph again. Keep ABI slots distinct from semantic parameters.
-                let result = descriptor.return_type.clone();
+                let result = descriptor.binding_result_type().clone();
                 let yielded = descriptor.yield_type.clone();
                 let parameters = descriptor.params.iter().map(|param| param.type_ref.clone()).collect();
                 let semantic_params = descriptor.semantic_params.clone();

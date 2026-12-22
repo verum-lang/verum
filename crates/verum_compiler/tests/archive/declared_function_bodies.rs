@@ -117,12 +117,72 @@ fn archived_borrowed_constants_require_the_source_return_declaration() {
         let mut filtered = CodegenContext::new();
         let wanted = ["MARKER", name].into_iter().map(str::to_owned).collect();
         register_module_filtered(&loaded, "bytes_archive", &mut filtered, &wanted, &mut 0).unwrap();
-        for context in [&full, &filtered] {
+        // The executable import refreshes every alias after relocating the bodies.
+        // That second write must retain the same declaration as the index.
+        let mut merged = VbcCodegen::new();
+        let (ids, _) = register_module_filtered(
+            &loaded, "bytes_archive", merged.ctx_mut(), &wanted, &mut 0,
+        ).unwrap();
+        super::import_module_types(&mut merged, &loaded).unwrap();
+        assert!(super::merge_module_bodies(&mut merged, &loaded, &ids).unwrap() > 0);
+        for context in [&full, &filtered, &*merged.ctx_mut()] {
             let info = context.lookup_qualified_function(name).unwrap();
             assert!(info.is_const);
             let actual = info.return_type.as_ref().unwrap();
             assert_eq!(actual, if preserved { &borrowed } else { &slice });
             assert_eq!(verum_vbc::drop_plan::build(&loaded, actual).is_ok(), preserved);
+        }
+    }
+}
+
+#[test]
+fn archived_integer_constants_require_the_source_width_and_signedness() {
+    use verum_vbc::{TypeId, TypeRef, copy_plan};
+
+    let ast = Parser::new(r#"
+        implement ISize { public const MIN: ISize = -9223372036854775808; }
+        implement USize { public const MIN: USize = 0; }
+    "#).parse_module().unwrap();
+    let mut module = VbcCodegen::with_config(CodegenConfig::new("widths"))
+        .compile_module(&ast)
+        .unwrap();
+    let names = [("widths.ISize.MIN", TypeId::INT), ("widths.USize.MIN", TypeId::U64)];
+    let abi = TypeRef::Concrete(TypeId::PTR);
+    for preserved in [true, false] {
+        if !preserved {
+            for (name, scalar) in names {
+                let id = module.find_function_by_name(name).unwrap();
+                let constant = module.get_function_mut(id).unwrap();
+                assert_eq!(constant.return_type, abi);
+                assert_eq!(constant.semantic_return.take(), Some(TypeRef::Concrete(scalar)));
+            }
+        }
+        let mut builder = ArchiveBuilder::new();
+        builder.add_module_data("widths", serialize_module(&module).unwrap(), &[]).unwrap();
+        let archive = builder.finish();
+        let loaded = archive.load_module("widths").unwrap();
+        let mut full = CodegenContext::new();
+        populate_ctx_from_archive(&archive, &mut full, &mut 0).unwrap();
+        let mut filtered = CodegenContext::new();
+        let wanted = ["ISize", "USize", "MIN", "ISize.MIN", "USize.MIN"]
+            .into_iter().map(str::to_owned).collect();
+        register_module_filtered(&loaded, "widths", &mut filtered, &wanted, &mut 0).unwrap();
+        // The executable import refreshes every alias after relocating the bodies.
+        // That second write must retain the same declaration as the index.
+        let mut merged = VbcCodegen::new();
+        let (ids, _) = register_module_filtered(
+            &loaded, "widths", merged.ctx_mut(), &wanted, &mut 0,
+        ).unwrap();
+        super::import_module_types(&mut merged, &loaded).unwrap();
+        assert!(super::merge_module_bodies(&mut merged, &loaded, &ids).unwrap() > 0);
+        for context in [&full, &filtered, &*merged.ctx_mut()] {
+            for (name, scalar) in names {
+                let info = context.lookup_qualified_function(name).unwrap();
+                let actual = info.return_type.as_ref().unwrap();
+                let declared = TypeRef::Concrete(scalar);
+                assert_eq!(actual, if preserved { &declared } else { &abi });
+                assert_eq!(copy_plan::build(&loaded, actual).is_ok(), preserved);
+            }
         }
     }
 }

@@ -4685,6 +4685,17 @@ impl FunctionDescriptor {
             .collect()
     }
 
+    /// A constant use reads FunctionInfo directly, so it must retain the
+    /// declared value even when the initializer has a different ABI result.
+    /// Ordinary calls carry their semantic result separately in the signature.
+    pub fn binding_result_type(&self) -> &TypeRef {
+        self.constant_declaration().unwrap_or(&self.return_type)
+    }
+
+    pub(crate) fn constant_declaration(&self) -> Option<&TypeRef> {
+        self.semantic_return.as_ref().filter(|_| self.is_const && self.params.is_empty())
+    }
+
     /// Reconstruct a complete callable only from retained source facts.
     pub fn semantic_callable_signature(&self) -> Option<TypeRef> {
         if self.is_generator || !self.contexts.is_empty() { return None; }

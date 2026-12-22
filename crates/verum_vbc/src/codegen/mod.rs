@@ -17090,12 +17090,18 @@ impl VbcCodegen {
             self.current_count_module_scope().map(Into::into), bindings));
         let intrinsic_name = Self::extract_const_literal_value(expr).map(|v| format!("__const_val_{v}"));
         let result_type = self.ast_type_to_type_ref(ty)?;
-        // A constant has a zero-argument initializer. Its ABI erases managed
-        // and checked references, but a use of the name binds the declared
-        // borrow, including when a later call unwinds past the local.
+        // A constant has a zero-argument initializer. The ABI erases borrows
+        // and shares PTR among pointer-width integers and opaque carriers.
+        // Preserve the declaration for local and archived uses, even when
+        // folding replaces the initializer call with an immediate load.
         let semantic_return = match &ty.kind {
             verum_ast::ty::TypeKind::Reference { .. } | verum_ast::ty::TypeKind::CheckedReference { .. } =>
                 Some(self.resolve_signature_type_ref(ty, &self.ctx.current_generic_param_ids)?),
+            verum_ast::ty::TypeKind::Path(path) => path.as_ident().and_then(|name| {
+                let TypeRef::Concrete(id) = &result_type else { return None; };
+                let scalar = id.declared_scalar_identity(&name.name);
+                (scalar != *id).then_some(TypeRef::Concrete(scalar))
+            }),
             _ => None,
         };
         let return_type_name = self.extract_type_name(ty);
@@ -26860,7 +26866,14 @@ impl VbcCodegen {
             .collect();
         for (&local_id, &source) in &signatures {
             self.ctx.functions.update_by_id(FunctionId(local_id), |info| {
-                info.return_type = Some(remap_type_ref_archive(&source.return_type, &type_id_remap));
+                // Relocation refreshes the declaration already published by the
+                // index. Never replace a constant's semantic type with its ABI,
+                // or accept an unmapped nominal ID from another module.
+                info.return_type = if source.constant_declaration().is_some() {
+                    formal_parameters::remapped_result(source, &type_id_remap)
+                } else {
+                    Some(remap_type_ref_archive(&source.return_type, &type_id_remap))
+                };
                 info.callable_signature = formal_parameters::remapped_callable(source, &type_id_remap);
                 info.yield_type = source.yield_type.as_ref()
                     .map(|ty| remap_type_ref_archive(ty, &type_id_remap));
