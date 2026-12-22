@@ -2885,19 +2885,27 @@ pub fn tensor_cast(src: &TensorHandle, dst_dtype: DType) -> Option<TensorHandle>
         return tensor_clone(src);
     }
 
-    let supported = matches!(
-        (src.dtype, dst_dtype),
-        (DType::F32, DType::F64 | DType::I32 | DType::I8)
-            | (DType::F64, DType::F32 | DType::I32 | DType::I64 | DType::I8)
-            | (DType::I8 | DType::I32 | DType::Bool, DType::F32 | DType::F64)
-            | (DType::I64 | DType::U64, DType::F64)
-    );
-    if !supported {
+    if !DType::TENSOR_CASTS.contains(&(src.dtype, dst_dtype)) {
         return None;
     }
     let mut result = TensorHandle::zeros(src.shape.get(..usize::from(src.ndim))?, dst_dtype)?;
     for index in 0..result.numel {
-        if !result.set_element_f64(index, src.get_element_f64(index)?) {
+        // Rounding a 64-bit integer via f64 can turn a near tie into a tie.
+        // Convert directly, then widen the exact single for the typed store.
+        let value = match (src.dtype, dst_dtype) {
+            (DType::U64 | DType::I64, DType::F32) => {
+                let mut lane = [0; 8];
+                src.copy_elements_into(index, &mut lane)?;
+                let rounded = if src.dtype == DType::U64 {
+                    u64::from_ne_bytes(lane) as f32
+                } else {
+                    i64::from_ne_bytes(lane) as f32
+                };
+                f64::from(rounded)
+            }
+            _ => src.get_element_f64(index)?,
+        };
+        if !result.set_element_f64(index, value) {
             return None;
         }
     }

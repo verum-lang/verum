@@ -55,6 +55,7 @@ fn main() -> Int {
     assert(@vbc(TENSOR_STORAGE_EXTENT, output, 0) == 0 && @vbc(TENSOR_STORAGE_EXTENT, output, 1) == 2);
 
     exact_index_selection();
+    cast_numeric_lanes();
     73
 }
 
@@ -74,4 +75,26 @@ fn exact_index_selection() {
     let scores: TensorStorage = @vbc(TENSOR_SET_SCALAR, initial, 0, 1.0);
     let mask: TensorStorage = @vbc(TENSOR_CMP, scores, filled(&[2], 0.0, 1), 4);
     check_index_lanes(mask, &[9007199254740993, 9007199254740995], &[7, 11]);
+}
+
+fn cast_index_lanes(values: &[USize]) {
+    let source: TensorStorage = @vbc(TENSOR_FROM_SLICE_USIZE, values);
+    let single: TensorStorage = @vbc(TENSOR_CAST, source, 0);
+    let double: TensorStorage = @vbc(TENSOR_CAST, source, 1);
+    assert(@vbc(TENSOR_STORAGE_DTYPE, single) == 0);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, single, 0) == 3);
+    assert(cell(single, 0) == 18014400656965632.0 && cell(double, 0) == 18014399583223808.0);
+    assert(cell(single, 1) == 18446744073709551616.0 && cell(double, 1) == 18446744073709551616.0);
+    assert(cell(single, 2) == 17.0 && cell(double, 2) == 17.0);
+}
+
+fn cast_numeric_lanes() {
+    cast_index_lanes(&[18014399583223809, ~0 as USize, 17]);
+    let scalar: TensorStorage = @vbc(TENSOR_CAST, filled(&[], -16777217.0, 4), 0);
+    assert(@vbc(TENSOR_STORAGE_RANK, scalar) == 0 && cell(scalar, 0) == -16777216.0);
+    let quantized: TensorStorage = @vbc(TENSOR_CAST, filled(&[], -200.0, 1), 7);
+    let expanded: TensorStorage = @vbc(TENSOR_CAST, quantized, 1);
+    assert(cell(expanded, 0) == -128.0);
+    let empty: TensorStorage = @vbc(TENSOR_CAST, filled(&[0, 2], 4.0, 1), 0);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, empty, 0) == 0 && @vbc(TENSOR_STORAGE_EXTENT, empty, 1) == 2);
 }

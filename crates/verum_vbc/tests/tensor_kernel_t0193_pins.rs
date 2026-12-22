@@ -90,3 +90,46 @@ fn broadcast_row_tile() {
     assert_eq!(b.get_element_f64(2), Some(1.0));
     assert_eq!(b.get_element_f64(3), Some(2.0));
 }
+
+#[test]
+fn integer_to_single_rounds_once_in_logical_order() {
+    use verum_vbc::interpreter::tensor::{TensorFlags, tensor_cast};
+    let n = (1u64 << 54) + (1u64 << 30) + 1;
+    assert_ne!(n as f32, n as f64 as f32);
+    let unsigned = [n, u64::MAX, 0, 17];
+    let signed = [-(n as i64), i64::MIN, i64::MAX, 29];
+    let mut u = TensorHandle::zeros(&[2, 2], DType::U64).unwrap();
+    let mut i = TensorHandle::zeros(&[2, 2], DType::I64).unwrap();
+    // SAFETY: both destinations own four initialized cells of the given type.
+    unsafe {
+        u.data_ptr_u64_mut().copy_from_nonoverlapping(unsigned.as_ptr(), 4);
+        i.data_ptr_i64_mut().copy_from_nonoverlapping(signed.as_ptr(), 4);
+    }
+    for src in [&mut u, &mut i] {
+        src.strides[..2].copy_from_slice(&[1, 2]);
+        src.flags.remove(TensorFlags::CONTIGUOUS);
+        let out = tensor_cast(src, DType::F32).unwrap();
+        for (logical, physical) in [0, 2, 1, 3].into_iter().enumerate() {
+            let expected = match src.dtype {
+                DType::U64 => unsigned[physical] as f32,
+                _ => signed[physical] as f32,
+            };
+            assert_eq!(out.get_element_f64(logical), Some(f64::from(expected)));
+        }
+        src.strides[0] = 4;
+        assert!(tensor_cast(src, DType::F32).is_none());
+    }
+}
+
+#[test]
+fn real_cast_validates_the_source_even_for_an_empty_tensor() {
+    use verum_vbc::interpreter::tensor::tensor_cast;
+    for src in (0..=14).map(|tag| DType::from_byte(tag).unwrap()) {
+        let input = TensorHandle::zeros(&[0, 2], src).unwrap();
+        for dst in [DType::F32, DType::F64] {
+            let expected = matches!(src, DType::F32 | DType::F64 | DType::I8 | DType::I32
+                | DType::I64 | DType::U64 | DType::Bool);
+            assert_eq!(tensor_cast(&input, dst).is_some(), expected, "{src:?} -> {dst:?}");
+        }
+    }
+}

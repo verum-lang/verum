@@ -197,6 +197,9 @@ fn native_selection_honors_each_operand_stride_and_preserves_a_nan_payload() {
             assert(@vbc(TENSOR_GET_SCALAR, raw, 1) == 0.0);
             assert(@vbc(TENSOR_GET_SCALAR, raw, 2) == 1.0);
             let mask = column_major_mask();
+            let converted: TensorStorage = @vbc(TENSOR_CAST, mask, 0);
+            assert(@vbc(TENSOR_GET_SCALAR, converted, 1) == 1.0);
+            assert(@vbc(TENSOR_GET_SCALAR, converted, 2) == 0.0);
             let nan: Float = @intrinsic("f64_from_bits", 0x7FF8000000000037);
             let chosen: TensorStorage = @vbc(TENSOR_WHERE, mask, broadcast_values(), column_major_else(nan));
             let first: Float = @vbc(TENSOR_GET_SCALAR, chosen, 0);
@@ -237,4 +240,25 @@ fn native_selection_honors_each_operand_stride_and_preserves_a_nan_payload() {
             }
         }
     });
+}
+
+#[test]
+fn unsupported_cast_cannot_produce_live_storage() {
+    for argument in ["x, 8", "mask, 5", "x, 256"] {
+        let module = rejected(&format!("@vbc(TENSOR_CAST, {argument})"));
+        for image in [module.clone(), wire(&module)] {
+            let entry = image.find_function_by_name("core.math.tensor.main").unwrap();
+            let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
+            vm.run_global_ctors().unwrap();
+            let error = vm.execute_function(entry).unwrap_err().to_string();
+            let expected = if argument == "x, 256" { "invalid tensor element dtype" } else { "unsupported tensor dtype conversion" };
+            assert!(error.contains(expected), "{argument}: {error}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let run = source_image::execute_module(wire(&module), |_| {});
+            let stderr = verum_common::Text::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success() && stderr.contains("unsupported tensor dtype conversion"), "{argument}: {stderr}");
+        }
+    }
 }

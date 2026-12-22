@@ -98,6 +98,28 @@ pub enum DType {
 }
 
 impl DType {
+    /// Non-identity element conversions implemented by TENSOR_CAST. Keep the
+    /// interpreter and the native emitter on the same directed relation.
+    pub const TENSOR_CASTS: &'static [(Self, Self)] = &[
+        (Self::F32, Self::F64),
+        (Self::F32, Self::I32),
+        (Self::F32, Self::I8),
+        (Self::F64, Self::F32),
+        (Self::F64, Self::I32),
+        (Self::F64, Self::I64),
+        (Self::F64, Self::I8),
+        (Self::I8, Self::F32),
+        (Self::I8, Self::F64),
+        (Self::I32, Self::F32),
+        (Self::I32, Self::F64),
+        (Self::I64, Self::F32),
+        (Self::I64, Self::F64),
+        (Self::U64, Self::F32),
+        (Self::U64, Self::F64),
+        (Self::Bool, Self::F32),
+        (Self::Bool, Self::F64),
+    ];
+
     // ========================================================================
     // Size and Alignment
     // ========================================================================

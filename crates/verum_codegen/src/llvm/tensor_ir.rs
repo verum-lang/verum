@@ -3158,7 +3158,6 @@ impl<'ctx> TensorIR<'ctx> {
         let i64_i64_i64 = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
         let stubs_i64_2: &[&str] = &[
             "verum_tensor_to_device",
-            "verum_tensor_cast",
             "verum_tensor_squeeze",
             "verum_tensor_unsqueeze",
             "verum_tensor_repeat",

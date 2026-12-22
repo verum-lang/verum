@@ -7,6 +7,7 @@ use verum_vbc::{dtype::DType, instruction::CompareOp};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
+    Cast,
     Compare,
     Where,
 }
@@ -56,6 +57,7 @@ pub(super) fn saturating_mul_add<'ctx>(
 
 impl<'ctx> TensorIR<'ctx> {
     pub(super) fn emit_tensor_selection(&self, module: &Module<'ctx>) -> Result<()> {
+        self.emit_selection(module, Operation::Cast)?;
         self.emit_selection(module, Operation::Compare)?;
         self.emit_selection(module, Operation::Where)
     }
@@ -69,10 +71,13 @@ impl<'ctx> TensorIR<'ctx> {
         let max_rank = word.const_int(TENSOR_MAX_DIMS, false);
         let dtype = |d: DType| word.const_int(d as u64, false);
         let (name, operand_count) = match operation {
+            Operation::Cast => ("verum_tensor_cast", 1),
             Operation::Compare => ("verum_tensor_cmp", 2),
             Operation::Where => ("verum_tensor_where", 3),
         };
-        let Some(f) = self.get_or_declare_new(module, name, word.fn_type(&[word.into(); 3], false)) else {
+        let arity = if operation == Operation::Cast { 2 } else { 3 };
+        let signature = word.fn_type(&[word.into(); 3][..arity], false);
+        let Some(f) = self.get_or_declare_new(module, name, signature) else {
             return Ok(());
         };
         let b = ctx.create_builder();
@@ -95,7 +100,7 @@ impl<'ctx> TensorIR<'ctx> {
         b.position_at_end(entry);
         let live = module.get_function("verum_tensor_storage_live").or_internal("tensor storage check")?;
         let param = |index| self.param_as_i64(&b, f.get_nth_param(index).or_internal("tensor operand")?, "operand");
-        let trailing = param(2)?;
+        let trailing = param(if operation == Operation::Cast { 1 } else { 2 })?;
         let shape = b.build_array_alloca(word, max_rank, "shape").or_llvm_err()?;
         if operation == Operation::Compare {
             let known = b
@@ -145,8 +150,24 @@ impl<'ctx> TensorIR<'ctx> {
         }
         let equal = |a, c| b.build_int_compare(IntPredicate::EQ, a, c, "equal").or_llvm_err();
         let mut valid = b.build_int_compare(IntPredicate::ULE, rank, max_rank, "rank_supported").or_llvm_err()?;
-        let value_type = inputs[1].dtype;
+        let value_type = inputs[if operation == Operation::Cast { 0 } else { 1 }].dtype;
         let result_dtype = match operation {
+            Operation::Cast => {
+                // Validate before allocating, including zero-element conversions.
+                // A Complex128 identity copy would need a two-word lane.
+                let fits = b
+                    .build_int_compare(IntPredicate::ULE, value_type, dtype(DType::Complex64), "one_word_dtype")
+                    .or_llvm_err()?;
+                let mut supported = b.build_and(fits, equal(value_type, trailing)?, "identity").or_llvm_err()?;
+                for &(src, dst) in DType::TENSOR_CASTS {
+                    let pair = b
+                        .build_and(equal(value_type, dtype(src))?, equal(trailing, dtype(dst))?, "cast_pair")
+                        .or_llvm_err()?;
+                    supported = b.build_or(supported, pair, "supported_cast").or_llvm_err()?;
+                }
+                valid = b.build_and(valid, supported, "valid_cast").or_llvm_err()?;
+                trailing
+            }
             Operation::Compare => {
                 let same = equal(inputs[0].dtype, value_type)?;
                 let real = b
@@ -221,8 +242,13 @@ impl<'ctx> TensorIR<'ctx> {
             strides.push(stride);
             extents.push(extent);
         }
-        let mut compatible = equal(extents[0], extents[1])?;
+        let mut compatible = if operation == Operation::Cast {
+            boolean.const_all_ones()
+        } else {
+            equal(extents[0], extents[1])?
+        };
         let extent = match operation {
+            Operation::Cast => extents[0],
             Operation::Where => {
                 compatible = b.build_and(compatible, equal(extents[0], extents[2])?, "same_shape").or_llvm_err()?;
                 extents[0]
@@ -336,6 +362,7 @@ impl<'ctx> TensorIR<'ctx> {
             lanes.push(load_word(&b, input.data, physical.as_basic_value().into_int_value(), "source_bits")?);
         }
         let bits = match operation {
+            Operation::Cast => self.cast_lane(module, &b, value_type, trailing, lanes[0])?,
             Operation::Compare => self.compare_lanes(module, &b, value_type, trailing, lanes[0], lanes[1])?,
             Operation::Where => {
                 let mask = b.build_bit_cast(lanes[0], ctx.f64_type(), "mask_lane").or_llvm_err()?.into_float_value();
@@ -352,8 +379,63 @@ impl<'ctx> TensorIR<'ctx> {
         b.position_at_end(done);
         b.build_return(Some(&result)).or_llvm_err()?;
         b.position_at_end(invalid);
-        b.build_return(Some(&zero)).or_llvm_err()?;
+        if operation == Operation::Cast {
+            self.emit_failure(module, &b, "unsupported tensor dtype conversion or invalid storage", "tensor_cast_error")?;
+            b.build_unreachable().or_llvm_err()?;
+        } else {
+            b.build_return(Some(&zero)).or_llvm_err()?;
+        }
         Ok(())
+    }
+
+    fn cast_lane(
+        &self,
+        module: &Module<'ctx>,
+        b: &Builder<'ctx>,
+        src: IntValue<'ctx>,
+        dst: IntValue<'ctx>,
+        bits: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        let ctx = self.context;
+        let word = bits.get_type();
+        let real = ctx.f64_type();
+        let is = |tag, ty: DType| {
+            b.build_int_compare(IntPredicate::EQ, tag, word.const_int(ty as u64, false), "is_dtype").or_llvm_err()
+        };
+        let value = b.build_bit_cast(bits, real, "numeric_lane").or_llvm_err()?.into_float_value();
+        let mut number = value;
+        // FILL/SET_SCALAR use binary64 numeric cells. Apply signed storage
+        // precision (including saturation and NaN -> zero) on either side.
+        for (dtype, ty, name) in [
+            (DType::I8, ctx.i8_type(), "llvm.fptosi.sat.i8.f64"),
+            (DType::I32, ctx.i32_type(), "llvm.fptosi.sat.i32.f64"),
+            (DType::I64, word, "llvm.fptosi.sat.i64.f64"),
+        ] {
+            let f = self.get_or_declare(module, name, ty.fn_type(&[real.into()], false));
+            let integer = b
+                .build_call(f, &[value.into()], "signed_lane")
+                .or_llvm_err()?
+                .basic_value_or("signed tensor lane")?
+                .into_int_value();
+            let signed = b.build_signed_int_to_float(integer, real, "signed_value").or_llvm_err()?;
+            let applies = b.build_or(is(src, dtype)?, is(dst, dtype)?, "signed_conversion").or_llvm_err()?;
+            number = b.build_select(applies, signed, number, "typed_lane").or_llvm_err()?.into_float_value();
+        }
+        let nonzero = b.build_float_compare(FloatPredicate::UNE, value, real.const_zero(), "nonzero").or_llvm_err()?;
+        let flag = b.build_unsigned_int_to_float(nonzero, real, "mask_value").or_llvm_err()?;
+        number = b.build_select(is(src, DType::Bool)?, flag, number, "numeric").or_llvm_err()?.into_float_value();
+        let rounded = self.round_real_storage(b, dst, number)?;
+
+        // USize vectors carry raw unsigned bits, unlike numeric CPU cells.
+        // In particular, do not round through f64 when the destination is F32.
+        let narrow = b.build_unsigned_int_to_float(bits, ctx.f32_type(), "index_single").or_llvm_err()?;
+        let single = b.build_float_ext(narrow, real, "stored_single").or_llvm_err()?;
+        let double = b.build_unsigned_int_to_float(bits, real, "index_double").or_llvm_err()?;
+        let index = b.build_select(is(dst, DType::F32)?, single, double, "index_value").or_llvm_err()?.into_float_value();
+        let selected = b.build_select(is(src, DType::U64)?, index, rounded, "converted").or_llvm_err()?;
+        let result = b.build_bit_cast(selected, word, "converted_bits").or_llvm_err()?.into_int_value();
+        let same = b.build_int_compare(IntPredicate::EQ, src, dst, "same_dtype").or_llvm_err()?;
+        Ok(b.build_select(same, bits, result, "cast_bits").or_llvm_err()?.into_int_value())
     }
 
     fn compare_lanes(

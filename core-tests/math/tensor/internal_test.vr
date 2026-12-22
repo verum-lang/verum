@@ -53,6 +53,27 @@ fn index_tensor_handle_preserves_storage_and_shape() {
 }
 
 @test
+fn index_cast_rounds_once_and_keeps_shape() {
+    let source = DynTensor<USize>.from_indices(&[10, 11, 12, 16777217], &[2, 2]);
+    let single = source.cast<Float32>();
+    assert(single.dtype() is DType.F32);
+    assert(single.rank() == 2 && single.dim(0) == 2 && single.dim(1) == 2);
+    assert(single.get(&[0, 1]) == 11.0f32 && single.get(&[1, 0]) == 12.0f32);
+    assert(single.get(&[1, 1]) == 16777216.0f32);
+    assert(source.to_indices()[3] == 16777217);
+    let empty = DynTensor<USize>.from_indices(&[], &[2, 0]).cast<Float32>();
+    assert(empty.numel() == 0 && empty.dim(0) == 2 && empty.dim(1) == 0);
+    let scalar = DynTensor<USize>.from_indices(&[3], &[]).cast<Float32>();
+    assert(scalar.rank() == 0 && scalar.item() == 3.0f32);
+    if USize.BITS == 64 {
+        // One above an F32 midpoint. Via F64 this incorrectly rounds down.
+        let large = DynTensor<USize>.from_indices(&[18014399583223809], &[1]);
+        assert(large.cast<Float32>().get(&[0]) == 18014400656965632.0f32);
+        assert(large.cast<Float>().get(&[0]) == 18014399583223808.0);
+    }
+}
+
+@test
 fn real_tensor_handle_retains_ownership_after_source_scope() {
     let restored = {
         let source = DynTensor<USize>.from_indices(&[3, 5], &[2]).cast<Float>();
