@@ -53,6 +53,46 @@ async fn inspect(studio: &Studio, path: &str, source: &str) -> Value {
 }
 
 #[tokio::test]
+async fn a_history_poll_retires_only_evicted_receipts_even_without_a_new_result() {
+    let root = tempfile::tempdir().unwrap();
+    retain(
+        root.path(),
+        "kept",
+        1,
+        SourceProfile::Logical,
+        THEOREM,
+        "identity",
+    );
+    let app = studio(root.path());
+    let first = app.call("operation.list", json!({})).await.unwrap();
+    let version = &first[0]["version"];
+    assert!(version.is_u64());
+    let known = json!({"kept":version, "gone":7, "older":9});
+    let diff = app
+        .call(
+            "operation.list",
+            json!({"known":known, "include_removed":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff, json!({"changes":[], "removed":["gone","older"]}));
+    let changed = app
+        .call(
+            "operation.list",
+            json!({"known":{"kept":999}, "include_removed":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, json!({"changes":first, "removed":[]}));
+    assert_eq!(
+        app.call("operation.list", json!({"known":known}))
+            .await
+            .unwrap(),
+        json!([])
+    );
+}
+
+#[tokio::test]
 async fn an_identical_source_in_another_file_cannot_inherit_a_proof() {
     let root = tempfile::tempdir().unwrap();
     retain(

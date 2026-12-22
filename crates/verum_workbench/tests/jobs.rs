@@ -293,7 +293,11 @@ async fn retained_receipts_restore_and_unchanged_output_is_not_retransmitted() {
     start(&mut jobs, "exact snapshot", 3000);
     let receipt = done(&jobs).await;
     let known = json!({receipt["id"].as_str().unwrap():receipt["version"]});
-    assert_eq!(jobs.changes(&known).await, json!([]));
+    assert_eq!(jobs.changes(&known, false).await, json!([]));
+    assert_eq!(
+        jobs.changes(&known, true).await,
+        json!({"changes": [], "removed": []})
+    );
     let mut restored = runner(dir.path(), "cat");
     restored.restore().unwrap();
     assert_eq!(restored.list().await, json!([receipt]));
@@ -305,6 +309,10 @@ async fn retained_receipts_restore_and_unchanged_output_is_not_retransmitted() {
         restored.list().await,
         json!([]),
         "Unbound retained input must not become current evidence"
+    );
+    assert_eq!(
+        restored.changes(&known, true).await,
+        json!({"changes": [], "removed": [receipt["id"]]})
     );
 }
 

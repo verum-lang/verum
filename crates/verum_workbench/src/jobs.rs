@@ -16,7 +16,7 @@ use tokio::{
     process::Command,
     sync::{Mutex, watch},
 };
-use verum_common::{List, Text};
+use verum_common::{List, Set, Text};
 use verum_common::runtime_diagnostics::RuntimeReport;
 use verum_source_proof::{
     RECEIPT_JSON_NESTING_LIMIT, SourceOutcome, SourceReport, SourceRequest, WORKER_LIMITS,
@@ -396,15 +396,29 @@ impl Jobs {
         Ok(json!({"id":id}))
     }
     pub async fn list(&self) -> Value {
-        self.changes(&Value::Null).await
+        self.changes(&Value::Null, false).await
     }
-    pub async fn changes(&self, known: &Value) -> Value {
+    pub async fn changes(&self, known: &Value, include_removed: bool) -> Value {
         let mut values = List::new();
+        // Membership and versions must describe the same locked history. A
+        // running job can outlive hundreds of newer, already retired jobs.
+        let mut missing = Set::new();
+        if include_removed && let Some(versions) = known.as_object() {
+            for key in versions.keys() {
+                missing.insert(Text::from(key.as_str()));
+            }
+        }
         for job in &self.jobs {
             let receipt = job.receipt.lock().await;
+            missing.remove(&receipt.id);
             if known.get(receipt.id.as_str()).and_then(Value::as_u64) != Some(receipt.version) {
                 values.push(receipt.clone());
             }
+        }
+        if include_removed {
+            let mut removed: List<_> = missing.into_iter().collect();
+            removed.sort_unstable();
+            return json!({"changes": values, "removed": removed});
         }
         json!(values)
     }

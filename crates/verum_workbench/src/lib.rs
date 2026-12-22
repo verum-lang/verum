@@ -770,7 +770,10 @@ impl Studio {
                 }
                 Ok(serde_json::to_value(receipt)?)
             }
-            "operation.list" => Ok(self.jobs.lock().await.changes(&params["known"]).await),
+            "operation.list" => {
+                let include_removed = params["include_removed"] == true;
+                Ok(self.jobs.lock().await.changes(&params["known"], include_removed).await)
+            }
             "operation.cancel" => self.jobs.lock().await.cancel(field(&params, "id")?).await,
             "debug.start" => {
                 ensure!(owner.is_none(), "Interactive debugging requires direct user action");
