@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { connectBrowser, studioAddress } from './studio-session.mjs';
@@ -73,7 +73,7 @@ try {
   children.push(studio);
   const {url} = await studioAddress(studio);
   const chrome = spawn(resolve(browser), [
-    '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
+    '--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
     '--disable-gpu-shader-disk-cache', '--disk-cache-size=1', '--user-data-dir=' + join(root, 'profile'),
   ], {stdio:['ignore','ignore','inherit','pipe','pipe']});
   children.push(chrome);
@@ -513,8 +513,10 @@ try {
   assert.deepEqual(after.snapshot.diagnostics.filter(d => d.severity === 1), []);
   assert.equal(await readFile(join(workspace, 'experiment.vr'), 'utf8'), source);
   console.log('Passed E404 field title search, cancel and shorthand value preservation checks.');
-  // Check runs a sibling snapshot. Run reads stdin and supplies its original
-  // filename. Both streams must select the same token in the unsaved draft.
+  // Studio checks the in-memory document via verum/checkSnapshot and runs
+  // stdin with --stdin-filepath. Both must use the canonical source path
+  // in stderr, even though the submitted draft differs from the saved file.
+  const draftPath = await realpath(join(workspace, 'experiment.vr'));
   const invalid = 'fn main() {\n    let x: Bool = 42; print(x);\n}\n';
   await evaluate("editor().focus(); byId('timeout').value='90'");
   await key('KeyA', 'a', 65, await evaluate('/Mac|iPhone|iPad/.test(navigator.platform)') ? 4 : 2);
@@ -529,8 +531,9 @@ try {
     assert.equal(await evaluate("document.querySelector('.stream-codes .diagnostic-code-button').textContent"), 'E400');
     const raw = await evaluate(position + ".closest('.result-stream').querySelector('pre').textContent");
     assert.ok(raw.includes('error<E400>'));
-    assert.equal(raw.includes('.verum-workbench-'), kind === 'check');
     const rows = raw.split(/\r?\n/);
+    const locations = rows.map(row => row.trimStart()).filter(row => row.startsWith('--> '));
+    assert.deepEqual(locations, ['--> ' + draftPath + ':2:19'], kind + ' must report the original file and token position');
     const target = rows.indexOf('2 │ ' + invalid.split('\n')[1]);
     assert.ok(target >= 0, kind + ' must print the submitted draft');
     assert.equal(rows[target + 1], '  │ ' + ' '.repeat(18) + '^^');

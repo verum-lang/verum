@@ -7,13 +7,14 @@ export async function exerciseHandoffs(evaluate, wait) {
   await evaluate([
     "language('en'); window.provider = id => { byId('agent-provider').value=id; byId('agent-provider').dispatchEvent(new Event('change')); };",
     "window.chat = () => document.querySelector('#agent-messages > div:not([hidden]):not(#agent-welcome)');",
-    "window.replyBodies = () => [...chat().querySelectorAll('.message.agent .message-body')].map(el=>el.textContent);",
+    "window.lastReply = () => [...chat().querySelectorAll('.message.agent .agent-markdown')].at(-1);",
+    "window.lastRawReply = () => byId('event-content').textContent.split('\\n\\n').map(text => JSON.parse(text)).findLast(message => message.method === 'item/completed' && message.params.item.type === 'agentMessage')?.params.item.text;",
     "window.lastCard = () => [...chat().querySelectorAll('.approval')].at(-1);",
     "window.forward = () => chat().querySelector('.forward-message').click();",
     "window.selectRecipient = title => { const select=byId('handoff-recipient'); const index=[...select.options].findIndex(x=>x.text.includes(title)); if(index<0) throw Error('Missing recipient '+title); select.selectedIndex=index; };",
     "window.decision = value => byId('dialog-actions').querySelector('button[value='+value+']').click();",
     "window.mail = () => byId('mailbox-body'); window.records = [];",
-    "const transport = window.fetch.bind(window); window.fetch = async (url, options) => { const call = JSON.parse(options.body); if (call.method.startsWith('agent.handoff.') || call.method==='agent.respond' || call.method==='agent.request' && call.params.method === 'turn/start') records.push(call); return transport(url,options); };",
+    "const transport = window.fetch.bind(window); window.fetch = async (url, options) => { if (url !== '/api') return transport(url, options); const call = JSON.parse(options.body); if (call.method.startsWith('agent.handoff.') || call.method==='agent.respond' || call.method==='agent.request' && call.params.method === 'turn/start') records.push(call); return transport(url,options); };",
   ].join('\n'));
   assert.deepEqual(await evaluate("[...byId('agent-provider').options].map(option => [option.value,option.text])"),
     [['codex','Codex'],['agy','Antigravity']]);
@@ -23,7 +24,11 @@ export async function exerciseHandoffs(evaluate, wait) {
   await wait("!byId('agent-send').disabled && byId('agent-role').hidden && byId('agent-context-info').hidden");
   await evaluate('compose(' + JSON.stringify(peerText) + ')');
   await wait("chat()?.querySelector('.forward-message') && byId('agent-stop').hidden");
-  assert.equal(await evaluate('replyBodies().at(-1)'), peerText);
+  // CommonMark consumes paragraph padding. Check the exact response separately
+  // from its rendering, including literal markup and whitespace in the journal.
+  assert.equal(await evaluate('lastRawReply()'), peerText);
+  assert.equal(await evaluate('lastReply().textContent'), 'Antigravity relay <b>λ</b>\nsecond line');
+  assert.equal(await evaluate("lastReply().querySelector('b')"), null);
   assert.deepEqual(await evaluate("records.find(r=>r.method==='agent.request').params.params.input"), [{type:'text', text:peerText}]);
   // The first author's retained browser transcript predates the bounded host journal.
   await evaluate("choose(0); forward()");
@@ -42,8 +47,14 @@ export async function exerciseHandoffs(evaluate, wait) {
     assert.equal(await evaluate("byId('dialog-body').querySelector('.handoff-text').textContent"), expected);
     assert.equal(await evaluate("byId('dialog-body').querySelector('b')"), null);
   }
+  async function cancelPreview() {
+    // The browser clears .open before dispatching close. Studio finishes
+    // the active transfer on close, before another one may start.
+    await evaluate("window.previewClosed = false; byId('dialog').addEventListener('close', () => { window.previewClosed = true; }, {once:true}); decision('cancel')");
+    await wait("window.previewClosed && !byId('dialog').open");
+  }
   await preview('Check both source revisions', peerText);
-  await evaluate("decision('cancel')");
+  await cancelPreview();
   assert.equal(await evaluate("records.filter(r=>r.method==='agent.handoff.send').length"), 0);
   await preview('Check both source revisions', peerText);
   assert.match(await evaluate("byId('dialog-body').textContent"), /From Antigravity.*To Codex/s);
@@ -66,7 +77,7 @@ export async function exerciseHandoffs(evaluate, wait) {
 
   await preview('Antigravity', hostText);
   const selection = await evaluate("records.filter(r=>r.method==='agent.handoff.preview').at(-1).params");
-  await evaluate("decision('cancel')");
+  await cancelPreview();
   assert.notEqual(selection.from.connectionId, selection.to.connectionId);
   assert.equal(selection.from.threadId, '4');
   const sendCount = await evaluate("records.filter(r=>r.method==='agent.handoff.send').length");
@@ -103,7 +114,11 @@ export async function exerciseHandoffs(evaluate, wait) {
   assert.ok(draft.endsWith('> author response · <b>λ</b>\n> source occurrence 1'));
   assert.equal(await evaluate("records.filter(r=>r.method==='agent.request').length"), turnsBefore);
   await evaluate("byId('agent-form').requestSubmit()");
-  await wait('replyBodies().at(-1) === ' + JSON.stringify(draft) + " && byId('agent-stop').hidden");
+  await wait("lastReply()?.querySelector('blockquote') && byId('agent-stop').hidden");
+  assert.equal(await evaluate('lastRawReply()'), draft);
+  assert.equal(await evaluate("lastReply().querySelector('blockquote').textContent"), hostText);
+  assert.equal(await evaluate("lastReply().querySelector('b')"), null);
+  assert.equal(await evaluate("records.findLast(r=>r.method==='agent.request').params.params.input[0].text"), draft);
 
   await evaluate('choose(3)');
   await propose(selection.seq);
@@ -118,8 +133,7 @@ export async function exerciseHandoffs(evaluate, wait) {
 }
 
 export async function inspectRestartedArchive(evaluate, wait) {
-  await wait("document.querySelector('#agent-provider option') && !document.querySelector('#app').inert");
-  await evaluate("window.byId=id=>document.getElementById(id); window.calls=[]; const original=fetch.bind(window); window.fetch=(url,options)=>{calls.push(JSON.parse(options.body));return original(url,options)}; if(byId('agent-body').hidden) byId('agent-restore').click(); byId('agent-mailbox').open=true;");
+  await evaluate("window.calls=[]; const original=fetch.bind(window); window.fetch=(url,options)=>{if(url==='/api') calls.push(JSON.parse(options.body));return original(url,options)}; if(byId('agent-body').hidden) byId('agent-restore').click(); byId('agent-mailbox').open=true;");
   await wait("byId('mailbox-scope').value === 'project' && byId('mailbox-body').querySelectorAll('.shared-message').length===2");
   assert.equal(await evaluate("byId('agent-connect').textContent"), 'Connect');
   assert.deepEqual(await evaluate("calls.find(call=>call.method==='agent.handoff.history').params"), {});

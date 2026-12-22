@@ -34,12 +34,19 @@ try {
     return studioAddress(studio);
   }
   const {studio, url} = await startStudio();
-  const chrome = launch(browser, ['--remote-debugging-pipe', '--no-first-run', '--disable-background-networking', '--user-data-dir=' + join(root, 'profile')], ['ignore','ignore','ignore','pipe','pipe']);
+  const chrome = launch(browser, ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking', '--user-data-dir=' + join(root, 'profile')], ['ignore','ignore','ignore','pipe','pipe']);
   const {rpc, sessionId, evaluate, wait} = await connectBrowser(chrome);
-  await rpc('Page.navigate', {url: url.href}, sessionId);
-  await wait('document.querySelector("#agent-provider option") && !document.querySelector("#app").inert && document.querySelector(".cm-content")');
-  await evaluate(`window.byId = id => document.getElementById(id);
-    window.choose = n => { byId('agent-conversation').selectedIndex = n; byId('agent-conversation').dispatchEvent(new Event('change')); };
+  async function openStudio(address) {
+    await rpc('Page.navigate', {url: address.href}, sessionId);
+    await wait('document.querySelector("#agent-provider option") && !document.querySelector("#app").inert && document.querySelector(".cm-content")');
+    // Each server start has its own origin. A new profile inherits the OS
+    // language until the operator chooses one for that origin.
+    await evaluate(`window.byId = id => document.getElementById(id);
+      window.language = value => { byId('language').value = value; byId('language').dispatchEvent(new Event('change')); };
+      language('en');`);
+  }
+  await openStudio(url);
+  await evaluate(`window.choose = n => { byId('agent-conversation').selectedIndex = n; byId('agent-conversation').dispatchEvent(new Event('change')); };
     window.compose = text => { byId('agent-input').value = text; byId('agent-form').requestSubmit(); };
     window.transcript = () => byId('agent-messages').innerText;
     if (byId('agent-body').hidden) byId('agent-restore').click();
@@ -51,32 +58,52 @@ try {
   assert.equal(await evaluate("byId('agent-input').value"), '');
   await evaluate("byId('agent-role').value = 'reviewer'; byId('agent-role').dispatchEvent(new Event('change')); compose('Review saved code'); choose(0)");
   await wait("byId('agent-progress').innerText.includes('Other conversations awaiting review')");
+  await evaluate("language('ru')");
+  assert.equal(await evaluate("byId('agent-progress').innerText"), 'Запросы в других беседах: 1');
+  await evaluate("language('en')");
+  assert.equal(await evaluate("byId('agent-progress').innerText"), 'Other conversations awaiting review: 1');
   assert.equal(await evaluate("byId('agent-input').value"), 'author draft');
   assert.doesNotMatch(await evaluate('transcript()'), /reviewer response|Review a workspace read/);
   // Even a programmatic activation on the hidden reviewer card must be inert.
   await evaluate("byId('agent-messages').querySelector('.approval .primary').click(); byId('agent-stop').click()");
   await wait("transcript().includes('Turn interrupted')");
-  await evaluate('choose(1)');
+  await wait("!byId('agent-next-review').hidden");
+  await evaluate("byId('agent-next-review').click()");
+  await wait("byId('agent-conversation').selectedIndex === 1 && document.activeElement.matches('.approval')");
+  assert.equal(await evaluate("document.activeElement.querySelector('.primary').disabled"), false);
   assert.match(await evaluate('transcript()'), /reviewer response/);
   await wait("byId('agent-sequence').dataset.status === 'incomplete' && byId('agent-sequence').textContent.includes('Awaiting a decision: 1')");
   assert.doesNotMatch(await evaluate('transcript()'), /author response|Turn interrupted/);
   assert.equal(await evaluate("byId('agent-role').value"), 'reviewer');
   await evaluate("byId('agent-messages').querySelector('.approval .primary').click()");
   await wait("transcript().includes('Tool completed') && byId('agent-stop').hidden");
+  assert.equal(await evaluate("byId('agent-next-review').hidden"), true);
   await wait("byId('agent-sequence').dataset.status === 'checked' && byId('agent-sequence').textContent.includes('Succeeded: 1 · failed: 0')");
   assert.match(await evaluate("byId('agent-messages').querySelector('.approval details:last-of-type').textContent"), /fn main\(\) -> Int/);
   await evaluate('choose(0)');
   assert.equal(await evaluate("byId('agent-input').value"), 'author draft');
 
   // Hold selected real HTTP responses to exercise journal recovery and late UI delivery.
+  // With a live event stream an idle conversation never needs a follow-up poll.
+  // Observe Studio consuming the delayed JSON and let its continuations finish
+  // before checking that a stale reply did not reactivate the card.
   await evaluate(`window.card = i => document.querySelectorAll('#agent-messages > div:not([hidden]) > .approval')[i];
+    window.holdReply = async (response, key) => {
+      await new Promise(resolve => { window['release' + key] = resolve; });
+      const read = response.json.bind(response);
+      response.json = async () => {
+        const body = await read();
+        requestAnimationFrame(() => { window['consumed' + key] = true; });
+        return body;
+      };
+    };
     window.fields = el => Object.fromEntries([...el.querySelectorAll('dt')].map(dt => [dt.textContent, dt.nextElementSibling.textContent]));
-    window.language = value => { byId('language').value = value; byId('language').dispatchEvent(new Event('change')); };
     window.previews = []; window.receiptReads = []; window.checkReviews = [];
     const send = window.fetch.bind(window);
     let journalReady;
     const recovery = new Promise(resolve => { journalReady = resolve; });
     window.fetch = async (url, options) => {
+      if (url !== '/api') return send(url, options);
       const {method, params} = JSON.parse(options.body);
       if (method === 'operation.read') receiptReads.push(params.id);
       if (method === 'agent.respond' && params.threadId === '4') checkReviews.push(params.reviewId);
@@ -87,14 +114,10 @@ try {
       if (scopedPoll) {
         const {result} = await response.clone().json();
         if (result.recoveredReviews.length) { window.recoveredId = result.recoveredReviews[0].reviewId; window.recoveredConnection = result.connectionId; }
-        if (window.latePreviewReturned) window.polledAfterReturn = true;
       }
       if (method === 'agent.preview') {
         previews.push(params);
-        if (window.holdPreview) {
-          await new Promise(resolve => { window.releasePreview = resolve; });
-          window.latePreviewReturned = true;
-        }
+        if (window.holdPreview) await holdReply(response, 'Preview');
       }
       return response;
     };
@@ -123,7 +146,7 @@ try {
   await evaluate("byId('agent-stop').click()");
   await wait("card(2).textContent.includes('This review is no longer pending.')");
   await evaluate('releasePreview()');
-  await wait('window.polledAfterReturn');
+  await wait('window.consumedPreview');
   await wait("byId('agent-sequence').dataset.status === 'checked' && byId('agent-sequence').textContent.includes('declined: 2')");
   assert.equal(await evaluate("card(2).querySelector('.primary, .approval-plan')"), null);
   assert.equal(await evaluate("card(2).querySelector('button').disabled"), true);
@@ -167,9 +190,38 @@ try {
     assert.equal(await evaluate('receipt().agent.review_id'), await evaluate(`previews[${index + 3}].reviewId`));
   }
   await exerciseHandoffs(evaluate, wait);
+  // Hold a real verification response, not the review journal. An independent
+  // thread must still receive and finish its own request while this is pending.
+  await evaluate(`window.holdSource = true;
+    const sourceTransport = window.fetch.bind(window);
+    window.fetch = async (url, options) => {
+      if (url !== '/api') return sourceTransport(url, options);
+      const call = JSON.parse(options.body);
+      const response = await sourceTransport(url, options);
+      if (call.method === 'proposal.verify' && window.holdSource) await holdReply(response, 'Source');
+      return response;
+    };
+    choose(0); compose('Review fixture source');`);
+  await wait("window.releaseSource && lastCard()?.textContent.includes('Checking the proposed edit')", 75000);
+  assert.equal(await evaluate("lastCard().querySelector('.primary')"), null);
+  await evaluate("window.pendingSource = lastCard(); choose(3); compose('Read inbox evidence')");
+  await wait("lastCard()?.textContent.includes('Review inbox access') && lastCard().querySelector('.primary')");
+  await evaluate("lastCard().querySelector('.approval-actions button').click()");
+  await wait("lastCard().textContent.includes('Request declined.') && byId('agent-stop').hidden");
+  await evaluate("byId('agent-next-review').click()");
+  await wait("document.activeElement === pendingSource");
+  await evaluate("pendingSource.querySelector('.approval-actions button').click()");
+  await wait("pendingSource.textContent.includes('Request declined.') && byId('agent-stop').hidden");
+  await evaluate("window.holdSource = false; releaseSource()");
+  await wait("window.consumedSource");
+  assert.equal(await evaluate("pendingSource.querySelector('.primary, .verify-gate')"), null);
+  await evaluate("compose('Review fixture source')");
+  await wait("lastCard() !== pendingSource && lastCard()?.querySelector('.verify-gate') && lastCard().querySelector('.primary')", 75000);
+  await evaluate("lastCard().querySelector('.approval-actions button').click()");
+  await wait("lastCard().textContent.includes('Request declined.') && byId('agent-stop').hidden");
   const stopped = once(studio, 'exit'); studio.kill(); await stopped;
   const replacement = await startStudio();
-  await rpc('Page.navigate', {url:replacement.url.href}, sessionId);
+  await openStudio(replacement.url);
   await inspectRestartedArchive(evaluate, wait);
   console.log('Passed concurrent conversations, exact execution evidence, action-order inspection, reviewed Codex/Antigravity transfers, and project history across server restart.');
 } finally {

@@ -49,6 +49,12 @@ for await (const line of createInterface({input: process.stdin})) {
     send({method: 'item/agentMessage/delta', params: {...params, itemId: 'shared', delta: role + ' response'}});
     send({method:'item/completed', params:{...params, item:{id:'shared', type:'agentMessage', text:role + ' response · <b>λ</b>\nsource occurrence ' + number}}});
     const prompt = p.input[0].text.split('\n')[0];
+    if (prompt === 'Review fixture source') {
+      reviewedTurns.set('source-review', params);
+      send({id:'source-review', method:'item/tool/call', params:{...params, tool:'verum_propose',
+        arguments:{path:'review-fixture.vr', source:'fn answer() -> Int { 42 }', expected_hash:null}}});
+      reply({turn}); continue;
+    }
     if (prompt.startsWith('Propose handoff ') || prompt === 'Read inbox evidence') {
       const handoff = prompt.startsWith('Propose handoff ');
       reviewedTurns.set('transfer-review', params);
