@@ -93,6 +93,13 @@ jobs:
           make --keep-going check-bake-diagnostics check-archive-panic-stubs \
             BAKE_LOG=/tmp/bake.log ARCHIVE=/tmp/nightly-bake.vbca VERUM_BIN=target/release/verum
 
+      - name: Report explicit runtime gaps in the baked archive
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          test -s /tmp/nightly-bake.vbca
+          make report-archive-runtime-gaps ARCHIVE=/tmp/nightly-bake.vbca VERUM_BIN=target/release/verum
+
       # The second ratchet off the SAME log (T1172): how many stage-5 stub
       # ids stand for more than one name. The id is minted from
       # `stage5_stub_counter`, which is initialised to 0 on every
