@@ -41,16 +41,6 @@ struct TokenUpdate {
     previous: Option<Arc<TokenSnapshot>>,
 }
 
-/// Retain only revision identity while waiting for the workspace process.
-/// Keeping every open buffer and its diagnostics here would duplicate them
-/// across the running inspection and the newest pending one.
-struct LintRevision {
-    uri: Url,
-    file_id: FileId,
-    version: i32,
-    analysis_revision: Option<Text>,
-}
-
 /// A document notification can be waiting for the previous project analysis
 /// before it ever acquires the publication gate. Track that interval as well.
 /// No DashMap guard may be kept across an await.
@@ -76,28 +66,27 @@ impl Drop for TextWrite<'_> {
     }
 }
 
+/// On-demand navigation still checks for disk changes when no edit is
+/// queued. Queries that only need open buffers can reuse the last verdict.
+enum ProjectRead {
+    OpenDocuments,
+    RefreshDisk,
+}
+
+mod checks;
+use checks::Checks;
+
 /// The main LSP backend.
 pub struct Backend {
     pub(crate) project: Arc<parking_lot::Mutex<crate::project_context::ProjectContext>>,
     pub(crate) project_gate: Arc<tokio::sync::Mutex<()>>,
-    interactive_check: parking_lot::Mutex<Option<crate::AnalysisControl>>,
+    checks: Arc<Checks>,
+    workers: parking_lot::Mutex<Option<tokio::task::JoinSet<()>>>,
     /// The LSP client (for sending messages back)
     client: Client,
     /// Document store (tracks open documents)
     pub(crate) documents: Arc<DocumentStore>,
-    /// Orders mutation/close and diagnostic publication for each URI. Entries
-    /// survive close so a late analysis cannot race a reopened document.
-    document_gates: dashmap::DashMap<Url, Arc<tokio::sync::Mutex<()>>>,
     pending_text: dashmap::DashMap<Url, PendingText>,
-    /// A single running inspection and at most one generation still waiting
-    /// for it. New publications retire waiters, including on close/configure.
-    lint_gate: tokio::sync::Mutex<()>,
-    /// Every generation invalidates the previous inspection. During typing,
-    /// the value bounds how long a burst may defer project diagnostics.
-    diagnostic_generation: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
-    /// Dependency findings owned by the current project generation, including
-    /// closed files. Replacing the generation also clears retired findings.
-    dependency_diagnostics: parking_lot::Mutex<(Text, Map<Url, List<diagnostics::DependencyDiagnostic>>)>,
     /// Refinement validator
     refinement_validator: RefinementValidator,
     /// CBGR hints provider
@@ -114,6 +103,12 @@ pub struct Backend {
     config: Arc<SharedLspConfig>,
 }
 
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.stop_checks();
+    }
+}
+
 impl Backend {
     /// Create a new backend
     pub fn new(client: Client) -> Self {
@@ -125,19 +120,22 @@ impl Backend {
         library: Option<Arc<crate::library_metadata::LibraryMetadata>>,
     ) -> Self {
         let config = Arc::new(SharedLspConfig::new());
+        let project = Arc::new(parking_lot::Mutex::new(
+            crate::project_context::ProjectContext::with_library(library),
+        ));
+        let project_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let documents = Arc::new(DocumentStore::new());
+        let checks = Arc::new(Checks::new(
+            client.clone(), config.clone(), project.clone(), project_gate.clone(), documents.clone(),
+        ));
         Self {
-            project: Arc::new(parking_lot::Mutex::new(
-                crate::project_context::ProjectContext::with_library(library),
-            )),
-            project_gate: Arc::new(tokio::sync::Mutex::new(())),
-            interactive_check: Default::default(),
+            project,
+            project_gate,
+            checks,
+            workers: Default::default(),
             client,
-            documents: Arc::new(DocumentStore::new()),
-            document_gates: dashmap::DashMap::new(),
+            documents,
             pending_text: dashmap::DashMap::new(),
-            lint_gate: tokio::sync::Mutex::new(()),
-            diagnostic_generation: tokio::sync::watch::channel(None).0,
-            dependency_diagnostics: Default::default(),
             refinement_validator: RefinementValidator::new(),
             cbgr_hints: CbgrHintProvider::new(),
             semantic_provider: SemanticTokenProvider::new(),
@@ -219,9 +217,9 @@ impl Backend {
         self.project.lock().refresh_count()
     }
 
-    /// Number of retained per-document synchronization gates.
-    pub fn document_gate_count(&self) -> usize {
-        self.document_gates.len()
+    /// Number of documents with pending text notifications.
+    pub fn pending_text_document_count(&self) -> usize {
+        self.pending_text.len()
     }
 
     /// Number of currently open documents tracked in `DocumentStore`.
@@ -259,9 +257,20 @@ impl Backend {
     }
 
     pub(crate) fn refresh_project(&self) {
-        let result = self.project.lock().refresh(&self.documents);
-        if let Err(error) = result {
-            self.invalidate_project_documents(&error);
+        self.checks.refresh_project();
+    }
+
+    /// Start lazily, as embedders can construct the backend outside a runtime.
+    /// The session owns both tasks, which hold no reference back to the backend.
+    fn running_checks(&self) -> &Checks {
+        self.workers.lock().get_or_insert_with(|| self.checks.start());
+        &self.checks
+    }
+
+    fn stop_checks(&self) {
+        self.workers.lock().take();
+        if let Some(control) = self.checks.interactive_check.lock().take() {
+            control.cancel();
         }
     }
 
@@ -279,196 +288,13 @@ impl Backend {
             {
                 return Err(tower_lsp::jsonrpc::Error::request_cancelled());
             }
-            self.invalidate_project_documents(&error);
+            self.checks.invalidate_project_documents(&error);
         }
         Ok(())
     }
 
-    fn invalidate_project_documents(&self, error: &anyhow::Error) {
-        self.project.lock().invalidate(&error.to_string());
-        let uris = self
-            .documents
-            .flat_collect_from_documents(|uri, _| vec![uri.clone()]);
-        for uri in uris {
-            self.documents.with_document_mut(&uri, |doc| {
-                doc.analysis_revision = None;
-                doc.library_metadata = None;
-                doc.project_bindings.clear();
-                doc.mount_resolutions.clear();
-                doc.type_info.clear();
-                doc.expr_types.clear();
-                doc.local_bindings.clear();
-                for symbol in doc.symbols.values_mut() {
-                    symbol.ty = None;
-                }
-                doc.diagnostics =
-                    verum_common::List::from_iter([verum_diagnostics::DiagnosticBuilder::new(
-                        verum_diagnostics::Severity::Error,
-                    )
-                    .message(format!("Project analysis unavailable: {error}"))
-                    .build()]);
-            });
-        }
-    }
-
-    /// Rebuild the dependency projection under the project gate. Return old
-    /// owners as well, so repairing/removing an import clears its diagnostics.
-    fn refresh_dependency_diagnostics(&self) -> Set<Url> {
-        let revision: Text = self.project.lock().revision().into();
-        let foreign = self.documents.flat_collect_from_documents(|uri, doc| {
-            if doc.analysis_revision.as_deref() != Some(revision.as_str()) { return Vec::new(); }
-            diagnostics::project_diagnostics(&doc.diagnostics, &doc.text, uri, &doc.diagnostic_sources).1.into()
-        });
-        let mut next: Map<Url, List<diagnostics::DependencyDiagnostic>> = Map::new();
-        for diagnostic in foreign {
-            next.entry(diagnostic.uri.clone()).or_default().push(diagnostic);
-        }
-        let mut uris: Set<_> = self
-            .documents
-            .flat_collect_from_documents(|uri, _| vec![uri.clone()]).into_iter().collect();
-        {
-            let mut published = self.dependency_diagnostics.lock();
-            uris.extend(published.1.keys().cloned());
-            uris.extend(next.keys().cloned());
-            *published = (revision, next);
-        }
-        uris
-    }
-
-    /// Parse each revision immediately. Only the newest edit starts a check
-    /// after a quiet interval, bounded even if the queue never goes idle.
-    async fn check_after_edit(&self, mut guard: tokio::sync::OwnedMutexGuard<()>) {
-        use tokio::time::{Duration, Instant, sleep_until};
-        let now = Instant::now();
-        let limit = self.diagnostic_generation.borrow().unwrap_or(now + Duration::from_secs(1));
-        self.diagnostic_generation.send_replace(Some(limit));
-        let mut pending = self.diagnostic_generation.subscribe();
-        if now < limit {
-            drop(guard);
-            tokio::select! {
-                biased;
-                _ = pending.changed() => return,
-                _ = sleep_until(limit.min(now + Duration::from_millis(250))) => {}
-            }
-            guard = self.project_gate.clone().lock_owned().await;
-            if pending.has_changed().unwrap_or(true) {
-                return;
-            }
-        }
-
-        // tower-lsp polls requests on the transport task. Keep that task
-        // responsive to incoming writes even during type checking. Transfer
-        // the gate to the job so dropping a handler cannot race a mutation.
-        let project = Arc::clone(&self.project);
-        let documents = Arc::clone(&self.documents);
-        let control = crate::AnalysisControl::with_deadline(
-            std::time::Instant::now() + crate::ANALYSIS_TIMEOUT,
-        );
-        *self.interactive_check.lock() = Some(control.clone());
-        let (guard, result) = tokio::task::spawn_blocking(move || {
-            let result = project.lock().refresh_for_edit(&documents, control);
-            (guard, result)
-        })
-        .await
-        .expect("interactive checker panicked");
-
-        let interrupted = self.interactive_check.lock().take().is_none();
-        if interrupted {
-            // Give the waiting writer priority and a fresh scheduling window.
-            // If it was dropped or refused, the previous edit still needs a
-            // verdict. A cancelled analysis never publishes partial findings.
-            self.diagnostic_generation.send_replace(Some(Instant::now() + Duration::from_secs(1)));
-            let pending = self.diagnostic_generation.subscribe();
-            drop(guard);
-            let guard = self.project_gate.clone().lock_owned().await;
-            if !pending.has_changed().unwrap_or(true) {
-                self.refresh_project();
-                self.publish_project_diagnostics(guard).await;
-            }
-            return;
-        }
-        if let Err(error) = result {
-            self.invalidate_project_documents(&error);
-        }
-        self.publish_project_diagnostics(guard).await;
-    }
-
-    /// Serialize publication with mutations, but never keep the project gate
-    /// during disk lint. All compiler findings must reach the client first.
-    async fn publish_project_diagnostics(&self, project: tokio::sync::OwnedMutexGuard<()>) {
-        self.diagnostic_generation.send_replace(None);
-        let settings = self.lint_settings();
-        let mut pending = List::new();
-        for uri in self.refresh_dependency_diagnostics() {
-            if let Some(snapshot) = self.documents.diagnostic_snapshot(&uri) {
-                let findings = self.compiler_findings(&uri, &snapshot);
-                if self.publish_snapshot(&uri, &snapshot, findings).await && settings.enabled {
-                    pending.push(LintRevision {
-                        uri,
-                        file_id: snapshot.file_id,
-                        version: snapshot.version,
-                        analysis_revision: snapshot.analysis_revision,
-                    });
-                }
-            } else {
-                let text = match uri.to_file_path() {
-                    Ok(path) => tokio::fs::read_to_string(path).await.ok(),
-                    Err(_) => None,
-                };
-                let diagnostics = text
-                    .as_deref()
-                    .map(|text| self.dependency_findings(&uri, text))
-                    .unwrap_or_default();
-                self.client
-                    .publish_diagnostics(uri, diagnostics, None)
-                    .await;
-            }
-        }
-        if pending.is_empty() {
-            return;
-        }
-        let mut generation = self.diagnostic_generation.subscribe();
-        drop(project);
-
-        // Do not accumulate LSP requests behind a slow child. Let the current
-        // scan finish instead of killing and relaunching it on each keystroke.
-        let _inspection = tokio::select! {
-            biased;
-            _ = generation.changed() => return,
-            permit = self.lint_gate.lock() => permit,
-        };
-        self.publish_saved_lint(pending, settings, generation).await;
-    }
-
-    fn dependency_findings(&self, uri: &Url, text: &str) -> Vec<Diagnostic> {
-        let published = self.dependency_diagnostics.lock();
-        if published.0.as_str() != self.project.lock().revision() { return Vec::new(); }
-        let hash = hex::encode(Sha256::digest(text.as_bytes()));
-        let mut findings: Vec<_> = published.1.get(uri).into_iter().flatten()
-            .filter(|finding| finding.source_hash.as_str() == hash)
-            .map(|finding| finding.diagnostic.clone()).collect();
-        findings.sort_by(|a, b| a.range.start.cmp(&b.range.start)
-            .then_with(|| a.range.end.cmp(&b.range.end)).then_with(|| a.message.cmp(&b.message)));
-        findings.dedup();
-        findings
-    }
-
-    fn compiler_findings(&self, uri: &Url, snapshot: &DiagnosticSnapshot) -> Vec<Diagnostic> {
-        let mut findings: Vec<_> = diagnostics::project_diagnostics(
-            &snapshot.diagnostics, &snapshot.text, uri, &snapshot.sources,
-        ).0.into();
-        for diagnostic in self.dependency_findings(uri, &snapshot.text) {
-            if !findings.contains(&diagnostic) { findings.push(diagnostic); }
-        }
-        findings
-    }
-
-    fn document_gate(&self, uri: &Url) -> Arc<tokio::sync::Mutex<()>> {
-        Arc::clone(self.document_gates.entry(uri.clone()).or_default().value())
-    }
-
     fn queue_text_write<'a>(&'a self, uri: &'a Url) -> TextWrite<'a> {
-        if let Some(check) = self.interactive_check.lock().take() {
+        if let Some(check) = self.checks.interactive_check.lock().take() {
             check.cancel();
         }
         let mut pending = self.pending_text.entry(uri.clone()).or_default();
@@ -503,50 +329,40 @@ impl Backend {
     /// that need them may join a scheduled check, but must not keep the
     /// project locked or return positions from a later revision while waiting.
     async fn analysed_revision(&self, uri: &Url) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        let guard = self.project_gate.lock().await;
-        let mut wave = self.diagnostic_generation.subscribe();
-        let Some(deadline) = *wave.borrow_and_update() else {
-            return Ok(guard);
-        };
-        let identity = || self.documents.with_document(uri, |d| (d.file_id, d.version));
-        let revision = identity();
-        drop(guard);
-        // A dropped didChange future cannot leave a reader suspended forever.
-        let _ = tokio::time::timeout_at(deadline, wave.changed()).await;
-        let guard = self.project_gate.lock().await;
-        if identity() != revision {
-            return Err(tower_lsp::jsonrpc::Error::content_modified());
-        }
-        if self.diagnostic_generation.borrow().is_some() {
-            self.refresh_project();
-        }
-        Ok(guard)
+        self.read_revision(uri, ProjectRead::OpenDocuments).await
     }
 
-    async fn publish_snapshot(
+    async fn read_revision(
         &self,
         uri: &Url,
-        snapshot: &DiagnosticSnapshot,
-        diagnostics: Vec<Diagnostic>,
-    ) -> bool {
-        let gate = self.document_gate(uri);
-        let _guard = gate.lock().await;
-        if !self.documents.is_current_snapshot(uri, snapshot) {
-            return false;
+        mode: ProjectRead,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let mut guard = self.project_gate.lock().await;
+        let mut wave = self.checks.diagnostic_generation.subscribe();
+        if wave.borrow_and_update().is_none() {
+            if matches!(mode, ProjectRead::RefreshDisk) {
+                self.refresh_project();
+            }
+            return Ok(guard);
         }
-        self.client
-            .publish_diagnostics(uri.clone(), diagnostics, Some(snapshot.version))
-            .await;
-        true
-    }
-
-    async fn snapshot_matches_disk(uri: &Url, snapshot: &DiagnosticSnapshot) -> bool {
-        let Ok(path) = uri.to_file_path() else {
-            return false;
-        };
-        tokio::fs::read_to_string(path)
-            .await
-            .is_ok_and(|text| text == snapshot.text)
+        let identity = || self.documents.with_document(uri, |d| (d.file_id, d.version));
+        let revision = identity();
+        // Multiple readers share the worker's verdict. A keystroke in a
+        // sibling document must not trigger a synchronous check per reader.
+        let deadline = tokio::time::Instant::now() + crate::ANALYSIS_TIMEOUT;
+        loop {
+            drop(guard);
+            if !matches!(tokio::time::timeout_at(deadline, wave.changed()).await, Ok(Ok(()))) {
+                return Err(tower_lsp::jsonrpc::Error::request_cancelled());
+            }
+            guard = self.project_gate.lock().await;
+            if identity() != revision {
+                return Err(tower_lsp::jsonrpc::Error::content_modified());
+            }
+            if wave.borrow_and_update().is_none() {
+                return Ok(guard);
+            }
+        }
     }
 
     /// Index a document in the workspace index
@@ -603,101 +419,6 @@ impl Backend {
         result
     }
 
-    /// Each invocation of `verum lint --inspect` covers a whole root. Group by
-    /// the nearest manifest, including separate nested workspaces, and retain
-    /// no report across publication generations.
-    async fn publish_saved_lint(
-        &self,
-        pending: List<LintRevision>,
-        settings: LintSettings,
-        generation: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
-    ) {
-        let obsolete = || generation.has_changed().unwrap_or(true);
-        let mut roots: Map<PathBuf, List<(PathBuf, LintRevision)>> = Map::new();
-        for revision in pending {
-            if obsolete() {
-                return;
-            }
-            let Ok(path) = revision.uri.to_file_path() else {
-                continue;
-            };
-            let Some(root) = lint_diagnostics::workspace_root(&path) else {
-                continue;
-            };
-            let Ok(saved) = tokio::fs::read_to_string(&path).await else {
-                continue;
-            };
-            if self.documents.with_document(&revision.uri, |doc| doc.text == saved) == Some(true)
-                && let Ok(relative) = path.strip_prefix(root)
-            {
-                roots
-                    .entry(root.to_owned())
-                    .or_default()
-                    .push((relative.to_owned(), revision));
-            }
-        }
-        for (root, documents) in roots {
-            if obsolete() {
-                return;
-            }
-            let report = match settings.inspect(&root).await {
-                Ok(report) => report,
-                Err(error) => {
-                    if !obsolete() {
-                        self.client
-                            .log_message(
-                                MessageType::WARNING,
-                                format!("Workspace lint unavailable: {error}"),
-                            )
-                            .await;
-                    }
-                    continue;
-                }
-            };
-            if obsolete() {
-                return;
-            }
-            let files: Map<_, _> = report.files.iter().map(|doc| (&doc.path, doc)).collect();
-            for (relative, revision) in documents {
-                if obsolete() {
-                    return;
-                }
-                let Some(doc) = files.get_borrowed(&relative) else {
-                    continue;
-                };
-                if doc.findings.is_empty() {
-                    continue;
-                }
-                let uri = revision.uri;
-                let Some(snapshot) = self.documents.diagnostic_snapshot(&uri) else {
-                    continue;
-                };
-                if snapshot.version != revision.version
-                    || snapshot.file_id != revision.file_id
-                    || snapshot.analysis_revision != revision.analysis_revision
-                {
-                    continue;
-                }
-                let findings = lint_diagnostics::findings(doc, &snapshot.text);
-                if findings.is_empty() || !Self::snapshot_matches_disk(&uri, &snapshot).await {
-                    continue;
-                }
-                // No child or filesystem work under this lock. Check both the
-                // wave (settings, dependencies) and the editor's incarnation.
-                let _project = self.project_gate.lock().await;
-                if obsolete() || self.lint_settings() != settings {
-                    return;
-                }
-                if self.documents.is_current_snapshot(&uri, &snapshot) {
-                    let mut diagnostics = self.compiler_findings(&uri, &snapshot);
-                    diagnostics
-                        .extend(findings.iter().map(crate::lint_report::Finding::diagnostic));
-                    self.publish_snapshot(&uri, &snapshot, diagnostics).await;
-                }
-            }
-        }
-    }
-
     fn classify_watched_path(
         path: &std::path::Path,
         project_root: Option<&std::path::Path>,
@@ -748,16 +469,6 @@ impl Backend {
             return Some(false);
         }
         None
-    }
-
-    /// Resolve the active lint settings from the shared LSP config.
-    fn lint_settings(&self) -> LintSettings {
-        let cfg = self.config.snapshot();
-        LintSettings {
-            enabled: cfg.lint_enabled,
-            profile: cfg.lint_profile.clone(),
-            binary: cfg.lint_binary.clone(),
-        }
     }
 
     /// Resolve the active formatter settings from the shared LSP
@@ -992,6 +703,7 @@ impl LanguageServer for Backend {
 
     async fn shutdown(&self) -> Result<()> {
         tracing::info!("Shutting down Verum LSP server");
+        self.stop_checks();
         Ok(())
     }
 
@@ -1000,8 +712,6 @@ impl LanguageServer for Backend {
         let project = self.project_gate.clone().lock_owned().await;
         tracing::debug!("Document opened: {}", params.text_document.uri);
         let in_project = self.uri_in_active_project(&params.text_document.uri);
-        let gate = self.document_gate(&params.text_document.uri);
-        let guard = gate.lock().await;
         let source_mode =
             verum_common::source_mode::SourceMode::from_language_id(&params.text_document.language_id);
         if in_project {
@@ -1022,10 +732,9 @@ impl LanguageServer for Backend {
 
         // Index document in workspace index
         self.index_document_in_workspace(&params.text_document.uri);
-        drop(guard);
         drop(write);
         self.refresh_project();
-        self.publish_project_diagnostics(project).await;
+        self.running_checks().publish_project_diagnostics(project).await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
@@ -1033,8 +742,6 @@ impl LanguageServer for Backend {
         let project = self.project_gate.clone().lock_owned().await;
         tracing::debug!("Document changed: {}", params.text_document.uri);
         let in_project = self.uri_in_active_project(&params.text_document.uri);
-        let gate = self.document_gate(&params.text_document.uri);
-        let guard = gate.lock().await;
         let apply_result = if in_project {
             self.documents.try_apply_changes_deferred(
                 &params.text_document.uri,
@@ -1055,14 +762,13 @@ impl LanguageServer for Backend {
 
         // Re-index document in workspace index
         self.index_document_in_workspace(&params.text_document.uri);
-        drop(guard);
         drop(write);
 
         if in_project {
-            self.check_after_edit(project).await;
+            self.running_checks().schedule_edit(project);
         } else {
             self.refresh_project();
-            self.publish_project_diagnostics(project).await;
+            self.running_checks().publish_project_diagnostics(project).await;
         }
     }
 
@@ -1078,7 +784,7 @@ impl LanguageServer for Backend {
         self.index_document_in_workspace(&params.text_document.uri);
 
         self.refresh_project();
-        self.publish_project_diagnostics(project).await;
+        self.running_checks().publish_project_diagnostics(project).await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
@@ -1086,36 +792,28 @@ impl LanguageServer for Backend {
         let write = self.queue_text_write(&uri);
         let project = self.project_gate.clone().lock_owned().await;
         tracing::debug!("Document closed: {}", uri);
-        {
-            let gate = self.document_gate(&uri);
-            let _guard = gate.lock().await;
-            let version = self
-                .documents
-                .with_document(&uri, |doc| doc.version);
-            self.documents.close(&uri);
-            self.semantic_token_cache.remove(&uri);
-            drop(write);
-            if let Ok(path) = uri.to_file_path() {
-                self.project.lock().invalidate_disk_path(&path);
-            }
-            self.workspace_index.clear_document(&uri);
-
-            // Clear diagnostics
-            self.client
-                .publish_diagnostics(uri.clone(), vec![], version)
-                .await;
+        let version = self
+            .documents
+            .with_document(&uri, |doc| doc.version);
+        self.documents.close(&uri);
+        self.semantic_token_cache.remove(&uri);
+        drop(write);
+        if let Ok(path) = uri.to_file_path() {
+            self.project.lock().invalidate_disk_path(&path);
         }
-        // Evict idle per-URI gate once no other task holds a handle (T0752).
-        self.document_gates
-            .remove_if(&uri, |_, gate| Arc::strong_count(gate) == 1);
+        self.workspace_index.clear_document(&uri);
+
+        // Clear diagnostics
+        self.client
+            .publish_diagnostics(uri.clone(), vec![], version)
+            .await;
         self.refresh_project();
-        self.publish_project_diagnostics(project).await;
+        self.running_checks().publish_project_diagnostics(project).await;
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
-        let _guard = self.project_gate.lock().await;
-        self.refresh_project();
         let uri = params.text_document_position.text_document.uri;
+        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
         let position = params.text_document_position.position;
 
         tracing::debug!("Completion requested at {}:{}", uri, position.line);
@@ -1151,9 +849,8 @@ impl LanguageServer for Backend {
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
-        let _guard = self.project_gate.lock().await;
-        self.refresh_project();
         let uri = params.text_document_position_params.text_document.uri;
+        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
         let position = params.text_document_position_params.position;
 
         tracing::debug!("Hover requested at {}:{}", uri, position.line);
@@ -1172,11 +869,10 @@ impl LanguageServer for Backend {
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
         let uri = params.text_document_position_params.text_document.uri;
+        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
         let position = params.text_document_position_params.position;
 
         tracing::debug!("Go to definition requested at {}:{}", uri, position.line);
-        let _guard = self.project_gate.lock().await;
-        self.refresh_project();
         Ok(self
             .documents
             .with_document(&uri, |doc| {
@@ -1194,14 +890,13 @@ impl LanguageServer for Backend {
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let uri = params.text_document_position.text_document.uri;
+        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
         let position = params.text_document_position.position;
         let include_declaration = params.context.include_declaration;
 
         tracing::debug!("Find references requested at {}:{}", uri, position.line);
 
         // Resolve names and collect uses in one project revision.
-        let _guard = self.project_gate.lock().await;
-        self.refresh_project();
         let locations = crate::workspace_index::find_references_cross_file(
             &self.documents,
             &self.workspace_index,
@@ -1234,6 +929,7 @@ impl LanguageServer for Backend {
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
         let uri = params.text_document_position.text_document.uri;
+        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
         let position = params.text_document_position.position;
         let new_name = params.new_name;
 
@@ -1245,8 +941,6 @@ impl LanguageServer for Backend {
         );
 
         // Resolve names and collect uses in one project revision.
-        let _guard = self.project_gate.lock().await;
-        self.refresh_project();
         Ok(crate::workspace_index::rename_in_project(
             &self.documents,
             &self.workspace_index,
@@ -2278,14 +1972,17 @@ impl LanguageServer for Backend {
         self.refinement_validator.apply_config(&cfg);
 
         // A configuration change can preempt the pending edit's check.
-        if self.diagnostic_generation.borrow().is_some() {
+        if self.checks.diagnostic_generation.borrow().is_some() {
             self.refresh_project();
         }
-        self.publish_project_diagnostics(project).await;
+        self.running_checks().publish_project_diagnostics(project).await;
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         tracing::debug!("Watched files changed: {} changes", params.changes.len());
+        // Queue behind an active check without blocking the transport on
+        // its synchronous project mutex. The next edit can still cancel it.
+        let guard = self.project_gate.clone().lock_owned().await;
         let project_root = self.project.lock().root().map(std::path::Path::to_path_buf);
         let mut manifest_changed = false;
         let mut topology_changed = false;
@@ -2308,11 +2005,10 @@ impl LanguageServer for Backend {
             }
         }
         // Ignore unrelated churn (.git, target/, build artifacts, docs, etc.)
-        // with zero locks, zero disk I/O, and zero lint subprocesses (T0752).
+        // without disk I/O or lint subprocesses (T0752).
         if !manifest_changed && changed_vr_paths.is_empty() {
             return;
         }
-        let guard = self.project_gate.clone().lock_owned().await;
         {
             let mut project = self.project.lock();
             if manifest_changed {
@@ -2327,7 +2023,7 @@ impl LanguageServer for Backend {
             }
         }
         self.refresh_project();
-        self.publish_project_diagnostics(guard).await;
+        self.running_checks().publish_project_diagnostics(guard).await;
     }
 
     // No `execute_command` handler: code-lens commands are dispatched entirely
@@ -2419,20 +2115,19 @@ impl LanguageServer for Backend {
         params: DocumentDiagnosticParams,
     ) -> Result<DocumentDiagnosticReportResult> {
         let uri = params.text_document.uri;
+        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
         tracing::debug!("Diagnostic pull requested for: {}", uri);
-        let _guard = self.project_gate.lock().await;
-        self.refresh_project();
 
         let mut related = List::new();
         let mut diagnostics = Vec::new();
-        for owner in self.refresh_dependency_diagnostics() {
+        for owner in self.checks.refresh_dependency_diagnostics() {
             // A full related report replaces the client's previous report.
             // Include that document's own errors, not just imported errors.
             let items = if let Some(snapshot) = self.documents.diagnostic_snapshot(&owner) {
-                self.compiler_findings(&owner, &snapshot)
+                self.checks.compiler_findings(&owner, &snapshot)
             } else if let Ok(path) = owner.to_file_path()
                 && let Ok(text) = tokio::fs::read_to_string(path).await {
-                self.dependency_findings(&owner, &text)
+                self.checks.dependency_findings(&owner, &text)
             } else { Vec::new() };
             if owner == uri {
                 diagnostics = items;

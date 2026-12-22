@@ -68,6 +68,49 @@ const DEP: &str = "public type Token is { public id: Int }; public fn answer() -
 const MAIN: &str =
     "mount dependency.{Token, answer};\nfn read(value: Token) -> Int { value.id + answer() }";
 
+async fn wait_for_check(server: &Backend) {
+    let mut wave = server.checks.diagnostic_generation.subscribe();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while wave.borrow_and_update().is_some() {
+            wave.changed().await.unwrap();
+        }
+    }).await.expect("edit check never completed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn watching_files_yields_before_reading_busy_project_state() {
+    let project = Project::new();
+    let server = project.service.inner();
+    let guard = server.project_gate.lock().await;
+    let mut event = server.did_change_watched_files(DidChangeWatchedFilesParams {
+        changes: vec![],
+    });
+    assert!(poll_once(event.as_mut()).is_pending());
+    drop(guard);
+    event.await;
+    assert_eq!(server.project_refresh_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_releases_workers_with_an_edit_still_pending() {
+    let project = Project::new();
+    let server = project.service.inner();
+    let uri = project.open("main.vr", "");
+    server.did_change(DidChangeTextDocumentParams {
+        text_document: VersionedTextDocumentIdentifier { uri, version: 2 },
+        content_changes: vec![TextDocumentContentChangeEvent {
+            range: None, range_length: None, text: "fn next() {}".to_owned(),
+        }],
+    }).await;
+    assert!(server.checks.diagnostic_generation.borrow().is_some());
+    let session = std::sync::Arc::downgrade(&server.checks);
+    server.shutdown().await.unwrap();
+    assert!(server.workers.lock().is_none());
+    drop(project);
+    tokio::task::yield_now().await;
+    assert!(session.upgrade().is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn typing_exposes_current_tokens_before_one_project_check_of_the_last_revision() {
     let project = Project::new();
@@ -87,11 +130,8 @@ async fn typing_exposes_current_tokens_before_one_project_check_of_the_last_revi
         })
     };
     let before = server.project_refresh_count();
-    let mut first = change(2, "fn second() -> Int { 2 }");
-    assert!(poll_once(first.as_mut()).is_pending());
-    let mut last = change(3, "fn newest_name() -> MissingType { 3 }");
-    assert!(poll_once(last.as_mut()).is_pending());
-    first.await;
+    change(2, "fn second() -> Int { 2 }").await;
+    change(3, "fn newest_name() -> MissingType { 3 }").await;
     let Some(SemanticTokensResult::Tokens(tokens)) = server
         .semantic_tokens_full(token_request(&uri))
         .await
@@ -101,7 +141,7 @@ async fn typing_exposes_current_tokens_before_one_project_check_of_the_last_revi
     };
     assert_eq!(server.project_refresh_count(), before);
     assert_eq!(tokens.data[1].length, "newest_name".len() as u32);
-    last.await;
+    wait_for_check(server).await;
     assert_eq!(server.project_refresh_count(), before + 1);
     let snapshot = server.documents.diagnostic_snapshot(&uri).unwrap();
     assert_eq!(snapshot.version, 3);
@@ -126,13 +166,12 @@ async fn typing_at_the_deadline_checks_even_if_the_timer_has_not_been_polled() {
             }],
         })
     };
-    let mut first = change(2);
-    assert!(poll_once(first.as_mut()).is_pending());
+    change(2).await;
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     let start = tokio::time::Instant::now();
     change(3).await;
+    wait_for_check(server).await;
     assert_eq!(tokio::time::Instant::now(), start);
-    first.await;
     assert_eq!(server.project_refresh_count(), 1);
     assert_eq!(
         server.documents.diagnostic_snapshot(&uri).unwrap().version,
@@ -154,24 +193,33 @@ async fn typing_supersedes_inflight_checks_but_refused_edits_keep_the_last_verdi
                 }],
             })
         };
-        let mut first = change(2, "fn original() -> MissingType { 2 }");
-        assert!(poll_once(first.as_mut()).is_pending());
-        tokio::time::advance(std::time::Duration::from_millis(300)).await;
+        change(2, "fn original() -> MissingType { 2 }").await;
         // Hold the worker before its first check, independently of CPU speed.
-        let lock = server.project.lock();
-        assert!(poll_once(first.as_mut()).is_pending());
-        let running = server.interactive_check.lock().clone().unwrap();
+        let state = server.project.clone();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _lock = state.lock();
+            locked.send(()).unwrap();
+            let _ = resume.recv();
+        });
+        ready.await.unwrap();
+        tokio::time::advance(std::time::Duration::from_millis(300)).await;
+        tokio::task::yield_now().await;
+        let running = server.checks.interactive_check.lock().clone().unwrap();
         let mut next = change(version, "fn corrected() -> Int { 3 }");
         assert!(poll_once(next.as_mut()).is_pending());
         assert!(running.is_cancelled());
-        drop(lock);
-        tokio::join!(first, next);
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        next.await;
+        wait_for_check(server).await;
         let snapshot = server.documents.diagnostic_snapshot(&uri).unwrap();
         assert_eq!(snapshot.version, version);
         assert!(snapshot.analysis_revision.is_some());
         assert_eq!(snapshot.diagnostics.is_empty(), version == 3);
-        assert!(server.interactive_check.lock().is_none());
-        assert!(server.diagnostic_generation.borrow().is_none());
+        assert!(server.checks.interactive_check.lock().is_none());
+        assert!(server.checks.diagnostic_generation.borrow().is_none());
     }
 }
 
@@ -202,17 +250,14 @@ async fn typing_preserves_imported_signatures_and_links_and_retires_old_readers(
             "position":{"line":1, "character":line.find("answer(").unwrap() + "answer(".len()}
         })).unwrap())
         };
-    let mut first = change(2);
-    assert!(poll_once(first.as_mut()).is_pending());
+    change(2).await;
     let mut obsolete = signature();
     assert!(poll_once(obsolete.as_mut()).is_pending());
-    let mut last = change(3);
-    assert!(poll_once(last.as_mut()).is_pending());
+    change(3).await;
     assert_eq!(
         obsolete.await.unwrap_err().code,
         tower_lsp::jsonrpc::Error::content_modified().code
     );
-    first.await;
     let mut current = signature();
     let mut links = server.document_link(DocumentLinkParams {
         text_document: TextDocumentIdentifier { uri: uri.clone() },
@@ -221,7 +266,7 @@ async fn typing_preserves_imported_signatures_and_links_and_retires_old_readers(
     });
     assert!(poll_once(current.as_mut()).is_pending());
     assert!(poll_once(links.as_mut()).is_pending());
-    last.await;
+    wait_for_check(server).await;
     let help = current.await.unwrap().unwrap();
     assert!(help.signatures[0].label.contains("answer("), "{help:?}");
     let targets = links.await.unwrap().unwrap();

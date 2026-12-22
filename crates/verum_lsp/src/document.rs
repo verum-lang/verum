@@ -477,7 +477,18 @@ impl DocumentState {
         source_mode: verum_common::source_mode::SourceMode,
         run_typecheck: bool,
     ) -> Self {
-        let mut state = Self {
+        let mut state = Self::empty(text, version, file_id, source_mode);
+        state.reparse_with_check(run_typecheck);
+        state
+    }
+
+    fn empty(
+        text: String,
+        version: i32,
+        file_id: FileId,
+        source_mode: verum_common::source_mode::SourceMode,
+    ) -> Self {
+        Self {
             source_mode,
             analysis_revision: None,
             library_metadata: None,
@@ -497,9 +508,7 @@ impl DocumentState {
             last_parse_us: 0,
             last_type_check_us: 0,
             project_check_count: 0,
-        };
-        state.reparse_with_check(run_typecheck);
-        state
+        }
     }
 
     /// Update the document text and reparse
@@ -1070,37 +1079,23 @@ impl DocumentState {
         module: &Module,
         revision: Text,
     ) -> verum_types::Result<()> {
-        self.analysis_revision = None;
-        self.project_bindings.clear();
-        self.mount_resolutions.clear();
-        self.diagnostics.clear();
         let started = std::time::Instant::now();
         self.check_module_types(module, checker);
         self.last_type_check_us = started.elapsed().as_micros() as u64;
-        if let Err(error) = checker.check_analysis_control() {
-            self.type_info.clear();
-            self.expr_types.clear();
-            self.local_bindings.clear();
-            for symbol in self.symbols.values_mut() {
-                symbol.ty = None;
-            }
-            self.diagnostics.clear();
-            return Err(error);
-        }
+        checker.check_analysis_control()?;
         self.analysis_revision = Some(revision);
-        self.project_check_count += 1;
         Ok(())
     }
 
     fn check_module_types(&mut self, module: &Module, type_checker: &mut TypeChecker) {
         let sources = self.diagnostic_sources.clone();
-        let current_text = self.text.clone();
+        let current_text = &self.text;
         let current_id = self.file_id;
         let convert = |span: verum_ast::Span| {
             if let Some(source) = sources.get(&span.file_id) {
                 verum_common::span_utils::span_to_line_col_span(span, &source.text, source.uri.as_str())
             } else if span.file_id == current_id {
-                verum_common::span_utils::span_to_line_col_span(span, &current_text, "")
+                verum_common::span_utils::span_to_line_col_span(span, current_text, "")
             } else {
                 verum_common::span::LineColSpan::new("<generated>", 0, 0, 0)
             }
@@ -2612,6 +2607,16 @@ fn ast_type_fallback(ast_ty: &verum_ast::Type, depth: usize) -> Option<Type> {
     }
 }
 
+/// The editor snapshot already captured for this project generation.
+/// Its unfiltered syntax is distinct from the checker's configured module.
+pub(crate) struct ProjectInput<'a> {
+    pub text: String,
+    pub version: i32,
+    pub file_id: FileId,
+    pub source_mode: verum_common::source_mode::SourceMode,
+    pub parsed: Option<&'a Module>,
+}
+
 /// Global document store
 pub struct DocumentStore {
     documents: DashMap<Url, RwLock<DocumentState>>,
@@ -2798,6 +2803,54 @@ impl DocumentStore {
         self.documents.get(uri).map(|entry| f(&mut entry.write()))
     }
 
+    /// Build just one document's analysis off-lock. A cancelled check or an
+    /// intervening edit must leave the previous complete result untouched.
+    pub(crate) fn analyse_project_document(
+        &self,
+        uri: &Url,
+        input: ProjectInput<'_>,
+        control: &crate::AnalysisControl,
+        analyse: impl FnOnce(&mut DocumentState) -> verum_types::Result<()>,
+    ) -> verum_types::Result<()> {
+        control.check()?;
+        let mut draft = DocumentState::empty(
+            input.text, input.version, input.file_id, input.source_mode,
+        );
+        if let Some(module) = input.parsed {
+            draft.build_symbol_table(module);
+        }
+        analyse(&mut draft)?;
+        self.publish_analysis(uri, (input.file_id, input.version), control, |live| {
+            // Preserve the editor's source and AST allocations. Retire the old
+            // diagnostics, types and bindings only after releasing the lock.
+            draft.last_parse_us = live.last_parse_us;
+            draft.project_check_count = live.project_check_count + 1;
+            std::mem::swap(&mut live.text, &mut draft.text);
+            std::mem::swap(&mut live.module, &mut draft.module);
+            std::mem::swap(live, &mut draft);
+        })
+    }
+
+    /// All project publications, including reused analyses, target the same
+    /// incarnation and edit that supplied the project snapshot.
+    pub(crate) fn publish_analysis(
+        &self,
+        uri: &Url,
+        expected: (FileId, i32),
+        control: &crate::AnalysisControl,
+        publish: impl FnOnce(&mut DocumentState),
+    ) -> verum_types::Result<()> {
+        self.with_document_mut(uri, |live| {
+            control.check()?;
+            if (live.file_id, live.version) != expected {
+                return Err(verum_types::TypeError::AnalysisCancelled);
+            }
+            publish(live);
+            Ok(())
+        })
+        .unwrap_or(Err(verum_types::TypeError::AnalysisCancelled))
+    }
+
     /// Iterate over all documents in the store.
     ///
     /// This method enables workspace-wide operations like symbol search.
@@ -2871,6 +2924,10 @@ impl Default for DocumentStore {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/document/project_publication.rs"]
+mod project_publication;
 
 #[cfg(test)]
 mod symbol_kind_meta_drift_pins {

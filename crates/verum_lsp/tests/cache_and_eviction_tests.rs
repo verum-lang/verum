@@ -302,7 +302,7 @@ async fn unrelated_watched_file_changes_do_not_invalidate_cache_or_rescan() {
 }
 
 #[tokio::test]
-async fn open_close_churn_does_not_leak_document_gates_or_caches() {
+async fn open_close_churn_does_not_leak_pending_notifications_or_caches() {
     let (service, _socket) = LspService::new(Backend::new);
     let backend = service.inner();
 
@@ -328,9 +328,9 @@ async fn open_close_churn_does_not_leak_document_gates_or_caches() {
 
     assert_eq!(backend.open_document_count(), 0);
     assert_eq!(
-        backend.document_gate_count(),
+        backend.pending_text_document_count(),
         0,
-        "closing documents must evict idle document_gates entries"
+        "closing documents must retire pending notifications"
     );
 }
 

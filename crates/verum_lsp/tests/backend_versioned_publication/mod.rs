@@ -227,10 +227,11 @@ async fn old_revision_and_reopened_document_cannot_publish() {
         .documents
         .try_update(&uri, "// changed".into(), 2)
         .unwrap();
-    assert!(!backend.publish_snapshot(&uri, &old, vec![]).await);
+    let guard = backend.project_gate.clone().lock_owned().await;
+    assert!(!backend.checks.publish_snapshot(&guard, &uri, &old, vec![]).await);
     backend.documents.close(&uri);
     backend.documents.open(uri.clone(), String::new(), 1);
-    assert!(!backend.publish_snapshot(&uri, &old, vec![]).await);
+    assert!(!backend.checks.publish_snapshot(&guard, &uri, &old, vec![]).await);
 }
 
 #[tokio::test]

@@ -154,7 +154,7 @@ fn overlapping_reads_edits_and_close_never_resurrect_a_snapshot() {
                 });
             });
             assert!(!server.has_cached_semantic_tokens(&uri()));
-            assert_eq!(server.document_gate_count(), 0);
+            assert_eq!(server.pending_text_document_count(), 0);
         }
     });
 }
@@ -263,6 +263,6 @@ fn same_uri_and_version_after_reopen_are_a_new_incarnation() {
         assert_ne!(reopened.result_id.as_deref(), Some(first_id.as_str()));
         assert_eq!(reopened.data, standalone(EDITED).data);
         close(server).await;
-        assert_eq!(server.document_gate_count(), 0);
+        assert_eq!(server.pending_text_document_count(), 0);
     });
 }

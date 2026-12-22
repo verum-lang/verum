@@ -1,5 +1,5 @@
 //! Project source generations shared by all language-service clients.
-use crate::{document::DocumentStore, position_utils::ast_span_to_range};
+use crate::{document::{DocumentStore, ProjectInput}, position_utils::ast_span_to_range};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -801,18 +801,18 @@ impl ProjectContext {
                 }))
             }).collect::<Result<Map<_, _>>>()?
         );
-        for (path, _, _, document_file_id, _, _) in &open {
+        for (path, text, version, file_id, parsed, source_mode) in open {
             control.check()?;
-            let Some(source) = sources.get(path) else {
+            let Some(source) = sources.get(&path) else {
                 continue;
             };
-            let uri = Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Source URI"))?;
+            let uri = Url::from_file_path(&path).map_err(|_| anyhow::anyhow!("Source URI"))?;
             if documents.with_document(&uri, |doc| {
                 doc.analysis_revision.as_deref() == Some(revision.as_str())
             }).unwrap_or(false) {
                 continue;
             }
-            if let Some(receipt) = self.analyses.get_mut(path) {
+            if let Some(receipt) = self.analyses.get_mut(&path) {
                 let doc_matches = documents
                     .with_document(&uri, |doc| {
                         doc.file_id == receipt.file_id
@@ -820,10 +820,10 @@ impl ProjectContext {
                     })
                     .unwrap_or(false);
                 if doc_matches && receipt.reads.rebase_if_unchanged(base.clone()) {
-                    documents.with_document_mut(&uri, |doc| {
+                    documents.publish_analysis(&uri, (file_id, version), &control, |doc| {
                         doc.diagnostic_sources = diagnostic_sources.clone();
                         doc.analysis_revision = Some(revision.clone());
-                    });
+                    })?;
                     receipt.revision = revision.clone();
                     receipt.dep_interfaces = interface_hashes.clone();
                     continue;
@@ -855,22 +855,18 @@ impl ProjectContext {
                     )
                 {
                     let refresh_registry = SharedModuleRegistry::from_registry((*base).clone());
-                    let targets = receipt.binding_targets.clone();
-                    documents.with_document_mut(&uri, |doc| {
+                    let locations: List<_> = receipt.binding_targets.iter()
+                        .map(|(dep_mod, orig_name)| definition_location(
+                            &refresh_registry, &module_sources, &base, *dep_mod, orig_name.clone(),
+                        ))
+                        .collect();
+                    documents.publish_analysis(&uri, (file_id, version), &control, |doc| {
                         doc.diagnostic_sources = diagnostic_sources.clone();
                         doc.analysis_revision = Some(revision.clone());
-                        for (binding, (dep_mod, orig_name)) in
-                            doc.project_bindings.iter_mut().zip(targets.iter())
-                        {
-                            binding.definition = definition_location(
-                                &refresh_registry,
-                                &module_sources,
-                                &base,
-                                *dep_mod,
-                                orig_name.clone(),
-                            );
+                        for (binding, location) in doc.project_bindings.iter_mut().zip(locations) {
+                            binding.definition = location;
                         }
-                    });
+                    })?;
                     receipt.revision = revision.clone();
                     receipt.dep_interfaces = interface_hashes.clone();
                     self.interface_reuse_count += 1;
@@ -903,7 +899,7 @@ impl ProjectContext {
             let info = registry.read().get_by_path(source.owner.to_string().as_str())
                 .filter(|info| Some(info.id) == source.module_id);
             let Some(info) = info else {
-                documents.with_document_mut(&uri, |doc| {
+                documents.publish_analysis(&uri, (file_id, version), &control, |doc| {
                     doc.analysis_revision = Some(revision.clone());
                     doc.library_metadata = self.library_identity().cloned();
                     doc.project_bindings.clear();
@@ -917,7 +913,7 @@ impl ProjectContext {
                                 ))
                                 .build()]);
                     }
-                });
+                })?;
                 continue;
             };
             let mut checker = if let Some(library) = &self.library {
@@ -955,7 +951,8 @@ impl ProjectContext {
             checker.set_current_module_path(info.path.to_string());
             control.check()?;
             let mut binding_targets: List<(ModuleId, Text)> = List::new();
-            documents.with_document_mut(&uri, |doc| -> verum_types::Result<()> {
+            let input = ProjectInput { text, version, file_id, source_mode, parsed: parsed.as_ref() };
+            documents.analyse_project_document(&uri, input, &control, |doc| {
                 doc.diagnostic_sources = diagnostic_sources.clone();
                 doc.check_project(&mut checker, &checked_module, revision.clone())?;
                 doc.library_metadata = self.library_identity().cloned();
@@ -1020,9 +1017,9 @@ impl ProjectContext {
                     }
                 }
                 Ok(())
-            }).transpose()?;
-            self.analyses.insert(path.clone(), AnalysisReceipt {
-                file_id: *document_file_id,
+            })?;
+            self.analyses.insert(path, AnalysisReceipt {
+                file_id,
                 self_sha256: source.sha256,
                 revision: revision.clone(),
                 reads,
@@ -1043,7 +1040,7 @@ impl ProjectContext {
             })
             .collect();
         self.identities.sort_by(|a, b| a.uri.cmp(&b.uri));
-        self.analyses.retain(|path, _| open.iter().any(|(p, ..)| p == path));
+        self.analyses.retain(|path, _| open_paths.contains(path));
         self.configuration = configuration;
         self.sources = sources;
         self.cfg = loader.cfg_evaluator().clone();

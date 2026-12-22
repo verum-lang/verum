@@ -262,3 +262,100 @@ fi
     .await
     .expect("typing and semantic tokens must progress before the held linter is released");
 }
+
+/// tower-lsp polls at most four handlers. The edit and three semantic readers
+/// used to occupy all four until the quiet interval had elapsed.
+#[tokio::test(start_paused = true)]
+async fn token_requests_pass_three_analysis_readers_during_the_quiet_interval() {
+    for navigation in [false, true] {
+        tokens_during_analysis(navigation).await;
+    }
+}
+
+async fn tokens_during_analysis(navigation: bool) {
+    let temp = tempfile::Builder::new()
+        .prefix("verum-slot-")
+        .tempdir()
+        .unwrap();
+    let root = temp.path();
+    fs::write(root.join("Verum.toml"), "").unwrap();
+    fs::write(root.join("a.vr"), A).unwrap();
+    let uri = Url::from_file_path(root.join("a.vr")).unwrap();
+    let (service, socket) = LspService::new(Backend::new);
+    let (client, server) = tokio::io::duplex(65536);
+    let (r, w) = tokio::io::split(server);
+    let server = Server::new(r, w, socket).serve(service);
+    let mut editor = Editor(BufStream::new(client));
+    let interaction = async {
+        editor
+            .send(json!({"id":1,"method":"initialize","params":{
+                "rootUri":Url::from_directory_path(root).unwrap(),
+                "capabilities":{},"initializationOptions":{"lint":{"enabled":false}}
+            }}))
+            .await;
+        assert_eq!(editor.receive().await["id"], 1);
+        editor.open(&uri, A).await;
+        assert_eq!(editor.receive().await["params"]["version"], 1);
+        let start = tokio::time::Instant::now();
+        editor.change(&uri, 2, EDITED).await;
+        let doc = json!({"uri": uri});
+        let pos = json!({"line":0,"character":3});
+        if navigation {
+            for (id, method) in [(2, "completion"), (3, "hover"), (4, "definition")] {
+                editor
+                    .send(json!({"id":id,"method":format!("textDocument/{method}"),
+                        "params":{"textDocument":doc, "position":pos}
+                    }))
+                    .await;
+            }
+        } else {
+            editor
+            .send(
+                json!({"id":2,"method":"textDocument/documentLink","params":{"textDocument":doc}}),
+            )
+            .await;
+            editor
+                .send(
+                    json!({"id":3,"method":"textDocument/signatureHelp","params":{
+                        "textDocument":doc, "position":pos
+                    }}),
+                )
+                .await;
+            editor
+            .send(json!({"id":4,"method":"textDocument/codeAction","params":{
+                "textDocument":doc, "range":{"start":pos,"end":pos}, "context":{"diagnostics":[]}
+            }}))
+            .await;
+        }
+        editor
+            .send(
+                json!({"id":5,"method":"textDocument/semanticTokens/full","params":{
+                    "textDocument":doc
+                }}),
+            )
+            .await;
+        let reply = editor.receive().await;
+        assert_eq!(reply["id"], 5, "{reply}");
+        assert_eq!(tokio::time::Instant::now(), start);
+        let expected = SemanticTokenProvider::new().compute(EDITED, FileId::new(0));
+        assert_eq!(reply["result"]["data"], json!(expected)["data"]);
+        let mut replies = verum_common::Set::new();
+        let mut published = false;
+        while replies.len() < 3 || !published {
+            let msg = editor.receive().await;
+            assert!(msg.get("error").is_none(), "{msg}");
+            if let Some(id) = msg["id"].as_u64() {
+                assert!((2..=4).contains(&id) && replies.insert(id));
+            } else {
+                assert_eq!(msg["method"], "textDocument/publishDiagnostics");
+                assert_eq!(msg["params"]["version"], 2);
+                published = true;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::select! { _ = server => panic!("server exited early"), _ = interaction => {} }
+    })
+    .await
+    .unwrap();
+}
