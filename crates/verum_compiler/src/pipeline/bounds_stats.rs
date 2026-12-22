@@ -16,21 +16,16 @@
 //! is included here as part of the same cohesive concern; it
 //! borrows `&self` only to dispatch through the static helpers.
 
-use std::time::Instant;
-
-use anyhow::Result;
-use tracing::debug;
-
 use verum_ast::{
-    Module,
-    decl::{FunctionBody, FunctionDecl, ItemKind},
     expr::{Block, Expr, ExprKind},
     stmt::StmtKind,
 };
 
-use super::CompilationPipeline;
+#[cfg(feature = "smt-verification")]
+use verum_ast::decl::{FunctionBody, FunctionDecl, ItemKind};
 
-impl<'s> CompilationPipeline<'s> {
+#[cfg(feature = "smt-verification")]
+impl<'s> super::CompilationPipeline<'s> {
     /// Run bounds elimination analysis at AST level (statistics gathering).
     ///
     /// This AST-level analysis collects statistics about array index
@@ -40,7 +35,13 @@ impl<'s> CompilationPipeline<'s> {
     ///
     /// This pass is retained for early statistics and potential
     /// future AST-level optimisations.
-    pub(super) fn run_bounds_elimination_analysis(&self, module: &Module) -> Result<()> {
+    pub(super) fn run_bounds_elimination_analysis(
+        &self,
+        module: &verum_ast::Module,
+    ) -> anyhow::Result<()> {
+        use std::time::Instant;
+        use tracing::debug;
+
         debug!("Running AST-level bounds statistics collection");
         let start = Instant::now();
 
@@ -80,7 +81,8 @@ impl<'s> CompilationPipeline<'s> {
 /// component is always 0 at AST level — actual bounds-check
 /// elimination is implemented at MIR level via
 /// `BoundsCheckEliminator` and SMT-based proofs.
-pub fn analyze_function_bounds_checks(func: &FunctionDecl) -> (usize, usize) {
+#[cfg(feature = "smt-verification")]
+fn analyze_function_bounds_checks(func: &FunctionDecl) -> (usize, usize) {
     let mut total = 0;
     let eliminated = 0;
 

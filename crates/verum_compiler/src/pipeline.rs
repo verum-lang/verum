@@ -80,6 +80,7 @@ mod aot_object_cache;
 mod ats_v_phase;
 pub use ats_v_phase::{declared_arch_shape_of_module, infer_summaries_for_query};
 mod audit;
+#[cfg(any(feature = "smt-verification", test))]
 mod bounds_stats;
 mod cbgr;
 mod check_cache;
@@ -104,6 +105,7 @@ pub fn inject_derived_impls_for_test(
         .collect()
 }
 mod dispatch;
+#[cfg(feature = "aot")]
 mod gpu_detect;
 #[cfg(feature = "smt-verification")]
 mod impl_axioms;

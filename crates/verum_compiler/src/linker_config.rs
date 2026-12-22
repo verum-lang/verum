@@ -65,6 +65,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "aot")]
 use verum_common::{List, Text};
 
 #[cfg(feature = "aot")]
@@ -392,6 +393,7 @@ impl LinkerTomlConfig {
     }
 
     /// Get platform-specific settings for current platform
+    #[cfg(feature = "aot")]
     fn get_current_platform_settings<'a>(
         &'a self,
         section: &'a LinkerSection,
@@ -683,6 +685,7 @@ mod tests {
         assert!(config.linker.debug_info);
     }
 
+    #[cfg(feature = "aot")]
     #[test]
     fn test_parse_output_kind() {
         assert_eq!(
@@ -706,6 +709,7 @@ mod tests {
         assert!(parse_output_kind("invalid").is_err());
     }
 
+    #[cfg(feature = "aot")]
     #[test]
     fn test_parse_lto_config() {
         assert_eq!(parse_lto_config("none").unwrap(), LTOConfig::None);

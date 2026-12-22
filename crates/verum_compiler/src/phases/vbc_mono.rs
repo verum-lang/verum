@@ -76,16 +76,14 @@ use super::{CompilationPhase, PhaseData, PhaseInput, PhaseMetrics, PhaseOutput, 
 use verum_common::{List, Text};
 use verum_diagnostics::Diagnostic;
 use verum_vbc::module::VbcModule;
-use verum_vbc::mono::{module_instantiations, MonoPhaseConfig, MonomorphizationPhase as VbcMonoPhase};
+use verum_vbc::mono::{
+    InstantiationGraph, MonoPhaseConfig, MonoPhaseError, MonomorphizationPhase as VbcMonoPhase,
+    module_instantiations,
+};
 
 // ============================================================================
 // Monomorphization Phase
 // ============================================================================
-
-enum DiscoveryScope<'a> {
-    Module,
-    Program { expected: Option<&'a str> },
-}
 
 /// VBC monomorphization phase.
 ///
@@ -176,23 +174,26 @@ impl VbcMonomorphizationPhase {
     ///
     /// Returns the monomorphized module on success, or diagnostic errors on failure.
     pub fn monomorphize(&mut self, module: &VbcModule) -> Result<VbcModule, List<Diagnostic>> {
-        self.monomorphize_in(module.clone(), DiscoveryScope::Module)
+        self.monomorphize_in(module.clone(), module_instantiations)
     }
 
     /// Native codegen relinquishes its compiled module. Keep an independent
     /// copy only when another owner still needs the unmodified descriptors.
+    #[cfg(any(feature = "aot", test))]
     pub(crate) fn monomorphize_program(
         &mut self,
         module: Arc<VbcModule>,
         expected: Option<&str>,
     ) -> Result<VbcModule, List<Diagnostic>> {
-        self.monomorphize_in(Arc::unwrap_or_clone(module), DiscoveryScope::Program { expected })
+        self.monomorphize_in(Arc::unwrap_or_clone(module), |module| {
+            verum_vbc::mono::program_instantiations(module, expected)
+        })
     }
 
     fn monomorphize_in(
         &mut self,
         mut module: VbcModule,
-        scope: DiscoveryScope<'_>,
+        discover: impl FnOnce(&VbcModule) -> Result<InstantiationGraph, MonoPhaseError>,
     ) -> Result<VbcModule, List<Diagnostic>> {
         // T1526: CallG is itself an instantiation fact. The optional producer
         // seed table may be empty; the graph's emptiness is the fast path.
@@ -250,7 +251,7 @@ impl VbcMonomorphizationPhase {
             module,
             tier_stats: super::VbcTierStats::default(),
         };
-        let result = self.process_module(module_data, scope)?;
+        let result = self.process_module(module_data, discover)?;
         Ok(result.module)
     }
 
@@ -258,7 +259,7 @@ impl VbcMonomorphizationPhase {
     fn process_module(
         &mut self,
         module_data: VbcModuleData,
-        scope: DiscoveryScope<'_>,
+        discover: impl FnOnce(&VbcModule) -> Result<InstantiationGraph, MonoPhaseError>,
     ) -> Result<VbcModuleData, List<Diagnostic>> {
         let module = &module_data.module;
 
@@ -300,10 +301,7 @@ impl VbcMonomorphizationPhase {
         // sites that carry a `ConstValue` type argument (see
         // `analyze_function_bytecode`) — through the specializer.  The scan is
         // O(total bytecode) and small next to LLVM lowering.
-        let graph = match scope {
-            DiscoveryScope::Module => module_instantiations(module),
-            DiscoveryScope::Program { expected } => verum_vbc::mono::program_instantiations(module, expected),
-        }.map_err(|error| {
+        let graph = discover(module).map_err(|error| {
             let mut diagnostics = List::new();
             diagnostics.push(
                 verum_diagnostics::DiagnosticBuilder::error()
@@ -437,7 +435,7 @@ impl CompilationPhase for VbcMonomorphizationPhase {
         let mut processed_modules = List::new();
 
         for module_data in vbc_modules {
-            let processed = phase.process_module(module_data, DiscoveryScope::Module)?;
+            let processed = phase.process_module(module_data, module_instantiations)?;
             processed_modules.push(processed);
         }
 
