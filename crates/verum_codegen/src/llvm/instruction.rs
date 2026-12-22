@@ -40249,39 +40249,7 @@ fn lower_tensor_extended<'ctx>(
             };
             ctx.set_register(dst_reg, result.into());
         }
-        Some(TensorSubOpcode::ReshapeFromArgs) => {
-            // @intrinsic("TENSOR_RESHAPE", tensor, new_size)
-            // C: int64_t verum_tensor_reshape(int64_t handle, int64_t ndim, const int64_t* shape)
-            let tensor = get_arg(ctx, 0)?;
-            let new_size = get_arg(ctx, 1)?;
-            let ptr_ty = ctx.types().ptr_type();
-            let shape_alloca = ctx
-                .builder()
-                .build_alloca(i64_ty, "reshape_shape")
-                .or_llvm_err()?;
-            ctx.builder()
-                .build_store(shape_alloca, new_size)
-                .or_llvm_err()?;
-            let ndim = i64_ty.const_int(1, false);
-            let fn_type = i64_ty.fn_type(&[i64_ty.into(), i64_ty.into(), ptr_ty.into()], false);
-            let f = ctx
-                .get_module()
-                .get_function("verum_tensor_reshape")
-                .unwrap_or_else(|| {
-                    ctx.get_module()
-                        .add_function("verum_tensor_reshape", fn_type, None)
-                });
-            let result = ctx
-                .builder()
-                .build_call(
-                    f,
-                    &[tensor.into(), ndim.into(), shape_alloca.into()],
-                    "reshape",
-                )
-                .or_llvm_err()?
-            .basic_value_or("ReshapeFromArgs: expected return value")?;
-            ctx.set_register(dst_reg, result);
-        }
+        Some(TensorSubOpcode::ReshapeFromArgs) => tensor_indices::reshape(ctx, operands)?,
         Some(operation @ (TensorSubOpcode::Complex128FromComponents | TensorSubOpcode::Complex128Components)) => {
             let [dst, source] = exact_operand_registers(operands)?;
             let input = as_i64(ctx, ctx.get_register(source.0)?, "tensor_storage")?;

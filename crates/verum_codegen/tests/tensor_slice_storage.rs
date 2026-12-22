@@ -109,3 +109,159 @@ fn slice_refuses_invalid_axis_bounds() {
         }
     }
 }
+
+#[test]
+fn reshape_validates_shape_views_and_preserves_logical_elements() {
+    let module = image(
+        r#"fn from_values(data: &[Float], shape: &[USize]) -> TensorStorage {
+            @vbc(TENSOR_FROM_SLICE, data, shape, 1)
+        }
+        fn reshape(data: TensorStorage, shape: &[USize]) -> TensorStorage {
+            @vbc(TENSOR_RESHAPE, data, shape)
+        }
+        fn matrix(axes: &[USize]) -> TensorStorage {
+            let data = from_values(&[1.5, -7.0, 3.5, -0.0, 5.5, 9.0], &[2, 3]);
+            reshape(data, &axes[1..3])
+        }
+        fn main() -> Int {
+            let result = matrix(&[99, 3, 2, 77]);
+            assert(@vbc(TENSOR_STORAGE_RANK, result) == 2);
+            assert(@vbc(TENSOR_STORAGE_DTYPE, result) == 1);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, result, 0) == 3);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, result, 1) == 2);
+            assert(@vbc(TENSOR_STORAGE_STRIDE, result, 0) == 2);
+            assert(@vbc(TENSOR_STORAGE_STRIDE, result, 1) == 1);
+            let flat: TensorStorage = @vbc(TENSOR_RESHAPE, result, 6);
+            assert(@vbc(TENSOR_STORAGE_RANK, flat) == 1);
+            assert(@vbc(TENSOR_GET_SCALAR, flat, 0) == 1.5);
+            assert(@vbc(TENSOR_GET_SCALAR, flat, 1) == -7.0);
+            assert(@vbc(TENSOR_GET_SCALAR, flat, 2) == 3.5);
+            let signed_zero: Float = @vbc(TENSOR_GET_SCALAR, flat, 3);
+            assert(@intrinsic("f64_to_bits", signed_zero) == @intrinsic("f64_to_bits", -0.0));
+            assert(@vbc(TENSOR_GET_SCALAR, flat, 4) == 5.5);
+            assert(@vbc(TENSOR_GET_SCALAR, flat, 5) == 9.0);
+            let scalar = reshape(from_values(&[8.5], &[1]), &[]);
+            assert(@vbc(TENSOR_STORAGE_RANK, scalar) == 0);
+            assert(@vbc(TENSOR_GET_SCALAR, scalar, 0) == 8.5);
+            let empty = reshape(from_values(&[], &[0]), &[2, 0, 4]);
+            assert(@vbc(TENSOR_STORAGE_RANK, empty) == 3);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, empty, 1) == 0);
+            assert(@vbc(TENSOR_STORAGE_STRIDE, empty, 0) == 0);
+            assert(@vbc(TENSOR_STORAGE_STRIDE, empty, 1) == 4);
+            73
+        }"#,
+    );
+    joined_task::check_both_images(module.clone(), "core.math.tensor.main", 73);
+    #[cfg(target_os = "macos")]
+    {
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        source_image::run_module(wire, |_| {});
+    }
+}
+
+#[test]
+fn reshape_rejects_mismatched_or_unrepresentable_shapes() {
+    let invalid_storage = "expected live kernel-issued tensor storage";
+    for (shape, message) in [
+        ("&[]", invalid_storage),
+        ("&[0]", invalid_storage),
+        ("&[2, 2]", invalid_storage),
+        ("&[4294967296, 4294967296]", invalid_storage),
+        ("&[1, 1, 1, 1, 1, 1, 1, 1, 2]", "tensor rank exceeds"),
+    ] {
+        let source = format!(
+            r#"fn reshape(data: TensorStorage, shape: &[USize]) -> TensorStorage {{
+                @vbc(TENSOR_RESHAPE, data, shape)
+            }}
+            fn main() -> Int {{
+                let source: TensorStorage = @vbc(TENSOR_FILL, 2, 5.0, 1);
+                let invalid = reshape(source, {shape});
+                @vbc(TENSOR_STORAGE_RANK, invalid)
+            }}"#
+        );
+        let module = image(&source);
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        for candidate in [module, wire.clone()] {
+            let entry = candidate
+                .find_function_by_name("core.math.tensor.main")
+                .unwrap();
+            let mut vm =
+                verum_vbc::interpreter::Interpreter::try_new_validated(candidate.into()).unwrap();
+            vm.run_global_ctors().unwrap();
+            let error = vm.execute_function(entry).unwrap_err();
+            assert!(error.to_string().contains(message), "{shape}: {error}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let program = source_image::execute_module(wire, |_| {});
+            let stderr = verum_common::Text::from_utf8_lossy(&program.stderr);
+            assert!(
+                !program.status.success() && stderr.contains("invalid tensor reshape"),
+                "{shape}: {stderr}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_reshape_follows_source_strides_before_changing_rank() {
+    use verum_codegen::llvm::verum_llvm::{AddressSpace, values::InstructionOpcode};
+    let module = image(
+        r#"fn from_values(data: &[Float], shape: &[USize]) -> TensorStorage {
+            @vbc(TENSOR_FROM_SLICE, data, shape, 1)
+        }
+        fn column_major() -> TensorStorage {
+            from_values(&[1.0, 2.0, 3.0, 4.0], &[2, 2])
+        }
+        fn main() -> Int {
+            let flat: TensorStorage = @vbc(TENSOR_RESHAPE, column_major(), 4);
+            assert(@vbc(TENSOR_GET_SCALAR, flat, 0) == 1.0);
+            assert(@vbc(TENSOR_GET_SCALAR, flat, 1) == 3.0);
+            assert(@vbc(TENSOR_GET_SCALAR, flat, 2) == 2.0);
+            assert(@vbc(TENSOR_GET_SCALAR, flat, 3) == 4.0);
+            73
+        }"#,
+    );
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    source_image::run_module(wire, |module| {
+        // Only the constructor supplies a strided descriptor. Run the actual
+        // reshape and reads on this initialized four-element allocation.
+        let ctx = module.get_context();
+        let b = ctx.create_builder();
+        let word = ctx.i64_type();
+        let f = module
+            .get_function("core.math.tensor.column_major")
+            .unwrap();
+        let ret = f
+            .get_basic_blocks()
+            .into_iter()
+            .filter_map(|block| block.get_terminator())
+            .find(|i| i.get_opcode() == InstructionOpcode::Return)
+            .unwrap();
+        b.position_before(&ret);
+        let handle = ret
+            .get_operand(0)
+            .unwrap()
+            .value()
+            .unwrap()
+            .into_int_value();
+        let header = b
+            .build_int_to_ptr(
+                handle,
+                ctx.ptr_type(AddressSpace::default()),
+                "owned_tensor",
+            )
+            .unwrap();
+        for (axis, stride) in [1, 2].into_iter().enumerate() {
+            let offset = word.const_int(72 + axis as u64 * 8, false);
+            // SAFETY: the owned 2-D header stores strides at bytes 72 and 80.
+            let cell = unsafe { b.build_in_bounds_gep(ctx.i8_type(), header, &[offset], "stride") }
+                .unwrap();
+            b.build_store(cell, word.const_int(stride, false)).unwrap();
+        }
+    });
+}

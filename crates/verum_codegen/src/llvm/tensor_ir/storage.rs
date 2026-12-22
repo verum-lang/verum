@@ -4,6 +4,13 @@ use verum_llvm::builder::Builder;
 use verum_llvm::types::IntType;
 use verum_llvm::values::{IntValue, PointerValue};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SequenceInput {
+    Fill,
+    Real,
+    Reshape,
+}
+
 /// Address an axis or element after the calling block has checked its index.
 pub(super) fn word_slot<'ctx>(
     b: &Builder<'ctx>,
@@ -134,20 +141,28 @@ impl<'ctx> TensorIR<'ctx> {
             .into_float_value())
     }
 
-    /// Both constructors normalize the same logical shape before allocation.
     pub(super) fn emit_tensor_fill_sequence(&self, module: &Module<'ctx>) -> Result<()> {
-        self.emit_sequence_constructor(module, false)?;
-        self.emit_sequence_constructor(module, true)
+        self.emit_sequence_constructor(module, SequenceInput::Fill)?;
+        self.emit_sequence_constructor(module, SequenceInput::Real)
     }
 
-    fn emit_sequence_constructor(&self, module: &Module<'ctx>, from_data: bool) -> Result<()> {
+    pub(super) fn emit_tensor_reshape(&self, module: &Module<'ctx>) -> Result<()> {
+        self.emit_sequence_constructor(module, SequenceInput::Reshape)
+    }
+
+    /// Decode and bound the shape before allocating or reading any source lanes.
+    fn emit_sequence_constructor(&self, module: &Module<'ctx>, input_kind: SequenceInput) -> Result<()> {
         use verum_vbc::dtype::DType;
         let ctx = self.context;
         let word = ctx.i64_type();
         let zero = word.const_zero();
         let one = word.const_int(1, false);
         let real = ctx.f64_type();
-        let (name, signature) = if from_data {
+        let reshape = input_kind == SequenceInput::Reshape;
+        let from_data = input_kind == SequenceInput::Real;
+        let (name, signature) = if reshape {
+            ("verum_tensor_reshape", word.fn_type(&[word.into(); 4], false))
+        } else if from_data {
             (
                 "verum_tensor_from_sequence",
                 word.fn_type(&[word.into(); 8], false),
@@ -197,11 +212,21 @@ impl<'ctx> TensorIR<'ctx> {
             "width",
         )?;
         let payload = function.get_nth_param(3).or_internal("tensor input")?;
-        let dtype = self.param_as_i64(
-            &b,
-            function.get_nth_param(4).or_internal("tensor dtype")?,
-            "dtype",
-        )?;
+        let dtype = if reshape {
+            // The geometry accessor validates the storage receipt before reading the header.
+            let read = module.get_function(geometry_function(TensorGeometryField::Dtype))
+                .or_internal("tensor dtype accessor")?;
+            b.build_call(read, &[payload.into(), zero.into()], "storage_dtype")
+                .or_llvm_err()?
+                .basic_value_or("tensor dtype")?
+                .into_int_value()
+        } else {
+            self.param_as_i64(
+                &b,
+                function.get_nth_param(4).or_internal("tensor dtype")?,
+                "dtype",
+            )?
+        };
         let shape = b
             .build_alloca(word.array_type(TENSOR_MAX_DIMS as u32), "dimensions")
             .or_llvm_err()?;
@@ -319,7 +344,16 @@ impl<'ctx> TensorIR<'ctx> {
         let fits = b
             .build_int_compare(IntPredicate::ULE, count, maximum, "allocation_fits")
             .or_llvm_err()?;
-        let valid = if from_data {
+        let valid = if reshape {
+            let source = self.handle_to_ptr(&b, payload.into_int_value(), "source")?;
+            let length = self.load_header_i64(&b, source, OFF_NUMEL, "source_count")?;
+            let same = b.build_int_compare(IntPredicate::EQ, count, length, "same_count").or_llvm_err()?;
+            let bytes = self.native_tensor_element_bytes(&b, dtype)?;
+            let ceiling = word.const_int(verum_common::layout::MAX_ALLOCATION_SIZE as u64, false);
+            let limit = b.build_int_unsigned_div(ceiling, bytes, "lane_limit").or_llvm_err()?;
+            let bounded = b.build_int_compare(IntPredicate::ULE, count, limit, "fits_payload").or_llvm_err()?;
+            b.build_and(same, bounded, "valid_reshape").or_llvm_err()?
+        } else if from_data {
             let data = payload.into_int_value();
             let length = function
                 .get_nth_param(5)
@@ -393,6 +427,13 @@ impl<'ctx> TensorIR<'ctx> {
         b.build_conditional_branch(valid, allocate, reject)
             .or_llvm_err()?;
         b.position_at_end(allocate);
+        if reshape {
+            self.materialize_region(module, &b, function, payload.into_int_value(), (rank, shape), None)?;
+            b.position_at_end(reject);
+            self.emit_failure(module, &b, "invalid tensor reshape or element count", "tensor_reshape_shape")?;
+            b.build_unreachable().or_llvm_err()?;
+            return Ok(());
+        }
         let shape_ptr = self.ptr_to_handle(&b, shape, "shape_address")?;
         if from_data {
             self.copy_real_sequence(module, &b, function, shape_ptr, count)?;

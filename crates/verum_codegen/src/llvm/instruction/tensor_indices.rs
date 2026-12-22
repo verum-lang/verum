@@ -129,6 +129,20 @@ fn shape_geometry<'ctx>(
     }
 }
 
+pub(super) fn reshape<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
+    let [dst, source, shape] = exact_operand_registers(operands)?;
+    let input = as_i64(ctx, ctx.get_register(source.0)?, "tensor_storage")?;
+    let (data, rank, width) = shape_geometry(ctx, shape)?;
+    let result = call_tensor_runtime_i64(
+        ctx,
+        "verum_tensor_reshape",
+        &[data, rank, width, input],
+        "reshaped_tensor",
+    )?;
+    ctx.set_register(dst.0, result.into());
+    Ok(())
+}
+
 /// A numeric sequence and its shape are two independent container views.
 /// A caller's output dtype cannot determine the input lane representation.
 pub(super) fn from_slice<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {

@@ -1,5 +1,7 @@
 use super::*;
 use super::storage::word_slot;
+use verum_llvm::builder::Builder;
+use verum_llvm::values::{IntValue, PointerValue};
 
 impl<'ctx> TensorIR<'ctx> {
     /// Materialize a rectangular slice in row-major order. Each native payload
@@ -21,16 +23,7 @@ impl<'ctx> TensorIR<'ctx> {
         let read = ctx.append_basic_block(function, "read_bounds");
         let save = ctx.append_basic_block(function, "save_axis");
         let allocate = ctx.append_basic_block(function, "allocate");
-        let storage = ctx.append_basic_block(function, "result_storage");
-        let elements = ctx.append_basic_block(function, "elements");
-        let coordinates = ctx.append_basic_block(function, "coordinates");
-        let dimension = ctx.append_basic_block(function, "dimension");
-        let step = ctx.append_basic_block(function, "advance_coordinate");
-        let address = ctx.append_basic_block(function, "check_source_index");
-        let copy = ctx.append_basic_block(function, "copy_word");
-        let done = ctx.append_basic_block(function, "done");
         let invalid = ctx.append_basic_block(function, "invalid_range");
-        let failed = ctx.append_basic_block(function, "allocation_failed");
 
         b.position_at_end(entry);
         let parameter =
@@ -53,13 +46,7 @@ impl<'ctx> TensorIR<'ctx> {
         let input = self.handle_to_ptr(&b, source, "input")?;
         let rank = self.load_header_i8(&b, input, OFF_NDIM, "rank_byte")?;
         let rank = b.build_int_z_extend(rank, word, "rank").or_llvm_err()?;
-        let dtype = self.load_header_i8(&b, input, OFF_DTYPE, "dtype_byte")?;
-        let dtype = b.build_int_z_extend(dtype, word, "dtype").or_llvm_err()?;
-        let input_count = self.load_header_i64(&b, input, OFF_NUMEL, "input_count")?;
-        let element_bytes = self.native_tensor_element_bytes(&b, dtype)?;
-        let words_per_element = b.build_int_unsigned_div(element_bytes, word.const_int(8, false), "words_per_element").or_llvm_err()?;
         let extents = self.header_field_ptr_in_bounds(&b, input, OFF_SHAPE, "extents")?;
-        let strides = self.header_field_ptr_in_bounds(&b, input, OFF_STRIDES, "strides")?;
         let bounded = b.build_int_compare(IntPredicate::ULE, rank, limit, "supported_rank").or_llvm_err()?;
         let pairs = b.build_int_add(rank, rank, "pair_words").or_llvm_err()?;
         let paired = b.build_int_compare(IntPredicate::EQ, len, pairs, "one_pair_per_axis").or_llvm_err()?;
@@ -113,10 +100,67 @@ impl<'ctx> TensorIR<'ctx> {
         b.build_unconditional_branch(axes).or_llvm_err()?;
 
         b.position_at_end(allocate);
+        self.materialize_region(module, &b, function, source, (rank, shape), Some(starts))?;
+        b.position_at_end(invalid);
+        self.emit_failure(module, &b, "tensor slice is outside its axes", "tensor_slice_bounds")?;
+        b.build_unreachable().or_llvm_err()?;
+        Ok(())
+    }
+
+    /// The caller has validated the source receipt and destination dimensions.
+    /// A slice uses its starts and output shape to enumerate a source rectangle.
+    /// A reshape enumerates the full source in logical order, independent of
+    /// its destination rank. Both produce independently owned row-major storage.
+    pub(super) fn materialize_region(
+        &self,
+        module: &Module<'ctx>,
+        b: &Builder<'ctx>,
+        function: FunctionValue<'ctx>,
+        source: IntValue<'ctx>,
+        destination: (IntValue<'ctx>, PointerValue<'ctx>),
+        starts: Option<PointerValue<'ctx>>,
+    ) -> Result<()> {
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let zero = word.const_zero();
+        let one = word.const_int(1, false);
+        let (output_rank, output_shape) = destination;
+        let allocate = ctx.append_basic_block(function, "allocate_output");
+        let coordinate = ctx.append_basic_block(function, "nonempty_dimension");
+        let storage = ctx.append_basic_block(function, "result_storage");
+        let elements = ctx.append_basic_block(function, "elements");
+        let coordinates = ctx.append_basic_block(function, "coordinates");
+        let dimension = ctx.append_basic_block(function, "dimension");
+        let step = ctx.append_basic_block(function, "advance_coordinate");
+        let address = ctx.append_basic_block(function, "check_source_index");
+        let copy = ctx.append_basic_block(function, "copy_word");
+        let done = ctx.append_basic_block(function, "done");
+        let invalid = ctx.append_basic_block(function, "invalid_region");
+        let failed = ctx.append_basic_block(function, "allocation_failed");
+        let input = self.handle_to_ptr(b, source, "input")?;
+        let rank = self.load_header_i8(b, input, OFF_NDIM, "rank_byte")?;
+        let rank = b.build_int_z_extend(rank, word, "rank").or_llvm_err()?;
+        let dtype = self.load_header_i8(b, input, OFF_DTYPE, "dtype_byte")?;
+        let dtype = b.build_int_z_extend(dtype, word, "dtype").or_llvm_err()?;
+        let input_count = self.load_header_i64(b, input, OFF_NUMEL, "input_count")?;
+        let element_bytes = self.native_tensor_element_bytes(b, dtype)?;
+        let words_per_element = b.build_int_unsigned_div(element_bytes, word.const_int(8, false), "words_per_element").or_llvm_err()?;
+        let strides = self.header_field_ptr_in_bounds(b, input, OFF_STRIDES, "strides")?;
+        let shape = if starts.is_some() {
+            output_shape
+        } else {
+            self.header_field_ptr_in_bounds(b, input, OFF_SHAPE, "source_shape")?
+        };
+        let bounded = b.build_int_compare(
+            IntPredicate::ULE, rank, word.const_int(TENSOR_MAX_DIMS, false), "bounded_source_rank",
+        ).or_llvm_err()?;
+        b.build_conditional_branch(bounded, allocate, invalid).or_llvm_err()?;
+
+        b.position_at_end(allocate);
         let allocator = module.get_function("verum_tensor_new").or_internal("tensor allocator")?;
-        let shape_address = self.ptr_to_handle(&b, shape, "shape_address")?;
+        let shape_address = self.ptr_to_handle(b, output_shape, "shape_address")?;
         let result = b
-            .build_call(allocator, &[rank.into(), shape_address.into(), dtype.into()], "result")
+            .build_call(allocator, &[output_rank.into(), shape_address.into(), dtype.into()], "result")
             .or_llvm_err()?
             .basic_value_or("slice result")?
             .into_int_value();
@@ -124,10 +168,10 @@ impl<'ctx> TensorIR<'ctx> {
         b.build_conditional_branch(allocated, storage, failed).or_llvm_err()?;
 
         b.position_at_end(storage);
-        let output = self.handle_to_ptr(&b, result, "output")?;
-        let output_count = self.load_header_i64(&b, output, OFF_NUMEL, "output_count")?;
-        let source_data = self.load_header_ptr(&b, input, OFF_DATA, "source_data")?;
-        let result_data = self.load_header_ptr(&b, output, OFF_DATA, "result_data")?;
+        let output = self.handle_to_ptr(b, result, "output")?;
+        let output_count = self.load_header_i64(b, output, OFF_NUMEL, "output_count")?;
+        let source_data = self.load_header_ptr(b, input, OFF_DATA, "source_data")?;
+        let result_data = self.load_header_ptr(b, output, OFF_DATA, "result_data")?;
         b.build_unconditional_branch(elements).or_llvm_err()?;
 
         b.position_at_end(elements);
@@ -153,15 +197,21 @@ impl<'ctx> TensorIR<'ctx> {
         b.position_at_end(dimension);
         let axis = b.build_int_sub(axes_left, one, "dimension").or_llvm_err()?;
         let extent = b
-            .build_load(word, word_slot(&b, word, shape, axis, "extent_cell")?, "output_extent")
+            .build_load(word, word_slot(b, word, shape, axis, "extent_cell")?, "output_extent")
             .or_llvm_err()?
             .into_int_value();
-        let start = b
-            .build_load(word, word_slot(&b, word, starts, axis, "start_cell")?, "start")
-            .or_llvm_err()?
-            .into_int_value();
+        let nonzero = b.build_int_compare(IntPredicate::NE, extent, zero, "nonempty_axis").or_llvm_err()?;
+        b.build_conditional_branch(nonzero, coordinate, invalid).or_llvm_err()?;
+        b.position_at_end(coordinate);
+        let start = if let Some(starts) = starts {
+            b.build_load(word, word_slot(b, word, starts, axis, "start_cell")?, "start")
+                .or_llvm_err()?
+                .into_int_value()
+        } else {
+            zero
+        };
         let stride = b
-            .build_load(word, word_slot(&b, word, strides, axis, "stride_cell")?, "stride")
+            .build_load(word, word_slot(b, word, strides, axis, "stride_cell")?, "stride")
             .or_llvm_err()?
             .into_int_value();
         // An empty result never enters this loop, so every extent is positive.
@@ -198,8 +248,8 @@ impl<'ctx> TensorIR<'ctx> {
         b.position_at_end(copy);
         let src_index = b.build_int_mul(source_index, words_per_element, "source_word").or_llvm_err()?;
         let dst_index = b.build_int_mul(index, words_per_element, "result_word").or_llvm_err()?;
-        let src = word_slot(&b, word, source_data, src_index, "source_lane")?;
-        let dest = word_slot(&b, word, result_data, dst_index, "result_lane")?;
+        let src = word_slot(b, word, source_data, src_index, "source_lane")?;
+        let dest = word_slot(b, word, result_data, dst_index, "result_lane")?;
         b.build_memcpy(dest, 8, src, 8, element_bytes).or_llvm_err()?;
         let next = b.build_int_add(index, one, "next_element").or_llvm_err()?;
         index_phi.add_incoming(&[(&next, copy)]);
@@ -208,10 +258,10 @@ impl<'ctx> TensorIR<'ctx> {
         b.position_at_end(done);
         b.build_return(Some(&result)).or_llvm_err()?;
         b.position_at_end(invalid);
-        self.emit_failure(module, &b, "tensor slice is outside its axes", "tensor_slice_bounds")?;
+        self.emit_failure(module, b, "invalid tensor region or stride", "tensor_region_bounds")?;
         b.build_unreachable().or_llvm_err()?;
         b.position_at_end(failed);
-        self.emit_failure(module, &b, "tensor slice allocation failed", "tensor_slice_allocation")?;
+        self.emit_failure(module, b, "tensor materialization allocation failed", "tensor_region_allocation")?;
         b.build_unreachable().or_llvm_err()?;
         Ok(())
     }

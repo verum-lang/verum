@@ -147,7 +147,6 @@ impl<'ctx> TensorIR<'ctx> {
 
         // Bridge / utility
         self.emit_tensor_fill_scalar(module)?;
-        self.emit_tensor_reshape_flat(module)?;
 
         // All remaining functions: extern declarations
         self.emit_extern_stubs(module)?;
@@ -1203,9 +1202,16 @@ impl<'ctx> TensorIR<'ctx> {
             .into_int_value();
 
         // strides[dim_idx] = stride_next * shape_next
-        let new_stride = builder
-            .build_int_mul(stride_next, shape_next, "new_stride")
-            .or_llvm_err()?;
+        // A zero-sized axis can make the full allocation empty while a suffix
+        // exceeds isize::MAX. Like row_major_layout, represent those unused
+        // strides by zero instead of leaking a wrapped product into the header.
+        let stride = selection::saturating_mul_add(
+            &builder, ctx.i128_type(), stride_next, shape_next, i64_type.const_zero(),
+        )?;
+        let fits = builder.build_int_compare(
+            IntPredicate::SGE, stride, i64_type.const_zero(), "stride_fits",
+        ).or_llvm_err()?;
+        let new_stride = builder.build_select(fits, stride, i64_type.const_zero(), "new_stride").or_llvm_err()?;
         let stride_cur_off = builder
             .build_int_add(
                 i64_type.const_int(OFF_STRIDES, false),
@@ -2853,76 +2859,6 @@ impl<'ctx> TensorIR<'ctx> {
         Ok(())
     }
 
-    /// verum_tensor_reshape(handle: i64, new_ndim: i64, new_shape_ptr: i64) -> i64
-    fn emit_tensor_reshape(&self, module: &Module<'ctx>) -> Result<()> {
-        let ctx = self.context;
-        let i64_type = ctx.i64_type();
-        let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
-
-        let func = match self.get_or_declare_new(module, "verum_tensor_reshape", fn_type) {
-            Some(f) => f,
-            None => return Ok(()),
-        };
-
-        let builder = ctx.create_builder();
-        let entry = ctx.append_basic_block(func, "entry");
-
-        builder.position_at_end(entry);
-        let handle = self.param_as_i64(
-            &builder,
-            func.get_nth_param(0).or_internal("missing param")?,
-            "p0_i64",
-        )?;
-        let new_ndim = self.param_as_i64(
-            &builder,
-            func.get_nth_param(1).or_internal("missing param")?,
-            "p1_i64",
-        )?;
-        let new_shape = self.param_as_i64(
-            &builder,
-            func.get_nth_param(2).or_internal("missing param")?,
-            "p2_i64",
-        )?;
-
-        // Get src data pointer
-        let src_ptr = self.handle_to_ptr(&builder, handle, "src")?;
-        let data_ptr = self.load_header_ptr(&builder, src_ptr, OFF_DATA, "data")?;
-        let data_i64 = self.ptr_to_handle(&builder, data_ptr, "data_i64")?;
-        let dtype = self.load_header_i8(&builder, src_ptr, OFF_DTYPE, "dtype")?;
-        let dtype_i64 = builder
-            .build_int_z_extend(dtype, i64_type, "dtype64")
-            .or_llvm_err()?;
-
-        let from_data_fn = self.get_or_declare(
-            module,
-            "verum_tensor_from_data",
-            i64_type.fn_type(
-                &[
-                    i64_type.into(),
-                    i64_type.into(),
-                    i64_type.into(),
-                    i64_type.into(),
-                ],
-                false,
-            ),
-        );
-        let result = builder
-            .build_call(
-                from_data_fn,
-                &[
-                    new_ndim.into(),
-                    new_shape.into(),
-                    data_i64.into(),
-                    dtype_i64.into(),
-                ],
-                "reshape",
-            )
-            .or_llvm_err()?
-            .basic_value_or("expected basic value")?;
-        builder.build_return(Some(&result)).or_llvm_err()?;
-        Ok(())
-    }
-
     /// verum_tensor_transpose(handle: i64) -> i64
     fn emit_tensor_transpose(&self, module: &Module<'ctx>) -> Result<()> {
         let ctx = self.context;
@@ -3490,55 +3426,6 @@ impl<'ctx> TensorIR<'ctx> {
 
         builder.position_at_end(bb_done);
         builder.build_return(None).or_llvm_err()?;
-        Ok(())
-    }
-
-    /// verum_tensor_reshape_flat(handle: i64, shape_handle: i64) -> i64
-    fn emit_tensor_reshape_flat(&self, module: &Module<'ctx>) -> Result<()> {
-        let ctx = self.context;
-        let i64_type = ctx.i64_type();
-        let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-
-        let func = match self.get_or_declare_new(module, "verum_tensor_reshape_flat", fn_type) {
-            Some(f) => f,
-            None => return Ok(()),
-        };
-
-        let builder = ctx.create_builder();
-        let entry = ctx.append_basic_block(func, "entry");
-
-        builder.position_at_end(entry);
-        let handle = self.param_as_i64(
-            &builder,
-            func.get_nth_param(0).or_internal("missing param")?,
-            "p0_i64",
-        )?;
-        let shape_handle = self.param_as_i64(
-            &builder,
-            func.get_nth_param(1).or_internal("missing param")?,
-            "p1_i64",
-        )?;
-
-        // shape_handle is a List<Int> (tensor of shape). Read its numel as new_ndim.
-        let shape_ptr = self.handle_to_ptr(&builder, shape_handle, "shape_tensor")?;
-        let new_ndim = self.load_header_i64(&builder, shape_ptr, OFF_NUMEL, "new_ndim")?;
-        let shape_data = self.load_header_ptr(&builder, shape_ptr, OFF_DATA, "shape_data")?;
-        let shape_data_i64 = self.ptr_to_handle(&builder, shape_data, "shape_data_i64")?;
-
-        let reshape_fn = self.get_or_declare(
-            module,
-            "verum_tensor_reshape",
-            i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false),
-        );
-        let result = builder
-            .build_call(
-                reshape_fn,
-                &[handle.into(), new_ndim.into(), shape_data_i64.into()],
-                "result",
-            )
-            .or_llvm_err()?
-            .basic_value_or("expected basic value")?;
-        builder.build_return(Some(&result)).or_llvm_err()?;
         Ok(())
     }
 
