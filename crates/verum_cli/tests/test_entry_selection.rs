@@ -92,6 +92,38 @@ fn main() {}
 }
 
 #[test]
+fn interpreter_tests_and_properties_receive_the_compiled_target() {
+    let dir = suite();
+    // Compare against the compiler's selection without assuming a CPU family.
+    let session = verum_compiler::session::Session::new(Default::default());
+    let target = session.target_settings().unwrap().capabilities().unwrap();
+    let neon = target.has_feature("neon");
+    let avx2 = target.has_feature("avx2");
+    let atomic32 = target.max_atomic_bits >= 32;
+    std::fs::write(
+        dir.path().join("tests/features.vr"),
+        format!(
+            r#"module features;
+@test fn selected_cpu() {{
+    assert(@intrinsic("target_has_feature", "neon") == {neon});
+    assert(!@intrinsic("target_has_feature", "verum-unknown-feature"));
+}}
+@property(runs = 2) fn selected_target(n: Int) {{
+    assert(@intrinsic("target_has_feature", "avx2") == {avx2});
+    assert(@intrinsic("target_has_atomic", UInt32) == {atomic32});
+    assert(!@intrinsic("target_has_atomic", Text));
+}}
+"#,
+        ),
+    )
+    .unwrap();
+    let rows = run(&dir, &[], true);
+    summary(&rows, 2, 0);
+    assert_eq!(rows[1]["name"], "features::selected_cpu");
+    assert_eq!(rows[2]["name"], "features::selected_target");
+}
+
+#[test]
 fn disabled_declarations_do_not_become_main_tests() {
     let dir = suite();
     summary(&run(&dir, &[], true), 0, 0);

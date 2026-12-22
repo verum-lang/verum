@@ -1627,7 +1627,7 @@ fn run_test_property(
     // `run_test_interpret`, memoised per file and active test selection so an N-property file — or a file mixing @test and @property —
     // compiles exactly once.  This unification fixes the prior
     // archive-const codegen miss (see `build_test_module`).
-    let (module, fid) = match compiled_test_entry(test, cfg) {
+    let (program, fid) = match compiled_test_entry(test, cfg) {
         Ok(m) => m,
         Err(error) => {
             return TestResult::CompileError {
@@ -1655,7 +1655,7 @@ fn run_test_property(
             // Already the user's chosen seed — nothing to journal.
             seed_journal: None,
         };
-        let outcome = run_property(&module, fid, prop, &cfg_run);
+        let outcome = run_property(&program, fid, prop, &cfg_run);
         return match outcome.failure {
             Some(f) => TestResult::Fail {
                 duration: start.elapsed(),
@@ -1724,7 +1724,7 @@ fn run_test_property(
             // Replay seeds are already durable in the DB — no journal.
             seed_journal: None,
         };
-        let outcome = run_property(&module, fid, prop, &cfg);
+        let outcome = run_property(&program, fid, prop, &cfg);
         if let Some(f) = outcome.failure {
             return TestResult::Fail {
                 duration: start.elapsed(),
@@ -1771,7 +1771,7 @@ fn run_test_property(
         pinned_seed: pinned.is_some(),
         seed_journal: Some(journal.clone()),
     };
-    let outcome = run_property(&module, fid, prop, &cfg);
+    let outcome = run_property(&program, fid, prop, &cfg);
     if let Some(f) = outcome.failure {
         let msg = format!(
             "property failed after {} iterations\n  seed: {}\n  original: ({})\n  shrunk: ({}) [{} shrink steps]\n  error: {}\n  replay: {}",
@@ -2111,7 +2111,23 @@ struct CaseEntries {
 type ModuleKey = (PathBuf, Option<Text>);
 type CaseSelection = verum_common::Set<CaseKey>;
 type CasePlan = Map<ModuleKey, CaseSelection>;
-type CachedModule = std::result::Result<(Arc<VbcModule>, FileId, Arc<CaseEntries>), String>;
+/// Keep the immutable execution target with the exact module it describes.
+/// Each test and each property replay still owns a fresh interpreter.
+#[derive(Clone, Debug)]
+pub struct TestProgram {
+    pub module: Arc<VbcModule>,
+    pub target: Arc<verum_vbc::target::TargetCapabilities>,
+}
+
+impl TestProgram {
+    pub(super) fn interpreter(&self) -> verum_vbc::interpreter::Interpreter {
+        let mut interp = verum_vbc::interpreter::Interpreter::new(Arc::clone(&self.module));
+        interp.state.config.target_capabilities = Some(Arc::clone(&self.target));
+        interp
+    }
+}
+
+type CachedModule = std::result::Result<(TestProgram, FileId, Arc<CaseEntries>), String>;
 type ModuleSlot = Arc<Mutex<Option<CachedModule>>>;
 type TestModuleCache = Arc<Mutex<Map<ModuleKey, ModuleSlot>>>;
 
@@ -2372,7 +2388,7 @@ fn build_test_module(
     keep: Option<&str>,
     base: &CompilerOptions,
     selected: Option<&CaseSelection>,
-) -> anyhow::Result<(Arc<VbcModule>, FileId, Arc<CaseEntries>)> {
+) -> anyhow::Result<(TestProgram, FileId, Arc<CaseEntries>)> {
     let root_path = test_crate_root_path(test_file);
     let options = CompilerOptions {
         input: root_path.as_deref().unwrap_or(test_file).to_path_buf(),
@@ -2394,7 +2410,10 @@ fn build_test_module(
         let failure = match result {
             Ok((module, id)) => {
                 entries.rejected = rejected;
-                return Ok((module, id, Arc::new(entries)));
+                // Match run --interp. Resolve once, on the successful compiler
+                // session, before any constructor or test body can run.
+                let target = Arc::new(session.target_settings()?.capabilities()?);
+                return Ok((TestProgram { module, target }, id, Arc::new(entries)));
             }
             Err(err) => anyhow::anyhow!("{err:#}\n{}", session.format_diagnostics()),
         };
@@ -2438,8 +2457,9 @@ fn build_test_module(
 fn compiled_test_entry(
     test: &Test,
     cfg: &TestRunCfg,
-) -> std::result::Result<(Arc<VbcModule>, verum_vbc::FunctionId), String> {
-    let (module, file_id, entries) = compiled_test_module(test, cfg)?;
+) -> std::result::Result<(TestProgram, verum_vbc::FunctionId), String> {
+    let (program, file_id, entries) = compiled_test_module(test, cfg)?;
+    let module = &program.module;
     let mut span = *test.declaration.as_ref().map_err(ToString::to_string)?;
     span.file_id = file_id;
     let name = test.fn_name.as_deref().unwrap_or("main");
@@ -2490,15 +2510,13 @@ fn compiled_test_entry(
     } else {
         entry.id
     };
-    Ok((module, id))
+    Ok((program, id))
 }
 
 fn run_test_interpret(test: &Test, cfg: &TestRunCfg) -> TestResult {
-    use verum_vbc::interpreter::Interpreter;
-
     let start = Instant::now();
 
-    let (module, fid) = match compiled_test_entry(test, cfg) {
+    let (program, fid) = match compiled_test_entry(test, cfg) {
         Ok(m) => m,
         Err(error) => {
             return TestResult::CompileError {
@@ -2509,7 +2527,7 @@ fn run_test_interpret(test: &Test, cfg: &TestRunCfg) -> TestResult {
         }
     };
 
-    let mut interp = Interpreter::new(module);
+    let mut interp = program.interpreter();
     // TEST-DEADLINE-INTERP-1: replace the unbounded run (caps fully
     // disabled — one runtime hang froze the whole suite; the ListIter
     // devirt loop demonstrated it live) with a WALL-CLOCK deadline via

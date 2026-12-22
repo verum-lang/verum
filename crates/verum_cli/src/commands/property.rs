@@ -22,10 +22,10 @@
 use crate::error::{CliError, Result};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use super::test::TestProgram;
 use std::time::{Duration, Instant};
 use verum_ast::{FunctionParamKind, GenericArg, ItemKind, PathSegment, TypeKind};
-use verum_vbc::{FunctionId, Value, VbcModule};
+use verum_vbc::{FunctionId, Value};
 
 // --------------------------------------------------------------------
 // RNG — tiny self-contained linear-congruential + splitmix mixer
@@ -936,8 +936,8 @@ pub struct PropertyFailure {
 /// interpreter's internal state (frames, register file) is poisoned
 /// and must be discarded, which is sound because `VbcModule` is
 /// immutable behind the `Arc`.
-fn fresh_interp(module: &Arc<VbcModule>) -> verum_vbc::interpreter::Interpreter {
-    let mut interp = verum_vbc::interpreter::Interpreter::new(Arc::clone(module));
+fn fresh_interp(program: &TestProgram) -> verum_vbc::interpreter::Interpreter {
+    let mut interp = program.interpreter();
     interp.state.config.max_instructions = 0;
     interp.state.config.timeout_ms = 0;
     interp
@@ -1028,7 +1028,7 @@ fn guarded_call(
 }
 
 pub fn run_property(
-    module: &Arc<VbcModule>,
+    program: &TestProgram,
     fid: FunctionId,
     prop: &PropertyFunc,
     cfg: &RunnerConfig,
@@ -1051,7 +1051,7 @@ pub fn run_property(
         );
     }
 
-    let mut interp = fresh_interp(module);
+    let mut interp = fresh_interp(program);
 
     let total_runs = if cfg.pinned_seed { 1 } else { cfg.runs };
 
@@ -1111,7 +1111,7 @@ pub fn run_property(
             }
             GuardedCall::Fail(message) => {
                 let original = inputs.iter().map(TreeValue::display).collect();
-                let (shrunk, steps) = shrink_failure(module, fid, inputs, cfg.max_shrinks);
+                let (shrunk, steps) = shrink_failure(program, fid, inputs, cfg.max_shrinks);
                 return PropertyOutcome {
                     iterations: i + 1,
                     duration: start.elapsed(),
@@ -1129,7 +1129,7 @@ pub fn run_property(
                 // builds (and rebuilds) its own. The panic is still a
                 // genuine counter-example — shrink it like any other.
                 let original = inputs.iter().map(TreeValue::display).collect();
-                let (shrunk, steps) = shrink_failure(module, fid, inputs, cfg.max_shrinks);
+                let (shrunk, steps) = shrink_failure(program, fid, inputs, cfg.max_shrinks);
                 return PropertyOutcome {
                     iterations: i + 1,
                     duration: start.elapsed(),
@@ -1163,12 +1163,12 @@ pub fn run_property(
 /// crash instead of aborting the runner. Encode errors skip the
 /// candidate (they are infrastructure failures, not counter-examples).
 fn shrink_failure(
-    module: &Arc<VbcModule>,
+    program: &TestProgram,
     fid: FunctionId,
     mut inputs: Vec<TreeValue>,
     budget: u32,
 ) -> (Vec<String>, u32) {
-    let mut interp = fresh_interp(module);
+    let mut interp = fresh_interp(program);
     let mut steps = 0u32;
     'outer: loop {
         if steps >= budget {
@@ -1192,7 +1192,7 @@ fn shrink_failure(
                         continue 'outer;
                     }
                     GuardedCall::Panicked(_) => {
-                        interp = fresh_interp(module);
+                        interp = fresh_interp(program);
                         inputs = trial;
                         continue 'outer;
                     }
