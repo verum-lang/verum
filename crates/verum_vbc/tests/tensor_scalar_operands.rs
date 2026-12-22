@@ -32,6 +32,9 @@ const SOURCE: &str = r#"
     fn unsigned_wide(x: UInt128) -> Float {
         @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_FROM_SLICE, x, 1, 1), 0)
     }
+    fn bad_read_owner() -> Float { @vbc(TENSOR_GET_SCALAR, 7, 0) }
+    fn bad_write_owner() { @vbc(TENSOR_SET_SCALAR, 7, 0, 1.0); }
+    fn bad_index() -> Float { @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_FILL, 1, 0.0, 1), true) }
     fn bad_fill() { @vbc(TENSOR_FILL, 1, true, 1); }
     fn bad_set() { @vbc(TENSOR_SET_SCALAR, @vbc(TENSOR_FILL, 1, 0.0, 1), 0, true); }
     fn bad_data() {
@@ -98,6 +101,9 @@ fn float_casts_and_tensor_operands_preserve_ieee_values() {
             assert_eq!(result.try_as_f64(), Some(expected), "{name}");
         }
         for (name, reason) in [
+            ("bad_read_owner", "expected live kernel-issued tensor storage"),
+            ("bad_write_owner", "expected live kernel-issued tensor storage"),
+            ("bad_index", "tensor scalar index requires a machine-sized integer"),
             ("bad_fill", "tensor fill requires a scalar value"),
             ("bad_set", "tensor element write requires a scalar value"),
             ("bad_data", "tensor data requires numeric elements"),

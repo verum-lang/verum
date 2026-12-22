@@ -40,6 +40,31 @@ fn checked_kernel_handle_ptr<T>(
     }
 }
 
+/// Resolve the register through the same live heap authority as tensor slices.
+/// The borrow prevents heap mutation until the read or source copy completes.
+fn scalar_access(
+    state: &InterpreterState,
+    storage: crate::instruction::Reg,
+    index: crate::instruction::Reg,
+) -> InterpreterResult<(&super::super::super::tensor::TensorHandle, usize)> {
+    let source = super::cbgr_helpers::read_live_reference(state, state.get_reg(storage))?;
+    let owner = state.heap.tensor_owner(source)?;
+    // SAFETY: tensor_owner checked exact membership and the initialized payload.
+    // The reference is scoped to the immutable state borrow.
+    let tensor = unsafe { &*owner.data_ptr().cast::<super::super::super::tensor::TensorHandle>() };
+    let index = state.get_reg(index).try_as_u64_bits()
+        .and_then(|bits| usize::try_from(bits).ok())
+        .ok_or_else(|| InterpreterError::InvalidOperand {
+            message: "tensor scalar index requires a machine-sized integer".into(),
+        })?;
+    if index >= tensor.numel {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!("tensor scalar index out of bounds: {index} for {} elements", tensor.numel),
+        });
+    }
+    Ok((tensor, index))
+}
+
 /// Handler for TensorExtended opcode (0xFC).
 ///
 /// This dispatches to tensor operations based on the sub-opcode byte.
@@ -514,52 +539,36 @@ fn tensor_extended_body(
 
         Some(TensorSubOpcode::GetElementFromArgs) => {
             let [dst, src_reg, index_reg] = read_operand(state, crate::encoding::decode_tensor_scalar_operands)?;
-            let index = state.get_reg(index_reg).as_i64() as usize;
-            let src_val = state.get_reg(src_reg);
-            let src_ptr = tensor_handle_ptr(src_val);
-
-            if !src_ptr.is_null() {
-                let src = unsafe { &*src_ptr };
-                if let Some(val) = src.get_element_f64(index) {
-                    state.set_reg(dst, Value::from_f64(val));
-                } else {
-                    state.set_reg(dst, Value::from_f64(0.0));
-                }
-            } else {
-                state.set_reg(dst, Value::from_f64(0.0));
-            }
+            let (source, index) = scalar_access(state, src_reg, index_reg)?;
+            let value = source.get_element_f64(index).ok_or_else(|| InterpreterError::InvalidOperand {
+                message: "tensor element read requires a valid storage offset".into(),
+            })?;
+            state.set_reg(dst, Value::from_f64(value));
             Ok(DispatchResult::Continue)
         }
 
         Some(TensorSubOpcode::SetElementFromArgs) => {
-            // tensor_set_element(tensor, index, value) — set element at flat index, returns new tensor
             let dst = read_reg(state)?;
             let src_reg = read_reg(state)?;
             let index_reg = read_reg(state)?;
             let value_reg = read_reg(state)?;
-
-            let index = state.get_reg(index_reg).as_i64() as usize;
-            let value_raw = state.get_reg(value_reg);
-            let value = super::bytecode_io::tensor_numeric_value(value_raw)
+            let (source, index) = scalar_access(state, src_reg, index_reg)?;
+            let value = super::bytecode_io::tensor_numeric_value(state.get_reg(value_reg))
                 .ok_or_else(|| InterpreterError::InvalidOperand {
                     message: "tensor element write requires a scalar value".into(),
                 })?;
-            let src_val = state.get_reg(src_reg);
-            let src_ptr = tensor_handle_ptr(src_val);
-
-            if !src_ptr.is_null() {
-                let src = unsafe { &*src_ptr };
-                if let Some(mut result) = super::super::super::tensor::tensor_clone(src) {
-                    // Dtype-converting write (T0176/T0193).
-                    result.set_element_f64(index, value);
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
+            // Check the source before cloning. Only publish a completed write.
+            let mut result = super::super::super::tensor::tensor_clone(source)
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "tensor element write could not copy its source storage".into(),
+                })?;
+            if !result.set_element_f64(index, value) {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "tensor element write requires a valid storage offset".into(),
+                });
             }
+            let carrier = alloc_tensor_value(state, result)?;
+            state.set_reg(dst, carrier);
             Ok(DispatchResult::Continue)
         }
 

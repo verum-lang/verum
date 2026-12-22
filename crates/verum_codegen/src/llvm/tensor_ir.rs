@@ -1661,9 +1661,8 @@ impl<'ctx> TensorIR<'ctx> {
             .or_llvm_err()?;
 
         builder.position_at_end(bb_fail);
-        builder
-            .build_return(Some(&f64_type.const_float(0.0)))
-            .or_llvm_err()?;
+        self.emit_failure(module, &builder, "tensor scalar index out of bounds or missing storage", "tensor_read_failed")?;
+        builder.build_unreachable().or_llvm_err()?;
 
         builder.position_at_end(bb_ok);
         let ptr = self.handle_to_ptr(&builder, handle, "hdr")?;
@@ -1704,7 +1703,7 @@ impl<'ctx> TensorIR<'ctx> {
         let builder = ctx.create_builder();
         let entry = ctx.append_basic_block(func, "entry");
         let bb_ok = ctx.append_basic_block(func, "ok");
-        let bb_ret = ctx.append_basic_block(func, "ret");
+        let bb_fail = ctx.append_basic_block(func, "fail");
 
         builder.position_at_end(entry);
         let handle = self.param_as_i64(
@@ -1725,7 +1724,7 @@ impl<'ctx> TensorIR<'ctx> {
             .build_int_compare(IntPredicate::EQ, handle, i64_type.const_zero(), "is_null")
             .or_llvm_err()?;
         builder
-            .build_conditional_branch(is_null, bb_ret, bb_ok)
+            .build_conditional_branch(is_null, bb_fail, bb_ok)
             .or_llvm_err()?;
 
         builder.position_at_end(bb_ok);
@@ -1733,7 +1732,7 @@ impl<'ctx> TensorIR<'ctx> {
         let numel = self.load_header_i64(&builder, ptr, OFF_NUMEL, "numel")?;
         let valid = builder.build_int_compare(IntPredicate::ULT, idx, numel, "in_bounds").or_llvm_err()?;
         let write = ctx.append_basic_block(func, "write_element");
-        builder.build_conditional_branch(valid, write, bb_ret).or_llvm_err()?;
+        builder.build_conditional_branch(valid, write, bb_fail).or_llvm_err()?;
         builder.position_at_end(write);
         let dtype = self.load_header_i8(&builder, ptr, OFF_DTYPE, "dtype")?;
         let dtype = builder.build_int_z_extend(dtype, i64_type, "dtype_tag").or_llvm_err()?;
@@ -1745,10 +1744,11 @@ impl<'ctx> TensorIR<'ctx> {
                 .or_llvm_err()?
         };
         builder.build_store(elem_ptr, value).or_llvm_err()?;
-        builder.build_unconditional_branch(bb_ret).or_llvm_err()?;
-
-        builder.position_at_end(bb_ret);
         builder.build_return(None).or_llvm_err()?;
+
+        builder.position_at_end(bb_fail);
+        self.emit_failure(module, &builder, "tensor scalar index out of bounds or missing storage", "tensor_write_failed")?;
+        builder.build_unreachable().or_llvm_err()?;
         Ok(())
     }
 

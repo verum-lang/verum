@@ -38845,6 +38845,15 @@ impl VbcCodegen {
                 }
                 continue;
             };
+            if index == 0 && matches!(
+                info.intrinsic.strategy,
+                CodegenStrategy::TensorExtendedOpcode(
+                    crate::instruction::TensorSubOpcode::GetElementFromArgs
+                    | crate::instruction::TensorSubOpcode::SetElementFromArgs
+                )
+            ) {
+                self.check_tensor_scalar_storage(info, arg, value, start)?;
+            }
             let received = if stored == Some(index) {
                 let declared = self.copy_source_type(arg, value, start, self.ctx.instructions.len());
                 self.receive_owned_place(arg, value, declared.as_ref(), ResultDemand::Used)?

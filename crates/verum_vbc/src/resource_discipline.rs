@@ -99,6 +99,26 @@ impl DisciplineError {
     }
 }
 
+/// The code generator and the loaded module must agree on which nominal
+/// declaration denotes a kernel-issued owner. A same-named record in a
+/// different module does not acquire the opaque storage representation.
+pub(crate) fn declares_tensor_storage_with(
+    declarations: &impl DeclarationLookup,
+    local_module: &str,
+    id: TypeId,
+) -> bool {
+    let Some(declaration) = declarations.descriptor(id) else { return false };
+    let owner = match declaration.origin_module {
+        Some(origin) => declarations.spelling(origin),
+        None => Some(local_module),
+    };
+    owner == Some("core.math.tensor")
+        && matches!(declarations.spelling(declaration.name), Some("TensorStorage" | "core.math.tensor.TensorStorage"))
+        && declaration.kind == TypeKind::Record
+        && declaration.type_params.is_empty() && declaration.fields.is_empty()
+        && declaration.drop_fn.is_none() && declaration.clone_fn.is_none()
+}
+
 impl VbcModule {
     /// User-defined lifecycle methods may inspect any part of their receiver's
     /// semantic type, including type arguments reached through a reference.
@@ -151,14 +171,7 @@ impl VbcModule {
     /// private opaque declaration. Foreign names and ordinary records retain
     /// their own layout and lifecycle, including when an archive reuses an ID.
     pub(crate) fn declares_tensor_storage(&self, id: TypeId) -> bool {
-        let Some(declaration) = self.get_type(id) else { return false };
-        let owner = declaration.origin_module.and_then(|name| self.get_string(name))
-            .unwrap_or(self.name.as_str());
-        owner == "core.math.tensor"
-            && matches!(self.get_string(declaration.name), Some("TensorStorage" | "core.math.tensor.TensorStorage"))
-            && declaration.kind == TypeKind::Record
-            && declaration.type_params.is_empty() && declaration.fields.is_empty()
-            && declaration.drop_fn.is_none() && declaration.clone_fn.is_none()
+        declares_tensor_storage_with(self, self.name.as_str(), id)
     }
 
     /// The canonical runtime carrier of an exact source-owned record.

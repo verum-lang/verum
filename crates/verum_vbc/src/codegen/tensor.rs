@@ -15,6 +15,38 @@ impl VbcCodegen {
         ty == Some(&CARRIER)
     }
 
+    /// Reject a declared wrapper before either backend interprets its address
+    /// as kernel storage. Raw intrinsic results can lack a source declaration,
+    /// and the low-level tensor ABI carries handles through Int. Neither case
+    /// proves ownership, which must still be checked by the consuming tier.
+    pub(super) fn check_tensor_scalar_storage(
+        &self,
+        info: &IntrinsicInfo,
+        arg: &Expr,
+        value: Reg,
+        start: usize,
+    ) -> CodegenResult<()> {
+        let Some(declared) = self.copy_source_type(arg, value, start, self.ctx.instructions.len()) else {
+            return Ok(());
+        };
+        let carrier = self.expand_declared_alias(declared.clone());
+        if Self::tensor_carrier(carrier.as_ref())
+            || matches!(carrier, Some(TypeRef::Concrete(TypeId::INT)))
+            || matches!(carrier, Some(TypeRef::Concrete(id))
+                if crate::resource_discipline::declares_tensor_storage_with(self, &self.config.module_name, id))
+        {
+            return Ok(());
+        }
+        let found = self.type_ref_to_field_name(&declared).unwrap_or_else(|| format!("{declared:?}"));
+        Err(CodegenError::with_span(
+            CodegenErrorKind::InvalidSourceSignature(format!(
+                "{} requires tensor storage as its first operand, found {found}. Use get or set on a DynTensor",
+                info.intrinsic.name,
+            ).into()),
+            arg.span,
+        ))
+    }
+
     fn tensor_operation(
         &mut self,
         name: &'static str,

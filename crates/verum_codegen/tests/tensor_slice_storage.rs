@@ -107,6 +107,36 @@ fn nested_slices_preserve_rows_dtype_and_storage_after_the_source_drops() {
 }
 
 #[test]
+fn scalar_operations_reject_out_of_bounds_access_on_both_tiers() {
+    for (count, index, write) in [(2, 2, false), (2, -1, true), (0, 0, false), (0, 0, true)] {
+        let access = if write {
+            format!("let changed: TensorStorage = @vbc(TENSOR_SET_SCALAR, source, {index}, 9.5); @vbc(TENSOR_STORAGE_RANK, changed)")
+        } else {
+            format!("let value: Float = @vbc(TENSOR_GET_SCALAR, source, {index}); value as Int")
+        };
+        let module = image(&format!(
+            "fn main() -> Int {{ let source: TensorStorage = @vbc(TENSOR_FILL, {count}, 5.0, 1); {access} }}"
+        ));
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let expected = "tensor scalar index out of bounds";
+        for candidate in [module, wire.clone()] {
+            let entry = candidate.find_function_by_name("core.math.tensor.main").unwrap();
+            let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(candidate.into()).unwrap();
+            vm.run_global_ctors().unwrap();
+            let error = vm.execute_function(entry).unwrap_err();
+            assert!(error.to_string().contains(expected), "{access}: {error}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let program = source_image::execute_module(wire, |_| {});
+            let stderr = verum_common::Text::from_utf8_lossy(&program.stderr);
+            assert!(!program.status.success() && stderr.contains(expected), "{access}: {stderr}");
+        }
+    }
+}
+
+#[test]
 fn slice_refuses_invalid_axis_bounds() {
     let outside = "tensor slice is outside its axes";
     let cases = [
