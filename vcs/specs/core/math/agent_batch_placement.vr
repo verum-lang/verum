@@ -1,0 +1,50 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: batched token indices require the CPU device
+// @tags: math, tensor, inference, device
+
+module agent_batch_placement;
+mount core.math.agent.ContinuousBatcher;
+mount core.math.gpu.{ComputeDevice, DeviceId, DeviceInfo};
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+
+static mut generation_requested: Bool = false;
+type SelectedGpu is ();
+implement ComputeDevice for SelectedGpu {
+    fn device_type() -> DeviceId { DeviceId.gpu(17_u16) }
+    fn device() -> DeviceId {
+        assert(unsafe { generation_requested }, "idle batch queried the device");
+        DeviceId.gpu(17_u16)
+    }
+    fn device_info() -> &DeviceInfo { panic("unexpected device info query") }
+    fn is_gpu() -> Bool { true }
+}
+
+type RejectForward is ();
+implement Module<DynTensor<USize>, DynTensor<Float>> for RejectForward {
+    fn forward(&self, input: DynTensor<USize>) -> DynTensor<Float> {
+        panic("model received a CPU batch on the selected GPU")
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+fn probe_batch_placement() -> Int {
+    provide ComputeDevice = SelectedGpu;
+    let model: RejectForward = RejectForward;
+    let mut batch = ContinuousBatcher<RejectForward>.new(model, 1);
+    let idle: List<(U64, List<U32>)> = batch.step();
+    assert(idle.is_empty());
+    let empty = batch.add_request([], 0);
+    let completed = batch.step();
+    assert(completed.len() == 1 && completed[0].0 == empty && completed[0].1.is_empty());
+
+    unsafe { generation_requested = true; }
+    batch.add_request([1_u32], 1);
+    let unexpected: List<(U64, List<U32>)> = batch.step();
+    unexpected.len()
+}
+
+fn main() -> Int { probe_batch_placement() }

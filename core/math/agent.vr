@@ -513,7 +513,7 @@ implement<M: Module<DynTensor<USize>, DynTensor<Float>>> ContinuousBatcher<M> {
 
     // A causal model can read right-padded rows in one call. Only each
     // row's last real position predicts that request's next token.
-    fn predict_next_tokens(&self) -> List<U32> {
+    fn predict_next_tokens(&self) -> List<U32> using [ComputeDevice] {
         let mut lengths: List<USize> = List.new();
         let mut width: USize = 0;
         for request in self.active_requests.iter() {
@@ -525,6 +525,9 @@ implement<M: Module<DynTensor<USize>, DynTensor<Float>>> ContinuousBatcher<M> {
         }
         let mut next_tokens: List<U32> = List.new();
         if lengths.is_empty() { return next_tokens; }
+        // from_indices builds CPU storage. Check placement before packing the
+        // prefixes, and only when this step needs to run the model.
+        assert(Device.current() is Device.CPU, "batched token indices require the CPU device");
         let mut ids: List<USize> = List.new();
         for request in self.active_requests.iter() {
             if request.max_new_tokens > 0 {
