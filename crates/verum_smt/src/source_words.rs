@@ -188,7 +188,7 @@ impl Visitor for WordUse {
                 op: BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
                 ..
             }
-            | ExprKind::Unary { op: UnOp::Neg, .. } => self.found = true,
+            | ExprKind::Unary { op: UnOp::Neg | UnOp::BitNot, .. } => self.found = true,
             ExprKind::Forall { bindings, .. } | ExprKind::Exists { bindings, .. }
                 if bindings.iter().any(|b| {
                     b.ty.as_ref()
@@ -313,17 +313,27 @@ impl Encoding<'_> {
     fn binary(&mut self, op: BinOp, lhs: Value, rhs: Value) -> Option<Value> {
         let result = match (lhs, rhs) {
             (Value::Word(a), Value::Word(b)) => {
-                if let Some(word) = word_arithmetic(op, &a, &b) {
-                    return Some(Value::Word(word));
-                }
+                // Only source Int reaches this branch. VBC masks the shift
+                // count even when it is negative. Z3 shifts do not wrap it.
                 match op {
+                    BinOp::BitAnd => return Some(Value::Word(a.bvand(&b))),
+                    BinOp::BitOr => return Some(Value::Word(a.bvor(&b))),
+                    BinOp::BitXor => return Some(Value::Word(a.bvxor(&b))),
+                    BinOp::Shl | BinOp::Shr => {
+                        let count = b.bvand(&BV::from_u64(u64::from(i64::BITS - 1), i64::BITS));
+                        return Some(Value::Word(if op == BinOp::Shl {
+                            a.bvshl(&count)
+                        } else {
+                            a.bvashr(&count)
+                        }));
+                    }
                     BinOp::Eq => a.eq(&b),
                     BinOp::Ne => a.eq(&b).not(),
                     BinOp::Lt => a.bvslt(&b),
                     BinOp::Le => a.bvsle(&b),
                     BinOp::Gt => a.bvsgt(&b),
                     BinOp::Ge => a.bvsge(&b),
-                    _ => return None,
+                    _ => return word_arithmetic(op, &a, &b).map(Value::Word),
                 }
             }
             (Value::Truth(a), Value::Truth(b)) => match op {
@@ -442,6 +452,7 @@ impl Encoding<'_> {
             }
             ExprKind::Unary { op, expr } => match (op, self.value(expr, scope, next)?) {
                 (UnOp::Neg, Value::Word(x)) => Some(Value::Word(x.bvneg())),
+                (UnOp::BitNot, Value::Word(x)) => Some(Value::Word(x.bvnot())),
                 (UnOp::Not, Value::Truth(x)) => Some(Value::Truth(x.not())),
                 _ => None,
             },

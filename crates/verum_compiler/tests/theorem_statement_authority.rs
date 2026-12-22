@@ -414,6 +414,83 @@ fn signed_division_and_remainder_use_executable_truncation() {
 }
 
 #[test]
+fn signed_word_refutation_matches_vbc_bitwise_and_shift_counts() {
+    // A non-refutation is not a tactic discharge. Check the independent
+    // executable-word guard directly, including the model of every mutation.
+    for (inputs, goal) in [
+        ("x == -8 && k == 1", "(x >> k) == -4"),
+        ("x == -8 && k == 64", "(x >> k) == -8"),
+        ("x == -8 && k == 65", "(x >> k) == -4"),
+        ("x == -8 && k == -1", "(x >> k) == -1"),
+        ("x == 1 && k == 64", "(x << k) == 1"),
+        ("x == 1 && k == -1", "(x << k) < 0"),
+        (
+            "x == -8 && k == 3",
+            "(x | k) == -5 && (x & k) == 0 && (x ^ k) == -5",
+        ),
+        ("x == -8 && k == 7", "(~x) == k"),
+    ] {
+        for negate in [false, true] {
+            let op = if negate { "!" } else { "" };
+            let source =
+                format!("theorem t(x:Int,k:Int) requires {inputs} : {op}({goal}) proof by smt;");
+            let module = FastParser::new()
+                .parse_module_str(&source, FileId::new(0))
+                .unwrap();
+            let ItemKind::Theorem(theorem) = &module.items[0].kind else {
+                panic!("missing theorem")
+            };
+            let verdict = verum_smt::source_words::refute(
+                &Context::new(),
+                theorem,
+                &theorem.proposition,
+                Some(&module),
+            );
+            if negate {
+                let witness = verdict.expect("negation must be refuted");
+                assert!(witness.contains("counterexample"), "{source}: {witness}");
+                for binding in inputs.split(" && ") {
+                    assert!(
+                        witness.contains(&binding.replace("==", "=")),
+                        "{source}: {witness}"
+                    );
+                }
+            } else {
+                assert_eq!(verdict, None, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn signed_word_refutation_keeps_untranslated_bit_operands_inconclusive() {
+    for source in [
+        "theorem t(x:UInt64): (x >> 1) == 0 proof by smt;",
+        "theorem t(x:UInt32): (~x) == 0 proof by smt;",
+        "theorem t(x:Int): (x ^ absent_call(x)) == 0 proof by smt;",
+    ] {
+        let module = FastParser::new()
+            .parse_module_str(source, FileId::new(0))
+            .unwrap();
+        let ItemKind::Theorem(theorem) = &module.items[0].kind else {
+            panic!("missing theorem")
+        };
+        let verdict = verum_smt::source_words::refute(
+            &Context::new(),
+            theorem,
+            &theorem.proposition,
+            Some(&module),
+        );
+        assert!(
+            verdict
+                .as_deref()
+                .is_some_and(|v| v.contains("inconclusive")),
+            "{source}: {verdict:?}"
+        );
+    }
+}
+
+#[test]
 fn only_unconditionally_asserted_word_equalities_specialize_helper_calls() {
     for (premise, failure) in [
         ("p.x == 3 && 2 == p.y", None),
