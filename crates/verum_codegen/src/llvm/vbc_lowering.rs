@@ -3155,6 +3155,13 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             &vbc_func.descriptor.params,
         )?;
         let runtime_copies = if let Some(declaration) = field_body {
+            instruction_flow::parameter_fields::tensor_storage_reads(
+                vbc_module,
+                declaration,
+                &vbc_func.instructions,
+                &flow,
+                &mut ctx.array_storage.borrowed_tensor_reads,
+            );
             instruction_flow::runtime_arrays::copies(
                 declaration, &vbc_func.instructions, &flow, &mut packed_projections,
             )?

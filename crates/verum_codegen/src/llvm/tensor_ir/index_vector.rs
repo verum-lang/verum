@@ -30,9 +30,14 @@ impl<'ctx> TensorIR<'ctx> {
             function.get_nth_param(1).or_internal("missing index")?,
             "index",
         )?;
+        let receipt = module
+            .get_function("verum_tensor_storage_live")
+            .or_internal("tensor storage receipt")?;
         let present = builder
-            .build_int_compare(IntPredicate::NE, handle, word.const_zero(), "present")
-            .or_llvm_err()?;
+            .build_call(receipt, &[handle.into()], "live_tensor")
+            .or_llvm_err()?
+            .basic_value_or("tensor storage receipt")?
+            .into_int_value();
         builder
             .build_conditional_branch(present, header, reject)
             .or_llvm_err()?;

@@ -170,6 +170,137 @@ pub(super) fn field_requirement(
     })
 }
 
+/// A borrowed tensor handle is not an IndexTensor fact. Its rank and dtype
+/// are checked at run time. Prove only that the operand came from the same
+/// declared ownership path that would retain a native tensor on a typed copy.
+pub(in crate::llvm) fn tensor_storage_reads(
+    module: &VbcModule,
+    f: &FunctionDescriptor,
+    body: &[I],
+    flow: &InstructionFlow,
+    reads: &mut Map<usize, Reg>,
+) {
+    use verum_vbc::instruction::TensorSubOpcode;
+    // Observe the same analysis bound as other parameter field proofs.
+    // A jump back to entry would invalidate the incoming parameter identity.
+    if f.params.is_empty() || body.len() > LIMIT || flow.entry_is_target {
+        return;
+    }
+    for (pc, op) in body.iter().enumerate() {
+        let I::TensorExtended { sub_op, operands } = op else {
+            continue;
+        };
+        if *sub_op != TensorSubOpcode::IndexValue.to_byte() || !flow.reachable[pc] {
+            continue;
+        }
+        let Ok([dst, source, _]) = crate::llvm::instruction::exact_operand_registers(operands)
+        else {
+            continue;
+        };
+        let block = flow.starts.partition_point(|&start| start <= pc);
+        let Some(&start) = block.checked_sub(1).and_then(|i| flow.starts.get(i)) else {
+            continue;
+        };
+        if borrowed_tensor_field(module, f, body, start, pc, dst, source).is_some() {
+            reads.insert(pc, source);
+        }
+    }
+}
+
+fn borrowed_tensor_field(
+    module: &VbcModule,
+    f: &FunctionDescriptor,
+    body: &[I],
+    start: usize,
+    pc: usize,
+    dst: Reg,
+    mut source: Reg,
+) -> Maybe<()> {
+    use verum_vbc::{
+        copy_plan::{self, CopyNode},
+        types::{CbgrTier, Mutability},
+    };
+
+    // Trace actual reads back to a shared parameter, without crossing
+    // a branch target, call or intervening write to a temporary.
+    let mut fields = List::new();
+    for op in body.get(start..pc)?.iter().rev() {
+        if usize::from(source.0) < f.params.len() {
+            break;
+        }
+        match op {
+            I::Mov { dst, src } if *dst == source => source = *src,
+            I::GetF {
+                dst,
+                obj,
+                field_idx,
+            } if *dst == source => {
+                fields.push(*field_idx);
+                source = *obj;
+            }
+            _ => return None,
+        }
+    }
+    let index = usize::from(source.0);
+    let physical = &f.params.get(index)?.type_ref;
+    let declared = f.semantic_parameter_types()?.get(index)?.as_ref()?;
+    let TypeRef::Reference {
+        inner,
+        mutability: Mutability::Immutable,
+        tier: CbgrTier::Tier0 | CbgrTier::Tier1,
+    } = declared
+    else {
+        return None;
+    };
+    // Source parameters can carry the referent directly. Archive signatures
+    // can retain the reference wrapper. Both must name the exact same record.
+    if fields.is_empty() || source == dst || (physical != declared && physical != inner.as_ref()) {
+        return None;
+    }
+
+    // No register reuse (including a backedge), address-taking or writes
+    // through aliases. Unknown operations cannot establish this proof.
+    for (site, op) in body.iter().enumerate() {
+        if site == pc {
+            continue;
+        }
+        match op {
+            I::DropTyped { src, .. } | I::DropRef { src } if *src == source => return None,
+            I::SetF { .. }
+            | I::SetFieldNamed { .. }
+            | I::SetE { .. }
+            | I::SetVariantData { .. }
+            | I::AtomicStore { .. }
+            | I::AtomicCas { .. }
+            | I::MemExtended { .. } => return None,
+            I::Call { .. } | I::CallG { .. } => {}
+            _ if crate::llvm::array_storage::operands::Operands::decode(op)?.takes_places => {
+                return None;
+            }
+            _ => {}
+        }
+        if super::overwrites_register(op, source) {
+            return None;
+        }
+    }
+    let plan = copy_plan::build(module, inner).ok()?;
+    let mut node = plan.nodes.first()?;
+    for field in fields.into_iter().rev() {
+        let CopyNode::Record { owner, fields } = node else {
+            return None;
+        };
+        let declared = module.get_type(*owner)?.fields.get(field as usize)?;
+        if declared.declaration_type.as_ref()? != &declared.type_ref
+            || u64::from(declared.offset)
+                != u64::from(field) * verum_common::layout::VALUE_SLOT_SIZE
+        {
+            return None;
+        }
+        node = plan.nodes.get(fields.get(field as usize)?.0)?;
+    }
+    matches!(node, CopyNode::TensorStorage).then_some(())
+}
+
 pub(in crate::llvm) fn requirements(
     module: &VbcModule,
     f: &FunctionDescriptor,

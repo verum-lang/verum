@@ -1,7 +1,6 @@
 #[allow(dead_code)]
 #[path = "../../verum_vbc/tests/fixtures/joined_task.rs"]
 mod joined_task;
-#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "support/source_image.rs"]
 mod source_image;
@@ -15,6 +14,91 @@ fn image(body: &str) -> verum_vbc::VbcModule {
 fn wire(module: &verum_vbc::VbcModule) -> verum_vbc::VbcModule {
     verum_vbc::deserialize::deserialize_module_validated(&verum_vbc::serialize::serialize_module(module).unwrap())
         .unwrap()
+}
+
+fn projected_index(source: &str) -> verum_vbc::VbcModule {
+    image(&format!(
+        r#"
+        type Buffer is {{ sentinel: USize, storage: TensorStorage }};
+        type Batch is {{ data: Buffer }};
+        fn read(batch: &Batch, index: USize) -> USize {{
+            assert(index < 2, "index outside test input");
+            @vbc(TENSOR_INDEX_VALUE, batch.data.storage, index)
+        }}
+        fn lookup(values: &[USize]) -> USize {{
+            let storage: TensorStorage = {source};
+            let buffer = Buffer {{ sentinel: 7, storage }};
+            let batch = Batch {{ data: buffer }};
+            read(&batch, 1)
+        }}
+        fn main() -> Int {{
+            if lookup(&[7, 9007199254740993]) == 9007199254740993 {{ 73 }} else {{ 0 }}
+        }}"#
+    ))
+}
+
+#[test]
+fn borrowed_index_storage_preserves_integer_lanes_and_requires_the_real_field() {
+    use verum_codegen::llvm::{
+        LlvmLoweringError, LoweringConfig, VbcToLlvmLowering, verum_llvm::context::Context,
+    };
+    use verum_vbc::Instruction;
+
+    let module = projected_index("@vbc(TENSOR_FROM_SLICE_USIZE, values)");
+    joined_task::check_both_images(module.clone(), "core.math.tensor.main", 73);
+    #[cfg(target_os = "macos")]
+    source_image::run_module(wire(&module), |_| {});
+
+    // Keep the receiver and projection structure. Replace the final field
+    // with an integer of the same physical width, or replace the load itself.
+    for replace_load in [false, true] {
+        let mut changed = source_image::specialize(wire(&module));
+        let id = changed
+            .find_function_by_name("core.math.tensor.read")
+            .unwrap();
+        let body = changed
+            .get_function_mut(id)
+            .unwrap()
+            .instructions
+            .as_mut()
+            .unwrap();
+        let load = body
+            .iter_mut()
+            .rev()
+            .find(|op| matches!(op, Instruction::GetF { .. }))
+            .unwrap();
+        let Instruction::GetF { dst, field_idx, .. } = load else {
+            unreachable!()
+        };
+        assert_eq!(*field_idx, 1);
+        if replace_load {
+            *load = Instruction::LoadI {
+                dst: *dst,
+                value: 7,
+            };
+        } else {
+            *field_idx = 0;
+        }
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("borrowed_indices").with_debug_info(false),
+        );
+        assert!(matches!(
+            lowering.lower_module(&changed),
+            Err(LlvmLoweringError::UnprovenArrayStorage(message)) if message.contains("integer tensor read")
+        ));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn borrowed_tensor_storage_does_not_establish_integer_dtype() {
+    let wrong = projected_index("@vbc(TENSOR_FILL, 2, 1.0, 1)");
+    let run = source_image::execute_module(wire(&wrong), |_| {});
+    assert!(!run.status.success());
+    let message = verum_common::Text::from_utf8_lossy(&run.stderr);
+    assert!(message.contains("rank-one index tensor"), "{message}");
 }
 
 #[test]

@@ -476,6 +476,8 @@ pub(super) struct ArrayStorage {
     pub(super) field_transfers: Map<usize, super::vbc_lowering::instruction_flow::field_transfer::Transfer>,
     pub(super) emitted_transfers: Set<usize>,
     pub(super) sealed_field_reads: Map<usize, u64>,
+    // A checked opaque owner at exactly this use, never an integer dtype fact.
+    pub(super) borrowed_tensor_reads: Map<usize, Reg>,
     pub(super) list_reader: Maybe<super::vbc_lowering::instruction_flow::list_loans::Reader>,
     // Facts describe VBC instruction inputs. Native helper set_register calls
     // do not advance them; finish_instruction performs one atomic transfer.

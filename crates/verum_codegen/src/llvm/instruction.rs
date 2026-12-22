@@ -40274,7 +40274,9 @@ fn lower_tensor_extended<'ctx>(
         }
         Some(TensorSubOpcode::IndexValue) => {
             let [dst, source, index] = exact_operand_registers(operands)?;
-            if ctx.array_storage_fact(source) != Some(ArrayResultFact::IndexTensor) {
+            if ctx.array_storage_fact(source) != Some(ArrayResultFact::IndexTensor)
+                && ctx.array_storage.borrowed_tensor_reads.get(&ctx.current_vbc_instr_idx()) != Some(&source)
+            {
                 return Err(LlvmLoweringError::UnprovenArrayStorage(
                     format!("integer tensor read requires its selected storage producer in {}", ctx.function_name()).into(),
                 ));
