@@ -822,6 +822,10 @@ jobs:
             -p verum_compiler --test archive_semantic_signatures
           check_release_case published_syscall_constants_execute_from_distinct_declared_accessors \
             -p verum_vbc --test source_constant_owner
+          check_release_case scoped_free_function_uses_the_declaring_file_not_the_archive_directory \
+            -p verum_types --test explicit_generic_metadata_slots
+          check_release_case only_the_registered_list_can_transfer_existing_loans \
+            -p verum_types --test list_remove_archived
           check_release_case precompiled_catch_declarations_keep_exact_call_result_identity \
             -p verum_vbc --test qualified_call_result_identity
           check_release_case release_metadata_projects_without_conflicting_declarations \

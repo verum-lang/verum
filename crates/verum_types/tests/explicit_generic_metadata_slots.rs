@@ -449,13 +449,12 @@ fn scoped_free_function_uses_the_declaring_file_not_the_archive_directory() {
             assert!(!bad.is_empty(), "{denied}");
         }
     }
+    if let Some(path) = std::env::var_os("VERUM_TEST_LIBRARY_METADATA") {
+        check_published_free_calls(path);
+    }
 }
 
-#[test]
-fn published_free_calls_with_only_the_archive_root_registered() {
-    let Some(path) = std::env::var_os("VERUM_TEST_LIBRARY_METADATA") else {
-        return;
-    };
+fn check_published_free_calls(path: std::ffi::OsString) {
     let bytes = std::fs::read(path).unwrap();
     let index = Arc::new(verum_types::CoreMetadataIndex::open_owned(Arc::from(bytes.into_boxed_slice())).unwrap());
     for caller in ["core.math.audit", "core.mathematics.audit", "other.audit"] {
