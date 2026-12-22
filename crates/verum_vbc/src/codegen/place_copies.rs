@@ -288,6 +288,7 @@ impl VbcCodegen {
                 self.constant_expression_result(expr)
                     .or_else(|| self.named_unit_value(Self::named_place_binding(expr)?))
             }
+            ExprKind::TensorLiteral { .. } => Some(TypeRef::Concrete(crate::types::TypeId::TENSOR)),
             ExprKind::Is { .. } => Some(TypeRef::Concrete(crate::types::TypeId::BOOL)),
             ExprKind::Binary { op, left, right } => {
                 use verum_ast::expr::BinOpCategory;

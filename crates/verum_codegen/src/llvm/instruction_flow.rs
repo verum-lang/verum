@@ -245,7 +245,6 @@ fn overwrites_register(op: &Instruction, target: verum_vbc::Reg) -> bool {
         | I::MetaQuote { dst, .. }
         | I::MetaEval { dst, .. }
         | I::MetaReflect { dst, .. }
-        | I::MakeTensor { dst, .. }
         | I::TensorFlashAttention { dst, .. }
         | I::TensorContiguousView { dst, .. }
         | I::RandomU64 { dst }

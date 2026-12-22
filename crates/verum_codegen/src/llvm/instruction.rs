@@ -7760,37 +7760,6 @@ fn lower_instruction_impl<'ctx>(
             Ok(())
         }
 
-        Instruction::MakeTensor {
-            dst,
-            shape_len,
-            total_size: _,
-            data: _,
-        } => {
-            // Tensor creation: call verum_tensor_new(ndim, shape_ptr, dtype)
-            // All params are i64 — shape_ptr is passed as i64 handle (matching tensor_ir.rs)
-            let i64_ty = ctx.types().i64_type();
-            let module = ctx.get_module();
-            let fn_type = i64_ty.fn_type(&[i64_ty.into(), i64_ty.into(), i64_ty.into()], false);
-            let tensor_new_fn = module
-                .get_function("verum_tensor_new")
-                .unwrap_or_else(|| module.add_function("verum_tensor_new", fn_type, None));
-            // Create a 1D shape with total_size elements
-            let ndim = i64_ty.const_int(*shape_len as u64, false);
-            let dtype = i64_ty.const_int(1, false); // F64
-            let null_shape = i64_ty.const_zero(); // NULL shape as i64
-            let result = ctx
-                .builder()
-                .build_call(
-                    tensor_new_fn,
-                    &[ndim.into(), null_shape.into(), dtype.into()],
-                    "make_tensor",
-                )
-                .or_llvm_err()?
-                    .basic_value_or("MakeTensor: expected return value")?;
-            ctx.set_register(dst.0, result);
-            Ok(())
-        }
-
         Instruction::Iter { dst, iterable } => {
             // Create iterator from iterable — dispatch same as IterNew
             // Must check register type tags (range, flat_range, text, map, set, etc.)

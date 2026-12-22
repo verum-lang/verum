@@ -36,8 +36,8 @@ use verum_common::{Heap, List, Text};
 use verum_modules::ModuleRegistry;
 use verum_types::TypeCheckMetrics;
 
-const VADM_MAGIC: &[u8; 6] = b"VADM\x00\x01";
-const VADM_DOMAIN: &[u8] = b"verum-vadm-v1";
+const VADM_MAGIC: &[u8; 6] = b"VADM\x00\x02";
+const VADM_DOMAIN: &[u8] = b"verum-vadm-v2";
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Feature and configuration fingerprint for `SemanticAnalysisPhase`.
@@ -90,6 +90,7 @@ impl From<CachedRefKind> for ReferenceKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum CachedCallTarget {
     ValueCopy,
+    TensorBinary,
     StaticCall {
         qualified_name: Text,
         source_method: Option<(Text, Span)>,
@@ -106,6 +107,7 @@ impl From<&ResolvedCallTarget> for CachedCallTarget {
     fn from(target: &ResolvedCallTarget) -> Self {
         match target {
             ResolvedCallTarget::ValueCopy => Self::ValueCopy,
+            ResolvedCallTarget::TensorBinary => Self::TensorBinary,
             ResolvedCallTarget::StaticCall {
                 qualified_name,
                 source_method,
@@ -132,6 +134,7 @@ impl From<CachedCallTarget> for ResolvedCallTarget {
     fn from(target: CachedCallTarget) -> Self {
         match target {
             CachedCallTarget::ValueCopy => Self::ValueCopy,
+            CachedCallTarget::TensorBinary => Self::TensorBinary,
             CachedCallTarget::StaticCall {
                 qualified_name,
                 source_method,

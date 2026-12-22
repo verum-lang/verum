@@ -1992,7 +1992,9 @@ tuple_expr      = '(' , expression , ',' , [ expression_list ] , ')' ;
 array_expr      = '[' , [ array_elements ] , ']' ;
 array_elements  = expression_list | expression , ';' , expression ;
 
-tensor_literal_expr = 'tensor' , '<' , shape_params , '>' , type_expr , '{' , tensor_elements , '}' ;
+(* An empty shape denotes a scalar tensor. An absent initializer fills
+   the shape with zeros. A single scalar fills all elements. *)
+tensor_literal_expr = 'tensor' , '<' , [ shape_params ] , '>' , type_expr , '{' , [ tensor_elements ] , '}' ;
 shape_params    = expression_list ;
 tensor_elements = expression_list | nested_array_elements | expression ;
 nested_array_elements = '{' , expression_list , '}' , { ',' , '{' , expression_list , '}' } ;

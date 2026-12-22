@@ -162,6 +162,9 @@ pub struct CopyPlan {
 /// The copy operation selected for a canonical primitive. An unknown owner
 /// requires its full declaration, and may execute a retain operation.
 pub(crate) fn builtin_copy_node(owner: TypeId) -> Option<CopyNode> {
+    // The language tensor has a compiler-owned carrier and no source
+    // descriptor. The storage plan checks the live handle before use.
+    if owner == TypeId::TENSOR { return Some(CopyNode::TensorStorage); }
     Some(match owner.builtin_value_storage()? {
         BuiltinValueStorage::Immediate => CopyNode::Identity,
         BuiltinValueStorage::Text => CopyNode::Text,

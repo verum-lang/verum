@@ -3,11 +3,12 @@ use super::*;
 use verum_common::List;
 use verum_llvm::builder::Builder;
 use verum_llvm::values::{IntValue, PointerValue};
-use verum_vbc::{dtype::DType, instruction::CompareOp};
+use verum_vbc::{dtype::DType, instruction::{CompareOp, TensorBinaryOp}};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Cast,
+    Binary,
     Compare,
     Where,
 }
@@ -58,6 +59,7 @@ pub(super) fn saturating_mul_add<'ctx>(
 impl<'ctx> TensorIR<'ctx> {
     pub(super) fn emit_tensor_selection(&self, module: &Module<'ctx>) -> Result<()> {
         self.emit_selection(module, Operation::Cast)?;
+        self.emit_selection(module, Operation::Binary)?;
         self.emit_selection(module, Operation::Compare)?;
         self.emit_selection(module, Operation::Where)
     }
@@ -72,6 +74,7 @@ impl<'ctx> TensorIR<'ctx> {
         let dtype = |d: DType| word.const_int(d as u64, false);
         let (name, operand_count) = match operation {
             Operation::Cast => ("verum_tensor_cast", 1),
+            Operation::Binary => ("verum_tensor_binop", 2),
             Operation::Compare => ("verum_tensor_cmp", 2),
             Operation::Where => ("verum_tensor_where", 3),
         };
@@ -102,15 +105,16 @@ impl<'ctx> TensorIR<'ctx> {
         let param = |index| self.param_as_i64(&b, f.get_nth_param(index).or_internal("tensor operand")?, "operand");
         let trailing = param(if operation == Operation::Cast { 1 } else { 2 })?;
         let shape = b.build_array_alloca(word, max_rank, "shape").or_llvm_err()?;
-        if operation == Operation::Compare {
+        if matches!(operation, Operation::Compare | Operation::Binary) {
+            let last = if operation == Operation::Compare { CompareOp::Ge as u64 } else { TensorBinaryOp::Max as u64 };
             let known = b
-                .build_int_compare(IntPredicate::ULE, trailing, word.const_int(CompareOp::Ge as u64, false), "known_op")
+                .build_int_compare(IntPredicate::ULE, trailing, word.const_int(last, false), "known_op")
                 .or_llvm_err()?;
             let operands = block("operands");
             let bad_op = block("invalid_op");
             b.build_conditional_branch(known, operands, bad_op).or_llvm_err()?;
             b.position_at_end(bad_op);
-            self.emit_failure(module, &b, "invalid tensor operation code", "invalid_tensor_comparison")?;
+            self.emit_failure(module, &b, "invalid tensor operation code", "invalid_tensor_operation")?;
             b.build_unreachable().or_llvm_err()?;
             b.position_at_end(operands);
         }
@@ -167,6 +171,13 @@ impl<'ctx> TensorIR<'ctx> {
                 }
                 valid = b.build_and(valid, supported, "valid_cast").or_llvm_err()?;
                 trailing
+            }
+            Operation::Binary => {
+                let real = b.build_int_compare(IntPredicate::ULE, value_type, dtype(DType::F64), "float_dtype").or_llvm_err()?;
+                for condition in [equal(inputs[0].dtype, value_type)?, real] {
+                    valid = b.build_and(valid, condition, "valid_binary").or_llvm_err()?;
+                }
+                value_type
             }
             Operation::Compare => {
                 let same = equal(inputs[0].dtype, value_type)?;
@@ -253,7 +264,7 @@ impl<'ctx> TensorIR<'ctx> {
                 compatible = b.build_and(compatible, equal(extents[0], extents[2])?, "same_shape").or_llvm_err()?;
                 extents[0]
             }
-            Operation::Compare => {
+            Operation::Compare | Operation::Binary => {
                 let first_one = equal(extents[0], one)?;
                 let singleton = b.build_or(first_one, equal(extents[1], one)?, "singleton").or_llvm_err()?;
                 compatible = b.build_or(compatible, singleton, "broadcastable").or_llvm_err()?;
@@ -363,6 +374,7 @@ impl<'ctx> TensorIR<'ctx> {
         }
         let bits = match operation {
             Operation::Cast => self.cast_lane(module, &b, value_type, trailing, lanes[0])?,
+            Operation::Binary => self.binary_lane(module, &b, value_type, trailing, lanes[0], lanes[1])?,
             Operation::Compare => self.compare_lanes(module, &b, value_type, trailing, lanes[0], lanes[1])?,
             Operation::Where => {
                 let mask = b.build_bit_cast(lanes[0], ctx.f64_type(), "mask_lane").or_llvm_err()?.into_float_value();
@@ -374,18 +386,126 @@ impl<'ctx> TensorIR<'ctx> {
         };
         b.build_store(word_slot(&b, word, target, index, "result_lane")?, bits).or_llvm_err()?;
         let next = b.build_int_add(index, one, "next_element").or_llvm_err()?;
-        element.add_incoming(&[(&next, write)]);
+        element.add_incoming(&[(&next, b.get_insert_block().or_internal("tensor lane output")?)]);
         b.build_unconditional_branch(elements).or_llvm_err()?;
         b.position_at_end(done);
         b.build_return(Some(&result)).or_llvm_err()?;
         b.position_at_end(invalid);
-        if operation == Operation::Cast {
+        if operation == Operation::Binary {
+            self.emit_failure(module, &b, "incompatible tensor operands or invalid storage", "tensor_binary_error")?;
+            b.build_unreachable().or_llvm_err()?;
+        } else if operation == Operation::Cast {
             self.emit_failure(module, &b, "unsupported tensor dtype conversion or invalid storage", "tensor_cast_error")?;
             b.build_unreachable().or_llvm_err()?;
         } else {
             b.build_return(Some(&zero)).or_llvm_err()?;
         }
         Ok(())
+    }
+
+    /// Both precisions use binary64 storage cells. Arithmetic itself must
+    /// use the declared precision, including in a chain of operations.
+    fn binary_lane(
+        &self,
+        module: &Module<'ctx>,
+        b: &Builder<'ctx>,
+        dtype: IntValue<'ctx>,
+        opcode: IntValue<'ctx>,
+        lhs: IntValue<'ctx>,
+        rhs: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        use TensorBinaryOp::*;
+        let ctx = self.context;
+        let word = dtype.get_type();
+        let f = b
+            .get_insert_block()
+            .and_then(|bb| bb.get_parent())
+            .or_internal("tensor binary function")?;
+        let block = |name| ctx.append_basic_block(f, name);
+        let single = block("single");
+        let double = block("double");
+        let merge = block("binary_result");
+        let invalid = block("invalid_binary");
+        let narrow = b
+            .build_int_compare(
+                IntPredicate::EQ,
+                dtype,
+                word.const_int(DType::F32 as u64, false),
+                "is_f32",
+            )
+            .or_llvm_err()?;
+        let x = b
+            .build_bit_cast(lhs, ctx.f64_type(), "lhs")
+            .or_llvm_err()?
+            .into_float_value();
+        let y = b
+            .build_bit_cast(rhs, ctx.f64_type(), "rhs")
+            .or_llvm_err()?
+            .into_float_value();
+        b.build_conditional_branch(narrow, single, double)
+            .or_llvm_err()?;
+        b.position_at_end(invalid);
+        // The operation code was checked once before entering the loop.
+        b.build_unreachable().or_llvm_err()?;
+        b.position_at_end(merge);
+        let result = b.build_phi(ctx.f64_type(), "binary_value").or_llvm_err()?;
+        for (start, ty, suffix) in [
+            (single, ctx.f32_type(), "f32"),
+            (double, ctx.f64_type(), "f64"),
+        ] {
+            b.position_at_end(start);
+            let (a, c) = if start == single {
+                (
+                    b.build_float_trunc(x, ty, "x32").or_llvm_err()?,
+                    b.build_float_trunc(y, ty, "y32").or_llvm_err()?,
+                )
+            } else {
+                (x, y)
+            };
+            let ops = [Add, Sub, Mul, Div, Pow, Mod, Min, Max];
+            let cases = ops.map(|op| (word.const_int(op as u64, false), block("binary_case")));
+            b.build_switch(opcode, invalid, &cases).or_llvm_err()?;
+            for (op, (_, bb)) in ops.into_iter().zip(cases) {
+                b.position_at_end(bb);
+                let value = match op {
+                    Add => b.build_float_add(a, c, "sum").or_llvm_err()?,
+                    Sub => b.build_float_sub(a, c, "difference").or_llvm_err()?,
+                    Mul => b.build_float_mul(a, c, "product").or_llvm_err()?,
+                    Div => b.build_float_div(a, c, "quotient").or_llvm_err()?,
+                    Mod => b.build_float_rem(a, c, "remainder").or_llvm_err()?,
+                    Pow | Min | Max => {
+                        let function = match op {
+                            Pow => "pow",
+                            Min => "minnum",
+                            _ => "maxnum",
+                        };
+                        let intrinsic = self.get_or_declare(
+                            module,
+                            &format!("llvm.{function}.{suffix}"),
+                            ty.fn_type(&[ty.into(), ty.into()], false),
+                        );
+                        b.build_call(intrinsic, &[a.into(), c.into()], "binary_intrinsic")
+                            .or_llvm_err()?
+                            .basic_value_or("tensor binary operation")?
+                            .into_float_value()
+                    }
+                };
+                let value = if start == single {
+                    b.build_float_ext(value, ctx.f64_type(), "stored")
+                        .or_llvm_err()?
+                } else {
+                    value
+                };
+                b.build_unconditional_branch(merge).or_llvm_err()?;
+                result.add_incoming(&[(&value, bb)]);
+            }
+        }
+        b.position_at_end(merge);
+        Ok(
+            b.build_bit_cast(result.as_basic_value(), word, "result_bits")
+                .or_llvm_err()?
+                .into_int_value(),
+        )
     }
 
     fn cast_lane(

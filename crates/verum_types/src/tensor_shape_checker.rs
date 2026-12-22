@@ -101,6 +101,31 @@ impl Default for TensorShapeChecker {
 }
 
 impl TensorShapeChecker {
+    /// Validate every suffix before constructing row-major strides. A zero
+    /// leading dimension does not make an overflowing inner stride valid.
+    pub(crate) fn checked_tensor_type(
+        element: Type,
+        shape: impl Iterator<Item = u128>,
+        span: Span,
+    ) -> Result<Type, TensorShapeError> {
+        let dims: List<_> = shape.collect();
+        let mut stride = 1usize;
+        for (axis, &dimension) in dims.iter().enumerate().rev() {
+            let Some(size) = usize::try_from(dimension).ok().and_then(|n| stride.checked_mul(n)) else {
+                return Err(TensorShapeError::with_span(
+                    format!("tensor shape exceeds addressable storage at axis {axis}"), span,
+                ));
+            };
+            stride = size;
+        }
+        if stride > verum_common::layout::MAX_ALLOCATION_SIZE / size_of::<u64>() {
+            return Err(TensorShapeError::with_span(
+                "tensor shape exceeds the storage allocation limit", span,
+            ));
+        }
+        Ok(Type::tensor(element, dims.into_iter().map(ConstValue::UInt).collect(), span))
+    }
+
     /// Create a new tensor shape checker
     pub fn new() -> Self {
         Self { strict_mode: false }
@@ -312,6 +337,13 @@ impl TensorShapeChecker {
             _ => elem1,
         };
 
+        if matches!(t1, Type::Tensor { .. }) || matches!(t2, Type::Tensor { .. }) {
+            return Self::checked_tensor_type(
+                result_elem,
+                result_shape.into_iter().map(|n| n as u128),
+                Span::default(),
+            );
+        }
         Ok(self.create_tensor_type(result_elem, result_shape, Span::default()))
     }
 

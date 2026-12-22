@@ -5,33 +5,19 @@
 // @timeout: 30000
 // @expected-exit: 0
 // @expected-stdout: added
-// @note: the 2026-09-03 observation here — that no tensor literal survives
-//   execution, `let a = tensor<2, 3> Float32 { };` dying with `internal
-//   compiler error (worker thread panicked): Expected int, got Some(0)` — is
-//   SUPERSEDED. Re-measured 2026-09-11: this file runs and prints `added`,
-//   and the assertion bites (an impossible @expected-stdout fails it). It was
-//   marked `@ignore:`, a directive name the runner has never known, so the
-//   file has been running and passing all along.
-// @description: Adding tensors of the same shape works — the control
-//   without which the sibling's clean result proves nothing.
-
-// If shape checking is ever wired up, a version that refuses EVERYTHING
-// would satisfy `shape_mismatch_must_not_reach_the_backend.vr` on its
-// own. This file is what stops that.
-//
-// It also caught an error in the sibling's write-up: that file's first
-// version claimed "the same-shape control compiles and runs". The
-// control had been verified under `check` and reported under `run`.
-// Running it is what produced the ICE above. Two modes are two
-// measurements.
-//
-// T1073.
+// @description: Adding two equal-shaped zero-filled tensors preserves both dimensions.
+// Check the last element so a wrongly encoded or discarded operation cannot pass.
 
 public fn main() -> Int {
     let a = tensor<2, 3> Float32 { };
     let b = tensor<2, 3> Float32 { };
     let c = a + b;
 
+    assert(@vbc(TENSOR_STORAGE_RANK, c) == 2);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, c, 0) == 2);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, c, 1) == 3);
+    let last: Float = @vbc(TENSOR_GET_SCALAR, c, 5);
+    assert(last == 0.0);
     print("added");
     0
 }

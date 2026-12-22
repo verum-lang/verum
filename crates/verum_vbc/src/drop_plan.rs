@@ -157,6 +157,9 @@ impl DropPlan {
 /// Borrow-write analysis consumes this same plan instead of inferring cleanup
 /// behavior from value-copy semantics or storage spelling.
 pub fn builtin_drop_plan(owner: TypeId) -> Option<DropPlan> {
+    // The language tensor has a compiler-owned carrier and no source
+    // descriptor. The storage plan checks the live handle before use.
+    if owner == TypeId::TENSOR { return Some(DropPlan::TensorStorage); }
     Some(match owner.builtin_value_storage()? {
         BuiltinValueStorage::Immediate => DropPlan::Ignore,
         BuiltinValueStorage::Text => DropPlan::Text,

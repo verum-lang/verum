@@ -1223,8 +1223,13 @@ fn commit_resolved_in_expr(
         return;
     }
     // Stamp THIS node first if the table has a resolution for its span.
-    if matches!(expr.kind, ExprKind::MethodCall { .. } | ExprKind::Path(_))
-        && let Some(target) = table.calls.get(&expr.span)
+    if let Some(target) = table.calls.get(&expr.span)
+        && match target {
+            verum_ast::expr::ResolvedCallTarget::TensorBinary => matches!(
+                expr.kind, ExprKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, .. }
+            ),
+            _ => matches!(expr.kind, ExprKind::MethodCall { .. } | ExprKind::Path(_)),
+        }
     {
         expr.resolved_call_target = Some(target.clone());
     }

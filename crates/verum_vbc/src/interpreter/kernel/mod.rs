@@ -344,39 +344,31 @@ pub fn dispatch_binop_broadcast(
     b: &TensorHandle,
     op: TensorBinaryOp,
 ) -> Option<TensorHandle> {
-    // Check for scalar broadcast optimization (one operand has numel=1)
-    let a_is_scalar = a.numel == 1;
-    let b_is_scalar = b.numel == 1;
-
-    // Special case: both scalars, use regular binop
-    if a_is_scalar && b_is_scalar {
+    let a_shape = &a.shape[..a.ndim as usize];
+    let b_shape = &b.shape[..b.ndim as usize];
+    if a_shape == b_shape {
         return dispatch_binop(a, b, op);
     }
+    let out_shape = broadcast_shapes(a_shape, b_shape)?;
 
     // F32 scalar-broadcast specialisation.  LLVM auto-vectorisation
     // handles the simple splat-and-loop pattern well in both the JIT
     // and rustc compile paths.
     if a.dtype == DType::F32 && b.dtype == DType::F32 {
-        if a_is_scalar {
+        // A one-element operand can still contribute leading axes. The
+        // splat kernel preserves the other operand's shape exactly.
+        if a.numel == 1 && b_shape == out_shape.as_slice() {
+            // SAFETY: a contains exactly one F32 cell.
             let scalar_val = unsafe { *a.data_ptr_f32() };
             return cpu::binop_f32_scalar_broadcast_scalar(b, scalar_val, op, false);
-        } else if b_is_scalar {
+        } else if b.numel == 1 && a_shape == out_shape.as_slice() {
+            // SAFETY: b contains exactly one F32 cell.
             let scalar_val = unsafe { *b.data_ptr_f32() };
             return cpu::binop_f32_scalar_broadcast_scalar(a, scalar_val, op, true);
         }
     }
 
-    // Fall back to general broadcast (expand then operate)
-    let a_shape = &a.shape[..a.ndim as usize];
-    let b_shape = &b.shape[..b.ndim as usize];
-
-    // If shapes match, use direct kernel
-    if a_shape == b_shape {
-        return dispatch_binop(a, b, op);
-    }
-
-    // Compute broadcast shape and expand
-    let out_shape = broadcast_shapes(a_shape, b_shape)?;
+    // General broadcast, including rank extension of singleton operands.
     let a_expanded = broadcast_to(a, &out_shape)?;
     let b_expanded = broadcast_to(b, &out_shape)?;
 

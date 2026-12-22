@@ -3325,6 +3325,26 @@ impl TypeChecker {
     ) -> Result<Type> {
         use BinOp::*;
 
+        if matches!(left_ty, Type::Tensor { .. }) && matches!(right_ty, Type::Tensor { .. }) {
+            if !matches!(op, Add | Sub | Mul | Div) {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(),
+                    msg: format!("operator `{op}` is not defined on tensor literals").into(),
+                    span,
+                });
+            }
+            let output = crate::TensorShapeChecker::new()
+                .check_binary_op_shape(left_ty, right_ty, op.as_str())
+                .map_err(|error| TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(),
+                    msg: format!("tensor shape error for `{op}`: {error}").into(),
+                    span,
+                })?;
+            if !span.is_empty() {
+                self.resolved_call_targets.insert(span, verum_ast::expr::ResolvedCallTarget::TensorBinary);
+            }
+            return Ok(output);
+        }
         if let Some(output) = self.declared_arithmetic_output(op, left_ty, right_ty, span)? {
             return Ok(output);
         }
@@ -5227,7 +5247,20 @@ impl TypeChecker {
         result.map(InferResult::new)
     }
 
-    fn infer_expr_tensor_literal(&mut self, expr: &Expr, _span: Span) -> Result<InferResult> {
+    fn tensor_literal_float(&self, ty: &Type) -> bool {
+        // A reference to a scalar is not a tensor cell. In particular, avoid
+        // get_type_name's automatic dereference when determining storage.
+        match ty {
+            Type::Float => true,
+            Type::Named { path, .. } => matches!(
+                self.path_to_string(path).as_str(),
+                "Float" | "Float32" | "Float64" | "f32" | "f64"
+            ),
+            _ => false,
+        }
+    }
+
+    fn infer_expr_tensor_literal(&mut self, expr: &Expr, span: Span) -> Result<InferResult> {
         let ExprKind::TensorLiteral {
             shape,
             elem_type,
@@ -5239,21 +5272,62 @@ impl TypeChecker {
         // Convert AST element type to Type
         let element_ty = self.ast_to_type(elem_type)?;
 
-        // Type check the data expression
-        self.synth_expr(data)?;
-
-        // Create Tensor type with shape and element type
-        // Tensor<shape..., T> where T is the element type
-        let tensor_ty = Type::Generic {
-            name: verum_common::Text::from("Tensor"),
-            args: std::iter::once(element_ty)
-                .chain(shape.iter().map(|&dim| Type::Generic {
-                    name: verum_common::Text::from("Const"),
-                    args: vec![Type::int()].into(), // Const dimension
-                }))
-                .collect(),
+        let error = |at, msg: Text| TypeError::OtherWithCodeSpanned {
+            code: "E405".into(),
+            msg,
+            span: at,
         };
+        if shape.len() > 8 {
+            return Err(error(span, "tensor shape exceeds the runtime limit of eight axes".into()));
+        }
+        if !self.tensor_literal_float(&element_ty) {
+            return Err(error(elem_type.span, "tensor literal storage requires Float32 or Float64".into()));
+        }
 
+        // Keep actual extents through let bindings and chained operations.
+        // The named library type Tensor<T> has a separate representation.
+        let tensor_ty = crate::TensorShapeChecker::checked_tensor_type(
+            element_ty,
+            shape.iter().copied().map(u128::from),
+            span,
+        )
+        .map_err(|e| error(span, e.message.into()))?;
+
+        // The parser represents an empty initializer by an empty list and a
+        // fill value by a single expression. A flat array must fill storage
+        // exactly. Nested arrays also have to agree on each individual axis.
+        use verum_ast::expr::ArrayExpr;
+        let total = shape.iter().map(|n| *n as usize).product::<usize>();
+        let mut pending = List::new();
+        pending.push((data.as_ref(), 0usize));
+        while let Some((value, axis)) = pending.pop() {
+            if let ExprKind::Array(ArrayExpr::List(values)) = &value.kind {
+                if axis == 0 && values.is_empty() {
+                    continue;
+                }
+                let flat = axis == 0 && values.iter().all(|v| !matches!(v.kind, ExprKind::Array(_)));
+                let expected = if flat { Some(total) } else { shape.get(axis).map(|n| *n as usize) };
+                if expected != Some(values.len()) {
+                    return Err(error(value.span, format!(
+                        "tensor initializer at axis {axis} has {} entries, incompatible with shape {:?}",
+                        values.len(), shape.as_slice(),
+                    ).into()));
+                }
+                let next = if flat { shape.len() } else { axis + 1 };
+                pending.extend(values.iter().rev().map(|v| (v, next)));
+            } else {
+                if axis != 0 && axis != shape.len() {
+                    return Err(error(value.span, format!(
+                        "tensor initializer has too few axes for shape {:?}", shape.as_slice()
+                    ).into()));
+                }
+                let ty = self.synth_expr(value)?.ty;
+                if !self.tensor_literal_float(&ty) {
+                    return Err(error(value.span,
+                        "tensor initializer needs a floating-point value, use an explicit conversion to Float".into()));
+                }
+            }
+        }
         Ok(InferResult::new(tensor_ty))
     }
 

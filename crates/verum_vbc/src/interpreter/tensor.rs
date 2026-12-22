@@ -1492,13 +1492,6 @@ pub fn tensor_binop(
         rhs
     };
 
-    // Check shape compatibility
-    let lhs_shape = &lhs_ref.shape[..lhs_ref.ndim as usize];
-    let rhs_shape = &rhs_ref.shape[..rhs_ref.ndim as usize];
-
-    // Verify broadcast compatibility
-    let _out_shape = super::kernel::broadcast_shapes(lhs_shape, rhs_shape)?;
-
     // Use optimized dispatch with scalar broadcast support
     // This handles:
     // 1. Same shapes → direct SIMD kernel

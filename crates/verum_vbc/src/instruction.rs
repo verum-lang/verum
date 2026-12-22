@@ -12824,18 +12824,6 @@ pub enum Instruction {    // ===================================================
         /// Value register.
         value: Reg,
     },
-    /// Make tensor with shape and data.
-    MakeTensor {
-        /// Destination register for new tensor.
-        dst: Reg,
-        /// Number of dimensions.
-        shape_len: u16,
-        /// Total number of elements.
-        total_size: u32,
-        /// Data register (flat array of values).
-        data: Reg,
-    },
-
     // ========================================================================
     // Tensor Operations
     // ========================================================================

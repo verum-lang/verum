@@ -2887,6 +2887,9 @@ pub enum ReferenceKind {
 /// into the AST (verum_ast must not depend on verum_vbc).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, verum_ast_derive::DefinitionNode)]
 pub enum ResolvedCallTarget {
+    /// Checked element-wise arithmetic on language tensors. A source record
+    /// named Tensor or an overloaded scalar operator cannot select this path.
+    TensorBinary,
     /// The checker selected declaration-owned value copying after ordinary
     /// method resolution found no implementation. Lowering must retain the
     /// receiver's complete type witness and use the typed copy operation.

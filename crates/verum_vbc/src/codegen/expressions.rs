@@ -47,6 +47,8 @@ use verum_ast::{
     PathSegment, UnOp,
 };
 
+#[path = "tensor.rs"]
+mod tensor;
 #[path = "select.rs"]
 mod selection;
 #[path = "method_types.rs"]
@@ -1598,6 +1600,11 @@ impl VbcCodegen {
             }
 
             // === Operators ===
+            ExprKind::Binary { op, left, right }
+                if matches!(expr.resolved_call_target, Some(verum_ast::expr::ResolvedCallTarget::TensorBinary)) =>
+            {
+                self.compile_tensor_binary(*op, left, right, expr.span)
+            }
             ExprKind::Binary { op, left, right } => self.compile_binary(*op, left, right, expr.span),
             ExprKind::Unary { op, expr: inner } => self.compile_unary_at(*op, inner, Some(expr.span)),
 
@@ -1891,9 +1898,9 @@ impl VbcCodegen {
             // === Tensor/Matrix/Map/Set literals ===
             ExprKind::TensorLiteral {
                 shape,
-                elem_type: _,
+                elem_type,
                 data,
-            } => self.compile_tensor_literal(shape, data),
+            } => self.compile_tensor_literal(shape, elem_type, data, expr.span),
 
             ExprKind::MapLiteral { entries } => self.compile_map_literal(entries),
 
@@ -3661,6 +3668,17 @@ impl VbcCodegen {
         );
 
         let dest = self.ctx.alloc_temp();
+
+        // Direct VBC users and intermediate expressions in iterative inference
+        // may have no selection stamp. Require both declared carriers here.
+        if Self::tensor_carrier(left_declaration.as_ref()) || Self::tensor_carrier(right_declaration.as_ref()) {
+            if !Self::tensor_carrier(left_declaration.as_ref()) || !Self::tensor_carrier(right_declaration.as_ref()) {
+                return Err(CodegenError::with_span(CodegenErrorKind::TypeInference(
+                    "tensor arithmetic requires two confirmed tensor operands".into(),
+                ), result_span.unwrap_or(left.span)));
+            }
+            return self.emit_tensor_binary(op, (left, left_reg), (right, right_reg), dest, result_span.unwrap_or(left.span));
+        }
 
         // Infer operand types to select int/float/generic instructions
         let left_type = self.infer_expr_type_kind(left);
@@ -12174,6 +12192,9 @@ impl VbcCodegen {
     ) -> CodegenResult<Option<Reg>> {
         use verum_ast::expr::ResolvedCallTarget;
         match target {
+            ResolvedCallTarget::TensorBinary => Err(CodegenError::with_span(
+                CodegenErrorKind::TypeInference("tensor arithmetic cannot be a method target".into()), method.span,
+            )),
             ResolvedCallTarget::ValueCopy => {
                 let receiver = receiver.or_internal("value copy requires its receiver")?;
                 if !args.is_empty() || !type_args.is_empty() {
@@ -44499,32 +44520,12 @@ impl VbcCodegen {
         args: &[Reg],
         dest: Reg,
     ) {
-        // Encode operands: [dst:1-2b] [args...]
-        fn encode_tensor_operands(dest: Reg, args: &[Reg]) -> Vec<u8> {
-            let mut bytes = Vec::with_capacity(args.len() * 2 + 2);
-            // Encode destination register
-            if dest.is_short() {
-                bytes.push(dest.0 as u8);
-            } else {
-                bytes.push(0x80 | ((dest.0 >> 8) as u8));
-                bytes.push(dest.0 as u8);
-            }
-            // Encode argument registers
-            for arg in args {
-                if arg.is_short() {
-                    bytes.push(arg.0 as u8);
-                } else {
-                    bytes.push(0x80 | ((arg.0 >> 8) as u8));
-                    bytes.push(arg.0 as u8);
-                }
-            }
-            bytes
+        let mut operands = Vec::with_capacity((args.len() + 1) * 2);
+        Self::write_reg(&mut operands, dest.0);
+        for arg in args {
+            Self::write_reg(&mut operands, arg.0);
         }
-
-        self.ctx.emit(Instruction::TensorExtended {
-            sub_op: sub_op as u8,
-            operands: encode_tensor_operands(dest, args),
-        });
+        self.ctx.emit(Instruction::TensorExtended { sub_op: sub_op as u8, operands });
     }
 
     /// Emits an MlExtended (0xFD) operation — the LLM-serving carrier.
@@ -47388,34 +47389,6 @@ impl VbcCodegen {
     }
 
     // ==================== Tensor/Map/Set Literals ====================
-
-    /// Compiles tensor literal
-    fn compile_tensor_literal(
-        &mut self,
-        shape: &verum_common::List<u64>,
-        data: &Expr,
-    ) -> CodegenResult<Option<Reg>> {
-        // Compile data expression
-        let data_reg = self
-            .compile_expr(data)?
-            .or_internal("tensor data has no value")?;
-
-        // Create tensor with shape
-        let dest = self.ctx.alloc_temp();
-
-        // Calculate total size
-        let total_size: u64 = shape.iter().product();
-
-        self.ctx.emit(Instruction::MakeTensor {
-            dst: dest,
-            shape_len: shape.len() as u16,
-            total_size: total_size as u32,
-            data: data_reg,
-        });
-
-        self.ctx.free_temp(data_reg);
-        Ok(Some(dest))
-    }
 
     /// Compiles map literal: { key: value, ... }
     fn compile_map_literal(

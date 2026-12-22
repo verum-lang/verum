@@ -2796,25 +2796,6 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_reg(*value, output);
         }
 
-        Instruction::MakeTensor {
-            dst,
-            shape_len,
-            total_size,
-            data,
-        } => {
-            // Phase 4: previously piggy-backed on the legacy `TensorNew`
-            // top-level byte (0xF0); after the reclaim we route through
-            // `TensorExtended` (0xFC) + `NewFromArgs` sub-opcode.  The
-            // operand layout (shape_len/total_size/data) is preserved
-            // verbatim so decode round-trips byte-for-byte.
-            output.push(Opcode::TensorExtended.to_byte());
-            output.push(crate::instruction::TensorSubOpcode::NewFromArgs.to_byte());
-            encode_reg(*dst, output);
-            encode_varint(*shape_len as u64, output);
-            encode_varint(*total_size as u64, output);
-            encode_reg(*data, output);
-        }
-
         // ====================================================================
         // Structured Concurrency (Nursery)
         // Uses dedicated opcodes (0xCA-0xCF) for core operations
