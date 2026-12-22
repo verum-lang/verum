@@ -662,6 +662,17 @@ impl<'ctx> Translator<'ctx> {
             .insert(type_name.to_string(), ctors);
     }
 
+    /// Both coverage and distinctness must address the same nominal constants.
+    pub(crate) fn variant_constants<'a>(
+        type_name: &str,
+        constructors: impl Iterator<Item = &'a str>,
+    ) -> List<Dynamic> {
+        let sort = Self::sort_from_name(&crate::solver_symbols::opaque_sort(type_name));
+        constructors
+            .map(|ctor| Dynamic::new_const(format!("path_{type_name}.{ctor}").as_str(), &sort))
+            .collect()
+    }
+
     /// If `ty` is a single-segment `TypeKind::Path` naming a
     /// registered variant, return the Bool expression
     /// `x == T.A || x == T.B || ...` for the bound variable
@@ -700,13 +711,8 @@ impl<'ctx> Translator<'ctx> {
         // The bound variable arrives as the `Dynamic` the caller
         // actually quantifies over, so there is no second chance to
         // disagree about its sort (T1050).
-        let sort = Self::sort_from_name(&crate::solver_symbols::opaque_sort(&type_name));
-        let mut equalities: Vec<Bool> = Vec::with_capacity(ctors.len());
-        for ctor in &ctors {
-            let ctor_key = format!("path_{}.{}", type_name, ctor);
-            let ctor_const = z3::ast::Dynamic::new_const(ctor_key.as_str(), &sort);
-            equalities.push(bound_var.eq(&ctor_const));
-        }
+        let constructors = Self::variant_constants(&type_name, ctors.iter().map(|name| name.as_str()));
+        let equalities: List<Bool> = constructors.iter().map(|ctor| bound_var.eq(ctor)).collect();
         let refs: Vec<&Bool> = equalities.iter().collect();
         Some(Bool::or(&refs))
     }
@@ -804,110 +810,119 @@ impl<'ctx> Translator<'ctx> {
         }
     }
 
-    /// Translate a match expression to an ite-chain.
+    /// A match contributes to a proof only when every arm has a sound test.
+    /// A dropped arm, an unconditional guard or a free payload name can all
+    /// turn a false proposition into a tautology.
     fn translate_match(
         &self,
         scrutinee: &Expr,
         arms: &List<verum_ast::pattern::MatchArm>,
     ) -> Result<Dynamic, TranslationError> {
-        use verum_ast::pattern::PatternKind;
+        use verum_ast::PathSegment;
+        use verum_common::Set;
 
-        // Helper: synthesize the equality test `scrutinee == pat_expr`
-        // for a pattern. Returns None when the pattern can't be
-        // represented as a comparable expression (Record/Slice/etc.)
-        // — in that case the arm is skipped.
-        fn pattern_as_test_expr(pat: &verum_ast::pattern::Pattern) -> Option<Expr> {
-            match &pat.kind {
-                PatternKind::Wildcard => None,     // caller treats as always-matches
-                PatternKind::Ident { .. } => None, // binding-only, matches anything
-                PatternKind::Literal(lit) => {
-                    Some(Expr::new(ExprKind::Literal(lit.clone()), pat.span))
-                }
-                PatternKind::Record { path, .. } => {
-                    // Variant pattern — `Color.Red` gets parsed as a
-                    // single-constructor record; use the path itself
-                    // as the test value (it'll translate as an
-                    // uninterpreted constant).
-                    Some(Expr::new(ExprKind::Path(path.clone()), pat.span))
-                }
-                PatternKind::Variant { path, .. } => {
-                    Some(Expr::new(ExprKind::Path(path.clone()), pat.span))
-                }
-                PatternKind::Paren(inner) => pattern_as_test_expr(inner),
-                _ => None,
+        let unsupported = |reason: &str| TranslationError::UnsupportedExpr(reason.to_text());
+        let subject = self.translate_expr(scrutinee)?;
+        let mut tests = List::with_capacity(arms.len());
+        let mut booleans = [false; 2];
+        let mut constructors = Set::new();
+        let mut variant_type = None;
+        let mut has_default = false;
+
+        // Validate before translating any arm body. In particular, never
+        // resolve a binder against a homonymous outer hypothesis.
+        for arm in arms {
+            if arm.guard.is_some() {
+                return Err(unsupported("guarded match arm requires checked guard semantics"));
             }
+            if arm.with_clause.is_some() {
+                return Err(unsupported("match arm with dependent obligations"));
+            }
+            let mut pattern = &arm.pattern;
+            while let PatternKind::Paren(inner) = &pattern.kind {
+                pattern = inner;
+            }
+            let key = match &pattern.kind {
+                PatternKind::Wildcard => {
+                    has_default = true;
+                    tests.push(None);
+                    continue;
+                }
+                PatternKind::Ident { .. } => {
+                    return Err(unsupported("match binding requires lexical scope"));
+                }
+                PatternKind::Literal(literal) => {
+                    match &literal.kind {
+                        LiteralKind::Bool(value) => booleans[usize::from(*value)] = true,
+                        LiteralKind::Int(value) if i64::try_from(value.value).is_ok() => {}
+                        _ => return Err(unsupported("match literal without an exact SMT encoding")),
+                    }
+                    self.translate_literal(literal)?
+                }
+                PatternKind::Variant { data: Some(_), .. } => {
+                    return Err(unsupported("match payload requires a checked projection"));
+                }
+                PatternKind::Variant { path, data: None }
+                | PatternKind::Record { path, .. } => {
+                    if let PatternKind::Record { fields, rest, .. } = &pattern.kind {
+                        if !fields.is_empty() || *rest {
+                            return Err(unsupported("record match requires checked field projections"));
+                        }
+                    }
+                    let [PathSegment::Name(owner), PathSegment::Name(ctor)] = path.segments.as_slice() else {
+                        return Err(unsupported("match variant requires a qualified constructor"));
+                    };
+                    let owner = owner.as_str();
+                    let ctor = ctor.as_str();
+                    let registered = self.variant_registry.borrow();
+                    let Some(known) = registered.get(owner) else {
+                        return Err(unsupported("match variant type is not registered"));
+                    };
+                    if !known.iter().any(|name| name == ctor) {
+                        return Err(unsupported("match constructor is not registered for this type"));
+                    }
+                    let sort = Self::sort_from_name(&crate::solver_symbols::opaque_sort(owner));
+                    if subject.get_sort() != sort {
+                        return Err(unsupported("match variant does not belong to the scrutinee type"));
+                    }
+                    variant_type = Some(owner);
+                    constructors.insert(ctor);
+                    self.translate_expr(&Expr::new(ExprKind::Path(path.clone()), pattern.span))?
+                }
+                _ => return Err(unsupported("match pattern without an exact SMT encoding")),
+            };
+            let test = subject.safe_eq(&key).map_err(|_| {
+                TranslationError::TypeMismatch("match pattern and scrutinee have different sorts".to_text())
+            })?;
+            tests.push(Some(test));
         }
 
-        let scrutinee_expr = scrutinee.clone();
-        // Build the chain right-to-left — each fallback comes last.
-        // Start with a sentinel "unreachable" constant of the
-        // matching sort; the last arm's body replaces it on the
-        // first iteration of the fold below.
+        // A refutable last arm is a valid default only after coverage has
+        // been established for the exact sort of the scrutinee.
+        let exhaustive_variant = variant_type.is_some_and(|owner| {
+            self.variant_registry.borrow().get(owner).is_some_and(|known| {
+                !known.is_empty() && known.iter().all(|ctor| constructors.contains(&ctor.as_str()))
+            })
+        });
+        if !has_default && booleans != [true, true] && !exhaustive_variant {
+            return Err(unsupported("match arms are not known to be exhaustive"));
+        }
         let mut chain: Option<Dynamic> = None;
-        for arm in arms.iter().rev() {
-            let body_dyn = self.translate_expr(&arm.body)?;
-            let is_always_match = match &arm.pattern.kind {
-                PatternKind::Wildcard | PatternKind::Ident { .. } => true,
-                _ => false,
-            };
-            let cond_expr = pattern_as_test_expr(&arm.pattern);
-            if is_always_match || arm.guard.is_some() {
-                // Wildcard / binding / guarded arm — use as the
-                // "else" branch for now. Guards would require more
-                // serious analysis; we conservatively treat them
-                // as always-true so the chain falls through.
-                chain = Some(body_dyn);
-                continue;
+        for (arm, test) in arms.iter().zip(tests.iter()).rev() {
+            let body = self.translate_expr(&arm.body)?;
+            if let Some(fallback) = &chain {
+                if body.get_sort() != fallback.get_sort() {
+                    return Err(TranslationError::TypeMismatch(
+                        "match arms have different sorts".to_text(),
+                    ));
+                }
             }
-            let Some(cond_expr) = cond_expr else {
-                // Un-translatable pattern — skip this arm. Sound;
-                // just means the arm contributes nothing to the
-                // SMT's view of the match.
-                continue;
-            };
-            let eq_expr = Expr::new(
-                ExprKind::Binary {
-                    op: BinOp::Eq,
-                    left: Box::new(scrutinee_expr.clone()),
-                    right: Box::new(cond_expr),
-                },
-                arm.span,
-            );
-            let cond_dyn = self.translate_expr(&eq_expr)?;
-            let Some(cond_bool) = cond_dyn.as_bool() else {
-                continue;
-            };
-            // Build an ite from this arm's body vs. the accumulated
-            // chain. If no chain yet, this arm's body is the default
-            // — equivalent to Z3 seeing only this arm.
-            let existing = chain.clone().unwrap_or_else(|| body_dyn.clone());
-            // Sort-coerce both branches to a common sort using the
-            // first arm's sort as the target. We pick Int first,
-            // Bool next, Real last — matching the sort lattice the
-            // rest of the translator uses.
-            if let (Some(then_int), Some(else_int)) = (body_dyn.as_int(), existing.as_int()) {
-                let ite = cond_bool.ite(&then_int, &else_int);
-                chain = Some(Dynamic::from_ast(&ite));
-            } else if let (Some(then_bool), Some(else_bool)) =
-                (body_dyn.as_bool(), existing.as_bool())
-            {
-                let ite = cond_bool.ite(&then_bool, &else_bool);
-                chain = Some(Dynamic::from_ast(&ite));
-            } else if let (Some(then_real), Some(else_real)) =
-                (body_dyn.as_real(), existing.as_real())
-            {
-                let ite = cond_bool.ite(&then_real, &else_real);
-                chain = Some(Dynamic::from_ast(&ite));
-            } else {
-                // Sort mismatch — fall back to uninterpreted Int.
-                let key = format!(
-                    "match_result_{}",
-                    verum_ast::pretty::format_expr(&scrutinee_expr)
-                );
-                chain = Some(Dynamic::from_ast(&Int::new_const(key.as_str())));
-            }
+            chain = Some(match (test, chain) {
+                (Some(condition), Some(fallback)) => condition.ite(&body, &fallback),
+                _ => body,
+            });
         }
-        chain.ok_or_else(|| TranslationError::UnsupportedExpr("match with no arms".to_text()))
+        chain.ok_or_else(|| unsupported("match with no arms"))
     }
 
     /// If `expr` is a single-segment path like `xs`, return the Int
@@ -1592,15 +1607,14 @@ impl<'ctx> Translator<'ctx> {
                 self.translate_interpolated_string(handler, &parts_vec[..], interp_exprs)
             }
 
-            // Block expressions - evaluate to their final expression
+            // Ignoring a local declaration can capture an outer assumption.
             ExprKind::Block(block) => {
-                match &block.expr {
-                    Maybe::Some(expr) => self.translate_expr(expr),
-                    Maybe::None => {
-                        // Empty block - treat as unit/true
-                        let bool_val = Bool::from_bool(true);
-                        Ok(Dynamic::from_ast(&bool_val))
-                    }
+                if block.stmts.is_empty() && let Some(tail) = &block.expr {
+                    self.translate_expr(tail)
+                } else {
+                    Err(TranslationError::UnsupportedExpr(
+                        "block requires a pure tail expression".to_text(),
+                    ))
                 }
             }
 
@@ -1660,25 +1674,18 @@ impl<'ctx> Translator<'ctx> {
             .as_bool()
             .ok_or_else(|| TranslationError::TypeMismatch("condition must be boolean".to_text()))?;
 
-        // Translate then branch
-        let then_value = match &then_branch.expr {
-            Some(expr) => self.translate_expr(expr)?,
-            None => {
-                // No expression - use true
-                let bool_val = Bool::from_bool(true);
-                Dynamic::from_ast(&bool_val)
-            }
+        let (Some(tail), Some(other)) = (&then_branch.expr, else_branch) else {
+            return Err(TranslationError::UnsupportedExpr(
+                "if expression requires both branch values".to_text(),
+            ));
         };
-
-        // Translate else branch
-        let else_value = match else_branch {
-            Some(else_expr) => self.translate_expr(else_expr)?,
-            None => {
-                // No else branch - use false
-                let bool_val = Bool::from_bool(false);
-                Dynamic::from_ast(&bool_val)
-            }
-        };
+        if !then_branch.stmts.is_empty() {
+            return Err(TranslationError::UnsupportedExpr(
+                "if branch requires a pure tail expression".to_text(),
+            ));
+        }
+        let then_value = self.translate_expr(tail)?;
+        let else_value = self.translate_expr(other)?;
 
         // Create if-then-else based on types
         if let (Some(then_int), Some(else_int)) = (then_value.as_int(), else_value.as_int()) {

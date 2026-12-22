@@ -367,28 +367,13 @@ fn payload_arm(
         description: what.to_string(),
     };
 
-    // The constructor is the LAST segment; the type is either the
-    // segment before it (`Result.Ok`) or the scrutinee's own type
-    // (a bare `Ok`).
-    let segs: Vec<&str> = path
-        .segments
-        .iter()
-        .filter_map(|seg| match seg {
-            verum_ast::ty::PathSegment::Name(id) => Some(id.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    let ctor = *segs
-        .last()
-        .ok_or_else(|| decline("variant pattern with no constructor name"))?;
+    // The caller has checked the qualified constructor against the
+    // scrutinee type. A path's spelling cannot supply missing type facts.
+    let Some(verum_ast::PathSegment::Name(name)) = path.segments.last() else {
+        return Err(decline("variant pattern with no constructor name"));
+    };
+    let ctor = name.as_str();
     let scrut_type = member_type_name(scrut, env)
-        .or_else(|| {
-            if segs.len() >= 2 {
-                Some(segs[segs.len() - 2].to_string())
-            } else {
-                None
-            }
-        })
         .ok_or_else(|| decline("payload match on a scrutinee of unknown type"))?;
 
     let ctors = env
@@ -402,25 +387,10 @@ fn payload_arm(
         .ok_or_else(|| decline("payload match on an unknown constructor"))?;
 
     // The bound names, in order.
-    let bound: Vec<&verum_ast::pattern::Pattern> = match data {
-        verum_ast::pattern::VariantPatternData::Tuple(ps) => ps.iter().collect(),
-        verum_ast::pattern::VariantPatternData::Record { fields, rest } => {
-            if *rest {
-                return Err(decline("payload pattern with `..`"));
-            }
-            // A record-style field pattern may elide its sub-pattern
-            // (`Error { code }` binds `code` by its own name); this
-            // fragment only carries the explicit form, and declines
-            // the shorthand rather than guessing at the binding.
-            let mut out: Vec<&verum_ast::pattern::Pattern> = Vec::new();
-            for fp in fields.iter() {
-                match &fp.pattern {
-                    Some(p) => out.push(p),
-                    None => return Err(decline("record payload pattern using field shorthand")),
-                }
-            }
-            out
-        }
+    // Named fields can appear in any order. The registry records only
+    // positional sorts, so no record-to-position mapping is available.
+    let verum_ast::pattern::VariantPatternData::Tuple(bound) = data else {
+        return Err(decline("record payload requires a checked field mapping"));
     };
     if bound.len() != payload_sorts.len() {
         return Err(decline("payload pattern with the wrong number of bindings"));
@@ -432,9 +402,15 @@ fn payload_arm(
     // Each binding becomes a projection application, substituted into
     // the arm's body before translation.
     let mut substituted = body.clone();
+    let mut projections = verum_common::Map::new();
     for (i, pat) in bound.iter().enumerate() {
         let name = match &pat.kind {
-            PatternKind::Ident { name, .. } => name.name.as_str().to_string(),
+            PatternKind::Ident { name, by_ref: false, mutable: false, subpattern: None } => {
+                if projections.contains_key(&name.as_str()) {
+                    return Err(decline("duplicate match payload binding"));
+                }
+                name.as_str()
+            }
             PatternKind::Wildcard => continue,
             _ => return Err(decline("payload pattern binding a non-identifier")),
         };
@@ -444,11 +420,10 @@ fn payload_arm(
             format!("(declare-fun {} ({}) {})", proj, scrut_sort, payload_sorts[i]),
         );
         note_sort(aux, &payload_sorts[i]);
-        substituted = substitute_ident_with_symbol(
-            &substituted,
-            &name,
-            &format!("({} {})", proj, scrut_smt),
-        );
+        projections.insert(name, Text::from(format!("({proj} {scrut_smt})")));
+    }
+    if !projections.is_empty() {
+        substitute_projections(&mut substituted, &projections)?;
     }
 
     let disc = crate::solver_symbols::discriminant(&scrut_type, ctor);
@@ -538,21 +513,43 @@ fn note_variant_discriminant_facts(
     }
 }
 
-/// Replace a bare-path reference by a RAW SMT-LIB symbol.
-///
-/// The payload projection `(Verum!payload!Result!Ok!0 r)` is not a
-/// Verum expression, so it cannot be substituted as one. A marker
-/// expression carries it through the AST and the translator's Path arm
-/// emits it verbatim.
-fn substitute_ident_with_symbol(expr: &Expr, name: &str, symbol: &str) -> Expr {
-    let marker = Expr::new(
-        ExprKind::Path(verum_ast::ty::Path::single(verum_ast::ty::Ident::new(
-            format!("{}{}", RAW_SMT_PREFIX, symbol).as_str(),
-            expr.span,
-        ))),
-        expr.span,
-    );
-    substitute_ident_with_expr(expr, name, &marker)
+/// Substitute the whole tuple simultaneously. Skipping a nested binding
+/// would expose the outer parameter again, so decline any unmodelled scope.
+fn substitute_projections(
+    expr: &mut Expr,
+    projections: &verum_common::Map<&str, Text>,
+) -> Result<(), SmtTranslateError> {
+    use verum_ast::visit_mut::{binder_name, each_child_expr_and_item_mut};
+    let mut pending = verum_common::List::new();
+    pending.push(expr);
+    while let Some(node) = pending.pop() {
+        match &node.kind {
+            ExprKind::Path(path) => {
+                if let [verum_ast::PathSegment::Name(name)] = path.segments.as_slice()
+                    && let Some(symbol) = projections.get(&name.as_str())
+                {
+                    node.kind = ExprKind::Path(verum_ast::ty::Path::single(verum_ast::Ident::new(
+                        format!("{RAW_SMT_PREFIX}{symbol}").as_str(),
+                        node.span,
+                    )));
+                }
+                continue;
+            }
+            ExprKind::Block(block) if block.stmts.is_empty() => {}
+            ExprKind::If { condition, then_branch, .. }
+                if then_branch.stmts.is_empty()
+                    && matches!(condition.conditions.as_slice(), [verum_ast::expr::ConditionKind::Expr(_)]) => {}
+            kind => {
+                if let Some(scope) = binder_name(kind) {
+                    return Err(SmtTranslateError::UnsupportedExpr {
+                        description: format!("nested {scope} in match payload requires lexical scope"),
+                    });
+                }
+            }
+        }
+        each_child_expr_and_item_mut(node, &mut |child| pending.push(child), &mut |_| {});
+    }
+    Ok(())
 }
 
 /// Prefix marking an identifier that is really a raw SMT-LIB term.
@@ -653,15 +650,14 @@ pub fn expr_to_smtlib_env(
             then_branch,
             else_branch,
         } => {
-            // Translate condition — IfCondition may have multiple
-            // sub-conditions; we take the first Expr form.
-            let cond_smt = if let Some(verum_ast::expr::ConditionKind::Expr(e)) =
-                condition.conditions.first()
+            let cond_smt = if let [verum_ast::expr::ConditionKind::Expr(e)] =
+                condition.conditions.as_slice()
+                && then_branch.stmts.is_empty()
             {
                 expr_to_smtlib_env(e, env, aux)?
             } else {
                 return Err(SmtTranslateError::UnsupportedExpr {
-                    description: "non-expression if-condition".to_string(),
+                    description: "if requires a single expression condition and a pure tail".to_string(),
                 });
             };
 
@@ -723,78 +719,71 @@ pub fn expr_to_smtlib_env(
         // translator (`translate.rs`) and the variant-disjointness axioms, so
         // the reflected body and the goal name the same solver constant.
         //
-        // SOUNDNESS: this body is emitted as an axiom asserted TRUE, so —
-        // unlike the goal-side `translate_match`, which may safely
-        // over-approximate a match it is trying to prove — every arm must be
-        // represented EXACTLY or the whole match is refused. A guard, a
-        // payload-binding variant pattern, or any non-nullary-variant pattern
-        // makes this `Err` (conservative-refuse is always sound).
+        // A reflected body becomes an axiom. Never translate an arm body
+        // with a binding resolved as a same-named function parameter.
         ExprKind::Match { expr: scrut, arms } => {
-            use verum_ast::pattern::PatternKind;
+            use verum_ast::{PathSegment, PatternKind};
+
+            let decline = |reason: &str| SmtTranslateError::UnsupportedExpr {
+                description: reason.to_string(),
+            };
             let scrut_smt = expr_to_smtlib_env(scrut, env, aux)?;
+            let owner = member_type_name(scrut, env);
+            let variants = owner.as_ref().and_then(|name| env.variants.get(name));
+            let mut covered = verum_common::Set::new();
+            let mut has_default = false;
             let mut chain: Option<String> = None;
             for arm in arms.iter().rev() {
-                if arm.guard.is_some() {
-                    return Err(SmtTranslateError::UnsupportedExpr {
-                        description: "guarded match arm".to_string(),
-                    });
+                if arm.guard.is_some() || arm.with_clause.is_some() {
+                    return Err(decline("guarded or dependent match arm"));
                 }
-                // A PAYLOAD arm's body names the bound payload, which
-                // has no meaning until the arm is built, so its
-                // translation cannot be attempted here. Nullary arms
-                // are unaffected — they bind nothing.
-                let is_payload_arm = matches!(
-                    &arm.pattern.kind,
-                    PatternKind::Variant { data: Some(_), .. }
-                );
-                let body_smt = if is_payload_arm {
-                    String::new()
-                } else {
-                    expr_to_smtlib_env(&arm.body, env, aux)?
+                let (path, data) = match &arm.pattern.kind {
+                    PatternKind::Wildcard => {
+                        has_default = true;
+                        chain = Some(expr_to_smtlib_env(&arm.body, env, aux)?);
+                        continue;
+                    }
+                    PatternKind::Ident { .. } => {
+                        return Err(decline("match binding requires lexical scope"));
+                    }
+                    PatternKind::Variant { path, data } => (path, data.as_ref()),
+                    PatternKind::Record { path, fields, rest: false } if fields.is_empty() => {
+                        (path, None)
+                    }
+                    _ => return Err(decline("unsupported reflected match pattern")),
                 };
-                match &arm.pattern.kind {
-                    // Binds anything → the fallthrough (else) branch.
-                    PatternKind::Wildcard | PatternKind::Ident { .. } => {
-                        chain = Some(body_smt);
-                    }
-                    // A variant pattern. Nullary is a CONSTANT, so the
-                    // test is `(= k path_K.A)`. One with a payload is
-                    // not a constant: the test is a discriminant
-                    // predicate and each bound name is a projection of
-                    // the scrutinee — the same device a record field
-                    // uses, and for the same reason. The solver learns
-                    // nothing about the payload's value, only that one
-                    // scrutinee projects to one payload, which is what
-                    // an arm's body and a hypothesis about the same
-                    // value need in order to meet.
-                    PatternKind::Variant { path, data } => {
-                        if let Some(d) = data {
-                            let (cond, body) =
-                                payload_arm(scrut, &scrut_smt, path, d, &arm.body, env, aux)?;
-                            let existing = chain.clone().unwrap_or_else(|| body.clone());
-                            chain = Some(format!("(ite {} {} {})", cond, body, existing));
-                            continue;
-                        }
-                        let cond = format!("(= {} {})", scrut_smt, path_to_smtlib(path)?);
-                        let existing = chain.clone().unwrap_or_else(|| body_smt.clone());
-                        chain = Some(format!("(ite {} {} {})", cond, body_smt, existing));
-                    }
-                    // A nullary variant sometimes parses as an empty record.
-                    PatternKind::Record { path, fields, .. } if fields.is_empty() => {
-                        let cond = format!("(= {} {})", scrut_smt, path_to_smtlib(path)?);
-                        let existing = chain.clone().unwrap_or_else(|| body_smt.clone());
-                        chain = Some(format!("(ite {} {} {})", cond, body_smt, existing));
-                    }
-                    _ => {
-                        return Err(SmtTranslateError::UnsupportedExpr {
-                            description: "non-nullary-variant match pattern".to_string(),
-                        });
-                    }
+                let [PathSegment::Name(scope), PathSegment::Name(ctor)] = path.segments.as_slice()
+                else {
+                    return Err(decline("match variant requires a qualified constructor"));
+                };
+                if owner.as_deref() != Some(scope.as_str()) {
+                    return Err(decline("match variant does not belong to the scrutinee type"));
                 }
+                let (_, sorts) = variants
+                    .and_then(|entries| entries.iter().find(|(name, _)| name == ctor.as_str()))
+                    .ok_or_else(|| decline("unknown match constructor"))?;
+                covered.insert(ctor.as_str());
+                let (test, body) = match data {
+                    Some(payload) if !sorts.is_empty() => {
+                        payload_arm(scrut, &scrut_smt, path, payload, &arm.body, env, aux)?
+                    }
+                    None if sorts.is_empty() => (
+                        format!("(= {} {})", scrut_smt, path_to_smtlib(path)?),
+                        expr_to_smtlib_env(&arm.body, env, aux)?,
+                    ),
+                    _ => return Err(decline("match constructor payload mismatch")),
+                };
+                chain = Some(match chain {
+                    Some(fallback) => format!("(ite {} {} {})", test, body, fallback),
+                    None => body,
+                });
             }
-            chain.ok_or_else(|| SmtTranslateError::UnsupportedExpr {
-                description: "match with no arms".to_string(),
-            })
+            if !has_default && !variants.is_some_and(|entries| {
+                !entries.is_empty() && entries.iter().all(|(name, _)| covered.contains(&name.as_str()))
+            }) {
+                return Err(decline("reflected match is not known to be exhaustive"));
+            }
+            chain.ok_or_else(|| decline("match with no arms"))
         }
 
         // Record-field projection: `w.field` where `w`'s named type is

@@ -31,7 +31,7 @@ impl<'s> CompilationPipeline<'s> {
     pub(super) fn verify_theorem_proofs(&self, module: &Module) -> Result<()> {
         use crate::phases::contract_verification_diagnostics::ContractVerificationDiagnostic;
         use crate::phases::proof_verification::{
-            ProofVerificationPolicy, ProofVerificationResult, build_refinement_alias_map,
+            ProofVariants, ProofVerificationPolicy, ProofVerificationResult, build_refinement_alias_map,
             check_theorem_honesty_with_policy, has_draft_admit_attribute,
             verify_proof_body_with_policy,
         };
@@ -120,11 +120,24 @@ impl<'s> CompilationPipeline<'s> {
 
         use crate::phases::proof_dependencies;
         let ordered = proof_dependencies::ordered(module, None);
-        let variants = Default::default();
+        if ordered.is_empty() {
+            return Ok(());
+        }
+        let variant_facts = {
+            let registry = self.session.module_registry();
+            let modules = registry.read();
+            let siblings = modules.all_modules().map(|(_, info)| &info.ast);
+            ProofVariants::collect(module, siblings)
+        };
+        let variants = variant_facts.types.iter()
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(name, names)| (name.clone(), names.clone().into()))
+            .collect();
         let mut hints_db = HintsDatabase::with_core();
         proof_dependencies::seed_assumptions(&mut hints_db, &ordered, &alias_map, &variants);
         let mut hint_digest = blake3::Hasher::new();
         let mut proof_engine = ProofSearchEngine::with_hints(hints_db);
+        variant_facts.register_theorems(&mut proof_engine);
 
         // Refinement reflection: scan the module for pure,
         // single-expression functions and translate their bodies to
@@ -159,6 +172,7 @@ impl<'s> CompilationPipeline<'s> {
             // instead of being refused outright (T0843).
             let reflection_env = ReflectionTypeEnv::from_module(module);
             let mut registry = RefinementReflectionRegistry::new();
+            variant_facts.register_reflection(&mut registry);
             for item in &module.items {
                 if let verum_ast::ItemKind::Function(func_decl) = &item.kind {
                     if let Some(rf) = try_reflect_function_with_env(func_decl, &reflection_env) {
@@ -210,7 +224,9 @@ impl<'s> CompilationPipeline<'s> {
         let closure_cache = closure_cache
             .map(|store| {
                 let mut hash = blake3::Hasher::new();
-                serde_json::to_writer(&mut hash, module).map(|()| (store, hash.finalize()))
+                // Mounted constructor lists affect proof search even when
+                // the theorem source itself is byte-for-byte unchanged.
+                serde_json::to_writer(&mut hash, &(module, &variant_facts.types)).map(|()| (store, hash.finalize()))
             })
             .transpose()?;
 

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use verum_ast::pattern::{Pattern, PatternKind};
 use verum_ast::{BinOp, Expr, ExprKind, Ident, Path, UnOp};
 use verum_common::ToText;
-use verum_common::{Heap, List, Map, Maybe, Text};
+use verum_common::{Heap, List, Map, Maybe, OrderedSet, Set, Text};
 
 use crate::context::Context;
 use crate::option_to_maybe;
@@ -1357,6 +1357,43 @@ impl GoalFingerprint {
 /// prove goals. Implements iterative deepening depth-first search
 /// with cycle detection for completeness.
 ///
+/// Declaration evidence for the finite, nullary fragment. A bare list of
+/// names cannot certify pairwise inequality (duplicates would prove false).
+#[derive(Debug)]
+pub struct FiniteVariant {
+    owner: Text,
+    constructors: List<Text>,
+}
+
+impl FiniteVariant {
+    pub fn from_declaration(td: &verum_ast::decl::TypeDecl) -> Maybe<Self> {
+        let verum_ast::decl::TypeDeclBody::Variant(variants) = &td.body else {
+            return None;
+        };
+        let mut seen = Set::new();
+        let finite = !variants.is_empty()
+            && td.generics.is_empty()
+            && td.value_params.is_empty()
+            && td.generic_where_clause.is_none()
+            && td.meta_where_clause.is_none()
+            && variants.iter().all(|v| {
+                v.data.is_none()
+                    && v.path_endpoints.is_none()
+                    && v.generic_params.is_empty()
+                    && v.where_clause.is_none()
+                    && seen.insert(v.name.name.clone())
+            });
+        finite.then(|| Self {
+            owner: td.name.name.clone(),
+            constructors: variants.iter().map(|v| v.name.name.clone()).collect(),
+        })
+    }
+
+    pub fn constructors(&self) -> &[Text] {
+        &self.constructors
+    }
+}
+
 /// Automated proof search engine using iterative deepening DFS with backtracking
 /// and cycle detection. The search strategy tries tactics in priority order:
 /// 1. assumption (hypothesis matches goal)
@@ -1419,11 +1456,10 @@ pub struct ProofSearchEngine {
     /// sort name) in SMT-LIB form.
     callee_signatures: std::collections::HashMap<Text, (Vec<Text>, Text)>,
 
-    /// Module-level axiom expressions. Asserted on the solver
-    /// before every goal check. Populated from
-    /// `ProofSearchEngine::register_axiom` — e.g. variant
-    /// disjointness facts derived from `type T is A | B | C;`
-    /// declarations.
+    /// Local, validated enums. Every fresh solver receives a single
+    /// n-ary distinct constraint per owner, independent of the goal count.
+    local_distinct: OrderedSet<Text>,
+    /// Other module facts supplied to the tactic verifier.
     module_axioms: Vec<verum_ast::Expr>,
 
     /// Variant-type registry: maps a variant type's unqualified
@@ -1508,6 +1544,7 @@ impl ProofSearchEngine {
             value_type_bindings: std::collections::HashMap::new(),
             value_sort_bindings: std::collections::HashMap::new(),
             callee_signatures: std::collections::HashMap::new(),
+            local_distinct: OrderedSet::new(),
             module_axioms: Vec::new(),
             variant_map: std::collections::HashMap::new(),
             variant_recursive_args: std::collections::HashMap::new(),
@@ -1532,6 +1569,7 @@ impl ProofSearchEngine {
             value_type_bindings: std::collections::HashMap::new(),
             value_sort_bindings: std::collections::HashMap::new(),
             callee_signatures: std::collections::HashMap::new(),
+            local_distinct: OrderedSet::new(),
             module_axioms: Vec::new(),
             variant_map: std::collections::HashMap::new(),
             variant_recursive_args: std::collections::HashMap::new(),
@@ -1623,12 +1661,7 @@ impl ProofSearchEngine {
         self.value_sort_bindings.insert(value, sort_name);
     }
 
-    /// Register a module-level axiom expression that will be
-    /// asserted on every solver context this engine builds.
-    /// Used for variant-disjointness axioms (`T.A != T.B` for
-    /// every pair of constructors of a variant type) and any
-    /// other module-scope facts that aren't expressible as
-    /// function reflections.
+    /// Register another module-level axiom for tactic discharge.
     pub fn register_axiom(&mut self, expr: verum_ast::Expr) {
         self.module_axioms.push(expr);
     }
@@ -1643,7 +1676,28 @@ impl ProofSearchEngine {
     /// hypothesis-elaboration pass to emit exhaustiveness facts
     /// for parameters typed as a variant.
     pub fn register_variant_type(&mut self, type_name: Text, ctors: Vec<Text>) {
+        // A new generic registration cannot inherit previous local evidence.
+        self.local_distinct.remove(&type_name);
         self.variant_map.insert(type_name, ctors);
+    }
+
+    pub fn register_local_variant(&mut self, variant: &FiniteVariant) {
+        self.register_variant_type(variant.owner.clone(), variant.constructors.clone().into());
+        if variant.constructors.len() > 1 {
+            self.local_distinct.insert(variant.owner.clone());
+        }
+    }
+
+    fn solver_with_variants(&self, context: &Context) -> z3::Solver {
+        use z3::ast::{Ast, Dynamic};
+        let solver = context.solver();
+        for owner in &self.local_distinct {
+            // Registration and replacement maintain this subset of variant_map.
+            let names = &self.variant_map[owner];
+            let constants = Translator::variant_constants(owner.as_str(), names.iter().map(|n| n.as_str()));
+            solver.assert(Dynamic::distinct(constants.as_slice()));
+        }
+        solver
     }
 
     /// Register recursion metadata for a previously-registered variant
@@ -2014,7 +2068,7 @@ impl ProofSearchEngine {
         //  Unsat → no counterexample → goal is valid (proven).
         //  Sat → counterexample exists → goal is not valid.
         //  Unknown→ solver could not decide in its resource budget.
-        let solver = context.solver();
+        let solver = self.solver_with_variants(context);
         solver.assert(z3_bool.not());
 
         // The AST path's query, on the SAME side channel the SMT-LIB
@@ -3937,7 +3991,7 @@ impl ProofSearchEngine {
         };
 
         // Create solver and check
-        let solver = context.solver();
+        let solver = self.solver_with_variants(context);
 
         // Inject reflected user-function axioms (refinement
         // reflection). The registry is rendered as a single
@@ -3966,8 +4020,7 @@ impl ProofSearchEngine {
             solver.assert(&axiom);
         }
 
-        // Inject module-level axioms — variant disjointness,
-        // user-registered facts. Translate each to Z3 here so
+        // Inject other user-registered facts. Translate each to Z3 here so
         // they're visible alongside the goal. Translation
         // failures emit a tracing::warn! so the user sees which
         // axiom dropped out of the solver context — pre-fix the
@@ -6688,7 +6741,7 @@ impl ProofSearchEngine {
         };
 
         // Create solver and check
-        let solver = context.solver();
+        let solver = self.solver_with_variants(context);
         solver.assert(&z3_bool);
 
         match solver.check() {

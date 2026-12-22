@@ -1609,6 +1609,24 @@ pub fn verify_proof_body_with_policy(
                 // the same name, and moving it here is what stopped it
                 // being asked at all.
                 if let Some(tn) = &type_name {
+                    // The SMT registry is nominal. A theorem-local type
+                    // parameter is not the same declaration, even when the
+                    // two spellings coincide. Do not grant it case facts.
+                    if shadows_variant(theorem, tn) && engine.variant_map().contains_key(&Text::from(tn.as_str())) {
+                        let mut unproved = List::new();
+                        let mut suggestions = List::new();
+                        suggestions.push(Text::from("Rename the type parameter to distinguish it from the variant type"));
+                        unproved.push(UnprovedSubgoal {
+                            goal: Text::from(format!("type parameter `{tn}` shadows a registered variant type")),
+                            hypotheses: List::new(),
+                            suggestions,
+                        });
+                        return ProofVerificationResult::Failed {
+                            kind: ProofFailureKind::Unproved,
+                            verified_steps: List::new(),
+                            unproved,
+                        };
+                    }
                     engine.register_value_type(name.name.clone(), Text::from(tn.as_str()));
                 }
                 // A Bool parameter must be known to be Bool: `cases b`
@@ -1682,7 +1700,7 @@ pub fn verify_proof_body_with_policy(
                     || (sort.starts_with("Verum!")
                         && type_name
                             .as_deref()
-                            .is_some_and(|n| declared_types.contains(n)));
+                            .is_some_and(|n| declared_types.contains(n) || engine.variant_map().contains_key(&Text::from(n))));
                 if safe_sort {
                     engine.register_value_sort(name.name.clone(), Text::from(sort.as_str()));
                 }
@@ -2661,6 +2679,16 @@ pub fn propositional_witness_hypotheses(theorem: &TheoremDecl) -> Vec<Expr> {
     out
 }
 
+fn shadows_variant(theorem: &TheoremDecl, owner: &str) -> bool {
+    use verum_ast::ty::GenericParamKind;
+    theorem.generics.iter().any(|param| match &param.kind {
+        GenericParamKind::Type { name, .. }
+        | GenericParamKind::HigherKinded { name, .. }
+        | GenericParamKind::KindAnnotated { name, .. } => name.as_str() == owner,
+        _ => false,
+    })
+}
+
 /// Emit exhaustiveness hypotheses for every parameter typed as a
 /// declared variant type. Given a parameter `p: T` where
 /// `T is A | B | C`, produce the expression
@@ -2697,6 +2725,9 @@ pub fn variant_exhaustiveness_hypotheses(
         let Some(type_id) = path.as_ident() else {
             continue;
         };
+        if shadows_variant(theorem, type_id.name.as_str()) {
+            continue;
+        }
         let Some(ctors) = variant_map.get(&type_id.name) else {
             continue;
         };
@@ -2730,20 +2761,31 @@ pub fn variant_exhaustiveness_hypotheses(
             )
         };
 
-        // OR them together.
-        let mut disj = make_disjunct(&ctors[0]);
-        for c in &ctors[1..] {
-            let next = make_disjunct(c);
-            disj = Expr::new(
-                ExprKind::Binary {
-                    op: verum_ast::BinOp::Or,
-                    left: Heap::new(disj),
-                    right: Heap::new(next),
-                },
-                ty.span,
-            );
+        // Pair adjacent terms bottom up. Even a generated enum with thousands
+        // of cases must not introduce a linear-depth walk in AST clone or drop.
+        let mut layer: List<_> = ctors.iter().map(make_disjunct).collect();
+        while layer.len() > 1 {
+            let mut next = List::with_capacity(layer.len().div_ceil(2));
+            let mut terms = layer.into_iter();
+            while let Some(left) = terms.next() {
+                let Some(right) = terms.next() else {
+                    next.push(left);
+                    break;
+                };
+                next.push(Expr::new(
+                    ExprKind::Binary {
+                        op: verum_ast::BinOp::Or,
+                        left: Heap::new(left),
+                        right: Heap::new(right),
+                    },
+                    ty.span,
+                ));
+            }
+            layer = next;
         }
-        out.push(disj);
+        if let Some(disjunction) = layer.pop() {
+            out.push(disjunction);
+        }
     }
     out
 }
@@ -2843,74 +2885,8 @@ fn collect_refinements(
 // Variant disjointness — architectural treatment of algebraic data types
 // ---------------------------------------------------------------------------
 
-/// For every `type T is A | B | C;` declaration in the module,
-/// generate pairwise-distinctness axioms: `T.A != T.B`, `T.A != T.C`,
-/// `T.B != T.C`. These are asserted on the solver before every
-/// theorem check so claims like `theorem t(): T.A != T.B` close
-/// automatically, and so a `match` ite-chain's branch-selection
-/// logic has the right discriminator semantics.
-///
-/// The lowering matches the translator's Path-translation scheme:
-/// the qualified name `T.A` pretty-prints to `T.A` and emits
-/// `Int::new_const("path_T.A")`. Disjointness is therefore
-/// `path_T.A != path_T.B` at the Z3 level — no dedicated ADT sort
-/// required. Exhaustiveness (every value equals some constructor)
-/// is NOT emitted because it would need a universal over the
-/// variant sort, which we don't model; the `match` translator's
-/// ite-chain handles exhaustiveness indirectly when the user
-/// enumerates all constructors.
-pub fn variant_disjointness_axioms(module: &verum_ast::Module) -> Vec<Expr> {
-    use verum_ast::ItemKind;
-    use verum_ast::decl::TypeDeclBody;
-
-    let mut axioms: Vec<Expr> = Vec::new();
-    for item in &module.items {
-        if let ItemKind::Type(td) = &item.kind {
-            if let TypeDeclBody::Variant(variants) = &td.body {
-                if variants.len() < 2 {
-                    continue;
-                }
-                let type_name = td.name.name.as_str();
-                let type_span = td.span;
-
-                // Build the qualified-path Expr `T.A` for each
-                // variant. The translator's path-translation key
-                // matches `path_<joined_segments>` so we do the
-                // same canonical construction here.
-                let make_variant_path = |v_name: &verum_common::Text| -> Expr {
-                    let type_ident = verum_ast::ty::Ident::new(type_name, type_span);
-                    let variant_ident = verum_ast::ty::Ident::new(v_name.as_str(), type_span);
-                    let path = verum_ast::ty::Path::new(
-                        List::from_iter([
-                            verum_ast::ty::PathSegment::Name(type_ident),
-                            verum_ast::ty::PathSegment::Name(variant_ident),
-                        ]),
-                        type_span,
-                    );
-                    Expr::new(ExprKind::Path(path), type_span)
-                };
-
-                // Pairwise `A != B` for all distinct pairs.
-                for i in 0..variants.len() {
-                    for j in (i + 1)..variants.len() {
-                        let a = make_variant_path(&variants[i].name.name);
-                        let b = make_variant_path(&variants[j].name.name);
-                        let ne = Expr::new(
-                            ExprKind::Binary {
-                                op: verum_ast::BinOp::Ne,
-                                left: Heap::new(a),
-                                right: Heap::new(b),
-                            },
-                            type_span,
-                        );
-                        axioms.push(ne);
-                    }
-                }
-            }
-        }
-    }
-    axioms
-}
+mod variants;
+pub(crate) use variants::ProofVariants;
 
 // ---------------------------------------------------------------------------
 // Module-scoped lemma / axiom registration

@@ -201,7 +201,7 @@ fn is_self_plus_nonneg(e: &Expr, name: &str) -> bool {
 fn declared_sort_of(
     ty: &verum_ast::ty::Type,
     record_layouts: &std::collections::HashMap<String, std::collections::HashMap<String, (String, Option<String>)>>,
-    variant_names: &[(Text, Vec<Text>)],
+    variant_names: &[(Text, List<Text>)],
     positional_layouts: &std::collections::HashMap<String, Vec<(String, Option<String>)>>,
 ) -> (Text, Option<String>) {
     let (sort_name, type_name) = verum_smt::expr_to_smtlib::type_to_sort_and_name(ty);
@@ -503,41 +503,14 @@ impl<'s> VerifyCommand<'s> {
             reflection_env.absorb_types_from(other);
         }
 
-        // Variant-type registry — (name, ctor-names) for every
-        // `type T is A | B | C;`, from this module and every sibling,
-        // this module's own first so a local name wins. Built HERE
-        // rather than beside its other consumers because the signature
-        // rule below needs it: what counts as a DECLARED SHAPE has to
-        // be one predicate, or a signature and a theorem parameter
-        // disagree about the same type.
-        let mut variant_registry: Vec<(Text, Vec<Text>)> = Vec::new();
-        let collect_variants = |m: &Module, out: &mut Vec<(Text, Vec<Text>)>| {
-            for item in &m.items {
-                if let ItemKind::Type(td) = &item.kind
-                    && let verum_ast::decl::TypeDeclBody::Variant(vs) = &td.body
-                {
-                    let name = Text::from(td.name.name.as_str());
-                    if out.iter().any(|(t, _)| *t == name) {
-                        continue;
-                    }
-                    let ctors: Vec<Text> = vs
-                        .iter()
-                        .map(|v| Text::from(v.name.name.as_str()))
-                        .collect();
-                    out.push((name, ctors));
-                }
-            }
-        };
-        collect_variants(&module, &mut variant_registry);
-        for other in &sibling_modules {
-            collect_variants(other, &mut variant_registry);
-        }
+        let variant_facts = crate::phases::proof_verification::ProofVariants::collect(module, &sibling_modules);
+        let variant_registry = &variant_facts.types;
 
         let sort_of_declared = |ty: &verum_ast::ty::Type| -> Text {
             declared_sort_of(
                 ty,
                 &reflection_env.record_fields,
-                &variant_registry,
+                variant_registry,
                 &reflection_env.positional,
             )
             .0
@@ -612,34 +585,16 @@ impl<'s> VerifyCommand<'s> {
                 skip.missing_symbol.as_str(),
             );
         }
-        // Variant disjointness axioms: for every `type T is A | B
-        // | C;`, emit `T.A != T.B`, `T.A != T.C`, `T.B != T.C`.
-        // These are asserted on the solver so claims like
-        //  theorem variants_distinct(): T.A != T.B
-        // close automatically.
-        let variant_axioms = crate::phases::proof_verification::variant_disjointness_axioms(module);
-
-        // Variant-type registry — (name, ctor-names) pairs for
-        // every `type T is A | B | C;`. Threaded to each theorem
-        // so the hypothesis layer can emit exhaustiveness claims.
-        // The reflection registry needs the same set: a `path_K.A`
-        // constant inside a reflected body is declared with `K`'s sort,
-        // and the goal side gives the same constant the same sort
-        // through `ProofSearchEngine::register_variant_type`. Two
-        // spellings of one constant is what silenced every axiom in a
-        // module that reflected a `match` (T0902).
-        for (tname, _) in &variant_registry {
-            reflection_registry.register_variant_type_name(tname.clone());
-        }
+        variant_facts.register_reflection(&mut reflection_registry);
         debug!(
             "CLI verify: siblings={} record_shapes={} variants={} \
-             refinement={} signatures={} variant_axioms={}",
+             refinement={} signatures={} variant_distinct_groups={}",
             sibling_modules.len(),
             reflection_env.record_fields.len(),
             variant_registry.len(),
             reflection_registry.len(),
             callee_signatures_for_module.len(),
-            variant_axioms.len(),
+            variant_facts.distinct_group_count(),
         );
 
         // Contract table for BODY-OBLIGATION generation (Step 3 of
@@ -653,7 +608,10 @@ impl<'s> VerifyCommand<'s> {
 
         use crate::phases::proof_dependencies;
         let ordered = proof_dependencies::ordered(module, filter);
-        let variants = variant_registry.iter().cloned().collect();
+        let variants = variant_registry.iter()
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(name, names)| (name.clone(), names.clone().into()))
+            .collect();
         let mut module_hints = verum_smt::proof_search::HintsDatabase::new();
         proof_dependencies::seed_assumptions(&mut module_hints, &ordered, &alias_map, &variants);
         let functions = module.items.iter().filter(|item|
@@ -681,7 +639,7 @@ impl<'s> VerifyCommand<'s> {
                     &reflection_registry,
                     &callee_signatures_for_module,
                     &contract_table,
-                    &variant_registry,
+                    variant_registry,
                     &mut module_properties,
                 );
                 let Some(result) = result.transpose() else {
@@ -808,8 +766,7 @@ impl<'s> VerifyCommand<'s> {
                 &reflection_registry,
                 &callee_signatures_for_module,
                 &reflection_env.record_fields,
-                &variant_axioms,
-                &variant_registry,
+                &variant_facts,
                 &reflection_env.positional,
             );
 
@@ -872,8 +829,7 @@ impl<'s> VerifyCommand<'s> {
             String,
             std::collections::HashMap<String, (String, Option<String>)>,
         >,
-        variant_axioms: &[Expr],
-        variant_registry: &[(Text, Vec<Text>)],
+        variant_facts: &crate::phases::proof_verification::ProofVariants,
         positional_layouts: &std::collections::HashMap<String, Vec<(String, Option<String>)>>,
     ) -> VerificationResult {
         let start = Instant::now();
@@ -963,7 +919,7 @@ impl<'s> VerifyCommand<'s> {
                 // defaulted to anyway — so writing it down changes
                 // nothing except that the sort now has ONE source.
                 let (sort_name, type_name) =
-                    declared_sort_of(ty, record_layouts, variant_registry, positional_layouts);
+                    declared_sort_of(ty, record_layouts, &variant_facts.types, positional_layouts);
                 proof_engine.register_value_sort(name.name.clone(), sort_name);
                 if let Some(tn) = type_name {
                     proof_engine
@@ -982,22 +938,7 @@ impl<'s> VerifyCommand<'s> {
             );
         }
 
-        // Register variant-disjointness axioms (computed once per
-        // module, passed in via `variant_axioms`). Each pair of
-        // variants `T.A` / `T.B` gets an axiom `T.A != T.B` so
-        //  theorem variants_distinct(): T.A != T.B
-        // closes by SMT.
-        for ax in variant_axioms {
-            proof_engine.register_axiom(ax.clone());
-        }
-
-        // Register the variant-type registry so the hypothesis-
-        // elaboration pass can emit exhaustiveness claims for
-        // parameters typed as variants. Data is passed in as a
-        // pre-computed (type-name, ctors) list.
-        for (tname, ctors) in variant_registry {
-            proof_engine.register_variant_type(tname.clone(), ctors.clone());
-        }
+        variant_facts.register_theorems(&mut proof_engine);
 
         // Determine anti-reward-hacking & admit policy for this theorem.
         let opts = self.session.options();
@@ -1108,7 +1049,7 @@ impl<'s> VerifyCommand<'s> {
         reflection_registry: &verum_smt::refinement_reflection::RefinementReflectionRegistry,
         callee_signatures_for_module: &[(Text, Vec<Text>, Text)],
         contract_table: &verum_verification::SymbolTable,
-        variant_registry: &[(Text, Vec<Text>)],
+        variant_registry: &[(Text, List<Text>)],
         module_properties: &mut verum_types::computational_properties::PropertyInferrer,
     ) -> Result<Maybe<verum_smt::ProofResult>, VerifyError> {
         let start = Instant::now();
