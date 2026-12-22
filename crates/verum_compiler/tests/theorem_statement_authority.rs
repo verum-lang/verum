@@ -371,7 +371,7 @@ fn shared_helper_graphs_preserve_symbolic_arguments_and_dead_branches() {
             theorem,
             &theorem.proposition,
             Some(&module),
-        );
+        ).map(|reason| reason.to_string());
         if expected_witness {
             assert!(
                 result.as_deref().is_some_and(|m| m.contains("n = 0")),
@@ -402,7 +402,7 @@ fn signed_division_and_remainder_use_executable_truncation() {
             theorem,
             &theorem.proposition,
             Some(&module),
-        );
+        ).map(|reason| reason.to_string());
         match failure {
             Some(evidence) => assert!(
                 verdict.as_ref().is_some_and(|m| m.contains(evidence)),
@@ -445,7 +445,7 @@ fn signed_word_refutation_matches_vbc_bitwise_and_shift_counts() {
                 theorem,
                 &theorem.proposition,
                 Some(&module),
-            );
+            ).map(|reason| reason.to_string());
             if negate {
                 let witness = verdict.expect("negation must be refuted");
                 assert!(witness.contains("counterexample"), "{source}: {witness}");
@@ -480,7 +480,7 @@ fn signed_word_refutation_keeps_untranslated_bit_operands_inconclusive() {
             theorem,
             &theorem.proposition,
             Some(&module),
-        );
+        ).map(|reason| reason.to_string());
         assert!(
             verdict
                 .as_deref()
@@ -512,7 +512,7 @@ fn only_unconditionally_asserted_word_equalities_specialize_helper_calls() {
             theorem,
             &theorem.proposition,
             Some(&module),
-        );
+        ).map(|reason| reason.to_string());
         match failure {
             None => assert_eq!(result, None),
             Some(expected) => assert!(
@@ -541,4 +541,40 @@ fn a_named_rewrite_location_must_exist_in_the_source_context() {
         matches!(bad, ProofVerificationResult::Failed { .. }),
         "{bad:?}"
     );
+}
+
+#[test]
+fn tactic_alternatives_cannot_turn_an_exhausted_budget_into_success() {
+    use verum_common::{Heap, List};
+    use verum_smt::proof_search::{ProofError, ProofGoal, ProofTactic as T, SolverStop};
+
+    let module = FastParser::new()
+        .parse_module_str("theorem t(): true proof by auto;", FileId::new(0))
+        .unwrap();
+    let ItemKind::Theorem(theorem) = &module.items[0].kind else {
+        unreachable!()
+    };
+    let goal = ProofGoal::new(theorem.proposition.as_ref().clone());
+    let expired = || T::Smt {
+        solver: None,
+        timeout_ms: Some(0),
+    };
+    let mut engine = ProofSearchEngine::new();
+    for tactic in [
+        T::Try(Heap::new(expired())),
+        T::Alt(Heap::new(expired()), Heap::new(T::Done)),
+        T::First(List::from_iter([expired(), T::Done])),
+        T::Repeat(Heap::new(expired())),
+    ] {
+        let result = engine.execute_tactic(&tactic, &goal);
+        assert!(
+            matches!(result, Err(ProofError::SmtStopped(SolverStop::Timeout))),
+            "{result:?}"
+        );
+    }
+    let ordinary = T::Fail {
+        message: "SmtTimeout".into(),
+    };
+    let alternate = T::Alt(Heap::new(ordinary), Heap::new(T::Done));
+    assert!(engine.execute_tactic(&alternate, &goal).unwrap().is_empty());
 }

@@ -1,7 +1,7 @@
 //! Refutation of scalar source theorems in the executable signed-word domain.
 //! A model of the negated source judgment can disqualify a proposed proof.
 //! This check never supplies a proof body or grants kernel authority.
-use crate::Context;
+use crate::{Context, proof_search::SolverStop};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use verum_ast::decl::{FunctionBody, FunctionParam, FunctionParamKind, TheoremDecl, TypeDeclBody};
@@ -581,6 +581,17 @@ impl Encoding<'_> {
     }
 }
 
+/// Only a model of the exact source judgment is a source counterexample.
+#[derive(Debug, thiserror::Error)]
+pub enum Refutation {
+    #[error("{0}")]
+    Counterexample(verum_common::Text),
+    #[error("{0}")]
+    Inconclusive(verum_common::Text),
+    #[error("signed-word verification inconclusive: {0}")]
+    Stopped(SolverStop),
+}
+
 /// Check the negated judgment only when all source inputs, hypotheses, calls
 /// and the conclusion admit an exact total-word translation. No uninterpreted
 /// fallback, tactic hint or reflected integer axiom participates in this query.
@@ -589,7 +600,7 @@ pub fn refute(
     theorem: &TheoremDecl,
     conclusion: &Expr,
     module: Option<&Module>,
-) -> Option<String> {
+) -> verum_common::Maybe<Refutation> {
     let incomplete = |enc: &Encoding<'_>| {
         needs_word_check(theorem, conclusion, module).then(|| {
             let reason = if enc.remaining == 0 {
@@ -599,10 +610,10 @@ pub fn refute(
             } else {
                 "source operation or type has no exact total-word translation"
             };
-            match enc.stopped_at {
+            Refutation::Inconclusive(match enc.stopped_at {
                 Some(span) => format!("signed-word verification inconclusive: {reason} at {span}"),
                 None => format!("signed-word verification inconclusive: {reason}"),
-            }
+            }.into())
         })
     };
     let mut enc = Encoding {
@@ -663,6 +674,13 @@ pub fn refute(
     if !enc.has_words {
         return None;
     }
+    if ctx
+        .config()
+        .timeout
+        .is_some_and(|limit| limit.as_millis() == 0)
+    {
+        return Some(Refutation::Stopped(SolverStop::Timeout));
+    }
     let solver = ctx.solver();
     for hyp in hypotheses {
         solver.assert(hyp);
@@ -670,10 +688,9 @@ pub fn refute(
     solver.assert(goal.not());
     match solver.check() {
         z3::SatResult::Unsat => None,
-        z3::SatResult::Unknown => Some(format!(
-            "signed-word verification inconclusive: {}",
-            solver.get_reason_unknown().unwrap_or_default()
-        )),
+        z3::SatResult::Unknown => Some(Refutation::Stopped(SolverStop::from_z3(
+            solver.get_reason_unknown().as_deref(),
+        ))),
         z3::SatResult::Sat => {
             let model = solver.get_model();
             let inputs = enc
@@ -690,10 +707,10 @@ pub fn refute(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            Some(format!(
+            Some(Refutation::Counterexample(format!(
                 "counterexample in signed {}-bit source arithmetic ({inputs})",
                 i64::BITS
-            ))
+            ).into()))
         }
     }
 }

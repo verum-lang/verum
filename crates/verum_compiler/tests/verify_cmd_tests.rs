@@ -314,3 +314,97 @@ fn conditional_simplification_retains_every_used_premise() {
     assert_eq!((invalid.tactic_checked, invalid.failed), (1, 1));
     assert_eq!(cmd.run_to_report(Some("missing")).unwrap().to_json().failed, 1);
 }
+
+#[test]
+fn theorem_report_keeps_timeouts_separate_from_source_counterexamples() {
+    use verum_compiler::verify_cmd::VerifyCommand;
+    use verum_compiler::{CompilerOptions, Session};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("outcomes.vr");
+    std::fs::write(
+        &input,
+        "@no_implicit_prelude module test.outcomes;
+        theorem wrong(x:Int) requires x == 7 : x == 8 proof by auto;
+        theorem unsupported(x:Int): x / 0 == 9 proof by fail(\"SMT timeout\");
+        theorem unfinished(b:Bool): b proof by fail(\"SmtTimeout\");",
+    )
+    .unwrap();
+    let mut session = Session::new(CompilerOptions {
+        input: input.clone(),
+        ..Default::default()
+    });
+    let report = VerifyCommand::new(&mut session)
+        .run_to_report(None)
+        .unwrap();
+    let json = report.to_json();
+    assert_eq!((json.failed, json.timeout, json.proved), (3, 0, 0));
+    let row = |name: &str| json.results.iter().find(|r| r.function == name).unwrap();
+    let wrong = row("theorem wrong");
+    assert_eq!(wrong.status, "failed");
+    assert!(
+        wrong
+            .counterexample
+            .as_deref()
+            .is_some_and(|s| s.contains("x = 7"))
+    );
+    let unsupported = row("theorem unsupported");
+    assert_eq!(unsupported.status, "inconclusive");
+    assert!(unsupported.counterexample.is_none());
+    assert!(
+        unsupported
+            .diagnostic
+            .as_deref()
+            .is_some_and(|s| s.contains("inconclusive"))
+    );
+    assert!(row("theorem unfinished").counterexample.is_none());
+    assert_eq!(row("theorem unfinished").status, "failed");
+
+    // A spent budget is deterministic. Waiting for a hard query to cross
+    // a particular millisecond boundary would be flaky and machine-dependent.
+    std::fs::write(
+        &input,
+        "@no_implicit_prelude module test.outcomes;
+        theorem automatic(x:Int): x == 1 proof by auto;
+        theorem explicit(x:Int): x == 1 proof by smt;
+        theorem nested(x:Int): (x == 1) && (x == 2) proof by auto;",
+    )
+    .unwrap();
+    let mut session = Session::new(CompilerOptions {
+        input,
+        smt_timeout_secs: 0,
+        ..Default::default()
+    });
+    let report = VerifyCommand::new(&mut session)
+        .run_to_report(None)
+        .unwrap();
+    assert_eq!(report.failed_names().len(), 3);
+    assert_eq!((report.num_failed(), report.num_timeout()), (0, 3));
+    let encoded = serde_json::to_value(report.to_json()).unwrap();
+    assert_eq!(encoded["timeout"], 3);
+    assert_eq!(encoded["failed"], 0);
+    for result in encoded["results"].as_array().unwrap() {
+        assert_eq!(result["status"], "timeout");
+        assert!(result["counterexample"].is_null());
+    }
+}
+
+#[test]
+fn backend_stop_classification_uses_the_solver_response_only() {
+    use verum_compiler::phases::proof_verification::ProofFailureKind;
+    use verum_smt::proof_search::SolverStop;
+    for (reason, expected) in [
+        (Some("timeout"), ProofFailureKind::Timeout),
+        (Some("canceled"), ProofFailureKind::Interrupted),
+        (Some("interrupted"), ProofFailureKind::Interrupted),
+        (
+            Some("incomplete quantifiers"),
+            ProofFailureKind::Inconclusive,
+        ),
+        (Some("not a timeout"), ProofFailureKind::Inconclusive),
+        (None, ProofFailureKind::Inconclusive),
+    ] {
+        let stop = SolverStop::from_z3(reason);
+        assert_eq!(ProofFailureKind::from(&stop), expected, "{reason:?}");
+    }
+}

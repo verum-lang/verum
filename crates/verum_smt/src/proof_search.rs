@@ -1267,14 +1267,36 @@ struct SimpleConstructor {
 
 // ==================== Proof Errors ====================
 
+/// A solver stop is not a satisfying model. Read the backend's reason
+/// directly while the query is live, never a rendered tactic diagnostic.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum SolverStop {
+    #[error("SMT solver timed out")]
+    Timeout,
+    #[error("SMT solver was interrupted")]
+    Interrupted,
+    #[error("SMT solver could not decide: {0}")]
+    Unknown(Text),
+}
+
+impl SolverStop {
+    pub fn from_z3(reason: Maybe<&str>) -> Self {
+        match reason {
+            Some("timeout") => Self::Timeout,
+            Some("canceled" | "cancelled" | "interrupted") => Self::Interrupted,
+            _ => Self::Unknown(reason.unwrap_or("unknown").into()),
+        }
+    }
+}
+
 /// Proof verification errors
 #[derive(Debug, thiserror::Error, Clone)]
 pub enum ProofError {
     #[error("Tactic failed: {0}")]
     TacticFailed(Text),
 
-    #[error("SMT timeout")]
-    SmtTimeout,
+    #[error(transparent)]
+    SmtStopped(#[from] SolverStop),
 
     #[error("Invalid proof term: {0}")]
     InvalidProof(Text),
@@ -1287,6 +1309,17 @@ pub enum ProofError {
 
     #[error("Not an equality: {0}")]
     NotEquality(Text),
+}
+
+impl ProofError {
+    // A rejected alternative is backtrackable. A cancellation or a spent
+    // budget must unwind the whole combinator without launching more work.
+    fn allow_retry(self) -> Result<(), Self> {
+        match self {
+            Self::SmtStopped(SolverStop::Timeout | SolverStop::Interrupted) => Err(self),
+            _ => Ok(()),
+        }
+    }
 }
 
 // ==================== Proof Search Engine ====================
@@ -2325,7 +2358,8 @@ impl ProofSearchEngine {
             // Tactic combinators
             ProofTactic::Try(t) => {
                 // Try tactic, return original goal if fails
-                self.execute_tactic(t, goal).or_else(|_| {
+                self.execute_tactic(t, goal).or_else(|failure| {
+                    failure.allow_retry()?;
                     let mut goals = List::new();
                     goals.push(goal.clone());
                     Ok(goals)
@@ -2351,14 +2385,17 @@ impl ProofSearchEngine {
             }
             ProofTactic::Alt(t1, t2) => {
                 // Try t1, if it fails try t2
-                self.execute_tactic(t1, goal)
-                    .or_else(|_| self.execute_tactic(t2, goal))
+                self.execute_tactic(t1, goal).or_else(|failure| {
+                    failure.allow_retry()?;
+                    self.execute_tactic(t2, goal)
+                })
             }
             ProofTactic::First(tactics) => {
                 // Try each tactic in order until one succeeds
                 for t in tactics {
-                    if let Ok(goals) = self.execute_tactic(t, goal) {
-                        return Ok(goals);
+                    match self.execute_tactic(t, goal) {
+                        Ok(goals) => return Ok(goals),
+                        Err(failure) => failure.allow_retry()?,
                     }
                 }
                 Err(ProofError::TacticFailed(
@@ -2458,7 +2495,8 @@ impl ProofSearchEngine {
                         // Empty goals means goal was closed
                         made_progress = true;
                     }
-                    Err(_) => {
+                    Err(failure) => {
+                        failure.allow_retry()?;
                         next_goals.push(g.clone());
                     }
                 }
@@ -3060,8 +3098,10 @@ impl ProofSearchEngine {
             g
         };
 
-        if let Ok(sub) = self.try_smt(&Maybe::None, &Maybe::None, &simplified_goal) {
-            return Ok(sub);
+        match self.try_smt(&Maybe::None, &Maybe::None, &simplified_goal) {
+            Ok(sub) => return Ok(sub),
+            Err(stop @ ProofError::SmtStopped(_)) => return Err(stop),
+            Err(_) => {}
         }
 
         if Self::expr_eq(&goal.goal, &simplified) {
@@ -3535,11 +3575,9 @@ impl ProofSearchEngine {
             hypotheses: goal.hypotheses.clone(),
             label: Maybe::Some("if-cond-probe".to_text()),
         };
-        if self
-            .try_smt(&no_solver, &probe_timeout, &cond_probe)
-            .is_ok()
-        {
-            return self.execute_tactic(then_branch, goal);
+        match self.try_smt(&no_solver, &probe_timeout, &cond_probe) {
+            Ok(_) => return self.execute_tactic(then_branch, goal),
+            Err(failure) => failure.allow_retry()?,
         }
         let neg_cond = Expr::new(
             ExprKind::Unary {
@@ -3553,11 +3591,12 @@ impl ProofSearchEngine {
             hypotheses: goal.hypotheses.clone(),
             label: Maybe::Some("if-neg-probe".to_text()),
         };
-        if self.try_smt(&no_solver, &probe_timeout, &neg_probe).is_ok() {
-            return match else_branch {
+        match self.try_smt(&no_solver, &probe_timeout, &neg_probe) {
+            Ok(_) => return match else_branch {
                 Maybe::Some(b) => self.execute_tactic(b, goal),
                 Maybe::None => Ok(List::new()),
-            };
+            },
+            Err(failure) => failure.allow_retry()?,
         }
         Err(ProofError::TacticFailed(
             "if: condition is not decidable by simplification or SMT".to_text(),
@@ -3626,6 +3665,7 @@ impl ProofSearchEngine {
         // boolean obligations.
         match self.try_smt(&Maybe::None, &Maybe::None, goal) {
             Ok(subgoals) => Ok(subgoals),
+            Err(stop @ ProofError::SmtStopped(_)) => Err(stop),
             Err(smt_err) => Err(ProofError::TacticFailed(
                 format!("'auto': no structural tactic applies and SMT fallback: {smt_err:?}")
                     .into(),
@@ -3990,37 +4030,38 @@ impl ProofSearchEngine {
                 Ok(Maybe::None)
             }
             z3::SatResult::Unknown => {
-                // Z3 couldn't decide within its resource budget.
-                // CVC5 has a different decision-procedure portfolio
-                // (stronger on quantifiers, strings, nonlinear
-                // arithmetic) — delegate the same obligation there
-                // before giving up. The formula we submit is
-                // `hypotheses ⇒ goal`, negated and parsed directly
-                // from the AST; CVC5's check_sat returns Unsat iff
-                // the negation is unsatisfiable iff the claim is
-                // valid — same convention Z3 uses.
-                self.try_cvc5_discharge(&formula, goal)
+                let stop = SolverStop::from_z3(solver.get_reason_unknown().as_deref());
+                // A timeout or cancellation must not start another solver.
+                if !matches!(stop, SolverStop::Unknown(_)) {
+                    return Err(stop.into());
+                }
+                self.try_cvc5_discharge(&formula, goal, stop, context.config().timeout)
             }
         }
     }
 
-    /// CVC5 fallback for `try_smt_discharge`. Returns Some(proof)
-    /// on Unsat (goal valid), None on Sat (counterexample), and
-    /// Err(SmtTimeout) on Unknown or when CVC5 isn't available —
-    /// caller still sees a sound timeout signal in the latter
-    /// case.
+    /// Preserve the original unknown when the optional backend cannot run.
     fn try_cvc5_discharge(
         &self,
         formula: &Expr,
         goal: &ProofGoal,
+        original: SolverStop,
+        timeout: Maybe<Duration>,
     ) -> Result<Maybe<ProofTerm>, ProofError> {
         #[cfg(feature = "cvc5")]
         {
-            use crate::cvc5_backend::{Cvc5Backend, Cvc5Config};
-            let cfg = Cvc5Config::default();
+            use crate::cvc5_backend::{Cvc5Backend, Cvc5Config, Cvc5Error};
+            let mut cfg = Cvc5Config::default();
+            if let Some(limit) = timeout {
+                let ms = limit.as_millis().min(u128::from(u64::MAX)) as u64;
+                if ms == 0 {
+                    return Err(SolverStop::Timeout.into());
+                }
+                cfg.timeout_ms = Some(ms.min(cfg.timeout_ms.unwrap_or(ms)));
+            }
             let mut cvc5 = match Cvc5Backend::new(cfg) {
                 Ok(b) => b,
-                Err(_) => return Err(ProofError::SmtTimeout),
+                Err(_) => return Err(original.into()),
             };
 
             // Convert `¬formula` — the negated obligation, same
@@ -4033,7 +4074,7 @@ impl ProofSearchEngine {
                 formula.span,
             );
             if cvc5.assert_formula_from_expr(&neg).is_err() {
-                return Err(ProofError::SmtTimeout);
+                return Err(original.into());
             }
             match cvc5.check_sat() {
                 Ok(crate::cvc5_backend::SatResult::Unsat) => Ok(Maybe::Some(ProofTerm::SmtProof {
@@ -4041,13 +4082,14 @@ impl ProofSearchEngine {
                     formula: goal.goal.clone(),
                 })),
                 Ok(crate::cvc5_backend::SatResult::Sat) => Ok(Maybe::None),
-                _ => Err(ProofError::SmtTimeout),
+                Err(Cvc5Error::Timeout(_)) => Err(SolverStop::Timeout.into()),
+                _ => Err(original.into()),
             }
         }
         #[cfg(not(feature = "cvc5"))]
         {
-            let _ = (formula, goal);
-            Err(ProofError::SmtTimeout)
+            let _ = (formula, goal, timeout);
+            Err(original.into())
         }
     }
 
@@ -4695,7 +4737,8 @@ impl ProofSearchEngine {
                 // Try blast on each subgoal
                 let mut all_proven = true;
                 for subgoal in &subgoals {
-                    if self.try_blast(subgoal).is_err() {
+                    if let Err(failure) = self.try_blast(subgoal) {
+                        failure.allow_retry()?;
                         all_proven = false;
                         break;
                     }
@@ -4721,30 +4764,23 @@ impl ProofSearchEngine {
         timeout_ms: &Maybe<u64>,
         goal: &ProofGoal,
     ) -> Result<List<ProofGoal>, ProofError> {
-        // Create Z3 context with timeout
-        let z3_context = Context::new();
+        // Honor both limits. Z3 interprets a zero timeout as unlimited.
+        let mut config = crate::ContextConfig::default();
+        let mut budget = self.timeout.min(config.timeout.unwrap_or(self.timeout));
+        if let Some(ms) = timeout_ms {
+            budget = budget.min(Duration::from_millis(*ms));
+        }
+        if budget.as_millis() == 0 {
+            return Err(SolverStop::Timeout.into());
+        }
+        config.timeout = Some(budget);
+        let z3_context = Context::with_config(config);
+        let _ = solver;
 
-        // Set timeout if specified
-        let _ = timeout_ms; // Would configure Z3 solver timeout
-        let _ = solver; // Solver selection
-
-        // Try to discharge goal using SMT
         match self.try_smt_discharge(&z3_context, goal) {
-            Ok(Maybe::Some(_proof)) => Ok(List::new()), // Goal proven by SMT
-            // `None` means the solver found a MODEL of the goal's
-            // negation — a counterexample — or could not decide. Either
-            // way the goal is not proven; what it is NOT is
-            // "unsatisfiable", which is the verdict on the negation and
-            // the one that would mean PROVED. The message said the
-            // opposite of what happened, and read as "your claim is
-            // contradictory" while the solver was saying "your claim
-            // does not follow from what I was told" (T0902: the missing
-            // fact was a disjointness axiom that had silently dropped
-            // out of the context).
+            Ok(Maybe::Some(_proof)) => Ok(List::new()),
             Ok(Maybe::None) => Err(ProofError::TacticFailed(
-                "SMT: the goal does not follow — the solver found a \
-                 counterexample, or could not decide within its budget"
-                    .into(),
+                "SMT: the negated goal has a model".into(),
             )),
             Err(e) => Err(e),
         }
@@ -6678,7 +6714,7 @@ impl ProofSearchEngine {
                 };
                 Ok((false, Maybe::Some(proof)))
             }
-            z3::SatResult::Unknown => Err(ProofError::SmtTimeout),
+            z3::SatResult::Unknown => Err(SolverStop::from_z3(solver.get_reason_unknown().as_deref()).into()),
         }
     }
 

@@ -9,11 +9,11 @@
 //!
 //! Verification Report:
 //!  ✓ algorithm(): Proved in 1.2s (Z3)
-//!  ⚠ complex_fn(): Timeout after 30s, falling back to runtime
+//!  ⚠ complex_fn(): Timeout after 30s, obligation still open
 //!  ✗ invalid_fn(): Counterexample found: n = 0
 //!
 //! Suggestions:
-//!  - Use @verify(runtime) for complex_fn (30s → 0s)
+//!  - Split the proof for complex_fn into smaller obligations
 //!  - Add precondition n > 0 to invalid_fn
 //! ```
 
@@ -29,16 +29,16 @@ use verum_ast::{Expr, FunctionDecl, FunctionParamKind, ItemKind, Module, Type, T
 use verum_common::span::Span;
 use verum_smt::{
     Context as SmtContext, ContextConfig, Translator, VerificationError,
-    proof_search::ProofSearchEngine,
+    proof_search::{ProofSearchEngine, SolverStop},
     verification_cache::{
         CacheConfig, DistributedCacheConfig as VerifyDistributedCacheConfig,
         TrustLevel as VerifyTrustLevel, VerificationCache,
     },
 };
 
-use verum_common::{List, Map, Text, ToText};
+use verum_common::{List, Map, Maybe, Text, ToText};
 
-use crate::phases::proof_verification::{ProofEvidence, ProofVerificationResult};
+use crate::phases::proof_verification::{ProofEvidence, ProofFailureKind, ProofVerificationResult};
 use crate::pipeline::CompilationPipeline;
 use crate::session::Session;
 use crate::verification_profiler::{FileLocation, VerificationProfiler};
@@ -705,6 +705,16 @@ impl<'s> VerifyCommand<'s> {
                     report.add_obligation_timings(func.name.as_str().to_text(), timings_list);
                 }
 
+                let (result, verdict) = match result {
+                    Ok(proof) => {
+                        let verdict = VerificationResult::Proved { elapsed: proof.cost.duration };
+                        (Ok(proof), verdict)
+                    }
+                    Err(error) => {
+                        let (failure, verdict) = error.classify(func.name.as_str(), elapsed, timeout);
+                        (Err(failure), verdict)
+                    }
+                };
                 // Profile if enabled (extract location before mutable borrow)
                 let location = if self.profiler.is_some() {
                     Some(self.extract_file_location(func.span))
@@ -717,52 +727,8 @@ impl<'s> VerifyCommand<'s> {
                     profiler.record_result(func.name.as_str(), location.unwrap(), elapsed, &result);
                 }
 
-                // Convert VerificationResult to our result type
-                let result = match result {
-                    Ok(proof) => VerificationResult::Proved {
-                        elapsed: proof.cost.duration,
-                    },
-                    Err(VerificationError::Timeout { .. }) => VerificationResult::Timeout {
-                        elapsed: timeout,
-                        timeout,
-                    },
-                    Err(VerificationError::CannotProve {
-                        counterexample,
-                        cost,
-                        constraint,
-                        ..
-                    }) => VerificationResult::Failed {
-                        // Prefer the structured counterexample's human-
-                        // readable summary over the Debug form. Falls
-                        // back to the constraint description when no
-                        // model was extracted.
-                        counterexample: counterexample
-                            .map(|ce| ce.format_with_suggestions(&[]))
-                            .or(Some(constraint)),
-                        elapsed: cost.duration,
-                    },
-                    Err(e) => VerificationResult::Failed {
-                        counterexample: Some(format!("{}", e).to_text()),
-                        // Solver/translation errors surface
-                        // immediately — reporting the timeout
-                        // constant here read as a 120s hang.
-                        elapsed: start_time.elapsed(),
-                    },
-                };
-
-                // Track time spent
-                if let VerificationResult::Proved { elapsed } = &result {
-                    self.budget_tracker
-                        .add_time(*elapsed, func.name.as_str().to_text());
-                } else if let VerificationResult::Failed { elapsed, .. } = &result {
-                    self.budget_tracker
-                        .add_time(*elapsed, func.name.as_str().to_text());
-                } else if let VerificationResult::Timeout { elapsed, .. } = &result {
-                    self.budget_tracker
-                        .add_time(*elapsed, func.name.as_str().to_text());
-                }
-
-                report.add_result(func.name.as_str().to_text(), result);
+                self.budget_tracker.add_time(elapsed, func.name.as_str().to_text());
+                report.add_result(func.name.as_str().to_text(), verdict);
             }
 
             // Verify theorems, lemmas, and corollaries
@@ -791,8 +757,9 @@ impl<'s> VerifyCommand<'s> {
                             );
                             report.add_result(
                                 format!("axiom {}", axiom.name).into(),
-                                VerificationResult::Failed {
-                                    counterexample: Some(reason.to_text()),
+                                VerificationResult::OpenObligation {
+                                    status: OpenObligation::Unproved,
+                                    diagnostic: reason.to_text(),
                                     elapsed: Duration::ZERO,
                                 },
                             );
@@ -862,6 +829,7 @@ impl<'s> VerifyCommand<'s> {
             match &result {
                 VerificationResult::Theorem { elapsed, .. }
                 | VerificationResult::Proved { elapsed }
+                | VerificationResult::OpenObligation { elapsed, .. }
                 | VerificationResult::Failed { elapsed, .. } => {
                     self.budget_tracker
                         .add_time(*elapsed, thm.name.as_str().to_text());
@@ -1093,7 +1061,7 @@ impl<'s> VerifyCommand<'s> {
                     elapsed: start.elapsed(),
                 }
             }
-            ProofVerificationResult::Failed { unproved, .. } => {
+            ProofVerificationResult::Failed { kind, unproved, .. } => {
                 let error_msg = if let Some(first) = unproved.first() {
                     let mut msg = format!("unproved goal: {}", first.goal);
                     if !first.suggestions.is_empty() {
@@ -1119,10 +1087,7 @@ impl<'s> VerifyCommand<'s> {
                     unproved.len()
                 );
 
-                VerificationResult::Failed {
-                    counterexample: Some(error_msg.to_text()),
-                    elapsed: start.elapsed(),
-                }
+                VerificationResult::obligation_failure(kind, error_msg.to_text(), start.elapsed(), timeout)
             }
         }
     }
@@ -1145,7 +1110,7 @@ impl<'s> VerifyCommand<'s> {
         contract_table: &verum_verification::SymbolTable,
         variant_registry: &[(Text, Vec<Text>)],
         module_properties: &mut verum_types::computational_properties::PropertyInferrer,
-    ) -> Result<Option<verum_smt::ProofResult>, VerificationError> {
+    ) -> Result<Maybe<verum_smt::ProofResult>, VerifyError> {
         let start = Instant::now();
 
         // Check if function has any verifiable content.
@@ -1171,7 +1136,7 @@ impl<'s> VerifyCommand<'s> {
                     first.rule.tag(),
                     first.clause_text.as_str()
                 )));
-                return Err(VerificationError::CannotProve {
+                return Err(VerifyError::Existing(VerificationError::CannotProve {
                     constraint: Text::from(format!(
                         "[{}] {}",
                         first.rule.code(),
@@ -1184,7 +1149,7 @@ impl<'s> VerifyCommand<'s> {
                         false,
                     ),
                     suggestions,
-                });
+                }));
             }
         }
         let has_refined_params = self.has_refinement_types_in_params_with_aliases(func, alias_map);
@@ -1210,7 +1175,7 @@ impl<'s> VerifyCommand<'s> {
                 verum_verification::KernelRecheck::recheck_function(func).iter()
             {
                 if let Err(err) = outcome {
-                    return Err(VerificationError::CannotProve {
+                    return Err(VerifyError::Existing(VerificationError::CannotProve {
                         constraint: Text::from(format!(
                             "kernel recheck rejected {}: {}",
                             label.as_str(),
@@ -1223,7 +1188,7 @@ impl<'s> VerifyCommand<'s> {
                             false,
                         ),
                         suggestions: List::new(),
-                    });
+                    }));
                 }
             }
         }
@@ -1287,6 +1252,13 @@ impl<'s> VerifyCommand<'s> {
             list
         };
 
+        // Zero milliseconds means unlimited to Z3.
+        if timeout.as_millis() == 0 {
+            return Err(VerifyError::Stopped(
+                SolverStop::Timeout,
+                func.name.as_str().into(),
+            ));
+        }
         // Create Z3 context with timeout
         let config = ContextConfig {
             timeout: Some(timeout),
@@ -1396,28 +1368,11 @@ impl<'s> VerifyCommand<'s> {
         }
 
         // Step 1: Verify preconditions are satisfiable (not contradictory)
-        if has_requires || has_implicit_requires {
+        if !effective_requires.is_empty() {
             let pre_start = Instant::now();
-            let pre_result =
-                self.verify_preconditions(&ctx, &mut translator, &effective_requires, timeout);
+            let pre_result = self.verify_preconditions(&ctx, &mut translator, &effective_requires);
             self.record_obligation("precondition", pre_start.elapsed());
-            if let Err(e) = pre_result {
-                debug!(
-                    "Precondition verification failed for {}: {}",
-                    func.name,
-                    e.as_str()
-                );
-                return Err(VerificationError::CannotProve {
-                    constraint: e,
-                    counterexample: None,
-                    cost: verum_smt::VerificationCost::new(
-                        func.name.as_str().into(),
-                        start.elapsed(),
-                        false,
-                    ),
-                    suggestions: List::new(),
-                });
-            }
+            pre_result?;
             debug!("Preconditions verified for {}", func.name);
         }
 
@@ -1531,33 +1486,8 @@ impl<'s> VerifyCommand<'s> {
                 timeout,
                 reflection_registry,
             );
-            match post_result {
-                Ok(()) => debug!("Postconditions verified for {}", func.name),
-                Err(VerifyError::Timeout) => {
-                    return Err(VerificationError::Timeout {
-                        constraint: func.name.as_str().into(),
-                        timeout,
-                        cost: verum_smt::VerificationCost::new(
-                            func.name.as_str().into(),
-                            start.elapsed(),
-                            false,
-                        )
-                        .with_timeout(),
-                    });
-                }
-                Err(VerifyError::Failed(desc, ce)) => {
-                    return Err(VerificationError::CannotProve {
-                        constraint: desc,
-                        counterexample: ce,
-                        cost: verum_smt::VerificationCost::new(
-                            func.name.as_str().into(),
-                            start.elapsed(),
-                            false,
-                        ),
-                        suggestions: List::new(),
-                    });
-                }
-            }
+            post_result?;
+            debug!("Postconditions verified for {}", func.name);
         }
 
         // Parameter refinement predicates have already been added to
@@ -1617,7 +1547,7 @@ impl<'s> VerifyCommand<'s> {
         func: &FunctionDecl,
         timeout: Duration,
         fn_start: Instant,
-    ) -> Result<(), VerificationError> {
+    ) -> Result<(), VerifyError> {
         // A fresh context per function keeps solver state disjoint
         // from the Steps 1-2 context (different translator, different
         // variable universe).
@@ -1640,28 +1570,17 @@ impl<'s> VerifyCommand<'s> {
 
             let outcome = match verifier.verify_labeled_formula(&formula) {
                 Ok(o) => o,
-                Err(verum_verification::WPError::Unknown { .. }) => {
-                    return Err(VerificationError::Timeout {
-                        constraint: Text::from(format!(
-                            "{}: {}",
-                            func.name.as_str(),
-                            vc.description.as_str()
-                        )),
-                        timeout,
-                        cost: verum_smt::VerificationCost::new(
-                            func.name.as_str().into(),
-                            fn_start.elapsed(),
-                            false,
-                        )
-                        .with_timeout(),
-                    });
+                Err(verum_verification::WPError::Unknown { reason, .. }) => {
+                    return Err(VerifyError::Stopped(
+                        SolverStop::from_z3(Some(reason.as_str())),
+                        vc.description.as_str().into(),
+                    ));
                 }
-                Err(e) => {
-                    return Err(VerificationError::SolverError(Text::from(format!(
-                        "body obligation '{}': {}",
-                        vc.description.as_str(),
-                        e
-                    ))));
+                Err(error) => {
+                    return Err(VerifyError::Stopped(
+                        SolverStop::Unknown(error.to_string().into()),
+                        vc.description.as_str().into(),
+                    ));
                 }
             };
 
@@ -1713,19 +1632,22 @@ impl<'s> VerifyCommand<'s> {
             // obligation ("call to 'divide' requires b != 0"); the
             // display path renders it after "Violates:", so no
             // extra prefix here.
-            let counterexample =
-                verum_smt::CounterExample::new(assignments, constraint.clone());
+            // WP supplies an empty map if no model was available. Keep
+            // the failed obligation, without inventing an assignment.
+            let counterexample = (!assignments.is_empty()).then(|| {
+                verum_smt::CounterExample::new(assignments, constraint.clone())
+            });
 
-            return Err(VerificationError::CannotProve {
+            return Err(VerifyError::Existing(VerificationError::CannotProve {
                 constraint,
-                counterexample: Some(counterexample),
+                counterexample,
                 cost: verum_smt::VerificationCost::new(
                     func.name.as_str().into(),
                     fn_start.elapsed(),
                     false,
                 ),
                 suggestions: List::new(),
-            });
+            }));
         }
 
         Ok(())
@@ -2033,45 +1955,39 @@ impl<'s> VerifyCommand<'s> {
         ctx: &SmtContext,
         translator: &mut Translator<'_>,
         requires: &[Expr],
-        _timeout: Duration,
-    ) -> Result<(), Text> {
+    ) -> Result<(), VerifyError> {
         if requires.is_empty() {
             return Ok(());
         }
-
         let solver = ctx.solver();
+        Self::assert_requirements(&solver, translator, requires)?;
+        let result = solver.check();
+        let reason = if matches!(result, z3::SatResult::Unknown) {
+            solver.get_reason_unknown()
+        } else {
+            None
+        };
+        VerifyError::precondition_verdict(result, reason.as_deref())
+    }
 
-        // Assert all preconditions
+    fn assert_requirements(
+        solver: &z3::Solver,
+        translator: &mut Translator<'_>,
+        requires: &[Expr],
+    ) -> Result<(), VerifyError> {
         for req in requires {
-            match translator.translate_expr(req) {
-                Ok(z3_expr) => {
-                    if let Some(bool_expr) = z3_expr.as_bool() {
-                        solver.assert(&bool_expr);
-                    } else {
-                        return Err(format!(
-                            "Precondition is not boolean: {}",
-                            verum_ast::pretty::format_expr(req)
-                        )
-                        .to_text());
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("Failed to translate precondition: {}", e).to_text());
-                }
-            }
+            let expr = translator.translate_expr(req).map_err(|e| {
+                VerifyError::Stopped(SolverStop::Unknown(e.to_string().into()), "requires".into())
+            })?;
+            let Some(predicate) = expr.as_bool() else {
+                return Err(VerifyError::Failed(
+                    format!("Precondition is not boolean: {}", verum_ast::pretty::format_expr(req)).into(),
+                    None,
+                ));
+            };
+            solver.assert(&predicate);
         }
-
-        // Check satisfiability - preconditions should be satisfiable
-        match solver.check() {
-            z3::SatResult::Sat => Ok(()),
-            z3::SatResult::Unsat => {
-                Err("Preconditions are contradictory (unsatisfiable)".to_text())
-            }
-            z3::SatResult::Unknown => {
-                // Unknown is acceptable - may be due to timeout or complex formulas
-                Ok(())
-            }
-        }
+        Ok(())
     }
 
     /// Verify postconditions hold given preconditions
@@ -2082,7 +1998,7 @@ impl<'s> VerifyCommand<'s> {
         requires: &[Expr],
         ensures: &[Expr],
         body: verum_common::Maybe<&verum_ast::decl::FunctionBody>,
-        _timeout: Duration,
+        timeout: Duration,
         reflection_registry: &verum_smt::refinement_reflection::RefinementReflectionRegistry,
     ) -> Result<(), VerifyError> {
         if ensures.is_empty() {
@@ -2103,14 +2019,7 @@ impl<'s> VerifyCommand<'s> {
             solver.from_string(block.as_str().to_string());
         }
 
-        // Assert preconditions as assumptions
-        for req in requires {
-            if let Ok(z3_expr) = translator.translate_expr(req) {
-                if let Some(bool_expr) = z3_expr.as_bool() {
-                    solver.assert(&bool_expr);
-                }
-            }
-        }
+        Self::assert_requirements(&solver, translator, requires)?;
 
         if std::env::var("VERUM_TRACE_RESULT_BIND").is_ok() {
             eprintln!(
@@ -2521,42 +2430,36 @@ impl<'s> VerifyCommand<'s> {
                                 solver.pop(1);
                             }
                             z3::SatResult::Unknown => {
-                                // Z3 can't decide within its budget —
-                                // delegate to CVC5, which has a
-                                // complementary decision portfolio
-                                // (stronger on quantifiers, strings,
-                                // nonlinear arithmetic). Same
-                                // convention: `¬ensures` unsat means
-                                // the ensures holds. If CVC5 also
-                                // returns Unknown we surface the
-                                // timeout as before.
-                                let cvc5_result = self.cvc5_discharge_negated(ens, requires);
+                                let stop = SolverStop::from_z3(solver.get_reason_unknown().as_deref());
                                 solver.pop(1);
+                                if !matches!(stop, SolverStop::Unknown(_)) {
+                                    return Err(VerifyError::Stopped(stop, "ensures".into()));
+                                }
+                                let cvc5_result = self.cvc5_discharge_negated(ens, requires, timeout);
                                 match cvc5_result {
                                     Cvc5Outcome::Valid => {
                                         // ensures holds per CVC5
                                     }
-                                    Cvc5Outcome::Invalid => {
-                                        return Err(VerifyError::Failed(
-                                            Text::from(format!(
-                                                "Postcondition violation (counterexample \
-                                                 found for negated ensures)"
-                                            )),
-                                            None,
-                                        ));
+                                    Cvc5Outcome::Invalid | Cvc5Outcome::Unknown => {
+                                        // The fallback asserts only requires and !ensures,
+                                        // without the function's result binding. SAT here
+                                        // cannot establish a source-level counterexample.
+                                        return Err(VerifyError::Stopped(stop, "ensures".into()));
                                     }
-                                    Cvc5Outcome::Unknown => {
-                                        return Err(VerifyError::Timeout);
+                                    Cvc5Outcome::Timeout => {
+                                        return Err(VerifyError::Stopped(SolverStop::Timeout, "ensures".into()));
                                     }
                                 }
                             }
                         }
+                    } else {
+                        return Err(VerifyError::Failed("Postcondition is not boolean".into(), None));
                     }
                 }
                 Err(e) => {
-                    return Err(VerifyError::Failed(
-                        format!("Failed to translate postcondition: {}", e).to_text(),
-                        None,
+                    return Err(VerifyError::Stopped(
+                        SolverStop::Unknown(e.to_string().into()),
+                        "ensures".into(),
                     ));
                 }
             }
@@ -2573,9 +2476,20 @@ impl<'s> VerifyCommand<'s> {
     /// Outcome of a CVC5 fallback check for a function ensures.
     /// Same trichotomy Z3 uses: Valid (ensures holds), Invalid
     /// (counterexample), Unknown (solver can't decide).
-    fn cvc5_discharge_negated(&self, ensures: &Expr, requires: &[Expr]) -> Cvc5Outcome {
+    fn cvc5_discharge_negated(
+        &self,
+        ensures: &Expr,
+        requires: &[Expr],
+        timeout: Duration,
+    ) -> Cvc5Outcome {
         use verum_smt::cvc5_backend::{Cvc5Backend, Cvc5Config, SatResult};
-        let mut cvc5 = match Cvc5Backend::new(Cvc5Config::default()) {
+        let mut config = Cvc5Config::default();
+        let budget = timeout.as_millis().min(u64::MAX as u128) as u64;
+        if budget == 0 {
+            return Cvc5Outcome::Timeout;
+        }
+        config.timeout_ms = Some(config.timeout_ms.unwrap_or(budget).min(budget));
+        let mut cvc5 = match Cvc5Backend::new(config) {
             Ok(b) => b,
             Err(_) => return Cvc5Outcome::Unknown,
         };
@@ -2598,6 +2512,7 @@ impl<'s> VerifyCommand<'s> {
         match cvc5.check_sat() {
             Ok(SatResult::Unsat) => Cvc5Outcome::Valid,
             Ok(SatResult::Sat) => Cvc5Outcome::Invalid,
+            Err(verum_smt::cvc5_backend::Cvc5Error::Timeout(_)) => Cvc5Outcome::Timeout,
             _ => Cvc5Outcome::Unknown,
         }
     }
@@ -2622,6 +2537,11 @@ impl<'s> VerifyCommand<'s> {
                         name.as_str().bold(),
                         elapsed.as_secs_f64()
                     );
+                }
+                VerificationResult::OpenObligation { status, diagnostic, elapsed } => {
+                    println!("  {} {}: {} in {:.2}s", "✗".red().bold(), name.as_str().bold(),
+                        status.label(), elapsed.as_secs_f64());
+                    println!("      {}", diagnostic.as_str().yellow());
                 }
                 VerificationResult::Failed {
                     counterexample,
@@ -2655,7 +2575,7 @@ impl<'s> VerifyCommand<'s> {
                         elapsed.as_secs_f64(),
                         timeout.as_secs_f64()
                     );
-                    println!("      {}", "Falling back to runtime checks".yellow());
+                    println!("      {}", "Verification remains incomplete. Split the goal or retry with a larger time budget.".yellow());
                 }
                 VerificationResult::Skipped => {
                     println!(
@@ -2692,25 +2612,20 @@ impl<'s> VerifyCommand<'s> {
 
         for (name, result) in &report.results {
             match result {
-                VerificationResult::Timeout {
-                    elapsed,
-                    timeout: _,
-                } => {
+                VerificationResult::OpenObligation { diagnostic, .. } => {
+                    println!("  {} {}: {}", "•".yellow(), name, diagnostic);
+                }
+                VerificationResult::Timeout { .. } => {
                     println!(
-                        "  {} Use {} for {} ({:.1}s → 0s)",
+                        "  {} Isolate the slow obligation in {} and check intermediate claims separately.",
                         "•".yellow(),
-                        "@verify(runtime)".cyan(),
-                        name,
-                        elapsed.as_secs_f64()
-                    );
-                    println!(
-                        "      This will skip SMT verification and use runtime checks instead"
+                        name
                     );
                 }
                 VerificationResult::Failed { counterexample, .. } => {
-                    println!("  {} Fix preconditions in {}", "•".red(), name);
+                    println!("  {} Compare {} with the intended contract.", "•".red(), name);
                     if let Some(ce) = counterexample {
-                        println!("      Add constraint to prevent: {}", ce);
+                        println!("      Check the reported case against the implementation: {}", ce);
                     }
                 }
                 _ => {}
@@ -2820,7 +2735,8 @@ impl<'s> VerifyCommand<'s> {
         for (name, result) in &report.results {
             let elapsed = match result {
                 VerificationResult::Proved { elapsed } | VerificationResult::Theorem { elapsed, .. } => Some(*elapsed),
-                VerificationResult::Failed { elapsed, .. } => Some(*elapsed),
+                VerificationResult::Failed { elapsed, .. }
+                | VerificationResult::OpenObligation { elapsed, .. } => Some(*elapsed),
                 VerificationResult::Timeout { elapsed, .. } => Some(*elapsed),
                 VerificationResult::Skipped | VerificationResult::NoObligations => None,
             };
@@ -2867,6 +2783,12 @@ impl<'s> VerifyCommand<'s> {
                 VerificationResult::Proved { elapsed } => (
                     "info",
                     "proved".to_string(),
+                    elapsed.as_secs_f64() * 1000.0,
+                    None,
+                ),
+                VerificationResult::OpenObligation { status, diagnostic, elapsed } => (
+                    "error",
+                    format!("{}: {}", status.label(), diagnostic),
                     elapsed.as_secs_f64() * 1000.0,
                     None,
                 ),
@@ -2991,6 +2913,12 @@ pub enum VerificationResult {    /// No contract, refinement or body obligation 
     /// Successfully proved all refinements
     Proved { elapsed: Duration },
 
+    /// Unresolved obligation or failed policy check without a model.
+    OpenObligation {
+        status: OpenObligation,
+        diagnostic: Text,
+        elapsed: Duration,
+    },
     /// Verification failed with counterexample
     Failed {
         counterexample: Option<Text>,
@@ -3005,6 +2933,50 @@ pub enum VerificationResult {    /// No contract, refinement or body obligation 
 
     /// Skipped (no refinement types)
     Skipped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenObligation {
+    Unproved,
+    Interrupted,
+    Inconclusive,
+}
+
+impl OpenObligation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unproved => "failed",
+            Self::Interrupted => "interrupted",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+impl VerificationResult {
+    fn obligation_failure(
+        kind: ProofFailureKind,
+        diagnostic: Text,
+        elapsed: Duration,
+        timeout: Duration,
+    ) -> Self {
+        let status = match kind {
+            ProofFailureKind::Timeout => return Self::Timeout { elapsed, timeout },
+            ProofFailureKind::Counterexample => {
+                return Self::Failed {
+                    counterexample: Some(diagnostic),
+                    elapsed,
+                };
+            }
+            ProofFailureKind::Unproved => OpenObligation::Unproved,
+            ProofFailureKind::Interrupted => OpenObligation::Interrupted,
+            ProofFailureKind::Inconclusive => OpenObligation::Inconclusive,
+        };
+        Self::OpenObligation {
+            status,
+            diagnostic,
+            elapsed,
+        }
+    }
 }
 
 /// Complete verification report
@@ -3122,7 +3094,7 @@ impl VerificationReport {
     pub fn num_failed(&self) -> usize {
         self.results
             .iter()
-            .filter(|(_, r)| matches!(r, VerificationResult::Failed { .. }))
+            .filter(|(_, r)| matches!(r, VerificationResult::Failed { .. } | VerificationResult::OpenObligation { .. }))
             .count()
     }
 
@@ -3172,6 +3144,9 @@ impl VerificationReport {
                         Some(elapsed.as_secs_f64()),
                         counterexample.clone().map(|t| t.to_string()),
                     ),
+                    VerificationResult::OpenObligation { status, elapsed, .. } => {
+                        (status.label().to_owned(), Some(elapsed.as_secs_f64()), None)
+                    }
                     VerificationResult::Timeout { elapsed, .. } => {
                         ("timeout".to_string(), Some(elapsed.as_secs_f64()), None)
                     }
@@ -3184,6 +3159,10 @@ impl VerificationReport {
                     status,
                     elapsed_secs: elapsed,
                     counterexample,
+                    diagnostic: match result {
+                        VerificationResult::OpenObligation { diagnostic, .. } => Some(diagnostic.clone()),
+                        _ => None,
+                    },
                 }
             })
             .collect();
@@ -3204,30 +3183,107 @@ impl VerificationReport {
     }
 }
 
-/// Internal error type for verification.
-///
-/// `Failed` carries both a human-readable description and an
-/// optional structured [`CounterExample`]. The structured form
-/// lets the outer `VerificationError::CannotProve` thread the
-/// counterexample through to the CLI's display path rather than
-/// burying it inside a Debug-formatted string.
 /// Outcome of a CVC5 fallback discharge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cvc5Outcome {
     /// Negation of the claim is Unsat — the claim is valid.
     Valid,
-    /// Negation is Sat — a counterexample exists.
+    /// The weaker fallback query is satisfiable.
     Invalid,
+    Timeout,
     /// Solver returned Unknown or initialisation failed.
     Unknown,
 }
 
 enum VerifyError {
-    /// Verification timed out.
-    Timeout,
+    Existing(VerificationError),
+    Stopped(SolverStop, Text),
     /// Verification failed; the optional counterexample carries the
     /// SMT model that witnessed the failure.
     Failed(Text, Option<verum_smt::CounterExample>),
+}
+
+impl VerifyError {
+    fn precondition_verdict(
+        result: z3::SatResult,
+        reason: verum_common::Maybe<&str>,
+    ) -> Result<(), Self> {
+        match result {
+            z3::SatResult::Sat => Ok(()),
+            z3::SatResult::Unsat => Err(Self::Failed(
+                "Preconditions are contradictory (unsatisfiable)".into(),
+                None,
+            )),
+            z3::SatResult::Unknown => Err(Self::Stopped(
+                SolverStop::from_z3(reason),
+                "requires".into(),
+            )),
+        }
+    }
+
+    /// Keep the profiler's existing error type and retain the typed
+    /// solver stop for the report before rendering the diagnostic.
+    fn classify(
+        self,
+        name: &str,
+        elapsed: Duration,
+        timeout: Duration,
+    ) -> (VerificationError, VerificationResult) {
+        let cost = || verum_smt::VerificationCost::new(name.into(), elapsed, false);
+        let failure = match self {
+            Self::Existing(error) => error,
+            Self::Failed(constraint, counterexample) => VerificationError::CannotProve {
+                constraint,
+                counterexample,
+                cost: cost(),
+                suggestions: List::new(),
+            },
+            Self::Stopped(stop, phase) => {
+                let kind = ProofFailureKind::from(&stop);
+                let message: Text = format!("{phase}: {stop}").into();
+                let error = match stop {
+                    SolverStop::Timeout => VerificationError::Timeout {
+                        constraint: phase,
+                        timeout,
+                        cost: cost().with_timeout(),
+                    },
+                    _ => VerificationError::Unknown(message.clone()),
+                };
+                return (
+                    error,
+                    VerificationResult::obligation_failure(kind, message, elapsed, timeout),
+                );
+            }
+        };
+        let verdict = match &failure {
+            VerificationError::CannotProve {
+                counterexample: Some(model),
+                ..
+            } => VerificationResult::Failed {
+                counterexample: Some(model.format_with_suggestions(&[])),
+                elapsed,
+            },
+            VerificationError::CannotProve { constraint, .. } => {
+                VerificationResult::obligation_failure(
+                    ProofFailureKind::Unproved,
+                    constraint.clone(),
+                    elapsed,
+                    timeout,
+                )
+            }
+            VerificationError::Timeout { timeout, .. } => VerificationResult::Timeout {
+                elapsed,
+                timeout: *timeout,
+            },
+            other => VerificationResult::obligation_failure(
+                ProofFailureKind::Inconclusive,
+                other.to_string().into(),
+                elapsed,
+                timeout,
+            ),
+        };
+        (failure, verdict)
+    }
 }
 
 /// Extract a structured [`verum_smt::CounterExample`] from a Z3
@@ -3311,6 +3367,8 @@ pub struct FunctionResultJson {
     pub status: String,
     pub elapsed_secs: Option<f64>,
     pub counterexample: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Maybe<Text>,
 }
 
 // ==================== Budget Tracking ====================
@@ -3390,6 +3448,10 @@ impl BudgetTracker {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/function_verdicts.rs"]
+mod function_verdicts;
 
 #[cfg(test)]
 mod trust_level_tests {

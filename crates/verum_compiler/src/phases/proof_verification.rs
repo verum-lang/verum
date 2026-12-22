@@ -36,7 +36,10 @@ use verum_ast::pretty::format_expr;
 use verum_ast::{Expr, Ident};
 use verum_common::{Heap, List, Maybe, Text};
 use verum_smt::context::Context;
-use verum_smt::proof_search::{MatchArm, ProofError, ProofGoal, ProofSearchEngine, ProofTactic};
+use verum_smt::proof_search::{
+    MatchArm, ProofError, ProofGoal, ProofSearchEngine, ProofTactic, SolverStop,
+};
+use verum_smt::source_words::Refutation;
 use verum_verification::tactic_evaluation::{Goal, GoalMetadata, Hypothesis};
 use verum_verification::tactic_heuristics::{TacticSuggestion, suggest_next_tactics};
 
@@ -292,6 +295,27 @@ pub fn has_draft_admit_attribute(attrs: &[verum_ast::attr::Attribute]) -> bool {
     })
 }
 
+/// Only a model of the executable judgment is a source counterexample.
+/// An unsuccessful tactic alone leaves a goal open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofFailureKind {
+    Unproved,
+    Counterexample,
+    Inconclusive,
+    Interrupted,
+    Timeout,
+}
+
+impl From<&SolverStop> for ProofFailureKind {
+    fn from(stop: &SolverStop) -> Self {
+        match stop {
+            SolverStop::Timeout => Self::Timeout,
+            SolverStop::Interrupted => Self::Interrupted,
+            SolverStop::Unknown(_) => Self::Inconclusive,
+        }
+    }
+}
+
 /// Outcome of proof verification.
 #[derive(Debug)]
 pub enum ProofVerificationResult {
@@ -299,6 +323,7 @@ pub enum ProofVerificationResult {
     Verified(ProofSummary),
     /// One or more goals remain open.
     Failed {
+        kind: ProofFailureKind,
         /// Steps that *were* verified before the failure.
         verified_steps: List<VerifiedStep>,
         /// Goals that remain open.
@@ -658,14 +683,14 @@ fn verify_calc_chain(
 
         // Convert the justification tactic and execute it
         let tactic = convert_tactic(&step.justification);
-        let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| {
+        let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| ProofVerificationError::contextual(e, |e| {
             ProofVerificationError::CalcStepFailed {
                 from: format_expr(&current_expr),
                 to: format_expr(&step.target),
                 relation: calc_relation_name(&step.relation).into(),
                 reason: format!("{}", e).into(),
             }
-        })?;
+        }))?;
 
         // All subgoals produced by the tactic must be dischargeable.
         // Route through the `Auto` pipeline (trivial-close → structural
@@ -796,12 +821,12 @@ fn verify_proof_method(
                 var: on.name.clone(),
                 relation: format_expr(relation),
             };
-            let sub_goals = engine.execute_tactic(&tactic, goal).map_err(|e| {
+            let sub_goals = engine.execute_tactic(&tactic, goal).map_err(|e| ProofVerificationError::contextual(e, |e| {
                 ProofVerificationError::MethodFailed {
                     method: "well-founded induction".into(),
                     reason: format!("{}", e).into(),
                 }
-            })?;
+            }))?;
 
             steps.push(VerifiedStep {
                 description: Text::from(format!(
@@ -863,6 +888,7 @@ fn verify_induction(
     };
 
     let sub_goals = engine.execute_tactic(&tactic, goal).map_err(|e| {
+        ProofVerificationError::contextual(e, |e| {
         let kind = if strong {
             "strong induction"
         } else {
@@ -872,6 +898,7 @@ fn verify_induction(
             method: kind.into(),
             reason: format!("{}", e).into(),
         }
+        })
     })?;
 
     let kind_label = if strong {
@@ -1094,11 +1121,11 @@ fn verify_proof_steps_accumulating(
                 let goal =
                     ProofGoal::with_hypotheses(proposition.as_ref().clone(), hypotheses.clone());
                 let tactic = convert_tactic(justification);
-                let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| {
+                let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| ProofVerificationError::contextual(e, |e| {
                     ProofVerificationError::StepFailed {
                         step: format!("have {}", name.name).into(), reason: e.to_string().into(),
                     }
-                })?;
+                }))?;
                 discharge_subgoals(engine, smt_ctx, &sub_goals, &format!("have {}", name.name))?;
                 hypotheses.push(proposition.as_ref().clone());
 
@@ -1121,12 +1148,12 @@ fn verify_proof_steps_accumulating(
                 let goal =
                     ProofGoal::with_hypotheses(proposition.as_ref().clone(), hypotheses.clone());
                 let tactic = convert_tactic(justification);
-                let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| {
+                let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| ProofVerificationError::contextual(e, |e| {
                     ProofVerificationError::StepFailed {
                         step: Text::from("show"),
                         reason: format!("{}", e).into(),
                     }
-                })?;
+                }))?;
 
                 discharge_subgoals(engine, smt_ctx, &sub_goals, "show")?;
 
@@ -1151,12 +1178,12 @@ fn verify_proof_steps_accumulating(
                 let goal =
                     ProofGoal::with_hypotheses(proposition.as_ref().clone(), hypotheses.clone());
                 let tactic = convert_tactic(justification);
-                let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| {
+                let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| ProofVerificationError::contextual(e, |e| {
                     ProofVerificationError::StepFailed {
                         step: Text::from("suffices"),
                         reason: format!("{}", e).into(),
                     }
-                })?;
+                }))?;
 
                 discharge_subgoals(engine, smt_ctx, &sub_goals, "suffices")?;
 
@@ -1269,11 +1296,11 @@ fn verify_proof_steps_accumulating(
                     });
                 } else {
                     let goal = ProofGoal::with_hypotheses(current_goal.clone(), hypotheses.clone());
-                    let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| {
+                    let sub_goals = engine.execute_tactic(&tactic, &goal).map_err(|e| ProofVerificationError::contextual(e, |e| {
                         ProofVerificationError::StepFailed {
                             step: format!("tactic {:?}", tactic_expr).into(), reason: e.to_string().into(),
                         }
-                    })?;
+                    }))?;
                     discharge_subgoals(engine, smt_ctx, &sub_goals, "structured tactic")?;
                     hypotheses.push(current_goal.clone());
                     verified.push(VerifiedStep {
@@ -1317,6 +1344,7 @@ fn discharge_subgoals(
                 // on a conjunct). Recurse.
                 discharge_subgoals(engine, _smt_ctx, &more, context_label)?;
             }
+            Err(ProofError::SmtStopped(stop)) => return Err(ProofVerificationError::Stopped(stop)),
             Err(e) => {
                 return Err(ProofVerificationError::SubgoalFailed {
                     goal: Text::from(format!(
@@ -1470,6 +1498,7 @@ pub fn verify_proof_body_with_policy(
             suggestions,
         });
         return ProofVerificationResult::Failed {
+            kind: ProofFailureKind::Unproved,
             verified_steps: List::new(),
             unproved,
         };
@@ -1503,6 +1532,7 @@ pub fn verify_proof_body_with_policy(
                 })
                 .collect();
             return ProofVerificationResult::Failed {
+                kind: ProofFailureKind::Unproved,
                 verified_steps: List::new(),
                 unproved,
             };
@@ -1769,6 +1799,7 @@ pub fn verify_proof_body_with_policy(
             })
             .collect();
         return ProofVerificationResult::Failed {
+            kind: ProofFailureKind::Unproved,
             verified_steps: List::new(),
             unproved,
         };
@@ -1825,6 +1856,7 @@ pub fn verify_proof_body_with_policy(
                         suggestions,
                     });
                     ProofVerificationResult::Failed {
+                        kind: e.kind(),
                         verified_steps: List::new(),
                         unproved,
                     }
@@ -1887,6 +1919,7 @@ pub fn verify_proof_body_with_policy(
                         suggestions,
                     });
                     ProofVerificationResult::Failed {
+                        kind: e.kind(),
                         verified_steps: List::new(),
                         unproved,
                     }
@@ -1944,6 +1977,7 @@ pub fn verify_proof_body_with_policy(
                         suggestions,
                     });
                     ProofVerificationResult::Failed {
+                        kind: e.kind(),
                         verified_steps: List::new(),
                         unproved,
                     }
@@ -1957,11 +1991,28 @@ pub fn verify_proof_body_with_policy(
     {
         return result;
     }
+    // No new solver work after interruption or timeout. In particular an
+    // unsupported source translation must not erase a prior deadline.
+    if matches!(
+        &result,
+        ProofVerificationResult::Failed {
+            kind: ProofFailureKind::Timeout | ProofFailureKind::Interrupted,
+            ..
+        }
+    ) {
+        return result;
+    }
     if let Some(reason) = verum_smt::source_words::refute(smt_ctx, theorem, proposition, module) {
+        let kind = match &reason {
+            Refutation::Counterexample(_) => ProofFailureKind::Counterexample,
+            Refutation::Inconclusive(_) => ProofFailureKind::Inconclusive,
+            Refutation::Stopped(stop) => stop.into(),
+        };
         return ProofVerificationResult::Failed {
+            kind,
             verified_steps: List::new(),
             unproved: [UnprovedSubgoal {
-                goal: reason.into(),
+                goal: reason.to_string().into(),
                 hypotheses: hypotheses.iter().map(format_expr).collect(),
                 suggestions: List::new(),
             }]
@@ -2114,7 +2165,7 @@ fn verify_structured_proof(
                 let enriched_goal =
                     ProofGoal::with_hypotheses(proposition.clone(), hypotheses.clone());
 
-                match engine.execute_tactic(&tactic, &enriched_goal) {
+                match engine.execute_tactic(&tactic, &enriched_goal).map_err(ProofVerificationError::from) {
                     Ok(sub_goals) => {
                         if let Err(e) =
                             discharge_subgoals(engine, smt_ctx, &sub_goals, "conclusion")
@@ -2132,6 +2183,7 @@ fn verify_structured_proof(
                                 suggestions,
                             });
                             return ProofVerificationResult::Failed {
+                                kind: e.kind(),
                                 verified_steps,
                                 unproved,
                             };
@@ -2147,13 +2199,14 @@ fn verify_structured_proof(
                         let mut unproved = List::new();
                         let mut suggestions =
                             heuristic_suggestions(&proposition, &hypotheses, Maybe::None);
-                        suggestions.extend(build_suggestions_from_proof_error(&e));
+                        suggestions.extend(build_suggestions_from_pv_error(&e));
                         unproved.push(UnprovedSubgoal {
                             goal: format_expr(&proposition),
                             hypotheses: hypotheses.iter().map(|h| format_expr(h)).collect(),
                             suggestions,
                         });
                         return ProofVerificationResult::Failed {
+                            kind: e.kind(),
                             verified_steps,
                             unproved,
                         };
@@ -2168,28 +2221,20 @@ fn verify_structured_proof(
                     ProofGoal::with_hypotheses(proposition.clone(), hypotheses.clone());
                 let closer_result = engine
                     .execute_tactic(&ProofTactic::Auto, &closer_goal)
-                    .and_then(|sub_goals| {
-                        if sub_goals.is_empty() {
-                            Ok(())
-                        } else {
-                            // Auto opened further subgoals (nested
-                            // conjunction split, etc.). Recurse.
-                            discharge_subgoals(engine, smt_ctx, &sub_goals, "closer").map_err(
-                                |pe| ProofError::TacticFailed(format!("closer: {:?}", pe).into()),
-                            )
-                        }
-                    });
+                    .map_err(ProofVerificationError::from)
+                    .and_then(|sub_goals| discharge_subgoals(engine, smt_ctx, &sub_goals, "closer"));
                 if let Err(e) = closer_result {
                     let mut unproved = List::new();
                     let mut suggestions =
                         heuristic_suggestions(&proposition, &hypotheses, Maybe::None);
-                    suggestions.extend(build_suggestions_from_proof_error(&e));
+                    suggestions.extend(build_suggestions_from_pv_error(&e));
                     unproved.push(UnprovedSubgoal {
                         goal: format_expr(&proposition),
                         hypotheses: hypotheses.iter().map(|h| format_expr(h)).collect(),
                         suggestions,
                     });
                     return ProofVerificationResult::Failed {
+                        kind: e.kind(),
                         verified_steps,
                         unproved,
                     };
@@ -2231,6 +2276,7 @@ fn verify_structured_proof(
                 suggestions,
             });
             ProofVerificationResult::Failed {
+                kind: e.kind(),
                 verified_steps: List::new(),
                 unproved,
             }
@@ -2246,6 +2292,9 @@ fn verify_structured_proof(
 /// about which step or method failed.
 #[derive(Debug, Clone)]
 pub enum ProofVerificationError {
+    /// Keep the backend cause through contextual tactic diagnostics.
+    Stopped(SolverStop),
+
     /// A tactic execution failed.
     TacticFailed { tactic: Text, reason: Text },
 
@@ -2277,6 +2326,7 @@ pub enum ProofVerificationError {
 impl std::fmt::Display for ProofVerificationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Stopped(stop) => write!(f, "{stop}"),
             Self::TacticFailed { tactic, reason } => {
                 write!(f, "tactic '{}' failed: {}", tactic, reason)
             }
@@ -2318,6 +2368,22 @@ impl std::fmt::Display for ProofVerificationError {
 
 impl std::error::Error for ProofVerificationError {}
 
+impl ProofVerificationError {
+    fn kind(&self) -> ProofFailureKind {
+        match self {
+            Self::Stopped(stop) => stop.into(),
+            _ => ProofFailureKind::Unproved,
+        }
+    }
+
+    fn contextual(error: ProofError, describe: impl FnOnce(ProofError) -> Self) -> Self {
+        match error {
+            ProofError::SmtStopped(stop) => Self::Stopped(stop),
+            other => describe(other),
+        }
+    }
+}
+
 impl From<ProofError> for ProofVerificationError {
     fn from(e: ProofError) -> Self {
         // Map each `ProofError` variant to the strongest structured
@@ -2339,10 +2405,7 @@ impl From<ProofError> for ProofVerificationError {
                     reason: rest,
                 }
             }
-            ProofError::SmtTimeout => Self::TacticFailed {
-                tactic: Text::from("smt"),
-                reason: Text::from("SMT solver timed out"),
-            },
+            ProofError::SmtStopped(stop) => Self::Stopped(stop),
             ProofError::UnificationFailed(detail) => Self::TacticFailed {
                 tactic: Text::from("apply"),
                 reason: detail,
@@ -2408,6 +2471,7 @@ fn split_tactic_reason(input: &str) -> (Text, Text) {
 fn build_suggestions_from_pv_error(err: &ProofVerificationError) -> List<Text> {
     let mut suggestions = List::new();
     match err {
+        ProofVerificationError::Stopped(stop) => suggestions.push(stop.to_string().into()),
         ProofVerificationError::TacticFailed { tactic, reason } => {
             suggestions.push(Text::from(format!(
                 "tactic '{}' failed: {}",
@@ -2450,16 +2514,6 @@ fn build_suggestions_from_pv_error(err: &ProofVerificationError) -> List<Text> {
             )));
         }
     }
-    suggestions
-}
-
-/// Build suggestions from a `ProofError` (from the SMT engine).
-fn build_suggestions_from_proof_error(err: &ProofError) -> List<Text> {
-    let mut suggestions = List::new();
-    suggestions.push(Text::from(format!(
-        "Proof engine error: {} — try a different tactic",
-        err
-    )));
     suggestions
 }
 
