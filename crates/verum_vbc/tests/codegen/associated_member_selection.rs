@@ -4,6 +4,9 @@ use crate::{codegen::CodegenConfig, deserialize::deserialize_module, serialize::
 use verum_common::well_known_types::WellKnownProtocol;
 use verum_fast_parser::Parser;
 
+#[path = "../support/checked_stdlib.rs"]
+mod checked_stdlib;
+
 const PROTOCOL: &str =
     "module core.base.iterator; public type IntoIterator is protocol { type Item; };";
 
@@ -366,7 +369,7 @@ fn check_actual_advance_by_body(shadow: bool) {
     };
     // Supply the actual constructor declarations and the exact predicate used
     // by advance_by. The consumer deliberately does not mount these helpers.
-    let [result, maybe] = [
+    let [result, mut maybe] = [
         ("result.vr", "Result", None),
         ("maybe.vr", "Maybe", Some("is_none")),
     ]
@@ -511,13 +514,27 @@ fn check_actual_advance_by_body(shadow: bool) {
                 .items,
         );
     }
-    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("consumer"));
-    let files = [&result, &maybe, &iterator, &client];
-    compiler.collect_unit_declarations(&files).unwrap();
-    compiler
-        .compile_unit_items(&files, ItemFailurePolicy::Strict)
-        .unwrap();
-    let module = compiler.finalize_module_from_state().unwrap();
+    let compile = |maybe: &verum_ast::Module| {
+        let mut compiler = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+        let files = [&result, maybe, &iterator, &client];
+        compiler.collect_unit_declarations(&files).unwrap();
+        compiler
+            .compile_unit_items(&files, ItemFailurePolicy::Strict)
+            .unwrap();
+        compiler.finalize_module_from_state().unwrap()
+    };
+    // The pure predicate needs evidence from its own body, independently
+    // of which lexical scope supplies the inherited range call.
+    let error = serialize_module(&compile(&maybe))
+        .expect_err("unchecked Maybe.is_none must not cross the wire");
+    assert!(
+        error
+            .to_string()
+            .contains("is_none lacks checked pure write evidence"),
+        "{error}"
+    );
+    checked_stdlib::check_pure_declarations(std::slice::from_mut(&mut maybe));
+    let module = compile(&maybe);
     let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
     for module in [module, wire] {
         crate::validate::validate_module(&module).unwrap();

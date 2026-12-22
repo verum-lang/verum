@@ -27,9 +27,18 @@ fn compiler() -> (VbcCodegen, FunctionInfo) {
 #[test]
 fn shadowed_names_do_not_remove_or_solve_the_enclosing_declaration_slots() {
     let (mut compiler, function) = compiler();
-    compiler.ctx.current_function = Some("operand.identity".into());
-    compiler.ctx.current_generic_param_ids.insert("T".into(), 7);
+    compiler.ctx.begin_function(
+        "operand.identity",
+        &[("value".into(), false)],
+        function.return_type.clone(),
+    );
     let enclosing = TypeRef::Generic(function.type_param_ids[0]);
+    // Spelling alone cannot import a slot from a same-named declaration.
+    assert!(!compiler.declared_type_in_scope(&enclosing));
+    compiler
+        .ctx
+        .set_current_callable(function.id, function.type_param_ids.clone());
+    compiler.ctx.current_generic_param_ids.insert("T".into(), 7);
     let shadow = TypeRef::Generic(TypeParamId(7));
     assert!(compiler.declared_type_in_scope(&enclosing));
     assert!(compiler.declared_type_in_scope(&shadow));

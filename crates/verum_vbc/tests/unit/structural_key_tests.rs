@@ -3,7 +3,7 @@
 
 use super::memory_collections::{value_eq, value_hash};
 use super::string_helpers::deep_value_eq;
-use crate::codegen::VbcCodegen;
+use crate::codegen::{CodegenConfig, VbcCodegen};
 use crate::interpreter::{Interpreter, heap, state::InterpreterState};
 use crate::module::VbcModule;
 use crate::types::{FieldDescriptor, TypeDescriptor, TypeId, TypeKind};
@@ -12,6 +12,9 @@ use std::sync::Arc;
 use verum_common::List;
 use verum_fast_parser::Parser;
 
+#[path = "../support/selected_stdlib.rs"]
+mod selected_stdlib;
+
 const COORDINATE: &str = r#"
 @derive(Eq, Hash, Clone)
 type ReleaseCoordinate is { name: Text, version: Text };
@@ -19,7 +22,8 @@ fn coordinate(name: Text, version: Text) -> ReleaseCoordinate {
     ReleaseCoordinate { name: name, version: version }
 }
 fn read(values: &Map<ReleaseCoordinate, Int>, name: Text, version: Text) -> Int {
-    match values.get(coordinate(name, version)) {
+    let found: Maybe<Int> = values.get(coordinate(name, version));
+    match found {
         Maybe.Some(value) => value,
         Maybe.None => -1,
     }
@@ -27,10 +31,18 @@ fn read(values: &Map<ReleaseCoordinate, Int>, name: Text, version: Text) -> Int 
 "#;
 
 fn compile(source: &str) -> VbcModule {
-    let ast = Parser::new(source).parse_module().expect("source grammar");
+    // The collection path here uses the VM's built-in Map and Set. Copying
+    // the matched payload still needs the actual Maybe<T> declaration.
+    let maybe = selected_stdlib::nominal_declaration("base/maybe.vr", "Maybe", 1);
+    let declaration = VbcCodegen::with_config(CodegenConfig::new("core.base.maybe"))
+        .compile_module(&maybe)
+        .expect("canonical Maybe declaration");
+    let source = format!("mount core.base.maybe.Maybe;\n{source}");
+    let ast = Parser::new(&source).parse_module().expect("source grammar");
     let mut codegen = VbcCodegen::new();
-    codegen.register_stdlib_intrinsics();
-    let module = codegen.compile_module(&ast).expect("source VBC");
+    codegen.initialize();
+    codegen.import_archive_module_types(&declaration);
+    let module = codegen.compile_additional_module(&ast).expect("source VBC");
     let bytes = crate::serialize::serialize_module(&module).expect("wire writer");
     crate::deserialize::deserialize_module(&bytes).expect("wire reader")
 }
@@ -127,7 +139,8 @@ fn text_keys_remain_a_control() {
 fn probe() -> Int {
     let mut values: Map<Text, Int> = Map.new();
     values.insert("@acme/tool", 41);
-    match values.get("@acme/tool") { Maybe.Some(value) => value, Maybe.None => -1 }
+    let found: Maybe<Int> = values.get("@acme/tool");
+    match found { Maybe.Some(value) => value, Maybe.None => -1 }
 }
 "#),
         41
@@ -213,7 +226,8 @@ fn records_survive_bucket_collisions_and_removal() {
 type Key is { number: Int };
 fn key(number: Int) -> Key { Key { number: number } }
 fn read(values: &Map<Key, Int>, number: Int) -> Int {
-    match values.get(key(number)) { Maybe.Some(value) => value, Maybe.None => -1 }
+    let found: Maybe<Int> = values.get(key(number));
+    match found { Maybe.Some(value) => value, Maybe.None => -1 }
 }
 fn probe(left: Int, right: Int) -> Int {
     let mut values: Map<Key, Int> = Map.new();
