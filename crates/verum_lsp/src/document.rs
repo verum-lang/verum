@@ -619,7 +619,11 @@ impl DocumentState {
                         name: type_decl.name.as_str().to_string(),
                         ty: None,
                         def_span: type_decl.span,
-                        kind: SymbolKind::Type,
+                        kind: if type_decl.body.is_protocol() {
+                            SymbolKind::Protocol
+                        } else {
+                            SymbolKind::Type
+                        },
                         docs,
                         cbgr_cost: None,
                     };

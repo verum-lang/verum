@@ -192,7 +192,12 @@ impl WorkspaceIndex {
                     (func.name.as_str().to_string(), SymbolExportKind::Function)
                 }
                 ItemKind::Type(type_decl) => {
-                    (type_decl.name.as_str().to_string(), SymbolExportKind::Type)
+                    let kind = if type_decl.body.is_protocol() {
+                        SymbolExportKind::Protocol
+                    } else {
+                        SymbolExportKind::Type
+                    };
+                    (type_decl.name.as_str().to_string(), kind)
                 }
                 ItemKind::Protocol(protocol) => (
                     protocol.name.as_str().to_string(),

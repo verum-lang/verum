@@ -273,7 +273,7 @@ fn get_member_access_hover(
     } else if !receiver.is_empty()
         && document
             .get_symbol(receiver)
-            .is_some_and(|s| s.kind == SymbolKind::Type)
+            .is_some_and(|s| matches!(s.kind, SymbolKind::Type | SymbolKind::Protocol))
     {
         Some(verum_common::Text::from(receiver))
     } else if !receiver.is_empty()
@@ -446,15 +446,19 @@ fn format_symbol_hover(
                 }
             }
         }
-        SymbolKind::Type => {
+        SymbolKind::Type | SymbolKind::Protocol => {
             if let Some(module) = &document.module {
                 for item in module.items.iter() {
-                    if let verum_ast::ItemKind::Type(type_decl) = &item.kind
-                        && type_decl.name.as_str() == name
-                    {
-                        hover.push_str(&format_type_decl_hover(type_decl));
-                        break;
+                    match &item.kind {
+                        verum_ast::ItemKind::Type(decl) if decl.name.as_str() == name => {
+                            hover.push_str(&format_type_decl_hover(decl));
+                        }
+                        verum_ast::ItemKind::Protocol(decl) if decl.name.as_str() == name => {
+                            hover.push_str(&format_protocol_hover(decl));
+                        }
+                        _ => continue,
                     }
+                    break;
                 }
             }
         }
@@ -479,18 +483,6 @@ fn format_symbol_hover(
         SymbolKind::Variant => {
             hover.push_str(&format!("```verum\n{}\n```\n", name));
             hover.push_str("\n*variant*\n");
-        }
-        SymbolKind::Protocol => {
-            if let Some(module) = &document.module {
-                for item in module.items.iter() {
-                    if let verum_ast::ItemKind::Protocol(protocol) = &item.kind
-                        && protocol.name.as_str() == name
-                    {
-                        hover.push_str(&format_protocol_hover(protocol));
-                        break;
-                    }
-                }
-            }
         }
         SymbolKind::Module => {
             hover.push_str(&format!("```verum\nmodule {}\n```\n", name));

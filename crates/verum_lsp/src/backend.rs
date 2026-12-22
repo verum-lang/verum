@@ -1979,7 +1979,7 @@ impl LanguageServer for Backend {
                 let symbol = doc.symbols.get(&word)?;
                 if !matches!(
                     symbol.kind,
-                    VerumSymbolKind::Type | VerumSymbolKind::Variant
+                    VerumSymbolKind::Type | VerumSymbolKind::Protocol | VerumSymbolKind::Variant
                 ) {
                     return None;
                 }

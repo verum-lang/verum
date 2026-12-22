@@ -16,8 +16,11 @@
 //!
 //! Per AGENTS.md standards: Tests in tests/ directory, not inline
 
+use tower_lsp::lsp_types::{HoverContents, Position, Url};
 use verum_ast::FileId;
 use verum_lsp::document::{DocumentState, SymbolKind};
+use verum_lsp::hover::hover_at_position;
+use verum_lsp::workspace_index::{SymbolExportKind, WorkspaceIndex};
 
 #[test]
 fn test_doc_extraction_function() {
@@ -71,9 +74,61 @@ fn test_doc_extraction_protocol() {
     let file_id = FileId::new(0);
     let doc = DocumentState::new(source.to_string(), 0, file_id);
 
-    // Find the protocol symbol
-    if let Some(symbol) = doc.get_symbol("Drawable") {
-        assert_eq!(symbol.kind, SymbolKind::Protocol);
+    let symbol = doc.get_symbol("Drawable").expect("protocol symbol");
+    assert_eq!(symbol.kind, SymbolKind::Protocol);
+}
+
+#[test]
+fn editing_a_type_body_updates_document_and_workspace_symbol_kinds() {
+    let uri = Url::parse("file:///drawing.vr").unwrap();
+    let index = WorkspaceIndex::new();
+    let mut doc = DocumentState::new(Default::default(), 0, FileId::new(0));
+    for (revision, (source, kind, export)) in [
+        (
+            "type Drawable is protocol { fn draw(&self); };",
+            SymbolKind::Protocol,
+            SymbolExportKind::Protocol,
+        ),
+        (
+            "type Drawable is { width: Int };",
+            SymbolKind::Type,
+            SymbolExportKind::Type,
+        ),
+        (
+            "context protocol Drawable { fn draw(&self); }",
+            SymbolKind::Protocol,
+            SymbolExportKind::Protocol,
+        ),
+        (
+            "context type Drawable is protocol { fn draw(&self); };",
+            SymbolKind::Protocol,
+            SymbolExportKind::Protocol,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        doc.try_update(source.into(), revision as i32 + 1).unwrap();
+        assert_eq!(
+            doc.get_symbol("Drawable").expect(source).kind,
+            kind,
+            "{source}"
+        );
+        let position = Position::new(0, source.find("Drawable").unwrap() as u32 + 1);
+        let hover = hover_at_position(&doc, None, position).expect(source);
+        let HoverContents::Markup(markup) = hover.contents else {
+            panic!("missing declaration for {source}");
+        };
+        assert!(markup.value.contains("type Drawable"), "{}", markup.value);
+        assert_eq!(
+            markup.value.contains("fn draw("),
+            kind == SymbolKind::Protocol,
+            "{source}"
+        );
+        index.index_document(&uri, doc.module.as_ref().expect(source), &doc.text);
+        let locations = index.find_symbol_across_workspace("Drawable");
+        assert_eq!(locations.len(), 1, "{source}");
+        assert_eq!(locations[0].kind, export, "{source}");
     }
 }
 

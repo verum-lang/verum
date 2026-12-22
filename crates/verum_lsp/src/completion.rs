@@ -797,7 +797,7 @@ fn add_member_completions(
             .enclosing_impl_type_at(offset)
             .map(|ty| (ty, false))
     } else if let Some(symbol) = document.get_symbol(receiver)
-        && symbol.kind == SymbolKind::Type
+        && matches!(symbol.kind, SymbolKind::Type | SymbolKind::Protocol)
     {
         Some((Text::from(receiver), true))
     } else if BUILTIN_TYPES.contains(&receiver) {
