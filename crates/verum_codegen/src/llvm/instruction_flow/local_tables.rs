@@ -8,7 +8,8 @@ use verum_common::{Map, Maybe, Set};
 use verum_vbc::{
     array_storage::{ArrayResultFact, ArrayResultFacts, PackedElement},
     encoding::{PackedArrayLayout, PackedArrayOperands},
-    instruction::{Instruction as I, MemSubOpcode as M, Reg},
+    instruction::{Instruction as I, MemSubOpcode as M, Reg, UnaryFloatOp},
+    module::Constant,
     types::TypeRef,
 };
 
@@ -39,7 +40,17 @@ struct Table {
     owner: Reg,
     inputs: [Reg; 2],
     width: u8,
+    float: bool,
     length: u64,
+}
+
+// Track the last definition of each scalar slot. Registers are reused for
+// indices and literal values, even within a single array initialization.
+#[derive(Clone, Copy)]
+enum Literal {
+    Integer(i64),
+    Float64,
+    Float32,
 }
 
 impl Table {
@@ -53,7 +64,15 @@ impl Table {
         };
         if let Some(load) = memory(op, load_kind) {
             let [dst, base, index] = load.regs;
-            return (base == self.owner).then_some((index, dst, load.format));
+            if (load.format & 0x80 != 0) != self.float {
+                return None;
+            }
+            return (base == self.owner).then_some((index, dst, load.format & 0x7f));
+        }
+        // Stores encode only a stride. Outside the proven literal sequence
+        // there is no evidence for the incoming floating-point lane.
+        if self.float {
+            return None;
         }
         let store = memory(op, store_kind)?;
         let [base, index, value] = store.regs;
@@ -83,7 +102,7 @@ impl Table {
             && projections.get(&pc) == Some(&(source, Some(ArrayResultFact::Packed {
                 width: usize::from(self.width),
                 count: self.length,
-                float: false,
+                float: self.float,
             })))
     }
 
@@ -95,10 +114,13 @@ impl Table {
         site: usize,
         params: usize,
         kind: M,
+        constants: &[Constant],
     ) -> Maybe<Self> {
         let alloc = memory(&body[site], kind)?;
         let [temp, size, fill] = alloc.regs;
-        if (kind == M::NewTypedArray && !matches!(alloc.format, 2 | 4 | 8))
+        let width = alloc.format & 0x7f;
+        let float = alloc.format & 0x80 != 0;
+        if (kind == M::NewTypedArray && !matches!(width, 2 | 4 | 8))
             || temp == size || temp == fill || size == fill {
             return None;
         }
@@ -142,10 +164,11 @@ impl Table {
             return None;
         }
         let length = value as u64;
-        value.checked_mul(i64::from(alloc.format))?;
-        let mut literals = Map::from_iter([(size, value)]);
+        value.checked_mul(i64::from(width))?;
+        let mut touched = Set::from_iter([size, fill]);
+        let mut literals = Map::from_iter([(size, Literal::Integer(value))]);
         if let Some(ArrayResultFact::Integer(seed)) = facts.get(fill) {
-            literals.insert(fill, seed);
+            literals.insert(fill, Literal::Integer(seed));
         }
         let store_kind = if kind == M::NewByteArray {
             M::ByteArrayStore
@@ -159,20 +182,33 @@ impl Table {
             }
             match body.get(pc)? {
                 I::LoadI { dst, value } if *dst != temp => {
-                    literals.insert(*dst, *value);
+                    touched.insert(*dst);
+                    literals.insert(*dst, Literal::Integer(*value));
+                }
+                I::LoadK { dst, const_id } if float && *dst != temp
+                    && matches!(constants.get(*const_id as usize), Some(Constant::Float(_))) =>
+                {
+                    touched.insert(*dst);
+                    literals.insert(*dst, Literal::Float64);
+                }
+                I::UnaryF { op: UnaryFloatOp::Neg, dst, src } if float && *dst != temp
+                    && matches!(literals.get(src), Some(Literal::Float64)) =>
+                {
+                    touched.insert(*dst);
+                    literals.insert(*dst, Literal::Float64);
+                }
+                op if float && width == 4 && let Some((dst, src)) = Operands::float_truncation(op) => {
+                    if dst == temp || !matches!(literals.get(&src), Some(Literal::Float64)) {
+                        return None;
+                    }
+                    touched.insert(dst);
+                    literals.insert(dst, Literal::Float32);
                 }
                 I::Mov { dst, src }
                     if *src == temp && *dst != temp && usize::from(dst.0.min(temp.0)) >= params =>
                 {
                     let owner = *dst;
-                    if owner == size
-                        || owner == fill
-                        || body[site + 1..pc].iter().any(|op| match op {
-                            I::LoadI { dst, .. } => *dst == owner,
-                            _ => memory(op, store_kind)
-                                .is_none_or(|m| m.regs.contains(&owner)),
-                        })
-                    {
+                    if touched.contains(&owner) {
                         return None;
                     }
                     return Some(Self {
@@ -181,18 +217,28 @@ impl Table {
                         temp,
                         owner,
                         inputs: [size, fill],
-                        width: alloc.format,
+                        width,
+                        float,
                         length,
                     });
                 }
                 op => {
                     let store = memory(op, store_kind)?;
-                    let index = u64::try_from(*literals.get(&store.regs[1])?).ok()?;
+                    let Literal::Integer(index) = *literals.get(&store.regs[1])? else {
+                        return None;
+                    };
+                    let index = u64::try_from(index).ok()?;
+                    let value_matches = matches!(
+                        (float, width, literals.get(&store.regs[2])?),
+                        (false, _, Literal::Integer(_))
+                            | (true, 4, Literal::Float32)
+                            | (true, 8, Literal::Float64)
+                    );
                     if index >= length
-                        || !literals.contains_key(&store.regs[2])
+                        || !value_matches
                         || store.regs[0] != temp
                         || store.regs[1..].contains(&temp)
-                        || store.format != alloc.format
+                        || store.format != width
                     {
                         return None;
                     }
@@ -254,6 +300,7 @@ impl InstructionFlow {
         body: &[I],
         params: usize,
         projections: &ContainerInputs,
+        constants: &[Constant],
     ) -> Result<PrivateTables> {
         const BEFORE: u8 = 1;
         const UNIT: u8 = 2;
@@ -303,7 +350,7 @@ impl InstructionFlow {
                 }
                 _ => continue,
             };
-            let Some(t) = Table::initializer(body, self, pc, params, kind) else {
+            let Some(t) = Table::initializer(body, self, pc, params, kind, constants) else {
                 continue;
             };
             let releases_owner: Set<_> = cleanup
@@ -437,7 +484,7 @@ impl InstructionFlow {
                                     && PackedElement::for_element(element)
                                         == Some(PackedElement {
                                             width: usize::from(t.width),
-                                            float: false,
+                                            float: t.float,
                                         })
                             }
                             I::DropTyped {
@@ -450,7 +497,7 @@ impl InstructionFlow {
                                     && PackedElement::for_element(element)
                                         == Some(PackedElement {
                                             width: usize::from(t.width),
-                                            float: false,
+                                            float: t.float,
                                         })
                             }
                             _ if kind == M::NewTypedArray && t.shared_slice(op, i, projections) => {
@@ -533,7 +580,7 @@ impl InstructionFlow {
         let (Some(site), Some(output)) = (allocation, result) else {
             return Ok(None);
         };
-        let Some(t) = Table::initializer(body, self, site, params, M::NewByteArray) else {
+        let Some(t) = Table::initializer(body, self, site, params, M::NewByteArray, &[]) else {
             return Ok(None);
         };
         if t.length != length

@@ -1038,7 +1038,7 @@ fn a_live_table_at_try_entry_needs_a_non_throwing_release_tail() {
     let admits = |ops: &[I]| {
         flow(ops)
             .unwrap()
-            .private_typed_tables(ops, 2, &Default::default())
+            .private_typed_tables(ops, 2, &Default::default(), &[])
             .unwrap()
             .allocations
             .contains(&Reg(4))
@@ -1561,7 +1561,7 @@ fn private_table_indices_commit_only_after_every_owner_path_is_checked() {
         drop_table(),
         I::RethrowException,
     ];
-    let proof = |ops: &[I]| flow(ops).unwrap().private_typed_tables(ops, 3, &Default::default()).unwrap();
+    let proof = |ops: &[I]| flow(ops).unwrap().private_typed_tables(ops, 3, &Default::default(), &[]).unwrap();
     let good = proof(&body);
     assert!(good.allocations.contains(&Reg(3)));
     assert_eq!(good.bounds.len(), 2);
@@ -1667,7 +1667,7 @@ fn table_extent_survives_private_seed_evaluation_but_never_an_exposed_count() {
     let bound = |ops: &[I]| {
         flow(ops)
             .unwrap()
-            .private_typed_tables(ops, 3, &Default::default())
+            .private_typed_tables(ops, 3, &Default::default(), &[])
             .unwrap()
             .bounds
             .get(&7)
@@ -3367,6 +3367,78 @@ fn nested_arrays_require_matching_installed_and_forwarded_child_words() {
 }
 
 #[test]
+fn private_float_slice_checks_the_literal_lane_before_handoff() {
+    use verum_vbc::{
+        instruction::{ArithSubOpcode, CbgrSubOpcode, MemSubOpcode, UnaryFloatOp},
+        module::Constant,
+        types::{TypeId, TypeRef},
+    };
+    let mem = |op: MemSubOpcode, operands| I::MemExtended {
+        sub_op: op.to_byte(),
+        operands,
+    };
+    let narrow = |operands| I::ArithExtended {
+        sub_op: ArithSubOpcode::FptruncF.to_byte(),
+        operands,
+    };
+    let drop_owner = |id| I::DropTyped {
+        src: Reg(4),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(id)),
+            length: 1,
+        },
+    };
+    let body = [
+        I::LoadI { dst: Reg(0), value: 1 },
+        I::LoadI { dst: Reg(2), value: 0 },
+        mem(MemSubOpcode::NewTypedArray, vec![1, 0, 0x84, 2]),
+        I::LoadK { dst: Reg(2), const_id: 0 },
+        I::UnaryF { op: UnaryFloatOp::Neg, dst: Reg(3), src: Reg(2) },
+        narrow(vec![3, 3]),
+        I::LoadI { dst: Reg(2), value: 0 },
+        mem(MemSubOpcode::TypedArrayStore, vec![1, 2, 3, 4]),
+        I::Mov { dst: Reg(4), src: Reg(1) },
+        I::TryBegin { handler_offset: 6 },
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+            operands: vec![5, 4, 2, 0, 4, 1],
+        },
+        I::CmpF { op: CompareOp::Eq, dst: Reg(6), a: Reg(3), b: Reg(3) },
+        drop_owner(TypeId::F32),
+        I::TryEnd,
+        I::Ret { value: Reg(6) },
+        drop_owner(TypeId::F32),
+        I::RethrowException,
+    ];
+    let admits = |ops: &[I], constants: &[Constant]| {
+        let graph = flow(ops).unwrap();
+        let (inputs, _) = graph.packed_projections(ops, &Default::default()).unwrap();
+        graph.private_typed_tables(ops, 0, &inputs, constants).unwrap()
+            .allocations.contains(&Reg(1))
+    };
+    let constants = [Constant::Float(3.5)];
+    assert!(admits(&body, &constants));
+    assert!(!admits(&body, &[]));
+    assert!(!admits(&body, &[Constant::Int(3)]));
+    for (pc, op) in [
+        (2, mem(MemSubOpcode::NewTypedArray, vec![1, 0, 4, 2])),
+        (5, narrow(vec![3, 1])),
+        (5, narrow(vec![3, 3, 4])),
+        (5, I::LoadI { dst: Reg(3), value: 0 }),
+        (6, I::LoadI { dst: Reg(3), value: 0 }),
+        (6, I::LoadI { dst: Reg(2), value: 1 }),
+        (7, mem(MemSubOpcode::TypedArrayStore, vec![1, 2, 3, 0x84])),
+        (7, mem(MemSubOpcode::TypedArrayStore, vec![1, 2, 3, 8])),
+        (12, drop_owner(TypeId::U32)),
+        (15, drop_owner(TypeId::U32)),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = op;
+        assert!(!admits(&changed, &constants), "mutation at {pc}");
+    }
+}
+
+#[test]
 fn private_shared_slice_requires_the_live_exact_packed_owner_on_every_path() {
     use verum_vbc::{
         instruction::{CbgrSubOpcode, MemSubOpcode, UnaryFloatOp},
@@ -3432,7 +3504,7 @@ fn private_shared_slice_requires_the_live_exact_packed_owner_on_every_path() {
     let admitted = |ops: &[I]| {
         let graph = flow(ops).unwrap();
         let (projections, _) = graph.packed_projections(ops, &Default::default()).unwrap();
-        let proof = graph.private_typed_tables(ops, 3, &projections).unwrap();
+        let proof = graph.private_typed_tables(ops, 3, &projections, &[]).unwrap();
         assert!(proof.bounds.is_empty());
         proof.allocations.contains(&Reg(3))
     };
@@ -3440,7 +3512,7 @@ fn private_shared_slice_requires_the_live_exact_packed_owner_on_every_path() {
     assert!(
         flow(&body)
             .unwrap()
-            .private_typed_tables(&body, 3, &Default::default())
+            .private_typed_tables(&body, 3, &Default::default(), &[])
             .unwrap()
             .allocations
             .is_empty()

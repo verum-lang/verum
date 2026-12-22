@@ -3227,7 +3227,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         let mut storage =
             super::array_storage::ArrayStorage::for_body_in(self.vbc_module(), body, parameters);
         storage.has_copy_returns = !returns.copies.is_empty();
-        storage.classify_inputs(flow, body, parameters, inputs, |id, arity| {
+        let constants = self.vbc_module().map_or(&[][..], |module| module.constants.as_slice());
+        storage.classify_inputs(flow, body, parameters, inputs, constants, |id, arity| {
             use super::array_storage::SelectedContainer;
             let callee = self.resolve_call_declaration(id).ok()?;
             if callee.params.len() != usize::from(arity) {

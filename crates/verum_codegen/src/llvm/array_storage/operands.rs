@@ -28,6 +28,17 @@ pub(in crate::llvm) struct Operands {
 }
 
 impl Operands {
+    pub(in crate::llvm) fn float_truncation(op: &I) -> Maybe<(Reg, Reg)> {
+        let I::ArithExtended { sub_op, operands } = op else { return None };
+        if *sub_op != ArithSubOpcode::FptruncF.to_byte() {
+            return None;
+        }
+        let mut cursor = 0;
+        let dst = decode_reg(operands, &mut cursor).ok()?;
+        let src = decode_reg(operands, &mut cursor).ok()?;
+        (cursor == operands.len()).then_some((dst, src))
+    }
+
     pub(in crate::llvm) fn preserves_slice_parameters(&self, inputs: &Set<Reg>) -> bool {
         let writes_input = match self.assignment {
             Assignment::None => false,
@@ -225,6 +236,7 @@ impl Operands {
             }
             I::BoundedInteger { dst, a, b, .. } | I::RemQuo { dst, a, b, .. } | I::BinaryI { dst, a, b, .. }
             | I::CmpI { dst, a, b, .. }
+            | I::CmpF { dst, a, b, .. }
             | I::CmpU { dst, a, b, .. }
             | I::Bitwise { dst, a, b, .. } => {
                 escapes = smallvec![*a, *b];
@@ -321,6 +333,10 @@ impl Operands {
                     }
                     _ => return Option::None,
                 }
+            }
+            I::ArithExtended { .. } if let Some((dst, src)) = Self::float_truncation(op) => {
+                escapes.push(src);
+                Overwrite(dst)
             }
             I::ArithExtended { sub_op, operands }
                 if matches!(
