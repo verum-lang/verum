@@ -370,7 +370,24 @@ impl ProjectContext {
         })
     }
     pub fn refresh(&mut self, documents: &DocumentStore) -> Result<bool> {
-        let control = self.analysis_control();
+        self.refresh_with_control(documents, self.analysis_control())
+    }
+
+    /// Host-provided analysis budgets remain authoritative. A text notification
+    /// may only cancel the server's own interactive job, never a host control.
+    pub(crate) fn refresh_for_edit(
+        &mut self,
+        documents: &DocumentStore,
+        interactive: crate::AnalysisControl,
+    ) -> Result<bool> {
+        self.refresh_with_control(documents, self.control.clone().unwrap_or(interactive))
+    }
+
+    fn refresh_with_control(
+        &mut self,
+        documents: &DocumentStore,
+        control: crate::AnalysisControl,
+    ) -> Result<bool> {
         control.check()?;
         let Some(root) = self.root.clone() else {
             return Ok(false);

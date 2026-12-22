@@ -68,6 +68,172 @@ const DEP: &str = "public type Token is { public id: Int }; public fn answer() -
 const MAIN: &str =
     "mount dependency.{Token, answer};\nfn read(value: Token) -> Int { value.id + answer() }";
 
+#[tokio::test(start_paused = true)]
+async fn typing_exposes_current_tokens_before_one_project_check_of_the_last_revision() {
+    let project = Project::new();
+    let uri = project.open("main.vr", "fn first() -> Int { 1 }");
+    let server = project.service.inner();
+    let change = |version, text: &str| {
+        server.did_change(DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier {
+                uri: uri.clone(),
+                version,
+            },
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: text.to_owned(),
+            }],
+        })
+    };
+    let before = server.project_refresh_count();
+    let mut first = change(2, "fn second() -> Int { 2 }");
+    assert!(poll_once(first.as_mut()).is_pending());
+    let mut last = change(3, "fn newest_name() -> MissingType { 3 }");
+    assert!(poll_once(last.as_mut()).is_pending());
+    first.await;
+    let Some(SemanticTokensResult::Tokens(tokens)) = server
+        .semantic_tokens_full(token_request(&uri))
+        .await
+        .unwrap()
+    else {
+        panic!("missing tokens while project diagnostics are queued")
+    };
+    assert_eq!(server.project_refresh_count(), before);
+    assert_eq!(tokens.data[1].length, "newest_name".len() as u32);
+    last.await;
+    assert_eq!(server.project_refresh_count(), before + 1);
+    let snapshot = server.documents.diagnostic_snapshot(&uri).unwrap();
+    assert_eq!(snapshot.version, 3);
+    assert!(!snapshot.diagnostics.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn typing_at_the_deadline_checks_even_if_the_timer_has_not_been_polled() {
+    let project = Project::new();
+    let uri = project.open("main.vr", "");
+    let server = project.service.inner();
+    let change = |version| {
+        server.did_change(DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier {
+                uri: uri.clone(),
+                version,
+            },
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: format!("fn test() -> Int {{ {version} }}"),
+            }],
+        })
+    };
+    let mut first = change(2);
+    assert!(poll_once(first.as_mut()).is_pending());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let start = tokio::time::Instant::now();
+    change(3).await;
+    assert_eq!(tokio::time::Instant::now(), start);
+    first.await;
+    assert_eq!(server.project_refresh_count(), 1);
+    assert_eq!(
+        server.documents.diagnostic_snapshot(&uri).unwrap().version,
+        3
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn typing_supersedes_inflight_checks_but_refused_edits_keep_the_last_verdict() {
+    for version in [2, 3] {
+        let project = Project::new();
+        let uri = project.open("main.vr", "");
+        let server = project.service.inner();
+        let change = |version, text: &str| {
+            server.did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier { uri: uri.clone(), version },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None, range_length: None, text: text.to_owned(),
+                }],
+            })
+        };
+        let mut first = change(2, "fn original() -> MissingType { 2 }");
+        assert!(poll_once(first.as_mut()).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(300)).await;
+        // Hold the worker before its first check, independently of CPU speed.
+        let lock = server.project.lock();
+        assert!(poll_once(first.as_mut()).is_pending());
+        let running = server.interactive_check.lock().clone().unwrap();
+        let mut next = change(version, "fn corrected() -> Int { 3 }");
+        assert!(poll_once(next.as_mut()).is_pending());
+        assert!(running.is_cancelled());
+        drop(lock);
+        tokio::join!(first, next);
+        let snapshot = server.documents.diagnostic_snapshot(&uri).unwrap();
+        assert_eq!(snapshot.version, version);
+        assert!(snapshot.analysis_revision.is_some());
+        assert_eq!(snapshot.diagnostics.is_empty(), version == 3);
+        assert!(server.interactive_check.lock().is_none());
+        assert!(server.diagnostic_generation.borrow().is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn typing_preserves_imported_signatures_and_links_and_retires_old_readers() {
+    let project = Project::new();
+    let dependency = project.file("dependency.vr", DEP);
+    let uri = project.open("main.vr", "");
+    let server = project.service.inner();
+    let change = |version| {
+        server.did_change(DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier {
+                uri: uri.clone(),
+                version,
+            },
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: MAIN.to_owned(),
+            }],
+        })
+    };
+    let signature =
+        || {
+            let line = MAIN.lines().nth(1).unwrap();
+            server.signature_help(serde_json::from_value(json!({
+            "textDocument": {"uri":uri},
+            "position":{"line":1, "character":line.find("answer(").unwrap() + "answer(".len()}
+        })).unwrap())
+        };
+    let mut first = change(2);
+    assert!(poll_once(first.as_mut()).is_pending());
+    let mut obsolete = signature();
+    assert!(poll_once(obsolete.as_mut()).is_pending());
+    let mut last = change(3);
+    assert!(poll_once(last.as_mut()).is_pending());
+    assert_eq!(
+        obsolete.await.unwrap_err().code,
+        tower_lsp::jsonrpc::Error::content_modified().code
+    );
+    first.await;
+    let mut current = signature();
+    let mut links = server.document_link(DocumentLinkParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    assert!(poll_once(current.as_mut()).is_pending());
+    assert!(poll_once(links.as_mut()).is_pending());
+    last.await;
+    let help = current.await.unwrap().unwrap();
+    assert!(help.signatures[0].label.contains("answer("), "{help:?}");
+    let targets = links.await.unwrap().unwrap();
+    assert!(
+        targets
+            .iter()
+            .any(|l| l.target.as_ref() == Some(&dependency)),
+        "{targets:?}"
+    );
+    assert_eq!(server.project_refresh_count(), 1);
+}
+
 #[tokio::test]
 async fn private_field_diagnostic_links_to_the_selected_declaration_in_the_open_revision() {
     let project = Project::new();

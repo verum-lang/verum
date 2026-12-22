@@ -6,6 +6,7 @@ use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use verum_ast::FileId;
@@ -18,6 +19,7 @@ use crate::diagnostics;
 use crate::document::{DiagnosticSnapshot, DocumentStore, SymbolKind as VerumSymbolKind};
 use crate::formatting;
 use crate::hover;
+use crate::lint_diagnostics::{self, LintSettings};
 use crate::lsp_config::SharedLspConfig;
 use crate::references;
 use crate::refinement_validation::{
@@ -37,6 +39,16 @@ struct TokenSnapshot {
 struct TokenUpdate {
     current: Arc<TokenSnapshot>,
     previous: Option<Arc<TokenSnapshot>>,
+}
+
+/// Retain only revision identity while waiting for the workspace process.
+/// Keeping every open buffer and its diagnostics here would duplicate them
+/// across the running inspection and the newest pending one.
+struct LintRevision {
+    uri: Url,
+    file_id: FileId,
+    version: i32,
+    analysis_revision: Option<Text>,
 }
 
 /// A document notification can be waiting for the previous project analysis
@@ -66,16 +78,23 @@ impl Drop for TextWrite<'_> {
 
 /// The main LSP backend.
 pub struct Backend {
-    pub(crate) project: parking_lot::Mutex<crate::project_context::ProjectContext>,
-    pub(crate) project_gate: tokio::sync::Mutex<()>,
+    pub(crate) project: Arc<parking_lot::Mutex<crate::project_context::ProjectContext>>,
+    pub(crate) project_gate: Arc<tokio::sync::Mutex<()>>,
+    interactive_check: parking_lot::Mutex<Option<crate::AnalysisControl>>,
     /// The LSP client (for sending messages back)
     client: Client,
     /// Document store (tracks open documents)
-    pub(crate) documents: DocumentStore,
+    pub(crate) documents: Arc<DocumentStore>,
     /// Orders mutation/close and diagnostic publication for each URI. Entries
     /// survive close so a late analysis cannot race a reopened document.
     document_gates: dashmap::DashMap<Url, Arc<tokio::sync::Mutex<()>>>,
     pending_text: dashmap::DashMap<Url, PendingText>,
+    /// A single running inspection and at most one generation still waiting
+    /// for it. New publications retire waiters, including on close/configure.
+    lint_gate: tokio::sync::Mutex<()>,
+    /// Every generation invalidates the previous inspection. During typing,
+    /// the value bounds how long a burst may defer project diagnostics.
+    diagnostic_generation: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
     /// Dependency findings owned by the current project generation, including
     /// closed files. Replacing the generation also clears retired findings.
     dependency_diagnostics: parking_lot::Mutex<(Text, Map<Url, List<diagnostics::DependencyDiagnostic>>)>,
@@ -107,14 +126,17 @@ impl Backend {
     ) -> Self {
         let config = Arc::new(SharedLspConfig::new());
         Self {
-            project: parking_lot::Mutex::new(crate::project_context::ProjectContext::with_library(
-                library,
+            project: Arc::new(parking_lot::Mutex::new(
+                crate::project_context::ProjectContext::with_library(library),
             )),
-            project_gate: tokio::sync::Mutex::new(()),
+            project_gate: Arc::new(tokio::sync::Mutex::new(())),
+            interactive_check: Default::default(),
             client,
-            documents: DocumentStore::new(),
+            documents: Arc::new(DocumentStore::new()),
             document_gates: dashmap::DashMap::new(),
             pending_text: dashmap::DashMap::new(),
+            lint_gate: tokio::sync::Mutex::new(()),
+            diagnostic_generation: tokio::sync::watch::channel(None).0,
             dependency_diagnostics: Default::default(),
             refinement_validator: RefinementValidator::new(),
             cbgr_hints: CbgrHintProvider::new(),
@@ -313,28 +335,109 @@ impl Backend {
         uris
     }
 
-    async fn publish_project_diagnostics(&self) {
-        self.publish_project_diagnostics_inner(true).await;
+    /// Parse each revision immediately. Only the newest edit starts a check
+    /// after a quiet interval, bounded even if the queue never goes idle.
+    async fn check_after_edit(&self, mut guard: tokio::sync::OwnedMutexGuard<()>) {
+        use tokio::time::{Duration, Instant, sleep_until};
+        let now = Instant::now();
+        let limit = self.diagnostic_generation.borrow().unwrap_or(now + Duration::from_secs(1));
+        self.diagnostic_generation.send_replace(Some(limit));
+        let mut pending = self.diagnostic_generation.subscribe();
+        if now < limit {
+            drop(guard);
+            tokio::select! {
+                biased;
+                _ = pending.changed() => return,
+                _ = sleep_until(limit.min(now + Duration::from_millis(250))) => {}
+            }
+            guard = self.project_gate.clone().lock_owned().await;
+            if pending.has_changed().unwrap_or(true) {
+                return;
+            }
+        }
+
+        // tower-lsp polls requests on the transport task. Keep that task
+        // responsive to incoming writes even during type checking. Transfer
+        // the gate to the job so dropping a handler cannot race a mutation.
+        let project = Arc::clone(&self.project);
+        let documents = Arc::clone(&self.documents);
+        let control = crate::AnalysisControl::with_deadline(
+            std::time::Instant::now() + crate::ANALYSIS_TIMEOUT,
+        );
+        *self.interactive_check.lock() = Some(control.clone());
+        let (guard, result) = tokio::task::spawn_blocking(move || {
+            let result = project.lock().refresh_for_edit(&documents, control);
+            (guard, result)
+        })
+        .await
+        .expect("interactive checker panicked");
+
+        let interrupted = self.interactive_check.lock().take().is_none();
+        if interrupted {
+            // Give the waiting writer priority and a fresh scheduling window.
+            // If it was dropped or refused, the previous edit still needs a
+            // verdict. A cancelled analysis never publishes partial findings.
+            self.diagnostic_generation.send_replace(Some(Instant::now() + Duration::from_secs(1)));
+            let pending = self.diagnostic_generation.subscribe();
+            drop(guard);
+            let guard = self.project_gate.clone().lock_owned().await;
+            if !pending.has_changed().unwrap_or(true) {
+                self.refresh_project();
+                self.publish_project_diagnostics(guard).await;
+            }
+            return;
+        }
+        if let Err(error) = result {
+            self.invalidate_project_documents(&error);
+        }
+        self.publish_project_diagnostics(guard).await;
     }
 
-    async fn publish_project_diagnostics_without_lint(&self) {
-        self.publish_project_diagnostics_inner(false).await;
-    }
-
-    async fn publish_project_diagnostics_inner(&self, run_lint: bool) {
+    /// Serialize publication with mutations, but never keep the project gate
+    /// during disk lint. All compiler findings must reach the client first.
+    async fn publish_project_diagnostics(&self, project: tokio::sync::OwnedMutexGuard<()>) {
+        self.diagnostic_generation.send_replace(None);
+        let settings = self.lint_settings();
+        let mut pending = List::new();
         for uri in self.refresh_dependency_diagnostics() {
-            if self.documents.diagnostic_snapshot(&uri).is_some() {
-                self.publish_diagnostics_inner(uri, run_lint).await;
+            if let Some(snapshot) = self.documents.diagnostic_snapshot(&uri) {
+                let findings = self.compiler_findings(&uri, &snapshot);
+                if self.publish_snapshot(&uri, &snapshot, findings).await && settings.enabled {
+                    pending.push(LintRevision {
+                        uri,
+                        file_id: snapshot.file_id,
+                        version: snapshot.version,
+                        analysis_revision: snapshot.analysis_revision,
+                    });
+                }
             } else {
                 let text = match uri.to_file_path() {
                     Ok(path) => tokio::fs::read_to_string(path).await.ok(),
                     Err(_) => None,
                 };
-                let diagnostics = text.as_deref().map(|text| self.dependency_findings(&uri, text))
+                let diagnostics = text
+                    .as_deref()
+                    .map(|text| self.dependency_findings(&uri, text))
                     .unwrap_or_default();
-                self.client.publish_diagnostics(uri, diagnostics, None).await;
+                self.client
+                    .publish_diagnostics(uri, diagnostics, None)
+                    .await;
             }
         }
+        if pending.is_empty() {
+            return;
+        }
+        let mut generation = self.diagnostic_generation.subscribe();
+        drop(project);
+
+        // Do not accumulate LSP requests behind a slow child. Let the current
+        // scan finish instead of killing and relaunching it on each keystroke.
+        let _inspection = tokio::select! {
+            biased;
+            _ = generation.changed() => return,
+            permit = self.lint_gate.lock() => permit,
+        };
+        self.publish_saved_lint(pending, settings, generation).await;
     }
 
     fn dependency_findings(&self, uri: &Url, text: &str) -> Vec<Diagnostic> {
@@ -365,6 +468,9 @@ impl Backend {
     }
 
     fn queue_text_write<'a>(&'a self, uri: &'a Url) -> TextWrite<'a> {
+        if let Some(check) = self.interactive_check.lock().take() {
+            check.cancel();
+        }
         let mut pending = self.pending_text.entry(uri.clone()).or_default();
         pending.writers += 1;
         if let Some(readers) = &pending.readers {
@@ -391,6 +497,30 @@ impl Backend {
             return Err(tower_lsp::jsonrpc::Error::content_modified());
         }
         Ok(())
+    }
+
+    /// A reparse invalidates imported bindings and inferred types. Readers
+    /// that need them may join a scheduled check, but must not keep the
+    /// project locked or return positions from a later revision while waiting.
+    async fn analysed_revision(&self, uri: &Url) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.project_gate.lock().await;
+        let mut wave = self.diagnostic_generation.subscribe();
+        let Some(deadline) = *wave.borrow_and_update() else {
+            return Ok(guard);
+        };
+        let identity = || self.documents.with_document(uri, |d| (d.file_id, d.version));
+        let revision = identity();
+        drop(guard);
+        // A dropped didChange future cannot leave a reader suspended forever.
+        let _ = tokio::time::timeout_at(deadline, wave.changed()).await;
+        let guard = self.project_gate.lock().await;
+        if identity() != revision {
+            return Err(tower_lsp::jsonrpc::Error::content_modified());
+        }
+        if self.diagnostic_generation.borrow().is_some() {
+            self.refresh_project();
+        }
+        Ok(guard)
     }
 
     async fn publish_snapshot(
@@ -473,53 +603,97 @@ impl Backend {
         result
     }
 
-    /// Publish diagnostics for a document. Two streams converge
-    /// here:
-    ///
-    /// 1. **Compiler diagnostics** — type-checker, parser, SMT
-    ///  refinement violations. These are computed per-edit
-    ///  incrementally inside `DocumentStore`.
-    /// 2. **Lint diagnostics** — the static-analysis suite from
-    ///  `verum lint`. These run via subprocess against the
-    ///  project's `verum.toml` so the same config and output
-    ///  schema as CI / pre-commit drives the editor experience.
-    ///
-    /// Publish compiler diagnostics immediately, then merge disk lint only
-    /// while the buffer still matches that source revision on disk.
-    async fn publish_diagnostics(&self, uri: Url) {
-        self.publish_diagnostics_inner(uri, true).await;
-    }
-
-    async fn publish_diagnostics_inner(&self, uri: Url, run_lint: bool) {
-        let Some(snapshot) = self.documents.diagnostic_snapshot(&uri) else {
-            return;
-        };
-        let mut lsp_diagnostics = self.compiler_findings(&uri, &snapshot);
-        // Compiler diagnostics must not wait for the optional disk-based linter.
-        if !self
-            .publish_snapshot(&uri, &snapshot, lsp_diagnostics.clone())
-            .await
-        {
-            return;
+    /// Each invocation of `verum lint --inspect` covers a whole root. Group by
+    /// the nearest manifest, including separate nested workspaces, and retain
+    /// no report across publication generations.
+    async fn publish_saved_lint(
+        &self,
+        pending: List<LintRevision>,
+        settings: LintSettings,
+        generation: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    ) {
+        let obsolete = || generation.has_changed().unwrap_or(true);
+        let mut roots: Map<PathBuf, List<(PathBuf, LintRevision)>> = Map::new();
+        for revision in pending {
+            if obsolete() {
+                return;
+            }
+            let Ok(path) = revision.uri.to_file_path() else {
+                continue;
+            };
+            let Some(root) = lint_diagnostics::workspace_root(&path) else {
+                continue;
+            };
+            let Ok(saved) = tokio::fs::read_to_string(&path).await else {
+                continue;
+            };
+            if self.documents.with_document(&revision.uri, |doc| doc.text == saved) == Some(true)
+                && let Ok(relative) = path.strip_prefix(root)
+            {
+                roots
+                    .entry(root.to_owned())
+                    .or_default()
+                    .push((relative.to_owned(), revision));
+            }
         }
-        if !run_lint {
-            return;
-        }
-        let lint_settings = self.lint_settings();
-        if lint_settings.enabled && Self::snapshot_matches_disk(&uri, &snapshot).await {
-            let lint = match crate::lint_diagnostics::for_source(&uri, &snapshot.text, &lint_settings).await {
-                Ok(lint) => lint,
+        for (root, documents) in roots {
+            if obsolete() {
+                return;
+            }
+            let report = match settings.inspect(&root).await {
+                Ok(report) => report,
                 Err(error) => {
-                    self.client.log_message(MessageType::WARNING, format!("Workspace lint unavailable: {error}")).await;
-                    return;
+                    if !obsolete() {
+                        self.client
+                            .log_message(
+                                MessageType::WARNING,
+                                format!("Workspace lint unavailable: {error}"),
+                            )
+                            .await;
+                    }
+                    continue;
                 }
             };
-            // Disk lint has no overlay protocol. Never attach its result to an
-            // unsaved buffer or a revision that changed while lint was running.
-            if Self::snapshot_matches_disk(&uri, &snapshot).await && !lint.is_empty() {
-                lsp_diagnostics.extend(lint);
-                self.publish_snapshot(&uri, &snapshot, lsp_diagnostics)
-                    .await;
+            if obsolete() {
+                return;
+            }
+            let files: Map<_, _> = report.files.iter().map(|doc| (&doc.path, doc)).collect();
+            for (relative, revision) in documents {
+                if obsolete() {
+                    return;
+                }
+                let Some(doc) = files.get_borrowed(&relative) else {
+                    continue;
+                };
+                if doc.findings.is_empty() {
+                    continue;
+                }
+                let uri = revision.uri;
+                let Some(snapshot) = self.documents.diagnostic_snapshot(&uri) else {
+                    continue;
+                };
+                if snapshot.version != revision.version
+                    || snapshot.file_id != revision.file_id
+                    || snapshot.analysis_revision != revision.analysis_revision
+                {
+                    continue;
+                }
+                let findings = lint_diagnostics::findings(doc, &snapshot.text);
+                if findings.is_empty() || !Self::snapshot_matches_disk(&uri, &snapshot).await {
+                    continue;
+                }
+                // No child or filesystem work under this lock. Check both the
+                // wave (settings, dependencies) and the editor's incarnation.
+                let _project = self.project_gate.lock().await;
+                if obsolete() || self.lint_settings() != settings {
+                    return;
+                }
+                if self.documents.is_current_snapshot(&uri, &snapshot) {
+                    let mut diagnostics = self.compiler_findings(&uri, &snapshot);
+                    diagnostics
+                        .extend(findings.iter().map(crate::lint_report::Finding::diagnostic));
+                    self.publish_snapshot(&uri, &snapshot, diagnostics).await;
+                }
             }
         }
     }
@@ -577,9 +751,9 @@ impl Backend {
     }
 
     /// Resolve the active lint settings from the shared LSP config.
-    fn lint_settings(&self) -> crate::lint_diagnostics::LintSettings {
+    fn lint_settings(&self) -> LintSettings {
         let cfg = self.config.snapshot();
-        crate::lint_diagnostics::LintSettings {
+        LintSettings {
             enabled: cfg.lint_enabled,
             profile: cfg.lint_profile.clone(),
             binary: cfg.lint_binary.clone(),
@@ -823,7 +997,7 @@ impl LanguageServer for Backend {
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let write = self.queue_text_write(&params.text_document.uri);
-        let _project_guard = self.project_gate.lock().await;
+        let project = self.project_gate.clone().lock_owned().await;
         tracing::debug!("Document opened: {}", params.text_document.uri);
         let in_project = self.uri_in_active_project(&params.text_document.uri);
         let gate = self.document_gate(&params.text_document.uri);
@@ -851,12 +1025,12 @@ impl LanguageServer for Backend {
         drop(guard);
         drop(write);
         self.refresh_project();
-        self.publish_project_diagnostics().await;
+        self.publish_project_diagnostics(project).await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let write = self.queue_text_write(&params.text_document.uri);
-        let _project_guard = self.project_gate.lock().await;
+        let project = self.project_gate.clone().lock_owned().await;
         tracing::debug!("Document changed: {}", params.text_document.uri);
         let in_project = self.uri_in_active_project(&params.text_document.uri);
         let gate = self.document_gate(&params.text_document.uri);
@@ -883,12 +1057,17 @@ impl LanguageServer for Backend {
         self.index_document_in_workspace(&params.text_document.uri);
         drop(guard);
         drop(write);
-        self.refresh_project();
-        self.publish_project_diagnostics().await;
+
+        if in_project {
+            self.check_after_edit(project).await;
+        } else {
+            self.refresh_project();
+            self.publish_project_diagnostics(project).await;
+        }
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        let _project_guard = self.project_gate.lock().await;
+        let project = self.project_gate.clone().lock_owned().await;
         tracing::debug!("Document saved: {}", params.text_document.uri);
 
         if let Ok(path) = params.text_document.uri.to_file_path() {
@@ -899,13 +1078,13 @@ impl LanguageServer for Backend {
         self.index_document_in_workspace(&params.text_document.uri);
 
         self.refresh_project();
-        self.publish_project_diagnostics().await;
+        self.publish_project_diagnostics(project).await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri;
         let write = self.queue_text_write(&uri);
-        let _project_guard = self.project_gate.lock().await;
+        let project = self.project_gate.clone().lock_owned().await;
         tracing::debug!("Document closed: {}", uri);
         {
             let gate = self.document_gate(&uri);
@@ -930,7 +1109,7 @@ impl LanguageServer for Backend {
         self.document_gates
             .remove_if(&uri, |_, gate| Arc::strong_count(gate) == 1);
         self.refresh_project();
-        self.publish_project_diagnostics_without_lint().await;
+        self.publish_project_diagnostics(project).await;
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
@@ -1088,6 +1267,7 @@ impl LanguageServer for Backend {
                 data.get("name").and_then(|v| v.as_str()),
             ) {
                 if let Ok(uri) = Url::parse(uri_str) {
+                    let _project = self.analysed_revision(&uri).await?;
                     self.documents.with_document(&uri, |doc| {
                         if let Some(symbol) = doc.get_symbol(name) {
                             if let Some(docs) = &symbol.docs {
@@ -1250,6 +1430,7 @@ impl LanguageServer for Backend {
         let context = params.context;
 
         tracing::debug!("Code actions requested: {}", uri);
+        let _project = self.analysed_revision(&uri).await?;
 
         let actions = self
             .documents
@@ -1413,6 +1594,7 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params.position;
 
         tracing::debug!("Signature help requested at {}:{}", uri, position.line);
+        let _project = self.analysed_revision(&uri).await?;
 
         let help = self
             .documents
@@ -1727,6 +1909,7 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params.position;
 
         tracing::debug!("Go to type definition at {}:{}", uri, position.line);
+        let _project = self.analysed_revision(&uri).await?;
 
         Ok(self
             .documents
@@ -2001,6 +2184,7 @@ impl LanguageServer for Backend {
     async fn document_link(&self, params: DocumentLinkParams) -> Result<Option<Vec<DocumentLink>>> {
         let uri = params.text_document.uri;
         tracing::debug!("Document links requested for: {}", uri);
+        let _project = self.analysed_revision(&uri).await?;
 
         let workspace_root = self.project.lock().root().map(|p| p.to_path_buf());
         let links = self
@@ -2064,6 +2248,9 @@ impl LanguageServer for Backend {
             ("lsp.cacheValidationResults", "cacheValidationResults"),
             ("lsp.cacheTtlSeconds", "cacheTtlSeconds"),
             ("lsp.cacheMaxEntries", "cacheMaxEntries"),
+            ("lint.enabled", "lintEnabled"),
+            ("lint.profile", "lintProfile"),
+            ("lint.binary", "lintBinary"),
             ("cbgr.enableProfiling", "cbgrEnableProfiling"),
             ("cbgr.showOptimizationHints", "cbgrShowOptimizationHints"),
             (
@@ -2081,6 +2268,7 @@ impl LanguageServer for Backend {
         }
 
         let merged = serde_json::Value::Object(flat);
+        let project = self.project_gate.clone().lock_owned().await;
         self.config.apply_json(&merged);
         let cfg = self.config.snapshot();
         self.cbgr_hints
@@ -2089,11 +2277,11 @@ impl LanguageServer for Backend {
             .set_detailed_hints(cfg.cbgr_enable_profiling);
         self.refinement_validator.apply_config(&cfg);
 
-        // Revalidate all open documents with potentially new settings
-        let uris: Vec<Url> = self.documents.document_uris();
-        for uri in uris {
-            self.publish_diagnostics(uri).await;
+        // A configuration change can preempt the pending edit's check.
+        if self.diagnostic_generation.borrow().is_some() {
+            self.refresh_project();
         }
+        self.publish_project_diagnostics(project).await;
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
@@ -2124,7 +2312,7 @@ impl LanguageServer for Backend {
         if !manifest_changed && changed_vr_paths.is_empty() {
             return;
         }
-        let _guard = self.project_gate.lock().await;
+        let guard = self.project_gate.clone().lock_owned().await;
         {
             let mut project = self.project.lock();
             if manifest_changed {
@@ -2139,7 +2327,7 @@ impl LanguageServer for Backend {
             }
         }
         self.refresh_project();
-        self.publish_project_diagnostics_without_lint().await;
+        self.publish_project_diagnostics(guard).await;
     }
 
     // No `execute_command` handler: code-lens commands are dispatched entirely
