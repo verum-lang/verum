@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::{Location, Url};
 use verum_ast::{FileId, ItemKind, Module};
-use verum_common::{List, Map, Set, Text};
+use verum_common::{List, Map, Set, Shared, Text};
 use verum_common::source_mode::SourceMode;
 use verum_modules::{
     ImportResolver, ModuleId, ModuleInfo, ModuleLoader, ModulePath, ModuleRegistry,
@@ -103,6 +103,8 @@ impl Source {
         else { self.ast.as_ref() }
     }
 }
+type InterfaceHashes = Map<ModuleId, [u8; 32]>;
+
 struct AnalysisReceipt {
     file_id: FileId,
     self_sha256: [u8; 32],
@@ -110,7 +112,7 @@ struct AnalysisReceipt {
     reads: verum_modules::ModuleObservations,
     /// Snapshot of every project module's interface+properties fingerprint at the
     /// generation this document was last verified (T5636 / M4B).
-    dep_interfaces: Map<ModuleId, [u8; 32]>,
+    dep_interfaces: Shared<InterfaceHashes>,
     /// Original `(source_module, original_name)` for each `ProjectBinding`, allowing
     /// O(imports) definition-location refresh when a dependency has a body-only edit.
     binding_targets: List<(ModuleId, Text)>,
@@ -383,6 +385,94 @@ impl ProjectContext {
         self.refresh_with_control(documents, self.control.clone().unwrap_or(interactive))
     }
 
+    fn build_registry(
+        &self,
+        sources: &mut Map<PathBuf, Source>,
+        roots: &[(Text, PathBuf)],
+        cog: &str,
+        loader: &mut ModuleLoader,
+        control: &crate::AnalysisControl,
+    ) -> Result<(std::sync::Arc<ModuleRegistry>, List<Text>)> {
+        let mut registry = self
+            .library
+            .as_ref()
+            .map(|library| ModuleRegistry::with_immutable_parent(&library.registry))
+            .unwrap_or_else(ModuleRegistry::new);
+        registry.set_cog_name(cog);
+        for (prefix, _) in roots {
+            if !prefix.is_empty() {
+                registry.register_external_cog(prefix.clone());
+            }
+        }
+        // Retain source identities across generations so adding a module does
+        // not renumber unrelated declarations and their export provenance.
+        for source in sources.values() {
+            if let Some(id) = source.module_id { registry.reserve_id(id); }
+        }
+        let mut source_paths: List<_> = sources.keys().cloned().collect();
+        source_paths.sort();
+        for path in &source_paths {
+            let source = sources.get_mut(path).unwrap();
+            source.module_id.get_or_insert_with(|| registry.allocate_id());
+        }
+        let mut issues = List::new();
+        for path in source_paths {
+            control.check()?;
+            let source = sources.get_mut(&path).unwrap();
+            let cached_interface = source.interface_hash.take();
+            let Some(dep_ast) = source.dependency_ast().cloned() else {
+                issues.push(format!("Cannot parse {}", source.path.display()).into());
+                continue;
+            };
+            // All cogs use the compiler's candidate and collision rules.
+            if let Err(error) = loader.load_module(&source.owner, source.module_id.unwrap()) {
+                issues.push(error.to_string().into());
+                continue;
+            }
+            let id = source.module_id.unwrap();
+            ensure!(
+                registry
+                    .get_by_path(source.owner.to_string().as_str())
+                    .is_none(),
+                "Source module {} conflicts with an installed library module",
+                source.owner
+            );
+            let mut ast = dep_ast;
+            ast.items = loader.cfg_evaluator().filter_items(&ast.items);
+            // Match the compiler pipeline's implicit prelude on every project
+            // module so imported sibling function signatures using prelude types
+            // (List, Result, Maybe, Map) resolve cleanly across modules (T5597).
+            if self.library.is_some()
+                && verum_ast::prelude::implicit_prelude_path(&ast)
+                    .is_some_and(|path| registry.get_by_path(path).is_some())
+            {
+                verum_ast::prelude::inject_implicit_prelude_mount(&mut ast);
+            }
+            let iface_hash = cached_interface
+                .unwrap_or_else(|| compute_source_interface_hash(&ast, source.source_mode));
+            source.interface_hash = Some(iface_hash);
+            let mut info = ModuleInfo::new(
+                id,
+                source.owner.clone(),
+                ast,
+                source.file_id,
+                source.text.clone(),
+            );
+            match extract_exports_from_module(&info.ast, id, &source.owner) {
+                Ok(exports) => info.exports = exports,
+                Err(error) => issues.push(error.to_string().into()),
+            }
+            registry.register(info);
+        }
+        if let Err(error) = resolve_glob_reexports(&mut registry) {
+            issues.push(error.to_string().into());
+        }
+        if let Err(error) = resolve_specific_reexport_kinds(&mut registry) {
+            issues.push(error.to_string().into());
+        }
+        Ok((std::sync::Arc::new(registry), issues))
+    }
+
     fn refresh_with_control(
         &mut self,
         documents: &DocumentStore,
@@ -621,6 +711,9 @@ impl ProjectContext {
                 })
         });
         if revision == self.revision && !pending {
+            // Closing an unchanged editor leaves the source hash intact. Release
+            // its read set even when there is no new analysis to publish.
+            self.analyses.retain(|path, _| open_paths.contains(path));
             // Open/close and version-only changes still update source receipts.
             for identity in &mut self.identities {
                 let version = identity.uri.to_file_path().ok().and_then(|path| {
@@ -708,110 +801,64 @@ impl ProjectContext {
             }
         }
         loader.set_cog_resolver(cogs);
-        let mut registry = self
-            .library
-            .as_ref()
-            .map(|library| ModuleRegistry::with_immutable_parent(&library.registry))
-            .unwrap_or_else(ModuleRegistry::new);
-        registry.set_cog_name(cog.as_str());
-        for (prefix, _) in &roots {
-            if !prefix.is_empty() {
-                registry.register_external_cog(prefix.clone());
-            }
-        }
-        // Retain source identities across generations so adding a module does
-        // not renumber unrelated declarations and their export provenance.
-        for source in sources.values() {
-            if let Some(id) = source.module_id { registry.reserve_id(id); }
-        }
-        let mut source_paths: List<_> = sources.keys().cloned().collect();
-        source_paths.sort();
-        for path in source_paths {
-            let source = sources.get_mut(&path).unwrap();
-            source.module_id.get_or_insert_with(|| registry.allocate_id());
-        }
-        let mut module_sources = Map::new();
-        let mut interface_hashes: Map<ModuleId, [u8; 32]> = Map::new();
-        let mut issues = List::new();
-        let mut ordered_paths: List<PathBuf> = sources.keys().cloned().collect();
-        ordered_paths.sort();
-        for path in ordered_paths {
-            control.check()?;
-            let source = sources.get_mut(&path).unwrap();
-            let Some(dep_ast) = source.dependency_ast().cloned() else {
-                issues.push(format!("Cannot parse {}", source.path.display()).into());
-                continue;
-            };
-            // All cogs use the compiler's candidate and collision rules.
-            if let Err(error) = loader.load_module(&source.owner, source.module_id.unwrap()) {
-                issues.push(error.to_string().into());
-                continue;
-            }
-            let id = source.module_id.unwrap();
-            ensure!(
-                registry
-                    .get_by_path(source.owner.to_string().as_str())
-                    .is_none(),
-                "Source module {} conflicts with an installed library module",
-                source.owner
-            );
-            let mut ast = dep_ast;
-            ast.items = loader.cfg_evaluator().filter_items(&ast.items);
-            // Match the compiler pipeline's implicit prelude on every project
-            // module so imported sibling function signatures using prelude types
-            // (List, Result, Maybe, Map) resolve cleanly across modules (T5597).
-            if self.library.is_some()
-                && verum_ast::prelude::implicit_prelude_path(&ast)
-                    .is_some_and(|path| registry.get_by_path(path).is_some())
-            {
-                verum_ast::prelude::inject_implicit_prelude_mount(&mut ast);
-            }
-            let iface_hash = source
-                .interface_hash
-                .unwrap_or_else(|| compute_source_interface_hash(&ast, source.source_mode));
-            source.interface_hash = Some(iface_hash);
-            interface_hashes.insert(id, iface_hash);
-            let mut info = ModuleInfo::new(
-                id,
-                source.owner.clone(),
-                ast.clone(),
-                source.file_id,
-                source.text.clone(),
-            );
-            match extract_exports_from_module(&ast, id, &source.owner) {
-                Ok(exports) => info.exports = exports,
-                Err(error) => issues.push(error.to_string().into()),
-            }
-            registry.register(info);
-            module_sources.insert(id, source.clone());
-        }
-        if let Err(error) = resolve_glob_reexports(&mut registry) {
-            issues.push(error.to_string().into());
-        }
-        if let Err(error) = resolve_specific_reexport_kinds(&mut registry) {
-            issues.push(error.to_string().into());
-        }
-        let base = std::sync::Arc::new(registry);
-        let diagnostic_sources: crate::diagnostics::DiagnosticSources = verum_common::Shared::new(
-            sources.values().map(|source| {
+        // A new editor incarnation of an already captured source can share
+        // the committed registry. Retry failed loads so script-specific issues
+        // are recomputed for the current set of editors.
+        let cached = self.registry.as_ref()
+            .filter(|_| revision == self.revision && self.issues.is_empty())
+            .cloned();
+        let reuse = cached.is_some();
+        let (base, mut issues) = if let Some(base) = cached {
+            (base, List::new())
+        } else {
+            self.build_registry(&mut sources, roots.as_slice(), cog.as_str(), &mut loader, &control)?
+        };
+        // Only registered modules have a fingerprint. Borrow their already
+        // captured text and AST for the duration of definition lookup.
+        let module_sources: Map<ModuleId, &Source> = sources.values()
+            .filter(|source| source.interface_hash.is_some())
+            .filter_map(|source| Some((source.module_id?, source)))
+            .collect();
+
+        // Use a checked, still open member of this generation as an anchor.
+        // A partially published, interrupted edit can have a different revision
+        // even when the project has returned to its last committed content.
+        let retained = if reuse {
+            self.analyses.iter().find_map(|(path, receipt)| {
+                if receipt.revision != revision {
+                    return None;
+                }
+                let uri = Url::from_file_path(path).ok()?;
+                documents.with_document(&uri, |doc| {
+                    (doc.file_id == receipt.file_id
+                        && doc.analysis_revision.as_deref() == Some(revision.as_str()))
+                        .then(|| (receipt.dep_interfaces.clone(), doc.diagnostic_sources.clone()))
+                })?
+            })
+        } else {
+            None
+        };
+        let (interface_hashes, diagnostic_sources) = if let Some(tables) = retained {
+            tables
+        } else {
+            let interfaces: InterfaceHashes = module_sources.iter()
+                .filter_map(|(id, source)| Some((*id, source.interface_hash?)))
+                .collect();
+            let diagnostics = sources.values().map(|source| {
                 Ok((source.file_id, crate::diagnostics::DiagnosticSource {
                     uri: Url::from_file_path(&source.path).map_err(|_| anyhow::anyhow!("Source URI"))?,
                     text: source.text.clone(),
                     source_hash: hex::encode(source.sha256).into(),
                 }))
-            }).collect::<Result<Map<_, _>>>()?
-        );
+            }).collect::<Result<Map<_, _>>>()?;
+            (Shared::new(interfaces), Shared::new(diagnostics))
+        };
         for (path, text, version, file_id, parsed, source_mode) in open {
             control.check()?;
             let Some(source) = sources.get(&path) else {
                 continue;
             };
             let uri = Url::from_file_path(&path).map_err(|_| anyhow::anyhow!("Source URI"))?;
-            if documents.with_document(&uri, |doc| {
-                doc.analysis_revision.as_deref() == Some(revision.as_str())
-            }).unwrap_or(false) {
-                continue;
-            }
             if let Some(receipt) = self.analyses.get_mut(&path) {
                 let doc_matches = documents
                     .with_document(&uri, |doc| {
@@ -819,6 +866,11 @@ impl ProjectContext {
                             && doc.analysis_revision.as_deref() == Some(receipt.revision.as_str())
                     })
                     .unwrap_or(false);
+                if reuse && doc_matches && receipt.revision == revision {
+                    // A sibling opened in this generation. The existing
+                    // document already holds both of the retained tables.
+                    continue;
+                }
                 if doc_matches && receipt.reads.rebase_if_unchanged(base.clone()) {
                     documents.publish_analysis(&uri, (file_id, version), &control, |doc| {
                         doc.diagnostic_sources = diagnostic_sources.clone();
@@ -900,6 +952,7 @@ impl ProjectContext {
                 .filter(|info| Some(info.id) == source.module_id);
             let Some(info) = info else {
                 documents.publish_analysis(&uri, (file_id, version), &control, |doc| {
+                    doc.diagnostic_sources = diagnostic_sources.clone();
                     doc.analysis_revision = Some(revision.clone());
                     doc.library_metadata = self.library_identity().cloned();
                     doc.project_bindings.clear();
@@ -914,6 +967,8 @@ impl ProjectContext {
                                 .build()]);
                     }
                 })?;
+                // A parse failure or unavailable module has no reusable reads.
+                self.analyses.remove(&path);
                 continue;
             };
             let mut checker = if let Some(library) = &self.library {
@@ -1366,7 +1421,7 @@ pub(crate) fn declaration_name(item: &verum_ast::Item) -> Option<&verum_ast::Ide
 /// A cycle or unavailable source has no invented navigation target.
 fn definition_location(
     registry: &SharedModuleRegistry,
-    sources: &Map<ModuleId, Source>,
+    sources: &Map<ModuleId, &Source>,
     base: &ModuleRegistry,
     mut module: ModuleId,
     mut name: Text,
@@ -1509,3 +1564,7 @@ print("ok");
         assert!(extract_script_frontmatter_path_deps("fn main() {}\n").is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/project_context/receipt_retention.rs"]
+mod receipt_retention;
