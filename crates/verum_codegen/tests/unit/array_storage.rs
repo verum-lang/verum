@@ -581,6 +581,134 @@ fn local_list_lengths_need_a_live_producer_on_every_edge() {
 }
 
 #[test]
+fn inferred_list_lengths_preserve_packed_float_slice_evidence() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::bytecode;
+    use verum_vbc::instruction::{CbgrSubOpcode, Instruction as I};
+
+    // The shape and stride literals have their own list headers. Their Len
+    // instructions carry no collection hint, even for an empty scalar shape.
+    let body = [
+        I::LoadI {
+            dst: Reg(0),
+            value: 3,
+        },
+        I::LoadI {
+            dst: Reg(2),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewTypedArray.to_byte(),
+            operands: vec![1, 0, 0x84, 2],
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(1),
+        },
+        I::Jmp { offset: 1 },
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+            operands: vec![5, 4, 2, 0, 4, 1],
+        },
+        I::NewList {
+            dst: Reg(6),
+            capacity_hint: 1,
+        },
+        I::ListPush {
+            list: Reg(6),
+            val: Reg(0),
+        },
+        I::JmpNot {
+            cond: Reg(2),
+            offset: 2,
+        },
+        I::Nop,
+        I::Len {
+            dst: Reg(7),
+            arr: Reg(6),
+            type_hint: 0,
+        },
+        I::NewList {
+            dst: Reg(7),
+            capacity_hint: 0,
+        },
+        I::Len {
+            dst: Reg(6),
+            arr: Reg(7),
+            type_hint: 0,
+        },
+        I::RetV,
+    ];
+    let module = VbcModule::new("inferred_list_lengths".into());
+    let mut wire = body.clone();
+    bytecode::fixup_jump_offsets(&mut wire);
+    let mut bytes = Default::default();
+    bytecode::encode_instructions(&wire, &mut bytes);
+    let mut decoded = bytecode::decode_instructions(&bytes).unwrap();
+    bytecode::jump_offsets_to_instr_indices(&mut decoded);
+    for ops in [body.as_slice(), decoded.as_slice()] {
+        let flow = InstructionFlow::build(&module, ops).unwrap();
+        let (mut inputs, _) = flow.packed_projections(ops, &Default::default()).unwrap();
+        let mut storage = ArrayStorage::for_body(ops, &[]);
+        storage
+            .classify_inputs(&flow, ops, &[], &mut inputs, &[], |_, _| None)
+            .unwrap();
+        let packed = ArrayResultFact::Packed {
+            width: 4,
+            count: 3,
+            float: true,
+        };
+        assert_eq!(inputs.get(&5), Some(&(Reg(4), Some(packed))));
+        assert_eq!(
+            inputs.get(&10),
+            Some(&(Reg(6), Some(ArrayResultFact::List)))
+        );
+        assert_eq!(
+            inputs.get(&12),
+            Some(&(Reg(7), Some(ArrayResultFact::List)))
+        );
+        assert!(!storage.has_generic_access);
+        assert!(storage.preflight_allocations(&flow, ops).is_ok());
+    }
+
+    // Unknown does not prove storage. A missing producer, a possible packed
+    // alias or a release on either incoming edge invalidates the length proof.
+    for change in [
+        I::LoadUnit { dst: Reg(6) },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(4),
+        },
+        I::DropRef { src: Reg(6) },
+    ] {
+        let mut altered = body.clone();
+        altered[9] = change;
+        let flow = InstructionFlow::build(&module, &altered).unwrap();
+        assert!(
+            flow.selected_container_inputs(&altered, |_, _| None)
+                .unwrap()
+                .inputs
+                .is_none()
+        );
+    }
+    for type_hint in [2, 3, 4, 5, 6, 7, 255] {
+        let mut altered = body.clone();
+        altered[10] = I::Len {
+            dst: Reg(7),
+            arr: Reg(6),
+            type_hint,
+        };
+        let flow = InstructionFlow::build(&module, &altered).unwrap();
+        assert!(
+            flow.selected_container_inputs(&altered, |_, _| None)
+                .unwrap()
+                .inputs
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn private_returned_table_is_separate_from_stable_slice_arguments() {
     use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
     use verum_vbc::{

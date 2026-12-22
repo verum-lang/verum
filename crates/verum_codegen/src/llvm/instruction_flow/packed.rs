@@ -663,8 +663,12 @@ impl InstructionFlow {
                                 }
                                 Some(SelectedContainer::Text)
                                     if matches!(op, I::Len { type_hint: TEXT_HINT, .. }) => {}
+                                // A literal borrowed as a slice uses Len with an unknown
+                                // hint (0). Its List header is still proved by the live
+                                // allocation on every incoming edge. A contradictory
+                                // hint or a different receiver cannot use that proof.
                                 Some(SelectedContainer::LocalList)
-                                    if matches!(op, I::Len { type_hint: 1, .. }) =>
+                                    if matches!(op, I::Len { type_hint: 0 | 1, .. }) =>
                                 {
                                     inputs.insert(pc, (*arr, Some(ArrayResultFact::List)));
                                 }

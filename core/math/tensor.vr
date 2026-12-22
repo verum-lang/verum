@@ -744,37 +744,71 @@ implement<T: RealField> DynTensor<T> {
 // Tensor View
 // =============================================================================
 
-// View into tensor (shares storage)
-//
-
-// Views enable efficient slicing and reshaping without copies.
-// Modifications through a view affect the underlying tensor.
+/// A retained read-only view in the base tensor's logical element order.
+/// The offset is the origin of the view, including for negative strides.
+/// Repeated indices are allowed. Materializing the view preserves the dtype
+/// and gives the result its own value semantics.
 public type TensorView<T: RealField> is {
-    base: TensorHandle,
+    base: DynTensor<T>,
     offset: USize,
     shape: List<USize>,
     strides: List<ISize>,
 };
 
+// Negating ISize.MIN directly would overflow before the unsigned conversion.
+fn stride_magnitude(step: ISize) -> USize {
+    if step < 0 { ((-(step + 1)) as USize) + 1 } else { step as USize }
+}
+
+// The smallest and largest reachable indices are independent corners of
+// the axis box. Consume the available distance in each direction. Dividing
+// before multiplying bounds every product, sum and difference, even when
+// the stride is the minimum signed value.
+fn require_view_span(capacity: USize, shape: &[USize], strides: &[ISize], offset: USize) {
+    assert(shape.len() == strides.len(), "tensor view stride rank mismatch");
+    assert(shape.len() <= 8, "tensor view rank exceeds eight axes");
+    let count = shape_element_count(shape);
+    if count == 0 {
+        assert(offset <= capacity, "empty tensor view origin out of bounds");
+        return;
+    }
+    assert(offset < capacity, "tensor view origin out of bounds");
+    let mut before = offset;
+    let mut after = capacity - 1 - offset;
+    for axis in 0..shape.len() {
+        let width = shape[axis] - 1;
+        if width > 0 {
+            let step = strides[axis];
+            let distance = stride_magnitude(step);
+            if step < 0 {
+                assert(distance <= before / width, "tensor view reaches before the base");
+                before -= width * distance;
+            } else {
+                assert(distance <= after / width, "tensor view reaches past the base");
+                after -= width * distance;
+            }
+        }
+    }
+}
+
 implement<T: RealField> TensorView<T> {
-    // Create view with custom strides
+    /// Retain the base storage and copy only the layout metadata.
     public fn as_strided(
         base: &TensorHandle,
         shape: &[USize],
         strides: &[ISize],
         offset: USize,
     ) -> Self {
+        let source = DynTensor<T>.from_checked_handle(*base);
+        require_view_span(source.numel(), shape, strides, offset);
         let mut shape_list: List<USize> = List.with_capacity(shape.len());
-        for s in shape {
-            shape_list.push(*s);
-        }
         let mut strides_list: List<ISize> = List.with_capacity(strides.len());
-        for st in strides {
-            strides_list.push(*st);
+        for axis in 0..shape.len() {
+            shape_list.push(shape[axis]);
+            strides_list.push(strides[axis]);
         }
         TensorView {
-            // A handle value copy retains the kernel storage and copies its metadata.
-            base: *base,
+            base: source,
             offset,
             shape: shape_list,
             strides: strides_list,
@@ -802,11 +836,13 @@ implement<T: RealField> TensorView<T> {
     // General permute
     public fn permute(&self, dims: &[USize]) -> TensorView<T> {
         assert(dims.len() == self.shape.len(), "permute dims must match rank");
+        let _ = selected_axes(self.shape.len() as USize, dims);
 
-        let mut new_shape = List.with_capacity(dims.len());
-        let mut new_strides = List.with_capacity(dims.len());
+        let mut new_shape: List<USize> = List.with_capacity(dims.len());
+        let mut new_strides: List<ISize> = List.with_capacity(dims.len());
 
-        for &d in dims {
+        for position in 0..dims.len() {
+            let d = dims[position];
             new_shape.push(self.shape[d]);
             new_strides.push(self.strides[d]);
         }
@@ -819,20 +855,46 @@ implement<T: RealField> TensorView<T> {
         }
     }
 
-    // Check if contiguous
+    // Empty and singleton axes impose no stride constraint.
     public fn is_contiguous(&self) -> Bool {
-        let expected = TensorLayout.RowMajor.compute_strides(self.shape.as_slice());
-        self.strides == expected
+        if shape_element_count(self.shape.as_slice()) == 0 { return true; }
+        let mut expected: USize = 1;
+        let mut axis = self.shape.len();
+        while axis > 0 {
+            axis -= 1;
+            if self.shape[axis] > 1 {
+                let step = self.strides[axis];
+                if step < 0 || step as USize != expected { return false; }
+                expected *= self.shape[axis];
+            }
+        }
+        true
     }
 
-    // Convert to owned tensor
+    /// Only a full, contiguous view can reshape the whole base. A dense
+    /// prefix is still a subrange. The base kernel applies its own strides
+    /// when reading each logical index, including for a transposed base.
     public fn to_tensor(&self) -> DynTensor<T> {
-        if self.is_contiguous() && self.offset == 0 {
-            let storage: TensorStorage = @vbc(TENSOR_RESHAPE, self.base.storage, self.shape.as_slice());
-            from_storage<T>(storage, self.base.device)
-        } else {
-            @vbc(TENSOR_CONTIGUOUS_VIEW, self)
+        let count = shape_element_count(self.shape.as_slice());
+        if self.offset == 0 && count == self.base.numel() && self.is_contiguous() {
+            return reshape<T>(&self.base, self.shape.as_slice());
         }
+        let mut values = tensor_buffer(count);
+        for i in 0..count {
+            let mut remaining = i as USize;
+            let mut source = self.offset;
+            let mut axis = self.shape.len();
+            while axis > 0 {
+                axis -= 1;
+                let extent = self.shape[axis];
+                let step = self.strides[axis];
+                let delta = (remaining % extent) * stride_magnitude(step);
+                if step < 0 { source -= delta; } else { source += delta; }
+                remaining /= extent;
+            }
+            values.push(scalar_at(&self.base, source));
+        }
+        real_result<T>(&self.base, values.as_slice(), self.shape.as_slice())
     }
 }
 

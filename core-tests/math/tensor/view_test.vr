@@ -1,0 +1,152 @@
+mount core.math.internal.tensor_handle;
+mount core.math.tensor.{DType, DynTensor, TensorView, from_slice};
+
+fn six_values() -> DynTensor<Float> {
+    from_slice<Float>(&[10.0, 11.0, 12.0, 13.0, 14.0, 15.0])
+}
+
+@test
+fn full_view_can_reshape_the_base() {
+    let source = six_values();
+    let matrix = TensorView<Float>.as_strided(tensor_handle(&source), &[2, 3], &[3, 1], 0);
+    assert(matrix.is_contiguous());
+    let values = matrix.to_tensor();
+    assert(values.rank() == 2 && values.dim(0) == 2 && values.dim(1) == 3);
+    assert(values.get(&[0, 2]) == 12.0 && values.get(&[1, 0]) == 13.0);
+}
+
+@test
+fn dense_prefix_is_smaller_than_the_base() {
+    let source = six_values();
+    let prefix = TensorView<Float>.as_strided(tensor_handle(&source), &[2, 1], &[1, -7], 0);
+    assert(prefix.is_contiguous());
+    let values = prefix.to_tensor();
+    assert(values.numel() == 2 && values.get(&[1, 0]) == 11.0);
+}
+
+@test
+fn signed_strides_preserve_the_base_after_its_scope() {
+    let window = {
+        let source = six_values();
+        TensorView<Float>.as_strided(tensor_handle(&source), &[2, 2], &[3, -1], 2)
+    };
+    assert(!window.is_contiguous());
+    let values = window.to_tensor();
+    assert(values.get(&[0, 0]) == 12.0 && values.get(&[0, 1]) == 11.0);
+    assert(values.get(&[1, 0]) == 15.0 && values.get(&[1, 1]) == 14.0);
+    let swapped = window.transpose().to_tensor();
+    let permuted = window.permute(&[1, 0]).to_tensor();
+    assert(swapped.get(&[0, 1]) == 15.0 && swapped.get(&[1, 0]) == 11.0);
+    assert(permuted.get(&[0, 1]) == 15.0 && permuted.get(&[1, 0]) == 11.0);
+}
+
+@test
+fn repeated_offsets_and_scalar_materialization_preserve_dtype() {
+    let data: [Float32; 3] = [10.0f32, -11.5f32, 12.0f32];
+    let source = from_slice<Float32>(&data[..]);
+    let repeated = TensorView<Float32>.as_strided(tensor_handle(&source), &[3], &[0], 1);
+    assert(!repeated.is_contiguous());
+    let values = repeated.to_tensor();
+    assert(values.dtype() is DType.F32);
+    assert(values.get(&[0]) == -11.5f32 && values.get(&[2]) == -11.5f32);
+    let scalar = TensorView<Float32>.as_strided(tensor_handle(&source), &[], &[], 2).to_tensor();
+    assert(scalar.rank() == 0 && scalar.item() == 12.0f32);
+}
+
+@test
+fn signed_steps_use_the_logical_order_of_a_permuted_base() {
+    let source = six_values().reshape(&[2, 3]).permute(&[1, 0]);
+    let window = TensorView<Float>.as_strided(tensor_handle(&source), &[3], &[-2], 5);
+    let values = window.to_tensor();
+    assert(values.get(&[0]) == 15.0 && values.get(&[1]) == 14.0 && values.get(&[2]) == 13.0);
+}
+
+@test
+fn empty_view_permits_the_one_past_origin() {
+    let source = six_values();
+    let empty = TensorView<Float>.as_strided(tensor_handle(&source), &[3, 0], &[-2, 1], 6);
+    let values = empty.to_tensor();
+    assert(values.rank() == 2 && values.dim(0) == 3 && values.dim(1) == 0);
+    assert(values.numel() == 0);
+}
+
+@test
+@should_panic(expected = "tensor view stride rank mismatch")
+fn reject_mismatched_stride_count() {
+    let source = six_values();
+    let _ = TensorView<Float>.as_strided(tensor_handle(&source), &[2, 3], &[3], 0);
+}
+
+@test
+@should_panic(expected = "tensor view rank exceeds eight axes")
+fn reject_unrepresentable_view_rank() {
+    let source = six_values();
+    let _ = TensorView<Float>.as_strided(tensor_handle(&source), &[1; 9], &[1; 9], 0);
+}
+
+@test
+@should_panic(expected = "tensor view reaches past the base")
+fn reject_padded_layout_even_when_the_element_count_fits() {
+    let source = six_values();
+    let _ = TensorView<Float>.as_strided(tensor_handle(&source), &[2, 3], &[4, 1], 0);
+}
+
+@test
+@should_panic(expected = "tensor view reaches before the base")
+fn reject_negative_corner_before_the_origin() {
+    let source = six_values();
+    let _ = TensorView<Float>.as_strided(tensor_handle(&source), &[2, 2], &[-2, -1], 2);
+}
+
+@test
+@should_panic(expected = "tensor view reaches before the base")
+fn reject_minimum_signed_step_without_negation_overflow() {
+    let source = six_values();
+    let step = ((1 as USize) << (USize.BITS - 1)) as ISize;
+    let _ = TensorView<Float>.as_strided(tensor_handle(&source), &[3], &[step], 5);
+}
+
+@test
+@should_panic(expected = "tensor shape exceeds USize")
+fn repeated_indices_cannot_overflow_element_count() {
+    let source = six_values();
+    let largest = ~(0 as USize);
+    let _ = TensorView<Float>.as_strided(tensor_handle(&source), &[largest, 2], &[0, 0], 0);
+}
+
+@test
+@should_panic(expected = "empty tensor view origin out of bounds")
+fn reject_empty_view_past_one_past() {
+    let source = six_values();
+    let _ = TensorView<Float>.as_strided(tensor_handle(&source), &[0], &[1], 7);
+}
+
+@test
+@should_panic(expected = "tensor view origin out of bounds")
+fn scalar_still_needs_one_element() {
+    let source = six_values();
+    let _ = TensorView<Float>.as_strided(tensor_handle(&source), &[], &[], 6);
+}
+
+@test
+@should_panic(expected = "duplicate tensor axis")
+fn reject_duplicate_permutation_axis() {
+    let source = six_values();
+    let matrix = TensorView<Float>.as_strided(tensor_handle(&source), &[2, 3], &[3, 1], 0);
+    let _ = matrix.permute(&[0, 0]);
+}
+
+@test
+@should_panic(expected = "tensor axis out of bounds")
+fn reject_out_of_bounds_permutation_axis() {
+    let source = six_values();
+    let matrix = TensorView<Float>.as_strided(tensor_handle(&source), &[2, 3], &[3, 1], 0);
+    let _ = matrix.permute(&[1, 2]);
+}
+
+@test
+@should_panic(expected = "tensor handle element type does not match storage")
+fn reject_reinterpreted_base_before_materialization() {
+    let source = DynTensor<USize>.from_indices(&[10], &[1]);
+    let _ = TensorView<Float>.as_strided(tensor_handle(&source), &[1], &[1], 0);
+}
