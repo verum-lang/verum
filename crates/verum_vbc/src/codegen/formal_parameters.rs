@@ -540,8 +540,13 @@ impl VbcCodegen {
         levels
     }
 
-    pub(super) fn is_active_type_family_value(&self, candidate: &str) -> bool {
+    pub(super) fn is_active_type_family_value(&self, candidate: &str, arity: usize) -> bool {
         use verum_ast::ty::GenericParamKind;
+        if let Some(binding) = self.ctx.lookup_var(candidate)
+            && binding.kind == super::RegisterKind::Local
+        {
+            return binding.type_family_arity == Some(arity);
+        }
         let Some(signature) = self.active_enclosing_source_signature() else {
             return false;
         };

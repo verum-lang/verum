@@ -143,6 +143,9 @@ pub struct RegisterInfo {
     /// A direct graph producer can have no nominal source alias in scope.
     /// Its retained base type selects the copy after a checked projection.
     pub(super) glue_carrier: Option<crate::types::TypeRef>,
+    /// A local type family erases its result, unlike a function declared
+    /// to return Unit. Keep that distinction on the lexical binding.
+    pub(super) type_family_arity: Option<usize>,
 
     /// Scope level where this was defined.
     pub scope_level: usize,
@@ -278,6 +281,7 @@ impl RegisterAllocator {
                     pending_list_element: None,
                     task_output: None,
                     glue_carrier: None,
+                    type_family_arity: None,
                     scope_level: 0,
                     kind: RegisterKind::Parameter,
                     conditional_owner: false,
@@ -342,6 +346,7 @@ impl RegisterAllocator {
                 pending_list_element: None,
                 task_output: None,
                 glue_carrier: None,
+                type_family_arity: None,
                 scope_level,
                 kind: RegisterKind::Local,
                 conditional_owner: false,

@@ -1,0 +1,18 @@
+module published_graph;
+mount core.math.hott.{I, Equiv, equiv_id};
+mount core.math.cubical.{Glue, unglue};
+
+public fn pack(t: pure fn(I)->Type, e: fn(j:I)->Equiv<t(j),Int>, x: Int)
+    -> Glue<Int>(@builtin_i0,t,e) {
+    @builtin_glue_empty(@builtin_i0,t,e,x)
+}
+
+public fn read(t: pure fn(I)->Type, e: fn(j:I)->Equiv<t(j),Int>, g: Glue<Int>(@builtin_i0,t,e)) -> Int {
+    unglue<Int>(@builtin_i0,t,e,g)
+}
+public fn main() -> Int {
+    let family: pure fn(I)->Type = |point:I| -> Type { Int };
+    let evidence: fn(j:I)->Equiv<family(j),Int> = |j:I| { equiv_id<Int>() };
+    let g = pack(family,evidence,73);
+    read(family,evidence,g)
+}

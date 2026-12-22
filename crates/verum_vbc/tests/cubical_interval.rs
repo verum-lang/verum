@@ -3,6 +3,7 @@
 #[path = "support/stdlib_client.rs"]
 mod stdlib_client;
 
+use stdlib_client::selected_stdlib;
 use verum_common::List;
 use verum_vbc::{
     Instruction, Reg, VbcModule,
@@ -82,6 +83,8 @@ fn cubical_instructions_refuse_invalid_coordinates_and_bytecode_operands() {
         }
     }
     for (operation, args, expected) in [
+        (CubicalSubOpcode::PathRefl.to_byte(), &[][..], "operand count"),
+        (CubicalSubOpcode::PathRefl.to_byte(), &[0, 1], "operand count"),
         (IntervalMeet.to_byte(), &[0][..], "operand count"),
         (IntervalI0.to_byte(), &[0], "operand count"),
         (0xff, &[], "unknown cubical operation"),
@@ -131,9 +134,6 @@ fn real_hott_and_cubical_modules_compile_with_dependent_storage_and_reject_inval
     };
     use verum_fast_parser::FastParser;
     use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
-
-    #[path = "support/selected_stdlib.rs"]
-    mod selected_stdlib;
 
     let symbols = concat!(
         "mod.vr prelude\n",
@@ -525,15 +525,34 @@ fn checked_graph_client(text: &str) -> List<verum_ast::Module> {
     use verum_common::Text;
     use verum_fast_parser::FastParser;
     use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
-    #[path = "support/selected_stdlib.rs"]
-    mod selected_stdlib;
     let mut units = List::new();
     let mut registry = ModuleRegistry::new();
     for (index, (owner, path, names)) in [
-        ("core.math.hott", "math/hott.vr", "I HottPath IsEquiv Equiv"),
+        ("core.math.hott", "math/hott.vr", "I HottPath IsEquiv Equiv refl ap equiv_id"),
         ("core.math.cubical", "math/cubical.vr", "Glue unglue"),
     ].into_iter().enumerate() {
-        let unit = selected_stdlib::source_unit(path, names, index);
+        let mut unit = selected_stdlib::source_unit(path, names, index);
+        // The identity equivalence supplies pure callable fields. Check the
+        // actual supplier before publishing it to the dependent client.
+        if owner == "core.math.hott" {
+            // The selected declarations are self-contained. The module's
+            // imports of Void, absurd, Clone and Copy serve omitted items.
+            unit.items.retain(|item| !matches!(item.kind, verum_ast::ItemKind::Mount(_)));
+            let mut supplier = verum_types::TypeChecker::new();
+            supplier.set_current_cog("core");
+            supplier.set_current_module_path(owner);
+            supplier.register_primitives();
+            supplier.register_builtins();
+            let mut errors = List::new();
+            let preparation = supplier.with_prepared_module(&unit, |checker| {
+                errors.extend(checker.check_prepared_module_bodies(&unit));
+            });
+            errors.extend(preparation);
+            errors.extend(supplier.take_deferred_errors());
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(supplier.diagnostic_sources().is_empty(), "{:?}", supplier.diagnostic_sources());
+            supplier.commit_resolved_call_targets(&mut unit);
+        }
         let path = ModulePath::from_str(owner);
         let id = registry.allocate_id();
         let mut info = ModuleInfo::new(id, path.clone(), unit.clone(), unit.file_id, Text::new());
@@ -558,6 +577,35 @@ fn checked_graph_client(text: &str) -> List<verum_ast::Module> {
     checker.commit_resolved_call_targets(&mut client);
     units.push(client);
     units
+}
+
+#[test]
+fn closed_glue_executes_with_source_equivalence_after_wire_round_trip() {
+    check_closed_glue(include_str!("fixtures/closed_glue.vr"));
+}
+
+#[test]
+fn closed_glue_with_explicit_dependent_closure_result() {
+    check_closed_glue(&include_str!("fixtures/closed_glue.vr")
+        .replace("|j:I| {", "|j:I| -> Equiv<family(j),Int> {"));
+}
+
+fn check_closed_glue(source_text: &str) {
+    use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
+    let units = checked_graph_client(source_text);
+    let inputs: List<_> = units.iter().collect();
+    let mut cg = VbcCodegen::new();
+    cg.initialize();
+    cg.collect_unit_declarations(&inputs).unwrap();
+    cg.resolve_pending_imports();
+    cg.compile_unit_items(&inputs, ItemFailurePolicy::Strict).unwrap();
+    let source = cg.finalize_module().unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for module in [source, wire] {
+        let entry = module.find_function_by_name("published_graph.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.call(entry, &[]).unwrap(), verum_vbc::Value::from_i64(73));
+    }
 }
 
 #[test]

@@ -141,6 +141,7 @@ impl TypeChecker {
             .source_type_registration
             .term_parameters
             .replace(Map::new());
+        let lexical = std::mem::take(&mut self.source_type_registration.lexical_telescope);
         let result = (|| {
             let owner = self.term_owner(declaration);
             let mut params = List::new();
@@ -210,6 +211,7 @@ impl TypeChecker {
             Ok((params, output))
         })();
         self.source_type_registration.term_parameters = prior;
+        self.source_type_registration.lexical_telescope = lexical;
         result
     }
 
@@ -309,6 +311,62 @@ impl TypeChecker {
         })
     }
 
+    /// Only a checked, pure closure with a single type literal as its
+    /// entire body computes definitionally. Never execute arbitrary source
+    /// during type checking, even if its result happens to be a universe.
+    pub(super) fn constant_family_body(&mut self, value: &Expr, signature: &Type) -> Option<Type> {
+        let ExprKind::Closure { body, params, async_: false, .. } = &value.kind else { return None };
+        let Type::Function { return_type, property_requirement, properties, contexts: None, .. } = signature
+            else { return None };
+        if !matches!(return_type.as_ref(), Type::Universe { .. })
+            || !PropertyRequirement::declared_function(true, false)
+                .satisfied_by(property_requirement, properties.as_ref())
+        {
+            return None;
+        }
+        let mut term = body.as_ref();
+        loop {
+            match &term.kind {
+                ExprKind::Block(block) if block.stmts.is_empty() => term = block.expr.as_deref()?,
+                ExprKind::Paren(inner) => term = inner,
+                _ => break,
+            }
+        }
+        let ExprKind::Path(path) = &term.kind else { return None };
+        let ident = path.as_ident()?;
+        if !params.iter().all(|param| matches!(&param.pattern.kind,
+            PatternKind::Ident { name, .. } if name.name != ident.name))
+        {
+            return None;
+        }
+        self.carrier_value(term, return_type).ok()
+    }
+
+    pub(super) fn reduce_local_families(&self, result: &Type) -> Result<Option<Type>> {
+        let definitions = &self.source_type_registration.constant_families;
+        if definitions.is_empty() || !result.contains_value_projection() {
+            return Ok(None);
+        }
+        let mut reduced = result.clone();
+        let mut changed = false;
+        reduced.try_replace_types(|node| -> Result<Option<Type>> {
+            if let Type::Neutral(term) = node
+                && term.head == NeutralHead::PureApplication
+                && matches!(term.sort, Type::Universe { .. })
+                && let Some(Type::Neutral(source)) = term.operands.first()
+                && let NeutralHead::Place(place) = &source.head
+                && place.fields.is_empty()
+            {
+                if let Some(carrier) = definitions.get(&place.binding) {
+                    changed = true;
+                    return Ok(Some(carrier.clone()));
+                }
+            }
+            Ok(None)
+        })?;
+        Ok(changed.then_some(reduced))
+    }
+
     /// A term binder used as a type family is the same pure application
     /// as in an index expression. Keep the head and every argument rigid
     /// until the enclosing callable is opened with its actual arguments.
@@ -325,7 +383,8 @@ impl TypeChecker {
         let TypeKind::Path(path) = &base.kind else { return Ok(None) };
         let Some(name) = path.as_ident() else { return Ok(None) };
         if self.index_slot(name.as_str()).is_none()
-            && !(self.source_type_registration.term_parameters.is_none()
+            && !((self.source_type_registration.term_parameters.is_none()
+                || self.source_type_registration.lexical_telescope)
                 && self.ctx.env.flow_binding(&name.name).is_some())
         {
             return Ok(None);
@@ -1571,7 +1630,9 @@ impl TypeChecker {
                 {
                     return Ok(ty.clone());
                 }
-                if self.source_type_registration.term_parameters.is_none() {
+                if self.source_type_registration.term_parameters.is_none()
+                    || self.source_type_registration.lexical_telescope
+                {
                     if let Some(id) = self.ctx.env.flow_binding(&Text::from(name))
                         && let Some(term) = self.source_type_registration.body_terms.get(&id)
                     {

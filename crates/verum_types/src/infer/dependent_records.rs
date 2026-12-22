@@ -257,7 +257,7 @@ impl TypeChecker {
         layout.projection(field, field_ty, place, span).map(Some)
     }
 
-    fn carrier_value(&mut self, value: &Expr, expected: &Type) -> Result<Type> {
+    pub(super) fn carrier_value(&mut self, value: &Expr, expected: &Type) -> Result<Type> {
         let Type::Universe {
             level: expected_level,
         } = expected

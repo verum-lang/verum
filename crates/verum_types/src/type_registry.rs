@@ -150,6 +150,9 @@ pub struct TypeRegistry {
     callable_result_conditions: Map<Span, List<verum_ast::ty::CallableResultCondition>>,
     checked_callable_result_bodies: Set<Span>,
     checked_pure_write_bodies: Set<Span>,
+    /// Contextual closures whose body was checked at the reduction of a
+    /// local family. Shared expansion sites must agree before publication.
+    reduced_closure_outputs: Map<Span, bool>,
     consumed_result_conditions: Map<Span, List<verum_ast::ty::ConsumedResultCondition>>,
     checked_consumed_result_bodies: Set<Span>,
     checked_result_factories: Map<Span, Option<verum_ast::source_signature::ResultFactory>>,
@@ -527,6 +530,18 @@ impl TypeRegistry {
 
     pub(crate) fn has_checked_pure_writes(&self, span: Span) -> bool {
         self.checked_pure_write_bodies.contains(&span)
+    }
+
+    pub(crate) fn record_reduced_closure_output(&mut self, span: Span, reduced: bool) {
+        if !span.is_empty() {
+            self.reduced_closure_outputs.entry(span)
+                .and_modify(|known| *known &= reduced)
+                .or_insert(reduced);
+        }
+    }
+
+    pub(crate) fn has_reduced_closure_output(&self, span: Span) -> bool {
+        self.reduced_closure_outputs.get(&span) == Some(&true)
     }
 
     pub(crate) fn checked_callable_results(&self, function: Span) -> Option<&[verum_ast::ty::CallableResultCondition]> {
@@ -1065,6 +1080,7 @@ impl TypeRegistry {
         self.projected_writes.clear();
         self.array_elements.clear();
         self.checked_pure_write_bodies.clear();
+        self.reduced_closure_outputs.clear();
         self.var_types.clear();
         self.func_return_types.clear();
     }

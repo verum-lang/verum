@@ -260,6 +260,12 @@ pub(crate) struct SourceTypeRegistration {
     /// A non-stable input still shadows its spelling in outer scopes.
     /// Only the inner Some carries a checked term usable as an index.
     pub(super) term_parameters: Option<Map<Text, Option<Type>>>,
+    /// A function *type* in an expression can close over immutable places.
+    /// A declaration signature always starts a separate scope.
+    pub(super) lexical_telescope: bool,
+    /// Definitional bodies for checked, immutable local families, indexed by
+    /// the same stable place as an application in a dependent type.
+    pub(super) constant_families: Map<u64, Type>,
     /// Named declarations whose dependent headers are currently being elaborated.
     pub(super) index_declarations: List<Text>,
     /// Prepared schemes and longest outgoing chain depths scoped to the active

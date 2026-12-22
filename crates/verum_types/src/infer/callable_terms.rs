@@ -440,6 +440,8 @@ impl TypeChecker {
             .clone()
             .unwrap_or_default();
         let previous = self.source_type_registration.term_parameters.replace(scope);
+        let lexical = self.source_type_registration.lexical_telescope;
+        self.source_type_registration.lexical_telescope = lexical || previous.is_none();
         let owner: Text = format!("{}.fn@{}", self.current_module_path, span.start).into();
         let formation = (|| {
             let mut domains = List::with_capacity(params.len());
@@ -481,6 +483,7 @@ impl TypeChecker {
             Ok((domains, output))
         })();
         self.source_type_registration.term_parameters = previous;
+        self.source_type_registration.lexical_telescope = lexical;
         formation
     }
 

@@ -1662,7 +1662,31 @@ impl super::VbcCodegen {
     /// Publish only a supported, resolved source declaration; never a VarTypeKind
     /// or rendered bare-leaf guess. Opaque carrier fallbacks remain unknown.
     pub(super) fn publish_binding_type(&mut self, name: &str, ast: &verum_ast::Type) {
-        let Some(ty) = self.source_type_in_current_scope(ast) else { return };
+        let Some(ty) = self.source_type_in_current_scope(ast) else {
+            // A local callable can carry a universe or dependent application
+            // in its result. Retain the declared ABI for ownership only.
+            // Erasure is not a semantic witness for generic inference.
+            use verum_ast::TypeKind;
+            let signature = match &ast.kind {
+                TypeKind::PureCallable(inner) => inner.as_ref(),
+                _ => ast,
+            };
+            if let TypeKind::Function { params, return_type, calling_convention: None, .. } = &signature.kind
+                && let Some(storage @ TypeRef::Function { .. }) = self.explicit_type_witness(ast, None)
+            {
+                let discipline = self.value_resource_discipline(&storage);
+                if let Some(binding) = self.ctx.lookup_var_mut(name) {
+                    if !binding.is_mutable && matches!(return_type.kind, TypeKind::Universe { .. })
+                        && matches!(ast.kind, TypeKind::PureCallable(_))
+                    {
+                        binding.type_family_arity = Some(params.len());
+                    }
+                    let reg = binding.reg;
+                    self.ctx.registers.value_uses.set_refinement_storage(reg, storage, discipline);
+                }
+            }
+            return;
+        };
         self.publish_resolved_binding_type(name, &ty);
         // Preserve an explicit scalar owner at publication. Rendering the
         // carrier alone would rewrite USize/ISize to UInt64/Int64.

@@ -796,6 +796,14 @@ impl TypeChecker {
         use ExprKind::*;
 
         match &expr.kind {
+            // Type introduction is contextual. An ordinary value of the
+            // carrier, including a local shadowing its name, is not a type.
+            Path(_) | TypeExpr(_) if matches!(expected, Type::Universe { .. })
+                && self.declaration_property_operand(expr).is_some()
+                && self.carrier_value(expr, expected).is_ok() =>
+            {
+                Ok(InferResult::new(expected.clone()))
+            }
             Tuple(elements) if matches!(expected, Type::Tuple(domains) if domains.iter().any(Self::tuple_domain_has_inputs)) => {
                 let Type::Tuple(domains) = expected else { unreachable!() };
                 self.check_dependent_tuple(elements, domains, expr.span)
@@ -1819,8 +1827,12 @@ impl TypeChecker {
             } else {
                 (**output).clone()
             };
-            checker.current_function_return_type = Some(result.clone());
-            checker.infer_closure_result(body, Some(&result))?;
+            // Compute the expected body type without rewriting the dependent
+            // contract. The caller must still supply this very family.
+            let body_type = checker.reduce_local_families(&result)?;
+            let body_result = body_type.as_ref().unwrap_or(&result);
+            checker.current_function_return_type = Some(body_result.clone());
+            checker.infer_closure_result(body, Some(body_result))?;
             let (bound, unproved_call) = checker.closure_callable_properties(body, *async_, params, &actual_inputs, &result);
             let actual = Type::Function {
                 params: actual_inputs,
@@ -1864,6 +1876,7 @@ impl TypeChecker {
                     Self::close_callable_eq_parameters(params, return_type, &closure_param_slots);
                 }
             }
+            checker.type_registry.record_reduced_closure_output(expr.span, body_type.is_some());
             Ok(actual)
         })
     }

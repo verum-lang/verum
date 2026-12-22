@@ -1,11 +1,12 @@
-//! Synchrony for construction of an ordinary value record from parameters.
-//! The proof covers only the initial straight-line stores into a fresh
-//! allocation. A later mutation or indirect call has its own obligations.
+//! Synchrony of fresh records. A constructor from parameters proves an
+//! initial prefix. A nullary constructor returning a tree of closures must
+//! prove the entire body, including transfer of every fresh allocation.
 use verum_common::{List, ResourceDiscipline};
 use verum_vbc::{
-    FunctionDescriptor, Instruction, TypeId, TypeRef, VbcModule,
+    FunctionDescriptor, FunctionId, Instruction, Reg, TypeId, TypeRef, VbcModule,
     bytecode::decode_instruction,
     drop_plan::DropPlan,
+    source_declaration_integrity::validate_type_descriptor,
     types::{TypeDescriptor, TypeKind},
 };
 
@@ -32,6 +33,166 @@ fn declaration(module: &VbcModule, id: TypeId) -> Option<&TypeDescriptor> {
                 && field.declaration_type.as_ref() == Some(&field.type_ref)
         })
         .then_some(record)
+}
+
+/// A closure allocation does not invoke its body. Only admit the current
+/// explicit empty environment and lexical witnesses of this exact creator.
+fn closed_environment(
+    module: &VbcModule,
+    creator: &FunctionDescriptor,
+    id: FunctionId,
+    witnesses: &[TypeRef],
+    arity: usize,
+) -> bool {
+    let Some(target) = module.get_function(id) else {
+        return false;
+    };
+    target.id == id
+        && target.has_source_body
+        && target.has_definition()
+        && target.closure_capture_count == Some(0)
+        && target.invocation_type_params == 0
+        && target.callable_parameter_count() == Some(arity)
+        && target.contexts.is_empty()
+        && !target.is_generator
+        && !target.properties.intersects(
+            verum_vbc::types::PropertySet::ASYNC | verum_vbc::types::PropertySet::GENERATOR,
+        )
+        && witnesses.len() == creator.type_params.len()
+        && witnesses.len() == target.type_params.len()
+        && witnesses
+            .iter()
+            .zip(&target.type_params)
+            .zip(&creator.type_params)
+            .all(|((ty, inner), outer)| inner.id == outer.id && *ty == TypeRef::Generic(outer.id))
+}
+
+/// Every open record owns a distinct live register. A completed child must
+/// be moved into the next field immediately. No branch, callback, capture,
+/// overwrite or cleanup can hide between construction and the final return.
+fn closed_constructor(
+    module: &VbcModule,
+    function: &FunctionDescriptor,
+    body: &[Instruction],
+) -> Option<usize> {
+    use Instruction::*;
+    let [ops @ .., Ret { value }] = body else {
+        return None;
+    };
+    if !function.source_signature.as_ref()?.params.is_empty()
+        || !function.semantic_parameter_types()?.is_empty()
+        || function.semantic_return.as_ref()? != &function.return_type
+        || value.0 >= function.register_count
+    {
+        return None;
+    }
+    let (ops, result) = match ops {
+        [prefix @ .., Mov { dst, src }] if dst == value => (prefix, *src),
+        _ => (ops, *value),
+    };
+    let mut open: List<(Reg, &TypeDescriptor, usize)> = List::new();
+    let mut ready = None;
+    for op in ops {
+        if let Some(child) = ready.take() {
+            let SetF {
+                obj,
+                field_idx,
+                value,
+            } = op
+            else {
+                return None;
+            };
+            let (parent, record, next) = open.last_mut()?;
+            if obj != parent || *field_idx as usize != *next || *value != child {
+                return None;
+            }
+            *next += 1;
+            if *next == record.fields.len() {
+                ready = Some(open.pop()?.0);
+            }
+            continue;
+        }
+        let expected = match open.last() {
+            None => &function.return_type,
+            Some((_, record, next)) => {
+                let field = record.fields.get(*next)?;
+                if field.declaration_type.as_ref()? != &field.type_ref {
+                    return None;
+                }
+                &field.type_ref
+            }
+        };
+        let fresh = |dst: &Reg| {
+            dst.0 < function.register_count && open.iter().all(|(parent, _, _)| parent != dst)
+        };
+        match op {
+            New {
+                dst,
+                type_id,
+                field_count,
+            } if fresh(dst) => {
+                let id = TypeId(*type_id);
+                let arity = match expected {
+                    TypeRef::Concrete(base) if *base == id => 0,
+                    TypeRef::Instantiated { base, args } if *base == id => args.len(),
+                    _ => return None,
+                };
+                let record = module.get_type(id)?;
+                if id.is_builtin()
+                    || record.id != id
+                    || record.kind != TypeKind::Record
+                    || record.is_transparent_wrapper
+                    || record.drop_fn.is_some()
+                    || record.clone_fn.is_some()
+                    || record.resource_discipline != ResourceDiscipline::Unrestricted
+                    || record.type_params.len() != arity
+                    || record.fields.is_empty()
+                    || record.fields.len() != *field_count as usize
+                    || !matches!(
+                        &record.source_declaration.as_ref()?.body,
+                        verum_ast::TypeDeclBody::Record(_)
+                    )
+                {
+                    return None;
+                }
+                validate_type_descriptor(record, &module.strings).ok()?;
+                open.push((*dst, record, 0));
+            }
+            NewClosure {
+                dst,
+                func_id,
+                captures,
+                owns_captures: true,
+                capture_types: Some(types),
+                lexical_types,
+            } if fresh(dst) && captures.is_empty() && types.is_empty() => {
+                let TypeRef::Function {
+                    is_async: false,
+                    params,
+                    contexts,
+                    ..
+                } = expected
+                else {
+                    return None;
+                };
+                if open.is_empty()
+                    || !contexts.is_empty()
+                    || !closed_environment(
+                        module,
+                        function,
+                        FunctionId(*func_id),
+                        lexical_types,
+                        params.len(),
+                    )
+                {
+                    return None;
+                }
+                ready = Some(*dst);
+            }
+            _ => return None,
+        }
+    }
+    (open.is_empty() && ready == Some(result)).then_some(body.len())
 }
 
 pub(super) fn local_cleanup(module: &VbcModule, ty: &TypeRef, plan: &DropPlan) -> bool {
@@ -80,6 +241,9 @@ pub(super) fn checked_prefix(
     else {
         return Some(0);
     };
+    if function.params.is_empty() {
+        return closed_constructor(module, function, body);
+    }
     let record = declaration(module, TypeId(*type_id))?;
     let parameters = function.semantic_parameter_types()?;
     let fresh = |reg: u16| usize::from(reg) >= parameters.len() && reg < function.register_count;

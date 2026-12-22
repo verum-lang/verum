@@ -10454,7 +10454,14 @@ impl TypeChecker {
                     } else {
                         None
                     };
+                    let constant = self.constant_family_body(val, &scheme.ty);
                     self.bind_pattern_from_value(pattern, scheme.clone(), val)?;
+                    if let Some(carrier) = constant
+                        && let verum_ast::PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind
+                        && let Some(place) = self.ctx.env.record_source(&name.name, false)
+                    {
+                        self.source_type_registration.constant_families.insert(place.binding, carrier);
+                    }
                     if let Some((eq_name, eq_term)) = let_eq_binding {
                         self.ctx.env.insert_eq_term_binding(eq_name, eq_term);
                     }

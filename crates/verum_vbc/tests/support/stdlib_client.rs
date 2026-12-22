@@ -3,7 +3,7 @@
 mod checked_stdlib;
 #[allow(dead_code)]
 #[path = "selected_stdlib.rs"]
-mod selected_stdlib;
+pub(super) mod selected_stdlib;
 
 /// Compile an external client against the selected, unmodified standard-library bodies.
 pub fn module(symbols: &str, client: &str) -> verum_vbc::VbcModule {

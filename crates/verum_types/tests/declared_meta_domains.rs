@@ -299,6 +299,45 @@ fn empty_glue_introduction_synthesizes_its_owner_carrier_and_indices() {
     assert!(wrong.iter().any(|e| e.contains("Mismatch")), "{wrong:?}");
 }
 
+const CLOSED_GLUE: &str = r#"
+type I is @builtin_interval;
+type Rel<A,B> is { forward: fn(A)->B, inverse: fn(B)->A };
+type Join<A>(p:I,t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),A>) is @builtin_glue;
+fn pack(t:pure fn(I)->Type, e:fn(j:I)->Rel<t(j),Int>, x:Int)
+    -> Join<Int>(@builtin_i0,t,e) { @builtin_glue_empty(@builtin_i0,t,e,x) }
+fn read(t:pure fn(I)->Type, e:fn(j:I)->Rel<t(j),Int>, g:Join<Int>(@builtin_i0,t,e))
+    -> Int { @builtin_unglue(g) }
+fn identity() -> Rel<Int,Int> {
+    Rel { forward: |x:Int| x, inverse: |x:Int| x }
+}
+fn closed() -> Int {
+    let family: pure fn(I)->Type = |point:I| -> Type { Int };
+    let evidence: fn(i:I)->Rel<family(i),Int> = |j:I| { identity() };
+    let g = pack(family,evidence,73);
+    read(family,evidence,g)
+}
+"#;
+
+#[test]
+fn constant_family_reduces_for_evidence_without_losing_its_identity() {
+    let found = errors(CLOSED_GLUE);
+    assert!(found.is_empty(), "{found:?}");
+    for invalid in [
+        CLOSED_GLUE.replace("{ Int };", "{ Bool };"),
+        CLOSED_GLUE.replace("{ Int };", "{ 42 };"),
+        CLOSED_GLUE.replace("{ Int };", "{ Type };"),
+        CLOSED_GLUE.replace("{ Int };", "{ let Int = 7; Int };"),
+        CLOSED_GLUE.replace("pure fn(I)->Type =", "fn(I)->Type ="),
+        CLOSED_GLUE.replace("family(i)", "family(true)"),
+        CLOSED_GLUE.replace("let family:", "let mut family:"),
+        CLOSED_GLUE.replace("let g =", "let other: pure fn(I)->Type = |j:I| { Int }; let g =")
+            .replace("read(family,evidence,g)", "read(other,evidence,g)"),
+        CLOSED_GLUE.replace("@builtin_i0", "@builtin_i1"),
+    ] {
+        assert!(!errors(&invalid).is_empty(), "accepted {invalid}");
+    }
+}
+
 #[test]
 fn empty_glue_requires_a_primitive_empty_face_and_the_exact_family_and_base() {
     let program = r#"

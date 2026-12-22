@@ -10128,7 +10128,7 @@ impl VbcCodegen {
                         return self.ctx.current_generic_param_ids.get(&name)
                             .map(|id| TypeRef::Generic(TypeParamId(*id)));
                     }
-                    if self.is_active_type_family_value(&name) {
+                    if self.is_active_type_family_value(&name, value_args.len()) {
                         return Some(TypeRef::Concrete(crate::types::TypeId::UNIT));
                     }
                 }

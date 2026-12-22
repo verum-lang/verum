@@ -1150,6 +1150,34 @@ fn commit_resolved_in_stmt(
                 {
                     *ty = table.inferred_application(v);
                     table.inferred_local_inputs(v);
+                } else if let Some(annotation) = ty.as_ref()
+                    && let Some((registry, _)) = table.inferred
+                {
+                    // Reduction checks the body, but the closure exposes the
+                    // original dependent result at its caller's ABI. Publishing
+                    // only the reduced concrete result would change its type on
+                    // the first copy. Never infer this from an unchecked let.
+                    use verum_ast::{ExprKind, TypeKind};
+                    let signature = match &annotation.kind {
+                        TypeKind::PureCallable(inner) => inner.as_ref(),
+                        _ => annotation,
+                    };
+                    let mut init = &mut *v;
+                    loop {
+                        match &mut init.kind {
+                            ExprKind::Paren(inner) => init = inner,
+                            ExprKind::Closure { return_type, .. } => {
+                                if return_type.is_none()
+                                    && registry.has_reduced_closure_output(init.span)
+                                    && let TypeKind::Function { return_type: output, .. } = &signature.kind
+                                {
+                                    *return_type = Some((**output).clone());
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
                 }
                 commit_resolved_in_expr(v, table, false);
             }

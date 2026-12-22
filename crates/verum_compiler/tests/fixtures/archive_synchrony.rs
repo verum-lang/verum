@@ -603,6 +603,189 @@ fn archived_text_copy_and_literal_do_not_prove_callback_dispatch() {
 }
 
 #[test]
+fn closed_record_factory_requires_complete_uninterrupted_construction() {
+    use verum_types::core_metadata::ArchiveSynchrony;
+    use verum_vbc::{
+        FunctionId, Instruction, RegRange, TypeId, TypeRef,
+        bytecode::{decode_instructions, encode_instructions},
+    };
+
+    let provider = r#"
+        module archive.equalities;
+        public type ProofCell<T> is { apply: pure fn(T) -> T };
+        public type ProofBundle<A,B> is {
+            forward: pure fn(A) -> B,
+            proof: ProofCell<A>,
+        };
+        public fn make_bundle<T>() -> ProofBundle<T,T> {
+            ProofBundle {
+                forward: |x:T| x,
+                proof: ProofCell { apply: |x:T| x },
+            }
+        }
+    "#;
+    let client = r#"
+        module archive.client;
+        mount archive.equalities.{ProofBundle, make_bundle};
+        fn install() { let construct: fn(Int) -> ProofBundle<Int,Int> = |i:Int| { make_bundle<Int>() }; }
+    "#;
+    let module = produce(provider, false);
+    let mut metadata = publish(&module).unwrap();
+    let id = module
+        .find_function_by_name("archive.equalities.make_bundle")
+        .unwrap();
+    let f = module.get_function(id).unwrap();
+    let span = f.source_signature.as_ref().unwrap().span;
+    let site = (
+        verum_common::Text::from("archive.equalities"),
+        span.file_id.raw(),
+        span.start,
+        span.end,
+    );
+    assert!(metadata.synchronous_bodies.contains_key(&site));
+    for eager in [false, true] {
+        let accepted = consumer_errors(&metadata, client, eager);
+        assert!(accepted.is_empty(), "eager={eager}: {accepted:?}");
+        let mut missing = metadata.clone();
+        missing.synchronous_bodies.remove(&site).unwrap();
+        let rejected = consumer_errors(&missing, client, eager);
+        assert!(
+            rejected.iter().any(|d| d.starts_with("E400")),
+            "eager={eager}: {rejected:?}"
+        );
+    }
+    let code = decode_instructions(
+        &module.bytecode[f.bytecode_offset as usize..][..f.bytecode_length as usize],
+    )
+    .unwrap();
+    let Instruction::New {
+        dst: root, type_id, ..
+    } = code[0]
+    else {
+        panic!("{code:?}")
+    };
+    let root_index = module.type_index_by_id(TypeId(type_id)).unwrap();
+    let inner = code
+        .iter()
+        .rposition(|op| matches!(op, Instruction::New { .. }))
+        .unwrap();
+    assert_ne!(inner, 0);
+    let leaf = code
+        .iter()
+        .rposition(|op| matches!(op, Instruction::NewClosure { .. }))
+        .unwrap();
+    assert!(leaf > inner);
+    let Instruction::NewClosure { func_id, dst, .. } = code[leaf] else {
+        unreachable!()
+    };
+    for mutation in [
+        "control",
+        "missing source",
+        "missing field",
+        "foreign child",
+        "overlap",
+        "capture",
+        "missing environment",
+        "wrong target",
+        "wrong binder",
+        "async",
+        "invoke",
+        "wrong slot",
+        "incomplete",
+        "wrong return",
+        "after return",
+    ] {
+        let mut wire = module.clone();
+        let mut ops = code.clone();
+        match mutation {
+            "control" => {}
+            "missing source" => wire.types[root_index].source_declaration = None,
+            "missing field" => wire.types[root_index].fields[1].declaration_type = None,
+            "foreign child" => {
+                let Instruction::New { type_id: child, .. } = &mut ops[inner] else {
+                    unreachable!()
+                };
+                *child = type_id;
+            }
+            "overlap" => {
+                let Instruction::New { dst, .. } = &mut ops[inner] else {
+                    unreachable!()
+                };
+                *dst = root;
+            }
+            "capture" => {
+                let Instruction::NewClosure { captures, .. } = &mut ops[leaf] else {
+                    unreachable!()
+                };
+                captures.push(root);
+            }
+            "missing environment" => {
+                wire.get_function_mut(FunctionId(func_id))
+                    .unwrap()
+                    .closure_capture_count = None;
+            }
+            "wrong target" => {
+                let Instruction::NewClosure { func_id, .. } = &mut ops[leaf] else {
+                    unreachable!()
+                };
+                *func_id = id.0;
+            }
+            "wrong binder" => {
+                let Instruction::NewClosure { lexical_types, .. } = &mut ops[leaf] else {
+                    unreachable!()
+                };
+                lexical_types[0] = TypeRef::Concrete(TypeId::INT);
+            }
+            "async" => {
+                wire.get_function_mut(FunctionId(func_id))
+                    .unwrap()
+                    .properties |= PropertySet::ASYNC
+            }
+            "invoke" => ops.insert(
+                leaf + 1,
+                Instruction::CallClosure {
+                    dst,
+                    closure: dst,
+                    args: RegRange::new(root, 1),
+                },
+            ),
+            "wrong slot" => {
+                let Instruction::SetF { field_idx, .. } = &mut ops[leaf + 1] else {
+                    unreachable!()
+                };
+                *field_idx += 1;
+            }
+            "incomplete" => {
+                ops.remove(leaf + 1);
+            }
+            "wrong return" => {
+                let Instruction::Ret { value } = ops.last_mut().unwrap() else {
+                    unreachable!()
+                };
+                *value = dst;
+            }
+            "after return" => ops.push(Instruction::Ret { value: root }),
+            _ => unreachable!(),
+        }
+        let start = wire.bytecode.len();
+        encode_instructions(&ops, &mut wire.bytecode);
+        let length = wire.bytecode.len() - start;
+        let changed = wire.get_function_mut(id).unwrap();
+        changed.bytecode_offset = start as u32;
+        changed.bytecode_length = length as u32;
+        changed.instructions = None;
+        let mut graph = ArchiveSynchrony::default();
+        graph.observe(&wire);
+        graph.publish(&mut metadata);
+        assert_eq!(
+            metadata.synchronous_bodies.contains_key(&site),
+            mutation == "control",
+            "{mutation}"
+        );
+    }
+}
+
+#[test]
 fn synchronous_record_construction_keeps_borrow_call_and_cleanup_obligations() {
     use verum_types::core_metadata::ArchiveSynchrony;
     use verum_vbc::{

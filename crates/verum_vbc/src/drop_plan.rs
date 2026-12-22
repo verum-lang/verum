@@ -365,6 +365,13 @@ fn build_inner(
             .collect()
     };
     let result = match declaration.kind {
+        // The graph owns its base. A lexical handle is only a projection
+        // ticket, exactly as at the GraphHandle parameter boundary. Never
+        // destroy the base when a ticket leaves scope. Ordinary aliases
+        // still require the explicit declaration target below.
+        TypeKind::Alias if declaration.is_glue_family() && args.len() == 1 => {
+            Ok(DropPlan::Ignore)
+        }
         TypeKind::Alias => {
             let target = declaration.alias_storage_target().ok_or_else(|| {
                 Text::from("typed destruction alias has no resolved declaration target")
