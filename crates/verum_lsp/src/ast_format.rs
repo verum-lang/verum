@@ -852,7 +852,7 @@ pub fn get_builtin_info(symbol: &str) -> Option<String> {
         "invariant" => "**invariant** - Loop/type invariant",
         "assert" => "**assert** - Runtime assertion (`assert(cond)`)",
         "assume" => "**assume** - Verification assumption",
-        "ref" => "**ref** - Reference binding modifier; default `&T` is Tier 0 CBGR-managed (~15ns)",
+        "ref" => "**ref** - Reference binding modifier. Default `&T` is Tier 0 CBGR-managed",
         "checked" => "**checked** - Tier 1 statically verified reference (`&checked T`, 0ns overhead, compiler-proven via escape analysis)",
         "unsafe" => "**unsafe** - Tier 2 unchecked reference (`&unsafe T`, 0ns, manual safety proof) or unsafe block",
         "true" => "**true** - Boolean true value",

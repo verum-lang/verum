@@ -2879,7 +2879,7 @@ impl Backend {
                 },
                 "sigil": a.sigil,
                 "tier": a.tier_label(),
-                "derefCostNs": a.deref_cost_ns(),
+                "derefCostNs": a.tier.overhead_ns(),
                 "promotable": a.is_promotable(),
             }),
             None => serde_json::json!({
@@ -2892,6 +2892,10 @@ impl Backend {
 
     /// Handle verum/getProfile custom request for profiling data
     pub async fn handle_get_profile(&self, params: serde_json::Value) -> Result<serde_json::Value> {
+        // The per-dereference design target stays fixed if the estimate changes.
+        // The exported percentage can exceed 100 when a cost exceeds that target.
+        const CBGR_BASELINE_NS: u64 = 15;
+
         let uri_str = params
             .get("textDocument")
             .and_then(|td| td.get("uri"))
@@ -2946,7 +2950,7 @@ impl Backend {
                             "location": format!("{}:{}:0", uri_str.replace("file://", ""), start_line + 1),
                             "type": "CBGR",
                             "time": deref_cost_ns as f64 / 1000.0,
-                            "impactPercent": (deref_cost_ns as f64 / 15.0).min(100.0)
+                            "impactPercent": 100.0 * deref_cost_ns as f64 / CBGR_BASELINE_NS as f64
                         }));
                     }
                 }
@@ -2972,10 +2976,10 @@ impl Backend {
                     && cbgr_cost.tier == 0 {
                         recommendations.push(serde_json::json!({
                             "title": format!("Convert {}() to use &checked references", name),
-                            "description": "CBGR managed references cost 1.2–1.7 ns per dereference (measured; the ≤ 15 ns figure is the design target). Consider using &checked if escape analysis proves safety.",
+                            "description": "Consider using &checked if escape analysis proves safety. The profile estimates the cost of each managed dereference.",
                             "type": "cbgr",
                             "priority": "medium",
-                            "impact": format!("Save {}ns per dereference", cbgr_cost.deref_cost_ns),
+                            "impact": format!("Estimated managed check cost of {} ns per dereference", cbgr_cost.deref_cost_ns),
                             "autoFixable": false,
                             "codeChange": {
                                 "before": format!("fn {}(data: &T) -> Result", name),
@@ -3003,6 +3007,7 @@ impl Backend {
                     "total": 0,
                     "businessLogic": 0,
                     "cbgrOverhead": total_cbgr_overhead_ns,
+                    "cbgrBaselineNs": CBGR_BASELINE_NS,
                     "measured": false
                 },
                 "hotSpots": hot_spots,
@@ -3025,6 +3030,7 @@ impl Backend {
                     "total": 0,
                     "businessLogic": 0,
                     "cbgrOverhead": 0,
+                    "cbgrBaselineNs": CBGR_BASELINE_NS,
                     "measured": false
                 },
                 "hotSpots": [],

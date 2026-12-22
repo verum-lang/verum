@@ -153,6 +153,99 @@ async fn runtime_metrics_are_marked_unmeasured_rather_than_asserted() {
         Some(0),
         "a business-logic time the LSP never observed must not be reported"
     );
+    assert_eq!(profile["runtimeMetrics"]["cbgrOverhead"], 0);
+    assert_eq!(profile["hotSpots"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn cbgr_impact_is_a_percentage_of_the_per_dereference_target() {
+    let profile = profile_of(
+        "file:///tiers.vr",
+        "fn tier0(x: &Int) -> Int { *x }
+fn another(x: &Int) -> Int { *x }
+fn tier1(x: &checked Int) -> Int { *x }
+fn tier2(x: &unsafe Int) -> Int { *x }
+fn plain(x: Int) -> Int { x }
+",
+    )
+    .await;
+
+    let runtime = &profile["runtimeMetrics"];
+    assert_eq!(runtime["measured"], false);
+    assert_eq!(runtime["cbgrBaselineNs"], 15);
+    assert_eq!(runtime["cbgrOverhead"], 30);
+    let spots = profile["hotSpots"].as_array().expect("hot spots");
+    assert_eq!(spots.len(), 2);
+    // Each managed dereference costs 100% of the target even though
+    // each function accounts for only half of the document estimate.
+    for name in ["tier0", "another"] {
+        let spot = spots
+            .iter()
+            .find(|spot| spot["functionName"] == name)
+            .expect("managed function listed");
+        assert_eq!(spot["type"], "CBGR");
+        assert_eq!(spot["time"].as_f64(), Some(0.015)); // microseconds
+        assert_eq!(spot["impactPercent"].as_f64(), Some(100.0));
+    }
+}
+
+#[tokio::test]
+async fn mixed_reference_tiers_keep_their_cost_and_safety_information() {
+    let source = "\
+fn managed_first(a: &Int, b: &checked Int) -> Int { *a }
+fn managed_last(b: &checked Int, a: &Int) -> Int { *a }
+fn manual_first(b: &unsafe Int, a: &Int) -> Int { *a }
+fn manual_last(a: &Int, b: &unsafe Int) -> Int { *a }
+fn several(a: &Int, b: &Int, c: &checked Int, d: &unsafe Int) -> Int { *a + *b }
+fn nested(a: (&Int, &unsafe Int), b: &checked Int) -> Int { *b }
+fn no_checks(a: &checked Int, b: &unsafe Int) -> Int { *a }
+type Meter is { n: Int };
+implement Meter {
+    fn total(&self, x: &checked Int) -> Int { self.n + *x }
+}
+";
+    let profile = profile_of("file:///mixed.vr", source).await;
+    let spots = profile["hotSpots"].as_array().expect("hot spots");
+    assert_eq!(profile["runtimeMetrics"]["measured"], false);
+    assert_eq!(profile["runtimeMetrics"]["cbgrOverhead"], 7 * 15);
+    assert_eq!(spots.len(), 7);
+
+    let doc = verum_lsp::DocumentState::new(source.to_string(), 1, verum_ast::FileId::new(1));
+    for (name, managed, checked, manual) in [
+        ("managed_first", true, true, false),
+        ("managed_last", true, true, false),
+        ("manual_first", true, false, true),
+        ("manual_last", true, false, true),
+        ("several", true, true, true),
+        ("nested", true, true, true),
+        ("no_checks", false, true, true),
+        ("Meter.total", true, true, false),
+    ] {
+        let spot = spots.iter().find(|spot| spot["functionName"] == name);
+        assert_eq!(spot.is_some(), managed, "{name}");
+        if let Some(spot) = spot {
+            assert_eq!(spot["impactPercent"].as_f64(), Some(100.0), "{name}");
+        }
+
+        let method = name.rsplit('.').next().unwrap();
+        let (line, column) = source
+            .lines()
+            .enumerate()
+            .find_map(|(line, text)| text.find(method).map(|column| (line, column)))
+            .unwrap();
+        let pos = Position::new(line as u32, column as u32 + 1);
+        let hover = verum_lsp::hover::hover_at_position(&doc, None, pos).expect("function hover");
+        let HoverContents::Markup(markup) = hover.contents else {
+            panic!("expected Markdown for {name}");
+        };
+        let (_, cost) = markup.value.split_once("CBGR Cost Analysis").unwrap();
+        assert_eq!(cost.contains("Tier 0"), managed, "{name}: {cost}");
+        assert_eq!(cost.contains("Tier 1"), checked, "{name}: {cost}");
+        assert_eq!(cost.contains("Tier 2"), manual, "{name}: {cost}");
+        if manual {
+            assert!(cost.contains("manual"), "{name}: {cost}");
+        }
+    }
 }
 
 #[tokio::test]

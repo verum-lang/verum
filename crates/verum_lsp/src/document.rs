@@ -12,6 +12,7 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use tower_lsp::lsp_types::*;
 use verum_ast::{Attribute, FileId, ItemKind, LiteralKind, Module};
+use verum_cbgr::{ReferenceTier, Tier0Reason};
 use verum_common::{List, Map, Text};
 use verum_diagnostics::Diagnostic;
 use verum_types::{Type, TypeChecker};
@@ -237,7 +238,8 @@ impl SymbolKind {
 /// CBGR cost information for a reference or operation
 #[derive(Debug, Clone)]
 pub struct CbgrCostInfo {
-    /// Reference tier (0 = managed, 1 = checked, 2 = unsafe)
+    /// Tier supplying the cost estimate. A mixed signature can also
+    /// have zero-cost parameters, described separately below.
     pub tier: u8,
     /// Estimated cost per dereference in nanoseconds
     pub deref_cost_ns: u64,
@@ -245,13 +247,92 @@ pub struct CbgrCostInfo {
     pub description: String,
 }
 
+/// Collect presence, not frequency. A signature cannot tell us how many
+/// times a reference will be dereferenced at runtime.
+#[derive(Default)]
+struct SignatureTiers {
+    managed: bool,
+    checked: bool,
+    manual: bool,
+}
+
+impl SignatureTiers {
+    fn inspect(&mut self, ty: &verum_ast::Type) {
+        use verum_ast::ty::{GenericArg, PathSegment, TypeKind};
+
+        // Walk unary wrappers in place. Only branching types need storage,
+        // bounded by the number of nodes in the parsed signature.
+        let mut pending = List::<&verum_ast::Type>::new();
+        let mut next = Some(ty);
+        while let Some(ty) = next.take().or_else(|| pending.pop()) {
+            match &ty.kind {
+                TypeKind::Reference { inner, .. } => {
+                    self.managed = true;
+                    next = Some(inner);
+                }
+                TypeKind::CheckedReference { inner, .. } => {
+                    self.checked = true;
+                    next = Some(inner);
+                }
+                TypeKind::UnsafeReference { inner, .. } => {
+                    self.manual = true;
+                    next = Some(inner);
+                }
+                TypeKind::Path(path) => {
+                    if let Some(PathSegment::Name(ident)) = path.segments.first()
+                        && matches!(ident.as_str(), "Heap" | "Shared")
+                    {
+                        self.managed = true;
+                    }
+                }
+                TypeKind::Generic { base, args } => {
+                    next = Some(base);
+                    for arg in args.iter() {
+                        if let GenericArg::Type(inner) = arg {
+                            pending.push(inner);
+                        }
+                    }
+                }
+                TypeKind::Tuple(elems) => pending.extend(elems.iter()),
+                TypeKind::Slice(inner)
+                | TypeKind::Array { element: inner, .. }
+                | TypeKind::Refined { base: inner, .. } => next = Some(inner),
+                _ => {}
+            }
+        }
+    }
+
+    fn cost(self) -> Option<CbgrCostInfo> {
+        // Managed references carry the check. With only zero-cost references,
+        // surface the manual proof obligation first if one exists.
+        let mut cost = if self.managed {
+            CbgrCostInfo::tier0()
+        } else if self.manual {
+            CbgrCostInfo::tier2()
+        } else if self.checked {
+            CbgrCostInfo::tier1()
+        } else {
+            return None;
+        };
+        if self.checked && cost.tier != 1 {
+            cost.description
+                .push_str(". Tier 1 (`&checked`) references are statically verified");
+        }
+        if self.manual && cost.tier != 2 {
+            cost.description
+                .push_str(". Tier 2 (`&unsafe`) references require a manual safety proof");
+        }
+        Some(cost)
+    }
+}
+
 impl CbgrCostInfo {
     /// Create cost info for Tier 0 (CBGR-managed) references
     pub fn tier0() -> Self {
         Self {
             tier: 0,
-            deref_cost_ns: 15,
-            description: "CBGR-managed reference (~1.5ns per dereference, measured)".to_string(),
+            deref_cost_ns: ReferenceTier::tier0(Tier0Reason::NotAnalyzed).overhead_ns(),
+            description: "CBGR-managed reference with an estimated runtime check cost".to_string(),
         }
     }
 
@@ -259,7 +340,7 @@ impl CbgrCostInfo {
     pub fn tier1() -> Self {
         Self {
             tier: 1,
-            deref_cost_ns: 0,
+            deref_cost_ns: ReferenceTier::Tier1.overhead_ns(),
             description: "Statically-verified reference (0ns overhead)".to_string(),
         }
     }
@@ -268,7 +349,7 @@ impl CbgrCostInfo {
     pub fn tier2() -> Self {
         Self {
             tier: 2,
-            deref_cost_ns: 0,
+            deref_cost_ns: ReferenceTier::Tier2.overhead_ns(),
             description: "Unsafe reference (0ns overhead, manual safety)".to_string(),
         }
     }
@@ -916,86 +997,29 @@ impl DocumentState {
 
     /// Analyze CBGR cost for a function based on its reference types
     fn analyze_function_cbgr_cost(&self, func: &verum_ast::FunctionDecl) -> Option<CbgrCostInfo> {
-        use verum_ast::ty::{GenericArg, PathSegment, TypeKind};
+        use verum_ast::decl::FunctionParamKind;
 
-        fn inspect_type(
-            ty: &verum_ast::Type,
-            has_managed_ref: &mut bool,
-            has_checked_ref: &mut bool,
-            has_unsafe_ref: &mut bool,
-        ) {
-            match &ty.kind {
-                TypeKind::Reference { inner, .. } => {
-                    // Default references are CBGR-managed (Tier 0)
-                    *has_managed_ref = true;
-                    inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
-                }
-                TypeKind::CheckedReference { inner, .. } => {
-                    // Compiler-proven checked references (Tier 1, 0ns)
-                    *has_checked_ref = true;
-                    inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
-                }
-                TypeKind::UnsafeReference { inner, .. } => {
-                    // Manual safety proof unsafe references (Tier 2, 0ns)
-                    *has_unsafe_ref = true;
-                    inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
-                }
-                TypeKind::Path(path) => {
-                    // Check for Heap<T> or Shared<T> types
-                    if let Some(PathSegment::Name(ident)) = path.segments.first() {
-                        if matches!(ident.as_str(), "Heap" | "Shared") {
-                            *has_managed_ref = true;
-                        }
-                    }
-                }
-                TypeKind::Generic { base, args } => {
-                    inspect_type(base, has_managed_ref, has_checked_ref, has_unsafe_ref);
-                    for arg in args.iter() {
-                        if let GenericArg::Type(inner) = arg {
-                            inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
-                        }
-                    }
-                }
-                TypeKind::Tuple(elems) => {
-                    for elem in elems.iter() {
-                        inspect_type(elem, has_managed_ref, has_checked_ref, has_unsafe_ref);
-                    }
-                }
-                TypeKind::Slice(inner)
-                | TypeKind::Array { element: inner, .. }
-                | TypeKind::Refined { base: inner, .. } => {
-                    inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
-                }
-                _ => {}
-            }
-        }
-
-        let mut has_managed_ref = false;
-        let mut has_checked_ref = false;
-        let mut has_unsafe_ref = false;
-
-        // Check parameter types for references
+        let mut tiers = SignatureTiers::default();
         for param in func.params.iter() {
-            if let verum_ast::decl::FunctionParamKind::Regular { ty, .. } = &param.kind {
-                inspect_type(ty, &mut has_managed_ref, &mut has_checked_ref, &mut has_unsafe_ref);
+            match &param.kind {
+                FunctionParamKind::Regular { ty, .. } => tiers.inspect(ty),
+                FunctionParamKind::SelfRef | FunctionParamKind::SelfRefMut => tiers.managed = true,
+                FunctionParamKind::SelfRefChecked | FunctionParamKind::SelfRefCheckedMut => {
+                    tiers.checked = true;
+                }
+                FunctionParamKind::SelfRefUnsafe | FunctionParamKind::SelfRefUnsafeMut => {
+                    tiers.manual = true;
+                }
+                FunctionParamKind::SelfValue
+                | FunctionParamKind::SelfValueMut
+                | FunctionParamKind::SelfOwn
+                | FunctionParamKind::SelfOwnMut => {}
             }
         }
-
-        // Check return type
         if let Some(ret_ty) = &func.return_type {
-            inspect_type(ret_ty, &mut has_managed_ref, &mut has_checked_ref, &mut has_unsafe_ref);
+            tiers.inspect(ret_ty);
         }
-
-        // Determine overall CBGR tier
-        if has_unsafe_ref {
-            Some(CbgrCostInfo::tier2())
-        } else if has_checked_ref {
-            Some(CbgrCostInfo::tier1())
-        } else if has_managed_ref {
-            Some(CbgrCostInfo::tier0())
-        } else {
-            None
-        }
+        tiers.cost()
     }
 
     /// Extract documentation from item attributes

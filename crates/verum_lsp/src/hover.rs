@@ -522,15 +522,14 @@ fn format_cbgr_cost(cost: &CbgrCostInfo) -> String {
 
     result.push_str(&format!("- Reference Tier: {}\n", tier_badge));
     result.push_str(&format!(
-        "- Cost per dereference: ~{}ns\n",
+        "- Estimated cost per dereference: ~{}ns\n",
         cost.deref_cost_ns
     ));
     result.push_str(&format!("- {}\n", cost.description));
 
     if cost.tier == 0 {
-        result.push_str("\n> **Note**: CBGR-managed references provide runtime memory safety ");
-        result.push_str("with automatic generation tracking. The 1.2–1.7 ns check ensures ");
-        result.push_str("no use-after-free errors.\n");
+        result.push_str("\n> **Note**: CBGR checks the allocation generation at runtime ");
+        result.push_str("to detect stale references.\n");
     } else if cost.tier == 1 {
         result.push_str("\n> **Note**: Statically verified references have zero runtime overhead ");
         result.push_str("because the compiler proves safety at compile time.\n");
@@ -1285,13 +1284,11 @@ pub fn format_reference_type_hover(tier: RefTier, is_mut: bool, inner_type: &str
     let (syntax, overhead, description, note) = match tier {
         RefTier::Managed => (
             if is_mut { "&mut" } else { "&" },
-            "~1.5ns per dereference (measured)",
+            "CBGR generation check per dereference",
             "**CBGR-managed reference** (Tier 0)\n\n\
             Full CBGR protection with generation tracking. \
             Memory layout: ThinRef (16 bytes) or FatRef (32 bytes).",
-            "> **Note**: CBGR-managed references provide runtime memory safety \
-            with automatic generation tracking. The ~15ns overhead ensures \
-            no use-after-free errors.",
+            "> **Note**: The runtime checks the allocation generation to detect stale references.",
         ),
         RefTier::Checked => (
             if is_mut { "&checked mut" } else { "&checked" },

@@ -162,8 +162,8 @@ impl CbgrHintProvider {
             out.push_str("- Mutability: shared borrow\n");
         }
         out.push_str(&format!(
-            "- Runtime cost: ~{}ns per deref\n",
-            analysis.deref_cost_ns()
+            "- Estimated runtime cost: ~{}ns per deref\n",
+            analysis.tier.overhead_ns()
         ));
 
         match analysis.context {
@@ -183,7 +183,7 @@ impl CbgrHintProvider {
                 if analysis.is_promotable() {
                     out.push_str(
                         "\n> ✓ **Promotable.** This borrow never escapes its scope. Replacing \
-                         `&` with `&checked` eliminates the ~1.5ns runtime check at zero risk.\n",
+                         `&` with `&checked` can eliminate the runtime check.\n",
                     );
                     out.push_str(
                         "\nRun the *Promote to `&checked T`* code action to apply \
@@ -191,7 +191,7 @@ impl CbgrHintProvider {
                     );
                 } else if matches!(analysis.tier, ReferenceTier::Tier0 { .. }) {
                     out.push_str(&format!(
-                        "\n> Not promotable: {}. The ~1.5ns CBGR check is required for safety.\n",
+                        "\n> Not promotable: {}. The CBGR check is required for safety.\n",
                         analysis.escape.reason()
                     ));
                 }
@@ -245,7 +245,7 @@ impl CbgrHintProvider {
             let hint = match escape_result {
                 EscapeResult::DoesNotEscape => {
                     // Can be promoted
-                    self.create_promotion_hint(ref_info, true)
+                    self.create_promotion_hint(ref_info)
                 }
                 _ => {
                     // Show CBGR overhead
@@ -501,16 +501,10 @@ impl CbgrHintProvider {
     ///
     /// The label is intentionally tiny (`0ns` / `→✓`) so it doesn't overlay the
     /// source line. All the detail lives in the tooltip and in the hover.
-    fn create_promotion_hint(&self, ref_info: ReferenceInfo, can_promote: bool) -> InlayHint {
-        let label = if can_promote {
-            InlayHintLabel::String("0ns".to_string())
-        } else {
-            InlayHintLabel::String("~1.5ns".to_string())
-        };
-
+    fn create_promotion_hint(&self, ref_info: ReferenceInfo) -> InlayHint {
         InlayHint {
             position: ref_info.position,
-            label,
+            label: InlayHintLabel::String("0ns".to_string()),
             kind: Some(InlayHintKind::TYPE),
             text_edits: None,
             tooltip: Some(tower_lsp::lsp_types::InlayHintTooltip::String(
@@ -526,13 +520,13 @@ impl CbgrHintProvider {
 
     /// Create overhead hint for non-promotable reference.
     fn create_overhead_hint(&self, ref_info: ReferenceInfo, reason: EscapeResult) -> InlayHint {
-        let label = InlayHintLabel::String("~1.5ns".to_string());
-
-        let tooltip = if self.detailed_hints() {
-            format!("CBGR overhead ~1.5ns per deref — {}", reason.reason())
-        } else {
-            "CBGR overhead ~1.5ns per deref".to_string()
-        };
+        let cost = ref_info.tier.overhead_ns();
+        let label = InlayHintLabel::String(format!("~{cost}ns"));
+        let mut tooltip = format!("Estimated CBGR overhead ~{cost}ns per deref");
+        if self.detailed_hints() {
+            tooltip.push_str(" — ");
+            tooltip.push_str(reason.reason());
+        }
 
         InlayHint {
             position: ref_info.position,
@@ -710,14 +704,6 @@ impl RefAnalysis {
         matches!(self.tier, ReferenceTier::Tier0 { .. })
             && !matches!(self.context, RefContext::TypePosition)
             && matches!(self.escape, EscapeResult::DoesNotEscape)
-    }
-
-    /// Estimated runtime cost per deref, in nanoseconds.
-    pub fn deref_cost_ns(&self) -> u32 {
-        match self.tier {
-            ReferenceTier::Tier0 { .. } => 15,
-            ReferenceTier::Tier1 | ReferenceTier::Tier2 => 0,
-        }
     }
 
     /// Human-readable tier label.
@@ -1481,7 +1467,7 @@ mod tests {
     #[test]
     fn test_promotion_hint_creation() {
         let provider = CbgrHintProvider::new();
-        let hint = provider.create_promotion_hint(tier0_ref_info(), true);
+        let hint = provider.create_promotion_hint(tier0_ref_info());
         assert_eq!(hint.kind, Some(InlayHintKind::TYPE));
     }
 
