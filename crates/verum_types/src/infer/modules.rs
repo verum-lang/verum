@@ -7100,6 +7100,62 @@ impl TypeChecker {
             .insert(Text::from(bare_name), resolved_key.clone());
     }
 
+    /// A restricted free function is absent from the public export table. Only
+    /// its own qualified declaration may authorize an explicit lookup. Never
+    /// infer an owner from a shard, a re-export, or a same-spelled sibling.
+    pub(super) fn scoped_archive_function_visible(
+        &self,
+        descriptor: &crate::core_metadata::FunctionDescriptor,
+        requested: &str,
+    ) -> bool {
+        use verum_ast::Visibility;
+        let Some(source) = &descriptor.source_signature else { return false };
+        if descriptor.is_const || descriptor.parent_type.is_some() || source.is_method()
+            || !matches!(&source.visibility, Visibility::PublicIn(_) | Visibility::PublicSuper | Visibility::PublicCrate)
+        {
+            return false;
+        }
+        let owner = descriptor.origin_module_path.as_ref()
+            .filter(|path| !path.is_empty()).unwrap_or(&descriptor.module_path);
+        let key = verum_common::qualified_name::qualify_module_name(owner, &source.name.name);
+        if owner.is_empty() || key.as_str() != requested
+            || (descriptor.name != source.name.name && descriptor.name != key)
+        {
+            return false;
+        }
+        // An archive namespace is a projection with an empty AST. A live
+        // provider supersedes any older archived copy of its declaration.
+        let registry = self.module_registry.read();
+        if registry.get_by_path_aliased(owner.as_str()).is_some_and(|module|
+            !module.ast.items.is_empty() || module.path.to_string() != owner.as_str())
+            || self.check_namespace_visibility(owner, &registry, Span::dummy()).is_err()
+        {
+            return false;
+        }
+        source.visibility.resolve_declared_scope(owner.as_str()).is_ok_and(|scope|
+            scope.visible_from(owner.as_str().split('.'), self.current_module_path.as_str().split('.')))
+    }
+
+    /// A module root can be registered without a record for every archived
+    /// file. The lookup key alone does not prove the owner or its visibility.
+    fn archived_free_call_visible(
+        &self,
+        descriptor: &crate::core_metadata::FunctionDescriptor,
+        requested: &str,
+    ) -> bool {
+        let owner = descriptor.origin_module_path.as_ref()
+            .filter(|path| !path.is_empty()).unwrap_or(&descriptor.module_path);
+        if descriptor.is_const || descriptor.parent_type.is_some() || owner.is_empty()
+            || verum_common::qualified_name::qualify_module_name(owner, &descriptor.name).as_str() != requested
+        {
+            return false;
+        }
+        if !descriptor.is_public && owner != &self.current_module_path {
+            return self.scoped_archive_function_visible(descriptor, requested);
+        }
+        self.check_namespace_visibility(owner, &self.module_registry.read(), Span::dummy()).is_ok()
+    }
+
     /// Resolve public metadata values with their declaration identity. Constants
     /// carry their value type; functions carry their quantified callable scheme.
     ///
@@ -7289,7 +7345,7 @@ impl TypeChecker {
         };
 
         let fd = direct_fd.or(reexport_fd).or(onehop_fd)?;
-        if !fd.is_public {
+        if !fd.is_public && (direct_fd.is_none() || !self.scoped_archive_function_visible(fd, &direct_key)) {
             return None;
         }
         if fd.source_signature.is_some() {
@@ -7297,7 +7353,11 @@ impl TypeChecker {
             let metadata = metadata.clone();
             let scheme = self.scheme_from_function_descriptor(&fd, &metadata)?;
             self.register_required_params_from_descriptor(item_name, &fd);
-            let key = verum_common::qualified_name::qualify_module_name(&fd.module_path, &fd.name);
+            let key = if fd.is_public {
+                verum_common::qualified_name::qualify_module_name(&fd.module_path, &fd.name)
+            } else {
+                Text::from(direct_key)
+            };
             return Some((scheme, key));
         }
         if let Ok(want) = std::env::var("VERUM_TRACE_FNSCHEME")
@@ -23936,6 +23996,20 @@ impl TypeChecker {
         } else if self.inline_namespace_prefix(&path).is_some() {
             let scheme = self.resolve_inline_module_scheme(&path, span)?;
             self.ctx.env.insert(qualified, scheme);
+        } else if let Some(metadata) = self.core_metadata.clone()
+            && let Some(descriptor) = metadata.get_function(qualified.as_str())
+            && descriptor.parent_type.is_none() && !descriptor.is_const
+        {
+            // A free function needs no same-named carrier type. Keep live
+            // modules authoritative above and never bind the bare leaf.
+            if !self.archived_free_call_visible(descriptor, &qualified) {
+                return Err(TypeError::UnboundVariable { name: written_path, span });
+            }
+            let Some(scheme) = self.scheme_from_function_descriptor(descriptor, &metadata) else {
+                return Err(TypeError::UnboundVariable { name: written_path, span });
+            };
+            self.register_required_params_from_descriptor(qualified.as_str(), descriptor);
+            self.ctx.env.insert_root(qualified, scheme);
         } else {
             let _ = self.lookup_static_or_load_from_metadata(qualified.as_str());
         }
@@ -24583,7 +24657,9 @@ impl TypeChecker {
                 }
                 first
             };
-            if !descriptor.is_public && owner != self.current_module_path.as_str() {
+            if !descriptor.is_public && owner != self.current_module_path.as_str()
+                && !self.scoped_archive_function_visible(descriptor, &qualified)
+            {
                 return Err(invalid("unavailable indexed module function"));
             }
             let Some(source) = &descriptor.source_signature else {
@@ -24680,7 +24756,11 @@ impl TypeChecker {
                 if candidates.next().is_some() { return None; }
                 first
             };
-            if !descriptor.is_public && owner != self.current_module_path.as_str() { return None; }
+            if !descriptor.is_public && owner != self.current_module_path.as_str()
+                && !self.scoped_archive_function_visible(descriptor, &qualified)
+            {
+                return None;
+            }
             let scheme = self.scheme_from_function_descriptor(descriptor, &metadata)?;
             self.register_required_params_from_descriptor(qualified.as_str(), descriptor);
             return Some((scheme, qualified));
@@ -24798,6 +24878,16 @@ impl TypeChecker {
         };
 
         for cand in &candidates {
+            // Check a restricted member before any cache hit. A guessed
+            // prefix or suffix cannot grant access to a private declaration.
+            if source_scheme.is_none()
+                && let Some(metadata) = self.core_metadata.as_ref()
+                && let Some(descriptor) = metadata.get_function(cand.as_str())
+                && descriptor.parent_type.is_none() && !descriptor.is_public
+                && !self.archived_free_call_visible(descriptor, cand.as_str())
+            {
+                return Err(TypeError::UnboundVariable { name: self.path_to_string(&path), span });
+            }
             let scheme = source_scheme.clone().unwrap_or_else(|| self
                 .ctx
                 .env
@@ -24855,6 +24945,7 @@ impl TypeChecker {
                         eprintln!("[qualpath]   reexport {} -> {}", cand, key);
                     }
                     meta.get_function(key.as_str())
+                        .filter(|fd| fd.is_public)
                         .and_then(|fd| self.scheme_from_function_descriptor(fd, &meta))
                 }));
             if crate::env_flag_set!("VERUM_TRACE_QUALPATH") {

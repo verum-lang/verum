@@ -600,7 +600,8 @@ impl TypeChecker {
                     .filter(|module| !module.is_empty()).unwrap_or(&fd.module_path);
                 let declared = verum_common::qualified_name::qualify_module_name(module, &fd.name);
                 if declared.as_str() != qualified_name
-                    || (module != &self.current_module_path && !fd.is_public)
+                    || (module != &self.current_module_path && !fd.is_public
+                        && !self.scoped_archive_function_visible(fd, qualified_name))
                 {
                     return None;
                 }

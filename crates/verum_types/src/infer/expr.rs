@@ -8861,7 +8861,11 @@ impl TypeChecker {
             && let Some(descriptor) = metadata.get_function(qualified.as_str())
             && descriptor.parent_type.is_none()
         {
-            if !descriptor.is_public && descriptor.module_path != self.current_module_path {
+            let owner = descriptor.origin_module_path.as_ref()
+                .filter(|path| !path.is_empty()).unwrap_or(&descriptor.module_path);
+            if !descriptor.is_public && owner != &self.current_module_path
+                && !self.scoped_archive_function_visible(descriptor, &qualified)
+            {
                 return Err(TypeError::OtherWithCodeSpanned {
                     code: "E405".into(), msg: format!("value `{qualified}` is private").into(), span,
                 });

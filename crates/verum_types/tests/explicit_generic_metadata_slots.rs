@@ -58,6 +58,16 @@ fn errors_with_source(
     eager: bool,
     provider: Option<(&str, &str)>,
 ) -> List<Text> {
+    errors_in("consumer", metadata, source, eager, provider)
+}
+
+fn errors_in(
+    consumer: &str,
+    metadata: CoreMetadata,
+    source: &str,
+    eager: bool,
+    provider: Option<(&str, &str)>,
+) -> List<Text> {
     let metadata: CoreMetadata =
         serde_json::from_slice(&serde_json::to_vec(&metadata).unwrap()).unwrap();
     // Archive imports supply module identities independently of source ASTs.
@@ -93,13 +103,22 @@ fn errors_with_source(
         info.exports = exports;
         registry.register(info);
     }
-    let mut checker = if eager {
+    let checker = if eager {
         TypeChecker::new_with_core_eager(Arc::new(metadata))
     } else {
         TypeChecker::new_with_core(Arc::new(metadata))
     };
+    errors_with_registry(checker, registry, consumer, source)
+}
+
+fn errors_with_registry(
+    mut checker: TypeChecker,
+    registry: verum_modules::ModuleRegistry,
+    consumer: &str,
+    source: &str,
+) -> List<Text> {
     checker.register_primitives();
-    checker.set_current_module_path("consumer");
+    checker.set_current_module_path(consumer);
     checker.set_module_registry_direct(registry);
     let ast = Parser::new(source).parse_module().expect("source grammar");
     checker.register_stdlib_types_for_module(&ast);
@@ -355,4 +374,105 @@ fn declared_value_array_slot_checks_its_carrier_and_extent() {
             );
         }
     }
+}
+
+// A lazy archive registers the root before the individual source files.
+// Registering every origin unconditionally would mask the namespace-call path.
+fn errors_with_root_only(
+    index: &Arc<verum_types::CoreMetadataIndex>,
+    caller: &str,
+    source: &str,
+) -> List<Text> {
+    let mut registry = verum_modules::ModuleRegistry::new();
+    registry.register(verum_modules::ModuleInfo::new(
+        verum_modules::ModuleId::new(0),
+        verum_modules::ModulePath::from_str("core"),
+        Parser::new("").parse_module().unwrap(),
+        verum_ast::FileId::new(0),
+        "".into(),
+    ));
+    errors_with_registry(TypeChecker::new_with_core_index(index.clone()), registry, caller, source)
+}
+
+#[test]
+fn scoped_free_function_uses_the_declaring_file_not_the_archive_directory() {
+    let declaration = Parser::new("public(in core.alpha) fn choose<T>(value: T) -> T { value }")
+        .parse_module().unwrap();
+    let verum_ast::ItemKind::Function(function) = &declaration.items[0].kind else {
+        panic!("function declaration")
+    };
+    let mut descriptor = descriptor("core", 7, Some(List::from_iter([Some(7)])));
+    descriptor.is_public = false;
+    descriptor.origin_module_path = Some("core.alpha.ops".into());
+    descriptor.source_signature =
+        Some(verum_ast::source_signature::capture_source_signature(function, false).unwrap());
+    let mut metadata = CoreMetadata::default();
+    metadata.functions.insert("core.alpha.ops.choose".into(), descriptor.clone());
+    metadata.functions.insert("core.choose".into(), descriptor);
+    let index = Arc::new(verum_types::CoreMetadataIndex::from_metadata(Arc::new(metadata.clone())));
+    for path in ["core.alpha.ops.choose", "alpha.ops.choose"] {
+        let source = format!("fn probe()->Bool {{ {path}(true) }}");
+        let ok = errors_with_root_only(&index, "core.alpha.sibling", &source);
+        assert!(ok.is_empty(), "{source}: {ok:?}");
+        for caller in ["core.alphabet", "other.alpha"] {
+            let bad = errors_with_root_only(&index, caller, &source);
+            assert!(bad.iter().any(|e| e.contains("UnboundVariable")), "{caller}: {source}: {bad:?}");
+        }
+    }
+    for source in [
+        "fn probe()->Bool { core.alpha.ops.choose<Bool>(37) }",
+        "fn probe()->Bool { core.choose(true) }",
+    ] {
+        let bad = errors_with_root_only(&index, "core.alpha.sibling", source);
+        assert!(!bad.is_empty(), "{source}");
+    }
+    let calls = [
+        "mount core.alpha.ops.choose; fn probe()->Bool {choose(true)}",
+        "mount core.alpha.ops.{choose as pick}; fn probe()->Bool {pick(true)}",
+        "fn probe()->Bool {core.alpha.ops.choose<Bool>(true)}",
+        "fn probe()->Bool {let pick = core.alpha.ops.choose; pick(true)}",
+    ];
+    for eager in [false, true] {
+        for source in calls {
+            let ok = errors_in("core.alpha.sibling", metadata.clone(), source, eager, None);
+            assert!(ok.is_empty(), "{source}: {ok:?}");
+            for caller in ["core.alphabet", "other.alpha", "core"] {
+                let denied = errors_in(caller, metadata.clone(), source, eager, None);
+                assert!(!denied.is_empty(), "{caller}: {source}");
+            }
+        }
+        for denied in ["mount core.choose;", "mount core.alpha.ops.{choose as pick};"] {
+            let provider = (denied.contains("pick")).then_some((
+                "core.alpha.ops", "fn choose<T>(value: T) -> T { value }",
+            ));
+            let bad = errors_in("core.alpha.sibling", metadata.clone(), denied, eager, provider);
+            assert!(!bad.is_empty(), "{denied}");
+        }
+    }
+}
+
+#[test]
+fn published_free_calls_with_only_the_archive_root_registered() {
+    let Some(path) = std::env::var_os("VERUM_TEST_LIBRARY_METADATA") else {
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let index = Arc::new(verum_types::CoreMetadataIndex::open_owned(Arc::from(bytes.into_boxed_slice())).unwrap());
+    for caller in ["core.math.audit", "core.mathematics.audit", "other.audit"] {
+        let public = "fn probe() -> Bool { core.math.ieee754.is_zero(0.0) }";
+        let ok = errors_with_root_only(&index, caller, public);
+        assert!(ok.is_empty(), "{caller}: {public}: {ok:?}");
+        for owner in ["core.math.tensor", "math.tensor"] {
+            let source = format!("fn probe() -> USize {{ {owner}.normalize_axis(-1,3) }}");
+            let errors = errors_with_root_only(&index, caller, &source);
+            if caller == "core.math.audit" {
+                assert!(errors.is_empty(), "{caller}: {source}: {errors:?}");
+            } else {
+                assert!(errors.iter().any(|e| e.contains("UnboundVariable")), "{caller}: {source}: {errors:?}");
+            }
+        }
+    }
+    let wrong = "fn probe() -> USize { core.math.tensor.normalize_axis(true,3) }";
+    let errors = errors_with_root_only(&index, "core.math.audit", wrong);
+    assert!(!errors.is_empty() && !errors.iter().any(|e| e.contains("UnboundVariable")), "{errors:?}");
 }
