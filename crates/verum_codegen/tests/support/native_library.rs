@@ -20,7 +20,16 @@ pub fn with_library(
         LoweringConfig::debug("native_source_library").with_debug_info(false),
     );
     lowering.lower_module(module).expect("lower source and runtime");
-    let native = lowering.module();
+    with_lowered_library(&context, lowering.module(), exports, check);
+}
+
+/// Execute the same complete module whose specialized IR the test inspected.
+pub fn with_lowered_library<'ctx>(
+    context: &'ctx Context,
+    native: &verum_llvm::module::Module<'ctx>,
+    exports: &[(&str, &str)],
+    check: impl FnOnce(&libloading::Library),
+) {
     for &(source, exported) in exports {
         let selected = native.get_function(source).expect("exact generated entry");
         let entry = native.add_function(exported, selected.get_type(), None);

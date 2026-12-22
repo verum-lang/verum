@@ -180,6 +180,10 @@ pub(crate) enum ReferenceSiteKind {
     },
     /// The native tuple word selected the field sidecar when present.
     PackedFieldCell { tuple: u16, source: u16, index: u8 },
+    /// The selected aggregate copy only copies identity payload words.
+    FlatAggregateCopy { source: u16, register: u16, owner: verum_vbc::TypeId },
+    /// The emitted object/slot discriminator passes this exact header through.
+    CheckedObjectDeref { source: u16, register: u16, owner: verum_vbc::TypeId },
     /// Structural sum cleanup has no user code and releases at most its tuple.
     TupleSumDrop { source: u16, owner: verum_vbc::TypeId },
     PayloadOutput {

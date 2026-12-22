@@ -2191,3 +2191,48 @@ fn shared_ref_passthrough_attenuates_writable_slots_to_read_only() {
         assert!(!facts.result.permits_object_view());
     }
 }
+
+#[test]
+fn a_flat_copy_needs_both_exact_receipts_and_never_forwards_the_container_address() {
+    let ast = verum_fast_parser::Parser::new(
+        "type Packet is Empty | Present(&Int); fn inspect(p: &Packet) -> Packet { *p }",
+    ).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("inspect").unwrap();
+    let owner = module.types.iter().find(|ty| module.get_type_name(ty.id).as_deref() == Some("Packet")).unwrap().id;
+    let calls = Map::from_iter([(id.0, List::new())]);
+    let f = module.get_function_mut(id).unwrap();
+    f.register_count = 3;
+    f.instructions = Some(vec![
+        I::Deref { dst: Reg(1), ref_reg: Reg(0) },
+        I::CloneTyped { dst: Reg(2), src: Reg(1), type_ref: TypeRef::Concrete(owner) },
+        I::Ret { value: Reg(2) },
+    ]);
+    let packet = R::Sum(owner, List::from_iter([(1, List::from_iter([R::ObjectFieldSlot]))]));
+    for (deref, source, register, copy_owner, valid) in [
+        (owner, 1, 2, owner, true),
+        (TypeId::I64, 1, 2, owner, false),
+        (owner, 0, 2, owner, false),
+        (owner, 1, 0, owner, false),
+        (owner, 1, 2, TypeId::I64, false),
+    ] {
+        let sites = Map::from_iter([(id.0, List::from_iter([
+            ReferenceSite {
+                instruction: 0, anchor: None,
+                kind: ReferenceSiteKind::CheckedObjectDeref { source: 0, register: 1, owner: deref },
+            },
+            ReferenceSite {
+                instruction: 1, anchor: None,
+                kind: ReferenceSiteKind::FlatAggregateCopy { source, register, owner: copy_owner },
+            },
+        ]))]);
+        let facts = Analysis::new(&module, &calls, &sites).body(id);
+        let result = facts.result.substitute(std::slice::from_ref(&packet), 0);
+        assert_eq!(result.project(owner, 1, 0), if valid { R::ObjectFieldSlot } else { R::Unknown });
+        assert!(!facts.result.substitute(&[R::Slot], 0).permits_object_view());
+        assert_eq!(facts.may_write, source != 1 || register != 2 || copy_owner != owner);
+    }
+    let unknown = Analysis::new(&module, &calls, &Map::new()).body(id);
+    assert_eq!(unknown.result, R::Unknown);
+    assert!(unknown.may_write);
+}

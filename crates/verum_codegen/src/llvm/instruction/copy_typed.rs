@@ -2114,6 +2114,22 @@ pub(super) fn lower<'ctx>(
     let value = ctx.builder().build_int_to_ptr(values[0], ctx.types().ptr_type(),
         "typed_copy_result").or_llvm_err()?;
     ctx.set_register(dst.0, value.into());
+    // The fresh header is not an alias of the input. Only certify its
+    // payload when every possible branch copies raw words, with no child
+    // allocation, retain operation or call to user code.
+    let identity = |fields: &[NodeId]| fields.iter().all(|field| {
+        matches!(plan.nodes.get(field.0), Some(CopyNode::Identity))
+    });
+    let owner = match &plan.nodes[root.0] {
+        CopyNode::Record { owner, fields } if identity(fields) => Some(*owner),
+        CopyNode::Sum { owner, variants } if variants.iter().all(|(_, fields)| identity(fields)) => Some(*owner),
+        _ => None,
+    };
+    if let Some(owner) = owner {
+        ctx.record_reference_site(crate::llvm::native_call::ReferenceSiteKind::FlatAggregateCopy {
+            source: src.0, register: dst.0, owner,
+        });
+    }
     // A packed array returned above. The copy machine produced a List
     // here, even if the archive names the generic Array descriptor.
     // Publishing that descriptor as a record selects custom iterator

@@ -6471,6 +6471,11 @@ fn lower_instruction_impl<'ctx>(
                         .or_llvm_err()?;
                     phi.add_incoming(&[(&val64, cur_bb), (&probe_res, probe_end)]);
                     ctx.set_register(dst.0, phi.as_basic_value());
+                    if let Some(owner) = expected_tid {
+                        ctx.record_reference_site(crate::llvm::native_call::ReferenceSiteKind::CheckedObjectDeref {
+                            source: ref_reg.0, register: dst.0, owner: verum_vbc::TypeId(owner),
+                        });
+                    }
                 } else {
                     // A Text handle is a value, but a selected field accessor
                     // may hand back the address of its slot. Request the value

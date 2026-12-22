@@ -1,32 +1,21 @@
 //! T1573: native reference representation survives generic sum projections.
-use std::cell::RefCell;
 use verum_codegen::llvm::{LoweringConfig, RefTier, VbcToLlvmLowering};
-use verum_common::{Heap, List, Text};
+use verum_common::{List, Text};
 use verum_fast_parser::Parser;
 use verum_llvm::{
-    OptimizationLevel,
     context::Context,
-    memory_buffer::MemoryBuffer,
     targets::{InitializationConfig, Target},
     values::AnyValue,
 };
 use verum_vbc::codegen::VbcCodegen;
 
-thread_local! { static ALLOCATIONS: RefCell<List<Heap<[u64]>>> = RefCell::new(List::new()); }
-extern "C" fn allocate(size: u64) -> *mut u64 {
-    ALLOCATIONS.with(|allocations| {
-        let mut storage = List::from_elem(0_u64, size.div_ceil(8) as usize).into_boxed_slice();
-        let pointer = storage.as_mut_ptr();
-        allocations.borrow_mut().push(storage);
-        pointer
-    })
-}
-extern "C" fn unexpected_panic(_message: u64, _len: u64, _file: u64, _line: u32) {
-    std::process::abort();
-}
-extern "C" fn unexpected_exit(_code: u64) {
-    std::process::abort();
-}
+#[allow(dead_code)]
+#[path = "support/source_image.rs"]
+mod source_image;
+#[allow(dead_code)]
+#[path = "support/native_library.rs"]
+mod native_library;
+
 const SOURCE: &str = r#"
     type Parcel<T> is Absent | Present(T);
     type Cell is { padding: Int, value: Int };
@@ -110,6 +99,10 @@ fn with_ir(check: impl FnOnce(&Context, &str)) {
 fn with_source_ir(source: &str, check: impl FnOnce(&Context, &str)) {
     let ast = Parser::new(source).parse_module().expect("source parses");
     let vbc = VbcCodegen::new().compile_module(&ast).expect("source VBC");
+    with_vbc_ir(&vbc, check);
+}
+
+fn with_vbc_ir(vbc: &verum_vbc::VbcModule, check: impl FnOnce(&Context, &str)) {
     if std::env::var_os("VERUM_REFERENCE_TEST_TRACE").is_some() {
         for f in &vbc.functions {
             eprintln!(
@@ -127,35 +120,9 @@ fn with_source_ir(source: &str, check: impl FnOnce(&Context, &str)) {
             .with_default_tier(RefTier::Tier1)
             .with_debug_info(false),
     );
-    lower.lower_module(&vbc).expect("source LLVM");
-    let mut ir = Text::from(
-        "declare ptr @verum_checked_malloc(i64)\ndeclare void @verum_internal_exit_i64(i64)\ndeclare void @verum_panic(ptr, i64, ptr, i32)\n",
-    );
-    for function in lower.module().get_functions() {
-        if function.count_basic_blocks() == 0
-            && ![
-                b"verum_checked_malloc".as_slice(),
-                b"verum_internal_exit_i64".as_slice(),
-                b"verum_panic".as_slice(),
-            ]
-            .contains(&function.get_name().to_bytes())
-        {
-            ir.push_str(function.print_to_string().to_str().expect("declaration"));
-        }
-    }
-    ir.push_str(
-        lower
-            .module()
-            .get_function("verum_internal_memset")
-            .expect("memset")
-            .print_to_string()
-            .to_str()
-            .expect("memset IR"),
-    );
-    for global in lower.module().get_globals() {
-        ir.push_str(global.print_to_string().to_str().expect("global"));
-        ir.push('\n');
-    }
+    lower.lower_module(vbc).expect("source LLVM");
+    lower.module().verify().expect("complete source and runtime IR");
+    let mut ir = Text::new();
     for descriptor in &vbc.functions {
         let name = vbc.get_string(descriptor.name).expect("name");
         let function = lower.module().get_function(name).expect(name);
@@ -168,135 +135,163 @@ fn with_source_ir(source: &str, check: impl FnOnce(&Context, &str)) {
 #[test]
 fn source_projection_preserves_the_original_record_cell() {
     Target::initialize_native(&InitializationConfig::default()).expect("native target");
-    with_ir(|context, ir| {
-        // First verify the new normalization before calling the record consumer:
-        // an old emitter would read object fields relative to the payload cell.
-        let reader = ir
-            .split("@record_read(")
-            .nth(1)
-            .expect("reader")
-            .split("\n}")
-            .next()
-            .unwrap();
-        assert!(
-            reader.contains("reference_value_load"),
-            "missing value view for forwarded slot: {reader}"
+    // The typed copy and cleanup paths for project<T> need its concrete
+    // witnesses, as well as the runtime providers reachable from those paths.
+    let mut source = Text::from(SOURCE);
+    source.push_str(
+        r#"
+        fn scalar_packet(value: Int) -> Parcel<Int> { Parcel.Present(value) }
+        fn reference_packet(cell: &Cell) -> Parcel<&Cell> { Parcel.Present(cell) }
+        fn retire_packet(packet: Parcel<&Cell>) {}
+        "#,
+    );
+    let vbc = source_image::specialize(source_image::module(&source));
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("returned_refs")
+            .with_default_tier(RefTier::Tier1)
+            .with_debug_info(false),
+    );
+    lower.lower_module(&vbc).expect("specialized source LLVM");
+    let module = lower.into_module();
+    module.verify().expect("complete source and runtime IR");
+    // Check the actual code we are about to execute. A missing load would
+    // read object fields relative to the payload slot, outside its bounds.
+    for (name, expected) in [
+        ("record_read", true),
+        ("before_mutation_read", true),
+        ("after_mutation_read", false),
+    ] {
+        let body = module.get_function(name).expect(name).print_to_string();
+        assert_eq!(
+            body.to_str().unwrap().contains("reference_value_load"), expected,
+            "incorrect value view for {name}: {body}"
         );
-        let module = context
-            .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
-                ir.as_bytes(),
-                "source",
-            ))
-            .expect("IR parse");
-        module.verify().expect("valid IR");
-        let engine = module
-            .create_jit_execution_engine(OptimizationLevel::None)
-            .expect("JIT");
-        engine.add_global_mapping(
-            &module.get_function("verum_checked_malloc").unwrap(),
-            allocate as *const () as usize,
-        );
-        engine.add_global_mapping(
-            &module.get_function("verum_internal_exit_i64").unwrap(),
-            unexpected_exit as *const () as usize,
-        );
-        engine.add_global_mapping(
-            &module.get_function("verum_panic").unwrap(),
-            unexpected_panic as *const () as usize,
-        );
+    }
+    let exports = [
+        ("forward", "projection_forward"),
+        ("record_read", "projection_record_read"),
+        ("method_read", "projection_method_read"),
+        ("static_read", "projection_static_read"),
+        ("original_record_write", "projection_original_record_write"),
+        ("already_loaded", "projection_already_loaded"),
+        ("read_before_write", "projection_read_before_write"),
+        ("read_after_write", "projection_read_after_write"),
+        ("before_mutation_read", "projection_before_mutation_read"),
+        ("after_mutation_read", "projection_after_mutation_read"),
+        ("reference_packet", "projection_reference_packet"),
+        ("retire_packet", "projection_retire_packet"),
+        ("scalar_read", "projection_scalar_read"),
+        ("value_read", "projection_value_read"),
+        ("scalar_packet", "projection_scalar_packet"),
+        ("original_write", "projection_original_write"),
+        ("held_read", "projection_held_read"),
+    ];
+    native_library::with_lowered_library(&context, &module, &exports, |library| {
         let mut cell = [0_u64, 0, 0, 11, 73];
         let mut parcel = [0_u64; 8];
         parcel[3] = 1; // tag=Present, payload follows the variant data header.
         parcel[4] = cell.as_mut_ptr() as u64;
-        // SAFETY: source functions accept one native slot and return one slot;
-        // all record/variant fields and the original cell outlive every call.
+        // SAFETY: each entry below uses its source ABI of 64-bit words and
+        // either a word or unit result. The borrowed stack records and their
+        // payload slots outlive all calls. Consumed sums use native allocations.
         unsafe {
-            let forward = engine
-                .get_function::<unsafe extern "C" fn(u64) -> u64>("forward")
+            let forward = library
+                .get::<unsafe extern "C" fn(u64) -> u64>(b"projection_forward")
                 .unwrap();
             assert_eq!(
-                forward.call(parcel.as_mut_ptr() as u64),
+                forward(parcel.as_mut_ptr() as u64),
                 parcel.as_mut_ptr().add(4) as u64
             );
-            let read = engine
-                .get_function::<unsafe extern "C" fn(u64) -> u64>("record_read")
+            let read = library
+                .get::<unsafe extern "C" fn(u64) -> u64>(b"projection_record_read")
                 .unwrap();
-            assert_eq!(read.call(parcel.as_mut_ptr() as u64), 73);
-            let method = engine
-                .get_function::<unsafe extern "C" fn(u64) -> u64>("method_read")
+            assert_eq!(read(parcel.as_mut_ptr() as u64), 73);
+            let method = library
+                .get::<unsafe extern "C" fn(u64) -> u64>(b"projection_method_read")
                 .unwrap();
-            assert_eq!(method.call(parcel.as_mut_ptr() as u64), 73);
-            let static_read = engine
-                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("static_read")
+            assert_eq!(method(parcel.as_mut_ptr() as u64), 73);
+            let static_read = library
+                .get::<unsafe extern "C" fn(u64, u64) -> u64>(b"projection_static_read")
                 .unwrap();
-            assert_eq!(static_read.call(0, parcel.as_mut_ptr() as u64), 73);
-            let write_record = engine
-                .get_function::<unsafe extern "C" fn(u64, u64)>("original_record_write")
+            assert_eq!(static_read(0, parcel.as_mut_ptr() as u64), 73);
+            let write_record = library
+                .get::<unsafe extern "C" fn(u64, u64)>(b"projection_original_record_write")
                 .unwrap();
-            write_record.call(parcel.as_mut_ptr() as u64, 79);
+            write_record(parcel.as_mut_ptr() as u64, 79);
             assert_eq!(cell[4], 79);
             assert_eq!(parcel[4], cell.as_mut_ptr() as u64);
             std::ptr::write_volatile(cell.as_mut_ptr().add(4), 73);
             let mut holder = [0_u64, 0, 0, cell.as_mut_ptr() as u64];
-            let loaded = engine
-                .get_function::<unsafe extern "C" fn(u64) -> u64>("already_loaded")
+            let loaded = library
+                .get::<unsafe extern "C" fn(u64) -> u64>(b"projection_already_loaded")
                 .unwrap();
-            assert_eq!(loaded.call(holder.as_mut_ptr() as u64), 73);
+            assert_eq!(loaded(holder.as_mut_ptr() as u64), 73);
             let mut replacement = [0_u64, 0, 0, 17, 97];
-            let before = engine
-                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("read_before_write")
+            let before = library
+                .get::<unsafe extern "C" fn(u64, u64) -> u64>(b"projection_read_before_write")
                 .unwrap();
-            let after = engine
-                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("read_after_write")
+            let after = library
+                .get::<unsafe extern "C" fn(u64, u64) -> u64>(b"projection_read_after_write")
                 .unwrap();
-            let before_read = engine
-                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("before_mutation_read")
+            let before_read = library
+                .get::<unsafe extern "C" fn(u64, u64) -> u64>(b"projection_before_mutation_read")
                 .unwrap();
-            let after_read = engine
-                .get_function::<unsafe extern "C" fn(u64, u64) -> u64>("after_mutation_read")
+            let after_read = library
+                .get::<unsafe extern "C" fn(u64, u64) -> u64>(b"projection_after_mutation_read")
                 .unwrap();
             assert_eq!(
-                before_read.call(parcel.as_mut_ptr() as u64, replacement.as_mut_ptr() as u64),
+                before_read(parcel.as_mut_ptr() as u64, replacement.as_mut_ptr() as u64),
                 73
             );
             assert_eq!(
-                after_read.call(parcel.as_mut_ptr() as u64, replacement.as_mut_ptr() as u64),
+                after_read(parcel.as_mut_ptr() as u64, replacement.as_mut_ptr() as u64),
                 97
             );
             let original_cell = parcel.as_mut_ptr().add(4) as u64;
-            let mut packet = [0_u64; 8];
-            packet[3] = 1;
-            packet[4] = original_cell;
+            let make_packet = library
+                .get::<unsafe extern "C" fn(u64) -> u64>(b"projection_reference_packet")
+                .unwrap();
+            let retire = library
+                .get::<unsafe extern "C" fn(u64)>(b"projection_retire_packet")
+                .unwrap();
+            let packet = make_packet(original_cell);
+            let payload = (packet as *mut u64).add(4);
+            assert_eq!(payload.read(), original_cell);
+            assert_eq!(before(packet, replacement.as_mut_ptr() as u64), original_cell);
+            assert_eq!(payload.read(), replacement.as_mut_ptr() as u64);
+            payload.write(original_cell);
             assert_eq!(
-                before.call(packet.as_mut_ptr() as u64, replacement.as_mut_ptr() as u64),
-                original_cell
-            );
-            assert_eq!(packet[4], replacement.as_mut_ptr() as u64);
-            packet[4] = original_cell;
-            assert_eq!(
-                after.call(packet.as_mut_ptr() as u64, replacement.as_mut_ptr() as u64),
+                after(packet, replacement.as_mut_ptr() as u64),
                 replacement.as_mut_ptr() as u64
             );
+            retire(packet);
             parcel[4] = 73;
-            let scalar = engine
-                .get_function::<unsafe extern "C" fn(u64) -> u64>("scalar_read")
+            let scalar = library
+                .get::<unsafe extern "C" fn(u64) -> u64>(b"projection_scalar_read")
                 .unwrap();
-            assert_eq!(scalar.call(parcel.as_mut_ptr() as u64), 73);
-            let value = engine
-                .get_function::<unsafe extern "C" fn(u64) -> u64>("value_read")
+            assert_eq!(scalar(parcel.as_mut_ptr() as u64), 73);
+            let value = library
+                .get::<unsafe extern "C" fn(u64) -> u64>(b"projection_value_read")
                 .unwrap();
-            assert_eq!(value.call(parcel.as_mut_ptr() as u64), 73);
-            let write = engine
-                .get_function::<unsafe extern "C" fn(u64, u64)>("original_write")
+            // value_read owns its parameter and runs typed cleanup. Never
+            // let it retire the borrowed stack fixture used by original_write.
+            let make_scalar = library
+                .get::<unsafe extern "C" fn(u64) -> u64>(b"projection_scalar_packet")
                 .unwrap();
-            write.call(parcel.as_mut_ptr() as u64, 91);
+            assert_eq!(value(make_scalar(73)), 73);
+            let write = library
+                .get::<unsafe extern "C" fn(u64, u64)>(b"projection_original_write")
+                .unwrap();
+            write(parcel.as_mut_ptr() as u64, 91);
             assert_eq!(parcel[4], 91);
             let mut original = 37_u64;
             let mut holder = [0_u64, 0, 0, (&mut original as *mut u64) as u64];
-            let held = engine
-                .get_function::<unsafe extern "C" fn(u64) -> u64>("held_read")
+            let held = library
+                .get::<unsafe extern "C" fn(u64) -> u64>(b"projection_held_read")
                 .unwrap();
-            assert_eq!(held.call(holder.as_mut_ptr() as u64), 37);
+            assert_eq!(held(holder.as_mut_ptr() as u64), 37);
         }
     });
 }
@@ -338,18 +333,61 @@ fn actual_native_replacement_is_opaque_even_with_a_readable_reference_body() {
     fn intercepted_read(trap: &Trap) -> Int { trap.hash_value().value }
 "#,
     );
-    with_source_ir(&source, |_, ir| {
-        let caller = ir
-            .split("@intercepted_read(")
-            .nth(1)
-            .expect("caller")
-            .split("\n}")
-            .next()
-            .unwrap();
-        assert!(
-            caller.contains("verum_generic_hash"),
-            "negative must exercise the actual existing replacement: {caller}"
-        );
+    use verum_vbc::instruction::{Instruction, RegRange};
+    fn body<'a>(ir: &'a str, name: &str) -> &'a str {
+        let marker = format!("@{name}(");
+        let header = ir.lines()
+            .find(|line| line.starts_with("define ") && line.contains(marker.as_str()))
+            .expect(name);
+        ir.split_once(header).unwrap().1.split_once("\n}").unwrap().0
+    }
+    let ast = Parser::new(&source).parse_module().expect("source parses");
+    let mut vbc = VbcCodegen::new().compile_module(&ast).expect("source VBC");
+    let method = vbc.find_function_by_name("Trap.hash_value").unwrap();
+    let reader = vbc.find_function_by_name("intercepted_read").unwrap();
+    assert_eq!(vbc.source_instance_method("Trap.hash_value", 0), Some(method));
+    with_vbc_ir(&vbc, |_, ir| {
+        let caller = body(ir, "intercepted_read");
+        assert!(caller.contains("@Trap.hash_value("), "{caller}");
+        assert!(caller.contains("reference_value_load"), "{caller}");
+        assert!(!caller.contains("verum_generic_hash"), "{caller}");
+    });
+
+    // Model the erased CallM form. Only the invocation loses its exact
+    // declaration. Keep the target's source header, instructions, receiver,
+    // destination and following field projection intact. Inspect IR only.
+    let selector = vbc.strings.intern("hash_value");
+    assert!(vbc.source_instance_method("hash_value", 0).is_none());
+    let mut ops = vbc.get_function(reader).unwrap().instructions.clone().unwrap();
+    let mut changed = 0;
+    for op in &mut ops {
+        if let Instruction::Call { dst, func_id, args } = op
+            && *func_id == method.0
+        {
+            assert_eq!(args.count, 1);
+            *op = Instruction::CallM {
+                dst: *dst,
+                receiver: args.start,
+                method_id: selector.0,
+                args: RegRange { start: args.start, count: 0 },
+            };
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 1);
+    let offset = vbc.bytecode.len() as u32;
+    let length = verum_vbc::bytecode::encode_instructions_with_fixup(&ops, &mut vbc.bytecode);
+    let caller = vbc.get_function_mut(reader).unwrap();
+    caller.bytecode_offset = offset;
+    caller.bytecode_length = length as u32;
+    caller.instructions = Some(ops);
+    verum_vbc::validate::validate_module(&vbc).expect("valid erased call");
+    with_vbc_ir(&vbc, |_, ir| {
+        let readable = body(ir, "Trap.hash_value");
+        assert!(readable.contains("@forward("), "{readable}");
+        let caller = body(ir, "intercepted_read");
+        assert!(caller.contains("@verum_generic_hash("), "{caller}");
+        assert!(!caller.contains("@Trap.hash_value("), "{caller}");
         assert!(
             !caller.contains("reference_value_load"),
             "runtime replacement cannot inherit the source reference summary: {caller}"

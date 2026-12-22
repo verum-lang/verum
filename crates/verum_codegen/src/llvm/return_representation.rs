@@ -155,6 +155,32 @@ impl R {
             _ => None,
         }
     }
+    /// Describe the payload words, never the identity or address of their
+    /// container. Parameter projections remain symbolic until the caller
+    /// supplies a matching sum. An arbitrary input slot proves no payload.
+    fn sum_words(self, module: &VbcModule, owner: TypeId) -> Self {
+        let Some(decl) = module.get_type(owner) else { return Self::Unknown; };
+        if self.owner() != Some(owner) || decl.kind != verum_vbc::types::TypeKind::Sum {
+            return Self::Unknown;
+        }
+        if matches!(self, Self::Sum(..)) { return self; }
+        if !matches!(self, Self::Parameter(..)) || decl.variants.len() > 64 {
+            return Self::Unknown;
+        }
+        let mut variants = List::new();
+        let mut remaining = MAX_FACT_NODES - 1;
+        for variant in &decl.variants {
+            let count = variant.fields.len();
+            if count > 64 || count > remaining / 2 { return Self::Unknown; }
+            remaining -= 2 * count; // Projection plus its parameter leaf.
+            let fields = (0..count).map(|field| {
+                self.project(owner, variant.tag, field as u32)
+            }).collect();
+            variants.push((variant.tag, fields));
+        }
+        Self::Sum(owner, variants)
+    }
+
     fn project(&self, owner: TypeId, tag: u32, field: u32) -> Self {
         self.project_with_budget(owner, tag, field, &mut Nodes(MAX_FACT_NODES), 0)
             .unwrap_or(Self::Unknown)
@@ -1646,6 +1672,14 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     if verum_vbc::drop_plan::has_trivial_cleanup(type_ref) {
                         write = Some((*dst, state.raw(*src)));
                         written_origin = state.parameter_origins.get(&src.0).cloned();
+                    } else if let Some(owner) = nominal(type_ref)
+                        && sites.get(&pc).is_some_and(|markers| markers.contains(
+                            &ReferenceSiteKind::FlatAggregateCopy { source: src.0, register: dst.0, owner }
+                        ))
+                    {
+                        // A fresh flat record has no known sum payload, but
+                        // its copy cannot invalidate an unrelated projection.
+                        write = Some((*dst, state.value(*src).sum_words(self.module, owner)));
                     } else {
                         may_write = true;
                         state.invalidate_storage();
@@ -2124,7 +2158,16 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         sites.contains(&ReferenceSiteKind::ValueInput(ref_reg.0))
                     });
                     use_input(*ref_reg, if identity { 1 } else { 2 }, &state);
-                    write = Some((*dst, R::Unknown));
+                    let value = state.value(*ref_reg);
+                    let words = match value.owner() {
+                        Some(owner) if identity || sites.get(&pc).is_some_and(|markers| markers.contains(
+                            &ReferenceSiteKind::CheckedObjectDeref {
+                                source: ref_reg.0, register: dst.0, owner,
+                            }
+                        )) => value.sum_words(self.module, owner),
+                        _ => R::Unknown,
+                    };
+                    write = Some((*dst, words));
                 }
                 // A mutable reborrow can pass through an existing place. Follow
                 // only the exact emitted input/output pair: a spill or a fresh
