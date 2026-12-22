@@ -408,6 +408,7 @@ impl TypeId {
 
     /// Preserve a pointer-sized integer's declared numeric identity when the
     /// source spelling accompanies its shared pointer-width ABI carrier.
+    #[cfg(feature = "codegen")]
     pub(crate) fn declared_scalar_identity(self, source_name: &str) -> Self {
         if self == Self::PTR
             && let Some(identity) = Self::from_well_known_scalar_name(
@@ -1749,6 +1750,7 @@ impl TypeDescriptor {
 
     /// Whether a scalar descriptor contributes only implementations, without
     /// claiming independent shape, lifecycle glue or declaration policy.
+    #[cfg(feature = "codegen")]
     pub(crate) fn is_impl_only_scalar_carrier(&self, declared_name: &str) -> bool {
         if self.canonical_scalar_type_id(declared_name).is_none() {
             return false;
@@ -1763,6 +1765,7 @@ impl TypeDescriptor {
     /// Flat collection storage has its own runtime operations. A source
     /// record carrying a module-local ID keeps its source allocation and
     /// cleanup, even when its declaration provides the standard collection.
+    #[cfg(feature = "codegen")]
     pub(crate) fn permits_reserved_collection_id(
         &self,
         id: TypeId,

@@ -1639,7 +1639,11 @@ pub enum OpcodeType {
 
 pub(crate) enum SignaturePart {
     Arity,
+    // Only source diagnostics need an argument position to select a span.
+    #[cfg(feature = "codegen")]
     Parameter(usize),
+    #[cfg(not(feature = "codegen"))]
+    Parameter,
     Result,
 }
 
@@ -1773,11 +1777,15 @@ impl Intrinsic {
         carrier: impl Fn(crate::types::TypeId) -> Option<verum_common::well_known_types::WellKnownType>,
     ) -> Option<(SignaturePart, verum_common::Text)> {
         let (arguments, ret) = self.opcode_signature()?;
+        #[cfg(feature = "codegen")]
+        let parameter = SignaturePart::Parameter;
+        #[cfg(not(feature = "codegen"))]
+        let parameter = |_| SignaturePart::Parameter;
         let mut mismatch = None;
         for (index, expected) in arguments.iter().enumerate() {
             match parameters.next() {
                 Some(actual) if expected.accepts(actual, &carrier) => {}
-                Some(_) => { mismatch = Some(SignaturePart::Parameter(index)); break; }
+                Some(_) => { mismatch = Some(parameter(index)); break; }
                 None => { mismatch = Some(SignaturePart::Arity); break; }
             }
         }
@@ -1838,6 +1846,7 @@ impl Intrinsic {
     }
 
     /// The kernel consumes this source sum's discriminant or a numeric ABI code.
+    #[cfg(feature = "codegen")]
     pub(crate) fn enum_code_operand(&self, index: usize) -> Option<&'static str> {
         match (&self.strategy, index) {
             (CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::BinopFromArgs), 2) => Some("core.math.tensor.BinaryOp"),
@@ -1852,6 +1861,7 @@ impl Intrinsic {
 
     /// Source operand installed as a complete owned value by a memory operation.
     /// A raw store or exchange takes the destination followed by its new value.
+    #[cfg(feature = "codegen")]
     pub(crate) fn stored_value_operand(&self) -> Option<usize> {
         match self.strategy {
             CodegenStrategy::InlineSequence(InlineSequenceId::Forget) => Some(0),

@@ -32,6 +32,7 @@ struct MatchBindings<'a> {
 /// Equality of two associated members cannot identify their receivers.
 /// Gather evidence from independent positions in either order, then commit
 /// only after the caller has checked the complete substituted declaration.
+#[cfg(feature = "codegen")]
 pub(crate) fn infer_operand_bindings(
     pattern: &TypeRef,
     actual: &TypeRef,

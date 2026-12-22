@@ -215,6 +215,7 @@ impl VbcModule {
 }
 
 /// The same bounded query used by a complete module and by source production.
+#[cfg(feature = "codegen")]
 pub(crate) fn resource_discipline_with(
     declarations: &impl DeclarationLookup,
     ty: &TypeRef,
@@ -226,6 +227,7 @@ pub(crate) fn resource_discipline_with(
 /// Bounded resource-discipline query that additionally treats caller-proven
 /// `core.base.protocols.Copy` type parameters as unrestricted while leaving
 /// module-level queries and wire-validated receipts unchanged.
+#[cfg(feature = "codegen")]
 pub(crate) fn resource_discipline_with_unrestricted_params(
     declarations: &impl DeclarationLookup,
     ty: &TypeRef,

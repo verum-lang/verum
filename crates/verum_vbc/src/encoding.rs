@@ -529,6 +529,7 @@ pub struct ForeignScalarField {
 }
 
 impl ForeignScalarField {
+    #[cfg(feature = "codegen")]
     pub(crate) fn load(self, dst: Reg, receiver: Reg) -> crate::instruction::Instruction {
         crate::instruction::Instruction::FfiExtended {
             sub_op: crate::instruction::SystemSubOpcode::StructFieldLoad.to_byte(),
@@ -536,6 +537,7 @@ impl ForeignScalarField {
         }
     }
 
+    #[cfg(feature = "codegen")]
     pub(crate) fn store(self, value: Reg, receiver: Reg) -> crate::instruction::Instruction {
         crate::instruction::Instruction::FfiExtended {
             sub_op: crate::instruction::SystemSubOpcode::StructFieldStore.to_byte(),

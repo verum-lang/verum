@@ -3,6 +3,7 @@
 //! or caller slots occur inside a closed value.
 use crate::encoding::{decode_u8, decode_varint, encode_varint};
 use crate::error::{VbcError, VbcResult};
+#[cfg(feature = "codegen")]
 use crate::types::{TypeId, TypeRef};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
@@ -18,6 +19,7 @@ pub enum ConstSequence {
 
 use verum_common::const_value::{MAX_SEQUENCE_DEPTH, MAX_SEQUENCE_ELEMENTS};
 
+#[cfg(feature = "codegen")]
 pub(crate) fn sequence_domain(domain: &TypeRef) -> Option<(&TypeRef, Option<u64>)> {
     match domain {
         TypeRef::Slice(element) => Some((element, None)),
@@ -61,6 +63,7 @@ impl ConstSequence {
         visit(self, &mut remaining, 0)
     }
 
+    #[cfg(feature = "codegen")]
     pub(crate) fn supported_domain(mut domain: &TypeRef) -> bool {
         for _ in 0..MAX_SEQUENCE_DEPTH {
             let element = match domain {
@@ -78,6 +81,7 @@ impl ConstSequence {
         false
     }
 
+    #[cfg(feature = "codegen")]
     pub(crate) fn matches_domain(&self, domain: &TypeRef) -> bool {
         let Some((element, length)) = sequence_domain(domain) else {
             return false;
