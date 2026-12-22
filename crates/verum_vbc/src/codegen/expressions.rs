@@ -42300,13 +42300,6 @@ impl VbcCodegen {
                     dest,
                 );
             }
-            InlineSequenceId::TensorSum => {
-                self.emit_intrinsic_tensor_extended(
-                    crate::instruction::TensorSubOpcode::SumAll,
-                    args,
-                    dest,
-                );
-            }
             InlineSequenceId::TensorFromArray => {
                 self.emit_intrinsic_tensor_extended(
                     crate::instruction::TensorSubOpcode::FromArray,

@@ -287,6 +287,79 @@ pub fn decode_reg(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
     }
 }
 
+/// Both the archive decoder and the interpreter pass the exact end of the
+/// enclosing tensor operation. A register can occupy one or two bytes.
+fn decode_tensor_register(bytes: &[u8], cursor: &mut usize, operation: &str) -> VbcResult<Reg> {
+    let start = *cursor;
+    let reg = decode_reg(bytes, cursor).map_err(|_| VbcError::InvalidInstructionEncoding {
+        offset: start,
+        reason: format!("missing tensor {operation} register"),
+    })?;
+    if reg.0 > Reg::MAX || *cursor - start != reg_size(reg) {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: start,
+            reason: format!("invalid tensor {operation} register"),
+        });
+    }
+    Ok(reg)
+}
+
+/// Read exactly the destination, tensor storage and flat index of TENSOR_GET_SCALAR.
+pub fn decode_tensor_scalar_operands(bytes: &[u8], cursor: &mut usize) -> VbcResult<[Reg; 3]> {
+    let mut registers = [Reg(0); 3];
+    for reg in &mut registers {
+        *reg = decode_tensor_register(bytes, cursor, "scalar")?;
+    }
+    if *cursor != bytes.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: *cursor,
+            reason: "unexpected trailing tensor scalar operands".into(),
+        });
+    }
+    Ok(registers)
+}
+
+/// All three modes produce a storage handle. Whole reduction has no axis register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TensorReductionOperands {
+    /// Register receiving rank-preserving or reduced tensor storage.
+    pub dst: Reg,
+    /// Input storage handle.
+    pub storage: Reg,
+    /// Register containing the reduction operation code.
+    pub operation: Reg,
+    /// Axis register, absent for all-elements reduction.
+    pub axis: Option<Reg>,
+    /// Retain a reduced axis with extent one.
+    pub keep: bool,
+}
+
+/// Decode the mode byte after the full variable-width destination.
+pub fn decode_tensor_reduction_operands(bytes: &[u8], cursor: &mut usize) -> VbcResult<TensorReductionOperands> {
+    let register = |cursor: &mut usize| decode_tensor_register(bytes, cursor, "reduction");
+    let dst = register(cursor)?;
+    let mode = decode_u8(bytes, cursor).map_err(|_| VbcError::InvalidInstructionEncoding {
+        offset: *cursor,
+        reason: "missing tensor reduction mode".into(),
+    })?;
+    if mode > 2 {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: *cursor - 1,
+            reason: "unknown tensor reduction mode".into(),
+        });
+    }
+    let storage = register(cursor)?;
+    let operation = register(cursor)?;
+    let axis = if mode == 1 { None } else { Some(register(cursor)?) };
+    if *cursor != bytes.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: *cursor,
+            reason: "unexpected trailing tensor reduction operands".into(),
+        });
+    }
+    Ok(TensorReductionOperands { dst, storage, operation, axis, keep: mode == 2 })
+}
+
 /// Decode the complete ToRawPtr envelope. The optional third register
 /// supplies the scalar layout, never a second source of pointer provenance.
 pub fn decode_raw_pointer_operands(data: &[u8]) -> VbcResult<(Reg, Reg, verum_common::Maybe<Reg>)> {

@@ -40044,41 +40044,40 @@ fn call_tensor_runtime_f64<'ctx>(
     Ok(result)
 }
 
-/// ReduceFromArgs has a one-byte mode after a variable-width destination.
-/// Mode 1 still returns tensor storage, unlike the native scalar SumAll ABI.
+/// Every reduction mode returns storage, including mode 1 with a rank-zero result.
 fn lower_tensor_reduction<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
-    use verum_vbc::encoding::{decode_reg, decode_u8, reg_size};
-    let register = |cursor: &mut usize| -> Result<Reg> {
-        let start = *cursor;
-        let reg = decode_reg(operands, cursor)
-            .map_err(|_| LlvmLoweringError::unsupported("missing tensor reduction register"))?;
-        if reg.0 > Reg::MAX || *cursor - start != reg_size(reg) {
-            return Err(LlvmLoweringError::unsupported("invalid tensor reduction register"));
-        }
-        Ok(reg)
-    };
-    let mut offset = 0;
-    let dst = register(&mut offset)?;
-    let mode = decode_u8(operands, &mut offset)
-        .map_err(|_| LlvmLoweringError::unsupported("missing tensor reduction mode"))?;
-    if mode > 2 {
-        return Err(LlvmLoweringError::unsupported("unknown tensor reduction mode"));
-    }
-    let storage = register(&mut offset)?;
-    let operation = register(&mut offset)?;
-    let axis = if mode == 1 { None } else { Some(register(&mut offset)?) };
-    if offset != operands.len() {
-        return Err(LlvmLoweringError::unsupported("unexpected trailing tensor reduction operands"));
-    }
-    let tensor = as_i64(ctx, ctx.get_register(storage.0)?, "tensor")?;
-    let op = as_i64(ctx, ctx.get_register(operation.0)?, "operation")?;
-    let axis = match axis {
+    use super::tensor_ir::TensorResultOp;
+    let args = verum_vbc::encoding::decode_tensor_reduction_operands(operands, &mut 0)
+        .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
+    let tensor = as_i64(ctx, ctx.get_register(args.storage.0)?, "tensor")?;
+    let op = as_i64(ctx, ctx.get_register(args.operation.0)?, "operation")?;
+    let axis = match args.axis {
         Some(reg) => as_i64(ctx, ctx.get_register(reg.0)?, "axis")?,
         None => ctx.types().i64_type().const_all_ones(),
     };
-    let function = if mode == 2 { "verum_tensor_reduce_keepdim" } else { "verum_tensor_reduce" };
-    let result = call_tensor_runtime_i64(ctx, function, &[tensor, op, axis], "reduced")?;
-    ctx.set_register(dst.0, result.into());
+    let operation = if args.keep { TensorResultOp::KeepDim } else { TensorResultOp::Reduce };
+    let function = operation.declare(ctx.get_module())?;
+    let result = ctx
+        .builder()
+        .build_call(function, &[tensor.into(), op.into(), axis.into()], "reduced")
+        .or_llvm_err()?
+        .basic_value_or("tensor reduction storage")?;
+    ctx.set_register(args.dst.0, result);
+    Ok(())
+}
+
+fn lower_tensor_scalar<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
+    let [dst, storage, index] = verum_vbc::encoding::decode_tensor_scalar_operands(operands, &mut 0)
+        .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
+    let tensor = as_i64(ctx, ctx.get_register(storage.0)?, "tensor")?;
+    let index = as_i64(ctx, ctx.get_register(index.0)?, "tensor_index")?;
+    let function = super::tensor_ir::TensorResultOp::GetScalar.declare(ctx.get_module())?;
+    let result = ctx
+        .builder()
+        .build_call(function, &[tensor.into(), index.into()], "scalar")
+        .or_llvm_err()?
+        .basic_value_or("tensor scalar value")?;
+    ctx.set_register(dst.0, result);
     Ok(())
 }
 
@@ -40094,8 +40093,15 @@ fn lower_tensor_extended<'ctx>(
     if sub_op == TensorSubOpcode::RandomFloat01 as u8 {
         return lower_unit_random_float(ctx, operands);
     }
-    if sub_op == TensorSubOpcode::ReduceFromArgs as u8 {
-        return lower_tensor_reduction(ctx, operands);
+    match sub_op {
+        verum_vbc::instruction::RETIRED_TENSOR_SUM_SUB_OP => {
+            return Err(LlvmLoweringError::unsupported(
+                "retired tensor SUM operation. Recompile with TENSOR_REDUCE_ALL and TENSOR_GET_SCALAR",
+            ));
+        }
+        op if op == TensorSubOpcode::ReduceFromArgs as u8 => return lower_tensor_reduction(ctx, operands),
+        op if op == TensorSubOpcode::GetElementFromArgs as u8 => return lower_tensor_scalar(ctx, operands),
+        _ => {}
     }
 
     if operands.is_empty() {
@@ -40256,14 +40262,6 @@ fn lower_tensor_extended<'ctx>(
             let index = as_i64(ctx, ctx.get_register(index.0)?, "position")?;
             let value = call_tensor_runtime_i64(ctx, "verum_tensor_index_value", &[source, index], "index_value")?;
             ctx.set_register(dst.0, value.into());
-        }
-        Some(TensorSubOpcode::GetElementFromArgs) => {
-            // @intrinsic("TENSOR_GET_SCALAR", tensor, idx) -> f64
-            let tensor = get_arg(ctx, 0)?;
-            let idx = get_arg(ctx, 1)?;
-            let result =
-                call_tensor_runtime_f64(ctx, "verum_tensor_get_scalar", &[tensor, idx], "getsc")?;
-            ctx.set_register(dst_reg, result);
         }
         Some(TensorSubOpcode::SetElementFromArgs) => tensor_indices::set(ctx, operands)?,
 
@@ -40556,13 +40554,6 @@ fn lower_tensor_extended<'ctx>(
             let op = i64_ty.const_int(7, false); // TENSOR_UNOP_TANH
             let result = call_tensor_runtime_i64(ctx, "verum_tensor_unop", &[tensor, op], "tanh")?;
             ctx.set_register(dst_reg, result.into());
-        }
-        Some(TensorSubOpcode::SumAll) => {
-            let tensor = get_arg(ctx, 0)?;
-            let op = i64_ty.const_int(0, false); // TENSOR_REDUCE_SUM
-            let result =
-                call_tensor_runtime_f64(ctx, "verum_tensor_reduce_all", &[tensor, op], "sum_all")?;
-            ctx.set_register(dst_reg, result);
         }
         Some(TensorSubOpcode::FromArray) => {
             let len = get_arg(ctx, 0)?;

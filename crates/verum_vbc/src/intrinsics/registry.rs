@@ -1100,8 +1100,6 @@ pub enum InlineSequenceId {
     TensorRepeat,
     /// tensor_tanh: element-wise hyperbolic tangent on tensor
     TensorTanh,
-    /// tensor_sum: sum reduction on tensor
-    TensorSum,
     /// tensor_from_array: create tensor from array
     TensorFromArray,
     /// random_float_01: random float in [0, 1)
@@ -12264,7 +12262,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         return_count: 1,
         strategy: CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::ReduceFromArgs, 1),
         mlir_op: Some("verum.tensor_reduce_all"),
-        doc: "Reduce tensor over all elements",
+        doc: "Reduce all elements to rank-zero tensor storage. Read the value with TENSOR_GET_SCALAR at index 0.",
     },
     Intrinsic {
         name: "TENSOR_REDUCE_KEEPDIM",
@@ -12733,16 +12731,6 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::Tanh),
         mlir_op: Some("verum.tanh"),
         doc: "Element-wise hyperbolic tangent on tensor",
-    },
-    Intrinsic {
-        name: "SUM",
-        category: IntrinsicCategory::Tensor,
-        hints: &[IntrinsicHint::Pure],
-        param_count: 1, // x
-        return_count: 1,
-        strategy: CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::SumAll),
-        mlir_op: Some("verum.sum"),
-        doc: "Sum all elements in tensor",
     },
     Intrinsic {
         name: "TENSOR_FROM_ARRAY",

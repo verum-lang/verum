@@ -3623,7 +3623,6 @@ fn registry_driven_tensor_arity(sub_op: u8) -> Option<usize> {
         T::Tril => 2,
         T::Triu => 2,
         T::IsTraining => 1,
-        T::SumAll => 2,
         T::Unsqueeze => 3,
         T::FormatValue => 2,
         T::FunctionSchemaToJson => 2,
@@ -4623,6 +4622,12 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
 
         Opcode::TensorExtended => {
             let sub_opcode_byte = decode_u8(data, offset)?;
+            if sub_opcode_byte == crate::instruction::RETIRED_TENSOR_SUM_SUB_OP {
+                return Err(VbcError::InvalidInstructionEncoding {
+                    offset: *offset - 1,
+                    reason: "retired tensor SUM operation. Recompile with TENSOR_REDUCE_ALL and TENSOR_GET_SCALAR".into(),
+                });
+            }
             let sub_opcode = TensorSubOpcode::from_byte(sub_opcode_byte);
 
             // Self-describing wire format: encoder writes
@@ -4651,8 +4656,17 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 || registry_driven_tensor_arity(sub_opcode_byte).is_some()
             {
                 let operands = decode_bytes(data, offset)?;
-                if sub_opcode == Some(TensorSubOpcode::StorageGeometry) {
-                    decode_tensor_geometry_operands(&operands)?;
+                match sub_opcode {
+                    Some(TensorSubOpcode::StorageGeometry) => {
+                        decode_tensor_geometry_operands(&operands)?;
+                    }
+                    Some(TensorSubOpcode::ReduceFromArgs) => {
+                        crate::encoding::decode_tensor_reduction_operands(&operands, &mut 0)?;
+                    }
+                    Some(TensorSubOpcode::GetElementFromArgs) => {
+                        crate::encoding::decode_tensor_scalar_operands(&operands, &mut 0)?;
+                    }
+                    _ => {}
                 }
                 if sub_opcode_byte == crate::instruction::TENSOR_EXT_ESCAPE_SUB_OP
                     && let Some(&extended) = operands.first()
@@ -4758,7 +4772,6 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 | Some(TensorSubOpcode::Triu)
                 | Some(TensorSubOpcode::Uniform)
                 | Some(TensorSubOpcode::Contiguous)
-                | Some(TensorSubOpcode::SumAll)
                 | Some(TensorSubOpcode::Unsqueeze)
                 | Some(TensorSubOpcode::IsTraining)
                 | Some(TensorSubOpcode::LeakyRelu)
@@ -4808,7 +4821,6 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                         TensorSubOpcode::Triu => 2,               // dst, tensor
                         TensorSubOpcode::Uniform => 4,            // dst, shape, low, high
                         TensorSubOpcode::Contiguous => 2,         // dst, tensor
-                        TensorSubOpcode::SumAll => 2,             // dst, tensor
                         TensorSubOpcode::Unsqueeze => 3,          // dst, tensor, axis
                         TensorSubOpcode::IsTraining => 1,         // dst
                         TensorSubOpcode::LeakyRelu => 3,          // dst, tensor, negative_slope

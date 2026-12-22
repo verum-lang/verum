@@ -18,26 +18,48 @@ fn load_axis<'ctx>(b: &Builder<'ctx>, base: PointerValue<'ctx>, axis: IntValue<'
     Ok(b.build_load(word, cell, "axis_value").or_llvm_err()?.into_int_value())
 }
 
+/// The emitter and each call site agree on the result carrier, even for
+/// an imported runtime declaration without a body in the current module.
+#[derive(Clone, Copy)]
+pub(in crate::llvm) enum TensorResultOp {
+    Reduce,
+    KeepDim,
+    GetScalar,
+}
+
+impl TensorResultOp {
+    pub(in crate::llvm) fn declare<'ctx>(self, module: &Module<'ctx>) -> Result<FunctionValue<'ctx>> {
+        let ctx = module.get_context();
+        let word = ctx.i64_type();
+        let storage = word.fn_type(&[word.into(); 3], false);
+        let (name, signature) = match self {
+            Self::Reduce => ("verum_tensor_reduce", storage),
+            Self::KeepDim => ("verum_tensor_reduce_keepdim", storage),
+            Self::GetScalar => ("verum_tensor_get_scalar", ctx.f64_type().fn_type(&[word.into(); 2], false)),
+        };
+        let function = module.get_function(name).unwrap_or_else(|| module.add_function(name, signature, None));
+        if function.get_type() != signature || function.get_call_conventions() != 0 {
+            return Err(super::super::error::LlvmLoweringError::internal(format!(
+                "incompatible tensor result ABI for {name}"
+            )));
+        }
+        Ok(function)
+    }
+}
+
 impl<'ctx> TensorIR<'ctx> {
     pub(super) fn emit_tensor_reductions(&self, module: &Module<'ctx>) -> Result<()> {
         let ctx = self.context;
         let word = ctx.i64_type();
         let flag = ctx.bool_type();
-        let ptr = ctx.ptr_type(AddressSpace::default());
-        let real = ctx.f64_type();
-        let signature = word.fn_type(&[word.into(), word.into(), word.into(), flag.into(), ptr.into()], false);
+        let signature = word.fn_type(&[word.into(), word.into(), word.into(), flag.into()], false);
         let mut emitted = None;
 
-        // SumAll has a scalar ABI. Its result goes directly into the caller's
-        // stack slot. ReduceFromArgs, including mode 1, always returns storage.
-        for (name, keep, scalar) in [
-            ("verum_tensor_reduce", false, false),
-            ("verum_tensor_reduce_keepdim", true, false),
-            ("verum_tensor_reduce_all", false, true),
-        ] {
-            let ty =
-                if scalar { real.fn_type(&[word.into(); 2], false) } else { word.fn_type(&[word.into(); 3], false) };
-            let Some(f) = self.get_or_declare_new(module, name, ty) else { continue };
+        for op in [TensorResultOp::Reduce, TensorResultOp::KeepDim] {
+            let f = op.declare(module)?;
+            if f.count_basic_blocks() != 0 {
+                continue;
+            }
             let kernel = match emitted {
                 Some(kernel) => kernel,
                 None => {
@@ -49,24 +71,12 @@ impl<'ctx> TensorIR<'ctx> {
             };
             let b = ctx.create_builder();
             b.position_at_end(ctx.append_basic_block(f, "entry"));
-            let arg = |i| self.param_as_i64(&b, f.get_nth_param(i).or_internal("reduction parameter")?, "operand");
-            let axis = if scalar { word.const_all_ones() } else { arg(2)? };
-            let sink = if scalar { b.build_alloca(real, "scalar").or_llvm_err()? } else { ptr.const_null() };
+            let arg = |i| f.get_nth_param(i).or_internal("tensor reduction operand");
+            let keep = flag.const_int(u64::from(matches!(op, TensorResultOp::KeepDim)), false);
             let result = b
-                .build_call(
-                    kernel,
-                    &[
-                        arg(0)?.into(),
-                        arg(1)?.into(),
-                        axis.into(),
-                        flag.const_int(u64::from(keep), false).into(),
-                        sink.into(),
-                    ],
-                    "reduced",
-                )
+                .build_call(kernel, &[arg(0)?.into(), arg(1)?.into(), arg(2)?.into(), keep.into()], "reduced")
                 .or_llvm_err()?
                 .basic_value_or("reduction result")?;
-            let result = if scalar { b.build_load(real, sink, "sum").or_llvm_err()? } else { result };
             b.build_return(Some(&result)).or_llvm_err()?;
         }
         Ok(())
@@ -92,10 +102,8 @@ impl<'ctx> TensorIR<'ctx> {
         let save = block("save_dimension");
         let advance = block("next_axis");
         let validate = block("validate_span");
-        let choose = block("choose_destination");
         let allocate = block("allocate");
         let allocated = block("allocated");
-        let destination = block("destination");
         let rows = block("rows");
         let line = block("line");
         let store = block("store");
@@ -113,7 +121,6 @@ impl<'ctx> TensorIR<'ctx> {
         let op = parameter(1)?.into_int_value();
         let axis = parameter(2)?.into_int_value();
         let keep = parameter(3)?.into_int_value();
-        let sink = parameter(4)?.into_pointer_value();
         let shape = b.build_array_alloca(word, maximum, "shape").or_llvm_err()?;
         let known = b.build_int_compare(IntPredicate::ULE, op, op_tag(Op::Any), "known_op").or_llvm_err()?;
         if super::super::target_triple::target_is_darwin(module) {
@@ -261,11 +268,8 @@ impl<'ctx> TensorIR<'ctx> {
         ] {
             valid = b.build_and(valid, condition, "bounded").or_llvm_err()?;
         }
-        b.build_conditional_branch(valid, choose, invalid).or_llvm_err()?;
+        b.build_conditional_branch(valid, allocate, invalid).or_llvm_err()?;
 
-        b.position_at_end(choose);
-        let scalar = b.build_is_not_null(sink, "scalar_result").or_llvm_err()?;
-        b.build_conditional_branch(scalar, destination, allocate).or_llvm_err()?;
         b.position_at_end(allocate);
         let shorter = b.build_int_sub(rank, one, "shorter").or_llvm_err()?;
         let output_rank = select(whole, zero, select(keep, rank, shorter)?)?;
@@ -280,12 +284,6 @@ impl<'ctx> TensorIR<'ctx> {
         b.position_at_end(allocated);
         let target =
             self.load_header_ptr(&b, self.handle_to_ptr(&b, result, "result_header")?, OFF_DATA, "output_data")?;
-        b.build_unconditional_branch(destination).or_llvm_err()?;
-        b.position_at_end(destination);
-        let returned = b.build_phi(word, "result_handle").or_llvm_err()?;
-        returned.add_incoming(&[(&zero, choose), (&result, allocated)]);
-        let buffer = b.build_phi(ctx.ptr_type(AddressSpace::default()), "output_buffer").or_llvm_err()?;
-        buffer.add_incoming(&[(&sink, choose), (&target, allocated)]);
         let remap = b.build_not(contiguous, "strided").or_llvm_err()?;
         let strided_axis =
             b.build_and(remap, b.build_not(whole, "axis_only").or_llvm_err()?, "strided_axis").or_llvm_err()?;
@@ -298,7 +296,7 @@ impl<'ctx> TensorIR<'ctx> {
 
         b.position_at_end(rows);
         let row = b.build_phi(word, "row").or_llvm_err()?;
-        row.add_incoming(&[(&zero, destination)]);
+        row.add_incoming(&[(&zero, allocated)]);
         let index = row.as_basic_value().into_int_value();
         b.build_conditional_branch(eq(index, lines)?, done, line).or_llvm_err()?;
         b.position_at_end(line);
@@ -316,13 +314,12 @@ impl<'ctx> TensorIR<'ctx> {
         let rounded = self.round_real_storage(&b, dtype, folded)?;
         b.build_unconditional_branch(store).or_llvm_err()?;
         b.position_at_end(store);
-        let output = buffer.as_basic_value().into_pointer_value();
-        b.build_store(word_slot(&b, word, output, index, "destination_lane")?, rounded).or_llvm_err()?;
+        b.build_store(word_slot(&b, word, target, index, "destination_lane")?, rounded).or_llvm_err()?;
         let next = b.build_int_add(index, one, "next_row").or_llvm_err()?;
         row.add_incoming(&[(&next, store)]);
         b.build_unconditional_branch(rows).or_llvm_err()?;
         b.position_at_end(done);
-        b.build_return(Some(&returned.as_basic_value())).or_llvm_err()?;
+        b.build_return(Some(&result)).or_llvm_err()?;
 
         for (block, text, name) in [
             (bad_op, "invalid tensor operation code", "invalid_reduction_op"),

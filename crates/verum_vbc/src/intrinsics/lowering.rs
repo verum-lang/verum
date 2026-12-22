@@ -2740,17 +2740,6 @@ impl IntrinsicLowering {
                 region: None,
             }),
 
-            InlineSequenceId::TensorSum => self.emit(MlirOp {
-                name: "linalg.reduce".to_string(),
-                attrs: vec![MlirAttr {
-                    name: "reduce_fn".to_string(),
-                    value: MlirAttrValue::String("add".to_string()),
-                }],
-                result_types: vec![MlirType::F32],
-                operands: operands.to_vec(),
-                region: None,
-            }),
-
             InlineSequenceId::TensorFromArray => self.emit(MlirOp {
                 name: "tensor.from_elements".to_string(),
                 attrs: vec![],

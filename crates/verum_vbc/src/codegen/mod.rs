@@ -5040,7 +5040,6 @@ impl VbcCodegen {
             ("tensor_add", 2, "tensor_add"),
             ("tensor_sub", 2, "tensor_sub"),
             ("tensor_mul_elementwise", 2, "tensor_mul_elementwise"),
-            ("tensor_sum", 1, "tensor_sum"),
             ("tensor_mean", 1, "tensor_mean"),
             ("tensor_randn", 1, "tensor_randn"),
             ("tensor_rand", 1, "tensor_rand"),

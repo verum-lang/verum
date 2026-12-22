@@ -36,6 +36,7 @@ mod reduction;
 mod selection;
 mod slice;
 mod storage;
+pub(super) use reduction::TensorResultOp;
 pub(super) use storage::geometry_function;
 
 // ============================================================================
@@ -1644,12 +1645,10 @@ impl<'ctx> TensorIR<'ctx> {
         let ctx = self.context;
         let i64_type = ctx.i64_type();
         let f64_type = ctx.f64_type();
-        let fn_type = f64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-
-        let func = match self.get_or_declare_new(module, "verum_tensor_get_scalar", fn_type) {
-            Some(f) => f,
-            None => return Ok(()),
-        };
+        let func = TensorResultOp::GetScalar.declare(module)?;
+        if func.count_basic_blocks() != 0 {
+            return Ok(());
+        }
 
         let builder = ctx.create_builder();
         let entry = ctx.append_basic_block(func, "entry");

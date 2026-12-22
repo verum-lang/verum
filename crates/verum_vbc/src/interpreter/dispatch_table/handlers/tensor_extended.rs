@@ -149,7 +149,7 @@ fn tensor_extended_body(
         dispatch_regex_find_all, dispatch_regex_is_match, dispatch_regex_replace,
         dispatch_regex_replace_all, dispatch_regex_split, dispatch_repeat, dispatch_rfft,
         dispatch_roll, dispatch_sample_temperature, dispatch_sample_top_p, dispatch_schur,
-        dispatch_set_grad, dispatch_solve, dispatch_ssm_scan, dispatch_sum_all, dispatch_svd,
+        dispatch_set_grad, dispatch_solve, dispatch_ssm_scan, dispatch_svd,
         dispatch_tanh, dispatch_tensor_from_slice_usize, dispatch_tensor_norm, dispatch_tril,
         dispatch_trisolve, dispatch_triu, dispatch_uniform, dispatch_vmap_transform,
     };
@@ -352,34 +352,24 @@ fn tensor_extended_body(
         }
 
         Some(TensorSubOpcode::ReduceFromArgs) => {
-            // Moded registry wire (T0193): [dst][mode][...]
-            //   mode 0 → tensor_reduce(t, op, axis)   (axis<0 = all)
-            //   mode 1 → tensor_reduce_all(t, op)     (no axis reg)
-            //   mode 2 → tensor_reduce_keepdim(t, op, axis) — the
-            //            reduced dimension is re-inserted as size 1.
-            let dst = read_reg(state)?;
-            let mode = read_u8(state)?;
-            if mode > 2 {
-                return Err(InterpreterError::InvalidOperand { message: "unknown tensor reduction mode".into() });
-            }
-            let src_reg = read_reg(state)?;
-            let op = TensorReduceOp::from_byte(read_tensor_code(state, TensorReduceOp::Any as u8)?);
-            let axis = if mode == 1 {
-                None
-            } else {
-                let reg = read_reg(state)?;
+            let args = read_operand(state, crate::encoding::decode_tensor_reduction_operands)?;
+            let dst = args.dst;
+            let op = TensorReduceOp::from_byte(tensor_code(state.get_reg(args.operation), TensorReduceOp::Any as u8)?);
+            let axis = if let Some(reg) = args.axis {
                 let axis = state.get_reg(reg).try_as_i64().ok_or_else(|| InterpreterError::InvalidOperand {
                     message: "tensor reduction axis must be an integer".into(),
                 })?;
                 usize::try_from(axis).ok()
+            } else {
+                None
             };
-            let source = super::cbgr_helpers::read_live_reference(state, state.get_reg(src_reg))?;
+            let source = super::cbgr_helpers::read_live_reference(state, state.get_reg(args.storage))?;
             let owner = state.heap.tensor_owner(source)?;
             // SAFETY: the retained kernel owner contains an initialized TensorHandle.
             let src = unsafe { &*owner.data_ptr().cast::<crate::interpreter::tensor::TensorHandle>() };
             let reduced = crate::interpreter::tensor::tensor_reduce(src, axis, op)
                 .ok_or_else(|| InterpreterError::InvalidOperand { message: "cannot reduce this tensor axis or element type".into() })?;
-            let result = if let (2, Some(axis)) = (mode, axis) {
+            let result = if let (true, Some(axis)) = (args.keep, axis) {
                 crate::interpreter::tensor::tensor_unsqueeze(&reduced, axis as i32)
                     .ok_or_else(|| InterpreterError::InvalidOperand { message: "cannot retain reduced dimension".into() })?
             } else { reduced };
@@ -524,11 +514,7 @@ fn tensor_extended_body(
         }
 
         Some(TensorSubOpcode::GetElementFromArgs) => {
-            // tensor_get_element(tensor, index) — get element at flat index
-            let dst = read_reg(state)?;
-            let src_reg = read_reg(state)?;
-            let index_reg = read_reg(state)?;
-
+            let [dst, src_reg, index_reg] = read_operand(state, crate::encoding::decode_tensor_scalar_operands)?;
             let index = state.get_reg(index_reg).as_i64() as usize;
             let src_val = state.get_reg(src_reg);
             let src_ptr = tensor_handle_ptr(src_val);
@@ -1773,27 +1759,6 @@ fn tensor_extended_body(
             if !src_ptr.is_null() {
                 let src_handle = unsafe { &*src_ptr };
                 if let Some(result) = dispatch_tanh(src_handle) {
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(TensorSubOpcode::SumAll) => {
-            let dst = read_reg(state)?;
-            let src_reg = read_reg(state)?;
-
-            let src_val = state.get_reg(src_reg);
-            let src_ptr = tensor_handle_ptr(src_val);
-
-            if !src_ptr.is_null() {
-                let src_handle = unsafe { &*src_ptr };
-                if let Some(result) = dispatch_sum_all(src_handle) {
                     let carrier = alloc_tensor_value(state, result)?;
                     state.set_reg(dst, carrier);
                 } else {
@@ -4702,7 +4667,11 @@ fn scalar_dtype(value: Value) -> InterpreterResult<crate::interpreter::tensor::D
 /// Operation families use contiguous discriminants in the checked instruction table.
 fn read_tensor_code(state: &mut InterpreterState, last: u8) -> InterpreterResult<u8> {
     let reg = read_reg(state)?;
-    state.get_reg(reg).try_as_i64()
+    tensor_code(state.get_reg(reg), last)
+}
+
+fn tensor_code(value: Value, last: u8) -> InterpreterResult<u8> {
+    value.try_as_i64()
         .and_then(|code| u8::try_from(code).ok())
         .filter(|&code| code <= last)
         .ok_or_else(|| InterpreterError::InvalidOperand { message: "invalid tensor operation code".into() })

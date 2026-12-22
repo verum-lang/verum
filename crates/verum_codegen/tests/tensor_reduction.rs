@@ -185,3 +185,144 @@ fn native_axis_uses_the_owned_descriptor_strides_and_checks_the_last_lane() {
         }
     }
 }
+
+#[test]
+fn reduction_and_scalar_projection_have_different_native_result_types() {
+    use verum_codegen::llvm::{tensor_ir::TensorIR, verum_llvm::targets::TargetTriple};
+    let context = Context::create();
+    let word = context.i64_type();
+    let storage = word.fn_type(&[word.into(); 3], false);
+    let scalar = context.f64_type().fn_type(&[word.into(); 2], false);
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        let module = context.create_module("tensor_result_types");
+        module.set_triple(&TargetTriple::create(triple));
+        TensorIR::new(&context).emit_tensor_functions(&module).unwrap();
+        for (name, signature) in [
+            ("verum_tensor_reduce", storage),
+            ("verum_tensor_reduce_keepdim", storage),
+            ("verum_tensor_get_scalar", scalar),
+        ] {
+            let function = module.get_function(name).unwrap();
+            assert_eq!(function.get_type(), signature);
+            assert_eq!(function.get_call_conventions(), 0);
+        }
+        assert!(module.get_function("verum_tensor_reduce_all").is_none());
+        module.verify().unwrap();
+    }
+    for (name, signature, convention) in [
+        ("verum_tensor_reduce", scalar, 0),
+        ("verum_tensor_reduce_keepdim", storage, 8),
+        ("verum_tensor_get_scalar", storage, 0),
+    ] {
+        let module = context.create_module("tensor_result_mismatch");
+        module.set_triple(&TargetTriple::create("aarch64-apple-darwin"));
+        module.add_function(name, signature, None).set_call_conventions(convention);
+        let error = TensorIR::new(&context).emit_tensor_functions(&module).unwrap_err().to_string();
+        assert!(error.contains("incompatible tensor result ABI") && error.contains(name), "{error}");
+    }
+}
+
+#[test]
+fn scalar_sum_reads_the_reduced_storage_through_wide_registers() {
+    use verum_vbc::{
+        Instruction,
+        bytecode::encode_instruction,
+        encoding::encode_reg,
+        instruction::{Reg, TensorSubOpcode},
+    };
+    let mut source = image(
+        r#"
+        fn filled(shape: &[USize], dtype: Int) -> TensorStorage {
+            @vbc(TENSOR_FILL, shape, -2.5, dtype)
+        }
+        fn aggregate(x: TensorStorage, operation: Int) -> TensorStorage {
+            @vbc(TENSOR_REDUCE_ALL, x, operation)
+        }
+        fn extract(x: TensorStorage, index: Int) -> Float {
+            @vbc(TENSOR_GET_SCALAR, x, index)
+        }
+        fn check(x: TensorStorage, dtype: Int, expected: Float) {
+            let reduced = aggregate(x, 0);
+            assert(@vbc(TENSOR_STORAGE_RANK, reduced) == 0);
+            assert(@vbc(TENSOR_STORAGE_DTYPE, reduced) == dtype);
+            assert(extract(reduced, 0) == expected);
+        }
+        fn main() -> Int {
+            check(filled(&[2, 3], 0), 0, -15.0);
+            check(filled(&[2, 3], 1), 1, -15.0);
+            check(filled(&[], 1), 1, -2.5);
+            check(filled(&[0, 3], 0), 0, 0.0);
+            check(filled(&[2, 0], 1), 1, 0.0);
+            73
+        }"#,
+    );
+    joined_task::check_both_images(source.clone(), "core.math.tensor.main", 73);
+    // Keep both source signatures, substituting only the operand register
+    // allocation. The low byte of each register differs from its original index.
+    for (name, op) in [
+        ("core.math.tensor.aggregate", TensorSubOpcode::ReduceFromArgs),
+        ("core.math.tensor.extract", TensorSubOpcode::GetElementFromArgs),
+    ] {
+        let id = source.find_function_by_name(name).unwrap();
+        let mut payload = verum_common::List::new().into();
+        encode_reg(Reg(300), &mut payload);
+        if op == TensorSubOpcode::ReduceFromArgs {
+            payload.push(1);
+        }
+        encode_reg(Reg(258), &mut payload);
+        encode_reg(Reg(129), &mut payload);
+        let body = [
+            Instruction::Mov { dst: Reg(258), src: Reg(0) },
+            Instruction::Mov { dst: Reg(129), src: Reg(1) },
+            Instruction::TensorExtended { sub_op: op.to_byte(), operands: payload },
+            Instruction::Ret { value: Reg(300) },
+        ];
+        let start = source.bytecode.len() as u32;
+        for inst in &body {
+            encode_instruction(inst, &mut source.bytecode);
+        }
+        let length = source.bytecode.len() as u32 - start;
+        let function = source.get_function_mut(id).unwrap();
+        function.register_count = 301;
+        function.register_type_hints.clear();
+        function.instructions = Some(body.to_vec());
+        function.bytecode_offset = start;
+        function.bytecode_length = length;
+    }
+    joined_task::check_both_images(source.clone(), "core.math.tensor.main", 73);
+    #[cfg(target_os = "macos")]
+    source_image::run_module(wire(&source), |_| {});
+}
+
+#[test]
+fn native_rejects_retired_sum_even_in_an_in_memory_instruction() {
+    use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
+    use verum_vbc::{Instruction, instruction::TensorSubOpcode};
+    let source = image(
+        r#"
+        fn main() -> Int {
+            let x: TensorStorage = @vbc(TENSOR_FILL, 2, 1.0, 1);
+            let reduced: TensorStorage = @vbc(TENSOR_REDUCE_ALL, x, 0);
+            @vbc(TENSOR_STORAGE_RANK, reduced)
+        }"#,
+    );
+    for payload in [&[][..], &[0, 1]] {
+        let mut module = source_image::specialize(wire(&source));
+        let entry = module.find_function_by_name("core.math.tensor.main").unwrap();
+        let body = module.get_function_mut(entry).unwrap().instructions.as_mut().unwrap();
+        let op = body
+            .iter_mut()
+            .find(|inst| {
+                matches!(
+                    inst, Instruction::TensorExtended { sub_op, .. } if *sub_op == TensorSubOpcode::ReduceFromArgs as u8
+                )
+            })
+            .unwrap();
+        *op = Instruction::TensorExtended { sub_op: 0x82, operands: payload.to_vec() };
+        let context = Context::create();
+        let mut lowering =
+            VbcToLlvmLowering::new(&context, LoweringConfig::debug("retired_sum").with_debug_info(false));
+        let error = lowering.lower_module(&module).expect_err("retired tensor sum");
+        assert!(error.to_string().contains("retired tensor SUM"), "{error}");
+    }
+}

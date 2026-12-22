@@ -2568,10 +2568,7 @@ pub enum TensorSubOpcode {
     /// Format: `dst:reg, src:reg`
     Tanh = 0x81,
 
-    /// Sum all elements.
-    ///
-    /// Format: `dst:reg, src:reg`
-    SumAll = 0x82,
+    // 0x82 is permanently reserved. See RETIRED_TENSOR_SUM_SUB_OP.
 
     /// Create tensor from array.
     ///
@@ -3130,6 +3127,9 @@ pub enum TensorSubOpcode {
 /// wire and dispatch collision.
 pub const TENSOR_EXT_ESCAPE_SUB_OP: u8 = 0xFF;
 
+/// Ambiguous legacy SUM result. Never interpret its two registers as a new operation.
+pub const RETIRED_TENSOR_SUM_SUB_OP: u8 = 0x82;
+
 /// Additional tensor sub-opcodes that overflow the u8 range.
 /// These use a two-byte encoding: [0xFC] [0x00] [ext_opcode:u8] [operands...]
 ///
@@ -3392,7 +3392,7 @@ pub enum TensorCategory {
     /// `ComplexPow` / `SsmScan` / `Uniform` / `Bincount` /
     /// `GatherNd` / `ArangeUsize`.
     AdvancedOperations,
-    /// `Repeat` / `Tanh` / `SumAll` / `FromArray` / `IsTraining`
+    /// `Repeat` / `Tanh` / `FromArray` / `IsTraining`
     /// / `RandomFloat01` / `MaskedSelect` / `LeakyRelu` / `Diag`
     /// / `Triu` / `Tril` / `Nonzero` / `OneHot` / `Split` /
     /// `SplitAt` / `GetScalar`.
@@ -3540,7 +3540,6 @@ impl TensorSubOpcode {
             // Extended Tensor Operations
             0x80 => Some(Self::Repeat),
             0x81 => Some(Self::Tanh),
-            0x82 => Some(Self::SumAll),
             0x83 => Some(Self::FromArray),
             0x84 => Some(Self::IsTraining),
             0x85 => Some(Self::RandomFloat01),
@@ -3772,7 +3771,6 @@ impl TensorSubOpcode {
             // has_multiple_outputs undercount.
             Self::Repeat                => m!("TENSOR_REPEAT",             ExtendedTensorOperations, multi=false, square=false),
             Self::Tanh                  => m!("TENSOR_TANH",               ExtendedTensorOperations, multi=false, square=false),
-            Self::SumAll                => m!("TENSOR_SUM_ALL",            ExtendedTensorOperations, multi=false, square=false),
             Self::FromArray             => m!("TENSOR_FROM_ARRAY",         ExtendedTensorOperations, multi=false, square=false),
             Self::IsTraining            => m!("TENSOR_IS_TRAINING",        ExtendedTensorOperations, multi=false, square=false),
             Self::RandomFloat01         => m!("TENSOR_RANDOM_FLOAT_01",    ExtendedTensorOperations, multi=false, square=false),
@@ -17675,7 +17673,7 @@ mod tests {
         }
     }
 
-    const TENSOR_OPCODE_COUNT: usize = 153;
+    const TENSOR_OPCODE_COUNT: usize = 152;
 
     #[test]
     fn tensor_meta_count_and_wire_bytes_pinned() {
@@ -17683,7 +17681,7 @@ mod tests {
             TensorSubOpcode::from_byte,
             TensorSubOpcode::to_byte,
             |byte| matches!(byte, 0x00 | 0x0D..=0x1B | 0x20..=0x27 | 0x30..=0x32 | 0x40..=0x45
-                | 0x60..=0x64 | 0x70..=0x96 | 0xA0..=0xA2 | 0xB0..=0xB9 | 0xC0..=0xFE),
+                | 0x60..=0x64 | 0x70..=0x81 | 0x83..=0x96 | 0xA0..=0xA2 | 0xB0..=0xB9 | 0xC0..=0xFE),
             TENSOR_OPCODE_COUNT,
         );
         assert_eq!(

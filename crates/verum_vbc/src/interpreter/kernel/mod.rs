@@ -1593,12 +1593,6 @@ pub fn dispatch_tanh(input: &TensorHandle) -> Option<TensorHandle> {
     dispatch_unop(input, TensorUnaryOp::Tanh)
 }
 
-/// Dispatch sum all elements in tensor.
-pub fn dispatch_sum_all(input: &TensorHandle) -> Option<TensorHandle> {
-    // Use reduce with Sum op and reduce all dimensions (axis=None)
-    dispatch_reduce(input, TensorReduceOp::Sum, None)
-}
-
 /// Dispatch tensor creation from array values.
 pub fn dispatch_from_array(values: &[f64], dtype: DType) -> Option<TensorHandle> {
     let shape = vec![values.len()];
