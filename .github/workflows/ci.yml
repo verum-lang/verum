@@ -713,19 +713,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B -m unittest discover -s scripts/ci/tests -p test_stdlib_sources.py
+          python3 -B -m unittest discover -s scripts/ci/tests -p 'test_stdlib_*.py'
           python3 -B -m unittest discover -s scripts/ci/tests -p test_proof_gate.py
           target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
           report="$RUNNER_TEMP/stdlib-sources.json"
           status=0
           python3 -B scripts/ci/check_stdlib_sources.py --verum "$target/release/verum" --output "$report" || status=$?
           test -s "$report" || exit 2
-          jq -r '"### Standard library source diagnostics\n\n\(.source_files) files, \(.statuses.diagnostic // 0) with errors. Complete scan: \(.complete).\n\n" + (.diagnostic_counts | to_entries | map("- \(.key) × \(.value)") | join("\n"))' "$report" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B scripts/ci/stdlib_annotations.py "$report"
           # Report existing source debt. A failed or partial scan always blocks.
           jq -e '.complete == true' "$report" >/dev/null
           case "$status" in
             0) ;;
-            1) echo "::warning::Standard library source diagnostics remain. See stdlib-sources.json." ;;
+            1) echo "Standard library source diagnostics remain. See stdlib-sources.json." ;;
             *) exit "$status" ;;
           esac
 
