@@ -1,49 +1,96 @@
 #!/usr/bin/env python3
-"""T0230 — stdlib proof-verification ratchet gate.
+"""T0230 — stdlib proof-verification ratchet.
 
-core/ carries ~692 theorem declarations that no build step verifies
-(the bake runs no SMT; user builds consume the baked archive). This
-gate makes the corpus's proof state a MONOTONE contract without
-turning the 113 historically-unproved theorems into a merge blocker:
+Compare each file independently, including its mounted declarations. The
+legacy manifest recorded one positive count. Only proved + tactic-checked
+may satisfy that floor. New rows preserve both floors separately. A tactic
+check is not an independent proof. Never count assumed, admitted, skipped
+or obligation-free entries as successful verification.
 
-  * a file recorded `clean` must stay clean;
-  * a runnable file's `proved` count must never decrease;
-  * a runnable file must not become unverifiable-standalone;
-  * improvements (more proved, failures cured, unverifiable now
-    runnable) PASS with a note asking for a manifest reseed, so the
-    ratchet only ever tightens.
-
-Per-file counts include theorems pulled in through mounted modules —
-that is fine for a per-file ratchet (like compares with like); the
-corpus-total shown is therefore an upper bound, not a dedup count.
-
-Usage:
-  proof_gate.py [--bin PATH] [--seed] [--timeout SECS] [--manifest PATH]
-
-Exit codes: 0 pass, 1 regression(s), 2 harness error.
+Use --seed to write an initial manifest or tighten one after a clean run.
+Exit codes: 0 pass, 1 regression, 2 harness error.
 """
 import argparse
+from dataclasses import dataclass
 import glob
 import os
 import re
 import subprocess
 import sys
+from typing import Optional
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_MANIFEST = os.path.join(ROOT, "scripts", "ci", "proof_gate_expectations.tsv")
-SUMMARY_RE = re.compile(r"Summary: (\d+) proved, (\d+) failed, (\d+) timeout, (\d+) skipped")
+LEGACY = re.compile(
+    r"Summary: (?P<proved>[0-9]+) proved, (?P<failed>[0-9]+) failed, "
+    r"(?P<timeout>[0-9]+) timeout, (?P<skipped>[0-9]+) skipped"
+)
+CURRENT = re.compile(
+    r"Summary: (?P<proved>[0-9]+) proved, (?P<tactics>[0-9]+) tactic-checked, "
+    r"(?P<assumed>[0-9]+) assumed, (?P<admitted>[0-9]+) admitted, "
+    r"(?P<failed>[0-9]+) failed, (?P<timeout>[0-9]+) timeout, "
+    r"(?P<skipped>[0-9]+) skipped, (?P<without>[0-9]+) without obligations"
+)
+
+
+@dataclass(frozen=True)
+class Report:
+    status: str
+    proved: int = 0
+    failed: int = 0
+    tactics: Optional[int] = None
+    assumed: int = 0
+    admitted: int = 0
+    timeout: int = 0
+    skipped: int = 0
+    without: int = 0
+    note: str = ""
+
+    @property
+    def completed(self):
+        return self.proved + (self.tactics or 0)
+
+    def row(self, path):
+        extra = "" if self.tactics is None else f"\t{self.tactics}"
+        return f"{path}\t{self.status}\t{self.proved}\t{self.failed}{extra}\n"
 
 
 def theorem_files():
     pat = re.compile(r"^\s*(public\s+)?(theorem|lemma|corollary)\s", re.M)
     out = []
     for f in sorted(glob.glob(os.path.join(ROOT, "core", "**", "*.vr"), recursive=True)):
-        try:
-            if pat.search(open(f, errors="replace").read()):
+        with open(f, encoding="utf-8") as source:
+            if pat.search(source.read()):
                 out.append(os.path.relpath(f, ROOT))
-        except OSError:
-            pass
     return out
+
+
+def parse_report(proc):
+    # One invocation checks one source. A second or truncated summary must
+    # never override the real verdict. Colors can be forced by a CI runner.
+    text = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout + "\n" + proc.stderr)
+    summaries = [line.strip() for line in text.splitlines() if line.strip().startswith("Summary:")]
+    if not summaries:
+        error = next((s.strip() for s in text.splitlines() if s.strip().startswith("error:")), "")
+        # Some historical standalone sources fail before any obligations are collected.
+        status = "unverifiable" if proc.returncode in (101, 105) and error else "invalid"
+        return Report(status, note=f"exit {proc.returncode}, {error[:160] or 'no summary'}")
+    match = CURRENT.fullmatch(summaries[0]) or LEGACY.fullmatch(summaries[0])
+    if not match or len(summaries) != 1:
+        return Report("invalid", note="malformed or multiple verification summaries")
+    counts = {key: int(value) for key, value in match.groupdict().items()}
+    failed = counts["failed"]
+    # CliError::VerificationFailed (105) is expected for a completed run
+    # with failed goals. Unexpected exits or signals invalidate its counts.
+    reason = ""
+    if counts["timeout"] or counts.get("assumed") or counts.get("admitted"):
+        reason = summaries[0]
+    elif proc.returncode and not (proc.returncode == 105 and failed):
+        reason = f"unexpected verifier exit {proc.returncode}"
+    elif not (counts["proved"] or counts.get("tactics") or failed):
+        reason = "no checked or failed obligations"
+    status = "invalid" if reason else ("failures" if failed else "clean")
+    return Report(status, **counts, note=reason)
 
 
 def run_one(binary, rel, timeout):
@@ -56,27 +103,60 @@ def run_one(binary, rel, timeout):
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return ("unverifiable", 0, 0, "file-timeout")
-    text = proc.stdout + proc.stderr
-    sums = SUMMARY_RE.findall(text)
-    if not sums:
-        first_err = next(
-            (l.strip() for l in text.splitlines() if "error" in l.lower()), "no summary"
-        )
-        return ("unverifiable", 0, 0, first_err[:160])
-    proved, failed, timeo, _skipped = map(int, sums[-1])
-    status = "clean" if failed == 0 and timeo == 0 else "failures"
-    return (status, proved, failed, "")
+        return Report("invalid", note=f"verifier process timed out after {timeout}s")
+    return parse_report(proc)
 
 
 def load_manifest(path):
     rows = {}
-    for line in open(path):
-        if not line.strip() or line.startswith("#"):
-            continue
-        f, status, proved, failed = line.rstrip("\n").split("\t")
-        rows[f] = (status, int(proved), int(failed))
+    with open(path, encoding="utf-8") as manifest:
+        for line in manifest:
+            if not line.strip() or line.startswith("#"):
+                continue
+            rel, status, proved, failed, *extra = line.rstrip("\n").split("\t")
+            if (rel in rows or status not in ("clean", "failures", "unverifiable")
+                    or len(extra) > 1 or not all(n.isdecimal() for n in (proved, failed, *extra))):
+                raise ValueError(f"invalid or duplicate proof manifest row: {rel}")
+            rows[rel] = Report(status, int(proved), int(failed), int(extra[0]) if extra else None)
     return rows
+
+
+def regression(old, new):
+    if new.status == "invalid":
+        return new.note
+    if new.status == "unverifiable":
+        if old is None or old.status != "unverifiable":
+            return f"unverifiable ({new.note})"
+        return None
+    if old is None:
+        return f"new file has {new.failed} failed obligations" if new.failed else None
+    if old.status == "unverifiable":
+        return None
+    if (old.status == "clean" and new.status != "clean") or new.failed > old.failed:
+        return f"failed count rose {old.failed} → {new.failed}"
+    if old.tactics is None:
+        if new.completed < old.proved:
+            return f"legacy completed count fell {old.proved} → {new.completed}"
+    elif new.tactics is None:
+        return "legacy verifier cannot establish the separate proof and tactic floors"
+    elif new.proved < old.proved or new.tactics < old.tactics:
+        return (f"positive count fell (proved {old.proved} → {new.proved}, "
+                f"tactic-checked {old.tactics} → {new.tactics})")
+    return None
+
+
+def seed(path, results):
+    # Keep recorded exceptions to the historical ratchet when tightening it.
+    notes = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as manifest:
+            notes = [s for s in manifest if s.startswith("#") and not s.startswith(("# T0230 ", "# file\t"))]
+    with open(path, "w", encoding="utf-8") as manifest:
+        manifest.writelines(notes)
+        manifest.write("# T0230 stdlib proof-gate ratchet manifest — regenerate with proof_gate.py --seed\n")
+        manifest.write("# file\tstatus\tproved\tfailed\ttactic-checked (omitted for legacy counts)\n")
+        for rel in sorted(results):
+            manifest.write(results[rel].row(rel))
 
 
 def main():
@@ -87,61 +167,60 @@ def main():
     ap.add_argument("--seed", action="store_true", help="write the manifest from the current run")
     args = ap.parse_args()
 
-    if not os.path.exists(args.bin):
+    if not os.path.isfile(args.bin):
         print(f"proof-gate: verum binary not found at {args.bin} (set VERUM_BIN)", file=sys.stderr)
         return 2
 
-    files = theorem_files()
-    results = {}
-    for rel in files:
-        results[rel] = run_one(args.bin, rel, args.timeout)
+    try:
+        expected = {} if args.seed and not os.path.exists(args.manifest) else load_manifest(args.manifest)
+        files = theorem_files()
+        if args.timeout <= 0 or not files:
+            raise ValueError("expected a positive timeout and theorem-bearing files")
+        results = {rel: run_one(os.path.abspath(args.bin), rel, args.timeout) for rel in files}
+    except (OSError, ValueError) as error:
+        print(f"proof-gate: {error}", file=sys.stderr)
+        return 2
 
-    if args.seed:
-        with open(args.manifest, "w") as f:
-            f.write("# T0230 stdlib proof-gate ratchet manifest — regenerate with proof_gate.py --seed\n")
-            f.write("# file\tstatus\tproved\tfailed\n")
-            for rel in sorted(results):
-                status, proved, failed, _ = results[rel]
-                f.write(f"{rel}\t{status}\t{proved}\t{failed}\n")
-        print(f"proof-gate: seeded {len(results)} rows into {args.manifest}")
-        return 0
-
-    expected = load_manifest(args.manifest)
     regressions, improvements, new_files = [], [], []
-    for rel, (status, proved, failed, note) in sorted(results.items()):
-        exp = expected.get(rel)
-        if exp is None:
+    for rel, report in results.items():
+        old = expected.get(rel)
+        reason = regression(old, report)
+        if reason:
+            regressions.append(f"{rel}: {reason}")
+        elif old is None:
             new_files.append(rel)
-            continue
-        e_status, e_proved, _e_failed = exp
-        if e_status in ("clean", "failures") and status == "unverifiable":
-            regressions.append(f"{rel}: was {e_status}, now UNVERIFIABLE ({note})")
-        elif e_status == "clean" and status == "failures":
-            regressions.append(f"{rel}: was clean, now {failed} failed")
-        elif status in ("clean", "failures") and proved < e_proved:
-            regressions.append(f"{rel}: proved count fell {e_proved} → {proved}")
-        elif (e_status == "failures" and status == "clean") or (
-            status in ("clean", "failures") and proved > e_proved
-        ) or (e_status == "unverifiable" and status != "unverifiable"):
+        elif (report.completed > old.completed or report.failed < old.failed
+              or old.status == "unverifiable" and report.status != "unverifiable"):
             improvements.append(rel)
-    for rel in expected:
-        if rel not in results:
-            regressions.append(f"{rel}: in manifest but no longer theorem-bearing — reseed consciously")
+    for rel in sorted(expected.keys() - results.keys()):
+        regressions.append(f"{rel}: in manifest but no longer theorem-bearing")
 
-    total_proved = sum(r[1] for r in results.values())
-    total_failed = sum(r[2] for r in results.values())
-    print(
-        f"proof-gate: {len(results)} files; per-file proved sum {total_proved}, failed sum {total_failed}"
-    )
-    if new_files:
-        print(f"proof-gate: {len(new_files)} NEW theorem-bearing file(s) — add via --seed: " + ", ".join(new_files))
-    if improvements:
-        print(f"proof-gate: {len(improvements)} improvement(s) — tighten the ratchet with --seed: " + ", ".join(improvements))
+    rows = list(results.values())
+    print(f"proof-gate: {len(rows)} files, {sum(r.status == 'unverifiable' for r in rows)} unverifiable, "
+          f"{sum(r.status == 'invalid' for r in rows)} invalid runs, reported per-file sums: "
+          f"{sum(r.proved for r in rows if r.tactics is None)} legacy completed, "
+          f"{sum(r.proved for r in rows if r.tactics is not None)} proved, "
+          f"{sum(r.tactics or 0 for r in rows)} tactic-checked, "
+          f"{sum(r.assumed for r in rows)} assumed, {sum(r.admitted for r in rows)} admitted, "
+          f"{sum(r.failed for r in rows)} failed, {sum(r.timeout for r in rows)} timeout, "
+          f"{sum(r.skipped for r in rows)} skipped, {sum(r.without for r in rows)} without obligations")
     if regressions:
         print("proof-gate: REGRESSIONS:", file=sys.stderr)
         for r in regressions:
             print(f"  ✗ {r}", file=sys.stderr)
         return 1
+    if args.seed:
+        try:
+            seed(args.manifest, results)
+        except OSError as error:
+            print(f"proof-gate: {error}", file=sys.stderr)
+            return 2
+        print(f"proof-gate: seeded {len(results)} rows into {args.manifest}")
+        return 0
+    if new_files:
+        print(f"proof-gate: {len(new_files)} NEW theorem-bearing file(s) — add via --seed: " + ", ".join(new_files))
+    if improvements:
+        print(f"proof-gate: {len(improvements)} improvement(s) — tighten the ratchet with --seed: " + ", ".join(improvements))
     print("proof-gate: OK (ratchet holds)")
     return 0
 
