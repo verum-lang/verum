@@ -470,17 +470,16 @@ impl<'s> CompilationPipeline<'s> {
         // Its own lexical declarations and mounts still belong to the registry
         // used for type checking, under the same owner as in check_project.
         let mut current_module_path_str = String::new();
-        let mut project_entry = false;
         if let Some(source) = source
             && let Some(file_path) = &source.path
         {
             let entry = file_path.canonicalize().or_else(|_| std::path::absolute(file_path))?;
             current_module_path_str = if let Some(owner) = Self::source_owner_for_path(module, &entry) {
-                project_entry = true;
                 owner.to_string()
+            } else if let Some(explicit) = verum_vbc::codegen::VbcCodegen::resolve_full_module_path(module, "") {
+                explicit
             } else {
-                let fallback = verum_modules::ModulePath::for_source_file(&src_root, "", &entry);
-                crate::owned_source_semantics::declared_owner(module, &fallback.to_string()).to_string()
+                verum_modules::ModulePath::for_source_file(&src_root, "", &entry).to_string()
             };
             let path = verum_modules::ModulePath::from_str(&current_module_path_str);
             // Declaration authority cannot let a differently named file replace
@@ -853,7 +852,7 @@ impl<'s> CompilationPipeline<'s> {
         // falls through to the cascade which is the existing
         // happy-path behaviour.
         // A top-level script keeps its anonymous __verum_script_main wrapper.
-        if project_entry && !module.is_script() {
+        if !current_module_path_str.is_empty() && !module.is_script() {
             self.checked_project_entry = Some((module.file_id, current_module_path_str.into()));
         }
         self.resolved_call_targets = checker.take_resolved_call_targets();

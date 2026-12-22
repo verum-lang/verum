@@ -398,7 +398,7 @@ impl ArrayStorage {
 /// declaration can prove the layout.
 #[derive(Default)]
 pub(super) struct MethodReads {
-    origins: Map<usize, (Reg, usize)>,
+    pub(super) origins: Map<usize, (Reg, usize)>,
     producers: Map<usize, (Reg, Maybe<u64>)>,
 }
 

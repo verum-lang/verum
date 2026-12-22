@@ -678,3 +678,180 @@ fn t5635_dyn_protocol_callm_narrows_to_declared_protocol_implementors_only() {
         "non-protocol dyn:Dog.speak must remain conservative"
     );
 }
+
+#[cfg(feature = "codegen")]
+#[test]
+fn concrete_loadt_static_callm_narrows_to_exact_owner_and_fails_closed() {
+    use verum_fast_parser::Parser;
+    use verum_vbc::codegen::VbcCodegen;
+
+    let source = r#"
+        type First is { seed: Int };
+        type Second is { seed: Int };
+        implement First {
+            fn make() -> First { First { seed: 1 } }
+            fn instance_make(&self) -> Int { self.seed }
+        }
+        implement Second {
+            fn make() -> Second { Second { seed: 2 } }
+        }
+        fn entry() -> Int { 0 }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let base = VbcCodegen::new().compile_module(&ast).unwrap();
+    let entry = base.find_function_by_name("entry").unwrap();
+    let first_make = base.find_function_by_name("First.make").unwrap();
+    let second_make = base.find_function_by_name("Second.make").unwrap();
+    let first_tid = base
+        .types
+        .iter()
+        .find(|td| base.get_string(td.name) == Some("First"))
+        .expect("First descriptor")
+        .id;
+
+    let build = |prefix: Instruction, selector: &str, argc: u8| -> VbcModule {
+        let mut image = base.clone();
+        let sym = image.intern_string(selector);
+        image.get_function_mut(entry).unwrap().instructions = Some(vec![
+            prefix,
+            Instruction::CallM {
+                dst: Reg(2),
+                receiver: Reg(1),
+                method_id: sym.0,
+                args: RegRange {
+                    start: Reg(0),
+                    count: argc,
+                },
+            },
+            Instruction::Ret { value: Reg(2) },
+        ]);
+        image
+    };
+
+    // Positive: adjacent `LoadT { dst: Reg(1), Concrete(First) }` + `CallM("First.make", argc=0)`
+    // narrows exclusively to `First.make` without bare-name fanout to `Second.make`.
+    assert_eq!(
+        base.source_static_type_method(first_tid, "First.make", 0),
+        Some(first_make)
+    );
+    assert_eq!(base.source_static_type_method(first_tid, "make", 0), None);
+    assert_eq!(
+        base.source_static_type_method(first_tid, "Second.make", 0),
+        None
+    );
+    let narrowed = reachability::analyze_with_roots(
+        &build(
+            Instruction::LoadT {
+                dst: Reg(1),
+                type_ref: TypeRef::Concrete(first_tid),
+            },
+            "First.make",
+            0,
+        ),
+        &[entry.0],
+    )
+    .unwrap();
+    assert!(narrowed.reachable_ids.contains(&first_make.0));
+    assert!(
+        !narrowed.reachable_ids.contains(&second_make.0),
+        "concrete LoadT static CallM must not pull unrelated Second.make"
+    );
+    assert!(!narrowed.called_method_names.contains("make"));
+
+    // Negative control 1: bare selector `"make"` stays conservative.
+    let bare = reachability::analyze_with_roots(
+        &build(
+            Instruction::LoadT {
+                dst: Reg(1),
+                type_ref: TypeRef::Concrete(first_tid),
+            },
+            "make",
+            0,
+        ),
+        &[entry.0],
+    )
+    .unwrap();
+    assert!(bare.reachable_ids.contains(&second_make.0));
+
+    // Negative control 2: mismatched `LoadT` register (`Reg(3)` != `receiver: Reg(1)`) stays conservative.
+    let wrong_reg = reachability::analyze_with_roots(
+        &build(
+            Instruction::LoadT {
+                dst: Reg(3),
+                type_ref: TypeRef::Concrete(first_tid),
+            },
+            "First.make",
+            0,
+        ),
+        &[entry.0],
+    )
+    .unwrap();
+    assert!(wrong_reg.reachable_ids.contains(&second_make.0));
+
+    // Negative control 3: unresolved generic `LoadT(Generic(T))` stays conservative.
+    let generic_recv = reachability::analyze_with_roots(
+        &build(
+            Instruction::LoadT {
+                dst: Reg(1),
+                type_ref: TypeRef::Generic(verum_vbc::types::TypeParamId(0)),
+            },
+            "First.make",
+            0,
+        ),
+        &[entry.0],
+    )
+    .unwrap();
+    assert!(generic_recv.reachable_ids.contains(&second_make.0));
+
+    // Negative control 4: mismatched selector owner (`Second.make` with `LoadT(First)`) stays conservative.
+    let wrong_owner = reachability::analyze_with_roots(
+        &build(
+            Instruction::LoadT {
+                dst: Reg(1),
+                type_ref: TypeRef::Concrete(first_tid),
+            },
+            "Second.make",
+            0,
+        ),
+        &[entry.0],
+    )
+    .unwrap();
+    assert!(wrong_owner.reachable_ids.contains(&first_make.0));
+    assert!(wrong_owner.reachable_ids.contains(&second_make.0));
+
+    // Negative control 5: arity mismatch stays conservative.
+    let wrong_arity = reachability::analyze_with_roots(
+        &build(
+            Instruction::LoadT {
+                dst: Reg(1),
+                type_ref: TypeRef::Concrete(first_tid),
+            },
+            "First.make",
+            1,
+        ),
+        &[entry.0],
+    )
+    .unwrap();
+    assert!(wrong_arity.called_method_names.contains("make"));
+
+    // Negative control 6: duplicate suffix `.First.make` from another module fails closed.
+    let mut ambiguous = build(
+        Instruction::LoadT {
+            dst: Reg(1),
+            type_ref: TypeRef::Concrete(first_tid),
+        },
+        "First.make",
+        0,
+    );
+    let dup_name = ambiguous.intern_string("other.First.make");
+    let mut dup = FunctionDescriptor::new(dup_name);
+    dup.id = FunctionId(ambiguous.functions.len() as u32);
+    dup.has_source_body = true;
+    dup.instructions = Some(vec![Instruction::RetV]);
+    ambiguous.functions.push(dup);
+    let ambig_res = reachability::analyze_with_roots(&ambiguous, &[entry.0]).unwrap();
+    assert!(
+        ambig_res.reachable_ids.contains(&second_make.0),
+        "ambiguous .First.make suffix must fail closed to conservative closure"
+    );
+}

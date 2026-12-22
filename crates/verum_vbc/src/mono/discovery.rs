@@ -491,7 +491,13 @@ pub(crate) fn closed_method_bodies_with_defer(
     index: usize,
     defer_concrete: bool,
 ) -> Option<smallvec::SmallVec<[FunctionId; 2]>> {
-    let call @ Instruction::CallM { method_id, args, .. } = instructions.get(index)? else {
+    let call @ Instruction::CallM {
+        receiver: call_receiver,
+        method_id,
+        args,
+        ..
+    } = instructions.get(index)?
+    else {
         return None;
     };
     let method = crate::types::StringId(*method_id);
@@ -500,6 +506,13 @@ pub(crate) fn closed_method_bodies_with_defer(
         Some(Instruction::BindMethodReceiver { type_ref }) => Some(type_ref),
         Some(Instruction::BindProtocolReceiver { receiver, .. }) => Some(receiver),
         Some(Instruction::SetCallWitness { .. }) => None,
+        Some(Instruction::LoadT {
+            dst,
+            type_ref: TypeRef::Concrete(type_id),
+        }) if dst == call_receiver => {
+            let selector = module.get_string(method)?;
+            return module.source_static_type_bodies(*type_id, selector, args.count);
+        }
         _ => {
             // Without a sidecar the native call can still select an instance
             // by its complete selector and declared receiver convention.

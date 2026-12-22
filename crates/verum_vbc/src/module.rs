@@ -2080,6 +2080,128 @@ impl VbcModule {
             .or_else(|| self.scalar_instance_bodies(selector, argc))
     }
 
+    /// Identify an exact source-owned static method invoked through an adjacent
+    /// `LoadT { Concrete(type_id) }` receiver before name-based native dispatch.
+    /// Reachability and native lowering share the exact same receiver and arity proof.
+    pub fn source_static_type_method(
+        &self,
+        type_id: crate::types::TypeId,
+        selector: &str,
+        argc: u8,
+    ) -> Option<FunctionId> {
+        let candidates = self.source_static_type_bodies(type_id, selector, argc)?;
+        let [id] = candidates.as_slice() else { return None };
+        Some(*id)
+    }
+
+    /// Identify an exact source-owned static method invoked through an adjacent
+    /// `LoadT { Concrete(type_id) }` receiver and a type-qualified selector.
+    /// Fails closed (`None`) whenever the selector is bare, dynamic, ambiguous,
+    /// generic, targets a protocol or built-in intercepted type, or disagrees
+    /// with the type's own static declaration.
+    pub(crate) fn source_static_type_bodies(
+        &self,
+        type_id: crate::types::TypeId,
+        selector: &str,
+        argc: u8,
+    ) -> Option<SmallVec<[FunctionId; 2]>> {
+        use crate::types::{TypeId, TypeKind, TypeRef};
+
+        if !selector.contains('.')
+            || selector.starts_with("dyn:")
+            || selector.starts_with(crate::receiver_methods::STATIC_PROTOCOL_PREFIX)
+        {
+            return None;
+        }
+        // Built-in / runtime-intercepted container types keep their legacy
+        // conservative path (e.g. `Channel.new`, `Heap.new`).
+        if matches!(
+            type_id,
+            TypeId::HEAP
+                | TypeId::SHARED
+                | TypeId::LIST
+                | TypeId::BYTE_LIST
+                | TypeId::MAP
+                | TypeId::SET
+                | TypeId::DEQUE
+                | TypeId::TEXT
+                | TypeId::CHANNEL
+        ) {
+            return None;
+        }
+        let descriptor = self.get_type(type_id)?;
+        if descriptor.kind == TypeKind::Protocol {
+            return None;
+        }
+        let type_name = self.get_string(descriptor.name)?;
+        let (qualifier, member) = selector.rsplit_once('.')?;
+        let owner = declaration_origin(&self.name, descriptor.origin_module, |id| {
+            self.get_string(id)
+        })
+        .ok()
+        .unwrap_or("");
+        let qualified_type = if owner.is_empty() {
+            type_name.to_string()
+        } else {
+            qualify_module_name(owner, type_name)
+        };
+        if qualifier != type_name && qualifier != qualified_type {
+            return None;
+        }
+        // Tier-0 checks `static_protocol_method` before inherent lookup.
+        match self.static_protocol_method(type_id, selector, argc) {
+            Ok(Some(id)) => {
+                let target = self.get_function(id)?;
+                if target.has_source_body
+                    && target.has_definition()
+                    && !target.is_generic
+                    && target.type_params.is_empty()
+                    && target.params.len() == usize::from(argc)
+                    && !target
+                        .params
+                        .first()
+                        .is_some_and(|p| self.get_string(p.name) == Some("self"))
+                {
+                    return Some(smallvec::smallvec![id]);
+                }
+                return None;
+            }
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        let canonical = format!("{qualified_type}.{member}");
+        let target_id = self.find_function_by_name(&canonical)?;
+        // Must agree with Tier-0's `{type_name}.{member}` lookup.
+        if self.find_function_by_name(&format!("{type_name}.{member}")) != Some(target_id) {
+            return None;
+        }
+        let target = self.get_function(target_id)?;
+        let owned_by_type = target.parent_type == Some(type_id)
+            || target.source_receiver == Some(TypeRef::Concrete(type_id));
+        if !owned_by_type
+            || !target.has_source_body
+            || !target.has_definition()
+            || target.is_generic
+            || !target.type_params.is_empty()
+            || target.params.len() != usize::from(argc)
+            || target
+                .params
+                .first()
+                .is_some_and(|p| self.get_string(p.name) == Some("self"))
+        {
+            return None;
+        }
+        // Must be unambiguous under Tier-1 Strategy 2's `.{selector}` suffix lookup.
+        let mut suffix_matches = self
+            .functions_with_suffix(selector)
+            .filter(|(_, f, _)| f.has_definition());
+        let first = suffix_matches.next()?;
+        if first.0 != target_id || suffix_matches.next().is_some() {
+            return None;
+        }
+        Some(smallvec::smallvec![target_id])
+    }
+
     /// Resolve a source instance method encoded with the short spelling of a scalar.
     /// A competing declaration requires an exact selector from the producer.
     pub fn scalar_instance_method(&self, selector: &str, argc: u8) -> Option<FunctionId> {

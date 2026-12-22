@@ -50,7 +50,7 @@ mod rdtscp;
 mod callable_lifecycle;
 mod target_query;
 mod environment;
-mod field_carrier;
+pub(super) mod field_carrier;
 mod foreign_record;
 mod flat_record;
 mod volatile_block;
@@ -2995,6 +2995,10 @@ fn lower_instruction_impl<'ctx>(
             }
             if type_ref.is_generic() {
                 return refuse_unresolved_witness(ctx, *dst);
+            }
+            if let TypeRef::Concrete(type_id) = type_ref {
+                ctx.pending_static_type_receiver =
+                    Some((ctx.current_vbc_instr_idx(), *dst, *type_id));
             }
             let llvm_val = ctx.types().ptr_type().const_null();
             ctx.set_register(dst.0, llvm_val.into());
@@ -6234,7 +6238,9 @@ fn lower_instruction_impl<'ctx>(
                 || ctx.is_chan_register(ref_reg.0)
                 || ctx.is_text_register(ref_reg.0)
                 || ctx.is_string_register(ref_reg.0)
-                || ctx.get_obj_register_type(ref_reg.0).is_some();
+                || ctx
+                    .get_obj_register_type(ref_reg.0)
+                    .is_some_and(|n| !field_carrier::is_transparent_scalar_name(ctx.vbc_module(), n));
 
             if is_inline || is_value_type_ptr {
                 // Inline struct pointer (from offset() into array) OR a
@@ -11182,15 +11188,22 @@ fn is_shared_wrapper(type_name: &str) -> bool {
 /// - Strategy 4: Direct LLVM function call
 /// The current native ABI passes scalar references as cell addresses and
 /// record references as object handles. Use the declaration, never callee names.
-fn parameter_uses_cell_address(callee: &verum_vbc::module::FunctionDescriptor, index: usize) -> bool {
+fn parameter_uses_cell_address(
+    module: Option<&verum_vbc::VbcModule>,
+    callee: &verum_vbc::module::FunctionDescriptor,
+    index: usize,
+) -> bool {
     // The slot ABI of both `fn` and `&fn` is a word. The source declaration
     // tells a caller whether to pass the field value or the callable slot.
-    callee.params.get(index).is_some_and(|param| type_uses_cell_address(&param.type_ref))
+    callee
+        .params
+        .get(index)
+        .is_some_and(|param| type_uses_cell_address(module, &param.type_ref))
         || matches!(callee.semantic_parameter_types().and_then(|params| params.get(index)),
             Some(Some(TypeRef::Reference { inner, .. })) if matches!(&**inner, TypeRef::Function { .. }))
 }
 
-fn type_uses_cell_address(ty: &TypeRef) -> bool {
+fn type_uses_cell_address(module: Option<&verum_vbc::VbcModule>, ty: &TypeRef) -> bool {
     use verum_vbc::types::{TypeId, TypeRef};
     match ty {
         TypeRef::Reference { inner, tier, .. } => {
@@ -11200,6 +11213,7 @@ fn type_uses_cell_address(ty: &TypeRef) -> bool {
                     TypeId::INT | TypeId::FLOAT | TypeId::BOOL | TypeId::U8 |
                     TypeId::I8 | TypeId::U16 | TypeId::I16 | TypeId::U32 |
                     TypeId::I32 | TypeId::U64 | TypeId::F32 | TypeId::PTR))
+                || module.is_some_and(|m| field_carrier::is_transparent_scalar_type_ref(m, inner))
         }
         _ => false,
     }
@@ -11236,7 +11250,7 @@ fn declared_call_arguments<'ctx>(
         ctx.require_list_slot_argument(declaration, index, register)?;
         let mut value = ctx.get_register(register.0)?;
         let mut view = ArgumentView::Register(register.0);
-        if parameter_uses_cell_address(declaration, index) {
+        if parameter_uses_cell_address(ctx.vbc_module(), declaration, index) {
             view = ArgumentView::FieldCellOrRegister(register.0);
             value = field_address_or_value(ctx, register.0, value, "refield_arg_addr")?;
             if let Some(place) = indexed_callback::declared(ctx, declaration, index, register, value)? {
@@ -11348,7 +11362,7 @@ fn returned_tuple_cells(
         for (index, field) in fields.iter().enumerate() {
             // Only established scalar and callable argument conventions select
             // the cell. A generic parameter must be specialized first.
-            if type_uses_cell_address(field)
+            if type_uses_cell_address(ctx.vbc_module(), field)
                 || matches!(field, TypeRef::Reference { inner, .. }
                     if matches!(inner.as_ref(), TypeRef::Function { .. }))
             {
@@ -15505,6 +15519,13 @@ fn lower_call_method<'ctx>(
     // makes lower_call's "leak-proof by construction" claim true.
     let mut call_witness = ctx.take_pending_call_witness();
     let receiver_declaration = ctx.pending_method_receiver.take();
+    let static_type_receiver = ctx
+        .pending_static_type_receiver
+        .take()
+        .filter(|(load_pc, load_dst, _)| {
+            *load_dst == receiver && *load_pc + 1 == ctx.current_vbc_instr_idx()
+        })
+        .map(|(_, _, type_id)| type_id);
     let vbc_mod = ctx.vbc_module().or_internal("CallM requires VBC module for method resolution")?;
 
     // method_id is a StringId (method name), NOT a FunctionId.
@@ -15614,6 +15635,26 @@ fn lower_call_method<'ctx>(
         return lower_selected_method(
             ctx, dst, receiver, args, name, Some(target),
             Some(target.return_type.clone()), call_witness.as_deref(), false,
+        );
+    }
+    if let Some(type_id) = static_type_receiver
+        && let Some(target) = vbc_mod
+            .source_static_type_method(type_id, &method_name_str, args.count)
+            .and_then(|id| vbc_mod.get_function(id))
+    {
+        let name = vbc_mod
+            .get_string(target.name)
+            .or_internal("selected static type method has no name")?;
+        return lower_selected_method(
+            ctx,
+            dst,
+            receiver,
+            args,
+            name,
+            Some(target),
+            Some(target.return_type.clone()),
+            call_witness.as_deref(),
+            false,
         );
     }
 
@@ -20998,6 +21039,111 @@ fn lower_call_method<'ctx>(
 
 /// Emit the selected method through the same argument/result ABI whether the
 /// source declaration selected it directly or legacy dispatch resolved it.
+fn param_is_ref_scalar(
+    vbc: &verum_vbc::VbcModule,
+    fd: &verum_vbc::module::FunctionDescriptor,
+    index: usize,
+) -> bool {
+    let check_ty = |ty: &verum_vbc::types::TypeRef| {
+        matches!(
+            ty,
+            verum_vbc::types::TypeRef::Reference { inner, .. }
+                if matches!(
+                    inner.as_ref(),
+                    verum_vbc::types::TypeRef::Concrete(tid)
+                        if matches!(
+                            *tid,
+                            verum_vbc::types::TypeId::INT
+                                | verum_vbc::types::TypeId::FLOAT
+                                | verum_vbc::types::TypeId::BOOL
+                                | verum_vbc::types::TypeId::U8
+                                | verum_vbc::types::TypeId::I8
+                                | verum_vbc::types::TypeId::U16
+                                | verum_vbc::types::TypeId::I16
+                                | verum_vbc::types::TypeId::U32
+                                | verum_vbc::types::TypeId::I32
+                                | verum_vbc::types::TypeId::U64
+                                | verum_vbc::types::TypeId::F32
+                        )
+                ) || field_carrier::is_transparent_scalar_type_ref(vbc, inner)
+        )
+    };
+    fd.params.get(index).is_some_and(|p| check_ty(&p.type_ref))
+        || fd
+            .semantic_parameter_types()
+            .and_then(|params| params.get(index))
+            .and_then(|opt| opt.as_ref())
+            .is_some_and(check_ty)
+}
+
+/// Collect parameter indices whose bodies read THROUGH their argument via
+/// `Deref`, including bounded forwarding wrappers (e.g. `PartialEq.ne`
+/// forwarding `other` through `Mov` registers to `TypeId.eq`).
+fn function_deref_params(
+    vbc: &verum_vbc::VbcModule,
+    fd: &verum_vbc::module::FunctionDescriptor,
+    param_count: usize,
+    depth: u8,
+) -> Vec<bool> {
+    let n = param_count.min(8);
+    let mut derefs = vec![false; n];
+    let Some(instrs) = fd.instructions.as_ref() else {
+        return derefs;
+    };
+    let mut written = vec![false; n];
+    // Track which register holds an unmodified copy of parameter `p` (up to
+    // 32 registers) so small forwarding wrappers like `PartialEq.ne` propagate
+    // callee deref requirements back to the caller.
+    let mut origin: [Option<usize>; 32] = [None; 32];
+    for p in 0..n {
+        origin[p] = Some(p);
+    }
+    for ins in instrs.iter().take(16) {
+        match ins {
+            verum_vbc::Instruction::Deref { ref_reg, .. } => {
+                if let Some(p) = origin.get(ref_reg.0 as usize).copied().flatten()
+                    && p < n
+                    && !written[p]
+                {
+                    derefs[p] = true;
+                }
+            }
+            verum_vbc::Instruction::Mov { dst, src } => {
+                let src_origin = origin.get(src.0 as usize).copied().flatten();
+                if (dst.0 as usize) < n {
+                    written[dst.0 as usize] = true;
+                }
+                if (dst.0 as usize) < origin.len() {
+                    origin[dst.0 as usize] = src_origin;
+                }
+            }
+            verum_vbc::Instruction::Call { dst, func_id, args } if depth < 2 => {
+                if let Some(callee) = vbc.get_function(verum_vbc::module::FunctionId(*func_id)) {
+                    let callee_derefs =
+                        function_deref_params(vbc, callee, callee.params.len(), depth + 1);
+                    for (ci, arg_reg) in args.iter().enumerate() {
+                        if callee_derefs.get(ci).copied().unwrap_or(false)
+                            && let Some(p) = origin.get(arg_reg.0 as usize).copied().flatten()
+                            && p < n
+                            && !written[p]
+                        {
+                            derefs[p] = true;
+                        }
+                    }
+                }
+                if (dst.0 as usize) < n {
+                    written[dst.0 as usize] = true;
+                }
+                if (dst.0 as usize) < origin.len() {
+                    origin[dst.0 as usize] = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    derefs
+}
+
 fn lower_selected_method<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     dst: Reg,
@@ -21074,30 +21220,7 @@ fn lower_selected_method<'ctx>(
                 .and_then(|ix| ix.find_by_name(&func_name))
                 .and_then(|entry| vbc.functions.get(entry.index))
                 .is_some_and(|fd| {
-                    let sig_says_ref_scalar = fd.params.first().is_some_and(|p| {
-                        matches!(
-                            &p.type_ref,
-                            verum_vbc::types::TypeRef::Reference { inner, .. }
-                                if matches!(
-                                    inner.as_ref(),
-                                    verum_vbc::types::TypeRef::Concrete(tid)
-                                        if matches!(
-                                            *tid,
-                                            verum_vbc::types::TypeId::INT
-                                                | verum_vbc::types::TypeId::FLOAT
-                                                | verum_vbc::types::TypeId::BOOL
-                                                | verum_vbc::types::TypeId::U8
-                                                | verum_vbc::types::TypeId::I8
-                                                | verum_vbc::types::TypeId::U16
-                                                | verum_vbc::types::TypeId::I16
-                                                | verum_vbc::types::TypeId::U32
-                                                | verum_vbc::types::TypeId::I32
-                                                | verum_vbc::types::TypeId::U64
-                                                | verum_vbc::types::TypeId::F32
-                                        )
-                                )
-                        )
-                    });
+                    let sig_says_ref_scalar = param_is_ref_scalar(vbc, fd, 0);
                     let body_derefs_param0 = fd.instructions.as_ref().is_some_and(|instrs| {
                         for ins in instrs.iter().take(8) {
                             match ins {
@@ -21128,12 +21251,15 @@ fn lower_selected_method<'ctx>(
                     // register must not be a tracked heap object (records
                     // pass their pointer as self legitimately).
                     (sig_says_ref_scalar || body_derefs_param0)
-                        && ctx.get_obj_register_type(receiver.0).is_none()
+                        && ctx
+                            .get_obj_register_type(receiver.0)
+                            .is_none_or(|n| field_carrier::is_transparent_scalar_name(Some(vbc), n))
                         && !ctx.is_struct_register(receiver.0)
                 })
         });
     if callee_wants_scalar_ref_self
         && !ctx.is_ref_param_register(receiver.0)
+        && !ctx.tracks_field_reference(receiver.0)
         && ctx.get_gete_element_ptr(receiver.0).is_none()
     {
         let i64_type = ctx.types().i64_type();
@@ -21166,28 +21292,7 @@ fn lower_selected_method<'ctx>(
             ctx.func_name_index()
                 .and_then(|ix| ix.find_by_name(&func_name))
                 .and_then(|entry| vbc.functions.get(entry.index))
-                .and_then(|fd| fd.instructions.as_ref())
-                .map(|instrs| {
-                    let n = param_count.min(8);
-                    let mut derefs = vec![false; n];
-                    let mut written = vec![false; n];
-                    for ins in instrs.iter().take(16) {
-                        match ins {
-                            verum_vbc::Instruction::Deref { ref_reg, .. }
-                                if (ref_reg.0 as usize) < n && !written[ref_reg.0 as usize] =>
-                            {
-                                derefs[ref_reg.0 as usize] = true;
-                            }
-                            verum_vbc::Instruction::Mov { dst, .. }
-                                if (dst.0 as usize) < n =>
-                            {
-                                written[dst.0 as usize] = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    derefs
-                })
+                .map(|fd| function_deref_params(vbc, fd, param_count, 0))
         })
         .unwrap_or_default();
 
@@ -21196,7 +21301,9 @@ fn lower_selected_method<'ctx>(
             .and_then(|entry| vbc.functions.get(entry.index))
     });
     if param_count > args.count as usize {
-        if let Some(fd) = cell_declaration.filter(|fd| parameter_uses_cell_address(fd, 0)) {
+        if let Some(fd) = cell_declaration
+            .filter(|fd| parameter_uses_cell_address(ctx.vbc_module(), fd, 0))
+        {
             let selected = field_address_or_value(ctx, receiver.0, receiver_val, "refield_self_addr")?;
             receiver_view = receiver_view.after_field_selection(receiver_val, selected);
             receiver_val = selected;
@@ -21217,11 +21324,18 @@ fn lower_selected_method<'ctx>(
         let mut v = ctx.get_register(r.0)?;
         let mut view = super::native_call::ArgumentView::Register(r.0);
         let pidx = ai + param_offset;
-        let wants_deref = deref_params.get(pidx).copied().unwrap_or(false);
+        let sig_says_ref_scalar = cell_declaration.is_some_and(|fd| {
+            ctx.vbc_module()
+                .is_some_and(|vbc| param_is_ref_scalar(vbc, fd, pidx))
+        });
+        let wants_deref = deref_params.get(pidx).copied().unwrap_or(false) || sig_says_ref_scalar;
         if wants_deref
             && !ctx.is_ref_param_register(r.0)
+            && !ctx.tracks_field_reference(r.0)
             && ctx.get_gete_element_ptr(r.0).is_none()
-            && ctx.get_obj_register_type(r.0).is_none()
+            && ctx
+                .get_obj_register_type(r.0)
+                .is_none_or(|n| field_carrier::is_transparent_scalar_name(ctx.vbc_module(), n))
             && !ctx.is_struct_register(r.0)
             && v.is_int_value()
         {
@@ -21239,7 +21353,9 @@ fn lower_selected_method<'ctx>(
             v = addr.into();
             view = super::native_call::ArgumentView::TemporaryCell(r.0);
         }
-        if let Some(fd) = cell_declaration.filter(|fd| parameter_uses_cell_address(fd, pidx)) {
+        if let Some(fd) = cell_declaration
+            .filter(|fd| parameter_uses_cell_address(ctx.vbc_module(), fd, pidx))
+        {
             let selected = field_address_or_value(ctx, r.0, v, "refield_arg_addr")?;
             view = view.after_field_selection(v, selected);
             v = selected;
@@ -30351,7 +30467,9 @@ fn lower_field_named_dynamic<'ctx>(
             .or_llvm_err()?;
         match value_i64 {
             Some(v) => {
-                let stored = if let Some(source) = value.filter(|_| type_uses_cell_address(field_type)) {
+                let stored = if let Some(source) = value
+                    .filter(|_| type_uses_cell_address(ctx.vbc_module(), field_type))
+                {
                     field_address_or_value(ctx, source.0, v.into(), "stored_field_reference")?
                 } else { v.into() };
                 ctx.builder().build_store(slot_ptr, stored).or_llvm_err()?;
@@ -39252,8 +39370,13 @@ fn wrapped_payload_is_slot_address(instrs: &[verum_vbc::Instruction]) -> bool {
             // is not allowed to be wrong.
             match prev {
                 I::Mov { dst, src } if dst.0 == r => r = src.0,
-                I::GetF { dst, .. } if dst.0 == r => {
-                    from_getf = true;
+                I::GetF { dst, obj, .. } if dst.0 == r => {
+                    // Only `self.<ptr_field>` (e.g. `ListIter.next`'s `self.ptr`)
+                    // carries an iterator slot address. Tuple projections from a
+                    // local `GetVariantData` (e.g. `Map.get_ref_by_owned_key`'s
+                    // `pair.1`) already carry the returned reference/object handle
+                    // and peeling them reads the object header word.
+                    from_getf = *obj == Reg(0);
                     break;
                 }
                 // `GetVariantDataRef` yields the field's ADDRESS since
@@ -43600,7 +43723,9 @@ fn lower_set_field<'ctx>(
             field_carrier::field_type(owner, args, field_idx)?
         };
         if ctx.tracks_field_reference(value.0)
-            && selected.as_ref().is_some_and(type_uses_cell_address)
+            && selected
+                .as_ref()
+                .is_some_and(|ty| type_uses_cell_address(Some(module), ty))
         {
             new_val = field_address_or_value(ctx, value.0, new_val, "stored_field_reference")?;
         } else if selected.as_ref().is_some_and(|ty| {
@@ -44640,7 +44765,9 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
             || ctx.is_chan_register(src.0)
             || ctx.is_struct_register(src.0)
             || ctx.is_inline_struct_register(src.0)
-            || ctx.get_obj_register_type(src.0).is_some()
+            || ctx
+                .get_obj_register_type(src.0)
+                .is_some_and(|n| !field_carrier::is_transparent_scalar_name(ctx.vbc_module(), n))
             || ctx.get_maybe_inner_type(src.0).is_some()
             || ctx.is_variant_register(src.0)
             // Sticky VBC-authored type hints (register_type_hints
@@ -44753,7 +44880,9 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
             || ctx.is_chan_register(src.0)
             || ctx.is_struct_register(src.0)
             || ctx.is_inline_struct_register(src.0)
-            || ctx.get_obj_register_type(src.0).is_some()
+            || ctx
+                .get_obj_register_type(src.0)
+                .is_some_and(|n| !field_carrier::is_transparent_scalar_name(ctx.vbc_module(), n))
             || ctx.get_maybe_inner_type(src.0).is_some()
             || ctx.is_variant_register(src.0)
             // Sticky VBC-authored type hints (register_type_hints
@@ -44839,7 +44968,11 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
         ctx.mark_binaryheap_register(dst.0);
     }
     if let Some(tn) = ctx.get_obj_register_type(src.0).map(|s| s.to_string()) {
-        ctx.set_obj_register_type(dst.0, tn);
+        if field_carrier::is_transparent_scalar_name(ctx.vbc_module(), &tn) {
+            ctx.set_scalar_register_type(dst.0, tn);
+        } else {
+            ctx.set_obj_register_type(dst.0, tn);
+        }
     }
     Ok(())
 }
@@ -44936,7 +45069,9 @@ fn lower_storage_borrow<'ctx>(
                 || ctx.is_chan_register(src.0)
                 || ctx.is_struct_register(src.0)
                 || ctx.is_inline_struct_register(src.0)
-                || ctx.get_obj_register_type(src.0).is_some()
+                || ctx
+                    .get_obj_register_type(src.0)
+                    .is_some_and(|n| !field_carrier::is_transparent_scalar_name(ctx.vbc_module(), n))
                 || ctx.get_maybe_inner_type(src.0).is_some()
                 || ctx.is_variant_register(src.0)
                 // Sticky VBC-authored type hints (register_type_hints
@@ -45088,7 +45223,11 @@ fn lower_storage_borrow<'ctx>(
         ctx.mark_binaryheap_register(dst.0);
     }
     if let Some(tn) = ctx.get_obj_register_type(src.0).map(|s| s.to_string()) {
-        ctx.set_obj_register_type(dst.0, tn);
+        if field_carrier::is_transparent_scalar_name(ctx.vbc_module(), &tn) {
+            ctx.set_scalar_register_type(dst.0, tn);
+        } else {
+            ctx.set_obj_register_type(dst.0, tn);
+        }
     }
     if let Some(type_args) = ctx.get_generic_type_args(src.0).cloned() {
         ctx.set_generic_type_args(dst.0, type_args);

@@ -3898,6 +3898,14 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                                 }
                                 (s.to_string(), was_ref)
                             });
+                        let transparent_scalar_ref = carried.as_ref().and_then(|(name, was_ref)| {
+                            (*was_ref
+                                && super::instruction::field_carrier::is_transparent_scalar_name(
+                                    Some(vbc_module),
+                                    name,
+                                ))
+                            .then(|| name.clone())
+                        });
                         let nominal = carried.filter(|(name, was_ref)| {
                             vbc_module.types.iter().any(|td| {
                                 // A REFERENCE to a transparent wrapper must NOT
@@ -3919,8 +3927,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                                             && td.fields.len() == 1))
                             })
                         });
-                        match nominal.map(|(name, _)| name) {
-                            Some(name) => {
+                        match (nominal.map(|(name, _)| name), transparent_scalar_ref) {
+                            (Some(name), _) => {
                                 if std::env::var("VERUM_TRACE_PARAMMARK").is_ok() {
                                     eprintln!(
                                         "[parammark] {} p{} PTR recovered as newtype '{}' via carry",
@@ -3929,7 +3937,11 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                                 }
                                 ctx.set_obj_register_type(reg, name);
                             }
-                            None => {
+                            (None, Some(name)) => {
+                                ctx.mark_ref_param_register(reg);
+                                ctx.set_scalar_register_type(reg, name);
+                            }
+                            (None, None) => {
                                 // A ZERO MUST SAY WHICH CONDITION REFUSED.
                                 // The success trace alone cannot tell "the
                                 // carry was empty" from "no type of that name"
@@ -4006,14 +4018,24 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         match unwrapped {
                             TypeRef::Concrete(tid) => {
                                 if let Some(type_name) = vbc_module.get_type_name(*tid) {
-                                    if !is_primitive_type_name(&type_name) {
+                                    if super::instruction::field_carrier::is_transparent_scalar_type_ref(
+                                        vbc_module, unwrapped,
+                                    ) {
+                                        ctx.mark_ref_param_register(reg);
+                                        ctx.set_scalar_register_type(reg, type_name);
+                                    } else if !is_primitive_type_name(&type_name) {
                                         ctx.set_obj_register_type(reg, type_name);
                                     }
                                 }
                             }
                             TypeRef::Instantiated { base, .. } => {
                                 if let Some(type_name) = vbc_module.get_type_name(*base) {
-                                    if !is_primitive_type_name(&type_name) {
+                                    if super::instruction::field_carrier::is_transparent_scalar_type_ref(
+                                        vbc_module, unwrapped,
+                                    ) {
+                                        ctx.mark_ref_param_register(reg);
+                                        ctx.set_scalar_register_type(reg, type_name);
+                                    } else if !is_primitive_type_name(&type_name) {
                                         ctx.set_obj_register_type(reg, type_name);
                                     }
                                 }
@@ -4832,6 +4854,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     ctx.position_at_end(block);
                     ctx.enter_array_storage_block(&vbc_func.instructions[instr_idx - 1]);
                     ctx.clear_callable_producers();
+                    ctx.pending_static_type_receiver = None;
                     _current_block_start_idx = instr_idx;
                 }
             }

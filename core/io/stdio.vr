@@ -171,24 +171,41 @@ implement Read for StdinLock {
     }
 }
 
+// Packed byte-staging helper kept separate from `List<Byte>` methods so every
+// generic container operand inside the loop is a stable slice parameter for
+// Tier-1 AOT storage verification (T5588).
+fn stdin_read_staged(fd: FileDesc, @noescape buf: &mut [Byte], count: Int) -> IoResult<Int> {
+    let mut packed: [Byte; STDIN_BUFFER_SIZE] = [0_u8; STDIN_BUFFER_SIZE];
+    let limit = if count < STDIN_BUFFER_SIZE { count } else { STDIN_BUFFER_SIZE };
+    match sys_read(fd, &mut packed[..limit]) {
+        Result.Ok(n) => {
+            if n < 0 || n > limit { return Result.Err(StreamError.new(IoErrorKind.Other)); }
+            let mut index = 0;
+            while index < n { buf[index] = packed[index]; index = index + 1; }
+            Result.Ok(n)
+        }
+        Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+    }
+}
+
 implement BufRead for StdinLock {
     fn fill_buf(&mut self) -> IoResult<&[Byte]> {
         if self.buf_pos >= self.buffer.len() {
             // Need to read more
             self.buffer.clear();
             self.buf_pos = 0;
-
-            let mut tmp = [0_u8; STDIN_BUFFER_SIZE];
+            while self.buffer.len() < STDIN_BUFFER_SIZE {
+                self.buffer.push(0_u8);
+            }
             let fd = FileDesc.STDIN;
-            match sys_read(fd, &mut tmp) {
+            match stdin_read_staged(fd, self.buffer.as_mut_slice(), STDIN_BUFFER_SIZE) {
                 Result.Ok(n) => {
-                    if n > 0 {
-                        // EXTSLICE-1 discipline: byte-by-byte push.
-                        let mut __i = 0;
-                        while __i < n { self.buffer.push(tmp[__i]); __i = __i + 1; }
-                    }
+                    self.buffer.truncate(n);
                 }
-                Result.Err(e) => return Result.Err(StreamError.from_raw_os_error(e.code)),
+                Result.Err(e) => {
+                    self.buffer.clear();
+                    return Result.Err(e);
+                }
             }
         }
 

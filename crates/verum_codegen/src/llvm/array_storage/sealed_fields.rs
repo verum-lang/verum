@@ -12,10 +12,10 @@ use verum_vbc::{
     array_storage::ArrayResultFact as Fact,
     encoding::{PackedArrayLayout, decode_record_field_projection},
     instruction::{
-        CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg, SyncSubOpcode, SysSubOpcode,
-        SystemSubOpcode, TextSubOpcode, TimeSubOpcode,
+        CbgrSubOpcode, GpuSubOpcode, Instruction as I, MemSubOpcode, Reg, SyncSubOpcode,
+        SysSubOpcode, SystemSubOpcode, TextSubOpcode, TimeSubOpcode,
     },
-    module::{ParamDescriptor, VbcModule},
+    module::{FunctionDescriptor, ParamDescriptor, VbcModule},
     types::{StringId, TypeId, TypeKind, TypeParamId, TypeRef},
     value::Capabilities,
 };
@@ -120,6 +120,40 @@ impl TypeLat {
                 true
             }
             (Self::Known(x), Self::Known(y)) if x == y => false,
+            (
+                Self::Known(TypeRef::Instantiated {
+                    base: b1,
+                    args: a1,
+                }),
+                Self::Known(TypeRef::Instantiated {
+                    base: b2,
+                    args: a2,
+                }),
+            ) if *b1 == TypeId::MAYBE && *b2 == TypeId::MAYBE => {
+                // `Maybe.None` (`args: []`) carries no payload; joining with
+                // `Maybe.Some(T)` (`args: [T]`) preserves `Maybe<T>` soundly.
+                if a1.is_empty() && a2.len() == 1 {
+                    *self = Self::Known(TypeRef::Instantiated {
+                        base: TypeId::MAYBE,
+                        args: a2.clone(),
+                    });
+                    true
+                } else if a2.is_empty() && a1.len() == 1 {
+                    false
+                } else {
+                    let mut v = List::new();
+                    v.push(TypeRef::Instantiated {
+                        base: *b1,
+                        args: a1.clone(),
+                    });
+                    v.push(TypeRef::Instantiated {
+                        base: *b2,
+                        args: a2.clone(),
+                    });
+                    *self = Self::AnyOf(v);
+                    true
+                }
+            }
             (Self::Known(TypeRef::Tuple(xs)), Self::Known(TypeRef::Tuple(ys)))
                 if xs.len() == ys.len() =>
             {
@@ -184,8 +218,13 @@ impl TypeLat {
 fn variant_field_payloads(module: &VbcModule, ty: &TypeRef, field_idx: u32) -> TypeLat {
     match peel_ref(ty) {
         TypeRef::Instantiated { base, args } => {
-            if *base == TypeId::MAYBE && args.len() == 1 && field_idx == 0 {
-                return TypeLat::Known(args[0].clone());
+            if *base == TypeId::MAYBE && field_idx == 0 {
+                if args.is_empty() {
+                    return TypeLat::Top;
+                }
+                if args.len() == 1 {
+                    return TypeLat::Known(args[0].clone());
+                }
             }
             if *base == TypeId::RESULT && args.len() == 2 && field_idx == 0 {
                 let mut out = List::new();
@@ -526,10 +565,363 @@ impl RegState {
     }
 }
 
+fn builtin_container_leaf(id: TypeId) -> Maybe<&'static str> {
+    match id {
+        TypeId::LIST => Some("List"),
+        TypeId::MAP => Some("Map"),
+        TypeId::SET => Some("Set"),
+        TypeId::TEXT => Some("Text"),
+        TypeId::DEQUE => Some("Deque"),
+        TypeId::MAYBE => Some("Maybe"),
+        TypeId::RESULT => Some("Result"),
+        TypeId::HEAP => Some("Heap"),
+        TypeId::SHARED => Some("Shared"),
+        TypeId::RANGE => Some("Range"),
+        _ => None,
+    }
+}
+
+fn type_leaf_name<'a>(module: &'a VbcModule, id: TypeId) -> Maybe<&'a str> {
+    if let Some(b) = builtin_container_leaf(id) {
+        return Some(b);
+    }
+    let desc = module.get_type(id)?;
+    let raw = module.get_string(desc.name)?;
+    Some(raw.rsplit('.').next().unwrap_or(raw))
+}
+
+fn type_ref_contains_generic(ty: &TypeRef, depth: usize) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    match ty {
+        TypeRef::Generic(_) => true,
+        TypeRef::Concrete(_)
+        | TypeRef::ConstValue(_)
+        | TypeRef::ConstSequence(_)
+        | TypeRef::Dynamic(_) => false,
+        TypeRef::Reference { inner, .. }
+        | TypeRef::Slice(inner)
+        | TypeRef::Array { element: inner, .. } => type_ref_contains_generic(inner, depth + 1),
+        TypeRef::Instantiated { args, .. } => {
+            args.iter().any(|a| type_ref_contains_generic(a, depth + 1))
+        }
+        TypeRef::Tuple(elems) => elems.iter().any(|e| type_ref_contains_generic(e, depth + 1)),
+        TypeRef::Function {
+            params,
+            return_type,
+            ..
+        }
+        | TypeRef::Rank2Function {
+            params,
+            return_type,
+            ..
+        } => {
+            params.iter().any(|p| type_ref_contains_generic(p, depth + 1))
+                || type_ref_contains_generic(return_type, depth + 1)
+        }
+        TypeRef::AssociatedProjection { base, args, .. } => {
+            type_ref_contains_generic(base, depth + 1)
+                || args.iter().any(|a| type_ref_contains_generic(a, depth + 1))
+        }
+        TypeRef::RecordFieldProjection { .. } => false,
+    }
+}
+
+fn iter_element_type(module: &VbcModule, ty: &TypeRef, depth: usize) -> Maybe<TypeRef> {
+    if depth > 4 {
+        return None;
+    }
+    match peel_ref(ty) {
+        TypeRef::Slice(inner) | TypeRef::Array { element: inner, .. } => Some((**inner).clone()),
+        TypeRef::Instantiated { base, args } if args.len() == 1 => {
+            let leaf = type_leaf_name(module, *base);
+            if matches!(leaf, Some("Enumerate" | "EnumerateIter")) {
+                let inner = iter_element_type(module, &args[0], depth + 1)?;
+                return Some(TypeRef::Tuple(vec![TypeRef::Concrete(TypeId::INT), inner]));
+            }
+            if matches!(
+                *base,
+                TypeId::LIST | TypeId::SET | TypeId::DEQUE | TypeId::RANGE
+            ) || leaf.is_some_and(|l| {
+                l.ends_with("Iter")
+                    || l.ends_with("IterMut")
+                    || l == "IntoIter"
+                    || l == "Drain"
+            }) {
+                return Some(args[0].clone());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+struct MethodIndex<'a> {
+    by_exact_name: Map<&'a str, List<&'a FunctionDescriptor>>,
+    by_owner_bare: Map<(TypeId, &'a str), List<&'a FunctionDescriptor>>,
+    by_leaf_bare: Map<(&'a str, &'a str), List<&'a FunctionDescriptor>>,
+    enumerate_tid: Maybe<TypeId>,
+}
+
+impl<'a> MethodIndex<'a> {
+    fn build(module: &'a VbcModule) -> Self {
+        let mut by_exact_name: Map<&'a str, List<&'a FunctionDescriptor>> = Map::new();
+        let mut by_owner_bare: Map<(TypeId, &'a str), List<&'a FunctionDescriptor>> = Map::new();
+        let mut by_leaf_bare: Map<(&'a str, &'a str), List<&'a FunctionDescriptor>> = Map::new();
+        let enumerate_tid = module.types.iter().find_map(|desc| {
+            let name = module.get_string(desc.name)?;
+            let leaf = name.rsplit('.').next().unwrap_or(name);
+            (matches!(leaf, "Enumerate" | "EnumerateIter") && desc.type_params.len() == 1)
+                .then_some(desc.id)
+        });
+
+        for fd in &module.functions {
+            let Some(full) = module.get_string(fd.name) else {
+                continue;
+            };
+            // Skip specialized clones (`$mono$...`) from method return index;
+            // the generic/source declaration carries the canonical signature.
+            if full.contains("$mono$") {
+                continue;
+            }
+            by_exact_name.entry(full).or_default().push(fd);
+            let mut parts = full.rsplit('.');
+            let bare = parts.next().unwrap_or(full);
+            let owner_leaf = parts.next();
+            if let Some(parent) = fd.parent_type {
+                by_owner_bare.entry((parent, bare)).or_default().push(fd);
+            }
+            if let Some(leaf) = owner_leaf {
+                by_leaf_bare.entry((leaf, bare)).or_default().push(fd);
+            }
+        }
+
+        Self {
+            by_exact_name,
+            by_owner_bare,
+            by_leaf_bare,
+            enumerate_tid,
+        }
+    }
+
+    fn resolve_return(
+        &self,
+        module: &VbcModule,
+        recv_ty: &TypeRef,
+        method_id: u32,
+        arg_count: u8,
+        first_arg_ty: Option<&TypeLat>,
+        witness_args: Option<&[TypeRef]>,
+    ) -> TypeLat {
+        let (base_tid, recv_args): (TypeId, &[TypeRef]) = match peel_ref(recv_ty) {
+            TypeRef::Concrete(tid) => (*tid, &[]),
+            TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
+            _ => return TypeLat::Conflict,
+        };
+        if matches!(base_tid, TypeId::UNIT | TypeId::PTR) {
+            return TypeLat::Conflict;
+        }
+        if let Some(desc) = module.get_type(base_tid)
+            && desc.kind == TypeKind::Protocol
+        {
+            return TypeLat::Conflict;
+        }
+        let Some(method_name) = module.get_string(StringId(method_id)) else {
+            return TypeLat::Conflict;
+        };
+        let expected_arity = 1 + usize::from(arg_count);
+        let owner_leaf = type_leaf_name(module, base_tid);
+        let bare = method_name.rsplit('.').next().unwrap_or(method_name);
+
+        // Concrete standard-library `Result<T, E>.map_err(f)` / `.map(f)` when
+        // the callback argument has a known function signature.
+        if base_tid == TypeId::RESULT
+            && recv_args.len() == 2
+            && arg_count == 1
+            && let Some(TypeLat::Known(arg0)) = first_arg_ty
+            && let TypeRef::Function { return_type, .. } | TypeRef::Rank2Function { return_type, .. } =
+                peel_ref(arg0)
+        {
+            if bare == "map_err" {
+                return TypeLat::Known(TypeRef::Instantiated {
+                    base: TypeId::RESULT,
+                    args: vec![recv_args[0].clone(), (**return_type).clone()],
+                });
+            }
+            if bare == "map" {
+                return TypeLat::Known(TypeRef::Instantiated {
+                    base: TypeId::RESULT,
+                    args: vec![(**return_type).clone(), recv_args[1].clone()],
+                });
+            }
+        }
+
+        // Concrete standard-library iterator adaptors (`ListIter`, `Enumerate`,
+        // `SliceIter`, `IntoIter`) whose `.next()` / `.enumerate()` signatures
+        // project through `Self.Item` or `Iterator` default methods.
+        if arg_count == 0
+            && let Some(elem) = iter_element_type(module, recv_ty, 0)
+        {
+            if bare == "next" {
+                return TypeLat::Known(TypeRef::Instantiated {
+                    base: TypeId::MAYBE,
+                    args: vec![elem],
+                });
+            }
+            if bare == "enumerate"
+                && let Some(enum_tid) = self.enumerate_tid
+            {
+                return TypeLat::Known(TypeRef::Instantiated {
+                    base: enum_tid,
+                    args: vec![peel_ref(recv_ty).clone()],
+                });
+            }
+        }
+
+        let matches_owner = |fd: &FunctionDescriptor| -> bool {
+            if fd.params.len() != expected_arity {
+                return false;
+            }
+            if fd.parent_type == Some(base_tid) {
+                return true;
+            }
+            if let Some(leaf) = owner_leaf
+                && let Some(full) = module.get_string(fd.name)
+            {
+                let mut parts = full.rsplit('.');
+                let _bare = parts.next();
+                if parts.next() == Some(leaf) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut matched: List<&FunctionDescriptor> = List::new();
+        if method_name.contains('.') {
+            if let Some(cands) = self.by_exact_name.get(&method_name) {
+                for &fd in cands {
+                    if matches_owner(fd) {
+                        matched.push(fd);
+                    }
+                }
+            }
+        }
+        if matched.is_empty() {
+            let bare = method_name.rsplit('.').next().unwrap_or(method_name);
+            if let Some(cands) = self.by_owner_bare.get(&(base_tid, bare)) {
+                for &fd in cands {
+                    if fd.params.len() == expected_arity {
+                        matched.push(fd);
+                    }
+                }
+            }
+            if matched.is_empty()
+                && let Some(leaf) = owner_leaf
+                && let Some(cands) = self.by_leaf_bare.get(&(leaf, bare))
+            {
+                for &fd in cands {
+                    if matches_owner(fd) {
+                        matched.push(fd);
+                    }
+                }
+            }
+        }
+
+        if matched.is_empty() {
+            return TypeLat::Conflict;
+        }
+
+        let mut results = List::new();
+        for fd in matched {
+            let raw = fd.semantic_return.as_ref().unwrap_or(&fd.return_type);
+            let sub = if fd.type_params.is_empty() {
+                raw.clone()
+            } else if let Some(wa) = witness_args
+                && wa.len() == fd.type_params.len()
+            {
+                let Some(s) = substitute_type_params(raw, &fd.type_params, wa, 0) else {
+                    return TypeLat::Conflict;
+                };
+                s
+            } else if !recv_args.is_empty() {
+                // Receiver supplies the leading type parameters (e.g. `T` on
+                // `Heap<T>.as_mut`, `K, V` on `Map<K, V>.remove_slot`, `T, E`
+                // on `Result<T, E>.map_err`). Also accept a trailing witness.
+                let mut combined: List<TypeRef> = List::new();
+                for a in recv_args {
+                    combined.push(a.clone());
+                }
+                if let Some(wa) = witness_args
+                    && combined.len() + wa.len() == fd.type_params.len()
+                {
+                    for a in wa {
+                        combined.push(a.clone());
+                    }
+                }
+                let Some(s) = substitute_type_params(raw, &fd.type_params, &combined, 0) else {
+                    return TypeLat::Conflict;
+                };
+                if type_ref_contains_generic(&s, 0) && !type_ref_contains_generic(recv_ty, 0) {
+                    return TypeLat::Conflict;
+                }
+                s
+            } else if !type_ref_contains_generic(raw, 0) {
+                raw.clone()
+            } else {
+                return TypeLat::Conflict;
+            };
+            results.push(sub);
+        }
+        TypeLat::from_items(results)
+    }
+}
+
+fn record_field_type(module: &VbcModule, base_ty: &TypeLat, field_idx: u32) -> TypeLat {
+    match base_ty {
+        TypeLat::Known(t) => match peel_ref(t) {
+            TypeRef::Concrete(owner) => module
+                .get_type(*owner)
+                .and_then(|desc| desc.fields.get(field_idx as usize))
+                .map(|f| {
+                    TypeLat::Known(
+                        f.declaration_type
+                            .as_ref()
+                            .unwrap_or(&f.type_ref)
+                            .clone(),
+                    )
+                })
+                .unwrap_or(TypeLat::Conflict),
+            TypeRef::Instantiated { base, args } => module
+                .get_type(*base)
+                .and_then(|desc| {
+                    let field = desc.fields.get(field_idx as usize)?;
+                    let raw = field.declaration_type.as_ref().unwrap_or(&field.type_ref);
+                    substitute_type_params(raw, &desc.type_params, args, 0)
+                })
+                .map(TypeLat::Known)
+                .unwrap_or(TypeLat::Conflict),
+            TypeRef::Tuple(elems) => match elems.get(field_idx as usize) {
+                Some(e) if *e != TypeRef::Generic(TypeParamId(u16::MAX)) => {
+                    TypeLat::Known(e.clone())
+                }
+                _ => TypeLat::Conflict,
+            },
+            _ => TypeLat::Conflict,
+        },
+        TypeLat::Top => TypeLat::Top,
+        TypeLat::AnyOf(_) | TypeLat::UnmanagedAlloc | TypeLat::Conflict => TypeLat::Conflict,
+    }
+}
+
 fn step_state<'ctx>(
     module: &VbcModule,
+    methods: Option<&MethodIndex<'_>>,
+    tls_slots: Option<&Map<i64, TypeLat>>,
     selected: Option<&impl Fn(u32) -> Maybe<FunctionValue<'ctx>>>,
     returns: Option<&ArrayReturns<'ctx>>,
+    witness_args: Option<&[TypeRef]>,
     op: &I,
     state: &mut RegState,
 ) {
@@ -579,11 +971,21 @@ fn step_state<'ctx>(
         }
         I::Deref { dst, ref_reg } => {
             let d = usize::from(dst.0);
-            let ty = match state.get_ty(*ref_reg) {
-                TypeLat::Known(t) => TypeLat::Known(peel_ref(t).clone()),
-                TypeLat::AnyOf(ts) => {
-                    TypeLat::from_items(ts.iter().map(|t| peel_ref(t).clone()).collect())
+            let peel_deref = |t: &TypeRef| -> TypeRef {
+                let p = peel_ref(t);
+                if let TypeRef::Instantiated { base, args } = p
+                    && args.len() == 1
+                    && (*base == TypeId::HEAP
+                        || *base == TypeId::SHARED
+                        || type_leaf_name(module, *base) == Some("MutexGuard"))
+                {
+                    return args[0].clone();
                 }
+                p.clone()
+            };
+            let ty = match state.get_ty(*ref_reg) {
+                TypeLat::Known(t) => TypeLat::Known(peel_deref(t)),
+                TypeLat::AnyOf(ts) => TypeLat::from_items(ts.iter().map(peel_deref).collect()),
                 other => other.clone(),
             };
             if d < state.ty.len() {
@@ -687,26 +1089,49 @@ fn step_state<'ctx>(
         I::GetF { dst, obj, field_idx } => {
             let d = usize::from(dst.0);
             if d < state.ty.len() {
-                let field_ty = match state.get_ty(*obj) {
+                let field_ty = record_field_type(module, state.get_ty(*obj), *field_idx);
+                state.ty[d] = field_ty;
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+        }
+        I::AsVar { dst, value, tag } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                let payload_ty = match state.get_ty(*value) {
                     TypeLat::Known(t) => match peel_ref(t) {
+                        TypeRef::Instantiated { base, args } => {
+                            if *base == TypeId::RESULT && args.len() == 2 {
+                                match *tag {
+                                    0 => TypeLat::Known(args[0].clone()),
+                                    1 => TypeLat::Known(args[1].clone()),
+                                    _ => TypeLat::Conflict,
+                                }
+                            } else if *base == TypeId::MAYBE && args.len() == 1 {
+                                if *tag == 1 {
+                                    TypeLat::Known(args[0].clone())
+                                } else {
+                                    TypeLat::Top
+                                }
+                            } else {
+                                module
+                                    .get_type(*base)
+                                    .and_then(|desc| {
+                                        let v = desc.variants.iter().find(|v| v.tag == *tag)?;
+                                        let p = v.payload.as_ref()?;
+                                        substitute_type_params(p, &desc.type_params, args, 0)
+                                    })
+                                    .map(TypeLat::Known)
+                                    .unwrap_or(TypeLat::Conflict)
+                            }
+                        }
                         TypeRef::Concrete(owner) => module
                             .get_type(*owner)
-                            .and_then(|desc| desc.fields.get(*field_idx as usize))
-                            .map(|f| {
-                                TypeLat::Known(
-                                    f.declaration_type
-                                        .as_ref()
-                                        .unwrap_or(&f.type_ref)
-                                        .clone(),
-                                )
-                            })
-                            .unwrap_or(TypeLat::Conflict),
-                        TypeRef::Instantiated { base, args } => module
-                            .get_type(*base)
                             .and_then(|desc| {
-                                let field = desc.fields.get(*field_idx as usize)?;
-                                let raw = field.declaration_type.as_ref().unwrap_or(&field.type_ref);
-                                substitute_type_params(raw, &desc.type_params, args, 0)
+                                desc.variants
+                                    .iter()
+                                    .find(|v| v.tag == *tag)
+                                    .and_then(|v| v.payload.clone())
                             })
                             .map(TypeLat::Known)
                             .unwrap_or(TypeLat::Conflict),
@@ -717,12 +1142,17 @@ fn step_state<'ctx>(
                         TypeLat::Conflict
                     }
                 };
-                state.ty[d] = field_ty;
+                state.ty[d] = payload_ty;
                 state.packed[d] = Lat::Conflict;
                 state.ints[d] = Lat::Conflict;
             }
         }
         I::GetVariantData {
+            dst,
+            variant,
+            field,
+        }
+        | I::GetVariantDataRef {
             dst,
             variant,
             field,
@@ -881,8 +1311,193 @@ fn step_state<'ctx>(
                 state.ints[d] = Lat::Conflict;
             }
         }
+        I::CallM {
+            dst,
+            receiver,
+            method_id,
+            args,
+        } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                let first_arg_ty = (args.count > 0).then(|| state.get_ty(args.start));
+                let ret_ty = match (methods, state.get_ty(*receiver)) {
+                    (Some(idx), TypeLat::Known(recv_ty)) => idx.resolve_return(
+                        module,
+                        recv_ty,
+                        *method_id,
+                        args.count,
+                        first_arg_ty,
+                        witness_args,
+                    ),
+                    _ => TypeLat::Conflict,
+                };
+                state.ty[d] = ret_ty;
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+        }
+        I::LoadK { dst, const_id } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                let ty = match module.constants.get(*const_id as usize) {
+                    Some(verum_vbc::module::Constant::Function(fid)) => {
+                        crate::llvm::context::FunctionContext::resolve_call_in(module, 0, fid.0)
+                            .ok()
+                            .map(|fd| {
+                                let ret = fd
+                                    .semantic_return
+                                    .as_ref()
+                                    .unwrap_or(&fd.return_type)
+                                    .clone();
+                                TypeLat::Known(TypeRef::Function {
+                                    is_async: false,
+                                    params: Vec::new(),
+                                    return_type: Box::new(ret),
+                                    contexts: smallvec::SmallVec::new(),
+                                })
+                            })
+                            .unwrap_or(TypeLat::Conflict)
+                    }
+                    Some(verum_vbc::module::Constant::String(_)) => {
+                        TypeLat::Known(TypeRef::Concrete(TypeId::TEXT))
+                    }
+                    Some(verum_vbc::module::Constant::Int(_)) => {
+                        TypeLat::Known(TypeRef::Concrete(TypeId::INT))
+                    }
+                    _ => TypeLat::Conflict,
+                };
+                state.ty[d] = ty;
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = match module.constants.get(*const_id as usize) {
+                    Some(verum_vbc::module::Constant::Int(v)) => Lat::Known(*v),
+                    _ => Lat::Conflict,
+                };
+            }
+        }
+        I::NewClosure { dst, func_id, .. } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                let ty = crate::llvm::context::FunctionContext::resolve_call_in(module, 0, *func_id)
+                    .ok()
+                    .map(|fd| {
+                        let ret = fd
+                            .semantic_return
+                            .as_ref()
+                            .unwrap_or(&fd.return_type)
+                            .clone();
+                        TypeLat::Known(TypeRef::Function {
+                            is_async: false,
+                            params: Vec::new(),
+                            return_type: Box::new(ret),
+                            contexts: smallvec::SmallVec::new(),
+                        })
+                    })
+                    .unwrap_or(TypeLat::Conflict);
+                state.ty[d] = ty;
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+        }
+        I::CallClosureTyped { dst, type_ref, .. } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                state.ty[d] = match peel_ref(type_ref) {
+                    TypeRef::Function { return_type, .. }
+                    | TypeRef::Rank2Function { return_type, .. } => {
+                        TypeLat::Known((**return_type).clone())
+                    }
+                    _ => TypeLat::Conflict,
+                };
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+        }
+        I::CallClosure { dst, closure, .. } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                state.ty[d] = match state.get_ty(*closure) {
+                    TypeLat::Known(t) => match peel_ref(t) {
+                        TypeRef::Function { return_type, .. }
+                        | TypeRef::Rank2Function { return_type, .. } => {
+                            TypeLat::Known((**return_type).clone())
+                        }
+                        _ => TypeLat::Conflict,
+                    },
+                    _ => TypeLat::Conflict,
+                };
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+        }
+        I::IterNew { dst, iterable } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                state.ty[d] = state.get_ty(*iterable).clone();
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+        }
+        I::IterNext {
+            dst,
+            has_next,
+            iter,
+        } => {
+            let elem_ty = match state.get_ty(*iter) {
+                TypeLat::Known(t) => iter_element_type(module, t, 0)
+                    .map(TypeLat::Known)
+                    .unwrap_or(TypeLat::Conflict),
+                _ => TypeLat::Conflict,
+            };
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                state.ty[d] = elem_ty;
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+            let h = usize::from(has_next.0);
+            if h < state.ty.len() {
+                state.ty[h] = TypeLat::Known(TypeRef::Concrete(TypeId::BOOL));
+                state.packed[h] = Lat::Conflict;
+                state.ints[h] = Lat::Conflict;
+            }
+        }
+        I::StaticSlotRef { dst, type_ref, .. } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                state.ty[d] = TypeLat::Known(type_ref.clone());
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+        }
+        I::GpuExtended { sub_op, operands } => {
+            if GpuSubOpcode::from_byte(*sub_op).is_some() {
+                if !operands.is_empty() {
+                    if let Ok(dst) = verum_vbc::encoding::decode_reg(operands, &mut 0) {
+                        state.set_unknown(dst);
+                    } else {
+                        state.clear_all();
+                    }
+                }
+            } else {
+                state.clear_all();
+            }
+        }
         I::CbgrExtended { sub_op, operands } => {
-            if *sub_op == CbgrSubOpcode::RefListElement.to_byte() {
+            if *sub_op == CbgrSubOpcode::RefField.to_byte() {
+                if let Ok(([dst, base], field_idx)) =
+                    decode_record_field_projection(operands, &mut 0)
+                {
+                    let d = usize::from(dst.0);
+                    if d < state.ty.len() {
+                        let field_ty = record_field_type(module, state.get_ty(base), field_idx);
+                        state.ty[d] = field_ty;
+                        state.packed[d] = Lat::Conflict;
+                        state.ints[d] = Lat::Conflict;
+                    }
+                } else {
+                    state.clear_all();
+                }
+            } else if *sub_op == CbgrSubOpcode::RefListElement.to_byte() {
                 if let Ok(([dst, container, _], _)) =
                     verum_vbc::encoding::decode_element_projection(operands, &mut 0)
                 {
@@ -1243,10 +1858,114 @@ fn step_state<'ctx>(
             }
             None => state.clear_all(),
         },
+        I::SetVariantData {
+            variant,
+            field,
+            value,
+        } => {
+            if *field == 0
+                && matches!(
+                    state.get_ty(*variant),
+                    TypeLat::Known(TypeRef::Concrete(tid)) if *tid == TypeId::MAYBE
+                )
+                && let TypeLat::Known(vty) = state.get_ty(*value).clone()
+            {
+                let v = usize::from(variant.0);
+                if v < state.ty.len() {
+                    state.ty[v] = TypeLat::Known(TypeRef::Instantiated {
+                        base: TypeId::MAYBE,
+                        args: vec![vty],
+                    });
+                }
+            }
+        }
+        I::MakeVariant {
+            dst,
+            field_count,
+            ..
+        } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                // Untyped MakeVariant does not identify the nominal sum type.
+                let _ = field_count;
+                state.set_unknown(*dst);
+            }
+        }
+        I::MakeVariantTyped {
+            dst,
+            type_id,
+            field_count,
+            ..
+        } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                if *type_id == TypeId::MAYBE.0 {
+                    state.ty[d] = if *field_count == 0 {
+                        TypeLat::Known(TypeRef::Instantiated {
+                            base: TypeId::MAYBE,
+                            args: Vec::new(),
+                        })
+                    } else {
+                        TypeLat::Known(TypeRef::Concrete(TypeId::MAYBE))
+                    };
+                    state.packed[d] = Lat::Conflict;
+                    state.ints[d] = Lat::Conflict;
+                } else {
+                    state.set_unknown(*dst);
+                }
+            }
+        }
+        I::TlsGet { dst, slot } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                let ty = match (tls_slots, state.get_int(*slot)) {
+                    (Some(slots), Lat::Known(k)) => match slots.get(k) {
+                        Some(t) if !matches!(t, TypeLat::Top) => t.clone(),
+                        _ => TypeLat::Conflict,
+                    },
+                    _ => TypeLat::Conflict,
+                };
+                state.ty[d] = ty;
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Conflict;
+            }
+        }
+        I::TypeResource { dst, type_ref } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                let mode = module.resource_discipline(type_ref);
+                state.ty[d] = TypeLat::Known(TypeRef::Concrete(TypeId::INT));
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = Lat::Known(i64::from(mode as u8));
+            }
+        }
+        I::CmpI { op, dst, a, b } => {
+            let d = usize::from(dst.0);
+            if d < state.ty.len() {
+                let res = match (state.get_int(*a), state.get_int(*b)) {
+                    (Lat::Known(x), Lat::Known(y)) => {
+                        use verum_vbc::instruction::CompareOp;
+                        let bval = match op {
+                            CompareOp::Eq => x == y,
+                            CompareOp::Ne => x != y,
+                            CompareOp::Lt => x < y,
+                            CompareOp::Le => x <= y,
+                            CompareOp::Gt => x > y,
+                            CompareOp::Ge => x >= y,
+                        };
+                        Lat::Known(i64::from(bval))
+                    }
+                    _ => Lat::Conflict,
+                };
+                state.ty[d] = TypeLat::Known(TypeRef::Concrete(TypeId::BOOL));
+                state.packed[d] = Lat::Conflict;
+                state.ints[d] = res;
+            }
+        }
         I::SetF { .. }
         | I::SetE { .. }
         | I::SetFieldNamed { .. }
-        | I::SetVariantData { .. }
+        | I::TlsSet { .. }
         | I::DerefMut { .. }
         | I::Jmp { .. }
         | I::JmpIf { .. }
@@ -1304,21 +2023,16 @@ fn step_state<'ctx>(
         }
         I::AtomicLoad { dst, .. }
         | I::AtomicCas { dst, .. }
-        | I::CallClosure { dst, .. }
-        | I::CallClosureTyped { dst, .. }
         | I::CallV { dst, .. }
         | I::CallC { dst, .. }
         | I::CallR { dst, .. }
-        | I::AsVar { dst, .. }
         | I::IsType { dst, .. }
         | I::LoadF { dst, .. }
         | I::LoadT { dst, .. }
         | I::TypeIdentity { dst, .. }
         | I::TypeInspect { dst, .. }
         | I::TypeLayout { dst, .. }
-        | I::StaticSlotRef { dst, .. }
         | I::ProgramStaticGet { dst, .. }
-        | I::TypeResource { dst, .. }
         | I::TargetHasAtomic { dst, .. }
         | I::TargetHasFeature { dst, .. }
         | I::CvtIC { dst, .. }
@@ -1331,7 +2045,6 @@ fn step_state<'ctx>(
         | I::CvtIF { dst, .. }
         | I::CvtFI { dst, .. }
         | I::CvtToF { dst, .. }
-        | I::NewClosure { dst, .. }
         | I::ListPop { dst, .. }
         | I::MapGet { dst, .. }
         | I::MapContains { dst, .. }
@@ -1348,8 +2061,7 @@ fn step_state<'ctx>(
         | I::ToString { dst, .. }
         | I::Concat { dst, .. }
         | I::GetException { dst }
-        | I::DiscardException { dst }
-        | I::GetVariantDataRef { dst, .. } => {
+        | I::DiscardException { dst } => {
             state.set_unknown(*dst);
         }
         _ => {
@@ -1382,8 +2094,23 @@ fn clear_written(state: &mut RegState, assignment: super::operands::Assignment) 
     }
 }
 
+fn preceding_call_witness(body: &[I], pc: usize) -> Option<&[TypeRef]> {
+    let mut back = pc;
+    for _ in 0..3 {
+        back = back.checked_sub(1)?;
+        match &body[back] {
+            I::SetCallWitness { type_args } => return Some(type_args.as_slice()),
+            I::BindMethodReceiver { .. } | I::BindProtocolReceiver { .. } => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn run_cfg_dataflow<'ctx>(
     module: &VbcModule,
+    methods: Option<&MethodIndex<'_>>,
+    tls_slots: Option<&Map<i64, TypeLat>>,
     body: &[I],
     params: &[ParamDescriptor],
     semantic_params: Option<&[Option<TypeRef>]>,
@@ -1411,7 +2138,41 @@ fn run_cfg_dataflow<'ctx>(
         let Some(mut out) = states[pc].clone() else {
             continue;
         };
-        step_state(module, selected, returns, &body[pc], &mut out);
+        let witness_args = matches!(body[pc], I::CallM { .. })
+            .then(|| preceding_call_witness(body, pc))
+            .flatten();
+        step_state(
+            module,
+            methods,
+            tls_slots,
+            selected,
+            returns,
+            witness_args,
+            &body[pc],
+            &mut out,
+        );
+        // Unconditionally aborting compile-time-false asserts (e.g. unresolved
+        // generic `TypeResource` ownership checks) and unresolved generic witness
+        // queries cannot fall through at runtime.
+        match &body[pc] {
+            I::Assert { cond, .. } if matches!(out.get_int(*cond), Lat::Known(0)) => continue,
+            I::TypeLayout {
+                type_ref, property, ..
+            } if verum_vbc::type_layout::query(module, type_ref, *property).is_none() => {
+                continue;
+            }
+            I::LoadT { type_ref, .. } if type_ref.is_generic() => continue,
+            I::InitMemory { type_ref, .. }
+                if type_ref.is_generic()
+                    && verum_vbc::type_layout::storage_init_layout(module, type_ref)
+                        .ok()
+                        .flatten()
+                        .is_none() =>
+            {
+                continue;
+            }
+            _ => {}
+        }
         let edges = Edges::of(&body[pc]);
         let mut ok = true;
         if edges
@@ -1525,8 +2286,127 @@ pub(in crate::llvm) fn analyze<'ctx>(
 
     let mut seen_packed: Set<(TypeId, u32)> = Set::new();
     let mut disqualified: Set<(TypeId, u32)> = Set::new();
+    let method_index = MethodIndex::build(module);
 
+    // Closed-world TLS slot type inference for `verum_tls_get`/`verum_tls_set`:
+    // sound per slot when every reachable `TlsSet` uses a constant slot index,
+    // and any slot whose mutable address is taken via `StaticSlotRef` or
+    // `StaticMutAddr` is poisoned to `TypeLat::Conflict`.
+    // Note: `SyncSubOpcode::TlsSlotSet` writes the separate `__verum_tls_slots`
+    // array and never aliases `verum_tls_set`/`verum_tls_get`.
+    let mut tls_slots: Map<i64, TypeLat> = Map::new();
+    let mut tls_sound = true;
     let trace = std::env::var_os("VERUM_TRACE_SEALED_FIELDS").is_some();
+    for fd in &module.functions {
+        if !reachable.contains(&fd.id.0) {
+            continue;
+        }
+        let Some(body) = fd.instructions.as_deref().filter(|b| !b.is_empty()) else {
+            continue;
+        };
+        for (pc, op) in body.iter().enumerate() {
+            match op {
+                I::StaticSlotRef {
+                    thread_local: true,
+                    mutable: true,
+                    slot,
+                    ..
+                } => {
+                    tls_slots.insert(i64::from(*slot), TypeLat::Conflict);
+                }
+                I::MemExtended { sub_op, operands }
+                    if matches!(
+                        MemSubOpcode::from_byte(*sub_op),
+                        Some(MemSubOpcode::StaticMutAddr | MemSubOpcode::StaticMutAddrSized)
+                    ) =>
+                {
+                    let mut cursor = 0usize;
+                    let trailing =
+                        if *sub_op == MemSubOpcode::StaticMutAddrSized.to_byte() { 4 } else { 2 };
+                    if verum_vbc::encoding::decode_reg(operands, &mut cursor).is_ok()
+                        && cursor + trailing == operands.len()
+                    {
+                        let slot = u16::from_le_bytes([operands[cursor], operands[cursor + 1]]);
+                        // Compiler-emitted `__tls_init_*` mirror suffix writes the exact
+                        // same register already observed at the preceding `TlsSet`.
+                        let is_init_mirror = *sub_op == MemSubOpcode::StaticMutAddr.to_byte()
+                            && pc + 3 == body.len()
+                            && verum_vbc::module::scalar_initializer_mirror(body, slot).is_some();
+                        if !is_init_mirror {
+                            tls_slots.insert(i64::from(slot), TypeLat::Conflict);
+                        }
+                    } else {
+                        tls_sound = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !tls_sound {
+            break;
+        }
+        if !body.iter().any(|op| matches!(op, I::TlsSet { .. })) {
+            continue;
+        }
+        let reg_count = usize::from(fd.register_count)
+            .max(fd.params.len())
+            .max(1);
+        let Some(states) = run_cfg_dataflow(
+            module,
+            Some(&method_index),
+            None,
+            body,
+            &fd.params,
+            fd.semantic_parameter_types(),
+            reg_count,
+            Some(selected),
+            Some(returns),
+        ) else {
+            if trace {
+                let fn_name = module.get_string(fd.name).unwrap_or("<?>");
+                eprintln!("[sealed-fields] tls bail: budget fn={fn_name}");
+            }
+            tls_sound = false;
+            break;
+        };
+        for (pc, op) in body.iter().enumerate() {
+            if let I::TlsSet { slot, val } = op
+                && let Some(ref st) = states[pc]
+            {
+                if let Lat::Known(slot_idx) = *st.get_int(*slot) {
+                    tls_slots
+                        .entry(slot_idx)
+                        .or_insert(TypeLat::Top)
+                        .join_with(st.get_ty(*val));
+                } else {
+                    if trace {
+                        let fn_name = module.get_string(fd.name).unwrap_or("<?>");
+                        eprintln!("[sealed-fields] tls bail: dynamic slot fn={fn_name} pc={pc}");
+                    }
+                    tls_sound = false;
+                    break;
+                }
+            }
+        }
+        if !tls_sound {
+            break;
+        }
+    }
+    if !tls_sound {
+        tls_slots.clear();
+    } else if trace {
+        for (slot, ty) in &tls_slots {
+            let label = match ty {
+                TypeLat::Known(_) => "Known",
+                TypeLat::AnyOf(_) => "AnyOf",
+                TypeLat::Top => "Top",
+                TypeLat::UnmanagedAlloc => "Unmanaged",
+                TypeLat::Conflict => "Conflict",
+            };
+            eprintln!("[sealed-fields] tls slot={slot} state={label}");
+        }
+    }
     let disqualify_owner = |owner: TypeId, disqualified: &mut Set<(TypeId, u32)>, why: &str, fn_name: &str| {
         if let Some(fields) = by_owner.get(&owner) {
             if trace {
@@ -1614,6 +2494,8 @@ pub(in crate::llvm) fn analyze<'ctx>(
             .max(1);
         let states = run_cfg_dataflow(
             module,
+            Some(&method_index),
+            (!tls_slots.is_empty()).then_some(&tls_slots),
             body,
             &fd.params,
             fd.semantic_parameter_types(),
@@ -1881,6 +2763,11 @@ pub(in crate::llvm) fn analyze<'ctx>(
                             match peel_ref(t) {
                                 TypeRef::Concrete(owner) if !owner.is_builtin() => {
                                     if candidates.contains_key(&(*owner, fidx)) {
+                                        if trace {
+                                            let tname = module.get_type_name(*owner);
+                                            let tname = tname.as_deref().unwrap_or("?");
+                                            eprintln!("[sealed-fields] disqualify_candidate({tname}#{fidx}) why=sfs fn={fn_name} pc={pc}");
+                                        }
                                         disqualified.insert((*owner, fidx));
                                     }
                                 }
@@ -1949,6 +2836,11 @@ pub(in crate::llvm) fn analyze<'ctx>(
                             match peel_ref(t) {
                                 TypeRef::Concrete(owner) if !owner.is_builtin() => {
                                     if candidates.contains_key(&(*owner, fidx)) {
+                                        if trace {
+                                            let tname = module.get_type_name(*owner);
+                                            let tname = tname.as_deref().unwrap_or("?");
+                                            eprintln!("[sealed-fields] disqualify_candidate({tname}#{fidx}) why=reffield fn={fn_name} pc={pc}");
+                                        }
                                         disqualified.insert((*owner, fidx));
                                     }
                                 }
@@ -1992,6 +2884,11 @@ pub(in crate::llvm) fn analyze<'ctx>(
                                 if *st.get_packed(*value) == Lat::Known(expected_count) {
                                     seen_packed.insert((*owner, *field_idx));
                                 } else {
+                                    if trace {
+                                        let tname = module.get_type_name(*owner);
+                                        let tname = tname.as_deref().unwrap_or("?");
+                                        eprintln!("[sealed-fields] disqualify_candidate({tname}#{field_idx}) why=setf-nonpacked fn={fn_name} pc={pc}");
+                                    }
                                     disqualified.insert((*owner, *field_idx));
                                 }
                             }
@@ -2102,6 +2999,8 @@ pub(in crate::llvm) fn plan_readonly_field_reads(
     let no_selected: Option<&fn(u32) -> Maybe<FunctionValue<'static>>> = None;
     let Some(states) = run_cfg_dataflow(
         module,
+        None,
+        None,
         body,
         params,
         semantic_params,

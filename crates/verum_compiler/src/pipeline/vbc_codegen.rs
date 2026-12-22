@@ -57,7 +57,8 @@ impl<'s> CompilationPipeline<'s> {
         };
         let Some(path) = &source.path else { return Ok(None); };
         let absolute = path.canonicalize().or_else(|_| std::path::absolute(path))?;
-        Ok(Self::source_owner_for_path(entry, &absolute))
+        Ok(Self::source_owner_for_path(entry, &absolute)
+            .or_else(|| VbcCodegen::resolve_full_module_path(entry, "").map(Text::from)))
     }
 
     pub(super) fn source_owner_for_path(entry: &Module, path: &std::path::Path) -> Maybe<Text> {

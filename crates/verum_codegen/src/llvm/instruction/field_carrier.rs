@@ -106,3 +106,51 @@ pub(super) fn nominal_parts(ty: &TypeRef) -> Option<(TypeId, List<TypeRef>)> {
     }
     None
 }
+
+/// True when `declaration` is a transparent wrapper whose storage payload
+/// resolves to a built-in scalar (e.g. `type TypeId is (UInt64);`). Its
+/// runtime value is raw scalar bits, never a heap object header pointer.
+pub(crate) fn is_transparent_scalar_descriptor(
+    module: &VbcModule,
+    declaration: &TypeDescriptor,
+    args: &[TypeRef],
+) -> bool {
+    declaration.is_transparent_wrapper
+        && matches!(
+            transparent_carrier(module, declaration, args),
+            Ok(Some(TypeRef::Concrete(payload)))
+                if payload.is_numeric()
+                    || matches!(payload, TypeId::BOOL | TypeId::CHAR | TypeId::UNIT)
+        )
+}
+
+pub(crate) fn is_transparent_scalar_type_ref(module: &VbcModule, ty: &TypeRef) -> bool {
+    let (owner, args) = match ty {
+        TypeRef::Concrete(owner) => (*owner, &[][..]),
+        TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
+        _ => return false,
+    };
+    let Some(declaration) = module.get_type(owner) else {
+        return false;
+    };
+    is_transparent_scalar_descriptor(module, declaration, args)
+}
+
+pub(crate) fn is_transparent_scalar_name(module: Option<&VbcModule>, name: &str) -> bool {
+    let Some(module) = module else {
+        return false;
+    };
+    let bare = !name.contains('.');
+    let mut matched = false;
+    for td in &module.types {
+        if module.get_string(td.name).is_some_and(|n| {
+            n == name || (bare && n.rsplit('.').next() == Some(name))
+        }) {
+            if !is_transparent_scalar_descriptor(module, td, &[]) {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
+}

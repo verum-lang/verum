@@ -4775,7 +4775,13 @@ fn compute_merge_keep_sets_with_graph(
     // ---- seeds ----
     let mut tls_seeded: Vec<bool> = (0..decoded.len()).map(|i| i < primary || keep_all).collect();
     for (idx, (entry_name, _module)) in decoded.iter().enumerate() {
-        if let Some(reg) = registered_by_entry.get(entry_name) {
+        // Extra groups (`idx >= primary`) are decoded solely to satisfy
+        // transitive edges from retained calls, not as new user mounts —
+        // seeding their `wanted`-filtered bare methods pulls unrelated
+        // constructors like `Blake3.new` into every binary that calls `.new()`.
+        if idx < primary
+            && let Some(reg) = registered_by_entry.get(entry_name)
+        {
             for fid in reg {
                 push_fn!(idx, *fid);
             }
@@ -5862,7 +5868,10 @@ fn harvest_names_in_function(
                 harvest_names_in_block(block, &mut local);
                 collect_bound_names_in_block(block, &mut bound);
             }
-            FunctionBody::Expr(expr) => harvest_names_in_expr(expr, &mut local),
+            FunctionBody::Expr(expr) => {
+                harvest_names_in_expr(expr, &mut local);
+                collect_bound_names_in_expr(expr, &mut bound);
+            }
         }
     }
     out.names.extend(local.names.into_iter().filter(|name| !bound.contains(name)));
@@ -5871,7 +5880,8 @@ fn harvest_names_in_function(
     out.glob_modules.extend(local.glob_modules);
 }
 
-/// Collect the identifiers a pattern BINDS.
+/// Collect the identifiers a pattern BINDS using an explicit worklist so
+/// nested patterns cannot amplify native stack use.
 ///
 /// Deliberately not `harvest_names_in_pattern`: that one gathers the TYPE and
 /// variant names a pattern mentions, and has no arm for `PatternKind::Ident`
@@ -5881,40 +5891,384 @@ fn collect_binding_names_in_pattern(
     pat: &verum_ast::pattern::Pattern,
     out: &mut std::collections::HashSet<String>,
 ) {
-    use verum_ast::pattern::PatternKind;
-    match &pat.kind {
-        PatternKind::Ident { name, subpattern, .. } => {
-            out.insert(name.name.to_string());
-            if let verum_common::Maybe::Some(inner) = subpattern {
-                collect_binding_names_in_pattern(inner, out);
+    use verum_ast::pattern::{Pattern, PatternKind, VariantPatternData};
+    use verum_common::Maybe;
+
+    let mut work: Vec<&Pattern> = vec![pat];
+    while let Some(current) = work.pop() {
+        match &current.kind {
+            PatternKind::Ident { name, subpattern, .. } => {
+                out.insert(name.name.to_string());
+                if let Maybe::Some(inner) = subpattern {
+                    work.push(inner.as_ref());
+                }
             }
-        }
-        PatternKind::Tuple(pats) | PatternKind::Array(pats) | PatternKind::Or(pats)
-        | PatternKind::And(pats) => {
-            for p in pats.iter() {
-                collect_binding_names_in_pattern(p, out);
+            PatternKind::Tuple(pats)
+            | PatternKind::Array(pats)
+            | PatternKind::Or(pats)
+            | PatternKind::And(pats)
+            | PatternKind::Active { bindings: pats, .. }
+            | PatternKind::Variant {
+                data: Maybe::Some(VariantPatternData::Tuple(pats)),
+                ..
+            } => {
+                for p in pats.iter() {
+                    work.push(p);
+                }
             }
+            PatternKind::Record { fields, .. }
+            | PatternKind::Variant {
+                data: Maybe::Some(VariantPatternData::Record { fields, .. }),
+                ..
+            } => {
+                for field in fields.iter() {
+                    if let Maybe::Some(inner) = &field.pattern {
+                        work.push(inner);
+                    } else {
+                        out.insert(field.name.name.to_string());
+                    }
+                }
+            }
+            PatternKind::Slice { before, rest, after } => {
+                for p in before.iter() {
+                    work.push(p);
+                }
+                if let Maybe::Some(inner) = rest {
+                    work.push(inner.as_ref());
+                }
+                for p in after.iter() {
+                    work.push(p);
+                }
+            }
+            PatternKind::Reference { inner, .. }
+            | PatternKind::Paren(inner)
+            | PatternKind::View { pattern: inner, .. }
+            | PatternKind::Guard { pattern: inner, .. } => {
+                work.push(inner.as_ref());
+            }
+            PatternKind::TypeTest { binding, .. } => {
+                out.insert(binding.name.to_string());
+            }
+            PatternKind::Stream { head_patterns, rest } => {
+                if let Maybe::Some(name) = rest {
+                    out.insert(name.name.to_string());
+                }
+                for p in head_patterns.iter() {
+                    work.push(p);
+                }
+            }
+            PatternKind::Cons { head, tail } => {
+                work.push(head.as_ref());
+                work.push(tail.as_ref());
+            }
+            PatternKind::Wildcard
+            | PatternKind::Rest
+            | PatternKind::Literal(_)
+            | PatternKind::Range { .. }
+            | PatternKind::Variant { data: Maybe::None, .. } => {}
         }
-        PatternKind::Reference { inner, .. } | PatternKind::Paren(inner) => {
-            collect_binding_names_in_pattern(inner, out)
-        }
-        PatternKind::Guard { pattern, .. } => collect_binding_names_in_pattern(pattern, out),
-        _ => {}
     }
 }
 
-/// Collect the names a block BINDS — `let` patterns, including the ones in
-/// nested blocks — so `harvest_names_in_function` can subtract them (T0738).
+enum BoundNameWork<'a> {
+    Block(&'a verum_ast::expr::Block),
+    Stmt(&'a verum_ast::Stmt),
+    Expr(&'a verum_ast::Expr),
+}
+
+/// Collect the names a block BINDS — `let` patterns, match arms, `if let`
+/// chains, loop/closure/recover/select/comprehension binders across all nested
+/// blocks — using an explicit worklist so `harvest_names_in_function` can
+/// subtract them without stack amplification (T0738).
 fn collect_bound_names_in_block(
     block: &verum_ast::expr::Block,
     out: &mut std::collections::HashSet<String>,
 ) {
+    collect_bound_names_worklist(vec![BoundNameWork::Block(block)], out);
+}
+
+fn collect_bound_names_in_expr(
+    expr: &verum_ast::Expr,
+    out: &mut std::collections::HashSet<String>,
+) {
+    collect_bound_names_worklist(vec![BoundNameWork::Expr(expr)], out);
+}
+
+fn collect_bound_names_worklist<'a>(
+    mut work: Vec<BoundNameWork<'a>>,
+    out: &mut std::collections::HashSet<String>,
+) {
+    use verum_ast::expr::{
+        ArrayExpr, ComprehensionClause, ComprehensionClauseKind, ConditionKind, ExprKind,
+        RecoverBody,
+    };
     use verum_ast::StmtKind;
-    for stmt in block.stmts.iter() {
-        match &stmt.kind {
-            StmtKind::Let { pattern, .. } => collect_binding_names_in_pattern(pattern, out),
-            StmtKind::LetElse { pattern, .. } => collect_binding_names_in_pattern(pattern, out),
-            _ => {}
+    use verum_common::Maybe;
+
+    fn push_recover<'a>(
+        recover: &'a RecoverBody,
+        work: &mut Vec<BoundNameWork<'a>>,
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        match recover {
+            RecoverBody::MatchArms { arms, .. } => {
+                for arm in arms.iter() {
+                    collect_binding_names_in_pattern(&arm.pattern, out);
+                    if let Maybe::Some(guard) = &arm.guard {
+                        work.push(BoundNameWork::Expr(guard.as_ref()));
+                    }
+                    work.push(BoundNameWork::Expr(arm.body.as_ref()));
+                }
+            }
+            RecoverBody::Closure { param, body, .. } => {
+                collect_binding_names_in_pattern(&param.pattern, out);
+                work.push(BoundNameWork::Expr(body.as_ref()));
+            }
+        }
+    }
+
+    fn push_clauses<'a>(
+        clauses: &'a [ComprehensionClause],
+        work: &mut Vec<BoundNameWork<'a>>,
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        for clause in clauses {
+            match &clause.kind {
+                ComprehensionClauseKind::For { pattern, iter } => {
+                    collect_binding_names_in_pattern(pattern, out);
+                    work.push(BoundNameWork::Expr(iter));
+                }
+                ComprehensionClauseKind::If(cond) => {
+                    work.push(BoundNameWork::Expr(cond));
+                }
+                ComprehensionClauseKind::Let { pattern, value, .. } => {
+                    collect_binding_names_in_pattern(pattern, out);
+                    work.push(BoundNameWork::Expr(value));
+                }
+            }
+        }
+    }
+
+    while let Some(item) = work.pop() {
+        match item {
+            BoundNameWork::Block(block) => {
+                if let Maybe::Some(tail) = &block.expr {
+                    work.push(BoundNameWork::Expr(tail.as_ref()));
+                }
+                for stmt in block.stmts.iter() {
+                    work.push(BoundNameWork::Stmt(stmt));
+                }
+            }
+            BoundNameWork::Stmt(stmt) => match &stmt.kind {
+                StmtKind::Let { pattern, value, .. } => {
+                    collect_binding_names_in_pattern(pattern, out);
+                    if let Maybe::Some(v) = value {
+                        work.push(BoundNameWork::Expr(v));
+                    }
+                }
+                StmtKind::LetElse { pattern, value, else_block, .. } => {
+                    collect_binding_names_in_pattern(pattern, out);
+                    work.push(BoundNameWork::Expr(value));
+                    work.push(BoundNameWork::Block(else_block));
+                }
+                StmtKind::Expr { expr, .. }
+                | StmtKind::Defer(expr)
+                | StmtKind::Errdefer(expr) => {
+                    work.push(BoundNameWork::Expr(expr));
+                }
+                StmtKind::Provide { value, .. } => {
+                    work.push(BoundNameWork::Expr(value));
+                }
+                StmtKind::ProvideScope { value, block, .. } => {
+                    work.push(BoundNameWork::Expr(value));
+                    work.push(BoundNameWork::Expr(block.as_ref()));
+                }
+                StmtKind::Item(_) | StmtKind::Empty => {}
+            },
+            BoundNameWork::Expr(expr) => match &expr.kind {
+                ExprKind::Block(block)
+                | ExprKind::Async(block)
+                | ExprKind::Unsafe(block)
+                | ExprKind::Meta(block)
+                | ExprKind::Loop { body: block, .. } => {
+                    work.push(BoundNameWork::Block(block));
+                }
+                ExprKind::If { condition, then_branch, else_branch } => {
+                    for cond in &condition.conditions {
+                        match cond {
+                            ConditionKind::Let { pattern, value } => {
+                                collect_binding_names_in_pattern(pattern, out);
+                                work.push(BoundNameWork::Expr(value));
+                            }
+                            ConditionKind::Expr(e) => {
+                                work.push(BoundNameWork::Expr(e));
+                            }
+                        }
+                    }
+                    work.push(BoundNameWork::Block(then_branch));
+                    if let Maybe::Some(eb) = else_branch {
+                        work.push(BoundNameWork::Expr(eb.as_ref()));
+                    }
+                }
+                ExprKind::Match { expr: scrutinee, arms } => {
+                    work.push(BoundNameWork::Expr(scrutinee.as_ref()));
+                    for arm in arms.iter() {
+                        collect_binding_names_in_pattern(&arm.pattern, out);
+                        if let Maybe::Some(guard) = &arm.guard {
+                            work.push(BoundNameWork::Expr(guard.as_ref()));
+                        }
+                        work.push(BoundNameWork::Expr(arm.body.as_ref()));
+                    }
+                }
+                ExprKind::While { condition, body, .. } => {
+                    work.push(BoundNameWork::Expr(condition.as_ref()));
+                    work.push(BoundNameWork::Block(body));
+                }
+                ExprKind::For { pattern, iter, body, .. } => {
+                    collect_binding_names_in_pattern(pattern.as_ref(), out);
+                    work.push(BoundNameWork::Expr(iter.as_ref()));
+                    work.push(BoundNameWork::Block(body));
+                }
+                ExprKind::ForAwait { pattern, async_iterable, body, .. } => {
+                    collect_binding_names_in_pattern(pattern.as_ref(), out);
+                    work.push(BoundNameWork::Expr(async_iterable.as_ref()));
+                    work.push(BoundNameWork::Block(body));
+                }
+                ExprKind::Closure { params, body, .. } => {
+                    for param in params.iter() {
+                        collect_binding_names_in_pattern(&param.pattern, out);
+                    }
+                    work.push(BoundNameWork::Expr(body.as_ref()));
+                }
+                ExprKind::TryRecover { try_block, recover } => {
+                    work.push(BoundNameWork::Expr(try_block.as_ref()));
+                    push_recover(recover, &mut work, out);
+                }
+                ExprKind::TryFinally { try_block, finally_block } => {
+                    work.push(BoundNameWork::Expr(try_block.as_ref()));
+                    work.push(BoundNameWork::Expr(finally_block.as_ref()));
+                }
+                ExprKind::TryRecoverFinally { try_block, recover, finally_block } => {
+                    work.push(BoundNameWork::Expr(try_block.as_ref()));
+                    work.push(BoundNameWork::Expr(finally_block.as_ref()));
+                    push_recover(recover, &mut work, out);
+                }
+                ExprKind::Select { arms, .. } => {
+                    for arm in arms.iter() {
+                        if let Maybe::Some(pattern) = &arm.pattern {
+                            collect_binding_names_in_pattern(pattern, out);
+                        }
+                        if let Maybe::Some(fut) = &arm.future {
+                            work.push(BoundNameWork::Expr(fut.as_ref()));
+                        }
+                        if let Maybe::Some(guard) = &arm.guard {
+                            work.push(BoundNameWork::Expr(guard.as_ref()));
+                        }
+                        work.push(BoundNameWork::Expr(arm.body.as_ref()));
+                    }
+                }
+                ExprKind::Nursery { body, on_cancel, recover, .. } => {
+                    work.push(BoundNameWork::Block(body));
+                    if let Maybe::Some(cancel) = on_cancel {
+                        work.push(BoundNameWork::Block(cancel));
+                    }
+                    if let Maybe::Some(rec) = recover {
+                        push_recover(rec, &mut work, out);
+                    }
+                }
+                ExprKind::Binary { left, right, .. }
+                | ExprKind::Index { expr: left, index: right }
+                | ExprKind::Pipeline { left, right }
+                | ExprKind::NullCoalesce { left, right }
+                | ExprKind::UseContext { handler: left, body: right, .. } => {
+                    work.push(BoundNameWork::Expr(left.as_ref()));
+                    work.push(BoundNameWork::Expr(right.as_ref()));
+                }
+                ExprKind::Unary { expr: inner, .. }
+                | ExprKind::NamedArg { value: inner, .. }
+                | ExprKind::Field { expr: inner, .. }
+                | ExprKind::OptionalChain { expr: inner, .. }
+                | ExprKind::TupleIndex { expr: inner, .. }
+                | ExprKind::Cast { expr: inner, .. }
+                | ExprKind::Try(inner)
+                | ExprKind::TryBlock(inner)
+                | ExprKind::Await(inner)
+                | ExprKind::Throw(inner)
+                | ExprKind::Yield(inner)
+                | ExprKind::Typeof(inner)
+                | ExprKind::Spawn { expr: inner, .. }
+                | ExprKind::TensorLiteral { data: inner, .. }
+                | ExprKind::StageEscape { expr: inner, .. }
+                | ExprKind::Lift { expr: inner } => {
+                    work.push(BoundNameWork::Expr(inner.as_ref()));
+                }
+                ExprKind::Is { expr: inner, pattern, .. } => {
+                    collect_binding_names_in_pattern(pattern, out);
+                    work.push(BoundNameWork::Expr(inner.as_ref()));
+                }
+                ExprKind::Call { func, args, .. } => {
+                    work.push(BoundNameWork::Expr(func.as_ref()));
+                    for arg in args.iter() {
+                        work.push(BoundNameWork::Expr(arg));
+                    }
+                }
+                ExprKind::MethodCall { receiver, args, .. } => {
+                    work.push(BoundNameWork::Expr(receiver.as_ref()));
+                    for arg in args.iter() {
+                        work.push(BoundNameWork::Expr(arg));
+                    }
+                }
+                ExprKind::Return(Maybe::Some(inner))
+                | ExprKind::Break { value: Maybe::Some(inner), .. } => {
+                    work.push(BoundNameWork::Expr(inner.as_ref()));
+                }
+                ExprKind::Tuple(items)
+                | ExprKind::SetLiteral { elements: items }
+                | ExprKind::InterpolatedString { exprs: items, .. }
+                | ExprKind::MetaFunction { args: items, .. } => {
+                    for item in items.iter() {
+                        work.push(BoundNameWork::Expr(item));
+                    }
+                }
+                ExprKind::MapLiteral { entries } => {
+                    for (k, v) in entries.iter() {
+                        work.push(BoundNameWork::Expr(k));
+                        work.push(BoundNameWork::Expr(v));
+                    }
+                }
+                ExprKind::Array(ArrayExpr::List(items)) => {
+                    for item in items.iter() {
+                        work.push(BoundNameWork::Expr(item));
+                    }
+                }
+                ExprKind::Array(ArrayExpr::Repeat { value, count }) => {
+                    work.push(BoundNameWork::Expr(value.as_ref()));
+                    work.push(BoundNameWork::Expr(count.as_ref()));
+                }
+                ExprKind::Record { fields, base, .. } => {
+                    for f in fields.iter() {
+                        if let Maybe::Some(v) = &f.value {
+                            work.push(BoundNameWork::Expr(v));
+                        }
+                    }
+                    if let Maybe::Some(b) = base {
+                        work.push(BoundNameWork::Expr(b.as_ref()));
+                    }
+                }
+                ExprKind::Comprehension { expr: body, clauses }
+                | ExprKind::StreamComprehension { expr: body, clauses }
+                | ExprKind::SetComprehension { expr: body, clauses }
+                | ExprKind::GeneratorComprehension { expr: body, clauses } => {
+                    work.push(BoundNameWork::Expr(body.as_ref()));
+                    push_clauses(clauses.as_slice(), &mut work, out);
+                }
+                ExprKind::MapComprehension { key_expr, value_expr, clauses } => {
+                    work.push(BoundNameWork::Expr(key_expr.as_ref()));
+                    work.push(BoundNameWork::Expr(value_expr.as_ref()));
+                    push_clauses(clauses.as_slice(), &mut work, out);
+                }
+                _ => {}
+            },
         }
     }
 }

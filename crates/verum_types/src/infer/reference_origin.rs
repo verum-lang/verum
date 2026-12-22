@@ -5213,23 +5213,30 @@ impl TypeChecker {
                         || *exact && target.binding == owner.binding && target.fields.starts_with(&owner.fields))
                 && self.ctx.env.preserve_scoped_receiver_bounds(owner)
         });
+        let mut pending_updates = List::new();
         for (destination, span, retains_shared, inline) in destinations {
-            let fields = if inline { destination.fields.as_slice() } else { &[] };
             let bounded = bounded_place.as_ref().is_some_and(|(place, allocation)|
                 *allocation && place == &destination
                     || inline && place.binding == destination.binding && destination.fields.starts_with(&place.fields));
-            if !bounded { self.ctx.env.invalidate_payload_origins(&destination, fields, span); }
             let incoming: List<_> = sources.iter()
                 .filter(|(source, writable)| (source.binding != destination.binding
                     || self.ctx.env.scoped_input_address(source.binding).is_some())
                     && (*writable || retains_shared))
                 .map(|(source, _)| source.clone()).collect();
-            if incoming.is_empty() { continue; }
-            self.check_input_storage_retention(&incoming, &destination, span)?;
-            if bounded { self.ctx.env.insert_owned_slot_origins(&destination, &incoming); }
-            let region = self.ctx.env.storage_loan_region(destination.binding)
-                .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
-            self.retain_origins_in_region(&incoming, region, span)?;
+            if !incoming.is_empty() {
+                self.check_input_storage_retention(&incoming, &destination, span)?;
+                let region = self.ctx.env.storage_loan_region(destination.binding)
+                    .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
+                self.retain_origins_in_region(&incoming, region, span)?;
+            }
+            pending_updates.push((destination, span, inline, bounded, incoming));
+        }
+        for (destination, span, inline, bounded, incoming) in pending_updates {
+            let fields = if inline { destination.fields.as_slice() } else { &[] };
+            if !bounded { self.ctx.env.invalidate_payload_origins(&destination, fields, span); }
+            if bounded && !incoming.is_empty() {
+                self.ctx.env.insert_owned_slot_origins(&destination, &incoming);
+            }
         }
         Ok(())
     }

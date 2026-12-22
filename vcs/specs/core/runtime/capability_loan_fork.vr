@@ -1,6 +1,6 @@
 module capability_loan_fork;
-// @test: run-interpreter
-// @tier: 0
+// @test: run
+// @tier: all
 // @level: L2
 // @tags: runtime, ownership
 // @expected-exit: 0

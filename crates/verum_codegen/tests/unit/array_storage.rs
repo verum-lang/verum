@@ -3478,3 +3478,371 @@ fn slice_readers_admits_arr32_to_list_shape_and_rejects_escapes_and_oob() {
     )
     .is_none());
 }
+
+#[test]
+fn sealed_record_fields_survive_typed_tls_asvar_gpu_and_dead_generic_assert_while_failing_closed() {
+    use std::collections::HashSet;
+    use verum_vbc::{
+        Instruction as I, Reg, TypeId,
+        encoding::encode_reg,
+        instruction::{CbgrSubOpcode, CompareOp, GpuSubOpcode, MemSubOpcode, RegRange},
+        module::{FunctionDescriptor, FunctionId, ParamDescriptor},
+        types::{TypeParamId, TypeRef},
+    };
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Positive,
+        DynamicTlsSlot,
+        MutableTlsStaticSlotRef,
+        LiveAssertOnConcreteResource,
+    }
+
+    let run = |mode: Mode| -> Option<u64> {
+        let mut module = VbcCodegen::new()
+            .compile_module(
+                &Parser::new(
+                    "type Digest is { state: Int, buf: [Byte; 64] }; \
+                     type Boxed is { a: Int, b: Int }; \
+                     fn stub() -> Int { 0 }",
+                )
+                .parse_module()
+                .unwrap(),
+            )
+            .unwrap();
+        let digest_id = module
+            .types
+            .iter()
+            .find(|t| module.get_string(t.name) == Some("Digest"))
+            .unwrap()
+            .id;
+        let boxed_id = module
+            .types
+            .iter()
+            .find(|t| module.get_string(t.name) == Some("Boxed"))
+            .unwrap()
+            .id;
+
+        // 1. Digest constructor packing `buf: [Byte; 64]` at field #1.
+        let mut new_arr_ops = Vec::new();
+        encode_reg(Reg(3), &mut new_arr_ops);
+        encode_reg(Reg(1), &mut new_arr_ops);
+        encode_reg(Reg(2), &mut new_arr_ops);
+        let f_make_id = FunctionId(module.functions.len() as u32);
+        let f_make_sid = module.intern_string("make_digest");
+        let mut f_make = FunctionDescriptor::new(f_make_sid);
+        f_make.id = f_make_id;
+        f_make.register_count = 5;
+        f_make.return_type = TypeRef::Concrete(digest_id);
+        f_make.instructions = Some(vec![
+            I::New { dst: Reg(0), type_id: digest_id.0, field_count: 2 },
+            I::LoadI { dst: Reg(1), value: 64 },
+            I::LoadSmallI { dst: Reg(2), value: 0 },
+            I::MemExtended { sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: new_arr_ops },
+            I::SetF { obj: Reg(0), field_idx: 0, value: Reg(2) },
+            I::SetF { obj: Reg(0), field_idx: 1, value: Reg(3) },
+            I::Ret { value: Reg(0) },
+        ]);
+        module.functions.push(f_make);
+
+        // 2. Unrelated record constructor containing GpuExtended(GraphCreate) before SetF #1.
+        let mut gpu_ops = Vec::new();
+        encode_reg(Reg(1), &mut gpu_ops);
+        let f_gpu_id = FunctionId(module.functions.len() as u32);
+        let f_gpu_sid = module.intern_string("make_boxed_gpu");
+        let mut f_gpu = FunctionDescriptor::new(f_gpu_sid);
+        f_gpu.id = f_gpu_id;
+        f_gpu.register_count = 3;
+        f_gpu.return_type = TypeRef::Concrete(boxed_id);
+        f_gpu.instructions = Some(vec![
+            I::New { dst: Reg(0), type_id: boxed_id.0, field_count: 2 },
+            I::GpuExtended { sub_op: GpuSubOpcode::GraphCreate.to_byte(), operands: gpu_ops },
+            I::SetF { obj: Reg(0), field_idx: 0, value: Reg(1) },
+            I::SetF { obj: Reg(0), field_idx: 1, value: Reg(1) },
+            I::Ret { value: Reg(0) },
+        ]);
+        module.functions.push(f_gpu);
+
+        // 3. Result<(Int, Int), Int> extracted via AsVar(tag=0) then tuple SetF #1.
+        let f_asvar_id = FunctionId(module.functions.len() as u32);
+        let f_asvar_sid = module.intern_string("extract_result_tuple");
+        let mut f_asvar = FunctionDescriptor::new(f_asvar_sid);
+        f_asvar.id = f_asvar_id;
+        f_asvar.register_count = 4;
+        let p_res = module.intern_string("res");
+        f_asvar.params.push(ParamDescriptor {
+            name: p_res,
+            type_ref: TypeRef::Instantiated {
+                base: TypeId::RESULT,
+                args: vec![
+                    TypeRef::Tuple(vec![
+                        TypeRef::Concrete(TypeId::INT),
+                        TypeRef::Concrete(TypeId::INT),
+                    ]),
+                    TypeRef::Concrete(TypeId::INT),
+                ],
+            },
+            is_mut: false,
+            default: None,
+            type_name: verum_vbc::types::StringId::EMPTY,
+        });
+        f_asvar.instructions = Some(vec![
+            I::AsVar { dst: Reg(1), value: Reg(0), tag: 0 },
+            I::LoadUnit { dst: Reg(2) },
+            I::SetF { obj: Reg(1), field_idx: 1, value: Reg(2) },
+            I::RetV,
+        ]);
+        module.functions.push(f_asvar);
+
+        // 4. Closed-world TLS slot #7 holding Maybe<Boxed>, initialized with the
+        //    compiler scalar_initializer_mirror suffix, updated with Some(Boxed),
+        //    and borrowed via TlsGet -> GetVariantDataRef -> RefField #1.
+        let mut sm_addr_ops = Vec::new();
+        encode_reg(Reg(1), &mut sm_addr_ops);
+        sm_addr_ops.extend_from_slice(&7u16.to_le_bytes());
+        let mut ptr_write_ops = Vec::new();
+        encode_reg(Reg(1), &mut ptr_write_ops);
+        encode_reg(Reg(0), &mut ptr_write_ops);
+        ptr_write_ops.push(8);
+        let f_init_id = FunctionId(module.functions.len() as u32);
+        let f_init_sid = module.intern_string("__tls_init_BOXED_SLOT");
+        let mut f_init = FunctionDescriptor::new(f_init_sid);
+        f_init.id = f_init_id;
+        f_init.register_count = 3;
+        f_init.instructions = Some(vec![
+            I::MakeVariantTyped { dst: Reg(0), type_id: TypeId::MAYBE.0, tag: 0, field_count: 0 },
+            I::LoadI { dst: Reg(1), value: 7 },
+            I::TlsSet { slot: Reg(1), val: Reg(0) },
+            I::MemExtended { sub_op: MemSubOpcode::StaticMutAddr.to_byte(), operands: sm_addr_ops },
+            I::MemExtended { sub_op: MemSubOpcode::PtrWrite.to_byte(), operands: ptr_write_ops },
+            I::Ret { value: Reg(0) },
+        ]);
+        module.functions.push(f_init);
+
+        let f_tls_w_id = FunctionId(module.functions.len() as u32);
+        let f_tls_w_sid = module.intern_string("write_boxed_tls");
+        let mut f_tls_w = FunctionDescriptor::new(f_tls_w_sid);
+        f_tls_w.id = f_tls_w_id;
+        f_tls_w.register_count = 5;
+        let mut w_body = vec![
+            I::New { dst: Reg(2), type_id: boxed_id.0, field_count: 2 },
+            I::MakeVariantTyped { dst: Reg(3), type_id: TypeId::MAYBE.0, tag: 1, field_count: 1 },
+            I::SetVariantData { variant: Reg(3), field: 0, value: Reg(2) },
+        ];
+        match mode {
+            Mode::DynamicTlsSlot => {
+                let p_slot = module.intern_string("slot");
+                f_tls_w.params.push(ParamDescriptor {
+                    name: p_slot,
+                    type_ref: TypeRef::Concrete(TypeId::INT),
+                    is_mut: false,
+                    default: None,
+                    type_name: verum_vbc::types::StringId::EMPTY,
+                });
+                w_body.push(I::TlsSet { slot: Reg(0), val: Reg(3) });
+            }
+            Mode::MutableTlsStaticSlotRef => {
+                w_body.push(I::LoadI { dst: Reg(1), value: 7 });
+                w_body.push(I::TlsSet { slot: Reg(1), val: Reg(3) });
+                w_body.push(I::StaticSlotRef {
+                    dst: Reg(4),
+                    slot: 7,
+                    type_ref: TypeRef::Concrete(TypeId::PTR),
+                    thread_local: true,
+                    mutable: true,
+                });
+            }
+            Mode::Positive | Mode::LiveAssertOnConcreteResource => {
+                w_body.push(I::LoadI { dst: Reg(1), value: 7 });
+                w_body.push(I::TlsSet { slot: Reg(1), val: Reg(3) });
+            }
+        }
+        w_body.push(I::RetV);
+        f_tls_w.instructions = Some(w_body);
+        module.functions.push(f_tls_w);
+
+        let mut rf_ops = Vec::new();
+        encode_reg(Reg(4), &mut rf_ops);
+        encode_reg(Reg(3), &mut rf_ops);
+        rf_ops.push(1);
+        let f_tls_r_id = FunctionId(module.functions.len() as u32);
+        let f_tls_r_sid = module.intern_string("read_boxed_tls");
+        let mut f_tls_r = FunctionDescriptor::new(f_tls_r_sid);
+        f_tls_r.id = f_tls_r_id;
+        f_tls_r.register_count = 6;
+        f_tls_r.instructions = Some(vec![
+            I::LoadI { dst: Reg(1), value: 7 },
+            I::TlsGet { dst: Reg(2), slot: Reg(1) },
+            I::GetVariantDataRef { dst: Reg(3), variant: Reg(2), field: 0 },
+            I::CbgrExtended { sub_op: CbgrSubOpcode::RefField.to_byte(), operands: rf_ops },
+            I::RetV,
+        ]);
+        module.functions.push(f_tls_r);
+
+        // 5. Unresolved-generic TypeResource assert stops dead fallthrough;
+        //    concrete Int TypeResource assert is live and must fail closed on unknown SetF #1.
+        let assert_msg = module.intern_string("generic ownership requires resolved type");
+        let f_assert_id = FunctionId(module.functions.len() as u32);
+        let f_assert_sid = module.intern_string("generic_resource_guard");
+        let mut f_assert = FunctionDescriptor::new(f_assert_sid);
+        f_assert.id = f_assert_id;
+        f_assert.register_count = 5;
+        let p_raw = module.intern_string("raw");
+        f_assert.params.push(ParamDescriptor {
+            name: p_raw,
+            type_ref: TypeRef::Concrete(TypeId::PTR),
+            is_mut: false,
+            default: None,
+            type_name: verum_vbc::types::StringId::EMPTY,
+        });
+        let queried_ty = if matches!(mode, Mode::LiveAssertOnConcreteResource) {
+            TypeRef::Concrete(TypeId::INT)
+        } else {
+            TypeRef::Generic(TypeParamId(0))
+        };
+        f_assert.instructions = Some(vec![
+            I::TypeResource { dst: Reg(1), type_ref: queried_ty },
+            I::LoadI { dst: Reg(2), value: 0 },
+            I::CmpI { op: CompareOp::Ne, dst: Reg(3), a: Reg(1), b: Reg(2) },
+            I::Assert { cond: Reg(3), message_id: assert_msg.0 },
+            I::LoadUnit { dst: Reg(4) },
+            I::SetF { obj: Reg(0), field_idx: 1, value: Reg(4) },
+            I::RetV,
+        ]);
+        module.functions.push(f_assert);
+
+        let _ = RegRange { start: Reg(0), count: 0 };
+        let reach: HashSet<u32> = module.functions.iter().map(|f| f.id.0).collect();
+        let returns = ArrayReturns::default();
+        let sealed = sealed_fields::analyze(&module, Some(&reach), &|_| None, &returns);
+        sealed.get(digest_id, 1)
+    };
+
+    assert_eq!(
+        run(Mode::Positive),
+        Some(64),
+        "Digest#1 must stay sealed across GpuExtended, AsVar(Result), closed-world TLS, and dead generic TypeResource assert"
+    );
+    assert_eq!(
+        run(Mode::DynamicTlsSlot),
+        None,
+        "dynamic-slot TlsSet must fail closed and disqualify Digest#1"
+    );
+    assert_eq!(
+        run(Mode::MutableTlsStaticSlotRef),
+        None,
+        "mutable StaticSlotRef on TLS slot #7 must poison slot #7 and disqualify Digest#1"
+    );
+    assert_eq!(
+        run(Mode::LiveAssertOnConcreteResource),
+        None,
+        "live TypeResource assert must NOT skip following unknown SetF #1"
+    );
+}
+
+#[test]
+fn discharge_proved_generic_accesses_accepts_closed_return_and_immutable_slice_and_fails_closed() {
+    use verum_vbc::{
+        Instruction as I, Reg, TypeId,
+        encoding::encode_reg,
+        instruction::{MemSubOpcode, RegRange},
+        module::ParamDescriptor,
+        types::{StringId, TypeRef},
+    };
+
+    let params = vec![ParamDescriptor {
+        name: StringId(0),
+        type_ref: TypeRef::Reference {
+            inner: Box::new(TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8)))),
+            mutability: verum_vbc::types::Mutability::Immutable,
+            tier: verum_vbc::types::CbgrTier::Tier0,
+        },
+        is_mut: false,
+        default: None,
+        type_name: StringId(0),
+    }];
+    let new_byte_array = |dst: Reg, len: Reg, fill: Reg| {
+        let mut ops = Vec::new();
+        encode_reg(dst, &mut ops);
+        encode_reg(len, &mut ops);
+        encode_reg(fill, &mut ops);
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewByteArray.to_byte(),
+            operands: ops,
+        }
+    };
+    let module = verum_vbc::VbcModule::new("discharge_test".into());
+    let packed48 = ArrayResultFact::Packed {
+        width: 1,
+        float: false,
+        count: 48,
+    };
+
+    // Positive: HmacSha384.new shape — NewByteArray + Len/GetE on immutable
+    // slice param r0 (also passed by value via Mov+Call) + GetE on proved call
+    // result r4 across control flow.
+    let body = vec![
+        I::LoadI { dst: Reg(1), value: 128 },
+        I::LoadI { dst: Reg(2), value: 0 },
+        new_byte_array(Reg(3), Reg(1), Reg(2)),
+        I::Len { dst: Reg(4), arr: Reg(0), type_hint: 0 },
+        I::JmpIf { cond: Reg(4), offset: 5 },
+        I::Mov { dst: Reg(5), src: Reg(0) },
+        I::Call {
+            dst: Reg(6),
+            func_id: 99,
+            args: RegRange { start: Reg(5), count: 1 },
+        },
+        I::GetE { dst: Reg(7), arr: Reg(6), idx: Reg(2) }, // pc 7: proved in inputs
+        I::Jmp { offset: 2 },
+        I::GetE { dst: Reg(7), arr: Reg(0), idx: Reg(2) }, // pc 9: immutable slice r0
+        I::Ret { value: Reg(3) },
+    ];
+    let flow = crate::llvm::vbc_lowering::instruction_flow::InstructionFlow::build(&module, &body)
+        .expect("flow");
+    let mut inputs = ContainerInputs::new();
+    inputs.insert(7, (Reg(6), Some(packed48)));
+
+    let mut storage = ArrayStorage::for_body_in(Some(&module), &body, &params);
+    assert!(storage.has_generic_access, "mixed body starts guarded");
+    storage.discharge_proved_generic_accesses(&flow, &body, &params, &inputs);
+    assert!(
+        !storage.has_generic_access,
+        "all reachable generic accesses are proved by inputs + immutable slice param"
+    );
+    assert!(storage.preflight_allocations(&flow, &body).is_ok());
+
+    // Negative 1: missing input proof on r6 -> must fail closed.
+    let mut storage_unproved = ArrayStorage::for_body_in(Some(&module), &body, &params);
+    storage_unproved.discharge_proved_generic_accesses(&flow, &body, &params, &ContainerInputs::new());
+    assert!(
+        storage_unproved.has_generic_access,
+        "unproved GetE on call result r6 must fail closed"
+    );
+
+    // Negative 2: taking address of slice param r0 via Ref -> must fail closed.
+    let mut body_ref = body.clone();
+    body_ref[5] = I::Ref { dst: Reg(5), src: Reg(0) };
+    let flow_ref =
+        crate::llvm::vbc_lowering::instruction_flow::InstructionFlow::build(&module, &body_ref)
+            .expect("flow");
+    let mut storage_ref = ArrayStorage::for_body_in(Some(&module), &body_ref, &params);
+    storage_ref.discharge_proved_generic_accesses(&flow_ref, &body_ref, &params, &inputs);
+    assert!(
+        storage_ref.has_generic_access,
+        "address-taken slice param r0 must fail closed"
+    );
+
+    // Negative 3: overwriting slice param r0 -> must fail closed.
+    let mut body_overwrite = body.clone();
+    body_overwrite[5] = I::Mov { dst: Reg(0), src: Reg(3) };
+    let flow_ow =
+        crate::llvm::vbc_lowering::instruction_flow::InstructionFlow::build(&module, &body_overwrite)
+            .expect("flow");
+    let mut storage_ow = ArrayStorage::for_body_in(Some(&module), &body_overwrite, &params);
+    storage_ow.discharge_proved_generic_accesses(&flow_ow, &body_overwrite, &params, &inputs);
+    assert!(
+        storage_ow.has_generic_access,
+        "overwritten slice param r0 must fail closed"
+    );
+}

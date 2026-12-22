@@ -707,6 +707,163 @@ impl ArrayStorage {
         self.has_generic_access = false;
     }
 
+    /// Clear the mixed-storage barrier once every reachable generic container
+    /// operand is independently proved (exact `inputs` fact, `byte_reads`,
+    /// `sealed_field_reads`, `method_reads`, or a never-overwritten,
+    /// never-address-taken slice parameter). Fails closed on any unproven
+    /// operand or any instruction that could rebind or take the place of a
+    /// required slice parameter.
+    pub(super) fn discharge_proved_generic_accesses(
+        &mut self,
+        flow: &super::vbc_lowering::instruction_flow::InstructionFlow,
+        body: &[Instruction],
+        parameters: &[verum_vbc::module::ParamDescriptor],
+        inputs: &ContainerInputs,
+    ) {
+        if !self.has_generic_access || self.straight_line {
+            return;
+        }
+        let is_immutable_slice = |reg: Reg| {
+            let Some(param) = parameters.get(usize::from(reg.0)) else {
+                return false;
+            };
+            matches!(&param.type_ref, TypeRef::Slice(_))
+                || matches!(
+                    &param.type_ref,
+                    TypeRef::Reference {
+                        mutability: verum_vbc::types::Mutability::Immutable,
+                        inner,
+                        ..
+                    } if matches!(inner.as_ref(), TypeRef::Slice(_))
+                )
+        };
+        let is_mutable_slice = |reg: Reg| {
+            let Some(param) = parameters.get(usize::from(reg.0)) else {
+                return false;
+            };
+            matches!(
+                &param.type_ref,
+                TypeRef::Reference {
+                    mutability: verum_vbc::types::Mutability::Mutable,
+                    inner,
+                    ..
+                } if matches!(inner.as_ref(), TypeRef::Slice(_))
+            )
+        };
+        let mut needed_immutable_slices = Set::new();
+        let mut needed_mutable_slices = Set::new();
+        for (pc, op) in body.iter().enumerate() {
+            if !flow.reachable.get(pc).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(reg) = generic_container(op) else {
+                continue;
+            };
+            let proved_by_input = inputs
+                .get(&pc)
+                .is_some_and(|(r, fact)| *r == reg && fact.is_some());
+            let proved_by_byte_read = self.byte_reads.contains_key(&reg);
+            let proved_by_sealed_field = self.sealed_field_reads.contains_key(&pc);
+            let proved_by_method_read = self
+                .method_reads
+                .as_ref()
+                .is_some_and(|plan| plan.origins.get(&pc).is_some_and(|(r, _)| *r == reg));
+            if proved_by_input
+                || proved_by_byte_read
+                || proved_by_sealed_field
+                || proved_by_method_read
+            {
+                continue;
+            }
+            if is_immutable_slice(reg) {
+                needed_immutable_slices.insert(reg);
+            } else if is_mutable_slice(reg) {
+                needed_mutable_slices.insert(reg);
+            } else {
+                return;
+            }
+            if needed_immutable_slices.len() + needed_mutable_slices.len() > 64 {
+                return;
+            }
+        }
+        if !needed_mutable_slices.is_empty()
+            && !body.iter().all(|op| match op {
+                Instruction::TryBegin { .. }
+                | Instruction::TryEnd
+                | Instruction::RethrowException => true,
+                _ => operands::Operands::decode(op)
+                    .is_some_and(|roles| roles.preserves_slice_parameters(&needed_mutable_slices)),
+            })
+        {
+            return;
+        }
+        if !needed_immutable_slices.is_empty() {
+            let stable = body.iter().all(|op| match op {
+                Instruction::TryBegin { .. }
+                | Instruction::TryEnd
+                | Instruction::RethrowException => true,
+                _ => {
+                    let Some(roles) = operands::Operands::decode(op) else {
+                        return false;
+                    };
+                    let writes_input = match roles.assignment {
+                        operands::Assignment::None => false,
+                        operands::Assignment::Overwrite(dst)
+                        | operands::Assignment::Allocate(dst) => {
+                            needed_immutable_slices.contains(&dst)
+                        }
+                        operands::Assignment::OverwriteRange(range) => range
+                            .iter()
+                            .any(|dst| needed_immutable_slices.contains(&dst)),
+                        operands::Assignment::OverwritePair(a, b) => {
+                            needed_immutable_slices.contains(&a)
+                                || needed_immutable_slices.contains(&b)
+                        }
+                        // Reading an immutable slice parameter by value (`Mov { dst, src }`)
+                        // never modifies `src`; any unproved use of `dst` fails above.
+                        operands::Assignment::Move(dst, _) => {
+                            needed_immutable_slices.contains(&dst)
+                        }
+                    };
+                    if writes_input
+                        || roles
+                            .projection
+                            .is_some_and(|r| needed_immutable_slices.contains(&r))
+                        || roles
+                            .packed_base
+                            .is_some_and(|r| needed_immutable_slices.contains(&r))
+                    {
+                        return false;
+                    }
+                    let allows_value_read = matches!(
+                        op,
+                        Instruction::Call { .. }
+                            | Instruction::CallG { .. }
+                            | Instruction::CallM { .. }
+                            | Instruction::Spawn { .. }
+                    ) || matches!(
+                        op,
+                        Instruction::DropTyped { type_ref, .. }
+                            if verum_vbc::drop_plan::has_trivial_cleanup(type_ref)
+                    );
+                    if !allows_value_read
+                        && roles
+                            .escapes
+                            .iter()
+                            .any(|r| needed_immutable_slices.contains(r))
+                    {
+                        return false;
+                    }
+                    true
+                }
+            });
+            if !stable {
+                return;
+            }
+        }
+        self.has_generic_access = false;
+    }
+
     #[cfg(test)]
     pub(super) fn check_parameters(
         &self,

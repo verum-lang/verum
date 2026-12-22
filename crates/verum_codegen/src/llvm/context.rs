@@ -458,6 +458,9 @@ pub struct FunctionContext<'a, 'ctx> {
     pub pending_call_witness: Option<Vec<verum_vbc::types::TypeRef>>,
     /// Caller-scoped receiver of the immediately following instance call.
     pub pending_method_receiver: Option<(verum_vbc::types::TypeRef, Option<verum_vbc::types::TypeRef>)>,
+    /// Adjacent `LoadT { dst, Concrete(type_id) }` static type witness `(vbc_pc, dst, type_id)`
+    /// cleared on basic-block entry and consumed strictly at `vbc_pc + 1`.
+    pub pending_static_type_receiver: Option<(usize, verum_vbc::instruction::Reg, verum_vbc::types::TypeId)>,
 
     /// Registers that hold Heap<T> allocations requiring deallocation on return.
     /// Drop protocol: these registers are freed via verum_dealloc before Ret/RetV.
@@ -982,6 +985,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             element_stride_registers: HashMap::new(),
             pending_call_witness: None,
             pending_method_receiver: None,
+            pending_static_type_receiver: None,
             ctx_slot_map: None,
             ctx_provider_map: None,
             struct_list_fields: HashMap::new(),
@@ -1126,6 +1130,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             element_stride_registers: HashMap::new(),
             pending_call_witness: None,
             pending_method_receiver: None,
+            pending_static_type_receiver: None,
             ctx_slot_map: None,
             ctx_provider_map: None,
             struct_list_fields: HashMap::new(),
@@ -3363,6 +3368,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                     &returns.sealed_record_fields,
                 );
         }
+        storage.discharge_proved_generic_accesses(flow, body, parameters, inputs);
         self.array_returns = returns;
         self.array_storage = storage;
         self.array_storage.check_parameters_in(self.vbc_module(), parameters)

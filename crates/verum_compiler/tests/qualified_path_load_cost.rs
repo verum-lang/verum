@@ -840,3 +840,47 @@ fn inherited_default_dependencies_are_loaded_without_explicit_extension_mounts()
     let error = compile(&broken).expect_err("an absent method must remain an error");
     assert!(error.to_string().contains("missing_dependency"), "{error}");
 }
+
+#[test]
+fn nested_match_and_loop_local_bindings_do_not_trigger_archive_fanout() {
+    let baseline = modules_loaded(
+        r#"
+        fn main() {
+            let mut i = 0;
+            while i < 2 {
+                let zzz_a = i + 1;
+                i = zzz_a;
+            }
+            match Maybe.Some(1) {
+                Some(zzz_b) => {
+                    let zzz_c = zzz_b + 1;
+                    print(f"{zzz_c}");
+                }
+                None => {}
+            }
+        }
+        "#,
+    );
+    let shadowed_stdlib_names = modules_loaded(
+        r#"
+        fn main() {
+            let mut i = 0;
+            while i < 2 {
+                let cfg = i + 1;
+                i = cfg;
+            }
+            match Maybe.Some(1) {
+                Some(cb) => {
+                    let config = cb + 1;
+                    print(f"{config}");
+                }
+                None => {}
+            }
+        }
+        "#,
+    );
+    assert_eq!(
+        shadowed_stdlib_names, baseline,
+        "local bindings inside nested match/while blocks (cfg, cb, config) must be subtracted from archive wanted-names (baseline={baseline}, got={shadowed_stdlib_names})"
+    );
+}

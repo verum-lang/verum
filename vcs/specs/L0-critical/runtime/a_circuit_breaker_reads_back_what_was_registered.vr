@@ -1,5 +1,5 @@
 // @test: run
-// @tier: 0
+// @tier: all
 // @level: L0
 // @tags: runtime, circuit-breaker, layout, regression
 // @timeout: 60000
