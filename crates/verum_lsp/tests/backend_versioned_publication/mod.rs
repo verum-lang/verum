@@ -97,14 +97,20 @@ async fn reparse_replaces_ast_and_symbols_and_drops_them_on_invalid_input() {
         let event = TextDocumentContentChangeEvent {
             range: None, range_length: None, text: source.into(),
         };
-        if version == 4 {
-            store.try_apply_changes(&uri, vec![event], version).unwrap();
-        } else {
-            store.try_apply_changes_deferred(&uri, vec![event], version).unwrap();
-        }
+        let mut t = UpdateTimings::new(std::time::Instant::now());
+        store.try_apply_changes_with_check(&uri, vec![event], version, version == 4, Some(&mut t)).unwrap();
         store.with_document(&uri, |doc| {
             assert_eq!(doc.version, version);
             assert_eq!(doc.module.is_some(), version != 3);
+            assert_eq!(t.parsed, doc.module.is_some());
+            assert_eq!(t.document_parse_us, doc.last_parse_us);
+            assert_eq!(t.typecheck_us, doc.last_type_check_us);
+            if t.parsed {
+                assert_eq!(t.diagnostics_us, 0);
+            } else {
+                assert_eq!(t.symbols_us, 0);
+                assert_eq!(t.typecheck_us, 0);
+            }
             assert_eq!(doc.symbols.contains_key("changed"), version != 3);
             assert!(!doc.symbols.contains_key("original"));
             assert_eq!(doc.diagnostics.is_empty(), version != 3);

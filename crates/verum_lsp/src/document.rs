@@ -34,6 +34,29 @@ pub enum DocumentUpdateError {
     },
 }
 
+/// One accepted change, measured only when the latency trace is enabled.
+/// Keep this off the document so an old revision's phases cannot leak into
+/// the next one. Parsing here is separate from the lossless token tree.
+pub(crate) struct UpdateTimings {
+    pub acquired: std::time::Instant,
+    pub apply_us: u64,
+    pub retire_us: u64,
+    pub document_parse_us: u64,
+    pub symbols_us: u64,
+    pub typecheck_us: u64,
+    pub diagnostics_us: u64,
+    pub parsed: bool,
+}
+
+impl UpdateTimings {
+    pub fn new(acquired: std::time::Instant) -> Self {
+        Self {
+            acquired, apply_us: 0, retire_us: 0, document_parse_us: 0, symbols_us: 0,
+            typecheck_us: 0, diagnostics_us: 0, parsed: false,
+        }
+    }
+}
+
 /// Diagnostics and source captured under one document lock.
 #[derive(Debug, Clone)]
 pub struct DiagnosticSnapshot {
@@ -478,7 +501,7 @@ impl DocumentState {
         run_typecheck: bool,
     ) -> Self {
         let mut state = Self::empty(text, version, file_id, source_mode);
-        state.reparse_with_check(run_typecheck);
+        state.reparse_with_check(run_typecheck, None);
         state
     }
 
@@ -543,15 +566,7 @@ impl DocumentState {
         changes: Vec<TextDocumentContentChangeEvent>,
         version: i32,
     ) -> Result<(), DocumentUpdateError> {
-        self.try_apply_changes_with_check(changes, version, true)
-    }
-
-    pub(crate) fn try_apply_changes_deferred(
-        &mut self,
-        changes: Vec<TextDocumentContentChangeEvent>,
-        version: i32,
-    ) -> Result<(), DocumentUpdateError> {
-        self.try_apply_changes_with_check(changes, version, false)
+        self.try_apply_changes_with_check(changes, version, true, None)
     }
 
     fn try_apply_changes_with_check(
@@ -559,6 +574,7 @@ impl DocumentState {
         changes: Vec<TextDocumentContentChangeEvent>,
         version: i32,
         run_typecheck: bool,
+        timings: Option<&mut UpdateTimings>,
     ) -> Result<(), DocumentUpdateError> {
         if version <= self.version {
             return Err(DocumentUpdateError::StaleVersion {
@@ -590,7 +606,7 @@ impl DocumentState {
         }
         self.text = text;
         self.version = version;
-        self.reparse_with_check(run_typecheck);
+        self.reparse_with_check(run_typecheck, timings);
         Ok(())
     }
 
@@ -603,10 +619,11 @@ impl DocumentState {
     /// Reparse the document and update diagnostics
     #[allow(dead_code)]
     fn reparse(&mut self) {
-        self.reparse_with_check(true);
+        self.reparse_with_check(true, None);
     }
 
-    fn reparse_with_check(&mut self, run_typecheck: bool) {
+    fn reparse_with_check(&mut self, run_typecheck: bool, mut timings: Option<&mut UpdateTimings>) {
+        let retiring = timings.as_ref().map(|_| std::time::Instant::now());
         self.module = None;
         self.analysis_revision = None;
         self.library_metadata = None;
@@ -623,13 +640,24 @@ impl DocumentState {
         // Parse the document
         let parse_started = std::time::Instant::now();
         let parse_result = crate::source_parsing::parse_with_mode(&self.text, self.file_id, self.source_mode);
-        self.last_parse_us = parse_started.elapsed().as_micros() as u64;
+        let parsed = std::time::Instant::now();
+        self.last_parse_us = (parsed - parse_started).as_micros() as u64;
+
+        if let (Some(t), Some(retiring)) = (timings.as_mut(), retiring) {
+            t.apply_us = (retiring - t.acquired).as_micros() as u64;
+            t.retire_us = (parse_started - retiring).as_micros() as u64;
+            t.document_parse_us = self.last_parse_us;
+            t.parsed = parse_result.is_ok();
+        }
 
         match parse_result {
             Ok(module) => {
                 // Both passes borrow this revision. Move it into the
                 // document once instead of cloning the AST on every edit.
                 self.build_symbol_table(&module);
+                if let Some(t) = timings.as_mut() {
+                    t.symbols_us = parsed.elapsed().as_micros() as u64;
+                }
 
                 // Perform standalone type checking only when project refresh will
                 // not immediately supersede it (T5584 / M4A Stage 4).
@@ -637,6 +665,9 @@ impl DocumentState {
                     let type_check_started = std::time::Instant::now();
                     self.run_type_checker(&module);
                     self.last_type_check_us = type_check_started.elapsed().as_micros() as u64;
+                    if let Some(t) = timings {
+                        t.typecheck_us = self.last_type_check_us;
+                    }
                 } else {
                     self.last_type_check_us = 0;
                 }
@@ -652,6 +683,9 @@ impl DocumentState {
                 for error in parse_errors {
                     self.diagnostics
                         .push(crate::source_parsing::diagnostic(error, &self.text));
+                }
+                if let Some(t) = timings {
+                    t.diagnostics_us = parsed.elapsed().as_micros() as u64;
                 }
             }
         }
@@ -2722,24 +2756,22 @@ impl DocumentStore {
         changes: Vec<TextDocumentContentChangeEvent>,
         version: i32,
     ) -> Result<(), DocumentUpdateError> {
-        let entry = self
-            .documents
-            .get(uri)
-            .ok_or(DocumentUpdateError::NotOpen)?;
-        entry.write().try_apply_changes(changes, version)
+        self.try_apply_changes_with_check(uri, changes, version, true, None)
     }
 
-    pub(crate) fn try_apply_changes_deferred(
+    pub(crate) fn try_apply_changes_with_check(
         &self,
         uri: &Url,
         changes: Vec<TextDocumentContentChangeEvent>,
         version: i32,
+        run_typecheck: bool,
+        timings: Option<&mut UpdateTimings>,
     ) -> Result<(), DocumentUpdateError> {
         let entry = self
             .documents
             .get(uri)
             .ok_or(DocumentUpdateError::NotOpen)?;
-        entry.write().try_apply_changes_deferred(changes, version)
+        entry.write().try_apply_changes_with_check(changes, version, run_typecheck, timings)
     }
 
     pub fn diagnostic_snapshot(&self, uri: &Url) -> Option<DiagnosticSnapshot> {

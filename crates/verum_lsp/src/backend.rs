@@ -16,7 +16,7 @@ use crate::cbgr_hints::CbgrHintProvider;
 use crate::code_actions;
 use crate::completion;
 use crate::diagnostics;
-use crate::document::{DiagnosticSnapshot, DocumentStore, SymbolKind as VerumSymbolKind};
+use crate::document::{DiagnosticSnapshot, DocumentStore, SymbolKind as VerumSymbolKind, UpdateTimings};
 use crate::formatting;
 use crate::hover;
 use crate::lint_diagnostics::{self, LintSettings};
@@ -850,37 +850,41 @@ impl LanguageServer for Backend {
         let started = latency_start();
         let write = self.queue_text_write(&params.text_document.uri);
         let project = self.project_gate.clone().lock_owned().await;
-        let acquired = started.map(|_| std::time::Instant::now());
+        let mut timings = started.map(|_| UpdateTimings::new(std::time::Instant::now()));
         tracing::debug!("Document changed: {}", params.text_document.uri);
         let in_project = self.uri_in_active_project(&params.text_document.uri);
-        let apply_result = if in_project {
-            self.documents.try_apply_changes_deferred(
-                &params.text_document.uri,
-                params.content_changes,
-                params.text_document.version,
-            )
-        } else {
-            self.documents.try_apply_changes(
-                &params.text_document.uri,
-                params.content_changes,
-                params.text_document.version,
-            )
-        };
+        let apply_result = self.documents.try_apply_changes_with_check(
+            &params.text_document.uri,
+            params.content_changes,
+            params.text_document.version,
+            !in_project,
+            timings.as_mut(),
+        );
         if let Err(error) = apply_result {
             tracing::warn!(%error, uri = %params.text_document.uri, "Refused document change");
             return;
         }
 
         // Re-index document in workspace index
+        let indexing = started.map(|_| std::time::Instant::now());
         self.index_document_in_workspace(&params.text_document.uri);
         drop(write);
 
-        if let (Some(start), Some(acquired)) = (started, acquired) {
+        if let (Some(start), Some(t), Some(indexing)) = (started, timings, indexing) {
+            let ready = std::time::Instant::now();
             tracing::trace!(
                 target: "verum_lsp::latency",
                 version = params.text_document.version,
-                queue_us = (acquired - start).as_micros() as u64,
-                update_us = acquired.elapsed().as_micros() as u64,
+                queue_us = (t.acquired - start).as_micros() as u64,
+                update_us = (ready - t.acquired).as_micros() as u64,
+                apply_us = t.apply_us,
+                retire_us = t.retire_us,
+                document_parse_us = t.document_parse_us,
+                symbols_us = t.symbols_us,
+                typecheck_us = t.typecheck_us,
+                diagnostics_us = t.diagnostics_us,
+                index_us = (ready - indexing).as_micros() as u64,
+                parsed = t.parsed,
                 "document change"
             );
         }

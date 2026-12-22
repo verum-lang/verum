@@ -319,7 +319,9 @@ async fn queued_writer_overtakes_a_check_waiting_for_the_project_gate() {
 
 #[tokio::test(start_paused = true)]
 async fn typing_supersedes_inflight_checks_but_refused_edits_keep_the_last_verdict() {
-    for version in [2, 3] {
+    // Interrupt both an early quiet-period check and one that started at
+    // the hard limit of the typing burst.
+    for (version, delay) in [(2, 300), (3, 300), (2, 1_000), (3, 1_000)] {
         let project = Project::new();
         let uri = project.open("main.vr", "");
         let server = project.service.inner();
@@ -342,7 +344,7 @@ async fn typing_supersedes_inflight_checks_but_refused_edits_keep_the_last_verdi
             let _ = resume.recv();
         });
         ready.await.unwrap();
-        tokio::time::advance(std::time::Duration::from_millis(300)).await;
+        tokio::time::advance(std::time::Duration::from_millis(delay)).await;
         tokio::task::yield_now().await;
         let running = server.checks.interactive_check.lock().clone().unwrap();
         // Wait for the running case, distinct from cancelling a queued job.
@@ -355,6 +357,15 @@ async fn typing_supersedes_inflight_checks_but_refused_edits_keep_the_last_verdi
         release.send(()).unwrap();
         blocker.await.unwrap();
         next.await;
+        if version == 3 {
+            let Some(checks::EditWindow::Waiting { due, limit }) =
+                *server.checks.diagnostic_generation.borrow()
+            else {
+                panic!("an interrupting edit must get its own scheduling window");
+            };
+            assert!(due > tokio::time::Instant::now(), "reused an expired deadline");
+            assert_eq!(limit - due, std::time::Duration::from_millis(750));
+        }
         wait_for_check(server).await;
         let snapshot = server.documents.diagnostic_snapshot(&uri).unwrap();
         assert_eq!(snapshot.version, version);

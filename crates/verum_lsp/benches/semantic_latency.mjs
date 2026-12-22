@@ -2,6 +2,8 @@
 // ROUNDS=1200 INTERVAL_MS=14. Set VERUM_LOG=verum_lsp::latency=trace for stages.
 // EDIT_MODE=body appends a function to a parseable target in memory, edits
 // its expression, and checks syntax failure and recovery outside RPC samples.
+// E.g. BREAK_EVERY=20 repeats the failure on every twentieth edit in the same
+// server. The default single failure preserves the original token digest.
 // Edits exist only in the server. No console or filesystem writes inside a sample.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -16,9 +18,16 @@ assert(file, 'Expected <verum> <project-root> <target.vr> [other-open-files...]'
 const rounds = Number(process.env.ROUNDS ?? 1200);
 const interval = Number(process.env.INTERVAL_MS ?? 14);
 const mode = process.env.EDIT_MODE ?? 'prefix';
+const breakEvery = process.env.BREAK_EVERY === undefined ? null : Number(process.env.BREAK_EVERY);
 assert(['prefix', 'body'].includes(mode), 'Expected EDIT_MODE=prefix or body');
 assert(Number.isSafeInteger(rounds) && rounds > 0 && rounds <= 100000);
 if (mode === 'body') assert(rounds >= 3, 'Body mode needs at least three edits');
+if (breakEvery !== null) {
+  assert(mode === 'body' && Number.isSafeInteger(breakEvery) && breakEvery >= 2 && breakEvery < rounds,
+    'BREAK_EVERY needs body mode and room for a failure and recovery');
+}
+const broken = i => i >= 0 && i + 1 < rounds
+  && (breakEvery === null ? i === Math.floor(rounds / 2) : (i + 1) % breakEvery === 0);
 assert(Number.isFinite(interval) && interval >= 0);
 const uri = pathToFileURL(file).href;
 const documents = new Map([file, ...others].map(path => [pathToFileURL(path).href, readFileSync(path, 'utf8')]));
@@ -37,14 +46,25 @@ if (mode === 'body') documents.set(uri, bodySource());
 const server = spawn(binary, ['lsp', '--transport', 'stdio'], { stdio: 'pipe' });
 const closed = once(server, 'close');
 const stages = new Map();
+const refreshes = [];
+let interrupted = 0;
 let stderr = '';
 server.stderr.setEncoding('utf8').on('data', chunk => {
   const lines = (stderr + chunk).split('\n');
   stderr = lines.pop();
   for (const raw of lines) {
-    if (!raw.includes('queue_us') && !raw.includes('semantic_us')) continue;
+    if (!raw.includes('queue_us') && !raw.includes('semantic_us') && !raw.includes('refresh_us')) continue;
     const line = raw.replace(/\x1b\[[0-9;]*m/g, '');
     const fields = Object.fromEntries([...line.matchAll(/(\w+)=(\d+)/g)].map(([, key, n]) => [key, Number(n)]));
+    if (fields.refresh_us !== undefined) {
+      refreshes.push(fields.refresh_us);
+      if (/\binterrupted=true\b/.test(line)) interrupted++;
+      continue;
+    }
+    if (fields.document_parse_us !== undefined) {
+      assert.match(line, /\bparsed=(?:true|false)\b/);
+      fields.parsed = /\bparsed=true\b/.test(line);
+    }
     if (fields.version >= 2 && fields.version <= rounds + 1) {
       stages.set(fields.version, { ...stages.get(fields.version), ...fields });
     }
@@ -128,8 +148,14 @@ async function checkSyntax(version, expected) {
   assert.equal(result.version, version);
   assert.equal(result.source_hash, createHash('sha256').update(bodySource()).digest('hex'));
   assert.equal(result.parsed, expected, `unexpected syntax state at version ${version}`);
-  if (!expected) assert(result.error_count > 0);
-  else if (transitions.length) {
+  if (!expected) {
+    assert(result.error_count > 0);
+    const character = bodyStart.character + expression.length + 1; // The closing brace after ' + '.
+    assert(result.diagnostics.some(d => d.severity === 1
+      && d.range.start.line === bodyStart.line && d.range.start.character === character
+      && d.range.end.line === bodyStart.line && d.range.end.character === character + 1),
+    `missing syntax diagnostic at version ${version}`);
+  } else if (transitions.length) {
     assert.equal(result.error_count, transitions[0].errors, 'unexpected diagnostics after recovery');
   }
   transitions.push({ version, parsed: result.parsed, errors: result.error_count });
@@ -159,7 +185,6 @@ try {
   // LSP columns count UTF-16 code units. Only the first original delta changes.
   const prefixed = [0, 0, prefix.length - 1, comment, 0, ...original.data];
   prefixed[5]++;
-  const brokenAt = Math.floor(rounds / 2);
   if (mode === 'body') {
     assert.deepEqual(original.data, expressionTokens(original.data, types));
     await checkSyntax(1, true);
@@ -174,7 +199,7 @@ try {
       const end = { line: bodyStart.line, character: bodyStart.character + expression.length };
       // Unique text at every version. Vary the operator count, not only the
       // literal's digits, so a stale token array cannot pass on the next edit.
-      expression = i === brokenAt ? `${i + 2} +` : add ? `${i + 2} * 2 + 7` : `${i + 2} + 7`;
+      expression = broken(i) ? `${i + 2} +` : add ? `${i + 2} * 2 + 7` : `${i + 2} + 7`;
       change = { range: { start: bodyStart, end }, text: expression };
     } else {
       const range = { start: { line: 0, character: 0 }, end: { line: add ? 0 : 1, character: 0 } };
@@ -189,8 +214,8 @@ try {
     assert.equal(response.resultId, original.resultId.replace(/:1$/, ':' + version));
     const expected = mode === 'body' ? expressionTokens(original.data, types) : add ? prefixed : original.data;
     assert.deepEqual(response.data, expected, `token mismatch at version ${version}`);
-    if (mode === 'body' && (i === brokenAt || i === brokenAt + 1)) {
-      await checkSyntax(version, i !== brokenAt);
+    if (mode === 'body' && (broken(i) || broken(i - 1))) {
+      await checkSyntax(version, !broken(i));
     }
     digest.update(JSON.stringify(response.data));
   }
@@ -206,6 +231,17 @@ try {
     if (stages.get(2)?.snapshot_us !== undefined) {
       fields.push('snapshot_us', 'parse_us', 'classify_us', 'release_us', 'publish_us');
     }
+    if (stages.get(2)?.document_parse_us !== undefined) {
+      const phases = ['apply_us', 'retire_us', 'document_parse_us', 'symbols_us', 'typecheck_us', 'diagnostics_us', 'index_us'];
+      fields.push(...phases);
+      for (const [version, stage] of stages) {
+        const elapsed = phases.reduce((sum, key) => sum + stage[key], 0);
+        assert(elapsed <= stage.update_us, `overlapping update phases at version ${version}`);
+        if (mode === 'body') {
+          assert.equal(stage.parsed, !broken(version - 2), `parser trace mismatch at version ${version}`);
+        }
+      }
+    }
     for (const key of fields) {
       const values = samples.map((_, i) => stages.get(i + 2)[key]);
       assert(values.every(Number.isFinite), `missing ${key}`);
@@ -215,11 +251,19 @@ try {
   const worst = samples.reduce((a, value, i) => value > samples[a] ? i : a, 0);
   const slow = samples.flatMap((rpc_ms, i) => rpc_ms > 100
     ? [{ version: i + 2, rpc_ms, ...stages.get(i + 2) }] : []);
+  // A lone failure and its recovery are invisible in most percentiles.
+  const syntaxSamples = transitions.slice(1).map(({ version }) => ({
+    version, rpc_ms: samples[version - 2], ...stages.get(version),
+  }));
   console.log(JSON.stringify({
-    ...(mode === 'body' ? { mode, syntax: transitions } : {}),
+    ...(mode === 'body' ? { mode, break_every: breakEvery, syntax: transitions, syntax_samples: syntaxSamples } : {}),
     documents: documents.size, rounds, interval_ms: interval, tokens: original.data.length / 5,
     sha256: digest.digest('hex'), rpc_ms: summary(samples), over_100ms: slow.length,
     ...(slow.length ? { stalls: slow.sort((a, b) => b.rpc_ms - a.rpc_ms).slice(0, 10) } : {}),
+    ...(stages.size ? { project_checks: {
+      started: refreshes.length, interrupted,
+      ...(refreshes.length ? { refresh_us: summary(refreshes) } : {}),
+    } } : {}),
     stages: timings, slowest: { version: worst + 2, ...stages.get(worst + 2) },
   }, null, 2));
 } finally {

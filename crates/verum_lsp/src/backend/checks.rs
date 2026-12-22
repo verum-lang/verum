@@ -15,9 +15,9 @@ struct LintRevision {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct EditWindow {
-    limit: Instant,
-    due: Instant,
+pub(super) enum EditWindow {
+    Waiting { limit: Instant, due: Instant },
+    Running,
 }
 
 struct LintJob {
@@ -94,31 +94,35 @@ impl Checks {
 
     pub(super) fn schedule_edit(&self, _guard: OwnedMutexGuard<()>) {
         let now = Instant::now();
-        let limit = self
-            .diagnostic_generation
-            .borrow()
-            .map(|w| w.limit)
-            .unwrap_or(now + Duration::from_secs(1));
+        let limit = match *self.diagnostic_generation.borrow() {
+            Some(EditWindow::Waiting { limit, .. }) => limit,
+            Some(EditWindow::Running) | None => now + Duration::from_secs(1),
+        };
         let due = limit.min(now + Duration::from_millis(250));
         self.diagnostic_generation
-            .send_replace(Some(EditWindow { limit, due }));
+            .send_replace(Some(EditWindow::Waiting { limit, due }));
     }
 
     async fn check_edits(self: Arc<Self>, mut edits: watch::Receiver<Option<EditWindow>>) {
         while edits.changed().await.is_ok() {
-            let Some(window) = *edits.borrow_and_update() else {
+            let Some(EditWindow::Waiting { due, .. }) = *edits.borrow_and_update() else {
                 continue;
             };
-            tokio::time::sleep_until(window.due).await;
+            tokio::time::sleep_until(due).await;
             let guard = self.project_gate.clone().lock_owned().await;
             // Re-read under the gate. New keystrokes may shift the quiet
             // interval but cannot postpone this check beyond its time limit.
-            let Some(current) = *edits.borrow() else {
+            let Some(EditWindow::Waiting { due, .. }) = *edits.borrow() else {
                 continue;
             };
-            if current.due > Instant::now() {
+            if due > Instant::now() {
                 continue;
             }
+            // Consume the deadline only when the worker actually gets the
+            // gate. An edit interrupting that attempt starts a fresh window.
+            // Inheriting an expired limit here would launch project analysis
+            // on every keystroke for the rest of a sustained edit stream.
+            self.diagnostic_generation.send_replace(Some(EditWindow::Running));
             edits.borrow_and_update();
             self.check_latest(guard).await;
         }
@@ -140,7 +144,7 @@ impl Checks {
     // replaces this retry with its own scheduling window.
     fn retry_after_writer(&self) {
         let now = Instant::now();
-        self.diagnostic_generation.send_replace(Some(EditWindow {
+        self.diagnostic_generation.send_replace(Some(EditWindow::Waiting {
             limit: now + Duration::from_secs(1),
             due: now,
         }));
