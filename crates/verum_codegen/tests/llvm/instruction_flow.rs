@@ -993,7 +993,7 @@ fn a_live_table_at_try_entry_needs_a_non_throwing_release_tail() {
     let admits = |ops: &[I]| {
         flow(ops)
             .unwrap()
-            .private_typed_tables(ops, 2)
+            .private_typed_tables(ops, 2, &Default::default())
             .unwrap()
             .allocations
             .contains(&Reg(4))
@@ -1516,7 +1516,7 @@ fn private_table_indices_commit_only_after_every_owner_path_is_checked() {
         drop_table(),
         I::RethrowException,
     ];
-    let proof = |ops: &[I]| flow(ops).unwrap().private_typed_tables(ops, 3).unwrap();
+    let proof = |ops: &[I]| flow(ops).unwrap().private_typed_tables(ops, 3, &Default::default()).unwrap();
     let good = proof(&body);
     assert!(good.allocations.contains(&Reg(3)));
     assert_eq!(good.bounds.len(), 2);
@@ -1622,7 +1622,7 @@ fn table_extent_survives_private_seed_evaluation_but_never_an_exposed_count() {
     let bound = |ops: &[I]| {
         flow(ops)
             .unwrap()
-            .private_typed_tables(ops, 3)
+            .private_typed_tables(ops, 3, &Default::default())
             .unwrap()
             .bounds
             .get(&7)
@@ -3318,5 +3318,152 @@ fn nested_arrays_require_matching_installed_and_forwarded_child_words() {
         let mut malformed = reader.clone();
         malformed.instructions.as_mut().unwrap()[pc] = op;
         assert_eq!(transfers(&module, &malformed).len(), 1, "reader at {pc}");
+    }
+}
+
+#[test]
+fn private_shared_slice_requires_the_live_exact_packed_owner_on_every_path() {
+    use verum_vbc::{
+        instruction::{CbgrSubOpcode, MemSubOpcode, UnaryFloatOp},
+        types::{TypeId, TypeRef},
+    };
+    let slice = |operands| I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+        operands,
+    };
+    let drop_owner = || I::DropTyped {
+        src: Reg(6),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::U64)),
+            length: 4,
+        },
+    };
+    // Reuse the old list register for a fresh array, then project the owner.
+    let body = [
+        I::NewList {
+            dst: Reg(3),
+            capacity_hint: 1,
+        },
+        I::UnaryF {
+            op: UnaryFloatOp::Neg,
+            dst: Reg(4),
+            src: Reg(2),
+        },
+        I::ListPush {
+            list: Reg(3),
+            val: Reg(4),
+        },
+        I::Len {
+            dst: Reg(5),
+            arr: Reg(3),
+            type_hint: 0,
+        },
+        I::LoadI {
+            dst: Reg(4),
+            value: 4,
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewTypedArray.to_byte(),
+            operands: vec![3, 4, 8, 5],
+        },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(3),
+        },
+        I::TryBegin { handler_offset: 7 },
+        I::Nop,
+        slice(vec![7, 6, 0, 1, 8, 1]),
+        I::Nop,
+        drop_owner(),
+        I::TryEnd,
+        I::Ret { value: Reg(1) },
+        drop_owner(),
+        I::RethrowException,
+    ];
+    let admitted = |ops: &[I]| {
+        let graph = flow(ops).unwrap();
+        let (projections, _) = graph.packed_projections(ops, &Default::default()).unwrap();
+        let proof = graph.private_typed_tables(ops, 3, &projections).unwrap();
+        assert!(proof.bounds.is_empty());
+        proof.allocations.contains(&Reg(3))
+    };
+    assert!(admitted(&body));
+    assert!(
+        flow(&body)
+            .unwrap()
+            .private_typed_tables(&body, 3, &Default::default())
+            .unwrap()
+            .allocations
+            .is_empty()
+    );
+    for (pc, op) in [
+        (
+            1,
+            I::RefLocal {
+                dst: Reg(4),
+                src: Reg(3),
+            },
+        ),
+        (
+            3,
+            I::JmpIf {
+                cond: Reg(2),
+                offset: 7,
+            },
+        ),
+        (
+            9,
+            I::Mov {
+                dst: Reg(4),
+                src: Reg(6),
+            },
+        ),
+        (
+            9,
+            I::UnaryF {
+                op: UnaryFloatOp::Neg,
+                dst: Reg(6),
+                src: Reg(2),
+            },
+        ),
+        (
+            9,
+            I::Len {
+                dst: Reg(4),
+                arr: Reg(3),
+                type_hint: 0,
+            },
+        ),
+        (10, slice(vec![7, 6, 0, 1, 4, 1])),
+        (10, slice(vec![7, 6, 0, 1, 8])),
+        (10, slice(vec![7, 6, 0, 1, 8, 1, 1])),
+        (10, slice(vec![7, 3, 0, 1, 8, 1])),
+        (10, slice(vec![6, 6, 0, 1, 8, 1])),
+        (10, slice(vec![7, 6, 0, 3, 8, 1])),
+        (
+            11,
+            I::GetE {
+                dst: Reg(5),
+                arr: Reg(6),
+                idx: Reg(1),
+            },
+        ),
+        (
+            11,
+            I::JmpIf {
+                cond: Reg(1),
+                offset: -4,
+            },
+        ),
+        (12, I::Nop),
+        (15, I::Nop),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = op;
+        assert!(!admitted(&changed), "accepted pc {pc}: {:?}", changed[pc]);
     }
 }

@@ -123,7 +123,25 @@ fn reshape_validates_shape_views_and_preserves_logical_elements() {
             let data = from_values(&[1.5, -7.0, 3.5, -0.0, 5.5, 9.0], &[2, 3]);
             reshape(data, &axes[1..3])
         }
+        fn local_axes() -> TensorStorage {
+            let data = from_values(&[1.5, -7.0, 3.5, -0.0, 5.5, 9.0], &[2, 3]);
+            let axes: [USize; 4] = [99, 3, 2, 77];
+            reshape(data, &axes[1..3])
+        }
+        fn empty_tail() -> TensorStorage {
+            let data = from_values(&[8.5], &[1]);
+            let axes: [USize; 4] = [99, 3, 2, 77];
+            reshape(data, &axes[4..4])
+        }
         fn main() -> Int {
+            let tail = empty_tail();
+            assert(@vbc(TENSOR_STORAGE_RANK, tail) == 0);
+            assert(@vbc(TENSOR_GET_SCALAR, tail, 0) == 8.5);
+            let local = local_axes();
+            assert(@vbc(TENSOR_STORAGE_RANK, local) == 2);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, local, 0) == 3);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, local, 1) == 2);
+            assert(@vbc(TENSOR_GET_SCALAR, local, 5) == 9.0);
             let result = matrix(&[99, 3, 2, 77]);
             assert(@vbc(TENSOR_STORAGE_RANK, result) == 2);
             assert(@vbc(TENSOR_STORAGE_DTYPE, result) == 1);
@@ -264,4 +282,34 @@ fn native_reshape_follows_source_strides_before_changing_rank() {
             b.build_store(cell, word.const_int(stride, false)).unwrap();
         }
     });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_packed_shape_rejects_a_range_past_its_allocation() {
+    let module = image(
+        r#"fn from_values(data: &[Float], shape: &[USize]) -> TensorStorage {
+            @vbc(TENSOR_FROM_SLICE, data, shape, 1)
+        }
+        fn reshape(data: TensorStorage, shape: &[USize]) -> TensorStorage {
+            @vbc(TENSOR_RESHAPE, data, shape)
+        }
+        fn matrix() -> TensorStorage {
+            let data = from_values(&[1.0, -2.0, 3.0, 4.0], &[4]);
+            let axes: [USize; 4] = [3, 2, 2, 1];
+            reshape(data, &axes[3..5])
+        }
+        fn main() -> Int {
+            let value = matrix();
+            @vbc(TENSOR_STORAGE_RANK, value)
+        }"#,
+    );
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let run = source_image::execute_module(wire, |_| {});
+    let stderr = verum_common::Text::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success() && stderr.contains("Array index out of bounds"),
+        "{stderr}"
+    );
 }

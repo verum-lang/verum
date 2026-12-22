@@ -636,7 +636,7 @@ impl ArrayStorage {
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
     ) -> Result<()> {
         if self.has_generic_access && !self.straight_line {
-            let tables = flow.private_typed_tables(body, parameters.len())?;
+            let tables = flow.private_typed_tables(body, parameters.len(), inputs)?;
             self.private_typed = tables.allocations;
             self.table_bounds = tables.bounds;
         }

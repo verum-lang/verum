@@ -2,6 +2,7 @@
 //! This proof never assigns a type to another operand, or authorizes a
 //! generic read through the table itself.
 use super::InstructionFlow;
+use crate::llvm::array_storage::ContainerInputs;
 use crate::llvm::{Result, array_storage::operands::{Assignment, Operands}};
 use verum_common::{Map, Maybe, Set};
 use verum_vbc::{
@@ -57,6 +58,33 @@ impl Table {
         let store = memory(op, store_kind)?;
         let [base, index, value] = store.regs;
         (base == self.owner).then_some((index, value, store.format))
+    }
+
+    // A shared slice publishes a new view, never the owner's raw storage
+    // register. Require the projection pass to agree on this exact use after
+    // all predecessor and slot-escape checks. Bounds remain checked by RefSlice.
+    fn shared_slice(&self, op: &I, pc: usize, projections: &ContainerInputs) -> bool {
+        use verum_vbc::{
+            encoding::{ProjectionAccess, SliceProjectionLayout},
+            instruction::CbgrSubOpcode,
+        };
+        let I::CbgrExtended { sub_op, operands } = op else { return false };
+        if *sub_op != CbgrSubOpcode::RefSlice.to_byte() {
+            return false;
+        }
+        let mut cursor = 0;
+        let Ok(([dst, source, start, len], layout)) = SliceProjectionLayout::decode(operands, &mut cursor)
+        else { return false };
+        cursor == operands.len()
+            && source == self.owner
+            && layout.access == ProjectionAccess::Shared
+            && layout.stride == u16::from(self.width)
+            && [dst, start, len].iter().all(|r| *r != self.temp && *r != self.owner)
+            && projections.get(&pc) == Some(&(source, Some(ArrayResultFact::Packed {
+                width: usize::from(self.width),
+                count: self.length,
+                float: false,
+            })))
     }
 
     // The allocation, literal stores and handoff must be in a single basic
@@ -225,6 +253,7 @@ impl InstructionFlow {
         &self,
         body: &[I],
         params: usize,
+        projections: &ContainerInputs,
     ) -> Result<PrivateTables> {
         const BEFORE: u8 = 1;
         const UNIT: u8 = 2;
@@ -303,6 +332,7 @@ impl InstructionFlow {
             let setup = Set::from_iter([t.temp, t.inputs[0], t.inputs[1]]);
             let mut valid = true;
             let mut indices = Map::new();
+            let mut projected = false;
             self.propagate(
                 body,
                 BEFORE,
@@ -423,6 +453,10 @@ impl InstructionFlow {
                                             float: false,
                                         })
                             }
+                            _ if kind == M::NewTypedArray && t.shared_slice(op, i, projections) => {
+                                projected = true;
+                                matches!(*state, OWNED | GUARDED)
+                            }
                             _ if let Some((index, other, format)) = t.access(op) => {
                                 indices.insert(i, index);
                                 matches!(*state, OWNED | GUARDED)
@@ -447,7 +481,7 @@ impl InstructionFlow {
                     old != *prior
                 },
             )?;
-            if valid && !indices.is_empty() {
+            if valid && (projected || !indices.is_empty()) {
                 allowed.allocations.insert(t.temp);
                 for (pc, index) in indices {
                     allowed.bounds.insert(pc, (index, t.length));

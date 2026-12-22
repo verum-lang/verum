@@ -25397,10 +25397,6 @@ fn lower_cbgr_extended<'ctx>(
                     .build_ptr_to_int(start.into_pointer_value(), i64_ty, "start_i")
                     .or_llvm_err()?
             };
-            let _offset = ctx
-                .builder()
-                .build_int_mul(start_i, i64_ty.const_int(8, false), "slice_off")
-                .or_llvm_err()?;
             // VBC often loads values into i64 registers (NaN-boxed or raw
             // pointer-as-int) before we reach this sub-op. If the source
             // register is already an IntValue (`load i64 ...`) use it
@@ -25431,7 +25427,10 @@ fn lower_cbgr_extended<'ctx>(
             // A storage-neutral fixed array must never probe its own bytes as
             // an object header. Existing explicit raw views retain their stride.
             let static_elem = match ctx.array_storage_fact(source) {
-                Some(ArrayResultFact::Packed { width, .. }) => width as u16,
+                Some(ArrayResultFact::Packed { width, count, .. }) => {
+                    check_packed_slice_bounds(ctx, start_i, len_i, count)?;
+                    width as u16
+                }
                 Some(ArrayResultFact::List) => 0,
                 _ if layout.stride == 0
                     && layout.access == verum_vbc::encoding::ProjectionAccess::Shared
@@ -37689,6 +37688,37 @@ fn check_packed_array_bounds<'ctx>(
             "array_storage_in_bounds",
         )
         .or_llvm_err()?;
+    guard_array_storage(ctx, in_bounds)
+}
+
+/// Validate the physical element range before producing the interior pointer.
+/// Comparing against the remainder avoids overflow in start + len and permits
+/// a zero-length slice at the end of the array.
+fn check_packed_slice_bounds<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    start: IntValue<'ctx>,
+    len: IntValue<'ctx>,
+    count: u64,
+) -> Result<()> {
+    let word = ctx.types().i64_type();
+    if start.get_type() != word || len.get_type() != word {
+        return Err(LlvmLoweringError::UnprovenArrayStorage(
+            "packed slice bounds require machine-word operands".into(),
+        ));
+    }
+    let limit = word.const_int(count, false);
+    let b = ctx.builder();
+    let inside = b.build_int_compare(IntPredicate::ULE, start, limit, "slice_start_valid").or_llvm_err()?;
+    let remaining = b.build_int_sub(limit, start, "slice_remaining").or_llvm_err()?;
+    let fits = b.build_int_compare(IntPredicate::ULE, len, remaining, "slice_len_valid").or_llvm_err()?;
+    let valid = b.build_and(inside, fits, "slice_range_valid").or_llvm_err()?;
+    guard_array_storage(ctx, valid)
+}
+
+fn guard_array_storage<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    in_bounds: IntValue<'ctx>,
+) -> Result<()> {
     let valid = ctx
         .llvm_context()
         .append_basic_block(ctx.function(), "array_storage_valid");

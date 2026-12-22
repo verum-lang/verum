@@ -171,6 +171,7 @@ impl Operands {
             I::Exp10 { dst, src, .. } | I::ScalarBitcast { dst, src, .. } |
             I::CloneTyped { dst, src, .. }
             | I::UnaryI { dst, src, .. }
+            | I::UnaryF { dst, src, .. }
             | I::Not { dst, src }
             | I::CvtBI { dst, src }
             | I::IterNew { dst, iterable: src }
