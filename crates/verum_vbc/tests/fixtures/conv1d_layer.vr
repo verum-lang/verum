@@ -1,0 +1,17 @@
+mount core.math.gpu.CPUDevice;
+
+fn probe_layer() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let x: DynTensor<Float> = DynTensor<Float>.from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0], &[1, 1, 5]);
+    let weights: DynTensor<Float> = DynTensor<Float>.from_slice(&[1.0, 2.0], &[1, 1, 2]);
+    let bias: DynTensor<Float> = DynTensor<Float>.from_slice(&[3.0], &[1]);
+    let layer = Conv1d {
+        weight: Parameter.from_tensor(weights), bias: Maybe.Some(Parameter.from_tensor(bias)),
+        in_channels: 1, out_channels: 1, kernel_size: 2,
+        stride: 2, padding: 1, dilation: 2,
+    };
+    let y: DynTensor<Float> = layer.forward(x);
+    assert(y.dim(0) == 1 && y.dim(1) == 1 && y.dim(2) == 3);
+    assert(y.get(&[0, 0, 0]) == 7.0 && y.get(&[0, 0, 1]) == 13.0 && y.get(&[0, 0, 2]) == 7.0);
+    73
+}

@@ -1,0 +1,94 @@
+fn probe_axes() -> Int {
+    let x: DynTensor<Float> = data_on_cpu<Float>(&[3.0, 4.0, 0.0, 0.0, 0.0, 12.0], &[2, 3]);
+    let rows: DynTensor<Float> = norm_axis(&x, &[1]);
+    assert(rows.rank() == 1 && rows.dim(0) == 2);
+    assert(rows.get(&[0]) == 5.0 && rows.get(&[1]) == 12.0);
+    let scalar: DynTensor<Float> = norm_axis(&x, &[0, 1]);
+    assert(scalar.rank() == 0 && scalar.numel() == 1 && scalar.item() == 13.0);
+    let reversed: DynTensor<Float> = flip(&transpose(&x), &[1, 0]);
+    assert(reversed.dim(0) == 3 && reversed.dim(1) == 2);
+    assert(reversed.get(&[0, 0]) == 12.0 && reversed.get(&[1, 1]) == 4.0);
+    let pieces: List<DynTensor<Float>> = chunk(&x, 2, 1);
+    assert(pieces.len() == 2 && pieces[0].dim(1) == 2 && pieces[1].dim(1) == 1);
+    assert(pieces[1].get(&[1, 0]) == 12.0);
+    assert(chunk(&x, ~(0 as USize), 1).len() == 1);
+    73
+}
+
+fn probe_edits() -> Int {
+    let mut x: DynTensor<Float> = data_on_cpu<Float>(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
+    let src: DynTensor<Float> = data_on_cpu<Float>(&[1.0, 2.0, 4.0, 8.0, 16.0, 32.0], &[2, 3]);
+    let indices: DynTensor<USize> = DynTensor<USize>.from_indices(&[1, 1, 0, 2, 0, 2], &[2, 3]);
+    scatter_add(&mut x, -1, &indices, &src);
+    assert(x.get(&[0, 0]) == 5.0 && x.get(&[0, 1]) == 5.0 && x.get(&[0, 2]) == 3.0);
+    assert(x.get(&[1, 0]) == 20.0 && x.get(&[1, 1]) == 5.0 && x.get(&[1, 2]) == 46.0);
+    let patch: DynTensor<Float> = data_on_cpu<Float>(&[9.0, 10.0, 11.0, 12.0], &[2, 2]);
+    slice_assign(&mut x, &[(Maybe.None, Maybe.None), (Maybe.Some(1), Maybe.None)], &patch);
+    assert(x.get(&[0, 0]) == 5.0 && x.get(&[0, 1]) == 9.0 && x.get(&[0, 2]) == 10.0);
+    assert(x.get(&[1, 0]) == 20.0 && x.get(&[1, 1]) == 11.0 && x.get(&[1, 2]) == 12.0);
+    73
+}
+
+fn probe_empty_f32() -> Int {
+    let data: [Float32; 3] = [1.0 as Float32, -3.5 as Float32, 2.0 as Float32];
+    let x: DynTensor<Float32> = data_on_cpu<Float32>(&data[..], &[1, 3]);
+    let reversed: DynTensor<Float32> = flip(&x, &[1]);
+    assert(reversed.dtype() is DType.F32 && reversed.device() is Device.CPU);
+    assert(reversed.get(&[0, 0]) == 2.0 as Float32 && reversed.get(&[0, 1]) == -3.5 as Float32);
+    let empty: DynTensor<Float32> = narrow(&x, 1, 3, 0);
+    let flipped: DynTensor<Float32> = flip(&empty, &[1]);
+    assert(flipped.rank() == 2 && flipped.dim(0) == 1 && flipped.dim(1) == 0);
+    assert(flipped.numel() == 0 && flipped.dtype() is DType.F32);
+    assert(chunk(&empty, 2, 1).len() == 0);
+    73
+}
+
+fn probe_pool() -> Int {
+    let x: DynTensor<Float> = data_on_cpu<Float>(&[-1.0, -2.0, -3.0, -4.0, -5.0, -6.0], &[1, 1, 2, 3]);
+    let highs: DynTensor<Float> = max_pool2d(&x, (2, 2), (1, 2), (1, 1));
+    let means: DynTensor<Float> = avg_pool2d(&x, (2, 2), (1, 2), (1, 1));
+    let sums: DynTensor<Float> = sum_pool2d(&x, (2, 2), (1, 2), (1, 1));
+    assert(highs.dim(2) == 3 && highs.dim(3) == 2);
+    assert(highs.get(&[0, 0, 0, 0]) == -1.0 && highs.get(&[0, 0, 2, 1]) == -5.0);
+    assert(means.get(&[0, 0, 0, 1]) == -2.5 && means.get(&[0, 0, 1, 1]) == -4.0);
+    assert(sums.get(&[0, 0, 0, 0]) == -1.0 && sums.get(&[0, 0, 1, 1]) == -16.0);
+    73
+}
+
+fn probe_conv() -> Int {
+    let x: DynTensor<Float> = data_on_cpu<Float>(&[1.0, 2.0, 3.0, 4.0, 0.0, 1.0, 0.0, 1.0], &[1, 2, 4]);
+    let k: DynTensor<Float> = data_on_cpu<Float>(&[1.0, -1.0, 2.0, 1.0, 0.0, 1.0, 1.0, 0.0], &[2, 2, 2]);
+    let y: DynTensor<Float> = conv1d(&x, &k);
+    assert(y.dim(0) == 1 && y.dim(1) == 2 && y.dim(2) == 3);
+    assert(y.get(&[0, 0, 0]) == 0.0 && y.get(&[0, 0, 1]) == 1.0);
+    assert(y.get(&[0, 1, 0]) == 2.0 && y.get(&[0, 1, 2]) == 4.0);
+    73
+}
+
+fn bad_chunk() {
+    let x: DynTensor<Float> = data_on_cpu<Float>(&[1.0], &[1]);
+    let _ = chunk(&x, 0, 0);
+}
+fn bad_axes() {
+    let x: DynTensor<Float> = data_on_cpu<Float>(&[1.0], &[1]);
+    let _ = flip(&x, &[0, 0]);
+}
+fn bad_index() {
+    let mut x: DynTensor<Float> = data_on_cpu<Float>(&[1.0], &[1]);
+    let src: DynTensor<Float> = data_on_cpu<Float>(&[2.0], &[1]);
+    let indices: DynTensor<USize> = DynTensor<USize>.from_indices(&[1], &[1]);
+    scatter_add(&mut x, 0, &indices, &src);
+}
+fn bad_slice() {
+    let mut x: DynTensor<Float> = data_on_cpu<Float>(&[1.0], &[1]);
+    let src: DynTensor<Float> = data_on_cpu<Float>(&[2.0], &[1]);
+    slice_assign(&mut x, &[(Maybe.None, Maybe.Some(0))], &src);
+}
+fn bad_stride() -> USize { window_extent(3, 1, 0, 0, 1) }
+fn bad_padding() -> USize { window_extent(3, 1, 1, ~(0 as USize), 1) }
+fn bad_dilation() -> USize { window_extent(3, 2, 1, 0, ~(0 as USize)) }
+fn bad_device() {
+    let x: DynTensor<Float> = data_on_cpu<Float>(&[1.0], &[1, 1, 1]);
+    let kernel: DynTensor<Float> = from_storage<Float>(x.data.storage, Device.GPU(0));
+    let _ = conv1d(&x, &kernel);
+}

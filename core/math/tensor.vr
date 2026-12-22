@@ -2737,16 +2737,21 @@ public fn slice<T: RealField>(
     x: &DynTensor<T>,
     ranges: &[(Maybe<USize>, Maybe<USize>)],  // (start, end) per dim
 ) -> DynTensor<T> {
-    assert(ranges.len() == x.rank(), "tensor slice requires one range per axis");
-    let mut bounds: List<USize> = List.with_capacity((2 * x.rank()) as Int);
+    let bounds = slice_bounds(x.shape(), ranges);
+    slice_storage<T>(x, bounds.as_slice())
+}
+
+fn slice_bounds(shape: &[USize], ranges: &[(Maybe<USize>, Maybe<USize>)]) -> List<USize> {
+    assert(ranges.len() == shape.len(), "tensor slice requires one range per axis");
+    let mut bounds: List<USize> = List.with_capacity((2 * shape.len()) as Int);
     for axis in 0..ranges.len() {
         let start: USize = match ranges[axis].0 { Maybe.Some(n) => n, Maybe.None => 0 };
-        let end: USize = match ranges[axis].1 { Maybe.Some(n) => n, Maybe.None => x.dim(axis as USize) };
-        assert(start <= end && end <= x.dim(axis as USize), "tensor slice is outside its axis");
+        let end: USize = match ranges[axis].1 { Maybe.Some(n) => n, Maybe.None => shape[axis] };
+        assert(start <= end && end <= shape[axis], "tensor slice is outside its axis");
         bounds.push(start);
         bounds.push(end);
     }
-    slice_storage<T>(x, bounds.as_slice())
+    bounds
 }
 
 fn slice_storage<T>(input: &DynTensor<T>, bounds: &[USize]) -> DynTensor<T> {
@@ -3252,15 +3257,67 @@ fn dtype_of<T: RealField>() -> DType {
 // Additional Tensor Operations (used by distributed, agent, ssm modules)
 // =============================================================================
 
-/// Scatter-add: accumulates values into `x` at `indices` along `axis`.
+// Gather logical values first and publish the new storage only after every
+// coordinate has been checked. One bulk write also avoids a whole tensor
+// copy on every scalar store. CPU storage accepts Float data for both dtypes.
+fn tensor_buffer(count: USize) -> List<Float> {
+    assert(count <= (~(0 as USize)) / 16, "tensor buffer exceeds addressable bytes");
+    List.with_capacity(count as Int)
+}
+
+fn real_buffer<T: RealField>(x: &DynTensor<T>) -> List<Float> {
+    assert(x.device() is Device.CPU, "tensor buffer requires CPU storage");
+    let count = x.numel();
+    let mut values = tensor_buffer(count);
+    for i in 0..count { values.push(scalar_at(x, i as USize)); }
+    values
+}
+
+fn real_result<T: RealField>(x: &DynTensor<T>, values: &[Float], shape: &[USize]) -> DynTensor<T> {
+    assert(x.device() is Device.CPU, "tensor buffer requires CPU storage");
+    assert(values.len() == shape_element_count(shape), "tensor result length must match shape");
+    let code = real_dtype_tag(x.dtype());
+    let storage: TensorStorage = @vbc(TENSOR_FROM_SLICE, values, shape, code);
+    from_storage<T>(storage, x.device())
+}
+
+/// Accumulate in logical row-major order, including repeated destinations.
+/// Each source element has one index, replacing its coordinate on `axis`.
 public fn scatter_add<T: RealField>(
     x: &mut DynTensor<T>,
     axis: ISize,
     indices: &DynTensor<USize>,
     src: &DynTensor<T>,
 ) {
-    let _ = (x, axis, indices, src);
-    panic("TENSOR_SCATTER_ADD is not implemented in this runtime")
+    let target = normalize_axis(axis, x.rank());
+    require_same_shape(indices, src);
+    assert(x.rank() == src.rank(), "scatter_add requires equal ranks");
+    assert(x.device() == indices.device() && x.device() == src.device(), "scatter_add requires one device");
+    for d in 0..x.rank() {
+        let dim = d as USize;
+        assert(dim == target || src.dim(dim) <= x.dim(dim), "scatter_add source exceeds destination");
+    }
+    let count = src.numel();
+    if count == 0 { return; }
+    let positions = flatten(indices);
+    let mut values = real_buffer(x);
+    for i in 0..count {
+        let index = positions.class_index(i as USize);
+        assert(index < x.dim(target), "scatter_add index out of bounds");
+        let mut rest = i as USize;
+        let mut offset: USize = 0;
+        let mut step: USize = 1;
+        let mut d = x.rank();
+        while d > 0 {
+            d -= 1;
+            let coordinate = if d == target { index } else { rest % src.dim(d) };
+            offset += coordinate * step;
+            step *= x.dim(d);
+            rest /= src.dim(d);
+        }
+        values[offset] = values[offset] + scalar_at(src, i as USize);
+    }
+    *x = real_result(x, values.as_slice(), x.shape());
 }
 
 /// Assign `src` into a slice of `x`.
@@ -3269,8 +3326,30 @@ public fn slice_assign<T: RealField>(
     ranges: &[(Maybe<USize>, Maybe<USize>)],
     src: &DynTensor<T>,
 ) {
-    let _ = (x, ranges, src);
-    panic("TENSOR_SLICE_ASSIGN is not implemented in this runtime")
+    let bounds = slice_bounds(x.shape(), ranges);
+    assert(x.rank() == src.rank(), "slice_assign requires equal ranks");
+    assert(x.device() == src.device(), "slice_assign requires one device");
+    for d in 0..src.rank() {
+        let start = bounds[2 * d];
+        assert(src.dim(d as USize) == bounds[2 * d + 1] - start, "slice_assign source shape mismatch");
+    }
+    let count = src.numel();
+    if count == 0 { return; }
+    let mut values = real_buffer(x);
+    for i in 0..count {
+        let mut rest = i as USize;
+        let mut offset: USize = 0;
+        let mut step: USize = 1;
+        let mut d = x.rank();
+        while d > 0 {
+            d -= 1;
+            offset += (bounds[2 * d] + rest % src.dim(d)) * step;
+            step *= x.dim(d);
+            rest /= src.dim(d);
+        }
+        values[offset] = scalar_at(src, i as USize);
+    }
+    *x = real_result(x, values.as_slice(), x.shape());
 }
 
 /// Element-wise maximum of two tensors.
@@ -3299,10 +3378,34 @@ public fn ln<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
     tensor_log(x)
 }
 
-/// Norm along specified axes.
+fn selected_axes(rank: USize, axes: &[USize]) -> List<Bool> {
+    let mut selected: List<Bool> = List.with_capacity(rank as Int);
+    for d in 0..rank { selected.push(false); }
+    for i in 0..axes.len() {
+        let d = axes[i];
+        assert(d < rank, "tensor axis out of bounds");
+        assert(!selected[d], "duplicate tensor axis");
+        selected[d] = true;
+    }
+    selected
+}
+
+/// Euclidean norm over the selected axes. Unselected axes keep their order.
+/// With no selected axes each element is its own one-element vector.
 public fn norm_axis<T: RealField>(x: &DynTensor<T>, axes: &[USize]) -> DynTensor<T> {
-    let _ = (x, axes);
-    panic("TENSOR_NORM_AXIS is not implemented in this runtime")
+    if axes.len() == 0 { return tensor_abs(x); }
+    let selected = selected_axes(x.rank(), axes);
+    // The kernel folds with hypot. Squaring before reduction would lose
+    // representable results near the ends of the floating-point range.
+    let mut out = *x;
+    let mut d = x.rank();
+    while d > 0 {
+        d -= 1;
+        if selected[d] {
+            out = axis_reduction<T>(&out, ReduceOp.Norm, d as ISize, false);
+        }
+    }
+    out
 }
 
 /// Aliases for unary math ops without `tensor_` prefix.
@@ -3321,35 +3424,106 @@ public fn einsum<T: RealField>(expr: Text, tensors: &[DynTensor<T>]) -> DynTenso
 /// Flip tensor along specified axes (reverse elements along given dimensions).
 /// Equivalent to np.flip / torch.flip.
 public fn flip<T: RealField>(x: &DynTensor<T>, axes: &[USize]) -> DynTensor<T> {
-    let _ = (x, axes);
-    panic("TENSOR_FLIP is not implemented in this runtime")
+    let selected = selected_axes(x.rank(), axes);
+    if axes.len() == 0 { return x.clone(); }
+    let count = x.numel();
+    let mut values = tensor_buffer(count);
+    for i in 0..count {
+        let mut rest = i as USize;
+        let mut offset: USize = 0;
+        let mut step: USize = 1;
+        let mut d = x.rank();
+        while d > 0 {
+            d -= 1;
+            let length = x.dim(d);
+            let index = rest % length;
+            let coordinate = if selected[d] { length - 1 - index } else { index };
+            offset += coordinate * step;
+            step *= length;
+            rest /= length;
+        }
+        values.push(scalar_at(x, offset));
+    }
+    real_result(x, values.as_slice(), x.shape())
 }
 
 /// Split tensor into chunks along the given dimension.
 /// Returns a list of tensors, each with size `chunk_size` along `dim`
 /// (the last chunk may be smaller).
 public fn chunk<T: RealField>(x: &DynTensor<T>, chunk_size: USize, dim: USize) -> List<DynTensor<T>> {
-    let _ = (x, chunk_size, dim);
-    panic("TENSOR_CHUNK is not implemented in this runtime")
+    assert(chunk_size > 0, "chunk size must be positive");
+    assert(dim < x.rank(), "chunk axis out of bounds");
+    let length = x.dim(dim);
+    let mut chunks: List<DynTensor<T>> = List.new();
+    let mut start: USize = 0;
+    while start < length {
+        let left = length - start;
+        let width = if chunk_size < left { chunk_size } else { left };
+        chunks.push(narrow(x, dim as ISize, start, width));
+        start += width;
+    }
+    chunks
 }
 
 // =============================================================================
-// Convolution + pooling wrappers (#74 Tier B)
+// Convolution and pooling
 // =============================================================================
 //
-// Verum-language thin wrappers over the existing TENSOR_CONV /
-// TENSOR_CONV2D / TENSOR_POOL primitives. The primitives accept
-// per-call `(stride, padding)` tuples; these wrappers expose the
-// canonical PyTorch / TF call shape.
+// Number of windows fitting the padded extent. These checks also bound the
+// last address generated by output_index * stride + tap * dilation.
+fn window_extent(length: USize, kernel: USize, stride: USize, padding: USize, dilation: USize) -> USize {
+    assert(length > 0 && kernel > 0, "window and input lengths must be positive");
+    assert(stride > 0 && dilation > 0, "stride and dilation must be positive");
+    let limit = ~(0 as USize);
+    assert(padding <= (limit - length) / 2, "window padding exceeds USize");
+    let padded = length + 2 * padding;
+    assert(kernel - 1 <= (padded - 1) / dilation, "window exceeds padded input");
+    (padded - 1 - (kernel - 1) * dilation) / stride + 1
+}
 
 /// 1-D convolution: input `[N, C_in, L]`, kernel `[C_out, C_in, K]`
 /// → output `[N, C_out, L_out]`. Stride and padding default to
 /// 1 and 0 (PyTorch defaults).
-/// #74 Tier B — direct wrapper over `tensor_conv` primitive
-/// (TENSOR_CONV). Kept as a Verum-language helper so call sites
-/// can pass canonical shapes without indexing the @vbc directly.
 public fn conv1d<T: RealField>(input: &DynTensor<T>, kernel: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_CONV, input.data, kernel.data)
+    conv1d_strided(input, kernel, 1, 0, 1)
+}
+
+// Cross-correlation in NCL order. Padding contributes zero without
+// materializing a padded tensor or expanding the dilated kernel.
+public(in core.math) fn conv1d_strided<T: RealField>(
+    input: &DynTensor<T>, kernel: &DynTensor<T>, stride: USize, padding: USize, dilation: USize,
+) -> DynTensor<T> {
+    assert(input.rank() == 3 && kernel.rank() == 3, "conv1d requires NCL and OIK tensors");
+    assert(input.device() == kernel.device(), "conv1d requires one device");
+    let channels = input.dim(1);
+    let outputs = kernel.dim(0);
+    assert(channels > 0 && outputs > 0 && channels == kernel.dim(1), "invalid conv1d channels");
+    let length = input.dim(2);
+    let taps = kernel.dim(2);
+    let width = window_extent(length, taps, stride, padding, dilation);
+    let shape = [input.dim(0), outputs, width];
+    let count = shape_element_count(&shape);
+    let mut values = tensor_buffer(count);
+    for i in 0..count {
+        let index = i as USize;
+        let batch = index / width / outputs;
+        let channel = (index / width) % outputs;
+        let start = (index % width) * stride;
+        let mut value: Float = 0.0;
+        for c in 0..channels {
+            let row = (batch * channels + (c as USize)) * length;
+            let weights = (channel * channels + (c as USize)) * taps;
+            for k in 0..taps {
+                let tap = k as USize;
+                let pos = start + tap * dilation;
+                if pos >= padding && pos - padding < length {
+                    value += scalar_at(input, row + (pos - padding)) * scalar_at(kernel, weights + tap);
+                }
+            }
+        }
+        values.push(value);
+    }
+    real_result(input, values.as_slice(), &shape)
 }
 
 /// 2-D convolution: input `[N, C_in, H, W]`, kernel `[C_out, C_in, kH, kW]`
@@ -3360,42 +3534,85 @@ public fn conv2d<T: RealField>(input: &DynTensor<T>, kernel: &DynTensor<T>) -> D
     @vbc(TENSOR_CONV2D, input.data, kernel.data)
 }
 
-/// Max-pooling 2D over `[N, C, H, W]` input with given kernel
-/// size, stride, and padding (per spatial axis).
-/// #74 Tier B — wrapper over `tensor_pool2d` primitive with
-/// `PoolOp.Max`.
+// Clip both ends in padded coordinates before converting to input space.
+// Clamping only the start would shift the first window into the image.
+fn pool_window(start: USize, size: USize, pad: USize, length: USize) -> (USize, USize) {
+    let first: USize = if start < pad { 0 } else { start - pad };
+    let end = start + size - pad;
+    (first, if end < length { end } else { length })
+}
+
+fn pool2d<T: RealField>(
+    input: &DynTensor<T>, kernel: (USize, USize), stride: (USize, USize),
+    padding: (USize, USize), op: ReduceOp,
+) -> DynTensor<T> {
+    assert(input.rank() == 4, "pool2d requires NCHW input");
+    let height = input.dim(2);
+    let width = input.dim(3);
+    let rows = window_extent(height, kernel.0, stride.0, padding.0, 1);
+    let cols = window_extent(width, kernel.1, stride.1, padding.1, 1);
+    assert(padding.0 < kernel.0 && padding.1 < kernel.1, "pool2d window must intersect input");
+    let shape = [input.dim(0), input.dim(1), rows, cols];
+    let count = shape_element_count(&shape);
+    let mut values = tensor_buffer(count);
+    let maximum = op is ReduceOp.Max;
+    let average = op is ReduceOp.Mean;
+    for i in 0..count {
+        let index = i as USize;
+        let plane = index / cols / rows;
+        let y = pool_window((index / cols % rows) * stride.0, kernel.0, padding.0, height);
+        let x = pool_window((index % cols) * stride.1, kernel.1, padding.1, width);
+        let mut value: Float = 0.0;
+        for row in y.0..y.1 {
+            let base = (plane * height + (row as USize)) * width;
+            for col in x.0..x.1 {
+                let element = scalar_at(input, base + (col as USize));
+                if maximum {
+                    if (row == y.0 && col == x.0) || element > value || element != element {
+                        value = element;
+                    }
+                } else {
+                    value += element;
+                }
+            }
+        }
+        if average {
+            let valid_count = (y.1 - y.0) * (x.1 - x.0);
+            value /= valid_count.to_float();
+        }
+        values.push(value);
+    }
+    real_result(input, values.as_slice(), &shape)
+}
+
+/// Maximum over each NCHW spatial window, excluding padding.
 public fn max_pool2d<T: RealField>(
     input: &DynTensor<T>,
     kernel_size: (USize, USize),
     stride: (USize, USize),
     padding: (USize, USize),
 ) -> DynTensor<T> {
-    let _ = (input, kernel_size, stride, padding);
-    panic("TENSOR_POOL is not implemented in this runtime")
+    pool2d(input, kernel_size, stride, padding, ReduceOp.Max)
 }
 
-/// Average-pooling 2D.
-/// #74 Tier B — wrapper over `tensor_pool2d` with `PoolOp.Avg`.
+/// Mean of the input elements in each NCHW window, excluding padding.
 public fn avg_pool2d<T: RealField>(
     input: &DynTensor<T>,
     kernel_size: (USize, USize),
     stride: (USize, USize),
     padding: (USize, USize),
 ) -> DynTensor<T> {
-    let _ = (input, kernel_size, stride, padding);
-    panic("TENSOR_POOL is not implemented in this runtime")
+    pool2d(input, kernel_size, stride, padding, ReduceOp.Mean)
 }
 
-/// Sum-pooling 2D.
-/// #74 Tier B — wrapper over `tensor_pool2d` with `PoolOp.Sum`.
+/// Sum of each NCHW window, with zero padding.
 public fn sum_pool2d<T: RealField>(
     input: &DynTensor<T>,
     kernel_size: (USize, USize),
     stride: (USize, USize),
     padding: (USize, USize),
 ) -> DynTensor<T> {
-    let _ = (input, kernel_size, stride, padding);
-    panic("TENSOR_POOL is not implemented in this runtime")
+    pool2d(input, kernel_size, stride, padding, ReduceOp.Sum)
 }
 
 /// Global average pooling: reduce all spatial dimensions to a
@@ -3522,9 +3739,10 @@ theorem tensor_rank_non_negative(r: Int{>= 0})
     ensures r >= 0
     proof by auto;
 
-/// Scalar tensor (rank 0) has exactly 1 component.
-theorem scalar_tensor_one_component()
-    ensures 1 == 1
+/// A rank-zero shape starts with the empty product 1. Its valid flat
+/// offsets form the singleton {0}, including the converse for existence.
+theorem scalar_tensor_one_component(index: Int)
+    ensures (0 <= index && index < 1) == (index == 0)
     proof by auto;
 
 /// Vector tensor (rank 1) of dimension n has n components.

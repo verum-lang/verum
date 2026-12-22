@@ -58,6 +58,7 @@ fn exp<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_exp(x) }
 fn log<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_log(x) }
 fn tanh<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_tanh(x) }
 mount super.tensor.{matmul, transpose, permute, sum_axis, mean_axis, var_axis, normalize_axis};
+mount super.tensor.conv1d_strided;
 mount super.tensor.{arange, cat, from_list, randn, rand_uniform, index_select, scatter, unsqueeze, gather, mean};
 mount super.autodiff.{Differentiable, grad, value_and_grad, checkpoint};
 mount super.linalg.{Vector, Matrix};
@@ -505,7 +506,10 @@ implement Conv1d {
         out_channels: USize,
         kernel_size: USize,
     ) -> Self using [Random, ComputeDevice] {
+        assert(in_channels > 0 && out_channels > 0 && kernel_size > 0, "invalid Conv1d dimensions");
+        assert(in_channels <= (~(0 as USize)) / kernel_size, "Conv1d fan-in exceeds USize");
         let fan_in = in_channels * kernel_size;
+        assert(out_channels <= (~(0 as USize)) / 16 / fan_in, "Conv1d weights exceed addressable bytes");
         let mut weight = Parameter.new(&[out_channels, in_channels, kernel_size]);
         weight.kaiming_uniform(fan_in);
         Conv1d {
@@ -521,6 +525,7 @@ implement Conv1d {
     }
 
     public fn with_stride(mut self, stride: USize) -> Self {
+        assert(stride > 0, "Conv1d stride must be positive");
         self.stride = stride;
         self
     }
@@ -531,6 +536,7 @@ implement Conv1d {
     }
 
     public fn with_dilation(mut self, dilation: USize) -> Self {
+        assert(dilation > 0, "Conv1d dilation must be positive");
         self.dilation = dilation;
         self
     }
@@ -539,8 +545,17 @@ implement Conv1d {
 implement Module<DynTensor<Float>, DynTensor<Float>> for Conv1d {
     @differentiable
     fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float> {
-        let _ = (self, input);
-        panic("TENSOR_CONV1D is not implemented in this runtime")
+        let weights = &self.weight.data;
+        assert(weights.rank() == 3 && weights.dim(0) == self.out_channels &&
+            weights.dim(1) == self.in_channels && weights.dim(2) == self.kernel_size,
+            "Conv1d weight shape mismatch");
+        let output = conv1d_strided(&input, weights, self.stride, self.padding, self.dilation);
+        if let Maybe.Some(bias) = &self.bias {
+            assert(bias.data.rank() == 1 && bias.data.dim(0) == self.out_channels,
+                "Conv1d bias shape mismatch");
+            return add(&output, &bias.data.reshape(&[1, self.out_channels, 1]));
+        }
+        output
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
