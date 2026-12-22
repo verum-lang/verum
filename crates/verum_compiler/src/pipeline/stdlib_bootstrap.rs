@@ -1107,7 +1107,7 @@ impl<'s> CompilationPipeline<'s> {
             let field_renderer = VbcCodegen::new();
             let mut layouts_registered = 0usize;
             let mut simple_name_collisions = 0usize;
-            for (module_name, ast_modules) in &all_parsed_modules {
+            for (_, ast_modules) in &all_parsed_modules {
                 for OwnedSourceFile { owner: source_owner, ast: ast_module, .. } in ast_modules {
                     let source_module = source_owner;
                     let field_types = field_renderer.declared_field_type_names(ast_module, &source_module);
@@ -2352,7 +2352,7 @@ one module and therefore never seeded",
 
         // Pass 2: canonical identities survive collisions and compile order.
         let mut stubs_registered: usize = 0;
-        for (module_name, ast_modules) in all_modules {
+        for (_, ast_modules) in all_modules {
             for OwnedSourceFile { owner: source_owner, ast: ast_module, .. } in ast_modules {
                 let owner = source_owner;
                 for item in ast_module.items.iter() {

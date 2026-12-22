@@ -10,7 +10,7 @@ use super::{DeriveMacro, DeriveResult, ident_expr, method_call};
 use verum_ast::Span;
 use verum_ast::decl::{FunctionDecl, Item};
 use verum_ast::expr::{Block, Expr, ExprKind, FieldInit};
-use verum_ast::ty::{Ident, Path, Type, TypeKind};
+use verum_ast::ty::{Ident, Path};
 use verum_common::{List, Text};
 
 /// Default derive implementation

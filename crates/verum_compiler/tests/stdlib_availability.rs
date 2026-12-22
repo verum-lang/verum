@@ -50,8 +50,8 @@ fn fresh_and_cached_counts_belong_to_the_verified_private_copy() {
     );
     let fresh = inputs.verify_copy(&archive, &copy).unwrap();
     let cached = inputs.verify_copy(&archive, &copy).unwrap();
-    let stale = bake_receipt::verify_previous_copy(&archive, &copy, "fixture").unwrap();
-    assert!(bake_receipt::verify_previous_copy(&archive, &copy, "other").is_err());
+    let stale = build_script::verify_previous_copy(&archive, &copy, "fixture").unwrap();
+    assert!(build_script::verify_previous_copy(&archive, &copy, "other").is_err());
     fs::write(&copy, b"substituted").unwrap();
     assert!(inputs.verify_copy(&archive, &copy).is_err());
     // Reporting does not hash the archive again or reopen a shared receipt.

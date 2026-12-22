@@ -1791,11 +1791,13 @@ fn register_module_metadata(
                             .map(Text::from)?;
                         let payload = v.payload.as_ref()?;
                         let (param_refs, ret_ref, ctx_refs) = match payload {
+                            // Declaration flags, including async, come from
+                            // method_dispatch below. The payload supplies the ABI.
                             TypeRef::Function {
-                                is_async,
                                 params,
                                 return_type,
                                 contexts,
+                                ..
                             } => (params.as_slice(), return_type.as_ref(), contexts.as_slice()),
                             _ => return None,
                         };
@@ -3397,7 +3399,7 @@ fn type_ref_mentions_ptr_carrier(tr: &verum_vbc::types::TypeRef) -> bool {
         TypeRef::Instantiated { base, args } => {
             *base == TypeId::PTR || args.iter().any(type_ref_mentions_ptr_carrier)
         }
-        TypeRef::Function { is_async,
+        TypeRef::Function {
             params,
             return_type,
             ..

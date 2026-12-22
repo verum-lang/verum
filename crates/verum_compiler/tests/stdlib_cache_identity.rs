@@ -6,9 +6,7 @@
 mod build_script;
 #[path = "../build_support/stdlib_cache.rs"]
 mod stdlib_cache;
-#[allow(dead_code)]
-#[path = "../build_support/bake_receipt.rs"]
-mod bake_receipt;
+use build_script::bake_receipt;
 
 use std::{
     fs,
@@ -827,13 +825,13 @@ fn sidecar_replacement_cannot_pass_cache_or_embedding_verification() {
     }
     inputs.record(&source, blake3::hash(b"bytecode")).unwrap();
     inputs.verify_copy(&source, &copy).unwrap();
-    bake_receipt::verify_previous_copy(&source, &copy, "target").unwrap();
-    assert!(bake_receipt::verify_previous_copy(&source, &copy, "another-target").is_err());
+    build_script::verify_previous_copy(&source, &copy, "target").unwrap();
+    assert!(build_script::verify_previous_copy(&source, &copy, "another-target").is_err());
     for (ext, valid) in [("core_metadata", b"metadata".as_slice()), ("symbol_graph", b"graph")] {
         for path in [&source, &copy] {
             fs::write(path.with_extension(ext), b"from a different build").unwrap();
             assert!(inputs.verify_copy(&source, path).is_err());
-            assert!(bake_receipt::verify_previous_copy(&source, path, "target").is_err());
+            assert!(build_script::verify_previous_copy(&source, path, "target").is_err());
             fs::write(path.with_extension(ext), b"").unwrap();
             assert!(inputs.verify_copy(&source, path).is_err());
             fs::write(path.with_extension(ext), valid).unwrap();
@@ -1320,7 +1318,7 @@ fn static_soundness_gate_no_production_include_or_path_escapes_into_excluded_dir
 
 #[test]
 fn seed_reuse_verifies_receipt_and_rejects_tampered_or_opted_out_seeds() {
-    use build_script::{availability::Counts, bake_receipt};
+    use build_script::availability::Counts;
 
     const CHILD: &str = "VERUM_SEED_REUSE_CHILD";
     if std::env::var_os(CHILD).is_some() {

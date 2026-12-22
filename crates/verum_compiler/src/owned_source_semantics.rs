@@ -9,7 +9,9 @@ use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from
 use verum_types::TypeChecker;
 use verum_vbc::source::select_members;
 
-/// Register the actual source declarations used by local mount resolution.
+/// Unit fixtures start with an isolated registry. Production admission
+/// registers into the session graph with its existing aliases and sources.
+#[cfg(test)]
 pub(crate) fn source_registry<'a>(
     sources: impl IntoIterator<Item = (&'a str, &'a str, &'a Module)>,
 ) -> anyhow::Result<SourceRegistry> {

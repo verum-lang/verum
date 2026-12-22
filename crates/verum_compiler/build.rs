@@ -27,6 +27,39 @@ pub(crate) mod bake_receipt;
 #[path = "build_support/availability.rs"]
 pub(crate) mod availability;
 
+/// Read the previous producer and source identity only for the explicit stale
+/// development override. Reuse normal verification for the target, complete
+/// receipt format and exact bytes that are about to be embedded.
+pub(crate) fn verify_previous_copy(
+    archive: &Path,
+    copy: &Path,
+    target: &str,
+) -> std::io::Result<bake_receipt::VerifiedCopy> {
+    use self::bake_receipt::{Inputs, SourceDigests};
+    use std::io;
+
+    let receipt = fs::read_to_string(bake_receipt::path(archive))?;
+    let digest = |field: &str| {
+        receipt
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|hex| blake3::Hash::from_hex(hex).ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("invalid receipt field {field}"))
+            })
+    };
+    let producer = digest("producer=")?.to_hex();
+    Inputs {
+        producer: producer.as_str(),
+        target,
+        source: SourceDigests {
+            fingerprint: digest("source=")?,
+            sdk: digest("sdk=")?,
+        },
+    }
+    .verify_copy(archive, copy)
+}
+
 /// A failed or older producer may leave the summary absent. Never let an
 /// older summary stand in for a missing one, even for a byte-identical bake.
 pub(crate) fn publish_availability(staged: &Path, archive: &Path) -> bool {
@@ -730,7 +763,7 @@ pub(crate) fn main() {
         fs::copy(source, destination).unwrap_or_else(|e| panic!("copy {}: {e}", source.display()));
     }
     let verified = if previous_bake {
-        bake_receipt::verify_previous_copy(&precompile_archive, &runtime_vbc_path, &target)
+        verify_previous_copy(&precompile_archive, &runtime_vbc_path, &target)
     } else {
         inputs.verify_copy(&precompile_archive, &runtime_vbc_path)
     }
