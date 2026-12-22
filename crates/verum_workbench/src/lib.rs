@@ -863,26 +863,14 @@ impl Studio {
                     .and_then(Value::as_u64)
                     .and_then(|n| u32::try_from(n).ok());
                 let source_hash = workspace::digest(source.as_bytes());
-                let receipt_statuses = {
+                let mut receipt_statuses = inspect::ProofReceipts::default();
+                {
                     let jobs = self.jobs.lock().await;
-                    let mut statuses = verum_common::Map::<Text, &'static str>::new();
                     for job in &jobs.jobs {
-                        let r = job.receipt.lock().await;
-                        if r.plan.kind == execution::OperationKind::Proof
-                            && r.plan.source_hash.eq_ignore_ascii_case(source_hash.as_str())
-                            && let Some(decl) = r.plan.declaration.as_ref()
-                        {
-                            let mapped = match r.status.as_str() {
-                                "succeeded" => "verified",
-                                "failed" => "rejected",
-                                "inconclusive" | "unsupported" => "inconclusive",
-                                _ => continue,
-                            };
-                            statuses.insert(decl.clone(), mapped);
-                        }
+                        let receipt = job.receipt.lock().await;
+                        receipt_statuses.observe(path, source_hash.as_str(), &receipt);
                     }
-                    statuses
-                };
+                }
                 let report =
                     inspect::proof_infoview_with_receipts(source.as_str(), cursor_line, &receipt_statuses);
                 Ok(serde_json::to_value(report)?)

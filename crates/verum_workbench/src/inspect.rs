@@ -839,6 +839,8 @@ pub struct ProofItemView {
     pub proof_profile: Option<&'static str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_receipt: Option<Text>,
     #[serde(default, skip_serializing_if = "List::is_empty")]
     pub refinement_sites: List<RefinementSite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1247,16 +1249,54 @@ pub struct ProofInfoviewReport {
 }
 
 pub fn proof_infoview(source: &str, cursor_line: Option<u32>) -> ProofInfoviewReport {
-    proof_infoview_with_receipts(source, cursor_line, &Map::new())
+    proof_infoview_with_receipts(source, cursor_line, &ProofReceipts::default())
 }
 
-/// Build the Proof Infoview report in a single parse pass, joining any
-/// retained proof receipt statuses (`declaration -> "verified"|"rejected"|"inconclusive"`)
-/// for the exact `source_hash` (T5592).
-pub fn proof_infoview_with_receipts(
+/// Admission of a completed checker report is owned by Jobs. Retain only
+/// the latest attempt for each exact scope, including interruptions, so an
+/// interrupted retry cannot be presented as the previous successful run.
+#[derive(Default)]
+pub(crate) struct ProofReceipts {
+    latest: Map<(Text, &'static str), (Text, &'static str)>,
+}
+
+impl ProofReceipts {
+    pub(crate) fn observe(&mut self, path: &str, hash: &str, receipt: &crate::jobs::Receipt) {
+        let plan = &receipt.plan;
+        if plan.kind != crate::execution::OperationKind::Proof
+            || plan.source_mode != Some(verum_common::source_mode::SourceMode::Source)
+            || plan.path.as_str() != path
+            || plan.source_hash.as_str() != hash
+        {
+            return;
+        }
+        let (Some(declaration), Some(profile)) = (&plan.declaration, plan.proof_profile) else {
+            return;
+        };
+        let verdict = receipt.proof.as_ref().and_then(|report| {
+            let source = report.get("source")?;
+            (report.get("profile")?.as_str()? == profile.as_str()
+                && source.get("sha256")?.as_str()? == hash
+                && source.get("declaration")?.as_str()? == declaration.as_str())
+                .then_some(report.get("status")?.as_str()?)
+        });
+        let status = match (receipt.status.as_str(), verdict) {
+            ("succeeded", Some("verified")) => "verified",
+            ("failed", Some("rejected")) => "rejected",
+            ("running", _) => "running",
+            _ => "inconclusive",
+        };
+        self.latest.insert(
+            (declaration.clone(), profile.as_str()),
+            (receipt.id.clone(), status),
+        );
+    }
+}
+
+pub(crate) fn proof_infoview_with_receipts(
     source: &str,
     cursor_line: Option<u32>,
-    receipt_statuses: &Map<Text, &'static str>,
+    receipts: &ProofReceipts,
 ) -> ProofInfoviewReport {
     let parser = VerumParser::new();
     let Ok(module) = parser.parse_module_str(source, FileId::new(1)) else {
@@ -1285,13 +1325,20 @@ pub fn proof_infoview_with_receipts(
         &line_starts,
         cursor_line,
         &verdict.findings,
-        receipt_statuses,
         &decl_kinds,
         &lemmas,
         &mut items,
         &mut summary,
     );
 
+    for item in &mut items {
+        if let Some(profile) = item.proof_profile
+            && let Some((id, status)) = receipts.latest.get(&(item.name.clone(), profile))
+        {
+            item.verification_status = Some(*status);
+            item.verification_receipt = Some(id.clone());
+        }
+    }
     populate_transitive_footprints(&mut items);
 
     for item in &items {
@@ -1532,7 +1579,6 @@ fn collect_proof_items(
     line_starts: &[usize],
     cursor_line: Option<u32>,
     all_findings: &List<GateFinding>,
-    receipt_statuses: &Map<Text, &'static str>,
     decl_kinds: &Map<Text, &'static str>,
     lemmas: &[verum_verification::proof_drafting::LemmaSummary],
     items: &mut List<ProofItemView>,
@@ -1552,7 +1598,6 @@ fn collect_proof_items(
                     line_starts,
                     cursor_line,
                     all_findings,
-                    receipt_statuses,
                     decl_kinds,
                     lemmas,
                 ));
@@ -1566,7 +1611,6 @@ fn collect_proof_items(
                     line_starts,
                     cursor_line,
                     all_findings,
-                    receipt_statuses,
                     decl_kinds,
                     lemmas,
                 ));
@@ -1580,7 +1624,6 @@ fn collect_proof_items(
                     line_starts,
                     cursor_line,
                     all_findings,
-                    receipt_statuses,
                     decl_kinds,
                     lemmas,
                 ));
@@ -1610,6 +1653,7 @@ fn collect_proof_items(
                     findings,
                     proof_profile: None,
                     verification_status: None,
+                    verification_receipt: None,
                     refinement_sites: List::new(),
                     cursor_goal: None,
                     dependencies: List::new(),
@@ -1631,7 +1675,6 @@ fn collect_proof_items(
                     line_starts,
                     cursor_line,
                     all_findings,
-                    receipt_statuses,
                     decl_kinds,
                     lemmas,
                 ) {
@@ -1659,7 +1702,6 @@ fn collect_proof_items(
                             line_starts,
                             cursor_line,
                             all_findings,
-                            receipt_statuses,
                             decl_kinds,
                             lemmas,
                         ) {
@@ -1671,6 +1713,7 @@ fn collect_proof_items(
             }
             ItemKind::Module(sub) => {
                 if let Some(sub_items) = sub.items.as_ref() {
+                    let first = items.len();
                     let sub_prefix = if prefix.is_empty() {
                         sub.name.as_str().to_owned()
                     } else {
@@ -1683,12 +1726,17 @@ fn collect_proof_items(
                         line_starts,
                         cursor_line,
                         all_findings,
-                        receipt_statuses,
                         decl_kinds,
                         lemmas,
                         items,
                         summary,
                     );
+                    // Source replay selects top-level declarations. Nested names
+                    // cannot inherit the proof of an outer declaration.
+                    for nested in &mut items.as_mut_slice()[first..] {
+                        nested.proof_profile = None;
+                        nested.verification_status = None;
+                    }
                 }
             }
             _ => {}
@@ -1704,7 +1752,6 @@ fn build_theorem_view(
     line_starts: &[usize],
     cursor_line: Option<u32>,
     all_findings: &List<GateFinding>,
-    receipt_statuses: &Map<Text, &'static str>,
     decl_kinds: &Map<Text, &'static str>,
     lemmas: &[verum_verification::proof_drafting::LemmaSummary],
 ) -> ProofItemView {
@@ -1747,10 +1794,6 @@ fn build_theorem_view(
     let findings = findings_for_symbol(all_findings, th.name.name.as_str());
     let honesty_status = honesty_status_for(&findings);
     let verify_mode = extract_verify_mode(&th.attributes);
-    let verification_status = receipt_statuses
-        .get(&th.name.name)
-        .copied()
-        .or(Some("unchecked"));
     let active = cursor_line.is_some_and(|c| c >= line && c <= end_line);
     let refinement_sites = collect_refinement_sites(
         th.params.as_slice(),
@@ -1792,7 +1835,8 @@ fn build_theorem_view(
         honesty_status,
         findings,
         proof_profile: Some("verum-source-pi-id/1"),
-        verification_status,
+        verification_status: Some("unchecked"),
+        verification_receipt: None,
         refinement_sites,
         cursor_goal,
         dependencies,
@@ -1835,7 +1879,6 @@ fn build_contract_fn_view(
     line_starts: &[usize],
     cursor_line: Option<u32>,
     all_findings: &List<GateFinding>,
-    receipt_statuses: &Map<Text, &'static str>,
     decl_kinds: &Map<Text, &'static str>,
     lemmas: &[verum_verification::proof_drafting::LemmaSummary],
 ) -> Option<ProofItemView> {
@@ -1872,13 +1915,6 @@ fn build_contract_fn_view(
     let findings = findings_for_symbol(all_findings, symbol.as_str());
     let honesty_status = honesty_status_for(&findings);
     let has_ensures = !func.ensures.is_empty();
-    let verification_status = has_ensures.then(|| {
-        receipt_statuses
-            .get(&symbol)
-            .or_else(|| receipt_statuses.get(&func.name.name))
-            .copied()
-            .unwrap_or("unchecked")
-    });
     let active = cursor_line.is_some_and(|c| c >= line && c <= end_line);
     let cursor_goal = if active {
         cursor_line.and_then(|c| {
@@ -1914,7 +1950,8 @@ fn build_contract_fn_view(
         honesty_status,
         findings,
         proof_profile: has_ensures.then_some("verum-source-finite/1"),
-        verification_status,
+        verification_status: has_ensures.then_some("unchecked"),
+        verification_receipt: None,
         refinement_sites,
         cursor_goal,
         dependencies,
