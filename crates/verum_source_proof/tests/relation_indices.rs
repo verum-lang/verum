@@ -172,3 +172,40 @@ fn invalid_indices_fail_at_the_inner_term_and_generic_syntax_stays_distinct() {
     let generic = nested("L<R(x),x>", "L(R(x),x)", SourceOutcome::Unsupported);
     assert!(generic.judgment.is_none());
 }
+
+#[test]
+fn rank_two_indices_are_invariant_under_renaming_but_not_argument_swaps() {
+    let template = "theorem nested(X:Type,act:fn(X,X)->X,i:X,j:X,P:fn(X)->Type,h:P(i),
+        step:fn<u:meta X,v:meta X>(P(v))->P(act(u,v)),
+        path:fn<M:meta fn(X)->Type>(M(i),fn<u:meta X,v:meta X>(M(v))->M(act(u,v)))->M(j)):P(j)
+        proof = path(P,h,step);";
+    let mut canonical = None;
+    for name in ["act", "op", "l", "L", "K"] {
+        let check = |source: &str, expected| {
+            let input = SourceRequest {
+                profile: PROFILE.into(),
+                declaration: "nested".into(),
+                source: source.replace("act", name),
+            };
+            let report = replay(&serde_json::to_vec(&input).unwrap());
+            assert_eq!(report.validate_for(&input), Ok(expected), "{name}: {report:?}");
+            report
+        };
+        let valid = check(template, SourceOutcome::Verified).judgment.unwrap();
+        valid.certificate.verify().unwrap();
+        proof_checker_nbe::verify_certificate(&valid.certificate).unwrap();
+        let first = canonical.get_or_insert_with(|| valid.statement.clone());
+        assert_eq!(*first, valid.statement);
+        let swapped = check(
+            &template.replace("M(act(u,v))", "M(act(v,u))"),
+            SourceOutcome::Rejected,
+        );
+        assert!(swapped.judgment.is_none());
+        assert_eq!(swapped.diagnostic.unwrap().code, "ill_typed_source");
+        let generic = check(
+            &template.replace("M(act(u,v))", "M<act(u,v)>"),
+            SourceOutcome::Unsupported,
+        );
+        assert!(generic.judgment.is_none());
+    }
+}

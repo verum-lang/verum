@@ -1448,13 +1448,35 @@ impl<'a> RecursiveParser<'a> {
 
         self.stream.expect(TokenKind::Fn)?;
 
-        // Check for rank-2 type parameters: fn<R, S: Clone>(...)
-        let type_params = if self.stream.check(&TokenKind::Lt) {
-            self.parse_generic_params()?
-        } else {
-            List::new()
-        };
+        if !self.stream.check(&TokenKind::Lt) {
+            return self.parse_callable_signature(start_pos, calling_convention, boundary, List::new());
+        }
 
+        // A rank-2 family scopes over later binders, inputs and the result.
+        // Record only membership changes, including shadowing. Roll them back
+        // even if the generic list or the remainder of the signature fails.
+        let mut changes = List::new();
+        let result = match self.parse_generic_params_scoped(Some(&mut changes)) {
+            Ok(params) => self.parse_callable_signature(start_pos, calling_convention, boundary, params),
+            Err(error) => Err(error),
+        };
+        for (name, was_family) in changes.into_iter().rev() {
+            if was_family {
+                self.parameter_families.insert(name);
+            } else {
+                self.parameter_families.remove(&name);
+            }
+        }
+        result
+    }
+
+    fn parse_callable_signature(
+        &mut self,
+        start_pos: usize,
+        calling_convention: Maybe<CallingConvention>,
+        boundary: TypeBoundary,
+        type_params: List<GenericParam>,
+    ) -> ParseResult<Type> {
         // Parameter declarations introduce a name only at the top of this list.
         self.stream.expect(TokenKind::LParen)?;
         let params = if self.stream.check(&TokenKind::RParen) {
@@ -2888,6 +2910,13 @@ impl<'a> RecursiveParser<'a> {
 
     /// Parse generic parameters: <T, U, const N: usize>
     pub fn parse_generic_params(&mut self) -> ParseResult<List<GenericParam>> {
+        self.parse_generic_params_scoped(None)
+    }
+
+    fn parse_generic_params_scoped(
+        &mut self,
+        mut changes: Maybe<&mut List<(Text, bool)>>,
+    ) -> ParseResult<List<GenericParam>> {
         let start_pos = self.stream.position();
         self.stream.expect(TokenKind::Lt)?;
 
@@ -2900,7 +2929,13 @@ impl<'a> RecursiveParser<'a> {
                 span,
             ));
         } else {
-            self.comma_separated(|p| p.parse_generic_param())?
+            self.comma_separated(|p| {
+                let param = p.parse_generic_param()?;
+                if let Some(changes) = changes.as_deref_mut() {
+                    p.bind_callable_parameter(&param.kind, changes);
+                }
+                Ok(param)
+            })?
         };
 
         // E041: Missing generic closing bracket
@@ -2932,6 +2967,28 @@ impl<'a> RecursiveParser<'a> {
         }
 
         Ok(params.into_iter().collect::<List<_>>())
+    }
+
+    fn bind_callable_parameter(&mut self, kind: &GenericParamKind, changes: &mut List<(Text, bool)>) {
+        let (name, is_family) = match kind {
+            GenericParamKind::Meta { name, ty, .. } => (name, Self::is_parameter_family(ty)),
+            GenericParamKind::Type { name, .. }
+            | GenericParamKind::HigherKinded { name, .. }
+            | GenericParamKind::KindAnnotated { name, .. }
+            | GenericParamKind::Const { name, .. } => (name, false),
+            GenericParamKind::Lifetime { .. }
+            | GenericParamKind::Context { .. }
+            | GenericParamKind::Level { .. } => return,
+        };
+        let was_family = self.parameter_families.contains(&name.name);
+        if is_family != was_family {
+            changes.push((name.name.clone(), was_family));
+            if is_family {
+                self.parameter_families.insert(name.name.clone());
+            } else {
+                self.parameter_families.remove(&name.name);
+            }
+        }
     }
 
     /// Parse a single generic parameter

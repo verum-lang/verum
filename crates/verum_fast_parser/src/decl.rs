@@ -1398,6 +1398,14 @@ impl<'a> RecursiveParser<'a> {
         parsed
     }
 
+    pub(crate) fn is_parameter_family(ty: &Type) -> bool {
+        matches!(
+            &ty.kind,
+            TypeKind::Function { return_type, .. } | TypeKind::Rank2Function { return_type, .. }
+                if matches!(return_type.kind, TypeKind::Universe { .. })
+        )
+    }
+
     /// Parse inputs in the current declaration's parameter scope.
     pub(crate) fn parse_parameter_list(&mut self) -> ParseResult<(Vec<FunctionParam>, bool)> {
         self.stream.expect(TokenKind::LParen)?;
@@ -1422,9 +1430,7 @@ impl<'a> RecursiveParser<'a> {
             let param = self.parse_function_param()?;
             if let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind
                 && let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind
-                && let TypeKind::Function { return_type, .. }
-                | TypeKind::Rank2Function { return_type, .. } = &ty.kind
-                && matches!(return_type.kind, TypeKind::Universe { .. })
+                && Self::is_parameter_family(ty)
             {
                 self.parameter_families.insert(name.name.clone());
             }

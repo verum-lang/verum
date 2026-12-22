@@ -244,3 +244,33 @@ fn tuple_input_names_survive_formatting_and_refinement_binders_stay_local() {
         }
     }
 }
+
+#[test]
+fn rank_two_family_scope_reaches_later_domains_and_stops_at_the_callable_boundary() {
+    let outer = annotation(
+        "fn(fn<M:meta fn(X)->Type,z:meta M(L(i,j))>(
+            M(L(i,j)),fn<M>(M(L(i,j)))->M(L(i,j)),M(L(i,j))
+        )->M(L(i,j)),M(L(i,j)))->M(L(i,j))",
+    );
+    let TypeKind::Function { params, return_type, .. } = &outer.kind else {
+        panic!("outer callable")
+    };
+    assert!(matches!(params[1].kind, TypeKind::Generic { .. }));
+    assert!(matches!(return_type.kind, TypeKind::Generic { .. }));
+
+    let TypeKind::Rank2Function { type_params, params, return_type, .. } = &params[0].kind else {
+        panic!("rank-2 family")
+    };
+    let verum_ast::ty::GenericParamKind::Meta { ty, .. } = &type_params[1].kind else {
+        panic!("dependent domain")
+    };
+    for input in [ty, &params[0], &params[2], return_type.as_ref()] {
+        assert!(matches!(&input.kind, TypeKind::DependentApp { value_args, .. }
+            if value_args.len() == 1 && matches!(value_args[0].kind, ExprKind::Call { .. })));
+    }
+    let TypeKind::Rank2Function { params, return_type, .. } = &params[1].kind else {
+        panic!("shadowing type parameter")
+    };
+    assert!(matches!(params[0].kind, TypeKind::Generic { .. }));
+    assert!(matches!(return_type.kind, TypeKind::Generic { .. }));
+}
