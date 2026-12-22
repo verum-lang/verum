@@ -1,0 +1,78 @@
+// MSFS, proofs/SplitTest.lean at b4dde56f9eddaf73ac7afb992a9635f56de93bc7.
+// Both directions of iff_splits, with the apex and leg fixed but arbitrary.
+// Use the defining leg equations, without encoding functor or cocone records.
+// For a one-object idempotent diagram a leg p is a cocone iff e ; p = p.
+// Composition is in path order. The universal quantifier over the result type
+// lets a consumer use the actual mediating arrow together with both proofs.
+public theorem colimit_splits(
+    obj: Type, hom: fn(obj,obj) -> Type,
+    comp: fn<a:meta obj,b:meta obj,c:meta obj>(hom(a,b),hom(b,c))->hom(a,c),
+    unit: fn<a:meta obj>()->hom(a,a),
+    assoc: fn<a:meta obj,b:meta obj,c:meta obj,d:meta obj,
+        f:meta hom(a,b),g:meta hom(b,c),h:meta hom(c,d)>()->
+        Path<hom(a,d)>(comp(a,c,d,comp(a,b,c,f,g),h),comp(a,b,d,f,comp(b,c,d,g,h))),
+    right: fn<a:meta obj,b:meta obj,f:meta hom(a,b)>()->
+        Path<hom(a,b)>(comp(a,b,b,f,unit(b)),f),
+    x: obj, e: hom(x,x), idem: Path<hom(x,x)>(comp(x,x,x,e,e),e),
+    y: obj, p: hom(x,y), fixed: Path<hom(x,y)>(comp(x,x,y,e,p),p),
+    universal: fn<z:meta obj,q:meta hom(x,z),r:meta Type>(
+        Path<hom(x,z)>(comp(x,x,z,e,q),q),
+        fn<m:meta hom(y,z)>(Path<hom(x,z)>(comp(x,y,z,p,m),q),
+            fn<g:meta hom(y,z)>(Path<hom(x,z)>(comp(x,y,z,p,g),q))->Path<hom(y,z)>(g,m))->r
+    )->r,
+    result_type: Type, give: fn<i:meta hom(y,x)>(Path<hom(x,x)>(comp(x,y,x,p,i),e),
+        Path<hom(y,y)>(comp(y,x,y,i,p),unit(y)))->result_type
+): result_type
+proof {
+    have retract: forall i:hom(y,x). forall pi:Path<hom(x,x)>(comp(x,y,x,p,i),e).
+        comp(x,y,y,p,comp(y,x,y,i,p))==p
+        by intro(i,pi), rewrite < assoc(x,y,x,y,p,i,p), rewrite(pi), exact(fixed);
+    have meet: forall a:hom(y,y). forall b:hom(y,y). forall c:hom(y,y).
+        (a==c) implies ((b==c) implies (a==b))
+        by intro(a,b,c,l,r), rewrite(l), rewrite(r), reflexivity;
+    exact(universal(x,e,result_type,idem,|i:hom(y,x)|
+        |pi:Path<hom(x,x)>(comp(x,y,x,p,i),e)|
+        |unique:fn<g:meta hom(y,x)>(Path<hom(x,x)>(comp(x,y,x,p,g),e))->Path<hom(y,x)>(g,i)|
+        universal(y,p,result_type,fixed,|m:hom(y,y)|
+            |equation:Path<hom(x,y)>(comp(x,y,y,p,m),p)|
+            |equal:fn<g:meta hom(y,y)>(Path<hom(x,y)>(comp(x,y,y,p,g),p))->Path<hom(y,y)>(g,m)|
+            give(i,pi,meet(comp(y,x,y,i,p),unit(y),m,
+                equal(comp(y,x,y,i,p),retract(i,pi)),equal(unit(y),right(x,y,p)))))));
+}
+
+// Conversely the actual mediator is i ; q, unique for every target z.
+public theorem split_colimit(
+    obj: Type, hom: fn(obj,obj) -> Type,
+    comp: fn<a:meta obj,b:meta obj,c:meta obj>(hom(a,b),hom(b,c))->hom(a,c),
+    unit: fn<a:meta obj>()->hom(a,a),
+    assoc: fn<a:meta obj,b:meta obj,c:meta obj,d:meta obj,
+        f:meta hom(a,b),g:meta hom(b,c),h:meta hom(c,d)>()->
+        Path<hom(a,d)>(comp(a,c,d,comp(a,b,c,f,g),h),comp(a,b,d,f,comp(b,c,d,g,h))),
+    right: fn<a:meta obj,b:meta obj,f:meta hom(a,b)>()->
+        Path<hom(a,b)>(comp(a,b,b,f,unit(b)),f),
+    left: fn<a:meta obj,b:meta obj,f:meta hom(a,b)>()->
+        Path<hom(a,b)>(comp(a,a,b,unit(a),f),f),
+    x: obj, e: hom(x,x), y: obj, p: hom(x,y), i: hom(y,x),
+    pi: Path<hom(x,x)>(comp(x,y,x,p,i),e), ip: Path<hom(y,y)>(comp(y,x,y,i,p),unit(y)),
+    result_type: Type, give: fn(Path<hom(x,y)>(comp(x,x,y,e,p),p),
+        fn<z:meta obj,q:meta hom(x,z),r:meta Type>(
+            Path<hom(x,z)>(comp(x,x,z,e,q),q),
+            fn<m:meta hom(y,z)>(Path<hom(x,z)>(comp(x,y,z,p,m),q),
+                fn<g:meta hom(y,z)>(Path<hom(x,z)>(comp(x,y,z,p,g),q))->Path<hom(y,z)>(g,m))->r
+        )->r)->result_type
+): result_type
+proof {
+    have fixed: comp(x,x,y,e,p)==p by rewrite < pi, rewrite(assoc(x,y,x,y,p,i,p)),
+        rewrite(ip), exact(right(x,y,p));
+    have factors: forall z:obj. forall q:hom(x,z). (comp(x,x,z,e,q)==q) implies
+        (comp(x,y,z,p,comp(y,x,z,i,q))==q)
+        by intro(z,q,h), rewrite < assoc(x,y,x,z,p,i,q), rewrite(pi), exact(h);
+    have unique: forall z:obj. forall q:hom(x,z). forall g:hom(y,z).
+        (comp(x,y,z,p,g)==q) implies (g==comp(y,x,z,i,q))
+        by intro(z,q,g,h), rewrite < h, rewrite < assoc(y,x,y,z,i,p,g),
+            rewrite(ip), rewrite(left(y,z,g)), reflexivity;
+    exact(give(fixed,|z:obj| |q:hom(x,z)| |r:Type| |h:Path<hom(x,z)>(comp(x,x,z,e,q),q)|
+        |take:fn<m:meta hom(y,z)>(Path<hom(x,z)>(comp(x,y,z,p,m),q),
+            fn<g:meta hom(y,z)>(Path<hom(x,z)>(comp(x,y,z,p,g),q))->Path<hom(y,z)>(g,m))->r|
+        take(comp(y,x,z,i,q),factors(z,q,h),unique(z,q))));
+}

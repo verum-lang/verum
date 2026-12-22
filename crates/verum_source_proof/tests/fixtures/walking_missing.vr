@@ -1,0 +1,15 @@
+// MSFS SplitTest.lean. The walking category has one object and two arrows.
+// The constant choice of false equalizes any two arrows.
+fn equalizes(f: Bool, g: Bool) -> Bool
+    ensures result
+{
+    (f && false) == (g && false)
+}
+
+// No splitting of the false endomorphism. This checks only the Boolean
+// obstruction. The implication from a colimit to a splitting is separate.
+fn missing(p: Bool, i: Bool) -> Bool
+    ensures result
+{
+    !(((p && i) == false) && ((i && p) == true))
+}
