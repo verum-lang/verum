@@ -91,6 +91,7 @@ pub mod retained_counter;
 // Per-function lowering context
 pub mod context;
 pub mod target_settings;
+pub mod jit;
 mod native_call;
 mod callable_registry;
 mod linux_signal;

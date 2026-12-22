@@ -3292,14 +3292,23 @@ impl VbcModule {
                 // No missing or ambiguous alias can authorize a same-leaf intrinsic.
                 continue;
             }
+            // A bare suffix cannot authorize a raw address operation.
+            // Check before reusing a wrapper, too. A wire name alone does
+            // not certify a selected intrinsic declaration.
+            let bare = name.rsplit('.').next().unwrap_or(name.as_str());
+            let info = crate::intrinsics::lookup_intrinsic(bare);
+            if let Some(info) = &info
+                && let crate::intrinsics::registry::CodegenStrategy::InlineSequence(sequence) =
+                    info.intrinsic.strategy
+                && sequence.raw_word_opcode().is_some()
+            {
+                continue;
+            }
             let mangled = mangle(&name);
             let fid = if let Some(&fid) = synthesized_by_name.get(&mangled) {
                 fid
             } else {
-                let bare = name.rsplit('.').next().unwrap_or(name.as_str());
-                let Some(info) = crate::intrinsics::lookup_intrinsic(bare) else {
-                    continue;
-                };
+                let Some(info) = info else { continue; };
                 let Some(body) =
                     crate::intrinsics::expand::expand_intrinsic_wrapper(info.intrinsic)
                 else {

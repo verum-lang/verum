@@ -22,7 +22,6 @@ use std::path::PathBuf;
 use anyhow::Result;
 use tracing::{debug, info};
 
-use verum_ast::Module;
 use verum_codegen::llvm::{
     LoweringConfig as LlvmLoweringConfig, LoweringStats as LlvmLoweringStats, VbcToLlvmLowering,
 };
@@ -114,54 +113,18 @@ impl<'s> CompilationPipeline<'s> {
         Ok((llvm_module, stats))
     }
 
-    /// Execute an LLVM module using the JIT engine.
+    /// Run the generated C main wrapper, including runtime initialization
+    /// and typed cleanup. A process start stub is never a function fallback.
     pub(super) fn execute_llvm_jit(
         &self,
-        llvm_module: &verum_codegen::llvm::verum_llvm::module::Module<'_>,
-        _ast_module: &Module, // Reserved for future: extract metadata for runtime
+        llvm_module: verum_codegen::llvm::verum_llvm::module::Module<'_>,
     ) -> Result<i64> {
-        info!("  Creating LLVM JIT execution engine");
-
-        // Create JIT execution engine
-        let execution_engine = llvm_module
-            .create_jit_execution_engine(
-                verum_codegen::llvm::verum_llvm::OptimizationLevel::Default,
-            )
-            .map_err(|e| anyhow::anyhow!("Failed to create JIT engine: {}", e))?;
-
-        // Look up main function
-        // SAFETY: get_function requires unsafe because it can return arbitrary function pointers.
-        // We're looking for known entry points that we've compiled with expected signatures.
-        // SAFETY: get_function transmutes the JIT-resolved symbol
-        // address to the requested fn pointer type without runtime
-        // checking — a wrong signature here would invoke UB at the
-        // subsequent call. We pin `unsafe extern "C" fn() -> i64`
-        // because main() is emitted with that exact signature in
-        // `pipeline/native_codegen.rs::emit_program_main` (commit
-        // 0d04ee0b documented main's i64 return contract).
-        if let Ok(main_fn) =
-            unsafe { execution_engine.get_function::<unsafe extern "C" fn() -> i64>("main") }
-        {
-            info!("  Executing main function via LLVM JIT");
-            // SAFETY: We've compiled main with the expected signature
-            let result = unsafe { main_fn.call() };
-            Ok(result)
-        } else {
-            // SAFETY: same reasoning as the main lookup above —
-            // _start is emitted with `unsafe extern "C" fn()`
-            // signature when present (no return value); transmute
-            // is sound because the codegen-side signature matches.
-            if let Ok(start_fn) =
-                unsafe { execution_engine.get_function::<unsafe extern "C" fn()>("_start") }
-            {
-                info!("  Executing _start function via LLVM JIT");
-                // SAFETY: We've compiled _start with the expected signature
-                unsafe { start_fn.call() };
-                Ok(0)
-            } else {
-                Err(anyhow::anyhow!("No main or _start function found"))
-            }
-        }
+        let program = self.session.options().input.to_string_lossy();
+        // SAFETY: run_vbc_jit supplies a lowered program from this session.
+        // The JIT checks the exact C wrapper ABI before materialization and
+        // owns the module and argument storage for this synchronous invocation.
+        let status = unsafe { verum_codegen::llvm::jit::run_main(llvm_module, &program) }?;
+        Ok(i64::from(status))
     }
 
     /// Generate a native executable from an LLVM module.

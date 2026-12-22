@@ -608,6 +608,75 @@ fn source_owner_slot(
     Ok(DispatchResult::Continue)
 }
 
+/// A first-class intrinsic and a MemExtended instruction obey the same
+/// width, capability, managed-slot encoding and unaligned access rules.
+pub(super) fn raw_word_access(
+    state: &mut InterpreterState,
+    sub_op: u8,
+    reference: Value,
+    operand: Option<Value>,
+) -> InterpreterResult<Value> {
+    use super::system::{IntegerWordStorage, integer_cell};
+    use crate::value::Capabilities;
+
+    // Each pair encodes a load followed by its store. Width determines
+    // the native extent and the logical conversion of a managed Int.
+    let width = match sub_op {
+        0x20 | 0x21 => 1,
+        0x22 | 0x23 => 4,
+        0x24 | 0x25 => 8,
+        _ => return Err(InterpreterError::InvalidOperand {
+            message: "invalid fixed-width integer operation".into(),
+        }),
+    };
+    if sub_op & 1 == 0 {
+        let (address, storage) = integer_cell(state, reference, width, Capabilities::READ)?;
+        // SAFETY: integer_cell validated the managed place and read
+        // grant. Native callers supply the requested readable bytes.
+        let value = unsafe {
+            match (storage, width) {
+                (IntegerWordStorage::MachineWord, 1) => i64::from((address as *const u8).read()),
+                (IntegerWordStorage::MachineWord, 4) => i64::from((address as *const i32).read_unaligned()),
+                _ => {
+                    let value = storage.decode((address as *const u64).read_unaligned())?;
+                    match width {
+                        1 => i64::from(value as u8),
+                        4 => i64::from(value as i32),
+                        _ => value,
+                    }
+                }
+            }
+        };
+        Ok(Value::from_i64(value))
+    } else {
+        let operand = operand.ok_or_else(|| InterpreterError::InvalidOperand {
+            message: "missing fixed-width store operand".into(),
+        })?;
+        let integer = operand.try_as_i64().ok_or(InterpreterError::TypeMismatch {
+            expected: "integer", got: "non-integer value", operation: "integer word store",
+        })?;
+        let (address, storage) = integer_cell(state, reference, width, Capabilities::WRITE)?;
+        // SAFETY: native stores touch exactly the requested bytes.
+        // An authorized VM slot owns its whole tagged Value even when
+        // the integer payload is narrowed to a byte or signed i32.
+        unsafe {
+            match (storage, width) {
+                (IntegerWordStorage::MachineWord, 1) => (address as *mut u8).write(integer as u8),
+                (IntegerWordStorage::MachineWord, 4) => (address as *mut i32).write_unaligned(integer as i32),
+                _ => {
+                    let bits = match width {
+                        1 => Value::from_i64(i64::from(integer as u8)).bits(),
+                        4 => Value::from_i64(i64::from(integer as i32)).bits(),
+                        _ => storage.encode_operand(operand, integer),
+                    };
+                    (address as *mut u64).write_unaligned(bits);
+                }
+            }
+        }
+        Ok(Value::from_i64(0))
+    }
+}
+
 fn mem_extended_body(
     state: &mut InterpreterState,
     sub_op: u8,
@@ -1864,64 +1933,17 @@ unsafe {
         }
 
         0x20..=0x25 => {
-            use super::system::{IntegerWordStorage, integer_cell};
-            use crate::value::Capabilities;
-
-            // Each pair encodes a load followed by its store. Width determines
-            // the native extent and the logical conversion of a managed Int.
-            let width = match sub_op {
-                0x20 | 0x21 => 1,
-                0x22 | 0x23 => 4,
-                _ => 8,
-            };
             let dst = read_reg(state)?;
             let address = read_reg(state)?;
             let reference = state.get_reg(address);
-            if sub_op & 1 == 0 {
-                let (address, storage) = integer_cell(state, reference, width, Capabilities::READ)?;
-                // SAFETY: integer_cell validated the managed place and read
-                // grant. Native callers supply the requested readable bytes.
-                let value = unsafe {
-                    match (storage, width) {
-                        (IntegerWordStorage::MachineWord, 1) => i64::from((address as *const u8).read()),
-                        (IntegerWordStorage::MachineWord, 4) => i64::from((address as *const i32).read_unaligned()),
-                        _ => {
-                            let value = storage.decode((address as *const u64).read_unaligned())?;
-                            match width {
-                                1 => i64::from(value as u8),
-                                4 => i64::from(value as i32),
-                                _ => value,
-                            }
-                        }
-                    }
-                };
-                state.set_reg(dst, Value::from_i64(value));
-            } else {
+            let operand = if sub_op & 1 != 0 {
                 let value = read_reg(state)?;
-                let operand = state.get_reg(value);
-                let integer = operand.try_as_i64().ok_or(InterpreterError::TypeMismatch {
-                    expected: "integer", got: "non-integer value", operation: "integer word store",
-                })?;
-                let (address, storage) = integer_cell(state, reference, width, Capabilities::WRITE)?;
-                // SAFETY: native stores touch exactly the requested bytes.
-                // An authorized VM slot owns its whole tagged Value even when
-                // the integer payload is narrowed to a byte or signed i32.
-                unsafe {
-                    match (storage, width) {
-                        (IntegerWordStorage::MachineWord, 1) => (address as *mut u8).write(integer as u8),
-                        (IntegerWordStorage::MachineWord, 4) => (address as *mut i32).write_unaligned(integer as i32),
-                        _ => {
-                            let bits = match width {
-                                1 => Value::from_i64(i64::from(integer as u8)).bits(),
-                                4 => Value::from_i64(i64::from(integer as i32)).bits(),
-                                _ => storage.encode_operand(operand, integer),
-                            };
-                            (address as *mut u64).write_unaligned(bits);
-                        }
-                    }
-                }
-                state.set_reg(dst, Value::from_i64(0));
-            }
+                Some(state.get_reg(value))
+            } else {
+                None
+            };
+            let result = raw_word_access(state, sub_op, reference, operand)?;
+            state.set_reg(dst, result);
             Ok(DispatchResult::Continue)
         }
 

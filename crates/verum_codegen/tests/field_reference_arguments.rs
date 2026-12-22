@@ -167,7 +167,6 @@ fn execute_with_runtime(
     runtime: &[&str],
 ) -> (i64, [i64; 5]) {
     use verum_llvm::targets::{InitializationConfig, Target};
-    use verum_llvm::OptimizationLevel;
     Target::initialize_native(&InitializationConfig::default()).expect("native target");
     let ast = Parser::new(source).parse_module().expect("parse");
     let mut vbc = VbcCodegen::new().compile_module(&ast).expect("VBC");
@@ -194,23 +193,24 @@ fn execute_with_runtime(
     );
     lower.lower_module(&vbc).expect("LLVM");
     // A reference load can call a runtime helper and use its globals.
-    // Keep the emitted module intact, including transitive helper dependencies.
+    // Use the complete lowering and retain every dependency of probe.
     let executable = lower.into_module();
     for name in runtime {
         executable.get_function(name).expect(name);
     }
     executable.verify().expect("valid source IR");
-    let engine = executable
-        .create_jit_execution_engine(OptimizationLevel::None)
-        .expect("JIT");
+    let word = context.i64_type();
+    let signature = word.fn_type(&[word.into(), context.bool_type().into()], false);
+    let engine = verum_codegen::llvm::jit::prepare(executable, &[("probe", signature)])
+        .expect("linked probe and runtime");
     let mut fields = [0_i64, 0, 0, first, second];
     // SAFETY: probe takes a native record handle and Bool, returning Int. The
     // storage includes the 24-byte object header and both 8-byte field slots.
     let result = unsafe {
         engine
-            .get_function::<unsafe extern "C" fn(*mut i64, u64) -> i64>("probe")
+            .get_function::<unsafe extern "C" fn(u64, bool) -> i64>("probe")
             .expect("probe")
-            .call(fields.as_mut_ptr(), choose as u64)
+            .call(fields.as_mut_ptr() as u64, choose)
     };
     (result, fields)
 }
@@ -437,7 +437,7 @@ fn attenuate_reference(dst: u16, src: u16) -> verum_vbc::Instruction {
 #[test]
 fn attenuation_keeps_the_field_place_through_aliases_and_clears_replaced_places() {
     use verum_codegen::llvm::{context::FunctionContext, instruction::lower_instruction};
-    use verum_llvm::{OptimizationLevel, targets::{InitializationConfig, Target}};
+    use verum_llvm::targets::{InitializationConfig, Target, TargetMachine};
     use verum_vbc::{Instruction, Reg, instruction::CbgrSubOpcode};
     Target::initialize_native(&InitializationConfig::default()).unwrap();
     // Keep the field reference, replace it with an ordinary reference, or
@@ -445,6 +445,7 @@ fn attenuation_keeps_the_field_place_through_aliases_and_clears_replaced_places(
     for overwrite in [None, Some(Reg(0)), Some(Reg(2))] {
         let context = Context::create();
         let module = context.create_module("attenuated_place");
+        module.set_triple(&TargetMachine::get_default_triple());
         let word = context.i64_type();
         let function = module.add_function("probe", word.fn_type(&[word.into(), word.into()], false), None);
         let mut ctx = FunctionContext::new(&context, &module, function, "probe");
@@ -484,7 +485,9 @@ fn attenuation_keeps_the_field_place_through_aliases_and_clears_replaced_places(
         };
         ctx.builder().build_return(Some(&result)).unwrap();
         module.verify().unwrap();
-        let engine = module.create_jit_execution_engine(OptimizationLevel::None).unwrap();
+        drop(ctx);
+        let signature = word.fn_type(&[word.into(); 2], false);
+        let engine = verum_codegen::llvm::jit::prepare(module, &[("probe", signature)]).unwrap();
         // SAFETY: the generated function has exactly this two-word input/result ABI.
         let probe = unsafe { engine.get_function::<unsafe extern "C" fn(u64, u64) -> u64>("probe") }.unwrap();
         let original = 73_i64;

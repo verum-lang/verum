@@ -9,7 +9,7 @@
 //!  * `new_vbc_jit` / `new_vbc_aot` — VBC JIT / AOT
 //!  constructors (CPU code path).
 //!  * `run_vbc_jit` — JIT-execute the VBC module via the
-//!  interpreter and return the i64 exit code.
+//!  native main wrapper and return its signed exit code.
 //!  * `run_vbc_aot` — AOT-compile the VBC module to a native
 //!  binary (sibling of `run_native_compilation` for the
 //!  explicit-tier path).
@@ -133,7 +133,7 @@ impl<'s> CompilationPipeline<'s> {
         );
 
         // Phase 8: Execute via JIT
-        let result = self.execute_llvm_jit(&llvm_module, &module)?;
+        let result = self.execute_llvm_jit(llvm_module)?;
 
         let elapsed = start.elapsed();
         info!(

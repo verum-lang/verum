@@ -1,7 +1,8 @@
 use libc::c_int;
+use verum_common::Text;
 use verum_llvm_sys::execution_engine::{
     LLVMAddGlobalMapping, LLVMAddModule, LLVMDisposeExecutionEngine, LLVMExecutionEngineRef,
-    LLVMFindFunction, LLVMFreeMachineCodeForFunction, LLVMGenericValueRef,
+    LLVMExecutionEngineGetErrMsg, LLVMFindFunction, LLVMFreeMachineCodeForFunction, LLVMGenericValueRef,
     LLVMGetExecutionEngineTargetData, LLVMGetFunctionAddress, LLVMLinkInInterpreter,
     LLVMLinkInMCJIT, LLVMRemoveModule, LLVMRunFunction, LLVMRunFunctionAsMain,
     LLVMRunStaticConstructors, LLVMRunStaticDestructors,
@@ -13,6 +14,7 @@ use crate::support::{LLVMString, to_c_str};
 use crate::targets::TargetData;
 use crate::values::{AnyValue, AsValueRef, FunctionValue, GenericValue};
 
+use std::cell::OnceCell;
 use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
@@ -25,7 +27,9 @@ static EE_INNER_PANIC: &str = "ExecutionEngineInner should exist until Drop";
 #[derive(Debug, PartialEq, Eq)]
 pub enum FunctionLookupError {
     JITNotEnabled,
-    FunctionNotFound, // 404!
+    FunctionNotFound,
+    /// LLVM may locate an entry before the containing image has linked.
+    MaterializationFailed(Text),
 }
 
 impl Error for FunctionLookupError {}
@@ -37,6 +41,7 @@ impl FunctionLookupError {
                 "ExecutionEngine does not have JIT functionality enabled"
             }
             FunctionLookupError::FunctionNotFound => "Function not found in ExecutionEngine",
+            FunctionLookupError::MaterializationFailed(message) => message.as_str(),
         }
     }
 }
@@ -99,6 +104,9 @@ pub struct ExecutionEngine<'ctx> {
     execution_engine: Option<ExecEngineInner<'ctx>>,
     target_data: Option<TargetData>,
     jit_mode: bool,
+    // LLVM clears its diagnostic when read. A failed image must never become
+    // callable through a second lookup, including on another engine handle.
+    materialization_error: Rc<OnceCell<Text>>,
 }
 
 impl<'ctx> ExecutionEngine<'ctx> {
@@ -112,6 +120,7 @@ impl<'ctx> ExecutionEngine<'ctx> {
             execution_engine: Some(ExecEngineInner(execution_engine, PhantomData)),
             target_data: Some(TargetData::new(target_data)),
             jit_mode,
+            materialization_error: Rc::new(OnceCell::new()),
         }
     }
 
@@ -350,9 +359,28 @@ impl<'ctx> ExecutionEngine<'ctx> {
     /// It is recommended to use `get_function` instead of this method when intending to call the function
     /// pointer so that you don't have to do error-prone transmutes yourself.
     pub fn get_function_address(&self, fn_name: &str) -> Result<usize, FunctionLookupError> {
+        if let Some(message) = self.materialization_error.get() {
+            return Err(FunctionLookupError::MaterializationFailed(message.clone()));
+        }
         let c_string = to_c_str(fn_name);
-        let address =
-            unsafe { LLVMGetFunctionAddress(self.execution_engine_inner(), c_string.as_ptr()) };
+        let engine = self.execution_engine_inner();
+        // SAFETY: self retains the engine. The symbol name and the out-pointer
+        // remain valid during both synchronous calls.
+        let address = unsafe { LLVMGetFunctionAddress(engine, c_string.as_ptr()) };
+        let mut error = std::ptr::null_mut();
+        // SAFETY: on error LLVM writes an owned, LLVMDisposeMessage-compatible
+        // diagnostic to the out-pointer and clears its internal error string.
+        if unsafe { LLVMExecutionEngineGetErrMsg(engine, &mut error) } != 0 {
+            let message = self.materialization_error.get_or_init(|| {
+                if error.is_null() {
+                    return "LLVM failed to finalize the JIT image".into();
+                }
+                // SAFETY: this takes ownership of the one live LLVM message.
+                let detail = unsafe { LLVMString::new(error) };
+                format!("LLVM failed to finalize the JIT image for {fn_name}: {}", detail.to_string_lossy()).into()
+            });
+            return Err(FunctionLookupError::MaterializationFailed(message.clone()));
+        }
 
         // REVIEW: Can also return 0 if no targets are initialized.
         // One option might be to set a (thread local?) global to true if any at all of the targets have been
@@ -484,7 +512,10 @@ impl Clone for ExecutionEngine<'_> {
     fn clone(&self) -> Self {
         let execution_engine_rc = self.execution_engine_rc().clone();
 
-        unsafe { ExecutionEngine::new(execution_engine_rc, self.jit_mode) }
+        // SAFETY: the reference-counted engine remains live in both handles.
+        let mut cloned = unsafe { ExecutionEngine::new(execution_engine_rc, self.jit_mode) };
+        cloned.materialization_error = self.materialization_error.clone();
+        cloned
     }
 }
 

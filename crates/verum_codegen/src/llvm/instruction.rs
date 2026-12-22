@@ -11914,6 +11914,8 @@ fn lower_call<'ctx>(
         }
     }
 
+    // Raw integer loads and stores are MemExtended operations. A direct
+    // Call with a similar name retains its selected declaration and body.
     // Intercept file I/O and args bridge functions.
     // These enable the bootstrap compiler (and user code) to read files
     // and access command-line arguments without depending on stdlib module bodies.
@@ -11986,13 +11988,6 @@ fn lower_call<'ctx>(
     || bare_name == "__llvm_memcpy"
     || bare_name == "__llvm_memset"
     || bare_name == "__llvm_memmove"
-    // Raw byte load/store
-    || bare_name == "__load_byte"
-    || bare_name == "__store_byte"
-    || bare_name == "__load_i64"
-    || bare_name == "__store_i64"
-    || bare_name == "__load_i32"
-    || bare_name == "__store_i32"
     || bare_name == "__file_open_raw"
     || bare_name == "__file_close_raw"
     || bare_name == "__file_read_raw"
@@ -12722,89 +12717,6 @@ fn lower_call<'ctx>(
                     .build_memmove(dst_ptr, 1, src_ptr, 1, n_val)
                     .or_llvm_err()?;
                 ctx.set_register(dst.0, ctx.get_register(args.start.0)?);
-                return Ok(());
-            }
-
-            // ============================================================
-            // Raw byte/word load/store (zero libc pointer ops)
-            // ============================================================
-            "__load_byte" => {
-                let addr = as_ptr(ctx, ctx.get_register(args.start.0)?, "lb_addr")?;
-                let i8_type = ctx.types().i8_type();
-                let val = ctx
-                    .builder()
-                    .build_load(i8_type, addr, "byte_val")
-                    .or_llvm_err()?;
-                let ext = ctx
-                    .builder()
-                    .build_int_z_extend(val.into_int_value(), i64_type, "byte_ext")
-                    .or_llvm_err()?;
-                ctx.set_register(dst.0, ext.into());
-                return Ok(());
-            }
-
-            "__store_byte" => {
-                let addr = as_ptr(ctx, ctx.get_register(args.start.0)?, "sb_addr")?;
-                let val = as_i64(ctx, ctx.get_register(args.start.0 + 1)?, "sb_val")?;
-                let i8_type = ctx.types().i8_type();
-                let trunc = ctx
-                    .builder()
-                    .build_int_truncate(val, i8_type, "sb_byte")
-                    .or_llvm_err()?;
-                ctx.builder()
-                    .build_store(addr, trunc)
-                    .or_llvm_err()?;
-                ctx.set_register(dst.0, i64_type.const_int(0, false).into());
-                return Ok(());
-            }
-
-            "__load_i64" => {
-                let addr = as_ptr(ctx, ctx.get_register(args.start.0)?, "li64_addr")?;
-                let val = ctx
-                    .builder()
-                    .build_load(i64_type, addr, "i64_val")
-                    .or_llvm_err()?;
-                ctx.set_register(dst.0, val);
-                return Ok(());
-            }
-
-            "__store_i64" => {
-                let addr = as_ptr(ctx, ctx.get_register(args.start.0)?, "si64_addr")?;
-                let val = as_i64(ctx, ctx.get_register(args.start.0 + 1)?, "si64_val")?;
-                ctx.builder()
-                    .build_store(addr, val)
-                    .or_llvm_err()?;
-                ctx.set_register(dst.0, i64_type.const_int(0, false).into());
-                return Ok(());
-            }
-
-            "__load_i32" => {
-                let addr = as_ptr(ctx, ctx.get_register(args.start.0)?, "li32_addr")?;
-                let i32_type = ctx.types().i32_type();
-                let val = ctx
-                    .builder()
-                    .build_load(i32_type, addr, "i32_val")
-                    .or_llvm_err()?;
-                let ext = ctx
-                    .builder()
-                    .build_int_z_extend(val.into_int_value(), i64_type, "i32_ext")
-                    .or_llvm_err()?;
-                ctx.set_register(dst.0, ext.into());
-                return Ok(());
-            }
-
-            "__store_i32" => {
-                let addr = as_ptr(ctx, ctx.get_register(args.start.0)?, "si32_addr")?;
-                let val = as_i64(ctx, ctx.get_register(args.start.0 + 1)?, "si32_val")?;
-                let i32_type = ctx.types().i32_type();
-                let trunc = ctx
-                    .builder()
-                    .build_int_truncate(val, i32_type, "si32_trunc")
-                    .or_llvm_err()?;
-                ctx.builder()
-                    .build_store(addr, trunc)
-                    .or_llvm_err()?;
-                ctx.set_register(dst.0, i64_type.const_int(0, false).into());
                 return Ok(());
             }
 

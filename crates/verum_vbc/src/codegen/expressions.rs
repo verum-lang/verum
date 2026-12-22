@@ -43665,28 +43665,27 @@ impl VbcCodegen {
                     operands,
                 });
             }
-            // Raw byte/word leaves + time keys — one generic FfiExtended
-            // emission (dst + args) with the sub-op picked per id.  These
-            // exist on BOTH tiers by construction: interpreter handlers in
-            // handlers/ffi_extended.rs, AOT arms in verum_codegen
-            // lower_ffi_extended.
             InlineSequenceId::RawLoadU8
             | InlineSequenceId::RawStoreU8
             | InlineSequenceId::RawLoadI32
             | InlineSequenceId::RawStoreI32
             | InlineSequenceId::RawLoadI64
-            | InlineSequenceId::RawStoreI64
-            | InlineSequenceId::SleepNanosStatus
+            | InlineSequenceId::RawStoreI64 => {
+                let operation = crate::intrinsics::expand::raw_word_instruction(seq_id, dest, args)
+                    .ok_or_else(|| CodegenError::unsupported_expr("invalid raw integer access operands"))?;
+                self.ctx.emit(operation);
+            }
+            InlineSequenceId::SleepNanosStatus
             | InlineSequenceId::SleepNanosSeq
             | InlineSequenceId::SleepMillisSeq
             | InlineSequenceId::RealtimeNanosSeq => {
-                let time_sub: Option<u8> = match seq_id {
+                let sub_op = match seq_id {
                     InlineSequenceId::SleepNanosSeq | InlineSequenceId::SleepNanosStatus => {
-                        Some(crate::instruction::TimeSubOpcode::SleepNanos as u8)
+                        crate::instruction::TimeSubOpcode::SleepNanos as u8
                     }
-                    InlineSequenceId::SleepMillisSeq => Some(0x06), // TimeSubOpcode::SleepMillis
-                    InlineSequenceId::RealtimeNanosSeq => Some(0x01), // TimeSubOpcode::RealtimeNanos
-                    _ => None,
+                    InlineSequenceId::SleepMillisSeq => 0x06, // TimeSubOpcode::SleepMillis
+                    InlineSequenceId::RealtimeNanosSeq => 0x01, // TimeSubOpcode::RealtimeNanos
+                    _ => return Err(CodegenError::internal("unexpected time operation")),
                 };
                 let mut operands = Vec::<u8>::new();
                 // The sleep handlers take ONLY the duration operand — no
@@ -43704,33 +43703,20 @@ impl VbcCodegen {
                 for &arg in args.iter() {
                     Self::write_reg(&mut operands, arg.0);
                 }
-                if let Some(sub_op) = time_sub {
-                    let status = matches!(seq_id, InlineSequenceId::SleepNanosStatus);
-                    if status
-                        && (args.len() != 1
-                            || declared_return.is_some_and(|ty| {
-                                *ty != crate::types::TypeRef::Concrete(crate::types::TypeId::INT)
-                            }))
-                    {
-                        return Err(CodegenError::unsupported_expr(
-                            "time_sleep_nanos expects one duration and an Int result",
-                        ));
-                    }
-                    self.ctx.emit(Instruction::TimeExtended { sub_op, operands });
-                    if status {
-                        self.ctx.emit(Instruction::LoadI { dst: dest, value: 0 });
-                    }
-                } else {
-                    use crate::instruction::MemSubOpcode as M;
-                    let sub_op: u8 = match seq_id {
-                        InlineSequenceId::RawLoadU8 => M::RawLoadU8 as u8,
-                        InlineSequenceId::RawStoreU8 => M::RawStoreU8 as u8,
-                        InlineSequenceId::RawLoadI32 => M::RawLoadI32 as u8,
-                        InlineSequenceId::RawStoreI32 => M::RawStoreI32 as u8,
-                        InlineSequenceId::RawLoadI64 => M::RawLoadI64 as u8,
-                        _ => M::RawStoreI64 as u8,
-                    };
-                    self.ctx.emit(Instruction::MemExtended { sub_op, operands });
+                let status = matches!(seq_id, InlineSequenceId::SleepNanosStatus);
+                if status
+                    && (args.len() != 1
+                        || declared_return.is_some_and(|ty| {
+                            *ty != crate::types::TypeRef::Concrete(crate::types::TypeId::INT)
+                        }))
+                {
+                    return Err(CodegenError::unsupported_expr(
+                        "time_sleep_nanos expects one duration and an Int result",
+                    ));
+                }
+                self.ctx.emit(Instruction::TimeExtended { sub_op, operands });
+                if status {
+                    self.ctx.emit(Instruction::LoadI { dst: dest, value: 0 });
                 }
             }
 

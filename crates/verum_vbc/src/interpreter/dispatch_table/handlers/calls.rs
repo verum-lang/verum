@@ -1507,6 +1507,14 @@ fn try_dispatch_intrinsic_function(
                     pc: state.pc() as usize, message: message.into_string(),
                 });
             }
+            if let crate::intrinsics::registry::CodegenStrategy::InlineSequence(sequence) = intrinsic.strategy
+                && let Some(operation) = sequence.raw_word_opcode()
+            {
+                let address = state.registers.get(caller_base, args_start);
+                let operand = (arg_count == 2).then(|| state.registers.get(caller_base, Reg(args_start.0 + 1)));
+                return super::mem_extended::raw_word_access(state, operation.to_byte(), address, operand)
+                    .map(Some);
+            }
             if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
                 crate::intrinsics::registry::InlineSequenceId::CharGeneralCategory))
             {
@@ -3247,73 +3255,6 @@ fn try_dispatch_intrinsic_named(
                 .map(|d| d.as_nanos() as i64)
                 .unwrap_or(0);
             Ok(Some(Value::from_i64(ns)))
-        }
-
-        // --- Raw byte/word load/store ---
-        // Both spellings dispatch here: the canonical intrinsic keys from
-        // `core/intrinsics/runtime/mem_raw.vr` (`load_byte`, `store_byte`,
-        // …) AND the legacy underscore-prefixed aliases.  The #64 Phase 1.4
-        // migration renamed the .vr keys but left this table matching only
-        // the `__`-names — so every canonical call fell through to the .vr
-        // stub bodies (`{ 0 }`) and the whole raw byte/word surface was
-        // silently inert under the interpreter (loads returned 0, stores
-        // did nothing) while AOT lowered to real machine ops.
-        "__load_byte" | "load_byte" => {
-            let addr = get_i64_arg(state, 0);
-            if addr != 0 {
-                let val = unsafe { *(addr as *const u8) };
-                Ok(Some(Value::from_i64(val as i64)))
-            } else {
-                Ok(Some(Value::from_i64(0)))
-            }
-        }
-        "__store_byte" | "store_byte" => {
-            let addr = get_i64_arg(state, 0);
-            let val = get_i64_arg(state, 1) as u8;
-            if addr != 0 {
-                unsafe {
-                    *(addr as *mut u8) = val;
-                }
-            }
-            Ok(Some(Value::from_i64(0)))
-        }
-        "__load_i64" | "load_i64" => {
-            let addr = get_i64_arg(state, 0);
-            if addr != 0 {
-                let val = unsafe { *(addr as *const i64) };
-                Ok(Some(Value::from_i64(val)))
-            } else {
-                Ok(Some(Value::from_i64(0)))
-            }
-        }
-        "__store_i64" | "store_i64" => {
-            let addr = get_i64_arg(state, 0);
-            let val = get_i64_arg(state, 1);
-            if addr != 0 {
-                unsafe {
-                    *(addr as *mut i64) = val;
-                }
-            }
-            Ok(Some(Value::from_i64(0)))
-        }
-        "__load_i32" | "load_i32" => {
-            let addr = get_i64_arg(state, 0);
-            if addr != 0 {
-                let val = unsafe { *(addr as *const i32) };
-                Ok(Some(Value::from_i64(val as i64)))
-            } else {
-                Ok(Some(Value::from_i64(0)))
-            }
-        }
-        "__store_i32" | "store_i32" => {
-            let addr = get_i64_arg(state, 0);
-            let val = get_i64_arg(state, 1) as i32;
-            if addr != 0 {
-                unsafe {
-                    *(addr as *mut i32) = val;
-                }
-            }
-            Ok(Some(Value::from_i64(0)))
         }
 
         // ================================================================

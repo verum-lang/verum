@@ -1477,7 +1477,7 @@ pub enum InlineSequenceId {
     /// ptr_sub: subtract unsigned element count from a pointer
     PtrSubSeq,
     /// load_byte / store_byte / load_i32 / store_i32 / load_i64 / store_i64
-    /// — raw Int-address leaves (FfiExtended 0x53-0x58, both tiers)
+    /// — raw Int-address leaves (MemExtended 0x20-0x25, both tiers)
     RawLoadU8,
     /// `store_byte` — store one byte at a raw Int address.
     RawStoreU8,
@@ -1539,6 +1539,23 @@ pub enum InlineSequenceId {
     FutexWakeOneSeq,
     /// `futex_wake_all` — wake every waiter (injects count = i32::MAX).
     FutexWakeAllSeq,
+}
+
+impl InlineSequenceId {
+    /// The declared intrinsic selects the VBC operation. No function name
+    /// or suffix is a witness for a raw memory access.
+    pub(crate) fn raw_word_opcode(self) -> Option<crate::instruction::MemSubOpcode> {
+        use crate::instruction::MemSubOpcode as Op;
+        Some(match self {
+            Self::RawLoadU8 => Op::RawLoadU8,
+            Self::RawStoreU8 => Op::RawStoreU8,
+            Self::RawLoadI32 => Op::RawLoadI32,
+            Self::RawStoreI32 => Op::RawStoreI32,
+            Self::RawLoadI64 => Op::RawLoadI64,
+            Self::RawStoreI64 => Op::RawStoreI64,
+            _ => return None,
+        })
+    }
 }
 
 /// Complete intrinsic definition.
@@ -1714,6 +1731,12 @@ impl Intrinsic {
         match self.strategy {
             CodegenStrategy::DirectOpcode(Opcode::Nop) if matches!(self.category, IntrinsicCategory::Control) =>
                 Some((&[], UNIT)),
+            CodegenStrategy::InlineSequence(
+                InlineSequenceId::RawLoadU8 | InlineSequenceId::RawLoadI32 | InlineSequenceId::RawLoadI64,
+            ) => Some((&[INT], INT)),
+            CodegenStrategy::InlineSequence(
+                InlineSequenceId::RawStoreU8 | InlineSequenceId::RawStoreI32 | InlineSequenceId::RawStoreI64,
+            ) => Some((&[INT, INT], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::F32ToBits) =>
                 Some((&[Scalar(TypeId::F32)], Scalar(TypeId::U32))),
             CodegenStrategy::InlineSequence(InlineSequenceId::F32FromBits) =>

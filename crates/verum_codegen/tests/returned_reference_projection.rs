@@ -188,7 +188,7 @@ fn source_projection_preserves_the_original_record_cell() {
         ("original_write", "projection_original_write"),
         ("held_read", "projection_held_read"),
     ];
-    native_library::with_lowered_library(&context, &module, &exports, |library| {
+    let check_projection = |library: Projection<'_, '_>| {
         let mut cell = [0_u64, 0, 0, 11, 73];
         let mut parcel = [0_u64; 8];
         parcel[3] = 1; // tag=Present, payload follows the variant data header.
@@ -293,7 +293,49 @@ fn source_projection_preserves_the_original_record_cell() {
                 .unwrap();
             assert_eq!(held(holder.as_mut_ptr() as u64), 37);
         }
+    };
+    // Both engines execute the same generated wrappers, concrete source
+    // bodies, allocator and typed deallocation. The linked check runs first.
+    native_library::with_lowered_library(&context, &module, &exports, |linked| {
+        let word = context.i64_type();
+        let unit = context.void_type();
+        let entries = exports.map(|(name, exported)| {
+            let signature = match name {
+                "original_record_write" | "original_write" => unit.fn_type(&[word.into(); 2], false),
+                "retire_packet" => unit.fn_type(&[word.into()], false),
+                "static_read" | "read_before_write" | "read_after_write" | "before_mutation_read"
+                | "after_mutation_read" => word.fn_type(&[word.into(); 2], false),
+                _ => word.fn_type(&[word.into()], false),
+            };
+            (exported, signature)
+        });
+        check_projection(Projection::Linked(linked));
+        let jit = verum_codegen::llvm::jit::prepare(module.clone(), &entries).expect("linked JIT image");
+        check_projection(Projection::Jit(&jit));
     });
+}
+
+enum Projection<'a, 'ctx> {
+    Linked(&'a libloading::Library),
+    Jit(&'a verum_llvm::execution_engine::ExecutionEngine<'ctx>),
+}
+
+impl Projection<'_, '_> {
+    /// The caller must use the checked entry signature and keep the image
+    /// alive until all calls have returned.
+    unsafe fn get<F: Copy + verum_llvm::execution_engine::UnsafeFunctionPointer>(
+        &self, name: &[u8],
+    ) -> Result<F, Text> {
+        // SAFETY: check_projection uses only the generated exports above.
+        unsafe {
+            match self {
+                Self::Linked(image) => image.get::<F>(name).map(|entry| *entry)
+                    .map_err(|error| error.to_string().into()),
+                Self::Jit(engine) => engine.get_function::<F>(std::str::from_utf8(name).unwrap())
+                    .map(|entry| entry.as_raw()).map_err(|error| error.to_string().into()),
+            }
+        }
+    }
 }
 
 #[test]
@@ -392,6 +434,22 @@ fn actual_native_replacement_is_opaque_even_with_a_readable_reference_body() {
             !caller.contains("reference_value_load"),
             "runtime replacement cannot inherit the source reference summary: {caller}"
         );
+    });
+}
+
+#[test]
+fn a_source_word_name_preserves_the_selected_reference_producer() {
+    let mut source = Text::from(SOURCE);
+    source.push_str(
+        r#"
+    fn __load_i64(p: &Parcel<Cell>) -> &Cell { forward(p) }
+    fn source_word_read(p: &Parcel<Cell>) -> Int { __load_i64(p).value }
+"#,
+    );
+    with_source_ir(&source, |_, ir| {
+        let caller = ir.split_once("@source_word_read(").unwrap().1.split_once("\n}").unwrap().0;
+        assert!(caller.contains("@__load_i64("), "{caller}");
+        assert!(caller.contains("reference_value_load"), "{caller}");
     });
 }
 

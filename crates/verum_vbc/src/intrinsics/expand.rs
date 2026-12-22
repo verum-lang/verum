@@ -76,6 +76,18 @@ fn extended_operands(dest: Reg, args: &[Reg]) -> Vec<u8> {
     operands
 }
 
+/// Share the destination-first encoding between direct and first-class calls.
+pub(crate) fn raw_word_instruction(
+    seq: InlineSequenceId, dest: Reg, args: &[Reg],
+) -> Option<Instruction> {
+    let sub_op = seq.raw_word_opcode()?.to_byte();
+    // Fixed-width access opcodes pair a load with its following store.
+    let arity = 1 + usize::from(sub_op & 1);
+    (args.len() == arity).then(|| Instruction::MemExtended {
+        sub_op, operands: extended_operands(dest, args),
+    })
+}
+
 /// Nullity observes the address. General value equality distinguishes
 /// a null pointer from the integer zero and can follow a reference.
 pub(crate) fn pointer_is_null(dest: Reg, pointer: Reg) -> Instruction {
@@ -494,6 +506,10 @@ fn expand_sequence(
     dest: Reg,
     byte_width: u8,
 ) -> bool {
+    if let Some(operation) = raw_word_instruction(seq, dest, args) {
+        e.emit(operation);
+        return true;
+    }
     match seq {
         InlineSequenceId::FenceSeq | InlineSequenceId::CompilerFenceSeq => {
             let [order] = args else { return false };
