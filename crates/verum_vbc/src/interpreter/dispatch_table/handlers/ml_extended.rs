@@ -1405,89 +1405,9 @@ fn ml_extended_body(
         // ====================================================================
         // RDMA Operations (0x80-0x83)
         // ====================================================================
-        Some(MlSubOpcode::RdmaCreateRef) => {
-            let dst = read_reg(state)?;
-            let tensor_reg = read_reg(state)?;
-
-            let tensor_val = state.get_reg(tensor_reg);
-            let tensor_ptr = tensor_handle_ptr(tensor_val);
-
-            if !tensor_ptr.is_null() {
-                let tensor = unsafe { &*tensor_ptr };
-                let rdma_ref = super::super::super::kernel::dispatch_rdma_create_ref(tensor);
-                let ptr = Box::into_raw(Box::new(rdma_ref));
-                state.set_reg(dst, Value::from_ptr(ptr));
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(MlSubOpcode::RdmaFetch) => {
-            let dst = read_reg(state)?;
-            let rdma_ref_reg = read_reg(state)?;
-
-            let ref_val = state.get_reg(rdma_ref_reg);
-            let ref_ptr = checked_ml_handle_ptr::<super::super::super::kernel::RdmaRefHandle>(
-                ref_val,
-                "RdmaRefHandle pointer",
-                "MlExtended::RdmaRef",
-            )?;
-
-            if !ref_ptr.is_null() {
-                let rdma_ref = unsafe { &*ref_ptr };
-                if let Some(tensor) = super::super::super::kernel::dispatch_rdma_fetch(rdma_ref) {
-                    let carrier = alloc_tensor_value(state, tensor)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(MlSubOpcode::RdmaWrite) => {
-            let rdma_ref_reg = read_reg(state)?;
-            let tensor_reg = read_reg(state)?;
-
-            let ref_val = state.get_reg(rdma_ref_reg);
-            let ref_ptr = checked_ml_handle_ptr::<super::super::super::kernel::RdmaRefHandle>(
-                ref_val,
-                "RdmaRefHandle pointer",
-                "MlExtended::RdmaRef",
-            )?;
-            let tensor_val = state.get_reg(tensor_reg);
-            let tensor_ptr = tensor_handle_ptr(tensor_val);
-
-            if !ref_ptr.is_null() && !tensor_ptr.is_null() {
-                let rdma_ref = unsafe { &mut *ref_ptr };
-                let tensor = unsafe { &*tensor_ptr };
-                super::super::super::kernel::dispatch_rdma_write(rdma_ref, tensor);
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(MlSubOpcode::RdmaCheckValid) => {
-            let dst = read_reg(state)?;
-            let rdma_ref_reg = read_reg(state)?;
-
-            let ref_val = state.get_reg(rdma_ref_reg);
-            let ref_ptr = checked_ml_handle_ptr::<super::super::super::kernel::RdmaRefHandle>(
-                ref_val,
-                "RdmaRefHandle pointer",
-                "MlExtended::RdmaRef",
-            )?;
-
-            if !ref_ptr.is_null() {
-                let rdma_ref = unsafe { &*ref_ptr };
-                let valid = super::super::super::kernel::dispatch_rdma_check_valid(rdma_ref);
-                state.set_reg(dst, Value::from_bool(valid));
-            } else {
-                state.set_reg(dst, Value::from_bool(false));
-            }
-            Ok(DispatchResult::Continue)
+        Some(op @ (MlSubOpcode::RdmaCreateRef | MlSubOpcode::RdmaFetch
+            | MlSubOpcode::RdmaWrite | MlSubOpcode::RdmaCheckValid)) => {
+            super::envelope::refuse_rdma(state, crate::encoding::RdmaLayout::ml(op))
         }
 
         // Fallback for unknown sub-opcode bytes (from_byte returned None)

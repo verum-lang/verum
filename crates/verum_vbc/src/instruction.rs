@@ -2905,7 +2905,7 @@ pub enum TensorSubOpcode {
     // ========================================================================
     /// Create an RDMA reference to a tensor.
     ///
-    /// Format: `dst:reg, tensor:reg`
+    /// Format: `dst:reg, tensor:reg, actor_id:reg`
     /// Returns a remote-accessible reference.
     RdmaCreateRef = 0xD8,
 
@@ -2917,7 +2917,7 @@ pub enum TensorSubOpcode {
 
     /// Write tensor data via RDMA.
     ///
-    /// Format: `rdma_ref:reg, tensor:reg`
+    /// Format: `dst:reg, rdma_ref:reg, tensor:reg` (unit result)
     /// Zero-copy write to remote memory.
     RdmaWrite = 0xDA,
 

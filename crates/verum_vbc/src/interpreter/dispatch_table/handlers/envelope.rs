@@ -64,3 +64,30 @@ pub(in super::super) fn dispatch_enveloped(
     frame.pc = range.end as u32;
     result
 }
+
+/// Both carriers describe remote operations. There is no transport in
+/// this VM, so reject after wire validation and before touching any handle.
+pub(super) fn refuse_rdma(
+    state: &mut InterpreterState,
+    layout: crate::encoding::RdmaLayout,
+) -> InterpreterResult<DispatchResult> {
+    let pc = state.pc() as usize;
+    let highest = read_operand(state, |bytes, cursor| layout.decode(bytes, cursor))?;
+    let function = state
+        .call_stack
+        .current()
+        .and_then(|frame| state.module.get_function(frame.function));
+    if !function.is_some_and(|function| highest < function.register_count) {
+        return Err(InterpreterError::InvalidBytecode {
+            pc,
+            message: format!(
+                "{} register r{highest} is outside the current frame",
+                layout.operation
+            ),
+        });
+    }
+    Err(InterpreterError::UnsupportedRuntimeOperation {
+        operation: layout.operation.into(),
+        reason: "RDMA requires a remote tensor transport provider".into(),
+    })
+}

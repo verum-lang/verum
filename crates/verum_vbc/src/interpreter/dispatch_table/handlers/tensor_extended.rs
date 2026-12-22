@@ -128,7 +128,7 @@ fn tensor_extended_body(
         dispatch_tokenizer_load_spm, dispatch_tokenizer_spm_decode, dispatch_tokenizer_spm_encode,
     };
     use super::super::super::kernel::{
-        ActorMeshHandle, ParameterHandle, ProcessGroupHandle, RdmaRefHandle, ReduceOp,
+        ActorMeshHandle, ParameterHandle, ProcessGroupHandle, ReduceOp,
         dispatch_actor_new_id, dispatch_all_gather, dispatch_all_reduce, dispatch_arange_usize,
         dispatch_barrier, dispatch_bincount, dispatch_broadcast, dispatch_bucket_gradients,
         dispatch_cholesky, dispatch_collective_gather, dispatch_collective_scatter,
@@ -144,8 +144,7 @@ fn tensor_extended_body(
         dispatch_paged_attention, dispatch_parse_function_calls, dispatch_parse_tool_call,
         dispatch_pmap_all_gather, dispatch_pmap_pmax, dispatch_pmap_pmean, dispatch_pmap_psum,
         dispatch_pmap_transform, dispatch_qr, dispatch_random_float_01,
-        dispatch_rank, dispatch_rdma_check_valid, dispatch_rdma_create_ref, dispatch_rdma_fetch,
-        dispatch_rdma_write, dispatch_reduce_scatter, dispatch_regex_captures, dispatch_regex_find,
+        dispatch_rank, dispatch_reduce_scatter, dispatch_regex_captures, dispatch_regex_find,
         dispatch_regex_find_all, dispatch_regex_is_match, dispatch_regex_replace,
         dispatch_regex_replace_all, dispatch_regex_split, dispatch_repeat, dispatch_rfft,
         dispatch_roll, dispatch_sample_temperature, dispatch_sample_top_p, dispatch_schur,
@@ -2958,90 +2957,8 @@ fn tensor_extended_body(
         // ====================================================================
         // RDMA Operations (0xD8-0xDB)
         // ====================================================================
-        Some(TensorSubOpcode::RdmaCreateRef) => {
-            let dst = read_reg(state)?;
-            let tensor_reg = read_reg(state)?;
-
-            let tensor_val = state.get_reg(tensor_reg);
-            let tensor_ptr = tensor_handle_ptr(tensor_val);
-
-            if !tensor_ptr.is_null() {
-                let tensor_handle = unsafe { &*tensor_ptr };
-                let rdma_ref = dispatch_rdma_create_ref(tensor_handle);
-                // T0202: rdma-ref handles are NOT tensors — raw box (consumer-matched).
-                let ptr = Box::into_raw(Box::new(rdma_ref));
-                state.set_reg(dst, Value::from_ptr(ptr));
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(TensorSubOpcode::RdmaFetch) => {
-            let dst = read_reg(state)?;
-            let rdma_ref_reg = read_reg(state)?;
-
-            let rdma_ref_val = state.get_reg(rdma_ref_reg);
-            let rdma_ref_ptr = checked_kernel_handle_ptr::<RdmaRefHandle>(
-                rdma_ref_val,
-                "RdmaRefHandle pointer",
-                "TensorExtended::RdmaRef",
-            )?;
-
-            if !rdma_ref_ptr.is_null() {
-                let rdma_ref_handle = unsafe { &*rdma_ref_ptr };
-                if let Some(result) = dispatch_rdma_fetch(rdma_ref_handle) {
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(TensorSubOpcode::RdmaWrite) => {
-            let rdma_ref_reg = read_reg(state)?;
-            let tensor_reg = read_reg(state)?;
-
-            let rdma_ref_val = state.get_reg(rdma_ref_reg);
-            let tensor_val = state.get_reg(tensor_reg);
-            let rdma_ref_ptr = checked_kernel_handle_ptr::<RdmaRefHandle>(
-                rdma_ref_val,
-                "RdmaRefHandle pointer",
-                "TensorExtended::RdmaRef",
-            )?;
-            let tensor_ptr = tensor_handle_ptr(tensor_val);
-
-            if !rdma_ref_ptr.is_null() && !tensor_ptr.is_null() {
-                let rdma_ref_handle = unsafe { &mut *rdma_ref_ptr };
-                let tensor_handle = unsafe { &*tensor_ptr };
-                dispatch_rdma_write(rdma_ref_handle, tensor_handle);
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(TensorSubOpcode::RdmaCheckValid) => {
-            let dst = read_reg(state)?;
-            let rdma_ref_reg = read_reg(state)?;
-
-            let rdma_ref_val = state.get_reg(rdma_ref_reg);
-            let rdma_ref_ptr = checked_kernel_handle_ptr::<RdmaRefHandle>(
-                rdma_ref_val,
-                "RdmaRefHandle pointer",
-                "TensorExtended::RdmaRef",
-            )?;
-
-            if !rdma_ref_ptr.is_null() {
-                let rdma_ref_handle = unsafe { &*rdma_ref_ptr };
-                let valid = dispatch_rdma_check_valid(rdma_ref_handle);
-                state.set_reg(dst, Value::from_bool(valid));
-            } else {
-                state.set_reg(dst, Value::from_bool(false));
-            }
-            Ok(DispatchResult::Continue)
+        Some(op) if let Some(layout) = crate::encoding::RdmaLayout::tensor(op) => {
+            super::envelope::refuse_rdma(state, layout)
         }
 
         // ====================================================================

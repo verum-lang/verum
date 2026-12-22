@@ -2757,50 +2757,6 @@ pub fn dispatch_actor_new_id() -> ActorIdHandle {
 }
 
 // ============================================================================
-// RDMA Operations (Single-Process Stubs)
-// ============================================================================
-
-/// RDMA reference handle.
-#[derive(Debug, Clone)]
-pub struct RdmaRefHandle {
-    /// Local copy of the tensor data.
-    pub tensor: TensorHandle,
-    /// Whether the reference is still valid.
-    pub valid: bool,
-}
-
-/// Create an RDMA reference to a tensor.
-/// Stub: Returns a local reference wrapper.
-pub fn dispatch_rdma_create_ref(tensor: &TensorHandle) -> RdmaRefHandle {
-    RdmaRefHandle {
-        tensor: tensor.clone(),
-        valid: true,
-    }
-}
-
-/// Fetch tensor data via RDMA.
-/// Stub: Returns the local tensor copy.
-pub fn dispatch_rdma_fetch(rdma_ref: &RdmaRefHandle) -> Option<TensorHandle> {
-    if rdma_ref.valid {
-        Some(rdma_ref.tensor.clone())
-    } else {
-        None
-    }
-}
-
-/// Write tensor data via RDMA.
-/// Stub: Updates the local reference.
-pub fn dispatch_rdma_write(rdma_ref: &mut RdmaRefHandle, tensor: &TensorHandle) {
-    rdma_ref.tensor = tensor.clone();
-}
-
-/// Check if RDMA reference is still valid.
-/// Stub: Returns the valid flag.
-pub fn dispatch_rdma_check_valid(rdma_ref: &RdmaRefHandle) -> bool {
-    rdma_ref.valid
-}
-
-// ============================================================================
 // Additional Sampling Operations (CPU Stubs)
 // ============================================================================
 

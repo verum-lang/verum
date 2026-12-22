@@ -3695,11 +3695,7 @@ fn registry_driven_tensor_arity(sub_op: u8) -> Option<usize> {
         T::TokenizerLoadSpm => 2,
         T::TokenizerSpmEncode => 3,
         T::TokenizerSpmDecode => 3,
-        // RDMA / networking.
-        T::RdmaCreateRef => 3,
-        T::RdmaCheckValid => 2,
-        T::RdmaFetch => 2,
-        T::RdmaWrite => 3,
+        op if let Some(layout) = crate::encoding::RdmaLayout::tensor(op) => layout.registers,
         // Autodiff / actor.
         T::GetGrad => 2,
         T::SetGrad => 3,
@@ -4666,6 +4662,9 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     Some(TensorSubOpcode::GetElementFromArgs) => {
                         crate::encoding::decode_tensor_scalar_operands(&operands, &mut 0)?;
                     }
+                    Some(op) if let Some(layout) = crate::encoding::RdmaLayout::tensor(op) => {
+                        layout.decode(&operands, &mut 0)?;
+                    }
                     _ => {}
                 }
                 if sub_opcode_byte == crate::instruction::TENSOR_EXT_ESCAPE_SUB_OP
@@ -5558,6 +5557,11 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         Opcode::MlExtended => {
             let sub_op = decode_u8(data, offset)?;
             let operands = decode_bytes(data, offset)?;
+            if let Some(op) = crate::instruction::MlSubOpcode::from_byte(sub_op)
+                && op.meta().category == crate::instruction::MlCategory::Rdma
+            {
+                crate::encoding::RdmaLayout::ml(op).decode(&operands, &mut 0)?;
+            }
             let mut raw = vec![sub_op];
             crate::encoding::encode_varint(operands.len() as u64, &mut raw);
             raw.extend_from_slice(&operands);

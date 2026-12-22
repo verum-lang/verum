@@ -304,6 +304,56 @@ fn decode_tensor_register(bytes: &[u8], cursor: &mut usize, operation: &str) -> 
     Ok(reg)
 }
 
+/// Register layout of the two existing RDMA carriers. TensorExtended
+/// always prefixes the destination slot, even for a unit result. The
+/// older ML envelope does not carry an actor or a write destination.
+#[derive(Clone, Copy)]
+pub(crate) struct RdmaLayout {
+    pub operation: &'static str,
+    pub registers: usize,
+}
+impl RdmaLayout {
+    pub fn tensor(op: crate::instruction::TensorSubOpcode) -> Option<Self> {
+        use crate::instruction::TensorSubOpcode as T;
+        let registers = match op {
+            T::RdmaCreateRef | T::RdmaWrite => 3,
+            T::RdmaFetch | T::RdmaCheckValid => 2,
+            _ => return None,
+        };
+        Some(Self {
+            operation: op.mnemonic(),
+            registers,
+        })
+    }
+
+    pub fn ml(op: crate::instruction::MlSubOpcode) -> Self {
+        Self {
+            operation: op.mnemonic(),
+            registers: 2,
+        }
+    }
+
+    /// Return the highest register so the VM can check the current frame
+    /// without reading a value or interpreting a reference as a handle.
+    pub fn decode(self, bytes: &[u8], cursor: &mut usize) -> VbcResult<u16> {
+        let mut highest = 0;
+        for _ in 0..self.registers {
+            let reg = decode_tensor_register(bytes, cursor, self.operation)?;
+            highest = highest.max(reg.0);
+        }
+        if *cursor != bytes.len() {
+            return Err(VbcError::InvalidInstructionEncoding {
+                offset: *cursor,
+                reason: format!(
+                    "{} expects {} register operands",
+                    self.operation, self.registers
+                ),
+            });
+        }
+        Ok(highest)
+    }
+}
+
 /// Read exactly the destination, tensor storage and flat index of TENSOR_GET_SCALAR.
 pub fn decode_tensor_scalar_operands(bytes: &[u8], cursor: &mut usize) -> VbcResult<[Reg; 3]> {
     let mut registers = [Reg(0); 3];

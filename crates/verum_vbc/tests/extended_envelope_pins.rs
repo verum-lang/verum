@@ -380,3 +380,113 @@ fn volatile_transfer_encoding_checks_version_width_registers_and_exact_arity() {
         }
     }
 }
+
+fn expect_rdma_unavailable(error: InterpreterError, mnemonic: &str) {
+    assert!(
+        matches!(&error, InterpreterError::UnsupportedRuntimeOperation{operation,reason}
+        if operation.as_str()==mnemonic && reason.as_str()=="RDMA requires a remote tensor transport provider"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn rdma_carriers_check_the_exact_envelope_before_refusing_transport() {
+    use verum_vbc::{
+        error::VbcError,
+        instruction::{MlSubOpcode as M, Opcode, TensorSubOpcode as T},
+    };
+    for (tensor, legacy, n) in [
+        (T::RdmaCreateRef, M::RdmaCreateRef, 3),
+        (T::RdmaFetch, M::RdmaFetch, 2),
+        (T::RdmaWrite, M::RdmaWrite, 3),
+        (T::RdmaCheckValid, M::RdmaCheckValid, 2),
+    ] {
+        for (opcode, sub_op, count, operation) in [
+            (
+                Opcode::TensorExtended,
+                tensor.to_byte(),
+                n,
+                tensor.mnemonic(),
+            ),
+            (Opcode::MlExtended, legacy.to_byte(), 2, legacy.mnemonic()),
+        ] {
+            let wire = |payload: &[u8]| {
+                let mut bytes = vec![opcode as u8, sub_op, payload.len() as u8];
+                bytes.extend_from_slice(payload);
+                // A following instruction must never complete a missing register.
+                bytecode::encode_instruction(&Instruction::RetV, &mut bytes);
+                bytes
+            };
+            let mut args = vec![0; count - 1];
+            verum_vbc::encoding::encode_reg(Reg(128), &mut args);
+            let valid = wire(&args);
+            assert_eq!(bytecode::decode_instructions(&valid).unwrap().len(), 2);
+            let execute = |bytes, registers| {
+                Interpreter::new(create_module(bytes, registers))
+                    .execute_function(FunctionId(0))
+                    .unwrap_err()
+            };
+            expect_rdma_unavailable(execute(valid.clone(), 129), operation);
+            assert!(matches!(
+                execute(valid, 128),
+                InterpreterError::InvalidBytecode { .. }
+            ));
+            // Missing register, truncated wide register, surplus operand,
+            // non-minimal encoding and an index larger than Reg::MAX.
+            let mut bad = vec![0; count - 1];
+            for suffix in [&[][..], &[0x80], &[1, 2], &[0x80, 0], &[0xff, 0xff]] {
+                bad.truncate(count - 1);
+                bad.extend_from_slice(suffix);
+                let bytes = wire(&bad);
+                assert!(
+                    matches!(
+                        bytecode::decode_instruction(&bytes, &mut 0),
+                        Err(VbcError::InvalidInstructionEncoding { .. })
+                    ),
+                    "{operation} {bad:?}"
+                );
+                assert!(
+                    matches!(
+                        execute(bytes, 129),
+                        InterpreterError::InvalidBytecode { .. }
+                    ),
+                    "{operation} {bad:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn registry_rdma_calls_refuse_in_source_and_restored_modules() {
+    use verum_fast_parser::Parser;
+    use verum_vbc::codegen::VbcCodegen;
+    for (source, operation) in [
+        (
+            "fn probe()->Int { @vbc(RDMA_CREATE_REF, 0, 0) }",
+            "RDMA_CREATE_REF",
+        ),
+        ("fn probe()->Int { @vbc(RDMA_FETCH, 0) }", "RDMA_FETCH"),
+        (
+            "fn probe()->Int { @vbc(RDMA_WRITE, 0, 0); 17 }",
+            "RDMA_WRITE",
+        ),
+        (
+            "fn probe()->Bool { @vbc(RDMA_CHECK_VALID, 0) }",
+            "RDMA_CHECK_VALID",
+        ),
+    ] {
+        let ast = Parser::new(source).parse_module().unwrap();
+        let module = VbcCodegen::new().compile_module(&ast).unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let restored = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+        for module in [module, restored] {
+            let probe = module.find_function_by_name("probe").unwrap();
+            let error = Interpreter::new(Arc::new(module))
+                .execute_function(probe)
+                .unwrap_err();
+            expect_rdma_unavailable(error, operation);
+        }
+    }
+}
