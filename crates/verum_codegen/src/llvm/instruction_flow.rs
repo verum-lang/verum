@@ -941,22 +941,37 @@ impl InstructionFlow {
             Unknown,
         }
 
+        // The first test of a short-circuit conjunction can reach the
+        // join either unchanged or replaced by the second test on a path
+        // where the first was true. At that join truth still proves the
+        // first tag, but falsity no longer excludes it.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Guard {
+            variant: u16,
+            tag: u32,
+            exact: bool,
+        }
+
         #[derive(Clone, Default)]
         struct TagState {
             tags: Map<u16, TagFact>,
-            conds: Map<u16, (u16, u32)>,
+            conds: Map<u16, Guard>,
         }
 
         fn kill_reg(state: &mut TagState, reg: u16) {
             state.tags.remove(&reg);
-            state.conds.retain(|&cond, &mut (variant, _)| cond != reg && variant != reg);
+            state.conds.retain(|&cond, guard| cond != reg && guard.variant != reg);
         }
 
         fn step_instruction(state: &mut TagState, op: &Instruction) {
             match op {
                 Instruction::IsVar { dst, value, tag } => {
                     kill_reg(state, dst.0);
-                    state.conds.insert(dst.0, (value.0, *tag));
+                    if dst != value {
+                        state.conds.insert(dst.0, Guard {
+                            variant: value.0, tag: *tag, exact: true,
+                        });
+                    }
                 }
                 Instruction::Mov { dst, src } => {
                     let carried = state.tags.get(&src.0).copied();
@@ -1015,7 +1030,29 @@ impl InstructionFlow {
         }
 
         fn merge_state(previous: &mut TagState, offered: &TagState) -> bool {
-            let mut changed = false;
+            // Intersect implications before dropping unconditional tag facts.
+            // An unrelated incoming value cannot certify either branch.
+            let implies = |state: &TagState, g: Guard| {
+                state.tags.get(&g.variant) == Some(&TagFact::Known(ProvenVariantTag::Is(g.tag)))
+            };
+            let old = std::mem::take(&mut previous.conds);
+            let mut guards = Map::new();
+            for (&cond, &guard) in &old {
+                if let Some(other) = offered.conds.get(&cond)
+                    && (guard.variant, guard.tag) == (other.variant, other.tag)
+                {
+                    guards.insert(cond, Guard { exact: guard.exact && other.exact, ..guard });
+                } else if implies(offered, guard) {
+                    guards.insert(cond, Guard { exact: false, ..guard });
+                }
+            }
+            for (&cond, &guard) in &offered.conds {
+                if !guards.contains_key(&cond) && implies(previous, guard) {
+                    guards.insert(cond, Guard { exact: false, ..guard });
+                }
+            }
+            let mut changed = guards != old;
+            previous.conds = guards;
             for (reg, fact) in previous.tags.iter_mut() {
                 if *fact == TagFact::Unknown {
                     continue;
@@ -1030,13 +1067,6 @@ impl InstructionFlow {
                     previous.tags.insert(reg, TagFact::Unknown);
                     changed = true;
                 }
-            }
-            let before_conds = previous.conds.len();
-            previous
-                .conds
-                .retain(|k, v| offered.conds.get(k) == Some(v));
-            if previous.conds.len() != before_conds {
-                changed = true;
             }
             changed
         }
@@ -1073,16 +1103,10 @@ impl InstructionFlow {
             };
             let branch_refinement = match instructions[last] {
                 Instruction::JmpIf { cond, offset } => state.conds.get(&cond.0).copied().map(
-                    |(variant, tag)| {
-                        let taken = last.checked_add_signed(offset as isize);
-                        (variant, tag, taken, true)
-                    },
+                    |guard| (guard, last.checked_add_signed(offset as isize), true),
                 ),
                 Instruction::JmpNot { cond, offset } => state.conds.get(&cond.0).copied().map(
-                    |(variant, tag)| {
-                        let taken = last.checked_add_signed(offset as isize);
-                        (variant, tag, taken, false)
-                    },
+                    |guard| (guard, last.checked_add_signed(offset as isize), false),
                 ),
                 _ => None,
             };
@@ -1095,10 +1119,11 @@ impl InstructionFlow {
                     TagState::default()
                 } else {
                     let mut edge_state = state.clone();
-                    if let Some((variant, tag, taken, taken_is_true)) = branch_refinement {
+                    if let Some((guard, taken, taken_is_true)) = branch_refinement {
+                        let Guard { variant, tag, exact } = guard;
                         let is_taken = taken == Some(next);
                         let is_fallthrough = next == last + 1;
-                        if is_taken != is_fallthrough {
+                        if is_taken != is_fallthrough && (is_taken == taken_is_true || exact) {
                             let proven = if is_taken == taken_is_true {
                                 ProvenVariantTag::Is(tag)
                             } else {

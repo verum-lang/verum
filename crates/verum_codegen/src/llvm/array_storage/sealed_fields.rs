@@ -4,9 +4,9 @@
 //! Only closed executables (`reachable.is_some()`) can seal record fields.
 //! Unsealed library/whole-module builds return an empty table and fail closed.
 use super::{ArrayReturns, normalize_byte_array};
-use crate::llvm::vbc_lowering::instruction_flow::{Edges, InstructionFlow};
+use crate::llvm::vbc_lowering::instruction_flow::{Edges, InstructionFlow, ProvenVariantTag};
 use std::collections::HashSet;
-use verum_common::{List, Map, Maybe, Set, Text};
+use verum_common::{List, Map, Maybe, OrderedSet, Set, Text};
 use verum_llvm::values::FunctionValue;
 use verum_vbc::{
     array_storage::ArrayResultFact as Fact,
@@ -44,23 +44,14 @@ impl SealedRecordFields {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Lat<T> {
-    Top,
     Known(T),
     Conflict,
 }
 
-impl<T: Clone + PartialEq> Lat<T> {
+impl<T: PartialEq> Lat<T> {
     fn join_with(&mut self, other: &Self) -> bool {
         match (&*self, other) {
-            (_, Lat::Top) | (Lat::Conflict, _) => false,
-            (Lat::Top, Lat::Known(v)) => {
-                *self = Lat::Known(v.clone());
-                true
-            }
-            (Lat::Top, Lat::Conflict) => {
-                *self = Lat::Conflict;
-                true
-            }
+            (Lat::Conflict, _) => false,
             (Lat::Known(a), Lat::Known(b)) if a == b => false,
             (Lat::Known(_), Lat::Known(_) | Lat::Conflict) => {
                 *self = Lat::Conflict;
@@ -215,7 +206,12 @@ impl TypeLat {
     }
 }
 
-fn variant_field_payloads(module: &VbcModule, ty: &TypeRef, field_idx: u32) -> TypeLat {
+fn variant_field_payloads(
+    module: &VbcModule,
+    ty: &TypeRef,
+    field_idx: u32,
+    proven: Maybe<ProvenVariantTag>,
+) -> TypeLat {
     match peel_ref(ty) {
         TypeRef::Instantiated { base, args } => {
             if *base == TypeId::MAYBE && field_idx == 0 {
@@ -227,6 +223,11 @@ fn variant_field_payloads(module: &VbcModule, ty: &TypeRef, field_idx: u32) -> T
                 }
             }
             if *base == TypeId::RESULT && args.len() == 2 && field_idx == 0 {
+                // A payload read in a proved arm carries only that arm's
+                // receiver. A join without this proof still checks both.
+                if let Some(ProvenVariantTag::Is(tag @ (0 | 1))) = proven {
+                    return TypeLat::Known(args[tag as usize].clone());
+                }
                 let mut out = List::new();
                 out.push(args[0].clone());
                 out.push(args[1].clone());
@@ -489,20 +490,18 @@ struct RegState {
 }
 
 impl RegState {
-    fn top(n: usize) -> Self {
-        Self {
-            ty: List::from_elem(TypeLat::Top, n),
-            packed: List::from_elem(Lat::Top, n),
-            ints: List::from_elem(Lat::Top, n),
-        }
-    }
-
     fn entry(
         n: usize,
         params: &[ParamDescriptor],
         semantic_params: Option<&[Option<TypeRef>]>,
     ) -> Self {
-        let mut s = Self::top(n);
+        // None in the CFG table already denotes an unseen path. A reached
+        // path with an unassigned register cannot certify the other arm.
+        let mut s = Self {
+            ty: List::from_elem(TypeLat::Conflict, n),
+            packed: List::from_elem(Lat::Conflict, n),
+            ints: List::from_elem(Lat::Conflict, n),
+        };
         for (i, param) in params.iter().enumerate() {
             if i < n {
                 let ty = semantic_params
@@ -510,8 +509,6 @@ impl RegState {
                     .and_then(|opt| opt.as_ref())
                     .unwrap_or(&param.type_ref);
                 s.ty[i] = TypeLat::Known(ty.clone());
-                s.packed[i] = Lat::Conflict;
-                s.ints[i] = Lat::Conflict;
             }
         }
         s
@@ -922,6 +919,7 @@ fn step_state<'ctx>(
     selected: Option<&impl Fn(u32) -> Maybe<FunctionValue<'ctx>>>,
     returns: Option<&ArrayReturns<'ctx>>,
     witness_args: Option<&[TypeRef]>,
+    proven: Maybe<ProvenVariantTag>,
     op: &I,
     state: &mut RegState,
 ) {
@@ -1160,7 +1158,7 @@ fn step_state<'ctx>(
             let d = usize::from(dst.0);
             if d < state.ty.len() {
                 let payload_ty = match state.get_ty(*variant) {
-                    TypeLat::Known(t) => variant_field_payloads(module, t, *field),
+                    TypeLat::Known(t) => variant_field_payloads(module, t, *field, proven),
                     TypeLat::Top => TypeLat::Top,
                     TypeLat::AnyOf(_) | TypeLat::UnmanagedAlloc | TypeLat::Conflict => {
                         TypeLat::Conflict
@@ -2123,14 +2121,20 @@ fn run_cfg_dataflow<'ctx>(
     }
     let mut states: List<Option<RegState>> = List::from_elem(None, body.len());
     states[0] = Some(RegState::entry(reg_count, params, semantic_params));
-    let mut worklist = List::from_single(0usize);
-    let mut queued = List::from_elem(false, body.len());
-    queued[0] = true;
+    let tags = if body.iter().any(|op| matches!(op, I::GetVariantData { field: 0, .. })) {
+        InstructionFlow::build(module, body).ok()?.proven_variant_tags(body).ok()?
+    } else {
+        Map::new()
+    };
+    // Visit forward branches in instruction order. This coalesces incoming
+    // edges at their join before walking a long common tail. Backedges still
+    // re-enqueue their headers under the same work limit.
+    let mut worklist = OrderedSet::new();
+    worklist.insert(0usize);
     let max_steps = body.len().saturating_mul(MAX_WORKLIST_MULTIPLIER).max(64);
     let mut steps = 0usize;
 
-    while let Some(pc) = worklist.pop() {
-        queued[pc] = false;
+    while let Some(pc) = worklist.pop_first() {
         steps += 1;
         if steps > max_steps {
             return None;
@@ -2148,6 +2152,7 @@ fn run_cfg_dataflow<'ctx>(
             selected,
             returns,
             witness_args,
+            tags.get(&pc).copied(),
             &body[pc],
             &mut out,
         );
@@ -2187,9 +2192,8 @@ fn run_cfg_dataflow<'ctx>(
                         true
                     }
                 };
-                if changed && !queued[target] {
-                    queued[target] = true;
-                    worklist.push(target);
+                if changed {
+                    worklist.insert(target);
                 }
             })
             .is_err()
@@ -2238,6 +2242,87 @@ fn is_raw_write_mem_subop(sub_op: u8) -> bool {
                 | MemSubOpcode::PtrWriteUnalignedRecord
         )
     )
+}
+
+/// A store into a different instance is not an initializer. Follow the
+/// fresh register to the first installation on each path, stopping before
+/// any publication, overwrite, read or unmodelled instruction. The normal
+/// SetF analysis still checks every subsequent replacement of this field.
+fn initialized_before_use(
+    body: &[I],
+    states: &[Option<RegState>],
+    allocation: usize,
+    object: Reg,
+    field: u32,
+    count: u64,
+    budget: &mut usize,
+) -> bool {
+    let protected = Set::from_iter([object]);
+    let mut pending = OrderedSet::new();
+    pending.insert(allocation + 1);
+    while let Some(pc) = pending.pop_first() {
+        let Some(remaining) = budget.checked_sub(1) else {
+            return false;
+        };
+        *budget = remaining;
+        let Some(op) = body.get(pc) else { return false };
+        match op {
+            I::SetF {
+                obj,
+                field_idx,
+                value,
+            } if *obj == object => {
+                if *value == object {
+                    return false;
+                }
+                if *field_idx == field {
+                    if !states[pc]
+                        .as_ref()
+                        .is_some_and(|st| st.get_packed(*value) == &Lat::Known(count))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            // These operand roles omit the container from the escape list:
+            // reading even an unexposed, uninitialized record is inadmissible.
+            I::GetE { arr, .. } | I::SetE { arr, .. } | I::Len { arr, .. } if *arr == object => {
+                return false;
+            }
+            I::JmpIf { cond, .. } | I::JmpNot { cond, .. } if *cond == object => return false,
+            I::JmpCmp { a, b, .. } if *a == object || *b == object => return false,
+            I::TimeExtended { sub_op, operands } if TimeSubOpcode::from_byte(*sub_op).is_some() => {
+                let mut cursor = 0;
+                if !verum_vbc::encoding::decode_reg(operands, &mut cursor)
+                    .is_ok_and(|reg| reg != object && cursor == operands.len())
+                {
+                    return false;
+                }
+            }
+            _ if super::operands::Operands::for_packed_result(op)
+                .is_some_and(|roles| roles.preserves_slice_parameters(&protected)) => {}
+            _ => return false,
+        }
+        let mut forward = false;
+        let mut valid = true;
+        if Edges::of(op)
+            .successors(pc, body.len(), |next| {
+                if next <= pc || next >= body.len() {
+                    valid = false;
+                } else {
+                    forward = true;
+                    pending.insert(next);
+                }
+            })
+            .is_err()
+            || !valid
+            || !forward
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Closed-world whole-program analysis of concrete record `[Byte; N]` fields.
@@ -2463,7 +2548,7 @@ pub(in crate::llvm) fn analyze<'ctx>(
         };
 
         let needs_scan = body.iter().any(|op| {
-            matches!(
+            matches!(op, I::New { type_id, .. } if by_owner.contains_key(&TypeId(*type_id))) || matches!(
                 op,
                 I::SetF { .. }
                     | I::NewG { .. }
@@ -2628,11 +2713,28 @@ pub(in crate::llvm) fn analyze<'ctx>(
             }
         }
 
+        let mut budget = body.len().saturating_mul(MAX_WORKLIST_MULTIPLIER).max(64);
         for (pc, op) in body.iter().enumerate() {
             let Some(ref st) = states[pc] else {
                 continue;
             };
             match op {
+                I::New { dst, type_id, field_count } => {
+                    let owner = TypeId(*type_id);
+                    for &field in by_owner.get(&owner).into_iter().flatten() {
+                        let key = (owner, field);
+                        if !disqualified.contains(&key)
+                            && (field >= *field_count || !initialized_before_use(
+                                body, &states, pc, *dst, field, candidates[&key], &mut budget,
+                            ))
+                        {
+                            if trace {
+                                eprintln!("[sealed-fields] incomplete record owner={owner:?} field={field} fn={fn_name} pc={pc}");
+                            }
+                            disqualified.insert(key);
+                        }
+                    }
+                }
                 I::NewG { type_id, .. } => {
                     disqualify_owner(TypeId(*type_id), &mut disqualified, "newg", fn_name);
                 }

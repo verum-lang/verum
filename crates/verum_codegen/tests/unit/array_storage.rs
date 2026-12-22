@@ -3846,3 +3846,276 @@ fn discharge_proved_generic_accesses_accepts_closed_return_and_immutable_slice_a
         "overwritten slice param r0 must fail closed"
     );
 }
+
+#[test]
+fn sealed_byte_field_requires_a_reaching_store_and_checks_each_guarded_writer() {
+    use crate::llvm::vbc_lowering::instruction_flow::{InstructionFlow, ProvenVariantTag};
+    use verum_vbc::{
+        FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeId, TypeRef,
+        encoding::encode_reg, module::ParamDescriptor, types::StringId,
+    };
+    let source = "type Parcel is { tag: Int, bytes: [Byte; 8] }; \
+                  type Counter is { index: Int, total: Int }; fn dummy() -> Int { 0 }";
+    let mut module = VbcCodegen::new()
+        .compile_module(&Parser::new(source).parse_module().unwrap())
+        .unwrap();
+    let record = |name: &str| {
+        module
+            .types
+            .iter()
+            .find(|t| module.get_string(t.name) == Some(name))
+            .unwrap()
+            .id
+    };
+    let owner = record("Parcel");
+    let other = record("Counter");
+    let mut make = FunctionDescriptor::new(module.intern_string("construct"));
+    make.id = FunctionId(module.functions.len() as u32);
+    make.register_count = 4;
+    make.return_type = TypeRef::Concrete(owner);
+    let mut operands = vec![];
+    for r in [3, 1, 2] {
+        encode_reg(Reg(r), &mut operands);
+    }
+    make.instructions = Some(vec![
+        I::New {
+            dst: Reg(0),
+            type_id: owner.0,
+            field_count: 2,
+        },
+        I::LoadSmallI {
+            dst: Reg(1),
+            value: 8,
+        },
+        I::LoadSmallI {
+            dst: Reg(2),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewByteArray.to_byte(),
+            operands,
+        },
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 0,
+            value: Reg(2),
+        },
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 1,
+            value: Reg(3),
+        },
+        I::Ret { value: Reg(0) },
+    ]);
+    let make_id = module.add_function(make);
+
+    // A Result<Maybe<(Int, Int)>, Parcel> and a short-circuit test.
+    // On success r6 is the tuple. Failure does not prove Err, since
+    // a correct Ok(None) can take the failure branch too.
+    let mut writer = FunctionDescriptor::new(module.intern_string("writer"));
+    writer.id = FunctionId(module.functions.len() as u32);
+    writer.register_count = 64;
+    let int = TypeRef::Concrete(TypeId::INT);
+    let payload = TypeRef::Instantiated {
+        base: TypeId::MAYBE,
+        args: vec![TypeRef::Tuple(vec![int.clone(), int])],
+    };
+    writer.params.push(ParamDescriptor {
+        name: StringId::EMPTY,
+        is_mut: false,
+        default: None,
+        type_name: StringId::EMPTY,
+        type_ref: TypeRef::Instantiated {
+            base: TypeId::RESULT,
+            args: vec![payload, TypeRef::Concrete(owner)],
+        },
+    });
+    let body = vec![
+        I::IsVar {
+            dst: Reg(2),
+            value: Reg(0),
+            tag: 0,
+        },
+        I::JmpNot {
+            cond: Reg(2),
+            offset: 4,
+        },
+        I::GetVariantData {
+            dst: Reg(3),
+            variant: Reg(0),
+            field: 0,
+        },
+        I::IsVar {
+            dst: Reg(4),
+            value: Reg(3),
+            tag: 1,
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(4),
+        },
+        I::JmpNot {
+            cond: Reg(2),
+            offset: 6,
+        },
+        I::GetVariantData {
+            dst: Reg(5),
+            variant: Reg(0),
+            field: 0,
+        },
+        I::GetVariantData {
+            dst: Reg(6),
+            variant: Reg(5),
+            field: 0,
+        },
+        I::LoadUnit { dst: Reg(7) },
+        I::SetF {
+            obj: Reg(6),
+            field_idx: 1,
+            value: Reg(7),
+        },
+        I::RetV,
+        I::GetVariantData {
+            dst: Reg(8),
+            variant: Reg(0),
+            field: 0,
+        },
+        I::RetV,
+    ];
+    let tags = InstructionFlow::build(&module, &body)
+        .unwrap()
+        .proven_variant_tags(&body)
+        .unwrap();
+    assert_eq!(tags.get(&2), Some(&ProvenVariantTag::Is(0)));
+    assert_eq!(tags.get(&6), Some(&ProvenVariantTag::Is(0)));
+    assert_eq!(tags.get(&11), None);
+    writer.instructions = Some(body.clone());
+    let writer_id = module.add_function(writer);
+    let sealed = |image: &VbcModule| {
+        let selected = image.functions.iter().map(|f| f.id.0).collect();
+        sealed_fields::analyze(image, Some(&selected), &|_| None, &ArrayReturns::default())
+            .get(owner, 1)
+    };
+    assert_eq!(sealed(&module), Some(8));
+
+    // Remove, detach, resize or erase the real producer. The field's
+    // declaration alone never creates a proof of a packed allocation.
+    for (pc, replacement) in [
+        (5, I::Nop),
+        (
+            5,
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 1,
+                value: Reg(2),
+            },
+        ),
+        (
+            1,
+            I::LoadSmallI {
+                dst: Reg(1),
+                value: 7,
+            },
+        ),
+        (3, I::LoadUnit { dst: Reg(3) }),
+    ] {
+        let mut bad = module.clone();
+        bad.get_function_mut(make_id)
+            .unwrap()
+            .instructions
+            .as_mut()
+            .unwrap()[pc] = replacement;
+        assert_eq!(sealed(&bad), None, "corrupt producer at {pc}");
+    }
+    for (pc, replacement) in [
+        (0, I::LoadTrue { dst: Reg(2) }),
+        (
+            1,
+            I::JmpIf {
+                cond: Reg(2),
+                offset: 4,
+            },
+        ),
+        (4, I::LoadUnit { dst: Reg(0) }),
+        (
+            5,
+            I::JmpIf {
+                cond: Reg(2),
+                offset: 6,
+            },
+        ),
+    ] {
+        let mut bad = module.clone();
+        bad.get_function_mut(writer_id)
+            .unwrap()
+            .instructions
+            .as_mut()
+            .unwrap()[pc] = replacement;
+        assert_eq!(sealed(&bad), None, "unproved receiver at {pc}");
+    }
+
+    // A correct constructor elsewhere must not hide an object which can
+    // escape before its field is installed or whose array comes from only
+    // one side of a branch.
+    for conditional in [false, true] {
+        let mut bad = module.clone();
+        let mut detached = bad.get_function(make_id).unwrap().clone();
+        detached.name = bad.intern_string("detached");
+        detached.id = FunctionId(bad.functions.len() as u32);
+        if conditional {
+            detached.params.push(ParamDescriptor {
+                name: StringId::EMPTY,
+                is_mut: false,
+                default: None,
+                type_name: StringId::EMPTY,
+                type_ref: TypeRef::Concrete(TypeId::BOOL),
+            });
+            detached.register_count = 5;
+            let instructions = detached.instructions.as_mut().unwrap();
+            instructions.insert(0, I::Mov { dst: Reg(4), src: Reg(0) });
+            instructions.insert(4, I::JmpNot { cond: Reg(4), offset: 2 });
+        } else {
+            detached.instructions.as_mut().unwrap()[5] = I::Nop;
+        }
+        bad.add_function(detached);
+        assert_eq!(sealed(&bad), None);
+    }
+
+    // Each forward arm changes a distinct register. Revisiting the common
+    // tail once per arm would exhaust the work limit for this small DAG.
+    let mut arms = vec![I::New {
+        dst: Reg(1),
+        type_id: other.0,
+        field_count: 2,
+    }];
+    arms.push(I::LoadTrue { dst: Reg(2) });
+    for r in 3..35 {
+        arms.push(I::LoadSmallI {
+            dst: Reg(r),
+            value: 0,
+        });
+    }
+    let join = arms.len() + 3 * 32;
+    for r in 3..35 {
+        arms.push(I::JmpNot {
+            cond: Reg(2),
+            offset: 3,
+        });
+        arms.push(I::LoadSmallI {
+            dst: Reg(r),
+            value: 1,
+        });
+        arms.push(I::Jmp {
+            offset: (join - arms.len()) as i32,
+        });
+    }
+    arms.resize(join + 128, I::Nop);
+    arms.push(I::SetF {
+        obj: Reg(1),
+        field_idx: 1,
+        value: Reg(3),
+    });
+    arms.push(I::RetV);
+    module.get_function_mut(writer_id).unwrap().instructions = Some(arms);
+    assert_eq!(sealed(&module), Some(8));
+}

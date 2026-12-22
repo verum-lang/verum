@@ -265,3 +265,49 @@ fn t5574_unproved_record_byte_array_field_refslice_fails_closed() {
         "expected LlvmLoweringError::UnprovenArrayStorage, got: {err:?}"
     );
 }
+
+#[test]
+fn borrowed_byte_field_slice_after_loop_uses_the_proved_extent() {
+    use verum_llvm::values::AnyValue;
+    let source = r#"
+type Packet is { tag: Int, bytes: [Byte; 8] };
+fn window(p: &mut Packet, start: Int, end: Int) -> Int {
+    let mut i = 0;
+    while i < start { i = i + 1; }
+    let segment = &p.bytes[i..end];
+    segment.len()
+}
+fn main() -> Int {
+    let mut packet = Packet { tag: 1, bytes: [7_u8; 8] };
+    let width = window(&mut packet, 2, 7);
+    if width == 5 { 73 } else { 1 }
+}
+"#;
+    let wire = compile_wire(source);
+    let context = Context::create();
+    let config = LoweringConfig::debug("borrowed_field").with_debug_info(false);
+    let mut lowering = VbcToLlvmLowering::new(&context, config);
+    lowering
+        .lower_module(&wire)
+        .expect("packed byte field with dynamic bounds");
+    lowering.module().verify().expect("complete LLVM image");
+    let text = lowering
+        .module()
+        .get_function("window")
+        .unwrap()
+        .print_to_string();
+    let ir = text.to_str().unwrap();
+    for check in [
+        "slice_start_valid",
+        "slice_remaining",
+        "slice_len_valid",
+        "slice_range_valid",
+        "array_storage_invalid",
+        "rs_sbase",
+    ] {
+        assert!(ir.contains(check), "missing {check}: {ir}");
+    }
+    assert!(!ir.contains("rs_classify"), "{ir}");
+    #[cfg(target_os = "macos")]
+    source_image::run(source);
+}
