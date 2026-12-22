@@ -62,3 +62,6 @@ tempfile = "3.14"
 # Testing tokio: use workspace definition plus test utilities
 tokio = { workspace = true, features = ["test-util"] }
 
+[[bench]]
+name = "document_sync"
+harness = false

@@ -1,551 +1,145 @@
-#![allow(
-    dead_code,
-    unused_imports,
-    unused_variables,
-    unused_mut,
-    unused_must_use,
-    unused_unsafe,
-    deprecated,
-    unexpected_cfgs,
-    unused_comparisons,
-    forgetting_copy_types,
-    useless_ptr_null_checks,
-    unused_assignments,
-    clippy::absurd_extreme_comparisons
-)]
-//! Comprehensive tests for incremental parsing and real-time diagnostics
-//!
-//! This test suite validates:
-//! - Document synchronization
-//! - Incremental text updates
-//! - Parse caching and reuse
-//! - Version tracking
-//! - Performance characteristics
-//! - Debounced updates
+//! Incremental LSP text synchronization through the production document store.
+use std::sync::Barrier;
+use tower_lsp::lsp_types::{Position, Range, TextDocumentContentChangeEvent, Url};
+use verum_lsp::{DocumentStore, document::DocumentUpdateError};
 
-use tower_lsp::lsp_types::*;
-use verum_lsp::{DocumentCache, IncrementalState};
-
-fn create_test_uri(name: &str) -> Url {
-    Url::parse(&format!("file:///test/{}.vr", name)).unwrap()
-}
-
-#[test]
-fn test_document_open() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("open");
-    let source = "fn main() { print(42); }";
-
-    cache.open_document(uri.clone(), source.to_string(), 1);
-
-    assert_eq!(cache.document_count(), 1);
-    assert!(cache.get_text(&uri).is_some());
-    assert_eq!(cache.get_text(&uri).unwrap(), source);
-}
-
-#[test]
-fn test_document_close() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("close");
-
-    cache.open_document(uri.clone(), "fn main() {}".to_string(), 1);
-    assert_eq!(cache.document_count(), 1);
-
-    cache.close_document(&uri);
-    assert_eq!(cache.document_count(), 0);
-    assert!(cache.get_text(&uri).is_none());
-}
-
-#[test]
-fn test_incremental_single_character_change() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("single_char");
-
-    cache.open_document(uri.clone(), "fn main() {}".to_string(), 1);
-
-    let changes = vec![TextDocumentContentChangeEvent {
-        range: Some(Range {
-            start: Position {
-                line: 0,
-                character: 3,
-            },
-            end: Position {
-                line: 0,
-                character: 7,
-            },
-        }),
-        range_length: Some(4),
-        text: "test".to_string(),
-    }];
-
-    let result = cache.update_document(&uri, &changes, 2);
-    assert!(result.is_ok());
-
-    let text = cache.get_text(&uri).unwrap();
-    assert_eq!(text, "fn test() {}");
-}
-
-#[test]
-fn test_incremental_multi_line_change() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("multi_line");
-
-    let initial = "fn main() {\n    let x = 5;\n    print(x);\n}";
-    cache.open_document(uri.clone(), initial.to_string(), 1);
-
-    // Replace "let x = 5;" with "let y = 10;"
-    let changes = vec![TextDocumentContentChangeEvent {
-        range: Some(Range {
-            start: Position {
-                line: 1,
-                character: 4,
-            },
-            end: Position {
-                line: 1,
-                character: 14,
-            },
-        }),
-        range_length: Some(10),
-        text: "let y = 10;".to_string(),
-    }];
-
-    let result = cache.update_document(&uri, &changes, 2);
-    assert!(result.is_ok());
-
-    let text = cache.get_text(&uri).unwrap();
-    assert!(text.contains("let y = 10;"));
-}
-
-#[test]
-fn test_full_document_sync() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("full_sync");
-
-    cache.open_document(uri.clone(), "fn main() {}".to_string(), 1);
-
-    // Full document replacement (no range)
-    let changes = vec![TextDocumentContentChangeEvent {
-        range: None,
+fn edit(start: (u32, u32), end: (u32, u32), text: &str) -> TextDocumentContentChangeEvent {
+    TextDocumentContentChangeEvent {
+        range: Some(Range::new(
+            Position::new(start.0, start.1),
+            Position::new(end.0, end.1),
+        )),
         range_length: None,
-        text: "fn test() { let x = 42; }".to_string(),
-    }];
-
-    let result = cache.update_document(&uri, &changes, 2);
-    assert!(result.is_ok());
-
-    let text = cache.get_text(&uri).unwrap();
-    assert_eq!(text, "fn test() { let x = 42; }");
+        text: text.into(),
+    }
 }
 
 #[test]
-fn test_version_tracking() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("version");
+fn closing_and_reopening_the_same_uri_discards_diagnostics_and_identity() {
+    let store = DocumentStore::new();
+    let uri = Url::parse("file:///draft.vr").unwrap();
+    let first = store.open(uri.clone(), "fn broken(".into(), 7);
+    assert_eq!(store.document_count(), 1);
+    let snapshot = store.diagnostic_snapshot(&uri).unwrap();
+    assert_eq!(snapshot.file_id, first);
+    assert_eq!(snapshot.version, 7);
+    assert!(!snapshot.diagnostics.is_empty());
 
-    cache.open_document(uri.clone(), "fn main() {}".to_string(), 1);
-
-    cache
-        .with_document(&uri, |doc| {
-            assert_eq!(doc.version, 1);
-        })
-        .unwrap();
-
-    let changes = vec![TextDocumentContentChangeEvent {
-        range: None,
-        range_length: None,
-        text: "fn test() {}".to_string(),
-    }];
-
-    cache.update_document(&uri, &changes, 5).unwrap();
-
-    cache
-        .with_document(&uri, |doc| {
-            assert_eq!(doc.version, 5);
-        })
-        .unwrap();
-}
-
-#[test]
-fn test_multiple_incremental_changes() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("multiple");
-
-    cache.open_document(uri.clone(), "fn main() {\n    \n}".to_string(), 1);
-
-    // First change: add a line
-    let changes1 = vec![TextDocumentContentChangeEvent {
-        range: Some(Range {
-            start: Position {
-                line: 1,
-                character: 4,
-            },
-            end: Position {
-                line: 1,
-                character: 4,
-            },
-        }),
-        range_length: Some(0),
-        text: "let x = 5;".to_string(),
-    }];
-
-    cache.update_document(&uri, &changes1, 2).unwrap();
-
-    // Second change: add another line
-    let changes2 = vec![TextDocumentContentChangeEvent {
-        range: Some(Range {
-            start: Position {
-                line: 2,
-                character: 0,
-            },
-            end: Position {
-                line: 2,
-                character: 0,
-            },
-        }),
-        range_length: Some(0),
-        text: "    print(x);\n".to_string(),
-    }];
-
-    cache.update_document(&uri, &changes2, 3).unwrap();
-
-    let text = cache.get_text(&uri).unwrap();
-    assert!(text.contains("let x = 5;"));
-    assert!(text.contains("print(x);"));
-}
-
-#[test]
-fn test_dirty_region_invalidation() {
-    let mut state = IncrementalState::new();
-
-    let range = Range {
-        start: Position {
-            line: 5,
-            character: 0,
-        },
-        end: Position {
-            line: 10,
-            character: 0,
-        },
-    };
-
-    state.mark_dirty(range);
-    assert_eq!(state.stats().cache_misses, 0);
-
-    // Try to get a node that should be invalidated
-    let test_range = Range {
-        start: Position {
-            line: 7,
-            character: 0,
-        },
-        end: Position {
-            line: 8,
-            character: 0,
-        },
-    };
-
-    let result = state.get_cached_node(&test_range, "test");
-    assert!(result.is_none());
-    assert_eq!(state.stats().cache_misses, 1);
-}
-
-#[test]
-fn test_diagnostic_conversion() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("diagnostics");
-
-    // Open a document with syntax errors
-    cache.open_document(uri.clone(), "fn main( { }".to_string(), 1);
-
-    let diagnostics = cache.get_diagnostics(&uri);
-    // The DocumentCache may or may not generate diagnostics depending on parser behavior
-    // This test verifies that get_diagnostics doesn't panic and returns a valid list
-    // Diagnostics generation depends on the parser integration which may not be complete
-    assert!(diagnostics.len() >= 0); // Always true, but documents we tried to get diagnostics
-}
-
-#[test]
-fn test_get_stats() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("stats");
-
-    cache.open_document(uri.clone(), "fn main() {}".to_string(), 1);
-
-    let stats = cache.get_stats(&uri);
-    assert!(stats.is_some());
-
-    let stats_str = stats.unwrap();
-    // Stats should contain parse information
-    assert!(stats_str.contains("full") || stats_str.contains("incremental"));
-}
-
-#[test]
-fn test_incremental_state_consolidation() {
-    let mut state = IncrementalState::new();
-
-    // Add multiple overlapping dirty regions
-    state.mark_dirty(Range {
-        start: Position {
-            line: 0,
-            character: 0,
-        },
-        end: Position {
-            line: 5,
-            character: 0,
-        },
-    });
-
-    state.mark_dirty(Range {
-        start: Position {
-            line: 3,
-            character: 0,
-        },
-        end: Position {
-            line: 8,
-            character: 0,
-        },
-    });
-
-    state.mark_dirty(Range {
-        start: Position {
-            line: 10,
-            character: 0,
-        },
-        end: Position {
-            line: 15,
-            character: 0,
-        },
-    });
-
-    state.consolidate_dirty_regions();
-
-    // Should consolidate overlapping regions
-    // [0-5] and [3-8] should merge to [0-8]
-    // [10-15] should remain separate
-    // So we expect 2 regions total
-    // Note: cache_misses is only incremented on get_cached_node calls, not mark_dirty
-    assert_eq!(state.stats().cache_misses, 0); // No cache lookups performed yet
-}
-
-#[test]
-fn test_incremental_parsing_decision() {
-    let mut state = IncrementalState::new();
-
-    // Mark a small region as dirty
-    state.mark_dirty(Range {
-        start: Position {
-            line: 5,
-            character: 0,
-        },
-        end: Position {
-            line: 7,
-            character: 0,
-        },
-    });
-
-    // For a 100-line document with 2 dirty lines, should use incremental (2%)
-    // But we have no cached nodes, so should not use incremental
-    assert!(!state.should_use_incremental(100));
-
-    // Add a cached node
-    use verum_ast::Span;
-    use verum_ast::expr::{Expr, ExprKind};
-    use verum_ast::literal::{IntLit, Literal, LiteralKind};
-    let expr = Box::new(Expr {
-        kind: ExprKind::Literal(Literal {
-            kind: LiteralKind::Int(IntLit {
-                value: 42,
-                suffix: None,
-            }),
-            span: Span::default(),
-        }),
-        span: Span::default(),
-        check_eliminated: false,
-        ref_kind: Some(verum_ast::expr::ReferenceKind::Managed),
-        resolved_call_target: None,
-    });
-
-    state.cache_node(
-        Range {
-            start: Position {
-                line: 0,
-                character: 0,
-            },
-            end: Position {
-                line: 4,
-                character: 0,
-            },
-        },
-        expr,
-        "test content",
+    store.close(&uri);
+    assert_eq!(store.document_count(), 0);
+    assert!(store.diagnostic_snapshot(&uri).is_none());
+    assert_eq!(
+        store.try_update(&uri, "fn late() {}".into(), 8),
+        Err(DocumentUpdateError::NotOpen)
     );
 
-    // Now with cached nodes, should consider incremental
-    // But the dirty ratio is still checked
-    assert!(state.should_use_incremental(100));
+    let second = store.open(uri.clone(), Default::default(), 1);
+    assert_ne!(first, second);
+    let snapshot = store.diagnostic_snapshot(&uri).unwrap();
+    assert_eq!(snapshot.file_id, second);
+    assert_eq!(snapshot.version, 1);
+    assert!(snapshot.text.is_empty());
+    assert!(snapshot.diagnostics.is_empty());
 }
 
 #[test]
-fn test_concurrent_document_access() {
-    use std::sync::Arc;
-    use std::thread;
+fn sequential_edits_rebuild_symbols_and_clear_obsolete_diagnostics() {
+    let store = DocumentStore::new();
+    let uri = Url::parse("file:///changes.vr").unwrap();
+    let id = store.open(uri.clone(), "fn old() -> Int {\n    1\n}\n".into(), 1);
+    store
+        .try_apply_changes(
+            &uri,
+            vec![
+                edit((0, 3), (0, 6), "answer"),
+                edit((0, 20), (2, 0), " 42 "),
+                edit((0, 21), (0, 22), "5"),
+            ],
+            2,
+        )
+        .unwrap();
+    store
+        .with_document(&uri, |doc| {
+            assert_eq!(doc.text, "fn answer() -> Int { 52 }\n");
+            assert_eq!(doc.version, 2);
+            assert!(doc.get_symbol("old").is_none());
+            assert!(doc.get_symbol("answer").is_some());
+            assert!(doc.diagnostics.is_empty(), "{:?}", doc.diagnostics);
+        })
+        .unwrap();
 
-    let cache = Arc::new(DocumentCache::new());
-    let uri = create_test_uri("concurrent");
-
-    cache.open_document(uri.clone(), "fn main() {}".to_string(), 1);
-
-    let mut handles = vec![];
-
-    // Spawn multiple threads reading the document
-    for _i in 0..10 {
-        let cache_clone = Arc::clone(&cache);
-        let uri_clone = uri.clone();
-
-        let handle = thread::spawn(move || {
-            for _ in 0..100 {
-                let _text = cache_clone.get_text(&uri_clone);
-                let _diagnostics = cache_clone.get_diagnostics(&uri_clone);
-            }
-        });
-
-        handles.push(handle);
-    }
-
-    // Wait for all threads to complete
-    for handle in handles {
-        handle.join().unwrap();
-    }
-
-    // Document should still be accessible
-    assert!(cache.get_text(&uri).is_some());
+    store.try_update(&uri, "fn replacement(".into(), 3).unwrap();
+    store
+        .with_document(&uri, |doc| {
+            assert!(doc.module.is_none());
+            assert!(doc.get_symbol("answer").is_none());
+            assert!(!doc.diagnostics.is_empty());
+        })
+        .unwrap();
+    store
+        .try_apply_changes(&uri, vec![edit((0, 15), (0, 15), ") -> Int { 9 }")], 4)
+        .unwrap();
+    assert!(store.try_update(&uri, "fn stale() {}".into(), 3).is_err());
+    store
+        .with_document(&uri, |doc| {
+            assert_eq!(doc.file_id, id);
+            assert_eq!(doc.version, 4);
+            assert_eq!(doc.text, "fn replacement() -> Int { 9 }");
+            assert!(doc.get_symbol("replacement").is_some());
+            assert!(doc.diagnostics.is_empty(), "{:?}", doc.diagnostics);
+        })
+        .unwrap();
 }
 
 #[test]
-fn test_empty_document() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("empty");
-
-    cache.open_document(uri.clone(), "".to_string(), 1);
-
-    assert_eq!(cache.document_count(), 1);
-    assert_eq!(cache.get_text(&uri).unwrap(), "");
-}
-
-#[test]
-fn test_large_document_update() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("large");
-
-    // Create a large document
-    let mut large_doc = String::new();
-    for i in 0..1000 {
-        large_doc.push_str(&format!("fn func{}() {{}}\n", i));
-    }
-
-    cache.open_document(uri.clone(), large_doc.clone(), 1);
-
-    // Make a small change in the middle
-    let changes = vec![TextDocumentContentChangeEvent {
-        range: Some(Range {
-            start: Position {
-                line: 500,
-                character: 3,
-            },
-            end: Position {
-                line: 500,
-                character: 8,
-            },
-        }),
-        range_length: Some(5),
-        text: "modified".to_string(),
-    }];
-
-    let result = cache.update_document(&uri, &changes, 2);
-    assert!(result.is_ok());
-
-    let text = cache.get_text(&uri).unwrap();
-    assert!(text.contains("modified"));
-}
-
-#[tokio::test]
-async fn test_debouncer_basic() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
-    use tokio::time::sleep;
-    use verum_lsp::debouncer::DebouncerManager;
-
-    let manager = DebouncerManager::new(Duration::from_millis(100));
-    let uri = create_test_uri("debounce");
-    let counter = Arc::new(AtomicU32::new(0));
-    let counter_clone = Arc::clone(&counter);
-
-    manager.schedule(uri.clone(), move || {
-        counter_clone.fetch_add(1, Ordering::SeqCst);
+fn concurrent_readers_observe_consistent_revisions_during_edits() {
+    let store = DocumentStore::new();
+    let uri = Url::parse("file:///concurrent.vr").unwrap();
+    let id = store.open(uri.clone(), "fn f1() {}".into(), 1);
+    let start = Barrier::new(5);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..64 {
+                    store
+                        .with_document(&uri, |doc| {
+                            let name = format!("f{}", doc.version);
+                            assert_eq!(doc.file_id, id);
+                            assert_eq!(doc.text, format!("fn {name}() {{}}"));
+                            assert!(doc.get_symbol(&name).is_some());
+                            assert!(doc.diagnostics.is_empty());
+                        })
+                        .unwrap();
+                }
+            });
+        }
+        start.wait();
+        for version in 2..=16 {
+            store
+                .try_update(&uri, format!("fn f{version}() {{}}"), version)
+                .unwrap();
+        }
     });
-
-    // Wait for debounce delay
-    sleep(Duration::from_millis(150)).await;
-
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn test_debouncer_rapid_updates() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
-    use tokio::time::sleep;
-    use verum_lsp::debouncer::DebouncerManager;
-
-    let manager = DebouncerManager::new(Duration::from_millis(100));
-    let uri = create_test_uri("rapid");
-    let counter = Arc::new(AtomicU32::new(0));
-
-    // Schedule multiple rapid updates
-    for _ in 0..10 {
-        let counter_clone = Arc::clone(&counter);
-        manager.schedule(uri.clone(), move || {
-            counter_clone.fetch_add(1, Ordering::SeqCst);
-        });
-        sleep(Duration::from_millis(20)).await;
-    }
-
-    // Wait for debounce delay
-    sleep(Duration::from_millis(150)).await;
-
-    // Only the last update should execute
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    assert_eq!(store.diagnostic_snapshot(&uri).unwrap().version, 16);
 }
 
 #[test]
-fn test_parse_stats_tracking() {
-    let cache = DocumentCache::new();
-    let uri = create_test_uri("stats_tracking");
-
-    cache.open_document(uri.clone(), "fn main() {}".to_string(), 1);
-
-    // Make several updates
-    for i in 0..5 {
-        let changes = vec![TextDocumentContentChangeEvent {
-            range: Some(Range {
-                start: Position {
-                    line: 0,
-                    character: 3,
-                },
-                end: Position {
-                    line: 0,
-                    character: 7,
-                },
-            }),
-            range_length: Some(4),
-            text: format!("test{}", i),
-        }];
-
-        cache.update_document(&uri, &changes, i + 2).unwrap();
-    }
-
-    let stats = cache.get_stats(&uri).unwrap();
-    // Should show multiple parses
-    assert!(stats.contains("full") || stats.contains("incremental"));
+fn editing_the_middle_of_a_large_document_preserves_surrounding_symbols() {
+    let store = DocumentStore::new();
+    let uri = Url::parse("file:///large.vr").unwrap();
+    let source = (0..1000).map(|i| format!("fn func{i}() {{}}\n")).collect();
+    store.open(uri.clone(), source, 1);
+    store
+        .try_apply_changes(&uri, vec![edit((500, 7), (500, 8), "X")], 2)
+        .unwrap();
+    store
+        .with_document(&uri, |doc| {
+            assert!(doc.get_symbol("func500").is_none());
+            for name in ["func0", "func499", "funcX00", "func501", "func999"] {
+                assert!(doc.get_symbol(name).is_some(), "missing {name}");
+            }
+            assert!(doc.diagnostics.is_empty(), "{:?}", doc.diagnostics);
+        })
+        .unwrap();
 }

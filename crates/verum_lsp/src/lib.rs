@@ -2,7 +2,7 @@
 //! Verum Language Server Protocol (LSP) Library
 //!
 //! This crate provides a Language Server Protocol implementation for the Verum language.
-//! It can be used as a library or run as a standalone server binary.
+//! Use it as a library or run the server with `verum lsp`.
 //!
 //! # Features
 //!
@@ -16,15 +16,15 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use verum_lsp::backend::Backend;
-//! use tower_lsp::{LspService, Server};
+//! use verum_lsp::service::service;
+//! use tower_lsp::Server;
 //!
 //! #[tokio::main]
 //! async fn main() {
 //!  let stdin = tokio::io::stdin();
 //!  let stdout = tokio::io::stdout();
 //!
-//!  let (service, socket) = LspService::new(|client| Backend::new(client));
+//!  let (service, socket) = service();
 //!  Server::new(stdin, stdout, socket).serve(service).await;
 //! }
 //! ```
@@ -57,21 +57,17 @@ pub const ANALYSIS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 pub mod ast_format; // Shared AST formatting utilities
 pub mod backend;
-pub mod backend_incremental;
 pub mod cbgr_hints;
 pub mod cli_format;
 pub mod code_actions;
 pub mod completion;
-pub mod debouncer;
 pub mod diagnostics;
 pub mod document;
-pub mod document_cache;
 pub mod document_link;
 pub mod exhaustiveness; // Exhaustiveness checking integration
 pub mod formatting;
 pub mod goto_definition;
 pub mod hover;
-pub mod incremental;
 pub mod inline_values;
 pub mod lint_diagnostics;
 pub mod lint_report;
@@ -94,11 +90,9 @@ pub mod workspace_index;
 
 // Re-export key types for convenience
 pub use backend::Backend;
-pub use backend_incremental::IncrementalBackend;
 pub use cbgr_hints::CbgrHintProvider;
 pub use diagnostics::IncrementalDiagnosticsProvider;
 pub use document::{DocumentState, DocumentStore};
-pub use document_cache::{DocumentCache, ParsedDocument};
 pub use exhaustiveness::{
     ExhaustivenessDiagnostic, ExhaustivenessLspConfig, ExhaustivenessProvider, MatchCoverageInfo,
     create_add_patterns_fix, create_add_wildcard_fix, create_redundant_pattern_diagnostic,
@@ -106,7 +100,6 @@ pub use exhaustiveness::{
 };
 pub use formatting::TriviaPreservingFormatter;
 pub use goto_definition::SyntaxTreeDefinitionProvider;
-pub use incremental::IncrementalState;
 pub use refinement_validation::{
     InferRefinementParams, InferRefinementResult, PromoteToCheckedParams, PromoteToCheckedResult,
     RefinementValidator, ValidateRefinementParams, ValidateRefinementResult,

@@ -1,533 +1,244 @@
-#![allow(
-    dead_code,
-    unused_imports,
-    unused_variables,
-    unused_mut,
-    unused_must_use,
-    unused_unsafe,
-    deprecated,
-    unexpected_cfgs,
-    unused_comparisons,
-    forgetting_copy_types,
-    useless_ptr_null_checks,
-    unused_assignments
-)]
-//! End-to-End tests for IncrementalBackend with all LSP features
-//!
-//! This test suite validates that all 6 LSP features work correctly
-//! with the DocumentCache integration:
-//! - Completion
-//! - Hover
-//! - Go to Definition
-//! - Find References
-//! - Rename
-//! - Formatting
+//! Requests after ranged edits, using the same backend as `verum lsp`.
+use serde_json::json;
+use tower_lsp::{LanguageServer, lsp_types::*};
+use verum_lsp::{Backend, service::service};
 
-use tower_lsp::LanguageServer;
-use tower_lsp::LspService;
-use tower_lsp::lsp_types::*;
-use verum_lsp::backend_incremental::IncrementalBackend;
-
-/// Helper to create a test URI
-fn test_uri() -> Url {
-    Url::parse("file:///test.vr").unwrap()
-}
-
-#[tokio::test]
-async fn test_completion_basic() {
-    let (service, _socket) = LspService::new(IncrementalBackend::new);
-    let backend = service.inner();
-
-    // Initialize the server
-    let init_params = InitializeParams::default();
-    let result = backend.initialize(init_params).await.unwrap();
-    assert!(result.capabilities.completion_provider.is_some());
-
-    // Open a document with a simple function
-    let uri = test_uri();
-    backend
-        .did_open(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: "verum".to_string(),
-                version: 1,
-                text: "fn main() {\n    let x = 5;\n    \n}".to_string(),
-            },
-        })
-        .await;
-
-    // Request completion
-    let completion_response = backend
-        .completion(CompletionParams {
-            text_document_position: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position {
-                    line: 2,
-                    character: 4,
-                },
-            },
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-            context: None,
-        })
-        .await
-        .unwrap();
-
-    // Should have completions (keywords, types, etc.)
-    assert!(completion_response.is_some());
-    if let Some(CompletionResponse::Array(items)) = completion_response {
-        assert!(!items.is_empty());
-        // Check for at least one keyword
-        assert!(items.iter().any(|item| item.label == "fn"));
+fn position(uri: &Url, line: u32, column: u32) -> TextDocumentPositionParams {
+    TextDocumentPositionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        position: Position::new(line, column),
     }
 }
 
-#[tokio::test]
-async fn test_hover_shows_type_info() {
-    let (service, _socket) = LspService::new(IncrementalBackend::new);
-    let backend = service.inner();
-
-    let init_params = InitializeParams::default();
-    backend.initialize(init_params).await.unwrap();
-
-    let uri = test_uri();
-    backend
-        .did_open(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: "verum".to_string(),
-                version: 1,
-                text: "fn add(x: Int, y: Int) -> Int {\n    x + y\n}".to_string(),
-            },
-        })
-        .await;
-
-    // Hover over function name
-    let hover_response = backend
-        .hover(HoverParams {
-            text_document_position_params: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position {
-                    line: 0,
-                    character: 3,
-                },
-            },
-            work_done_progress_params: Default::default(),
+async fn open(server: &Backend, uri: &Url, source: &str, fmt: serde_json::Value) {
+    let result = server
+        .initialize(InitializeParams {
+            initialization_options: Some(json!({"lint": {"enabled": false}, "fmt": fmt})),
+            ..Default::default()
         })
         .await
         .unwrap();
-
-    // Should show function signature
-    if let Some(hover) = hover_response
-        && let HoverContents::Markup(markup) = hover.contents
-    {
-        assert!(markup.value.contains("add"));
-    }
+    assert!(matches!(
+        result.capabilities.text_document_sync,
+        Some(TextDocumentSyncCapability::Options(
+            TextDocumentSyncOptions {
+                change: Some(TextDocumentSyncKind::INCREMENTAL),
+                ..
+            }
+        ))
+    ));
+    server
+        .did_open(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem::new(uri.clone(), "verum".into(), 1, source.into()),
+        })
+        .await;
 }
 
-#[tokio::test]
-async fn test_goto_definition() {
-    let (service, _socket) = LspService::new(IncrementalBackend::new);
-    let backend = service.inner();
-
-    backend
-        .initialize(InitializeParams::default())
-        .await
-        .unwrap();
-
-    let uri = test_uri();
-    backend
-        .did_open(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: "verum".to_string(),
-                version: 1,
-                text: "fn test() -> Int { 42 }\nfn main() {\n    test()\n}".to_string(),
-            },
-        })
-        .await;
-
-    // Go to definition of 'test' call
-    let def_response = backend
-        .goto_definition(GotoDefinitionParams {
-            text_document_position_params: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position {
-                    line: 2,
-                    character: 4,
-                },
-            },
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-        })
-        .await
-        .unwrap();
-
-    // Should find the definition
-    assert!(def_response.is_some());
-}
-
-#[tokio::test]
-async fn test_find_references() {
-    let (service, _socket) = LspService::new(IncrementalBackend::new);
-    let backend = service.inner();
-
-    backend
-        .initialize(InitializeParams::default())
-        .await
-        .unwrap();
-
-    let uri = test_uri();
-    backend
-        .did_open(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: "verum".to_string(),
-                version: 1,
-                text: "fn helper() -> Int { 1 }\nfn main() {\n    helper()\n    helper()\n}"
-                    .to_string(),
-            },
-        })
-        .await;
-
-    // Find references to 'helper'
-    let refs_response = backend
-        .references(ReferenceParams {
-            text_document_position: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position {
-                    line: 0,
-                    character: 3,
-                },
-            },
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-            context: ReferenceContext {
-                include_declaration: true,
-            },
-        })
-        .await
-        .unwrap();
-
-    // Should find multiple references
-    if let Some(refs) = refs_response {
-        assert!(refs.len() >= 2); // At least definition + one usage
-    }
-}
-
-#[tokio::test]
-async fn test_rename_symbol() {
-    let (service, _socket) = LspService::new(IncrementalBackend::new);
-    let backend = service.inner();
-
-    backend
-        .initialize(InitializeParams::default())
-        .await
-        .unwrap();
-
-    let uri = test_uri();
-    backend
-        .did_open(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: "verum".to_string(),
-                version: 1,
-                text: "fn old_name() -> Int { 42 }\nfn main() {\n    old_name()\n}".to_string(),
-            },
-        })
-        .await;
-
-    // Prepare rename
-    let prepare_response = backend
-        .prepare_rename(TextDocumentPositionParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
-            position: Position {
-                line: 0,
-                character: 3,
-            },
-        })
-        .await
-        .unwrap();
-
-    assert!(prepare_response.is_some());
-
-    // Execute rename
-    let rename_response = backend
-        .rename(RenameParams {
-            text_document_position: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position {
-                    line: 0,
-                    character: 3,
-                },
-            },
-            new_name: "new_name".to_string(),
-            work_done_progress_params: Default::default(),
-        })
-        .await
-        .unwrap();
-
-    // Note: rename might return None if symbol table isn't fully populated
-    // This is expected behavior for incremental parsing where symbol resolution
-    // might not be complete. The important thing is no panic occurs.
-    if let Some(edit) = rename_response {
-        // If we got edits, they should contain changes
-        assert!(edit.changes.is_some() || edit.document_changes.is_some());
-    }
-}
-
-#[tokio::test]
-async fn test_formatting() {
-    let (service, _socket) = LspService::new(IncrementalBackend::new);
-    let backend = service.inner();
-
-    backend
-        .initialize(InitializeParams::default())
-        .await
-        .unwrap();
-
-    let uri = test_uri();
-    let unformatted_code = "fn main(){let x=5;let y=10;}";
-    backend
-        .did_open(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: "verum".to_string(),
-                version: 1,
-                text: unformatted_code.to_string(),
-            },
-        })
-        .await;
-
-    // Format document
-    let format_response = backend
-        .formatting(DocumentFormattingParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
-            options: FormattingOptions {
-                tab_size: 4,
-                insert_spaces: true,
-                ..Default::default()
-            },
-            work_done_progress_params: Default::default(),
-        })
-        .await
-        .unwrap();
-
-    // Should return formatting edits
-    assert!(format_response.is_some());
-}
-
-#[tokio::test]
-async fn test_incremental_updates() {
-    let (service, _socket) = LspService::new(IncrementalBackend::new);
-    let backend = service.inner();
-
-    backend
-        .initialize(InitializeParams::default())
-        .await
-        .unwrap();
-
-    let uri = test_uri();
-    backend
-        .did_open(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: "verum".to_string(),
-                version: 1,
-                text: "fn main() {}".to_string(),
-            },
-        })
-        .await;
-
-    // Make incremental change
-    backend
+async fn change_names(server: &Backend, uri: &Url, ranges: &[Range]) {
+    server
         .did_change(DidChangeTextDocumentParams {
-            text_document: VersionedTextDocumentIdentifier {
-                uri: uri.clone(),
-                version: 2,
-            },
-            content_changes: vec![TextDocumentContentChangeEvent {
-                range: Some(Range {
-                    start: Position {
-                        line: 0,
-                        character: 3,
-                    },
-                    end: Position {
-                        line: 0,
-                        character: 7,
-                    },
-                }),
-                range_length: Some(4),
-                text: "test".to_string(),
-            }],
+            text_document: VersionedTextDocumentIdentifier::new(uri.clone(), 2),
+            content_changes: ranges
+                .iter()
+                .map(|range| TextDocumentContentChangeEvent {
+                    range: Some(*range),
+                    range_length: Some(3),
+                    text: "answer".into(),
+                })
+                .collect(),
         })
         .await;
+}
 
-    // Request completion after change
-    let completion_response = backend
-        .completion(CompletionParams {
-            text_document_position: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position {
-                    line: 0,
-                    character: 10,
-                },
+#[tokio::test]
+async fn concurrent_requests_and_rename_see_both_updated_occurrences() {
+    let (service, _socket) = service();
+    let server = service.inner();
+    let uri = Url::parse("file:///requests.vr").unwrap();
+    let source = "fn old() -> Int { 42 }\nfn caller() -> Int {\n    old()\n}\n";
+    open(server, &uri, source, json!({"enabled": false})).await;
+    change_names(
+        server,
+        &uri,
+        &[
+            Range::new(Position::new(0, 3), Position::new(0, 6)),
+            Range::new(Position::new(2, 4), Position::new(2, 7)),
+        ],
+    )
+    .await;
+
+    let call = position(&uri, 2, 6);
+    let (completion, hover, definition, references) = tokio::join!(
+        server.completion(CompletionParams {
+            text_document_position: position(&uri, 2, 4),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None
+        }),
+        server.hover(HoverParams {
+            text_document_position_params: call.clone(),
+            work_done_progress_params: Default::default(),
+        }),
+        server.goto_definition(GotoDefinitionParams {
+            text_document_position_params: call.clone(),
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        }),
+        server.references(ReferenceParams {
+            text_document_position: call.clone(),
+            context: ReferenceContext {
+                include_declaration: true
             },
             work_done_progress_params: Default::default(),
             partial_result_params: Default::default(),
-            context: None,
         })
-        .await
-        .unwrap();
-
-    // Should still get completions after incremental update
-    assert!(completion_response.is_some());
-}
-
-#[tokio::test]
-async fn test_concurrent_requests() {
-    let (service, _socket) = LspService::new(IncrementalBackend::new);
-    let backend = std::sync::Arc::new(service.inner());
-
-    backend
-        .initialize(InitializeParams::default())
-        .await
-        .unwrap();
-
-    let uri = test_uri();
-    backend
-        .did_open(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: "verum".to_string(),
-                version: 1,
-                text: "fn func1() {}\nfn func2() {}\nfn main() {}".to_string(),
-            },
-        })
-        .await;
-
-    // Make concurrent LSP requests
-    let backend1 = backend.clone();
-    let backend2 = backend.clone();
-    let backend3 = backend.clone();
-    let uri1 = uri.clone();
-    let uri2 = uri.clone();
-    let uri3 = uri.clone();
-
-    let (r1, r2, r3) = tokio::join!(
-        async move {
-            backend1
-                .completion(CompletionParams {
-                    text_document_position: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier { uri: uri1 },
-                        position: Position {
-                            line: 2,
-                            character: 10,
-                        },
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: None,
-                })
-                .await
-        },
-        async move {
-            backend2
-                .hover(HoverParams {
-                    text_document_position_params: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier { uri: uri2 },
-                        position: Position {
-                            line: 0,
-                            character: 3,
-                        },
-                    },
-                    work_done_progress_params: Default::default(),
-                })
-                .await
-        },
-        async move {
-            backend3
-                .goto_definition(GotoDefinitionParams {
-                    text_document_position_params: TextDocumentPositionParams {
-                        text_document: TextDocumentIdentifier { uri: uri3 },
-                        position: Position {
-                            line: 1,
-                            character: 3,
-                        },
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                })
-                .await
-        }
     );
+    let items = match completion.unwrap().expect("completion after rename") {
+        CompletionResponse::Array(items) => items,
+        CompletionResponse::List(list) => list.items,
+    };
+    assert!(items.iter().any(|item| item.label == "answer"));
+    assert!(!items.iter().any(|item| item.label == "old"));
+    let HoverContents::Markup(content) = hover.unwrap().expect("call hover").contents else {
+        panic!("missing signature");
+    };
+    assert!(
+        content.value.contains("answer") && content.value.contains("Int"),
+        "{}",
+        content.value
+    );
+    let GotoDefinitionResponse::Scalar(location) = definition.unwrap().expect("resolved call")
+    else {
+        panic!("expected a single function declaration");
+    };
+    assert_eq!(location.uri, uri);
+    assert_eq!(location.range.start.line, 0);
 
-    // All requests should succeed
-    assert!(r1.is_ok());
-    assert!(r2.is_ok());
-    assert!(r3.is_ok());
-}
-
-#[tokio::test]
-async fn test_performance_large_file() {
-    use std::time::Instant;
-
-    let (service, _socket) = LspService::new(IncrementalBackend::new);
-    let backend = service.inner();
-
-    backend
-        .initialize(InitializeParams::default())
-        .await
-        .unwrap();
-
-    // Generate a large file with many functions
-    let mut large_code = String::new();
-    for i in 0..1000 {
-        large_code.push_str(&format!("fn func{}() {{ return {}; }}\n", i, i));
+    let expected = [
+        Range::new(Position::new(0, 3), Position::new(0, 9)),
+        Range::new(Position::new(2, 4), Position::new(2, 10)),
+    ];
+    let references = references.unwrap().expect("references");
+    assert_eq!(references.len(), expected.len());
+    for range in expected {
+        assert!(
+            references.contains(&Location::new(uri.clone(), range)),
+            "{references:?}"
+        );
     }
 
-    let uri = test_uri();
-    let start = Instant::now();
-
-    backend
-        .did_open(DidOpenTextDocumentParams {
-            text_document: TextDocumentItem {
-                uri: uri.clone(),
-                language_id: "verum".to_string(),
-                version: 1,
-                text: large_code,
-            },
-        })
-        .await;
-
-    let open_time = start.elapsed();
-    println!("Large file open time: {:?}", open_time);
-
-    // Test completion performance
-    let start = Instant::now();
-    let _completion = backend
-        .completion(CompletionParams {
-            text_document_position: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position {
-                    line: 500,
-                    character: 10,
-                },
-            },
+    server
+        .prepare_rename(call.clone())
+        .await
+        .unwrap()
+        .expect("renamable call");
+    let workspace = server
+        .rename(RenameParams {
+            text_document_position: call,
+            new_name: "result_value".into(),
             work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-            context: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+        .expect("rename");
+    let changes = workspace.changes.unwrap();
+    assert_eq!(changes.len(), 1);
+    let edits = &changes[&uri];
+    assert_eq!(edits.len(), expected.len());
+    for range in expected {
+        assert!(edits.contains(&TextEdit::new(range, "result_value".into())));
+    }
+}
 
-    let completion_time = start.elapsed();
-    println!("Completion time on large file: {:?}", completion_time);
+#[tokio::test]
+async fn completion_in_a_large_file_includes_a_new_declaration_and_drops_it_on_close() {
+    let (service, _socket) = service();
+    let server = service.inner();
+    let uri = Url::parse("file:///completions.vr").unwrap();
+    let mut source = "fn old() {}\n".to_owned();
+    for index in 1..1000 {
+        source.push_str(&format!("fn func{index}() {{}}\n"));
+    }
+    open(server, &uri, &source, json!({"enabled": false})).await;
+    change_names(
+        server,
+        &uri,
+        &[Range::new(Position::new(0, 3), Position::new(0, 6))],
+    )
+    .await;
+    let params = CompletionParams {
+        text_document_position: position(&uri, 999, 0),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+        context: None,
+    };
+    let items = match server.completion(params.clone()).await.unwrap().unwrap() {
+        CompletionResponse::Array(items) => items,
+        CompletionResponse::List(list) => list.items,
+    };
+    for name in ["answer", "func500", "func999"] {
+        assert!(
+            items.iter().any(|item| item.label == name),
+            "missing {name}"
+        );
+    }
+    assert!(!items.iter().any(|item| item.label == "old"));
+    server
+        .did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri },
+        })
+        .await;
+    assert!(server.completion(params).await.unwrap().is_none());
+}
 
-    // Should respond within 100ms target
-    assert!(
-        completion_time.as_millis() < 100,
-        "Completion took too long: {:?}",
-        completion_time
+#[cfg(unix)]
+#[tokio::test]
+async fn formatter_receives_the_edited_source_and_replaces_the_current_range() {
+    use std::os::unix::fs::PermissionsExt;
+    // Probe only the process boundary. cli_format_unification covers the formatter itself.
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("formatter");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+[ "$1" = fmt ] && [ "$2" = --stdin ] || exit 1
+[ "$(cat)" = "fn answer(){}" ] || exit 2
+printf 'fn answer() {}\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (service, _socket) = service();
+    let server = service.inner();
+    let uri = Url::parse("file:///format.vr").unwrap();
+    open(
+        server,
+        &uri,
+        "fn old(){}",
+        json!({"enabled":true, "binary":binary}),
+    )
+    .await;
+    change_names(
+        server,
+        &uri,
+        &[Range::new(Position::new(0, 3), Position::new(0, 6))],
+    )
+    .await;
+    let edits = server
+        .formatting(DocumentFormattingParams {
+            text_document: TextDocumentIdentifier { uri },
+            options: FormattingOptions::default(),
+            work_done_progress_params: Default::default(),
+        })
+        .await
+        .unwrap()
+        .expect("one formatter edit");
+    assert_eq!(
+        edits,
+        [TextEdit::new(
+            Range::new(Position::new(0, 0), Position::new(0, 13)),
+            "fn answer() {}\n".into()
+        )]
     );
 }
