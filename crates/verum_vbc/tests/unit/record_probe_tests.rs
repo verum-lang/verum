@@ -216,8 +216,22 @@ fn measure_archived_descriptor_lookup() {
     use std::{hint::black_box, time::Instant};
     let path = std::env::var_os("VERUM_TEST_FROZEN_STDLIB").expect("archive path");
     let archive = crate::archive::read_archive_from_file(path).unwrap();
-    for name in ["core.base", "core.collections", "core.math", "core.sys.linux"] {
-        let module = archive.load_module(name).unwrap();
+    // The archive can target a different OS than the test runner. Exercise
+    // its largest system descriptor table, and fail on any decode error.
+    let system = archive.index.iter()
+        .filter(|entry| entry.name == "core.sys" || entry.name.starts_with("core.sys."))
+        .map(|entry| {
+            let module = archive.load_module(&entry.name).unwrap();
+            (entry.name.as_str(), module.types.len())
+        })
+        .filter(|(_, count)| *count > 0)
+        .max_by_key(|&(name, count)| (count, name))
+        .expect("the archive must contain a system module with type descriptors");
+    for name in ["core.base", "core.collections", "core.math", system.0] {
+        let mut module = archive.load_module(name).unwrap();
+        // Decoding can itself consult the index. A mutable borrow invalidates
+        // it, just as it does when a builder prepares to edit descriptors.
+        let _ = module.types.as_mut_slice();
         let mut probes: Vec<_> = module.types.iter().map(|descriptor| descriptor.id).collect();
         assert!(!probes.is_empty());
         let n = probes.len();
@@ -235,7 +249,10 @@ fn measure_archived_descriptor_lookup() {
         let names = |module: &VbcModule| {
             probes.iter().map(|&id| module.get_type(id).map(|d| d.name)).collect::<Vec<_>>()
         };
-        let expected = names(&module);
+        let expected: verum_common::List<_> = probes.iter().map(|&id| {
+            module.types.iter().find(|desc| desc.id == id).map(|desc| desc.name)
+        }).collect();
+        assert_eq!(names(&module).as_slice(), expected.as_slice());
         let measure = |module: &VbcModule| {
             let start = Instant::now();
             let mut sum = 0u64;
@@ -253,7 +270,7 @@ fn measure_archived_descriptor_lookup() {
         let start = Instant::now();
         module.prepare_type_lookups();
         let build = start.elapsed();
-        assert_eq!(names(&module), expected);
+        assert_eq!(names(&module).as_slice(), expected.as_slice());
         let (indexed, _, after) = measure(&module);
         assert_eq!(before, after);
         eprintln!("{name}: {n} descriptors, {count} lookups, build={build:?}, linear={linear:?}, indexed={indexed:?}");
