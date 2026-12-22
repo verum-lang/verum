@@ -322,43 +322,91 @@ fn the_selected_target_owns_the_system_calling_convention() {
 #[test]
 fn windows_metadata_permissions_follow_the_linked_symbol() {
     use verum_ast::cfg::TargetConfig;
-    use verum_vbc::interpreter::permission::{PermissionDecision, PermissionScope};
+    use verum_vbc::interpreter::permission::{
+        PermissionDecision,
+        PermissionScope::{FileSystem, FsRead, FsWrite},
+    };
     use verum_vbc::interpreter::{Interpreter, InterpreterError};
 
     // The policy must run before library resolution. Use a nonexistent
     // provider so a broken gate cannot reach an OS operation during a test.
-    for (symbol, params, args) in [
-        ("FindFirstFileW", "path: *const UInt16, data: *mut Byte", "0 as *const UInt16, 0 as *mut Byte"),
-        ("FindNextFileW", "search: ISize, data: *mut Byte", "0 as ISize, 0 as *mut Byte"),
-        ("GetCurrentDirectoryW", "size: UInt32, data: *mut Byte", "0 as UInt32, 0 as *mut Byte"),
-        ("SetCurrentDirectoryW", "path: *const UInt16", "0 as *const UInt16"),
-        ("GetFinalPathNameByHandleW", "handle: ISize, data: *mut Byte, size: UInt32, flags: UInt32", "0 as ISize, 0 as *mut Byte, 0 as UInt32, 0 as UInt32"),
-        ("DeviceIoControl", "handle: ISize, request: UInt32, input: *const Byte, size: UInt32, data: *mut Byte, length: UInt32, count: *mut Byte, pending: *mut Byte", "0 as ISize, 0 as UInt32, 0 as *const Byte, 0 as UInt32, 0 as *mut Byte, 0 as UInt32, 0 as *mut Byte, 0 as *mut Byte"),
-        ("FindClose", "search: ISize", "0 as ISize"),
-        ("RemoveDirectoryW", "path: *const UInt16", "0 as *const UInt16"),
-        ("DeleteFileW", "path: *const UInt16", "0 as *const UInt16"),
+    for (symbol, expected, params, args) in [
+        (
+            "FindFirstFileW",
+            FsRead,
+            "path: *const UInt16, data: *mut Byte",
+            "0 as *const UInt16, 0 as *mut Byte",
+        ),
+        (
+            "FindNextFileW",
+            FsRead,
+            "search: ISize, data: *mut Byte",
+            "0 as ISize, 0 as *mut Byte",
+        ),
+        (
+            "GetCurrentDirectoryW",
+            FsRead,
+            "size: UInt32, data: *mut Byte",
+            "0 as UInt32, 0 as *mut Byte",
+        ),
+        (
+            "SetCurrentDirectoryW",
+            FsWrite,
+            "path: *const UInt16",
+            "0 as *const UInt16",
+        ),
+        (
+            "GetFinalPathNameByHandleW",
+            FsRead,
+            "handle: ISize, data: *mut Byte, size: UInt32, flags: UInt32",
+            "0 as ISize, 0 as *mut Byte, 0 as UInt32, 0 as UInt32",
+        ),
+        (
+            "DeviceIoControl",
+            FileSystem,
+            "handle: ISize, request: UInt32, input: *const Byte, size: UInt32, data: *mut Byte, length: UInt32, count: *mut Byte, pending: *mut Byte",
+            "0 as ISize, 0 as UInt32, 0 as *const Byte, 0 as UInt32, 0 as *mut Byte, 0 as UInt32, 0 as *mut Byte, 0 as *mut Byte",
+        ),
+        ("FindClose", FsRead, "search: ISize", "0 as ISize"),
+        (
+            "RemoveDirectoryW",
+            FsWrite,
+            "path: *const UInt16",
+            "0 as *const UInt16",
+        ),
+        (
+            "DeleteFileW",
+            FsWrite,
+            "path: *const UInt16",
+            "0 as *const UInt16",
+        ),
         (
             "MoveFileExW",
+            FsWrite,
             "src: *const UInt16, dst: *const UInt16, flags: UInt32",
             "0 as *const UInt16, 0 as *const UInt16, 1 as UInt32",
         ),
         (
             "CreateHardLinkW",
+            FsWrite,
             "dst: *const UInt16, src: *const UInt16, attrs: *const Byte",
             "0 as *const UInt16, 0 as *const UInt16, 0 as *const Byte",
         ),
         (
             "CreateDirectoryW",
+            FsWrite,
             "path: *const UInt16, attributes: *const Byte",
             "0 as *const UInt16, 0 as *const Byte",
         ),
         (
             "GetFileInformationByHandle",
+            FsRead,
             "file: ISize, data: *mut Byte",
             "0 as ISize, 0 as *mut Byte",
         ),
         (
             "GetFileInformationByHandleEx",
+            FsRead,
             "file: ISize, kind: Int32, data: *mut Byte, size: UInt32",
             "0 as ISize, 9_i32, 0 as *mut Byte, 0_u32",
         ),
@@ -405,15 +453,15 @@ fn windows_metadata_permissions_follow_the_linked_symbol() {
                     .find_function_by_name("core.metadata_client.probe")
                     .unwrap();
                 let mut vm = Interpreter::new(std::sync::Arc::new(image));
-                vm.state.set_permission_policy(|scope, target| {
-                    assert_eq!(scope, PermissionScope::FileSystem);
+                vm.state.set_permission_policy(move |scope, target| {
+                    assert_eq!(scope, expected, "{symbol}, rename={rename}");
                     assert_eq!(target, 0);
                     PermissionDecision::Deny
                 });
                 let denied = vm.execute_function(entry).unwrap_err();
                 assert!(
                     matches!(&denied, InterpreterError::Panic { message }
-                    if *message == format!("permission denied: FFI call to `{symbol}` requires FileSystem grant")),
+                    if *message == format!("permission denied: FFI call to `{symbol}` requires {expected:?} grant")),
                     "{symbol}, rename={rename}: {denied:?}"
                 );
                 assert_eq!(vm.state.permission_router.stats.policy_invocations, 1);
