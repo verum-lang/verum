@@ -4484,17 +4484,7 @@ impl TypeChecker {
         args: &[Expr],
     ) -> crate::Result<Option<bool>> {
         use verum_vbc::intrinsics::registry::IndexedListOperation;
-        let Some(operation) = self.selected_indexed_list_operation(span, member, args.len()) else {
-            return Ok(None);
-        };
-        let Some(Type::Reference {
-            mutable: true,
-            inner,
-        }) = self.type_registry.declared_receiver(span)
-        else {
-            return Ok(None);
-        };
-        let Some(element) = self.declared_list_element(inner) else {
+        let Some((operation, element)) = self.selected_indexed_list_operation(span, member, args.len()) else {
             return Ok(None);
         };
         let Some(Type::Function {

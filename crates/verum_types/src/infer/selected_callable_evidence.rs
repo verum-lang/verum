@@ -2758,7 +2758,7 @@ impl TypeChecker {
         site: Span,
         method: &verum_ast::Ident,
         arity: usize,
-    ) -> Option<verum_vbc::intrinsics::registry::IndexedListOperation> {
+    ) -> Option<(verum_vbc::intrinsics::registry::IndexedListOperation, Type)> {
         use verum_common::well_known_types::WellKnownType;
         use verum_vbc::intrinsics::registry::IndexedListOperation;
         let operation = IndexedListOperation::select(WellKnownType::List, method.as_str(), arity)?;
@@ -2778,16 +2778,62 @@ impl TypeChecker {
         if selected != module
             || *location != function.span
             || function.name.name != method.name
-            || function.body.is_none()
         {
             return None;
+        }
+        if function.body.is_none() {
+            // A body-free header has a projection receiver, never a general
+            // proof of receiver provenance. Only the registered runtime
+            // operation can recover the origins stored in its slots.
+            // Keep the ordinary declared_receiver boundary intact.
+            if operation != IndexedListOperation::Remove || function.span.is_empty() {
+                return None;
+            }
+            let inner = self.type_registry.projection_receiver(site)?;
+            let (owner, [element]) = self.conversion_nominal_head(inner)? else { return None };
+            if owner.rsplit_once('.')?.0 != module.as_str()
+                || self.declared_runtime_storage_carrier(&owner) != Some(WellKnownType::List)
+            {
+                return None;
+            }
+            let metadata = self.core_metadata.as_deref()?;
+            let key = verum_common::qualified_name::qualify_module_name(&owner, method.as_str());
+            let descriptor = metadata.get_function(key.as_str())?;
+            if metadata.version() != crate::core_metadata::CORE_METADATA_VERSION
+                || descriptor.name.as_str().rsplit('.').next() != Some(method.as_str())
+                || descriptor.intrinsic_id.is_some() || descriptor.is_const
+                || descriptor.source_signature.as_ref() != Some(&**function)
+                || descriptor.origin_module_path.as_ref().unwrap_or(&descriptor.module_path) != module
+                || Self::metadata_declaring_key(Self::metadata_function_owner(descriptor, metadata)?) != owner
+            {
+                return None;
+            }
+            let mut found = false;
+            for (position, source) in metadata.get_inherent_implementations(owner.as_str())?.iter().enumerate() {
+                if source.origin_module() != module.as_str() { continue; }
+                let declaration = source.declaration_ref().ok()?;
+                for item in &declaration.items {
+                    let verum_ast::decl::ImplItemKind::Function(candidate) = &item.kind else { continue };
+                    if candidate.span != function.span { continue; }
+                    if found || !self.cfg_evaluator.should_include(&item.attributes) || candidate != &**function
+                        || !self.metadata_inherent_receipts.contains(&(owner.clone(), position))
+                        || IndexedListOperation::declaration(module, declaration, candidate) != Some(operation)
+                    {
+                        return None;
+                    }
+                    found = true;
+                }
+            }
+            return found.then(|| (operation, element.clone()));
         }
         let source = self.selected_callable_source(site, module, function)?;
         let ItemKind::Impl(owner) = &source.source.module().items[source.item].kind else {
             return None;
         };
+        let Type::Reference { mutable: true, inner } = self.type_registry.declared_receiver(site)?
+        else { return None };
         (IndexedListOperation::declaration(module, owner, function) == Some(operation))
-            .then_some(operation)
+            .then_some((operation, self.declared_list_element(inner)?))
     }
 
     /// Resolve in the checker's call-site environment before traversing a

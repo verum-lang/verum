@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: list, borrowing, noescape
+
+module external.list_reject_removed_local;
+
+fn escape() -> &mut Int {
+    let mut local: Int = 1;
+    let mut refs: List<&mut Int> = [&mut local];
+    refs.remove(0)
+}
+
+fn main() -> Int { *escape() }

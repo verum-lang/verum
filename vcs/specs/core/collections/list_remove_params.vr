@@ -1,0 +1,24 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: list, borrowing, noescape
+
+module external.list_remove_params;
+
+fn update(params: List<&mut Int>) {
+    let mut refs = params;
+    let first = refs.remove(0);
+    *first = 4;
+    let second = refs.remove(0);
+    *second = 5;
+}
+
+fn main() -> Int {
+    let mut a = 0;
+    let mut b = 0;
+    let refs: List<&mut Int> = [&mut a, &mut b];
+    update(refs);
+    assert(a == 4 && b == 5);
+    0
+}
