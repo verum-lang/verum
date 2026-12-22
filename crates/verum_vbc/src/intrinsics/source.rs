@@ -2,6 +2,10 @@
 use std::borrow::Cow;
 use verum_ast::{Expr, ExprKind, LiteralKind, PathSegment};
 
+/// Historical selectors for a read operation which has no implementation.
+/// These names are diagnostics only. They must never resolve to GRAD_CUSTOM.
+pub const UNSUPPORTED_GRAD_LOOKUPS: &[&str] = &["GRAD_GET_VJP_RULE", "GRAD_GET_JVP_RULE"];
+
 /// Operations implemented as field access on a known source carrier.
 /// Their names are independent of any runtime opcode number.
 pub const CELL_OPERATIONS: &[&str] = &[

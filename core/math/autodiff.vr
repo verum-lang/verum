@@ -986,19 +986,6 @@ public type OpType is
     | Transpose
     | Custom(Text);
 
-implement OpType {
-    // Get default VJP rule for this operation
-    fn default_vjp(&self) -> Maybe<VJPRule> {
-        // VJP rules are registered by @vjp_rule attribute
-        @vbc(GRAD_GET_VJP_RULE, self)
-    }
-
-    // Get default JVP rule for this operation
-    fn default_jvp(&self) -> Maybe<JVPRule> {
-        @vbc(GRAD_GET_JVP_RULE, self)
-    }
-}
-
 // VJP rule handle (opaque)
 public type VJPRule is (U64);
 
@@ -1063,59 +1050,77 @@ implement MemoryTracker {
     }
 }
 
-// Compute graph for tracking operations
+// An external input has no producing operation. Its ID is still bound, so
+// an operation recorded later cannot retroactively change its meaning.
+type TensorOrigin is External | Produced(NodeId);
+
+public type GraphRecordError is
+    | OutputAlreadyBound(AutodiffTensorId)
+    | OutputIsInput(AutodiffTensorId);
+
+// An append-only graph in evaluation order. Node zero is a real operation.
 public type ComputeGraph is {
     nodes: List<GraphNode>,
     edges: List<GraphEdge>,
+    origins: Map<AutodiffTensorId, TensorOrigin>,
     checkpoints: Map<NodeId, CheckpointData>,
     memory_tracker: MemoryTracker,
 };
 
 implement ComputeGraph {
-    fn new() -> Self {
+    public fn new() -> Self {
         ComputeGraph {
             nodes: List.new(),
             edges: List.new(),
+            origins: Map.new(),
             checkpoints: Map.new(),
             memory_tracker: MemoryTracker.new(),
         }
     }
 
-    // Record an operation in the graph
-    fn record_op(&mut self, op: OpType, inputs: &[AutodiffTensorId], output: AutodiffTensorId) {
+    public fn node_count(&self) -> USize { self.nodes.len() as USize }
+
+    // Preserve operand order and multiplicity for repeated inputs such as x*x.
+    public fn dependency_edges(&self) -> &[GraphEdge] { self.edges.as_slice() }
+
+    // The caller supplies any resolved rule handles. Recording topology must
+    // never register a new derivative rule or execute a backward pass.
+    public fn record_op(
+        &mut self, op: OpType, inputs: &[AutodiffTensorId], output: AutodiffTensorId,
+        vjp_rule: Maybe<VJPRule>, jvp_rule: Maybe<JVPRule>,
+    ) -> Result<NodeId, GraphRecordError> {
+        // Validate before reserving any leaf or appending an edge.
+        if self.origins.contains_key(output) {
+            return Result.Err(GraphRecordError.OutputAlreadyBound(output));
+        }
+        for input in inputs {
+            if input.0 == output.0 {
+                return Result.Err(GraphRecordError.OutputIsInput(output));
+            }
+        }
         let node_id = NodeId(self.nodes.len() as USize);
         let mut recorded_inputs: List<AutodiffTensorId> = List.with_capacity(inputs.len());
         for input in inputs {
             recorded_inputs.push(*input);
+            match self.origins.get(*input) {
+                Maybe.Some(TensorOrigin.Produced(producer)) => {
+                    self.edges.push(GraphEdge { from: producer, to: node_id, tensor_id: *input });
+                }
+                Maybe.Some(TensorOrigin.External) => {}
+                Maybe.None => { self.origins.insert(*input, TensorOrigin.External); }
+            }
         }
         let node = GraphNode {
             id: node_id,
             op,
             inputs: recorded_inputs,
             output,
-            vjp_rule: op.default_vjp(),
-            jvp_rule: op.default_jvp(),
+            vjp_rule,
+            jvp_rule,
         };
         self.nodes.push(node);
-
-        // Add edges
-        for input in inputs {
-            self.edges.push(GraphEdge {
-                from: self.find_producing_node(*input),
-                to: node_id,
-                tensor_id: *input,
-            });
-        }
-    }
-
-    // Find node that produces a tensor
-    fn find_producing_node(&self, tensor_id: AutodiffTensorId) -> NodeId {
-        for node in &self.nodes {
-            if node.output == tensor_id {
-                return node.id;
-            }
-        }
-        NodeId(0)  // Input tensor
+        self.origins.insert(output, TensorOrigin.Produced(node_id));
+        Result.Ok(node_id)
     }
 
     // Automatic checkpointing based on memory budget
@@ -1241,8 +1246,6 @@ fn reshape<T: RealField>(x: &DynTensor<T>, shape: &[USize]) -> DynTensor<T> {
 // │ 0xB4 │ GRAD_SYNC │ Synchronize gradients │
 // │ 0xB5 │ GRAD_BACKWARD │ Execute backward pass │
 // │ 0xB6 │ GRAD_ZERO_TANGENT │ Create zero tangent │
-// │ 0xB7 │ GRAD_GET_VJP_RULE │ Get VJP rule for operation │
-// │ 0xB8 │ GRAD_GET_JVP_RULE │ Get JVP rule for operation │
 // └────────┴──────────────────────┴────────────────────────────────────────┘
 
 // =============================================================================

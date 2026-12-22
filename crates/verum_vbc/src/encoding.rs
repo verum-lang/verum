@@ -476,6 +476,29 @@ fn decode_single_destination(data: &[u8], offset: &mut usize, operation: &str) -
     Ok(dst)
 }
 
+/// A registration payload is exactly [destination, primal, VJP].
+/// Callers must bound the input by the end of the ML envelope.
+pub(crate) fn decode_grad_custom(bytes: &[u8], cursor: &mut usize) -> VbcResult<[Reg; 3]> {
+    let mut registers = [Reg(0); 3];
+    for reg in &mut registers {
+        let start = *cursor;
+        *reg = decode_reg(bytes, cursor)?;
+        if reg.0 > Reg::MAX || *cursor - start != reg_size(*reg) {
+            return Err(VbcError::InvalidInstructionEncoding {
+                offset: start,
+                reason: "invalid GRAD_CUSTOM register".into(),
+            });
+        }
+    }
+    if *cursor != bytes.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: *cursor,
+            reason: "GRAD_CUSTOM requires one destination and two input registers".into(),
+        });
+    }
+    Ok(registers)
+}
+
 /// Decode the full operand envelope for a seeded forward scope or its result.
 pub fn decode_jvp_registers(data: &[u8]) -> VbcResult<[Reg; 3]> {
     use crate::instruction::MlSubOpcode;

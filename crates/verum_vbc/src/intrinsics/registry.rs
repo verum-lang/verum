@@ -13311,26 +13311,8 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         mlir_op: Some("verum.grad_scope_pop"),
         doc: "Pop gradient recording scope",
     },
-    Intrinsic {
-        name: "GRAD_GET_VJP_RULE",
-        category: IntrinsicCategory::Autodiff,
-        hints: &[IntrinsicHint::Pure],
-        param_count: 1,  // function
-        return_count: 1, // vjp rule
-        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::GradCustom),
-        mlir_op: Some("verum.grad_get_vjp_rule"),
-        doc: "Get VJP rule for a differentiable function",
-    },
-    Intrinsic {
-        name: "GRAD_GET_JVP_RULE",
-        category: IntrinsicCategory::Autodiff,
-        hints: &[IntrinsicHint::Pure],
-        param_count: 1,  // function
-        return_count: 1, // jvp rule
-        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::GradCustom),
-        mlir_op: Some("verum.grad_get_jvp_rule"),
-        doc: "Get JVP rule for a differentiable function",
-    },
+    // Keyed VJP/JVP lookups have no VBC operation. Never route them
+    // through GRAD_CUSTOM, which mutates the registry and takes two inputs.
     // =========================================================================
     // Distributed Operations (Process Groups)
     // =========================================================================

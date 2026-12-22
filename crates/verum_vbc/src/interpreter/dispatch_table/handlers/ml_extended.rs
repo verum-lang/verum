@@ -185,9 +185,8 @@ fn ml_extended_body(
         // Custom Gradient Operations (0x68-0x6A)
         // ====================================================================
         Some(MlSubOpcode::GradCustom) => {
-            let dst = read_reg(state)?;
-            let forward_fn_reg = read_reg(state)?;
-            let backward_fn_reg = read_reg(state)?;
+            let [dst, forward_fn_reg, backward_fn_reg] =
+                read_operand(state, crate::encoding::decode_grad_custom)?;
 
             // Register custom gradient function pair (forward_fn, vjp_fn)
             let forward_fn = state.get_reg(forward_fn_reg).as_i64() as u32;

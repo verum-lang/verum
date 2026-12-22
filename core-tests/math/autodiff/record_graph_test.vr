@@ -1,0 +1,58 @@
+mount core.math.autodiff.{AutodiffTensorId, ComputeGraph, GraphRecordError, OpType};
+
+@test
+fn graph_edges_retain_only_prior_producers_in_operand_order() {
+    let mut graph = ComputeGraph.new();
+    let x = AutodiffTensorId(70);
+    let y = AutodiffTensorId(13);
+    let a = AutodiffTensorId(2);
+    let b = AutodiffTensorId(8);
+    let c = AutodiffTensorId(7);
+    let d = AutodiffTensorId(9);
+    let e = AutodiffTensorId(10);
+    assert(graph.record_op(OpType.Neg, &[x], a, Maybe.None, Maybe.None).is_ok());
+    assert(graph.record_op(OpType.Exp, &[y], b, Maybe.None, Maybe.None).is_ok());
+    assert(graph.dependency_edges().len() == 0);
+    assert(graph.record_op(OpType.Add, &[a, x], c, Maybe.None, Maybe.None).is_ok());
+    assert(graph.record_op(OpType.Mul, &[a, a], d, Maybe.None, Maybe.None).is_ok());
+    assert(graph.record_op(OpType.Sub, &[d, c], e, Maybe.None, Maybe.None).is_ok());
+    assert(graph.node_count() == 5);
+    let edges = graph.dependency_edges();
+    assert(edges.len() == 5);
+    for i in 0..edges.len() {
+        assert(edges[i].from.0 < edges[i].to.0);
+    }
+    assert(edges[0].from.0 == 0 && edges[0].to.0 == 2 && edges[0].tensor_id.0 == 2);
+    assert(edges[1].from.0 == 0 && edges[1].to.0 == 3 && edges[1].tensor_id.0 == 2);
+    assert(edges[2].from.0 == 0 && edges[2].to.0 == 3 && edges[2].tensor_id.0 == 2);
+    assert(edges[3].from.0 == 3 && edges[3].to.0 == 4 && edges[3].tensor_id.0 == 9);
+    assert(edges[4].from.0 == 2 && edges[4].to.0 == 4 && edges[4].tensor_id.0 == 7);
+}
+
+@test
+fn invalid_output_does_not_bind_inputs_or_change_edges() {
+    let mut graph = ComputeGraph.new();
+    let x = AutodiffTensorId(100);
+    let a = AutodiffTensorId(0);
+    let b = AutodiffTensorId(1);
+    let c = AutodiffTensorId(4);
+    assert(graph.record_op(OpType.Neg, &[x], a, Maybe.None, Maybe.None).is_ok());
+    let duplicate = graph.record_op(OpType.Exp, &[b], a, Maybe.None, Maybe.None);
+    assert(duplicate is Result.Err(GraphRecordError.OutputAlreadyBound(_)));
+    let leaf = graph.record_op(OpType.Neg, &[a], x, Maybe.None, Maybe.None);
+    assert(leaf is Result.Err(GraphRecordError.OutputAlreadyBound(_)));
+    let cycle = graph.record_op(OpType.Add, &[b, c], c, Maybe.None, Maybe.None);
+    assert(cycle is Result.Err(GraphRecordError.OutputIsInput(_)));
+    assert(graph.node_count() == 1 && graph.dependency_edges().len() == 0);
+    assert(graph.record_op(OpType.Neg, &[a], b, Maybe.None, Maybe.None).is_ok());
+    assert(graph.record_op(OpType.Neg, &[b], c, Maybe.None, Maybe.None).is_ok());
+    let edges = graph.dependency_edges();
+    assert(edges.len() == 2);
+    assert(edges[0].from.0 == 0 && edges[0].to.0 == 1);
+    assert(edges[1].from.0 == 1 && edges[1].to.0 == 2);
+}
+
+fn main() {
+    graph_edges_retain_only_prior_producers_in_operand_order();
+    invalid_output_does_not_bind_inputs_or_change_edges();
+}

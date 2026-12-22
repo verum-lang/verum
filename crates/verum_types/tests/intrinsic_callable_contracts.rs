@@ -490,3 +490,17 @@ fn unresolved_vbc_selector_is_a_local_type_error_before_codegen() {
         assert_eq!(checker.synth_expr(&expression).unwrap().ty, Type::uint64(), "{source}");
     }
 }
+
+#[test]
+fn unavailable_gradient_lookups_cannot_register_a_rule() {
+    for name in ["GRAD_GET_VJP_RULE", "GRAD_GET_JVP_RULE"] {
+        for expr in [format!("@vbc({name}, x)"), format!(r#"@intrinsic("{name}", x)"#)] {
+            let found = errors(&format!("fn query(x: Int) -> Int {{ {expr} }}"));
+            assert!(found.iter().any(|e| e.contains(name) && e.contains("lookup")), "{expr}: {found:?}");
+        }
+    }
+    for args in ["x", "x, x, x"] {
+        let found = errors(&format!("fn invalid(x: Int) -> Int {{ @vbc(GRAD_CUSTOM, {args}) }}"));
+        assert!(!found.is_empty(), "{args}");
+    }
+}

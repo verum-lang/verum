@@ -18,30 +18,26 @@
 //!
 //! Task: T1017 / T1046.
 
-use verum_parser::Parser;
+use verum_common::Text;
+use verum_fast_parser::Parser;
 use verum_types::infer::TypeChecker;
 
-fn warnings(code: &str) -> String {
+fn warnings(code: &str) -> Text {
     let mut parser = Parser::new(code);
     let module = parser.parse_module().expect("parse");
     let mut checker = TypeChecker::new();
-    for item in &module.items {
-        if let verum_ast::ItemKind::Type(t) = &item.kind {
-            let _ = checker.register_type_declaration(t);
-        }
-    }
-    for item in &module.items {
-        if let verum_ast::ItemKind::Function(f) = &item.kind {
-            let _ = checker.register_function_signature(f);
-        }
-    }
-    let mut out = String::new();
+    checker.register_builtins();
+    let mut errors = checker.prepare_module_declarations(&module);
+    let mut out = Text::new();
     for item in &module.items {
         if let Err(e) = checker.check_item(item) {
-            out.push_str(&format!("{:?} ", e.to_diagnostic().code()));
+            errors.push(e);
         }
     }
+    errors.extend(checker.take_deferred_errors());
+    assert!(errors.is_empty(), "{code}: {errors:?}");
     for d in checker.diagnostics().iter() {
+        assert!(!d.is_error(), "{code}: {d:?}");
         out.push_str(&format!("{:?} ", d.code()));
     }
     out
@@ -76,7 +72,7 @@ fn sized_numeric_aliases_are_not_warned_about() {
         "Float32", "Float64", "Byte",
     ] {
         let w = warnings(&format!(
-            "fn f() -> Bool {{ let a: {ty} = 1; let b: {ty} = 2; a < b }}\n"
+            "fn f(a: {ty}, b: {ty}) -> Bool {{ a < b }}\n"
         ));
         assert!(
             !w.contains("W0506"),
@@ -86,14 +82,34 @@ fn sized_numeric_aliases_are_not_warned_about() {
     }
 }
 
+#[test]
+fn short_numeric_aliases_from_signatures_keep_value_ordering() {
+    for name in [
+        "U8", "U16", "U32", "U64", "I8", "I16", "I32", "I64", "F32", "F64", "USize", "ISize",
+    ] {
+        let diagnostics = warnings(&format!(
+            "fn increases(first: {name}, second: {name}) -> Bool {{ second > first }}"
+        ));
+        assert!(diagnostics.is_empty(), "{name}: {diagnostics}");
+    }
+}
+
 /// STAYS SILENT: a type that DOES declare an ordering.
 #[test]
 fn a_type_with_ord_is_not_warned_about() {
     let w = warnings(
         "\
+type Ordering is Less | Equal | Greater;
+type Ord is protocol {
+    fn cmp(&self, other: &Self) -> Ordering;
+};
 type Id is { v: Int };
 implement Ord for Id {
-    fn cmp(&self, other: &Id) -> Ordering { self.v.cmp(&other.v) }
+    fn cmp(&self, other: &Id) -> Ordering {
+        if self.v < other.v { Ordering.Less }
+        else if self.v > other.v { Ordering.Greater }
+        else { Ordering.Equal }
+    }
 }
 fn f() -> Bool {
     let a = Id { v: 1 };
@@ -106,4 +122,74 @@ fn f() -> Bool {
         !w.contains("W0506"),
         "a declared ordering is exactly what the warning asks for; got: {w}"
     );
+}
+
+#[test]
+fn ord_with_key_does_not_supply_an_ordering() {
+    let w = warnings(
+        "\
+type Ord is protocol {
+    fn key(&self) -> Int;
+};
+type Id is { v: Int };
+implement Ord for Id {
+    fn key(&self) -> Int { self.v }
+}
+fn f(a: Id, b: Id) -> Bool { a < b }
+",
+    );
+    assert!(w.contains("W0506"), "{w}");
+}
+
+#[test]
+fn ord_with_wrong_result_does_not_supply_an_ordering() {
+    let w = warnings(
+        "\
+type Ord is protocol {
+    fn cmp(&self, other: &Self) -> Int;
+};
+type Id is { v: Int };
+implement Ord for Id {
+    fn cmp(&self, other: &Id) -> Int { self.v - other.v }
+}
+fn f(a: Id, b: Id) -> Bool { a < b }
+",
+    );
+    assert!(w.contains("W0506"), "{w}");
+}
+
+#[test]
+fn ord_with_wrong_argument_does_not_supply_an_ordering() {
+    let w = warnings(
+        "\
+type Ordering is Less | Equal | Greater;
+type Ord is protocol {
+    fn cmp(&self, other: &Int) -> Ordering;
+};
+type Id is { v: Int };
+implement Ord for Id {
+    fn cmp(&self, other: &Int) -> Ordering { Ordering.Less }
+}
+fn f(a: Id, b: Id) -> Bool { a < b }
+",
+    );
+    assert!(w.contains("W0506"), "{w}");
+}
+
+#[test]
+fn ord_with_missing_tags_does_not_supply_an_ordering() {
+    let w = warnings(
+        "\
+type Ordering is Up | Down;
+type Ord is protocol {
+    fn cmp(&self, other: &Self) -> Ordering;
+};
+type Id is { v: Int };
+implement Ord for Id {
+    fn cmp(&self, other: &Id) -> Ordering { Ordering.Up }
+}
+fn f(a: Id, b: Id) -> Bool { a < b }
+",
+    );
+    assert!(w.contains("W0506"), "{w}");
 }

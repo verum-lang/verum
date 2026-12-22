@@ -1094,6 +1094,29 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::Raw { opcode: crate::instruction::Opcode::MlExtended, data }
+                if data.first() == Some(&(crate::instruction::MlSubOpcode::GradCustom as u8)) =>
+            {
+                let mut cursor = 1;
+                let registers = crate::encoding::decode_payload_range(data, &mut cursor)
+                    .and_then(|range| {
+                        if range.end != data.len() {
+                            return Err(VbcError::InvalidInstructionEncoding {
+                                offset: range.end,
+                                reason: "trailing data after GRAD_CUSTOM".into(),
+                            });
+                        }
+                        crate::encoding::decode_grad_custom(&data[range], &mut 0)
+                    });
+                match registers {
+                    Ok(regs) => {
+                        for reg in regs {
+                            self.check_reg(reg, max_reg, &func_name);
+                        }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::Raw { opcode: crate::instruction::Opcode::MlExtended, data }
                 if matches!(data.first().copied().and_then(crate::instruction::MlSubOpcode::from_byte),
                     Some(crate::instruction::MlSubOpcode::HessianBegin | crate::instruction::MlSubOpcode::HessianFinish | crate::instruction::MlSubOpcode::HessianProduct)) =>
             {

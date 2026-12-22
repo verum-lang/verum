@@ -3236,10 +3236,15 @@ impl TypeChecker {
             let name = self.path_to_string(path);
             let leaf = name.as_str().rsplit('.').next().unwrap_or(name.as_str());
             let known = |n: &str| {
+                // The archive can retain short aliases in public signatures,
+                // e.g. instruction_count() -> U64. Use the same normalization
+                // as call compatibility before asking about the runtime type.
+                let n = Type::canonical_primitive(n);
                 crate::integer_hierarchy::IntegerKind::from_name(n).is_some()
                     || matches!(
                         n,
-                        "Float32" | "Float64" | "Byte" | "Int" | "Float" | "Char" | "Text"
+                        "IntSize" | "UIntSize" | "Float32" | "Float64" | "Byte"
+                            | "Int" | "Float" | "Char" | "Text"
                     )
             };
             if known(name.as_str()) || known(leaf) {
@@ -3248,7 +3253,50 @@ impl TypeChecker {
         }
         let has_order = {
             let pc = self.protocol_checker.read();
-            pc.implements_protocol(ty, "Ord") || pc.implements_protocol(ty, "PartialOrd")
+            // Source conformances are registered under their declaration owner.
+            // Preserve protocol identity: an unrelated Ord or a method that
+            // cannot produce the Ordering tags used by VBC proves nothing.
+            let comparable = |name: &Text| {
+                let cmp = Text::from("cmp");
+                let Some(method) = pc.get_protocol(name).and_then(|p| p.methods.get(&cmp)) else {
+                    return false;
+                };
+                use verum_ast::method_dispatch::ReceiverKind;
+                use verum_common::well_known_types::ORDERING_VARIANT_LAYOUT;
+                if !method.dispatch.is_some_and(|d| {
+                    d.receiver == ReceiverKind::SelfRef && !d.is_async && !d.has_generics
+                }) {
+                    return false;
+                }
+                // Protocol signatures retain Self and exclude the receiver.
+                let Type::Function { params, return_type, .. } = &method.ty else {
+                    return false;
+                };
+                if !matches!(params.as_slice(), [Type::Reference { mutable: false, inner }]
+                    if inner.is_declared_self())
+                {
+                    return false;
+                }
+                let result = match return_type.as_ref() {
+                    Type::Named { path, .. } => {
+                        let key = self.path_to_string(path);
+                        if !WKT::Ordering.matches(key.as_str().rsplit('.').next().unwrap_or_default()) {
+                            return false;
+                        }
+                        self.ctx.lookup_type(&key)
+                    }
+                    other => Some(other),
+                };
+                matches!(result, Some(Type::Variant(variants)) if
+                    ORDERING_VARIANT_LAYOUT.iter().all(|tag|
+                        matches!(variants.get(tag.name), Some(Type::Unit))))
+                    && pc.find_impl(ty, &Self::text_to_path(name))
+                        .is_some_and(|implementation| implementation.methods.contains_key(&cmp))
+            };
+            pc.implements_protocol(ty, "Ord")
+                || pc.implements_protocol(ty, "PartialOrd")
+                || comparable(&self.declared_type_key("Ord"))
+                || comparable(&Text::from("core.base.protocols.Ord"))
         };
         if has_order {
             return;
@@ -12514,6 +12562,16 @@ impl TypeChecker {
         use ExprKind::*;
         let selector = super::callable_properties::intrinsic_operation_name(name.name.as_str(), args);
         let resolved = selector.as_ref().and_then(|op| verum_vbc::intrinsics::lookup_intrinsic(op));
+        if let Some(op) = selector.as_ref().map(|s| s.as_str()).filter(|op| {
+            verum_vbc::intrinsics::source::UNSUPPORTED_GRAD_LOOKUPS.contains(op)
+        })
+        {
+            return Err(TypeError::InvalidVbcOperation {
+                message: format!("gradient rule lookup `{op}` is unavailable in this runtime").into(),
+                help: "Pass the derivative rule explicitly. GRAD_CUSTOM registers a pair of functions and cannot query it.".into(),
+                span: args.first().map_or(expr.span, |arg| arg.span),
+            });
+        }
         if name.name.as_str() == "vbc" && resolved.is_none()
             && !selector.as_ref().is_some_and(|op| verum_vbc::intrinsics::source::CELL_OPERATIONS.contains(&op.as_str()))
         {
@@ -12566,6 +12624,16 @@ impl TypeChecker {
                 return self.check_raw_store_intrinsic(operation.intrinsic, args, expr);
             }
             match operation.intrinsic.strategy {
+                CodegenStrategy::InlineSequence(InlineSequenceId::GradCustom)
+                    if args.len() != 1 + usize::from(operation.intrinsic.param_count) =>
+                {
+                    return Err(TypeError::wrong_arg_count(
+                        operation.intrinsic.name.into(),
+                        usize::from(operation.intrinsic.param_count),
+                        args.len().saturating_sub(1),
+                        expr.span,
+                    ));
+                }
                 CodegenStrategy::InlineSequence(InlineSequenceId::Forget) => {
                     return self.check_forgotten_operand(&args.as_slice()[1..], expr.span);
                 }

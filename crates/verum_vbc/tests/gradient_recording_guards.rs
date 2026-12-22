@@ -19,6 +19,7 @@ use verum_vbc::{
 fn compiled() -> VbcModule {
     let source = r#"
         module guards;
+        fn register_pair() -> Int { @vbc(GRAD_CUSTOM, 13, 17) }
         fn curve(x: Float) -> Float {
             let quiet: Int = @vbc(GRAD_SCOPE_PUSH, false);
             let detached = x*x;
@@ -193,4 +194,33 @@ fn unregistered_ml_operations_cannot_reach_execution() {
     let bytes = serialize_module(&module).unwrap();
     let rejected = deserialize_module_validated(&bytes).unwrap_err();
     assert!(rejected.to_string().contains("unknown ML sub-opcode"));
+}
+
+#[test]
+fn a_custom_registration_consumes_exactly_its_two_arguments() {
+    use verum_vbc::intrinsics::{lookup_intrinsic, registry::{CodegenStrategy, InlineSequenceId}};
+
+    for name in ["GRAD_GET_VJP_RULE", "GRAD_GET_JVP_RULE"] {
+        assert!(lookup_intrinsic(name).is_none());
+    }
+    let registration = lookup_intrinsic("GRAD_CUSTOM").unwrap().intrinsic;
+    assert_eq!(registration.param_count, 2);
+    assert!(matches!(
+        registration.strategy,
+        CodegenStrategy::InlineSequence(InlineSequenceId::GradCustom)
+    ));
+    let compiled = compiled();
+    let wire = deserialize_module_validated(&serialize_module(&compiled).unwrap()).unwrap();
+    let id = wire.find_function_by_name("guards.register_pair").unwrap();
+    let mut vm = Interpreter::try_new_validated(Shared::new(wire).into_arc()).unwrap();
+    assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(0));
+
+    let module = |regs: &[u8]| wire_operation(MlSubOpcode::GradCustom, regs, GRAD_RECORDING_GUARD_VERSION);
+    let valid = module(&[0, 0, 1]);
+    validate_module(&valid).unwrap();
+    deserialize_module_validated(&serialize_module(&valid).unwrap()).unwrap();
+    // Each short envelope is immediately followed by a real Ret.
+    for regs in [&[0, 1][..], &[0, 1, 0x80], &[0, 1, 0, 1], &[0, 2, 1], &[0, 0x80, 1, 0]] {
+        assert!(validate_module(&module(regs)).is_err(), "{regs:?}");
+    }
 }
