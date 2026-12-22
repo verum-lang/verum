@@ -240,6 +240,9 @@ impl Operands {
             I::BoundedInteger { dst, a, b, .. } | I::RemQuo { dst, a, b, .. } | I::BinaryI { dst, a, b, .. }
             | I::CmpI { dst, a, b, .. }
             | I::CmpF { dst, a, b, .. }
+            // Native CmpG reads both values and writes one result. Treat either
+            // operand as an escape, including when it aliases the destination.
+            | I::CmpG { dst, a, b, .. }
             | I::CmpU { dst, a, b, .. }
             | I::Bitwise { dst, a, b, .. } => {
                 escapes = smallvec![*a, *b];

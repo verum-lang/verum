@@ -24,7 +24,8 @@ fn math_value_words_follow_vbc_in_source_and_wire_images() {
         "math/internal.vr",
         "mount:f64_from_bits mount:f64_to_bits Value ValueTag VALUE_TAG_MASK VALUE_BOOL VALUE_UNIT \
          boxed_nan overlaps_value_header Value.from_bool Value.from_float Value.from_ptr \
-         Value.tag Value.to_float_unchecked",
+         Value.tag Value.to_float_unchecked VALUE_INT VALUE_PAYLOAD IntegerValue \
+         Value.from_int IntegerValue.to_int",
         1,
     );
     let probes = r#"
@@ -32,6 +33,21 @@ public fn encode_flag(x: Bool) -> U64 {
     let word = Value.from_bool(x);
     assert(word.tag() is ValueTag.TagBool);
     word
+}
+public fn encode_integer(n: I64) -> U64 {
+    let encoded = Value.from_int(n);
+    assert(encoded.to_int() == n);
+    match encoded {
+        IntegerValue.InlineInt(word) => word,
+        IntegerValue.WideInt(payload) => {
+            assert(payload == n);
+            0_u64
+        }
+    }
+}
+public fn decode_inline(word: U64) -> I64 {
+    let encoded: IntegerValue = IntegerValue.InlineInt(word);
+    encoded.to_int()
 }
 public fn encode_number(x: Float) -> U64 {
     let word = Value.from_float(x);
@@ -74,11 +90,20 @@ public fn inspect_word(word: Value) -> Int {
     source.resolve_protocol_dispatch();
     let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
     for (tier, image) in [("source", source), ("wire", wire)] {
-        let [encode_flag, encode_number, encode_address, inspect] = [
+        let [
+            encode_flag,
+            encode_number,
+            encode_address,
+            inspect,
+            encode_integer,
+            decode_inline,
+        ] = [
             "encode_flag",
             "encode_number",
             "encode_address",
             "inspect_word",
+            "encode_integer",
+            "decode_inline",
         ]
         .map(|name| {
             image
@@ -87,6 +112,42 @@ public fn inspect_word(word: Value) -> Int {
         });
         let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
         vm.run_global_ctors().unwrap();
+        for n in [
+            i64::MIN,
+            -(1_i64 << 47) - 1,
+            -(1_i64 << 47),
+            -1,
+            0,
+            1,
+            (1_i64 << 47) - 1,
+            1_i64 << 47,
+            i64::MAX,
+        ] {
+            let input = Value::from_i64(n);
+            let encoded = vm
+                .execute_function_with_args(encode_integer, &[input])
+                .unwrap();
+            let expected = if (-(1_i64 << 47)..(1_i64 << 47)).contains(&n) {
+                input.to_bits()
+            } else {
+                0
+            };
+            assert_eq!(encoded.try_as_i64(), Some(expected as i64), "{tier}: {n}");
+        }
+        for bits in [
+            Value::from_bool(true).to_bits(),
+            Value::from_i64(i64::MAX).to_bits(),
+            Value::from_f64(-0.0).to_bits(),
+            0x7ff8_d000_0000_0000,
+        ] {
+            let error = vm
+                .execute_function_with_args(decode_inline, &[Value::from_i64(bits as i64)])
+                .expect_err("only a signed inline integer may be decoded without an owner");
+            assert!(
+                error.to_string().contains("expected an inline VBC integer"),
+                "{tier}: {error}"
+            );
+        }
         for flag in [false, true] {
             let input = Value::from_bool(flag);
             let result = vm

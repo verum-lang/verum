@@ -1,0 +1,92 @@
+mount core.math.internal.{copy_bytes, copy_bytes_within, fill_bytes, compare_bytes};
+
+@test
+fn exact_and_partial_writes_respect_slice_boundaries() {
+    let src: [Byte; 5] = [8, 0, 128, 255, 9];
+    let mut dst: [Byte; 5] = [1, 2, 3, 4, 5];
+    assert(copy_bytes(&mut dst, 0, &src, 0, 5).is_ok());
+    assert(dst[0] == 8 && dst[1] == 0 && dst[2] == 128 && dst[3] == 255 && dst[4] == 9);
+    assert(fill_bytes(&mut dst, 0, 5, 17).is_ok());
+    assert(copy_bytes(&mut dst[1..4], 1, &src[2..5], 0, 2).is_ok());
+    assert(dst[0] == 17 && dst[1] == 17 && dst[2] == 128 && dst[3] == 255 && dst[4] == 17);
+    assert(fill_bytes(&mut dst, 1, 2, 0).is_ok());
+    assert(dst[0] == 17 && dst[1] == 0 && dst[2] == 0 && dst[3] == 255 && dst[4] == 17);
+}
+
+@test
+fn failed_ranges_report_the_operand_before_any_write() {
+    let src: [Byte; 3] = [8, 9, 10];
+    let mut dst: [Byte; 4] = [1, 2, 3, 4];
+    match copy_bytes(&mut dst, 0, &src, 1, 3) {
+        Result.Err(e) => {
+            assert(e.argument == "src" && e.start == 1 && e.count == 3 && e.length == 3);
+        },
+        Result.Ok(_) => panic("short source accepted"),
+    }
+    assert(copy_bytes(&mut dst, 2, &src, 0, 3).is_err());
+    assert(copy_bytes(&mut dst, 0, &src, -1, 1).is_err());
+    assert(copy_bytes(&mut dst[1..3], 0, &src, 0, 3).is_err());
+    assert(fill_bytes(&mut dst, 1, Int.MAX, 77).is_err());
+    assert(fill_bytes(&mut dst, Int.MIN, 1, 77).is_err());
+    assert(fill_bytes(&mut dst, 0, -1, 77).is_err());
+    assert(copy_bytes_within(&mut dst, 1, 3, 2).is_err());
+    assert(copy_bytes_within(&mut dst, 3, 1, 2).is_err());
+    assert(copy_bytes_within(&mut dst, 4, 4, 1).is_err());
+    assert(dst[0] == 1 && dst[1] == 2 && dst[2] == 3 && dst[3] == 4);
+}
+
+@test
+fn empty_ranges_may_start_at_but_not_past_the_end() {
+    let src: [Byte; 2] = [1, 2];
+    let mut dst: [Byte; 2] = [3, 4];
+    assert(copy_bytes(&mut dst, 2, &src, 2, 0).is_ok());
+    assert(fill_bytes(&mut dst, 2, 0, 7).is_ok());
+    assert(compare_bytes(&src, 2, &dst, 2, 0).unwrap() == 0);
+    assert(copy_bytes(&mut dst, 2, &src, 3, 0).is_err());
+    assert(copy_bytes_within(&mut dst, 3, 3, 0).is_err());
+    assert(fill_bytes(&mut dst, 3, 0, 7).is_err());
+    assert(compare_bytes(&src, 2, &dst, 3, 0).is_err());
+    assert(dst[0] == 3 && dst[1] == 4);
+}
+
+@test
+fn same_owner_copy_matches_an_independent_snapshot() {
+    let original: [Byte; 4] = [11, 22, 33, 44];
+    for src in 0..5 {
+        for dst in 0..5 {
+            for count in 0..5 {
+                let mut data: [Byte; 4] = [11, 22, 33, 44];
+                let valid = src + count <= 4 && dst + count <= 4;
+                assert(copy_bytes_within(&mut data, dst, src, count).is_ok() == valid);
+                for i in 0..4 {
+                    let index = if valid && i >= dst && i < dst + count {
+                        src + (i - dst)
+                    } else { i };
+                    assert(data[i] == original[index]);
+                }
+            }
+        }
+    }
+}
+
+@test
+fn unsigned_order_checks_both_ranges_even_on_an_early_difference() {
+    let a: [Byte; 4] = [0, 127, 255, 1];
+    let b: [Byte; 4] = [0, 128, 0, 1];
+    assert(compare_bytes(&a, 0, &b, 0, 4).unwrap() == -1);
+    assert(compare_bytes(&b, 0, &a, 0, 4).unwrap() == 1);
+    assert(compare_bytes(&a, 2, &b, 2, 1).unwrap() == 1);
+    assert(compare_bytes(&b, 0, &b, 2, 1).unwrap() == 0);
+    assert(compare_bytes(&a, 1, &b, 1, 4).is_err());
+    assert(compare_bytes(&a, 0, &b, 1, 4).is_err());
+    assert(compare_bytes(&a, 0, &b, 1, Int.MAX).is_err());
+}
+
+fn main() -> Int {
+    exact_and_partial_writes_respect_slice_boundaries();
+    failed_ranges_report_the_operand_before_any_write();
+    empty_ranges_may_start_at_but_not_past_the_end();
+    same_owner_copy_matches_an_independent_snapshot();
+    unsigned_order_checks_both_ranges_even_on_an_early_difference();
+    73
+}

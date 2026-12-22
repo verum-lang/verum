@@ -1,0 +1,87 @@
+mount core.collections.list.List;
+mount core.collections.slice.*;
+
+fn shift_bytes(bytes: &mut [Byte], start: Int, end: Int, dest: Int) {
+    bytes.copy_within(start, end, dest);
+}
+
+@test
+fn copy_within_agrees_with_a_snapshot_for_every_valid_five_byte_range() {
+    let original: [Byte; 5] = [0, 127, 128, 254, 255];
+    for start in 0..6 {
+        for end in start..6 {
+            let count = end - start;
+            for dest in 0..(6 - count) {
+                let mut bytes: [Byte; 5] = [0, 127, 128, 254, 255];
+                shift_bytes(&mut bytes, start, end, dest);
+                for pos in 0..5 {
+                    let source = if pos >= dest && pos < dest + count {
+                        start + (pos - dest)
+                    } else { pos };
+                    assert(bytes[pos] == original[source]);
+                }
+            }
+        }
+    }
+}
+
+@test
+fn copy_within_moves_elements_in_a_subslice_without_affecting_sentinels() {
+    let mut bytes: [Byte; 6] = [77, 1, 2, 3, 4, 88];
+    shift_bytes(&mut bytes[1..5], 0, 3, 1);
+    assert(bytes[0] == 77 && bytes[1] == 1 && bytes[2] == 1);
+    assert(bytes[3] == 2 && bytes[4] == 3 && bytes[5] == 88);
+}
+
+@test
+fn copy_within_counts_list_elements_including_an_empty_slice() {
+    let mut values: List<Int> = List.new();
+    values.as_mut_slice().copy_within(0, 0, 0);
+    values.push(-300);
+    values.push(65537);
+    values.push(42);
+    values.as_mut_slice().copy_within(0, 2, 1);
+    assert(values[0] == -300 && values[1] == -300 && values[2] == 65537);
+}
+
+@test
+@should_panic(expected = "source out of bounds")
+fn copy_within_rejects_a_reversed_source() {
+    let mut bytes: [Byte; 2] = [1, 2];
+    shift_bytes(&mut bytes, 2, 1, 0);
+}
+
+@test
+@should_panic(expected = "source out of bounds")
+fn copy_within_checks_source_before_subtraction() {
+    let mut bytes: [Byte; 2] = [1, 2];
+    shift_bytes(&mut bytes, Int.MIN, 2, 0);
+}
+
+@test
+@should_panic(expected = "source out of bounds")
+fn copy_within_rejects_past_end_even_when_offsets_match() {
+    let mut bytes: [Byte; 2] = [1, 2];
+    shift_bytes(&mut bytes, 0, 3, 0);
+}
+
+@test
+@should_panic(expected = "dest out of bounds")
+fn copy_within_checks_destination_without_overflow() {
+    let mut bytes: [Byte; 2] = [1, 2];
+    shift_bytes(&mut bytes, 0, 1, Int.MAX);
+}
+
+@test
+@should_panic(expected = "dest out of bounds")
+fn copy_within_rejects_a_negative_destination() {
+    let mut bytes: [Byte; 2] = [1, 2];
+    shift_bytes(&mut bytes, 1, 2, -1);
+}
+
+@test
+@should_panic(expected = "dest out of bounds")
+fn copy_within_checks_destination_even_when_empty() {
+    let mut bytes: [Byte; 2] = [1, 2];
+    shift_bytes(&mut bytes, 0, 0, 3);
+}

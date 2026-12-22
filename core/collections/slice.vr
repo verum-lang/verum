@@ -931,23 +931,31 @@ implement<T> [T] {
         }
     }
 
-    /// Copy within slice (handles overlap).
+    /// Copy [src_start, src_end) to dest as if the source were snapshotted.
+    /// Empty ranges, including one at the end, still require valid positions.
     public fn copy_within(&mut self, src_start: Int, src_end: Int, dest: Int)
     where T: Copy
     {
+        let length = self.len();
+        assert(src_start >= 0 && src_start <= src_end && src_end <= length,
+               "source out of bounds");
         let count = src_end - src_start;
-        assert(src_start >= 0 && src_end <= self.len(), "source out of bounds");
-        assert(dest >= 0 && dest + count <= self.len(), "dest out of bounds");
+        // Check the full destination without adding an untrusted offset.
+        assert(dest >= 0 && dest <= length - count, "dest out of bounds");
+        if count == 0 || dest == src_start { return; }
 
-        if src_start < dest {
-            // Copy backwards
-            for i in range_inclusive(count - 1, 0).rev() {
+        if dest > src_start && dest < src_end {
+            // A right overlap would overwrite a source element still to be read.
+            let mut i = count;
+            while i > 0 {
+                i -= 1;
                 self[dest + i] = self[src_start + i];
             }
         } else {
-            // Copy forwards
-            for i in range(0, count) {
+            let mut i = 0;
+            while i < count {
                 self[dest + i] = self[src_start + i];
+                i += 1;
             }
         }
     }

@@ -1,0 +1,42 @@
+mount core.math.internal.{IntegerValue, Value};
+
+fn roundtrip(n: I64, expected: U64) {
+    let encoded: IntegerValue = Value.from_int(n);
+    let copy = encoded;
+    assert(copy.to_int() == n);
+    match encoded {
+        IntegerValue.InlineInt(bits) => { assert(bits == expected); }
+        IntegerValue.WideInt(payload) => { assert(expected == 0 && payload == n); }
+    }
+}
+
+@test
+fn full_signed_range_and_payload_boundaries() {
+    roundtrip(I64.MIN, 0);
+    roundtrip(-140737488355329_i64, 0);
+    roundtrip(-140737488355328_i64, 0x7ff9800000000000_u64);
+    roundtrip(-1_i64, 0x7ff9ffffffffffff_u64);
+    roundtrip(0_i64, 0x7ff9000000000000_u64);
+    roundtrip(1_i64, 0x7ff9000000000001_u64);
+    roundtrip(140737488355327_i64, 0x7ff97fffffffffff_u64);
+    roundtrip(140737488355328_i64, 0);
+    roundtrip(I64.MAX, 0);
+}
+
+@test
+@should_panic(expected = "expected an inline VBC integer")
+fn a_table_index_needs_its_owning_vm() {
+    let foreign: IntegerValue = IntegerValue.InlineInt(0x7ff8c00000000000_u64);
+    let _ = foreign.to_int();
+}
+
+@test
+@should_panic(expected = "expected an inline VBC integer")
+fn a_boolean_is_not_an_integer() {
+    let flag: IntegerValue = IntegerValue.InlineInt(0x7ffa000000000001_u64);
+    let _ = flag.to_int();
+}
+
+fn main() {
+    full_signed_range_and_payload_boundaries();
+}

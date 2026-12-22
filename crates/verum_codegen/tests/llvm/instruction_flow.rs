@@ -544,6 +544,43 @@ fn packed_owner_survives_only_an_independent_capture_free_callback() {
 }
 
 #[test]
+fn generic_comparison_preserves_only_unrelated_packed_slices_at_a_join() {
+    use verum_vbc::{array_storage::ArrayResultFact, instruction::{CbgrSubOpcode, MemSubOpcode}};
+    let compare = |eq, dst, a, b| I::CmpG {
+        eq, dst: Reg(dst), a: Reg(a), b: Reg(b), protocol_id: 0,
+    };
+    let projected = |op| {
+        let body = [
+            I::LoadI { dst: Reg(0), value: 4 },
+            I::LoadI { dst: Reg(1), value: 0 },
+            I::MemExtended { sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: vec![2, 0, 1] },
+            I::Mov { dst: Reg(6), src: Reg(2) },
+            I::CbgrExtended { sub_op: CbgrSubOpcode::RefSlice.to_byte(), operands: vec![5, 6, 1, 0, 1] },
+            I::JmpNot { cond: Reg(7), offset: 2 },
+            op,
+            I::CbgrExtended { sub_op: CbgrSubOpcode::RefSlice.to_byte(), operands: vec![8, 6, 1, 0, 1] },
+            I::RetV,
+        ];
+        let (inputs, _) = flow(&body).unwrap().packed_projections(&body, &Default::default()).unwrap();
+        let packed = ArrayResultFact::Packed { width: 1, float: false, count: 4 };
+        assert_eq!(inputs.get(&4), Some(&(Reg(6), Some(packed))));
+        inputs.get(&7).copied()
+    };
+    let packed = ArrayResultFact::Packed { width: 1, float: false, count: 4 };
+    for eq in [true, false] {
+        assert_eq!(projected(compare(eq, 9, 10, 11)), Some((Reg(6), Some(packed))));
+        for op in [
+            compare(eq, 9, 2, 11),  // left input aliases the owner
+            compare(eq, 9, 10, 6),  // right input is the source
+            compare(eq, 6, 10, 11), // one predecessor replaces the source
+            compare(eq, 2, 2, 11),  // read the old alias before overwriting it
+        ] {
+            assert_eq!(projected(op), Some((Reg(6), None)));
+        }
+    }
+}
+
+#[test]
 fn a_rethrow_only_owner_cleanup_preserves_the_normal_packed_projection() {
     use verum_vbc::{TypeId, TypeRef, array_storage::ArrayResultFact, instruction::{CbgrSubOpcode, MemSubOpcode}};
     let mut body = [

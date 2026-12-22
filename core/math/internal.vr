@@ -20,6 +20,7 @@ module core.math.internal;
 
 mount super.tensor.{DynTensor, TensorHandle, DType, Device};
 mount super.gpu.{DeviceSelector, GPUBackend, select_device};
+mount core.collections.slice.*;
 mount core.intrinsics.float.{f64_from_bits, f64_to_bits};
 
 // =============================================================================
@@ -130,28 +131,90 @@ public fn tensor_from_handle<T>(handle: TensorHandle) -> DynTensor<T> {
 }
 
 // =============================================================================
-// Memory Intrinsics
+// Borrowed byte spans
 // =============================================================================
 
-// Direct memory copy (no bounds checking)
-@stub_runtime(MEM_COPY_RAW)
-public fn memcpy_raw(dst: USize, src: USize, size: USize) {
-    let _ = (dst, src, size);
-    panic("MEM_COPY_RAW is not implemented in this runtime")
+/// A rejected byte range. All positions are relative to the supplied slice.
+public type ByteSpanError is {
+    public argument: Text,
+    public start: Int,
+    public count: Int,
+    public length: Int,
+};
+
+implement Debug for ByteSpanError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"invalid byte range for {self.argument}: start={self.start}, count={self.count}, length={self.length}".as_str())
+    }
 }
 
-// Direct memory set
-@stub_runtime(MEM_SET_RAW)
-public fn memset_raw(dst: USize, value: U8, size: USize) {
-    let _ = (dst, value, size);
-    panic("MEM_SET_RAW is not implemented in this runtime")
+// Check the entire range before any read or write. Subtraction is safe only
+// after start is known to be in [0, length]. Never add untrusted offsets.
+fn check_byte_span(argument: Text, length: Int, start: Int, count: Int) -> Result<(), ByteSpanError> {
+    if start < 0 || start > length || count < 0 || count > length - start {
+        return Result.Err(ByteSpanError { argument, start, count, length });
+    }
+    Result.Ok(())
 }
 
-// Direct memory compare
-@stub_runtime(MEM_CMP_RAW)
-public fn memcmp_raw(a: USize, b: USize, size: USize) -> ISize {
-    let _ = (a, b, size);
-    panic("MEM_CMP_RAW is not implemented in this runtime")
+/// Copy between disjoint borrows. For overlapping ranges use copy_bytes_within.
+/// Empty ranges may start at the end of either slice.
+public fn copy_bytes(
+    @noescape dst: &mut [Byte], dst_start: Int,
+    @noescape src: &[Byte], src_start: Int, count: Int,
+) -> Result<(), ByteSpanError> {
+    check_byte_span("dst", dst.len(), dst_start, count)?;
+    check_byte_span("src", src.len(), src_start, count)?;
+    let mut i = 0;
+    while i < count {
+        dst[dst_start + i] = src[src_start + i];
+        i += 1;
+    }
+    Result.Ok(())
+}
+
+/// Copy inside a single exclusive borrow, as if the source were snapshotted.
+/// Equal offsets and empty ranges still undergo both bounds checks.
+public fn copy_bytes_within(
+    @noescape bytes: &mut [Byte], dst_start: Int, src_start: Int, count: Int,
+) -> Result<(), ByteSpanError> {
+    let length = bytes.len();
+    check_byte_span("dst", length, dst_start, count)?;
+    check_byte_span("src", length, src_start, count)?;
+    bytes.copy_within(src_start, src_start + count, dst_start);
+    Result.Ok(())
+}
+
+/// Fill exactly count bytes or leave the entire destination unchanged.
+public fn fill_bytes(
+    @noescape dst: &mut [Byte], start: Int, count: Int, value: Byte,
+) -> Result<(), ByteSpanError> {
+    check_byte_span("dst", dst.len(), start, count)?;
+    let mut i = 0;
+    while i < count {
+        dst[start + i] = value;
+        i += 1;
+    }
+    Result.Ok(())
+}
+
+/// Unsigned lexicographic comparison of two count-byte ranges.
+/// Returns -1, 0 or 1. Empty ranges compare equal. Embedded zeros are data.
+public fn compare_bytes(
+    @noescape left: &[Byte], left_start: Int,
+    @noescape right: &[Byte], right_start: Int, count: Int,
+) -> Result<Int, ByteSpanError> {
+    check_byte_span("left", left.len(), left_start, count)?;
+    check_byte_span("right", right.len(), right_start, count)?;
+    let mut i = 0;
+    while i < count {
+        let a = left[left_start + i];
+        let b = right[right_start + i];
+        if a < b { return Result.Ok(-1); }
+        if a > b { return Result.Ok(1); }
+        i += 1;
+    }
+    Result.Ok(0)
 }
 
 /// Largest power of two dividing the address. Zero has no finite maximum.
@@ -389,6 +452,30 @@ public type FFIAbi is
 /// An encoded VBC word. Inspecting it never dereferences a pointer or table index.
 public type Value is U64;
 
+/// A portable integer owns its payload. Only signed 48-bit values fit in a
+/// standalone VBC word. A VM table index would expire with its interpreter
+/// and would have no meaning in a native program.
+public type IntegerValue is InlineInt(Value) | WideInt(I64);
+
+private const VALUE_INT: U64 = 0x7ff9000000000000_u64;
+private const VALUE_PAYLOAD: U64 = 0x0000ffffffffffff_u64;
+
+implement IntegerValue {
+    /// Reject foreign tags, including VM-local boxed indices. Such indices
+    /// cannot be resolved without their owning table.
+    public fn to_int(self) -> I64 {
+        match self {
+            IntegerValue.WideInt(n) => n,
+            IntegerValue.InlineInt(word) => {
+                assert((word & ~VALUE_PAYLOAD) == VALUE_INT, "expected an inline VBC integer");
+                let bits = (word & VALUE_PAYLOAD) as I64;
+                if bits >= 140737488355328_i64 { bits - 281474976710656_i64 }
+                else { bits }
+            }
+        }
+    }
+}
+
 // Mirrors verum_vbc::value::nanbox. Positive quiet NaNs overlap the tag
 // space. Among negative quiet NaNs only high addresses and the boxed NaN
 // header are reserved. A high address stores address bit 47 in the sign.
@@ -406,11 +493,13 @@ fn overlaps_value_header(bits: U64) -> Bool {
 }
 
 implement Value {
-    //Create value from integer
-    @stub_runtime(VALUE_FROM_INT)
-    public fn from_int(i: I64) -> Self {
-        let _ = i;
-        panic("VALUE_FROM_INT is not implemented in this runtime")
+    /// Preserve the full signed range without exporting a runtime handle.
+    public fn from_int(i: I64) -> IntegerValue {
+        if i < -140737488355328_i64 || i >= 140737488355328_i64 {
+            IntegerValue.WideInt(i)
+        } else {
+            IntegerValue.InlineInt(VALUE_INT | ((i as U64) & VALUE_PAYLOAD))
+        }
     }
 
     /// Escape colliding NaNs, preserving the sign and low 48 fraction bits.
@@ -430,13 +519,6 @@ implement Value {
         // Reserve payload bit 47 for indexed VM handles.
         let sign = (address & 0x0000800000000000_u64) << 16;
         0x7ff8000000000000_u64 | sign | (address & 0x00007fffffffffff_u64)
-    }
-
-    // Extract integer (unchecked)
-    @stub_runtime(VALUE_TO_INT_UNCHECKED)
-    public fn to_int_unchecked(self) -> I64 {
-        let _ = self;
-        panic("VALUE_TO_INT_UNCHECKED is not implemented in this runtime")
     }
 
     /// The caller must first establish TagFloat.
