@@ -12209,7 +12209,7 @@ impl TypeChecker {
     ///
     /// The checks are ordered from cheapest and most certain to most
     /// speculative, and every one of them names the offending `@name`.
-    fn validate_meta_function_call(
+    pub(super) fn validate_meta_function_call(
         &mut self,
         name: &verum_ast::ty::Ident,
         args: &verum_common::List<Expr>,
@@ -13125,6 +13125,8 @@ impl TypeChecker {
             "builtin_i0" | "builtin_i1" | "builtin_interval_rev" | "builtin_interval_meet"
             | "builtin_interval_join" => Type::Interval,
             "builtin_interval_eq" => Type::bool(),
+
+            "builtin_glue_empty" => self.introduce_empty_glue(args, expr.span)?,
 
             // The source type of elimination is fixed by the argument,
             // never by the result requested by its caller. This does not

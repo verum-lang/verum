@@ -281,6 +281,131 @@ type Join<A>(phi: I, family: pure fn(I) -> Type, equiv: fn(i: I) -> Equiv<family
 }
 
 #[test]
+fn empty_glue_introduction_synthesizes_its_owner_carrier_and_indices() {
+    let program = r#"
+        type I is @builtin_interval;
+        type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        type Join<A>(p:I,f:pure fn(I)->Type,r:fn(j:I)->Rel<f(j),A>) is @builtin_glue;
+        fn make<A>(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),A>,x:A)
+            -> Join<A>(@builtin_i0,t,e) { @builtin_glue_empty(@builtin_i0,t,e,x) }
+        fn read(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),Int>,x:Int) -> Int {
+            let value = @builtin_glue_empty(@builtin_i0(),t,e,x);
+            @builtin_unglue(value)
+        }
+    "#;
+    let found = errors(program);
+    assert!(found.is_empty(), "{found:?}");
+    let wrong = errors(&program.replace("x:Int) -> Int", "x:Int) -> Bool"));
+    assert!(wrong.iter().any(|e| e.contains("Mismatch")), "{wrong:?}");
+}
+
+#[test]
+fn empty_glue_requires_a_primitive_empty_face_and_the_exact_family_and_base() {
+    let program = r#"
+        type I is @builtin_interval;
+        type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        type Other<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        type Join<A>(p:I,f:pure fn(I)->Type,r:fn(j:I)->Rel<f(j),A>) is @builtin_glue;
+        fn make(i:I,i0:I,t:pure fn(I)->Type,u:pure fn(I)->Type,
+                e:fn(j:I)->Rel<t(j),Int>,f:fn(j:I)->Rel<t(j),Int>,
+                h:fn(j:I)->Other<t(j),Int>,x:Int) -> Join<Int>(@builtin_i0,t,e) {
+            @builtin_glue_empty(@builtin_i0,t,e,x)
+        }
+    "#;
+    let found = errors(program);
+    assert!(found.is_empty(), "{found:?}");
+    let call = "@builtin_glue_empty(@builtin_i0,t,e,x)";
+    for replacement in [
+        "@builtin_glue_empty",
+        "@builtin_glue_empty(@builtin_i0,t,e)",
+        "@builtin_glue_empty(@builtin_i0,t,e,x,x)",
+        "@builtin_glue_empty(@builtin_i0(x),t,e,x)",
+        "@builtin_glue_empty(@builtin_i1,t,e,x)",
+        "@builtin_glue_empty(i,t,e,x)",
+        "@builtin_glue_empty(i0,t,e,x)",
+        "@builtin_glue_empty(@builtin_interval_rev(@builtin_i1),t,e,x)",
+        "@builtin_glue_empty(@builtin_i0,u,e,x)",
+        "@builtin_glue_empty(@builtin_i0,t,f,x)",
+        "@builtin_glue_empty(@builtin_i0,t,h,x)",
+        "@builtin_glue_empty(@builtin_i0,t,e,true)",
+        "@builtin_glue_empty(@builtin_i0,t,e,@builtin_join(x))",
+        "@builtin_glue_empty(@builtin_i0,t,e,unknown_base)",
+    ] {
+        let found = errors(&program.replace(call, replacement));
+        assert!(!found.is_empty(), "{replacement}");
+    }
+    for index in ["@builtin_i1", "i", "i0"] {
+        let found = errors(&program.replace("Join<Int>(@builtin_i0", &format!("Join<Int>({index}")));
+        assert!(found.iter().any(|e| e.contains("Mismatch")), "{index}: {found:?}");
+    }
+    let namesake = program.replace("fn make(i:I,i0:I,", "let i0:I = @builtin_i1; fn make(i:I,");
+    let found = errors(&namesake);
+    assert!(found.is_empty(), "{found:?}");
+    let forged = namesake.replace(call, "@builtin_glue_empty(i0,t,e,x)");
+    let found = errors(&forged);
+    assert!(found.iter().any(|e| e.contains("E405") && e.contains("@builtin_i0")), "{found:?}");
+}
+
+#[test]
+fn persistent_glue_does_not_duplicate_exclusive_access() {
+    let program = r#"
+        type I is @builtin_interval;
+        type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        fn project(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),&mut Int>,x:&mut Int)->&mut Int {
+            @builtin_unglue(@builtin_glue_empty(@builtin_i0,t,e,x))
+        }
+    "#;
+    let found = errors(program);
+    assert!(found.iter().any(|e| e.contains("E405") && e.contains("exclusive")), "{found:?}");
+    let shared = errors(&program.replace("&mut Int", "&Int"));
+    assert!(shared.is_empty(), "{shared:?}");
+}
+
+#[test]
+fn empty_glue_projection_preserves_the_base_loan() {
+    let declarations = r#"
+        type I is @builtin_interval;
+        type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+    "#;
+    for body in [
+        "@builtin_unglue(@builtin_glue_empty(@builtin_i0,t,e,BASE))",
+        "let g = @builtin_glue_empty(@builtin_i0,t,e,BASE); @builtin_unglue(g)",
+    ] {
+        let program = |origin: &str| format!(
+            "{declarations}
+             fn project(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),&Int>,x:&Int) -> &Int {{
+                 let local = 7;
+                 {}
+             }}", body.replace("BASE", origin)
+        );
+        let found = errors(&program("x"));
+        assert!(found.is_empty(), "{body}: {found:?}");
+        let found = errors(&program("&local"));
+        assert!(
+            found.iter().any(|e| e.contains("DanglingReference") && e.contains("local")),
+            "{body}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn empty_glue_cannot_obtain_a_family_or_carrier_from_the_elimination_context() {
+    let program = r#"
+        type I is @builtin_interval;
+        type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        fn read(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),Int>) -> Int {
+            @builtin_unglue(@builtin_glue_empty(@builtin_i0,t,e,37))
+        }
+    "#;
+    let found = errors(program);
+    assert!(found.is_empty(), "{found:?}");
+    for relation in ["Rel<Int,Int>", "Rel<t(j),t(j)>", "Rel<t(j),Bool>", "Int"] {
+        let found = errors(&program.replace("Rel<t(j),Int>", relation));
+        assert!(found.iter().any(|e| e.contains("E405") || e.contains("Mismatch")), "{relation}: {found:?}");
+    }
+}
+
+#[test]
 fn contextual_builtins_report_operand_errors_at_any_position() {
     for body in [
         "@builtin_refl(missing)",
@@ -299,12 +424,30 @@ fn contextual_builtins_report_operand_errors_at_any_position() {
 
 #[test]
 fn contextual_builtins_retain_only_borrows_that_can_escape_the_caller() {
-    let valid = "fn retain(x: &Int) -> &Int { @builtin_path_app(@builtin_refl(x), @builtin_i0) }";
-    let found = errors(valid);
-    assert!(found.is_empty(), "{found:?}");
+    for valid in [
+        "fn retain(x: &Int) -> &Int { @builtin_path_app(@builtin_refl(x), @builtin_i0) }",
+        "fn retain(x: &Int) -> &Int { let p = @builtin_refl(x); @builtin_path_app(@builtin_sym(p), @builtin_i1) }",
+        "fn copy() -> Int { let local = 7; let p = @builtin_refl(&local); *@builtin_path_app(p, @builtin_i0) }",
+        "fn retain<A>(x: A) -> A { @builtin_path_app(@builtin_refl(x), @builtin_i1) }",
+    ] {
+        let found = errors(valid);
+        assert!(found.is_empty(), "{valid}: {found:?}");
+    }
+    let generic = errors(
+        "fn bad<T>(f: fn(&Int) -> T) -> T {
+            let local = 7;
+            @builtin_path_app(@builtin_refl(f(&local)), @builtin_i0)
+        }",
+    );
+    assert!(
+        generic.iter().any(|e| e.contains("DanglingReference") && e.contains("local")),
+        "{generic:?}"
+    );
     for body in [
         "@builtin_path_app(@builtin_refl(&local), @builtin_i0)",
         "let p = @builtin_refl(&local); @builtin_path_app(p, @builtin_i1)",
+        "let p = @builtin_refl(&local); @builtin_path_app(@builtin_sym(p), @builtin_i1)",
+        "let p = @builtin_refl((&local, 4)); let pair = @builtin_path_app(p, @builtin_i0); pair.0",
         "let held = &local; @builtin_path_app(@builtin_ap(move |x: Int| held, @builtin_refl(1)), @builtin_i0)",
     ] {
         let found = errors(&format!("fn bad() -> &Int {{ let local = 7; {body} }}"));
@@ -372,6 +515,20 @@ fn a_glue_annotation_never_supplies_a_missing_introduction() {
     }
 }
 
+// Reflexivity now synthesizes a precise Eq. Rejecting an unsound use of
+// that witness is distinct from discharging a contextual builtin's result.
+fn assert_witness_rejected(source: &str, synthesized: Option<&str>) {
+    let found = errors(source);
+    let rejected = if let Some(ty) = synthesized {
+        found.iter().any(|e| e.contains(ty) && (e.starts_with("Mismatch {")
+            || (e.contains("E400") && e.contains("Type mismatch in field 'item'"))))
+    } else {
+        found.iter().any(|e| e.contains("InvalidCubicalDeclaration")
+            && e.contains("checked Glue witness"))
+    };
+    assert!(rejected, "{source}: {found:?}");
+}
+
 #[test]
 fn a_contextual_builtin_cannot_introduce_glue_by_type_inference() {
     let declarations = r#"
@@ -425,14 +582,12 @@ fn a_contextual_builtin_cannot_introduce_glue_by_type_inference() {
         let valid = program(&body.replace("INPUT", "x"), result);
         let found = errors(&valid);
         assert!(found.is_empty(), "{valid}: {found:?}");
-        for argument in ["@builtin_refl(12)", "@builtin_join(12)"] {
+        for (argument, synthesized) in [
+            ("@builtin_refl(12)", Some("Eq<Int,")),
+            ("@builtin_join(12)", None),
+        ] {
             let invalid = program(&body.replace("INPUT", argument), result);
-            let found = errors(&invalid);
-            assert!(
-                found.iter().any(|e| e.contains("InvalidCubicalDeclaration")
-                    && e.contains("checked Glue witness")),
-                "{invalid}: {found:?}"
-            );
+            assert_witness_rejected(&invalid, synthesized);
         }
     }
     for (body, result) in [
@@ -466,7 +621,11 @@ fn a_contextual_builtin_cannot_supply_glue_inside_a_result() {
         ("Envelope", "Envelope {item:x}", "@builtin_unglue(v.item)"),
     ] {
         let ty = ty.replace('G', "Join<Int>(i,t,e)");
-        for term in [valid, "@builtin_refl(12)", "relay(@builtin_join(12))"] {
+        for (term, synthesized) in [
+            (valid, None),
+            ("@builtin_refl(12)", Some("Eq<Int,")),
+            ("relay(@builtin_join(12))", None),
+        ] {
             let source = format!(
                 r#"
                 type I is @builtin_interval;
@@ -482,15 +641,11 @@ fn a_contextual_builtin_cannot_supply_glue_inside_a_result() {
                     {read}
                 }}"#
             );
-            let found = errors(&source);
             if term == valid {
+                let found = errors(&source);
                 assert!(found.is_empty(), "{source}: {found:?}");
             } else {
-                assert!(
-                    found.iter().any(|e| e.contains("InvalidCubicalDeclaration")
-                        && e.contains("checked Glue witness")),
-                    "{source}: {found:?}"
-                );
+                assert_witness_rejected(&source, synthesized);
             }
         }
     }
@@ -524,7 +679,7 @@ fn a_contextual_builtin_remains_constrained_across_standalone_statements() {
     use verum_types::TypeError;
 
     let (mut checker, glue) = checker_with_glue_parameter();
-    let producer = Parser::new("@builtin_refl(12)").parse_expr().unwrap();
+    let producer = Parser::new("@builtin_join(12)").parse_expr().unwrap();
     let span = producer.span;
     let statement = Stmt::new(
         StmtKind::Let {
@@ -551,7 +706,7 @@ fn a_contextual_builtin_result_has_a_bounded_traversal() {
     // aggregate reaches its witness and an excessive one must fail closed.
     for (width, expected) in [(32, "checked Glue witness"), (4097, "type traversal limit")] {
         let (mut checker, glue) = checker_with_glue_parameter();
-        let produce = Parser::new("@builtin_refl(12)").parse_expr().unwrap();
+        let produce = Parser::new("@builtin_join(12)").parse_expr().unwrap();
         let mut fields = List::from_single(glue);
         fields.extend((0..width).map(|_| Type::int()));
         assert!(matches!(
@@ -559,6 +714,29 @@ fn a_contextual_builtin_result_has_a_bounded_traversal() {
             Err(TypeError::InvalidCubicalDeclaration { span, message })
                 if span == produce.span && message.contains(expected)
         ));
+    }
+}
+
+#[test]
+fn universe_path_endpoints_check_the_carrier_and_indices_of_an_indexed_type() {
+    let source = r#"
+        type I is @builtin_interval;
+        type HottPath<A>(a:A,b:A) is @builtin_path;
+        type Rel<X,Y> is {forward:fn(X)->Y, inverse:fn(Y)->X};
+        type Join<B>(face:I,fibre:pure fn(I)->Type,evidence:fn(j:I)->Rel<fibre(j),B>) is @builtin_glue;
+        fn keep<A,B>(p:HottPath<Type>(A,B))->HottPath<Type>(A,B) {p}
+        fn read(i:I,j:I,t:pure fn(I)->Type,e:fn(k:I)->Rel<t(k),Int>,
+                p:HottPath<Type>(Int,Join<Int>(i,t,e))) -> HottPath<Type>(Int,Join<Int>(i,t,e)) {
+            keep<Int,Join<Int>(i,t,e)>(p)
+        }
+    "#;
+    let found = errors(source);
+    assert!(found.is_empty(), "{found:?}");
+    for endpoint in ["Join<Int>(j,t,e)", "Join<Bool>(i,t,e)"] {
+        let invalid = source.replace("p:HottPath<Type>(Int,Join<Int>(i,t,e))",
+            &format!("p:HottPath<Type>(Int,{endpoint})"));
+        let found = errors(&invalid);
+        assert!(found.iter().any(|e| e.starts_with("Mismatch {")), "{endpoint}: {found:?}");
     }
 }
 
@@ -577,17 +755,15 @@ fn a_contextual_builtin_cannot_escape_through_a_generic_result_or_transport() {
     // 1. Direct generic forges must be rejected at declaration (including via
     //    nested containers, callables, references, and renamed aliases).
     for bad in [
-        "fn forge<T>() -> T { @builtin_refl(12) }",
-        "fn forge<T>() -> T { @builtin_join(12) }",
-        "fn forge<T>() -> Maybe<T> { @builtin_refl(12) }",
-        "fn forge<T>() -> Packet<T> { @builtin_refl(12) }",
-        "fn forge<T>() -> (Int, T) { @builtin_refl(12) }",
-        "fn forge<T>() -> &T { @builtin_refl(12) }",
-        "fn forge<T>() -> fn() -> T { @builtin_join(12) }",
-        "fn forge<T>(x: Int) -> T { @builtin_path_app(@builtin_refl(x), @builtin_i0) }",
-        "fn forge<T>() -> T { let local = @builtin_refl(12); local }",
+        "fn forge<T>() -> T { INPUT }",
+        "fn forge<T>() -> Maybe<T> { INPUT }",
+        "fn forge<T>() -> Packet<T> { INPUT }",
+        "fn forge<T>() -> (Int, T) { INPUT }",
+        "fn forge<T>() -> &T { INPUT }",
+        "fn forge<T>() -> fn() -> T { INPUT }",
+        "fn forge<T>() -> T { let local = INPUT; local }",
         r#"
-            fn forge<T>() -> T { @builtin_refl(12) }
+            fn forge<T>() -> T { INPUT }
             fn use_1(i: I, t: pure fn(I) -> Type, e: fn(k: I) -> Rel<t(k), Int>) -> Join<Int>(i, t, e) {
                 let alias = forge;
                 alias<Join<Int>(i, t, e)>()
@@ -595,13 +771,11 @@ fn a_contextual_builtin_cannot_escape_through_a_generic_result_or_transport() {
         "#,
     ] {
         let source = format!("{declarations}\n{bad}");
-        let found = errors(&source);
-        assert!(
-            found.iter().any(|e| e.contains("InvalidCubicalDeclaration")
-                && e.contains("checked Glue witness")),
-            "{bad}: {found:?}"
-        );
+        assert_witness_rejected(&source.replace("INPUT", "@builtin_join(12)"), None);
+        assert_witness_rejected(&source.replace("INPUT", "@builtin_refl(12)"), Some("Eq<Int,"));
     }
+    let projected = "fn forge<T>(x: Int) -> T { @builtin_path_app(@builtin_refl(x), @builtin_i0) }";
+    assert_witness_rejected(&format!("{declarations}\n{projected}"), Some("Int"));
 
     // 2. Bad operand shapes on @builtin_hcomp / @builtin_path_app / @builtin_transport.
     for bad in [

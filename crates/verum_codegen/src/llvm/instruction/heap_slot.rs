@@ -99,7 +99,7 @@ fn element_tag<'ctx>(
 
 // Every published descriptor is private to this linked program. The allocation
 // registry also uses its contents to reject a relocation that would truncate it.
-fn descriptor<'ctx>(ctx: &FunctionContext<'_, 'ctx>, name: &str, minimum: u64) -> IntValue<'ctx> {
+pub(super) fn descriptor<'ctx>(ctx: &FunctionContext<'_, 'ctx>, name: &str, minimum: u64) -> IntValue<'ctx> {
     let word = ctx.types().i64_type();
     let module = ctx.get_module();
     let global = module.get_global(name).unwrap_or_else(|| {

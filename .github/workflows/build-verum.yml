@@ -111,7 +111,7 @@ jobs:
           set -euo pipefail
           log="$RUNNER_TEMP/verum-release.log"
           CARGO_TERM_COLOR=never cargo build --release --locked -p verum_cli --target ${{ matrix.triple }} 2>&1 | tee "$log"
-          python3 -B scripts/ci/summarize_stdlib_build.py "$log" --summary "$GITHUB_STEP_SUMMARY"
+          python3 -B scripts/ci/summarize_stdlib_build.py "$log" --check --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke test
         shell: bash

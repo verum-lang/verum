@@ -6,7 +6,7 @@ use verum_common::{List, Map, Maybe, Set};
 use verum_vbc::{
     VbcModule,
     encoding::decode_reg,
-    instruction::{ArithSubOpcode, BitwiseOp, Instruction as I, Reg, TypeInspection},
+    instruction::{ArithSubOpcode, BitwiseOp, CubicalSubOpcode, Instruction as I, Reg, TypeInspection},
     module::Constant,
 };
 
@@ -114,6 +114,11 @@ impl InstructionFlow {
                 for pc in block {
                     let op = &body[pc];
                     let reads = match op {
+                        I::CubicalExtended { sub_op, args, .. }
+                            if *sub_op == CubicalSubOpcode::GlueEmpty.to_byte() =>
+                        {
+                            [args.get(1).copied(), None]
+                        }
                         I::BinaryI { a, b, .. } | I::CmpI { a, b, .. } | I::CmpU { a, b, .. } => {
                             [Some(*a), Some(*b)]
                         }
@@ -143,6 +148,16 @@ impl InstructionFlow {
                         inputs.remove(&pc);
                     }
                     let (dst, width) = match op {
+                        I::CubicalExtended { sub_op, dst, .. }
+                            if *sub_op == CubicalSubOpcode::Unglue.to_byte() =>
+                        {
+                            (*dst, Some(Width::Either))
+                        }
+                        I::CubicalExtended { sub_op, dst, .. }
+                            if *sub_op == CubicalSubOpcode::GlueEmpty.to_byte() =>
+                        {
+                            (*dst, Some(Width::Word))
+                        }
                         I::LoadI { dst, .. }
                         | I::LoadSmallI { dst, .. }
                         | I::LoadTrue { dst }

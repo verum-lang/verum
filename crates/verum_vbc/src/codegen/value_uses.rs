@@ -31,6 +31,8 @@ pub(super) fn owning_store_source(instruction: &Instruction) -> Maybe<Reg> {
 pub(super) enum ParameterOwnership {
     Value,
     Borrowed,
+    /// Immutable graph ticket, owned by the runtime, never by an argument slot.
+    GraphHandle,
     RawAddress,
 }
 
@@ -670,6 +672,12 @@ impl super::VbcCodegen {
             if !seen.insert(id) || arguments.len() != declaration.type_params.len() {
                 return Err(super::CodegenError::unsupported_expr(
                     "parameter ownership requires a complete acyclic alias declaration"));
+            }
+            // A graph parameter carries the right to project its base. The
+            // ticket is neither a source reference nor an owned copy of A.
+            // Keep the opaque declaration for dispatch and the checked read.
+            if declaration.is_glue_family() && arguments.len() == 1 {
+                return Ok(ParameterOwnership::GraphHandle);
             }
             let raw = match declaration.source_declaration.as_ref() {
                 Some(source) => match &source.body {

@@ -1018,7 +1018,16 @@ impl<'a> Validator<'a> {
 
         match instr {
             Instruction::CubicalExtended { sub_op, dst, args } => {
-                let operation = crate::instruction::CubicalSubOpcode::from_byte(*sub_op);
+                use crate::instruction::CubicalSubOpcode;
+                let operation = CubicalSubOpcode::from_byte(*sub_op);
+                if matches!(operation, Some(CubicalSubOpcode::GlueEmpty | CubicalSubOpcode::Unglue))
+                    && self.module.header.version_minor < crate::format::CUBICAL_GLUE_VERSION
+                {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start,
+                        reason: "Glue operations require VBC 2.151 or newer".into(),
+                    });
+                }
                 if !operation.is_some_and(|op| usize::from(op.meta().arity) == args.len()) {
                     self.errors.push(VbcError::InvalidInstructionEncoding {
                         offset: instr_start,

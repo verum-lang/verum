@@ -361,15 +361,8 @@ impl TypeChecker {
         if self.recorded_type_arity(&key) != Some(2) {
             return Err(malformed());
         }
-        let relation = Type::TypeConstructor {
-            name: owner,
-            arity: 2,
-            kind: crate::advanced_protocols::Kind::binary_constructor(),
-        };
         let carrier = Type::Named { path: Path::single(name.clone()), args: List::new() };
-        let mut args = List::from_single(carrier);
-        args.push(relation);
-        Ok(Type::Named { path: parameters.marker.clone(), args })
+        Ok(Self::glue_type(parameters.marker.clone(), carrier, owner, []))
     }
 
     fn declared_type_reference(&mut self, source: &verum_ast::Type) -> Result<Type> {

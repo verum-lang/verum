@@ -1546,6 +1546,18 @@ impl TypeChecker {
 
     fn index_leaf(&mut self, expr: &Expr) -> Result<Type> {
         match &expr.kind {
+            ExprKind::MetaFunction { name, args, parenthesized }
+                if matches!(name.as_str(), "builtin_i0" | "builtin_i1") =>
+            {
+                use crate::cubical::IntervalEndpoint;
+                self.validate_meta_function_call(name, args, *parenthesized, expr.span)?;
+                let endpoint = if name.as_str() == "builtin_i0" {
+                    IntervalEndpoint::I0
+                } else {
+                    IntervalEndpoint::I1
+                };
+                Ok(neutral(NeutralHead::IntervalEndpoint(endpoint), List::new(), Type::Interval))
+            }
             ExprKind::Path(path) if path.segments.len() == 1 => {
                 let name = path.as_ident().map(|id| id.as_str()).unwrap_or("self");
                 if let Some(binding) = self.index_slot(name) {

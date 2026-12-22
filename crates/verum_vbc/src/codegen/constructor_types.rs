@@ -1443,6 +1443,15 @@ impl VbcCodegen {
         let declared = self.ctx.semantic_fn_params.get(&info.id);
         let parameter = |index| signature.and_then(|(params, _)| params.get(index))
             .or_else(|| declared?.get(index).and_then(Option::as_ref));
+        // A dependent input may lack a complete semantic TypeRef. Check
+        // its storage against the actual operand only once the call has
+        // independently bound its generics. Erasure cannot infer a missing
+        // generic or supply a refinement.
+        let bound_carrier = |index, bindings: &TypeSubstitution| {
+            if parameter(index).is_some() { return None; }
+            self.dependent_parameter_carrier(info, index)
+                .filter(|ty| ty.is_generic() && fully_bound(ty, bindings))
+        };
         if let (Some((_, return_type)), Some(expected)) = (signature, self.ctx.expected_value_type.as_ref()) {
             // A surrounding call can have a different result than this operand.
             // A failed structural match contributes no partial substitutions.
@@ -1452,7 +1461,8 @@ impl VbcCodegen {
             }
         }
         for (index, arg) in args {
-            let Some(formal) = parameter(index) else {
+            let dependent = bound_carrier(index, &bindings);
+            let Some(formal) = parameter(index).or(dependent.as_ref()) else {
                 if self
                     .refined_parameter_carrier(info, index)
                     .is_some_and(|carrier| !carrier.is_generic())
@@ -1544,7 +1554,8 @@ impl VbcCodegen {
         // defaults. Their receipts can bind an otherwise unconstrained slot;
         // neither the omitted syntax nor the formal type supplies that evidence.
         for index in count..info.param_count {
-            let Some(formal) = parameter(index) else {
+            let dependent = bound_carrier(index, &bindings);
+            let Some(formal) = parameter(index).or(dependent.as_ref()) else {
                 if self
                     .refined_parameter_carrier(info, index)
                     .is_some_and(|carrier| !carrier.is_generic())

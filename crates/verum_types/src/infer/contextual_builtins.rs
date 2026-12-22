@@ -87,9 +87,17 @@ impl TypeChecker {
         }
         let mut input_vars: Set<TypeVar> = Set::new();
         for param in params {
-            for var in param.free_vars() {
-                input_vars.insert(var);
-            }
+            // Free-variable collection includes the types in equality
+            // endpoints. Those are needed for substitution, but a path
+            // between A and B in Type does not store an inhabitant of B.
+            // Walk the carrier (including nested paths), not its indices.
+            // Fresh scheme variables are disjoint from nested binders.
+            param.find_type::<()>(|ty| {
+                if let Type::Var(var) = ty {
+                    input_vars.insert(*var);
+                }
+                Continue(!matches!(ty, Type::Neutral(_) | Type::Meta { .. }))
+            });
         }
         let mut output_vars = List::new();
         self.collect_unconditional_output_vars(return_type, &mut output_vars);

@@ -1375,6 +1375,7 @@ impl VbcCodegen {
             Some(reg)
         };
         // Capture before destination shadowing or subsequent emissions.
+        let glue_carrier = value.and_then(|expr| self.produced_glue_carrier(expr));
         let task_output = value.zip(init_reg)
             .and_then(|(expr, task)| self.spawned_task_output(expr, task, copy_start));
         let inferred_copy_type = value.zip(init_reg).and_then(|(expr, reg)|
@@ -1640,6 +1641,11 @@ impl VbcCodegen {
         }
 
         if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
+            if let Some(carrier) = glue_carrier
+                && let Some(binding) = self.ctx.lookup_var_mut(name.as_str())
+            {
+                binding.glue_carrier = Some(carrier);
+            }
             if let Some(output) = task_output
                 && let Some(binding) = self.ctx.lookup_var_mut(name.as_str())
                 && !binding.is_mutable

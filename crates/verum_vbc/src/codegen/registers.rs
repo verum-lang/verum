@@ -140,6 +140,9 @@ pub struct RegisterInfo {
     pub(super) pending_list_element: Option<crate::types::TypeId>,
     /// Output witnessed by the spawn that initialized this immutable task binding.
     pub(super) task_output: Option<crate::types::TypeRef>,
+    /// A direct graph producer can have no nominal source alias in scope.
+    /// Its retained base type selects the copy after a checked projection.
+    pub(super) glue_carrier: Option<crate::types::TypeRef>,
 
     /// Scope level where this was defined.
     pub scope_level: usize,
@@ -274,6 +277,7 @@ impl RegisterAllocator {
                     inferred_variant: false,
                     pending_list_element: None,
                     task_output: None,
+                    glue_carrier: None,
                     scope_level: 0,
                     kind: RegisterKind::Parameter,
                     conditional_owner: false,
@@ -337,6 +341,7 @@ impl RegisterAllocator {
                 inferred_variant: false,
                 pending_list_element: None,
                 task_output: None,
+                glue_carrier: None,
                 scope_level,
                 kind: RegisterKind::Local,
                 conditional_owner: false,
@@ -406,6 +411,10 @@ impl RegisterAllocator {
         self.next_reg += 1;
         self.peak_usage = self.peak_usage.max(self.next_reg);
         reg
+    }
+
+    pub(super) fn bound_glue_carrier(&self, name: &str) -> Option<&crate::types::TypeRef> {
+        self.variables.get(name)?.glue_carrier.as_ref()
     }
 
     /// Reads the task declaration without recording an additional value use.

@@ -18139,7 +18139,7 @@ impl VbcCodegen {
         if let TypeKind::DependentApp { carrier, value_args } = &ty.kind {
             // A value-indexed nominal record/sum/newtype (e.g. `Fiber<A, B>(f, b)`,
             // `IsContrMap<A, B>(f)`) keeps its real nominal storage layout, while
-            // cubical proof markers (`HottPath`, `Glue`) erase to `Unit` and generic
+            // Glue graphs retain their base, paths erase to `Unit` and generic
             // type-family parameters (`B(a)`) keep their generic slot.
             if let TypeKind::Path(path) = &carrier.kind
                 && path.segments.len() == 1
@@ -18162,12 +18162,12 @@ impl VbcCodegen {
                         .source_declaration
                         .as_ref()
                         .is_some_and(|decl| decl.value_params.len() == value_args.len())
-                    && matches!(
+                    && (desc.is_glue_family() || matches!(
                         desc.kind,
                         crate::types::TypeKind::Record
                             | crate::types::TypeKind::Sum
                             | crate::types::TypeKind::Newtype
-                    )
+                    ))
                 {
                     return self.resolve_type_ref_in_scope(
                         carrier, generic_param_map, preserve_refs, declaration_scope,

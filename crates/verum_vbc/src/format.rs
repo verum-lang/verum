@@ -244,7 +244,10 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.148 distinguishes a present context word of zero from a cleared raw pointer.
 /// VBC 2.149 carries the declared storage type on zeroed/uninit memory initialization.
 /// VBC 2.150 carries checked shared-receiver collection mapper and payload-only input summaries.
-pub const VERSION_MINOR: u16 = 150;
+/// VBC 2.151 adds checked empty-face graph formation and projection under CubicalExtended.
+pub const VERSION_MINOR: u16 = 151;
+/// First revision with the GlueEmpty and Unglue operations.
+pub const CUBICAL_GLUE_VERSION: u16 = 151;
 /// Checked shared-receiver collection mapper and payload-only input contracts.
 pub const SHARED_RECEIVER_MAPPERS_VERSION: u16 = 150;
 /// `InitMemory` carries the storage type for both zeroed and uninitialized values.

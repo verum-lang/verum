@@ -1071,10 +1071,14 @@ pub enum CubicalSubOpcode {
     ///
     /// Format: `dst:reg, equiv:reg, value:reg`
     EquivBwd = 0x33,
+    /// Form a graph with no boundary components: dst, i0, base.
+    GlueEmpty = 0x34,
+    /// Project the checked global component: dst, graph.
+    Unglue = 0x35,
 }
 
 // =========================================================================
-// CubicalSubOpcode metadata — single source of truth for the 17 variants.
+// CubicalSubOpcode metadata — single source of truth for the 19 variants.
 //
 // Same drift-collapse pattern as CharSubOpcode.meta() (d45d7ace5) and
 // the rest of the sub-opcode meta() series.  `category()` was driven
@@ -1145,6 +1149,8 @@ impl CubicalSubOpcode {
             0x31 => Some(Self::UaInv),
             0x32 => Some(Self::EquivFwd),
             0x33 => Some(Self::EquivBwd),
+            0x34 => Some(Self::GlueEmpty),
+            0x35 => Some(Self::Unglue),
             _ => None,
         }
     }
@@ -1195,6 +1201,8 @@ impl CubicalSubOpcode {
             Self::UaInv        => m!("CUB_UA_INV",         Univalence, 1),
             Self::EquivFwd     => m!("CUB_EQUIV_FWD",      Univalence, 2),
             Self::EquivBwd     => m!("CUB_EQUIV_BWD",      Univalence, 2),
+            Self::GlueEmpty    => m!("CUB_GLUE_EMPTY",     Univalence, 2),
+            Self::Unglue       => m!("CUB_UNGLUE",         Univalence, 1),
         }
     }
 
@@ -18685,11 +18693,11 @@ mod tests {
     }
 
     #[test]
-    fn cubical_meta_count_pinned_at_seventeen() {
+    fn cubical_meta_count_pinned_at_nineteen() {
         let mut count = 0;
         for_every_cubical_sub_opcode(|_| count += 1);
-        assert_eq!(count, 17,
-            "CubicalSubOpcode variant count drift: expected 17, got {}", count);
+        assert_eq!(count, 19,
+            "CubicalSubOpcode variant count drift: expected 19, got {}", count);
     }
 
     #[test]
@@ -18709,7 +18717,7 @@ mod tests {
 
     #[test]
     fn cubical_meta_mnemonic_uniqueness_and_prefix() {
-        let mut seen: Vec<&'static str> = Vec::with_capacity(17);
+        let mut seen: Vec<&'static str> = Vec::with_capacity(19);
         for_every_cubical_sub_opcode(|op| {
             let m = op.mnemonic();
             assert!(m.starts_with("CUB_"),
@@ -18717,7 +18725,7 @@ mod tests {
             assert!(!seen.contains(&m), "duplicate mnemonic {:?}", m);
             seen.push(m);
         });
-        assert_eq!(seen.len(), 17);
+        assert_eq!(seen.len(), 19);
     }
 
     // ========================================================================

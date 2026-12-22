@@ -10,7 +10,14 @@ use crate::{
 pub(super) struct PacketReceipt {
     generation: u32,
     ticket: Value,
-    declaration: TypeRef,
+    kind: PacketKind,
+}
+
+// Both producers use the same exact, generation-checked allocation. The
+// ticket alone never entitles one elimination rule to use the other carrier.
+enum PacketKind {
+    Owned(TypeRef),
+    Glue,
 }
 
 /// A consuming operation takes the payload and its declaration together.
@@ -37,6 +44,14 @@ impl Heap {
                 "owned packet requires a resolved producer declaration",
             ));
         }
+        self.alloc_packet(payload.value, PacketKind::Owned(payload.declaration))
+    }
+
+    pub(crate) fn alloc_glue_graph(&mut self, base: Value) -> InterpreterResult<Value> {
+        self.alloc_packet(base, PacketKind::Glue)
+    }
+
+    fn alloc_packet(&mut self, value: Value, kind: PacketKind) -> InterpreterResult<Value> {
         let object = self.alloc(
             crate::TypeId(verum_common::layout::SYNTHETIC_RECORD_TYPE_ID),
             std::mem::size_of::<Value>(),
@@ -44,7 +59,7 @@ impl Heap {
         // SAFETY: this producer owns the exact one-Value allocation. The header
         // is only a storage tag; the separate receipt carries its declaration.
         unsafe {
-            object.data_ptr().cast::<Value>().write(payload.value);
+            object.data_ptr().cast::<Value>().write(value);
         }
         let ticket =
             match self.project_object_field(object.as_ptr() as usize, 0, Capabilities::READ_ONLY) {
@@ -63,13 +78,13 @@ impl Heap {
             PacketReceipt {
                 generation: object.generation(),
                 ticket,
-                declaration: payload.declaration,
+                kind,
             },
         );
         Ok(ticket)
     }
 
-    fn owned_packet_receipt(
+    fn packet_receipt(
         &self,
         packet: Value,
     ) -> InterpreterResult<(*mut ObjectHeader, &PacketReceipt)> {
@@ -100,28 +115,45 @@ impl Heap {
         Ok((pointer, receipt))
     }
 
+    fn owned_packet_receipt(&self, packet: Value) -> InterpreterResult<(*mut ObjectHeader, &TypeRef)> {
+        let (pointer, receipt) = self.packet_receipt(packet)?;
+        match &receipt.kind {
+            PacketKind::Owned(declaration) => Ok((pointer, declaration)),
+            PacketKind::Glue => Err(invalid("Glue graph is not an owned packet")),
+        }
+    }
+
+    pub(crate) fn project_glue_graph(&self, graph: Value) -> InterpreterResult<Value> {
+        let invalid_graph = || invalid("@builtin_unglue requires a checked Glue graph");
+        let (pointer, receipt) = self.packet_receipt(graph).map_err(|_| invalid_graph())?;
+        if !matches!(receipt.kind, PacketKind::Glue) {
+            return Err(invalid_graph());
+        }
+        // SAFETY: the exact live ticket identifies one complete immutable Value.
+        Ok(unsafe { Self::packet_value(pointer) })
+    }
+
+    /// SAFETY: caller must retain the checked receipt throughout the read.
+    unsafe fn packet_value(pointer: *mut ObjectHeader) -> Value {
+        // SAFETY: the receipt covers the full allocation and this one payload slot.
+        unsafe { pointer.cast::<u8>().add(OBJECT_HEADER_SIZE).cast::<Value>().read() }
+    }
+
     /// Borrowing observes the payload. It does not create a second owner.
     pub(crate) fn borrow_owned_packet(
         &self,
         packet: Value,
     ) -> InterpreterResult<(Value, &TypeRef)> {
-        let (pointer, receipt) = self.owned_packet_receipt(packet)?;
+        let (pointer, declaration) = self.owned_packet_receipt(packet)?;
         // SAFETY: the exact receipt proves the complete one-Value payload.
-        let value = unsafe {
-            pointer
-                .cast::<u8>()
-                .add(OBJECT_HEADER_SIZE)
-                .cast::<Value>()
-                .read()
-        };
-        Ok((value, &receipt.declaration))
+        Ok((unsafe { Self::packet_value(pointer) }, declaration))
     }
 
     /// GetException transfers the complete v64 one-Text-field panic record.
     /// The allocation and its message move together. The private ticket ends here.
     pub(crate) fn publish_panic_record(&mut self, packet: Value) -> InterpreterResult<Value> {
-        let (pointer, receipt) = self.owned_packet_receipt(packet)?;
-        if receipt.declaration != TypeRef::Concrete(crate::TypeId::TEXT) {
+        let (pointer, declaration) = self.owned_packet_receipt(packet)?;
+        if declaration != &TypeRef::Concrete(crate::TypeId::TEXT) {
             return Err(invalid(
                 "runtime panic record requires its declared Text message",
             ));
@@ -146,10 +178,8 @@ impl Heap {
         unsafe {
             self.free(object);
         }
-        Ok(OwnedPayload {
-            value,
-            declaration: receipt.declaration,
-        })
+        let PacketKind::Owned(declaration) = receipt.kind else { unreachable!("validated owned packet") };
+        Ok(OwnedPayload { value, declaration })
     }
 }
 

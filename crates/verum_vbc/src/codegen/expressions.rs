@@ -10135,6 +10135,9 @@ impl VbcCodegen {
                     return None;
                 }
                 let carrier_witness = self.explicit_type_witness(carrier, expected)?;
+                if desc.is_glue_family() {
+                    return Some(carrier_witness);
+                }
                 if matches!(
                     &source_decl.body,
                     verum_ast::TypeDeclBody::Alias(target)
@@ -10570,6 +10573,57 @@ impl VbcCodegen {
             self.ctx.free_temp(message);
         }
         Ok(())
+    }
+
+    /// The source checker proves the index equations. At the lower-level
+    /// AST entry point require the surviving callable signatures as well.
+    /// A pair of scalar placeholders must never become graph producers.
+    fn empty_glue_carrier(
+        &self, family: &Expr, evidence: &Expr, base: &Expr,
+    ) -> Option<crate::types::TypeRef> {
+        use crate::types::{TypeId, TypeRef};
+        let callable = |expr: &Expr| {
+            let signature = self.source_expression_declaration(expr, None, 0)?;
+            let TypeRef::Function { params, return_type, contexts, is_async: false } = signature
+                else { return None; };
+            let [TypeRef::Concrete(interval)] = params.as_slice() else { return None; };
+            let decl = self.type_by_id(*interval)?.source_declaration.as_ref()?;
+            let verum_ast::TypeDeclBody::Alias(target) = &decl.body else { return None; };
+            (contexts.is_empty() && verum_ast::ty::CubicalTypePrimitive::of_target(target)
+                == Some(verum_ast::ty::CubicalTypePrimitive::Interval))
+                .then_some((*interval, *return_type))
+        };
+        let Some((point, TypeRef::Concrete(TypeId::UNIT))) = callable(family) else { return None; };
+        let Some((other, TypeRef::Instantiated { args, .. })) = callable(evidence) else { return None; };
+        let [TypeRef::Concrete(TypeId::UNIT), carrier] = args.as_slice() else { return None; };
+        // A lexical call can return its own declaration independently of
+        // the hint supplied for contextual literals. Check that result too.
+        (point == other
+            && self.source_expression_declaration(base, Some(carrier), 0).as_ref() == Some(carrier))
+            .then(|| carrier.clone())
+    }
+
+    pub(super) fn produced_glue_carrier(&self, expr: &Expr) -> Option<crate::types::TypeRef> {
+        if let ExprKind::MetaFunction { name, args, .. } = &Self::normalized_place(expr).kind
+            && name.name == "builtin_glue_empty"
+            && let [_, family, evidence, base] = args.as_slice()
+        {
+            return self.empty_glue_carrier(family, evidence, base);
+        }
+        Self::named_place_binding(expr)
+            .and_then(|name| self.ctx.registers.bound_glue_carrier(name).cloned())
+    }
+
+    fn glue_operand_carrier(&self, expr: &Expr) -> Option<crate::types::TypeRef> {
+        if let Some(carrier) = self.produced_glue_carrier(expr) {
+            return Some(carrier);
+        }
+        let decl = self.source_expression_declaration(expr, None, 0)?;
+        let crate::types::TypeRef::Instantiated { base, args } =
+            self.body_declaration_type_erasing_unrefined_aliases(&decl)?
+        else { return None; };
+        let [carrier] = args.as_slice() else { return None; };
+        self.type_by_id(base)?.is_glue_family().then(|| carrier.clone())
     }
 
     fn try_compile_builtin(
@@ -11421,6 +11475,46 @@ impl VbcCodegen {
                 }
             }
 
+            // Empty cover: the type checker verifies the indexed family and
+            // equivalence. No boundary is evaluated on the empty face. Require
+            // the primitive endpoint itself even in standalone AST lowering.
+            "@builtin_glue_empty" if let [face, family, evidence, base] = args.as_slice()
+                && matches!(&face.kind, ExprKind::MetaFunction { name, args, .. }
+                    if name.name == "builtin_i0" && args.is_empty())
+                && self.empty_glue_carrier(family, evidence, base).is_some() =>
+            {
+                let zero = self.compile_expr(face)?.or_internal("Glue face has no value")?;
+                let value = self.compile_transparent_operand(base)?.or_internal("Glue base has no value")?;
+                let dst = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::CubicalExtended {
+                    sub_op: crate::instruction::CubicalSubOpcode::GlueEmpty.to_byte(),
+                    dst,
+                    args: vec![zero, value],
+                });
+                self.ctx.free_temp(value);
+                self.ctx.free_temp(zero);
+                Ok(Some(Some(dst)))
+            }
+            "@builtin_unglue" if let [arg] = args.as_slice()
+                && let Some(carrier) = self.glue_operand_carrier(arg) =>
+            {
+                let graph = self.compile_expr(arg)?.or_internal("unglue argument has no value")?;
+                let dst = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::CubicalExtended {
+                    sub_op: crate::instruction::CubicalSubOpcode::Unglue.to_byte(),
+                    dst,
+                    args: vec![graph],
+                });
+                self.ctx.free_temp(graph);
+                // The graph remains readable. Treat its base as a borrowed
+                // place, never hand its storage to a mutable result.
+                if carrier.is_generic() || self.copy_type_is_value(&carrier) {
+                    let copy = self.copy_place_storage(dst, Some(&carrier), None, arg.span)?;
+                    self.ctx.free_temp(dst);
+                    return Ok(Some(Some(copy)));
+                }
+                Ok(Some(Some(dst)))
+            }
             "@builtin_i0" => {
                 let dst = self.ctx.alloc_temp();
                 self.ctx.emit(Instruction::CubicalExtended {
@@ -37915,7 +38009,11 @@ impl VbcCodegen {
                     return Ok(result);
                 }
 
-                let message = format!("meta-function `@{unknown}` has no implementation");
+                let message = match unknown {
+                    "builtin_unglue" => "@builtin_unglue requires a checked Glue graph".to_owned(),
+                    "builtin_glue_empty" => "@builtin_glue_empty requires i0, family, evidence and base".to_owned(),
+                    _ => format!("meta-function `@{unknown}` has no implementation"),
+                };
                 if self.config.strict_codegen || std::env::var_os("VERUM_STRICT_META_FN").is_some() {
                     return Err(CodegenError::undefined_function(message));
                 }

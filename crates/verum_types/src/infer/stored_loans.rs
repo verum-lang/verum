@@ -133,8 +133,6 @@ fn immediate(ty: &Type, inspection: StorageInspection) -> Option<bool> {
         | Type::Universe { .. }
         | Type::Prop
         | Type::Interval
-        | Type::PathType { .. }
-        | Type::Eq { .. }
         | Type::Lifetime { .. } => Some(false),
         Type::Named { path, args }
             if args.is_empty()
@@ -494,6 +492,12 @@ impl TypeChecker {
                 Type::Array { element, .. }
                 | Type::Slice { element }
                 | Type::Tensor { element, .. } => pending.push(child(element)),
+                // Path application can recover a value of the carrier. Retain
+                // its loans through the witness, including through generic
+                // substitution. The endpoint terms are indices, not storage.
+                Type::Eq { ty: carrier, .. } | Type::PathType { space: carrier, .. } => {
+                    pending.push(child(carrier));
+                }
                 Type::Refined { base, .. } | Type::CapabilityRestricted { base, .. } => {
                     pending.push(child(base))
                 }

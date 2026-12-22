@@ -161,3 +161,23 @@ fn taking_the_carrier_preserves_the_payload_allocation() {
     }
     assert_eq!(heap.stats().total_allocs, heap.stats().total_frees);
 }
+
+#[test]
+fn glue_and_owned_packets_do_not_authorize_each_others_eliminators() {
+    let mut heap = Heap::new();
+    let base = Value::from_i64(73);
+    let graph = heap.alloc_glue_graph(base).unwrap();
+    let ordinary = heap.alloc_owned_packet(payload(73)).unwrap();
+    assert!(heap.project_glue_graph(ordinary).is_err());
+    assert!(heap.take_owned_packet(graph).is_err());
+    assert!(heap.borrow_owned_packet(graph).is_err());
+    assert!(heap.publish_panic_record(graph).is_err());
+    assert_eq!(heap.project_glue_graph(graph).unwrap(), base);
+    assert_eq!(heap.take_owned_packet(ordinary).unwrap().value, base);
+
+    // SAFETY: no borrowed reference survives the heap reset.
+    unsafe { heap.clear() };
+    let next = heap.alloc_glue_graph(base).unwrap();
+    assert!(heap.project_glue_graph(graph).is_err());
+    assert_eq!(heap.project_glue_graph(next).unwrap(), base);
+}

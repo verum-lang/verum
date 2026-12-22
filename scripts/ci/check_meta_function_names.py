@@ -120,7 +120,6 @@ KNOWN: dict[str, int] = {
     # LOWERED 28 -> 8 on 2026-09-11 (T1352), then 6 -> 2 after retiring
     # the unimplemented `@transport_roundtrip` placeholder in core/math/hott.vr.
     # A name here is one that still compiles to nothing.
-    "builtin_unglue": 1,
     "llm_oracle": 1,
 }
 # Derived, never written beside the table: a hand-typed total has drifted

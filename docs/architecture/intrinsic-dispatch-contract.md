@@ -885,3 +885,30 @@ width and `llvm.objectsize`. For external addresses without a known extent,
 the caller must guarantee readable initialized source bytes, writable
 destination storage and valid lifetimes. Volatile operations provide no
 atomicity or synchronization.
+
+## Cubical graphs and projection
+
+VBC 2.151 adds two operations under `CubicalExtended`. `GlueEmpty` (0x34)
+consumes an interval endpoint and a base value. `Unglue` (0x35) projects
+the base of a live graph. Validation checks the revision and operand counts.
+An older interval operation still accepts its original module revision.
+
+The source checker requires the primitive empty face, a family over the
+interval and evidence indexed by that family. The evidence fixes the base
+type independently of the requested result. A persistent graph cannot
+store an exclusive borrow or an affine value. Construction uses ordinary
+value handoff. Projection copies structural values so mutating a projected
+record cannot change the next projection. The type indices are erased,
+while the graph handle survives across calls and archive loading.
+
+The interpreter checks the packet kind, heap membership and generation.
+Native lowering checks the allocation descriptor and size under the
+heap registry lock before copying the payload and width. An integer,
+an ordinary allocation and an ownership packet all fail as graph inputs.
+There is no wall evaluation on the empty face. Neither operation provides
+an introduction rule for nonempty faces or a kernel proof of univalence.
+
+The integration tests in `verum_vbc/tests/cubical_interval.rs` cover
+the published projection and mutation of record values. The native tests
+in `verum_codegen/tests/cubical_interval.rs` exercise invalid handles,
+endpoint checks and the high half of a wide register.

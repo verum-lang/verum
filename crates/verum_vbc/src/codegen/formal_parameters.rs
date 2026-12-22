@@ -800,6 +800,9 @@ impl VbcCodegen {
                     let arg_refs = cg
                         .complete_nominal_arguments(base_id, arg_refs, ty.span, &[], receiver)
                         .ok()?;
+                    if desc.is_glue_family() {
+                        return Some(TypeRef::Instantiated { base: base_id, args: arg_refs });
+                    }
                     if matches!(
                         &source_decl.body,
                         verum_ast::TypeDeclBody::Alias(target)

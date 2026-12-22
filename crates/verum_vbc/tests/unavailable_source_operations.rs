@@ -125,7 +125,7 @@ fn foreign_glue_is_an_ordinary_value_and_cannot_authorize_builtin_elimination() 
     let error = lower(&forged, true).unwrap_err();
     assert!(
         matches!(&error.kind, verum_vbc::codegen::CodegenErrorKind::UndefinedFunction(message)
-            if message == "meta-function `@builtin_unglue` has no implementation"),
+            if message == "@builtin_unglue requires a checked Glue graph"),
         "{error:?}"
     );
     let (ordinary, sites) = lower(source, true).unwrap();
@@ -274,4 +274,33 @@ fn strict_lowering_requires_a_registered_intrinsic_at_the_call() {
             .unwrap();
         assert_eq!(value.try_as_f64(), Some(3.0));
     }
+}
+
+#[test]
+fn unchecked_scalars_cannot_become_an_empty_glue_family() {
+    for face in ["@builtin_i0", "@builtin_i1", "0"] {
+        let source = format!(
+            "fn forge(v: Int) -> Int {{ let g = @builtin_glue_empty({face}, v, v, v); @builtin_unglue(g) }}"
+        );
+        let error = lower(&source, true).unwrap_err();
+        assert!(error.to_string().contains("builtin_glue_empty"), "{error}");
+    }
+}
+
+#[test]
+fn empty_glue_checks_the_actual_result_of_a_base_call() {
+    let valid = r#"
+        module application.graph;
+        type I is @builtin_interval;
+        type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        fn project(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),Int>,make:fn()->Int)->Int {
+            let g = @builtin_glue_empty(@builtin_i0,t,e,make());
+            @builtin_unglue(g)
+        }
+    "#;
+    let (_, sites) = lower(valid, true).unwrap();
+    assert!(sites.is_empty(), "{sites:?}");
+    let wrong = valid.replace("make:fn()->Int", "make:fn()->Bool");
+    let error = lower(&wrong, true).unwrap_err();
+    assert!(error.to_string().contains("builtin_glue_empty"), "{error}");
 }

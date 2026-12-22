@@ -3301,6 +3301,14 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     }
                 }
                 Instruction::DerefWideRef { dst, .. } => { wide_int_regs.insert(dst.0); }
+                // A Glue base can arrive through an erased graph argument.
+                // Reserve enough space before any write. Projection restores
+                // its actual integer width from the graph at run time.
+                Instruction::CubicalExtended { sub_op, dst, .. }
+                    if *sub_op == verum_vbc::instruction::CubicalSubOpcode::Unglue.to_byte() =>
+                {
+                    wide_int_regs.insert(dst.0);
+                }
                 Instruction::HeapSlot { dst, action: verum_vbc::instruction::HeapSlotAction::Take | verum_vbc::instruction::HeapSlotAction::SharedTake, type_ref, .. } if matches!(
                     verum_vbc::type_layout::numeric_representation_with(type_ref, |id| vbc_module.get_type(id)),
                     Some(verum_vbc::type_layout::NumericRepresentation::Integer { bits: 128, .. })

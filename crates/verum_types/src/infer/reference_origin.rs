@@ -965,6 +965,24 @@ impl TypeChecker {
         returning: bool,
     ) -> crate::Result<()> {
         for source in self.aggregate_origins(expr, ty) {
+            // A copied capture gets an extra slot origin to prevent a second
+            // invocation from lending the same mutable storage twice. A path
+            // over a rigid parameter cannot identify that storage as its
+            // carrier. Keep the actual payload origins and every projection
+            // (including &T) subject to the ordinary lifetime checks.
+            if returning && source.fields.is_empty()
+                && self.closure_return_scope.as_ref().is_some_and(|scope| scope.copied_slots.contains(&source.binding))
+                && matches!(ty, Type::Eq { .. } | Type::PathType { .. })
+            {
+                let applied = self.unifier.apply(ty);
+                let mut carrier = &applied;
+                while let Type::Eq { ty: inner, .. } | Type::PathType { space: inner, .. } = carrier {
+                    carrier = inner;
+                }
+                if matches!(carrier, Type::Var(var) if self.unifier.is_rigid(*var)) {
+                    continue;
+                }
+            }
             if returning && self.closure_return_scope.as_ref().is_some_and(|scope| scope.mutable_origins.iter().any(|capture|
                 capture.binding == source.binding
                     && (capture.fields.starts_with(&source.fields) || source.fields.starts_with(&capture.fields))))

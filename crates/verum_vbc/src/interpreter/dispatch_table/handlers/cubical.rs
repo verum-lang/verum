@@ -47,6 +47,20 @@ pub(in super::super) fn handle_cubical_extended(
         Some(op @ (CubicalSubOpcode::IntervalI0 | CubicalSubOpcode::IntervalI1
             | CubicalSubOpcode::IntervalMeet | CubicalSubOpcode::IntervalJoin | CubicalSubOpcode::IntervalRev)) =>
             handle_interval_algebra(state, op),
+        Some(op @ (CubicalSubOpcode::GlueEmpty | CubicalSubOpcode::Unglue)) => {
+            let (dst, args) = read_cubical_args(state)?;
+            let value = match (op, args.as_slice()) {
+                (CubicalSubOpcode::GlueEmpty, [face, base]) if face.try_as_i64() == Some(0) => {
+                    state.heap.alloc_glue_graph(*base)?
+                }
+                (CubicalSubOpcode::Unglue, [graph]) => state.heap.project_glue_graph(*graph)?,
+                _ => return Err(InterpreterError::InvalidOperand {
+                    message: "invalid Glue operation: empty formation requires i0 and a base".into(),
+                }),
+            };
+            state.set_reg(dst, value);
+            Ok(DispatchResult::Continue)
+        }
         Some(CubicalSubOpcode::Ua) => handle_ua(state),
         Some(CubicalSubOpcode::UaInv) => handle_ua_inv(state),
         Some(CubicalSubOpcode::EquivFwd) => handle_equiv_fwd(state),

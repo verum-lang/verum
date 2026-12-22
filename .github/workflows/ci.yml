@@ -518,6 +518,14 @@ jobs:
           cargo test --locked -p verum_vbc --features codegen --test deref_index_projection reference_field
           cargo test --locked -p verum_vbc --features codegen --test deref_index_projection wildcard_extent_loops
 
+      - name: Check cubical operations and executable declaration evidence
+        timeout-minutes: 10
+        run: |
+          cargo test --locked -p verum_vbc --features codegen \
+            --test cubical_interval --test source_type_declarations \
+            --test unavailable_source_operations --test archive_structural_contexts \
+            --test generic_method_witness_forwarding
+
       - name: Map cursor remaining lengths
         timeout-minutes: 10
         run: cargo test --locked -p verum_vbc --features codegen --test map_mutable_value_slots public_map_cursors_report_remaining_entries
@@ -692,8 +700,13 @@ jobs:
         with:
           shared-key: vcs-runner
 
-      - name: Build verum CLI
-        run: cargo build -p verum_cli --release --locked
+      - name: Build Verum CLI and require complete stdlib availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/verum-release.log"
+          CARGO_TERM_COLOR=never cargo build -p verum_cli --release --locked 2>&1 | tee "$log"
+          python3 -B scripts/ci/summarize_stdlib_build.py "$log" --check --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Run admitted finite proofs through the release interpreter (T5317)
         timeout-minutes: 15

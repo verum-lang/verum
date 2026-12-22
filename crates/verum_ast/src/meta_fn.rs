@@ -207,6 +207,10 @@ pub static REGISTRY: &[MetaFn] = &[
     row("builtin_interval_meet", Exact(2), &[Interval, Interval], Implemented, false),
     row("builtin_interval_join", Exact(2), &[Interval, Interval], Implemented, false),
     row("builtin_interval_eq", Exact(2), &[Interval, Interval], Implemented, false),
+    // Empty-face formation still checks the family and its evidence. Only
+    // the coordinate and global base have computational content.
+    row("builtin_glue_empty", Exact(4), &[Interval, Any, Any, Any], Implemented, false),
+    row("builtin_unglue", Exact(1), &[Any], Implemented, false),
     // ---- compile-time diagnostics ------------------------------------
     row("error", Exact(1), &[TextLiteral], Implemented, true),
     row("warning", Exact(1), &[TextLiteral], Implemented, true),

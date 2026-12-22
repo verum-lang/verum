@@ -39,6 +39,7 @@ mod allocation_result;
 mod drop_typed;
 pub(super) mod dispatch_obligation;
 mod heap_slot;
+mod cubical_glue;
 mod retain_copy;
 mod copy_typed;
 mod init_memory;
@@ -7671,12 +7672,8 @@ fn lower_instruction_impl<'ctx>(
         // CubicalExtended: cubical-type-theory primitives (CCHM rules).
         //
 
-        // The runtime semantics live in `verum_cubical` (a thin C-ABI
-        // shim around `verum_types::cubical`). At AOT we emit a direct
-        // call into the appropriate `verum_cubical_<op>` extern; the
-        // optimiser is free to fold trivial reductions (`refl`,
-        // `transport(refl, x)`, `hcomp(φ, const, base) → base`) when
-        // the arguments resolve to known cubical normal forms.
+        // Computational operations lower directly to native IR. Reject
+        // proof operations for which there is no native representation.
         // ====================================================================
         Instruction::CubicalExtended { sub_op, dst, args } => {
             lower_cubical_extended(ctx, *sub_op, *dst, args)
@@ -31024,8 +31021,7 @@ fn lower_extended<'ctx>(
     }
 }
 
-/// Lower the interval to checked integer endpoints. Other cubical operations
-/// use their respective runtime entry until their computational carrier is lowered.
+/// Lower checked interval endpoints and the empty-face Glue graph.
 fn lower_cubical_extended<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     sub_op: u8,
@@ -31043,6 +31039,8 @@ fn lower_cubical_extended<'ctx>(
     }
 
     match operation {
+        CubicalSubOpcode::GlueEmpty => cubical_glue::empty(ctx, dst, args[0], args[1]),
+        CubicalSubOpcode::Unglue => cubical_glue::project(ctx, dst, args[0]),
         CubicalSubOpcode::IntervalI0 | CubicalSubOpcode::IntervalI1 => {
             let bit = u64::from(operation == CubicalSubOpcode::IntervalI1);
             ctx.set_register(dst.0, i64_ty.const_int(bit, false).into());

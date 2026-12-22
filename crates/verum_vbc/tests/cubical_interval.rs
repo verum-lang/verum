@@ -186,25 +186,19 @@ fn real_hott_and_cubical_modules_compile_with_dependent_storage_and_reject_inval
     let sites: List<_> = codegen.ctx_mut().unavailable_operations.iter()
         .filter(|site| site.operation.as_str() == "@builtin_unglue")
         .collect();
-    assert_eq!(sites.len(), 1, "{sites:?}");
-    assert_eq!(sites[0].module.as_str(), "core.math.cubical");
-    assert_eq!(sites[0].function.as_str(), "unglue");
-    let source = include_str!("../../../core/math/cubical.vr");
-    assert!(source[sites[0].offset as usize..].starts_with("@builtin_unglue"));
+    assert!(sites.is_empty(), "{sites:?}");
     let id = module.find_function_by_name("core.math.cubical.unglue").unwrap();
     let entry = module.get_function(id).unwrap();
     let start = entry.bytecode_offset as usize;
     let body = verum_vbc::bytecode::decode_instructions(
         &module.bytecode[start..start + entry.bytecode_length as usize],
     ).unwrap();
-    let first = body.iter().find(|op| !matches!(op, Instruction::TryBegin { .. }));
-    let Some(Instruction::Panic { message_id }) = first else {
-        panic!("unglue must refuse before producing any result: {body:?}");
-    };
-    assert_eq!(
-        module.get_string(verum_vbc::types::StringId(*message_id)),
-        Some("meta-function `@builtin_unglue` has no implementation"),
-    );
+    assert!(matches!(&entry.params[3].type_ref, TypeRef::Instantiated { base, args }
+        if args.len() == 1 && module.types.iter().any(|ty| ty.id == *base
+            && module.get_string(ty.name) == Some("Glue"))), "{:?}", entry.params);
+    assert!(body.iter().any(|op| matches!(op, Instruction::CubicalExtended { sub_op, args, .. }
+        if *sub_op == CubicalSubOpcode::Unglue.to_byte() && args.len() == 1)), "{body:?}");
+    assert!(!body.iter().any(|op| matches!(op, Instruction::Panic { .. })), "{body:?}");
 
     // A pure callback passed to equiv_from_contr_map can escape inside Equiv.
     // The parser alone cannot certify the returned callable environment.
@@ -337,4 +331,280 @@ fn refined_local_reassignment_and_irrefutable_uppercase_let_shadow_colliding_var
         err.to_string().contains("E431") && err.to_string().contains("bare constructor 'C'"),
         "expected E431 ambiguous bare constructor for unbound C, got: {err}"
     );
+}
+
+#[test]
+fn checked_empty_graph_keeps_its_base_across_calls_and_archive_reload() {
+    use verum_vbc::Value;
+    let source = stdlib_client::module(
+        "math/hott.vr I",
+        r#"
+            module graph;
+            mount core.math.hott.I;
+            type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+            type Join<A>(p:I,f:pure fn(I)->Type,r:fn(j:I)->Rel<f(j),A>) is @builtin_glue;
+            fn make(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),Int>,x:Int)
+                -> Join<Int>(@builtin_i0,t,e) { @builtin_glue_empty(@builtin_i0,t,e,x) }
+            fn read(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),Int>,g:Join<Int>(@builtin_i0,t,e))
+                -> Int { @builtin_unglue(g) }
+            fn local(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),Int>,x:Int) -> Int {
+                let val = @builtin_glue_empty(@builtin_i0(),t,e,x);
+                @builtin_unglue(val)
+            }
+        "#,
+    );
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    let mut previous = None;
+    for module in [source, wire] {
+        let make = module.find_function_by_name("graph.make").unwrap();
+        let read = module.find_function_by_name("graph.read").unwrap();
+        let local = module.find_function_by_name("graph.local").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        // Empty graphs cannot use the callbacks. No function ever needs to
+        // run to supply boundary data when the system has no walls.
+        let args = |payload| [Value::unit(), Value::unit(), payload];
+        for number in [37, -905, 0, 1] {
+            let base = Value::from_i64(number);
+            let graph = vm.call(make, &args(base)).unwrap();
+            assert_ne!(graph, base);
+            assert_eq!(vm.call(read, &args(graph)).unwrap(), base);
+            assert_eq!(vm.call(read, &args(graph)).unwrap(), base);
+            assert_eq!(vm.call(local, &args(base)).unwrap(), base);
+            if let Some(stale) = previous.take() {
+                assert!(vm.call(read, &args(stale)).is_err());
+            }
+        }
+        for forged in [Value::from_bool(false), Value::from_i64(0), Value::unit()] {
+            let error = vm.call(read, &args(forged)).unwrap_err();
+            assert!(error.to_string().contains("checked Glue graph"), "{error}");
+        }
+        previous = Some(vm.call(make, &args(Value::from_i64(9))).unwrap());
+    }
+}
+
+#[test]
+fn empty_glue_owns_its_record_and_projects_independent_values() {
+    use verum_vbc::Value;
+    let source = stdlib_client::module(
+        "math/hott.vr I",
+        r#"
+            module graph_cells;
+            mount core.math.hott.I;
+            type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+            type Join<A>(p:I,f:pure fn(I)->Type,r:fn(j:I)->Rel<f(j),A>) is @builtin_glue;
+            type Cell is { n: Int };
+            fn change_source(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),Cell>) -> Int {
+                let mut x = Cell { n: 7 };
+                let g = @builtin_glue_empty(@builtin_i0,t,e,x);
+                x.n = 81;
+                let y: Cell = @builtin_unglue(g);
+                x.n * 100 + y.n
+            }
+            fn change_projection(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),Cell>) -> Int {
+                let x = Cell { n: 7 };
+                let g = @builtin_glue_empty(@builtin_i0,t,e,x);
+                let mut y: Cell = @builtin_unglue(g);
+                y.n = 81;
+                let z: Cell = @builtin_unglue(g);
+                y.n * 10000 + x.n * 100 + z.n
+            }
+        "#,
+    );
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for module in [source, wire] {
+        let change_source = module.find_function_by_name("graph_cells.change_source").unwrap();
+        let change_projection = module.find_function_by_name("graph_cells.change_projection").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        let args = [Value::unit(), Value::unit()];
+        // Observe the write as well as the untouched values. A missing field
+        // assignment must not masquerade as an independent copy.
+        assert_eq!(vm.call(change_source, &args).unwrap().try_as_i64(), Some(81 * 100 + 7));
+        assert_eq!(
+            vm.call(change_projection, &args).unwrap().try_as_i64(),
+            Some(81 * 10000 + 7 * 100 + 7)
+        );
+    }
+}
+
+#[test]
+fn generic_unglue_requires_evidence_for_the_selected_carrier() {
+    use verum_ast::FileId;
+    use verum_fast_parser::FastParser;
+    use verum_vbc::codegen::VbcCodegen;
+
+    let source = r#"
+        type I is @builtin_interval;
+        type Rel<X,Y> is { forward: fn(X) -> Y, inverse: fn(Y) -> X };
+        type Join<A>(p:I,f:pure fn(I)->Type,r:fn(j:I)->Rel<f(j),A>) is @builtin_glue;
+        fn unglue<A>(p:I,t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),A>,g:Join<A>(p,t,e)) -> A {
+            @builtin_unglue(g)
+        }
+        fn read(t:pure fn(I)->Type,e:fn(j:I)->Rel<t(j),Int>,other:fn(j:I)->Rel<t(j),Bool>,
+                g:Join<Int>(@builtin_i0,t,e)) -> Int {
+            unglue<Int>(@builtin_i0,t,e,g)
+        }
+    "#;
+    let compile = |text: &str| {
+        let ast = FastParser::new().parse_module_str(text, FileId::new(100)).unwrap();
+        VbcCodegen::new().compile_module(&ast)
+    };
+    let valid = compile(source).unwrap();
+    verum_vbc::validate::validate_module(&valid).unwrap();
+    // Both evidence callbacks are well formed. Only the third operand
+    // changes, keeping the graph declaration and explicit witness fixed.
+    let wrong = source.replace("unglue<Int>(@builtin_i0,t,e,g)", "unglue<Int>(@builtin_i0,t,other,g)");
+    assert!(compile(&wrong).is_err(), "Bool evidence supplied for explicit Int carrier");
+}
+
+#[test]
+fn glue_instructions_require_their_wire_revision() {
+    use verum_vbc::archive::{ArchiveBuilder, read_archive, write_archive};
+
+    let previous = verum_vbc::format::CUBICAL_GLUE_VERSION - 1;
+    let check_loaders = |image: &VbcModule, allowed: bool| {
+        // The serializer always writes the current minor. Change only the
+        // header, then create an archive with a valid member checksum.
+        let mut wire = serialize_module(image).unwrap();
+        wire[6..8].copy_from_slice(&previous.to_le_bytes());
+        let standalone = deserialize_module_validated(&wire);
+        let mut builder = ArchiveBuilder::new();
+        builder.add_module_data("interval_input", wire, &[]).unwrap();
+        let mut bytes = List::new();
+        write_archive(&builder.finish(), &mut bytes).unwrap();
+        let archive = read_archive(std::io::Cursor::new(bytes)).unwrap();
+        for result in [standalone, archive.load_module("interval_input")] {
+            if allowed {
+                assert_eq!(result.unwrap().header.version_minor, previous);
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("VBC 2.151"), "{error}");
+            }
+        }
+    };
+    let mut old = operation_image(CubicalSubOpcode::IntervalI0.to_byte(), &[], &[]);
+    check_loaders(&old, true);
+    old.header.version_minor = previous;
+    verum_vbc::validate::validate_module(&old).unwrap();
+    for (op, regs) in [
+        (CubicalSubOpcode::GlueEmpty, &[0, 1][..]),
+        (CubicalSubOpcode::Unglue, &[0][..]),
+    ] {
+        let mut image = operation_image(op.to_byte(), &[], regs);
+        verum_vbc::validate::validate_module(&image).unwrap();
+        check_loaders(&image, false);
+        image.header.version_minor = previous;
+        let error = verum_vbc::validate::validate_module(&image).unwrap_err();
+        assert!(error.to_string().contains("VBC 2.151"), "{error}");
+    }
+}
+
+#[test]
+fn glue_formation_refuses_nonempty_faces_and_malformed_operands() {
+    let op = CubicalSubOpcode::GlueEmpty.to_byte();
+    for face in [1, 2, -1] {
+        let instructions = [
+            Instruction::LoadI { dst: Reg(0), value: face },
+            Instruction::LoadI { dst: Reg(1), value: 17 },
+        ];
+        let image = operation_image(op, &instructions, &[0, 1]);
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        let error = vm.execute_function(FunctionId(0)).unwrap_err();
+        assert!(error.to_string().contains("requires i0"), "{error}");
+    }
+    for (operation, operands) in [(op, &[0][..]), (CubicalSubOpcode::Unglue.to_byte(), &[0, 1])] {
+        let image = operation_image(operation, &[], operands);
+        let err = verum_vbc::validate::validate_module(&image).unwrap_err();
+        assert!(err.to_string().contains("operand count"), "{err}");
+    }
+}
+
+// Returning Equiv also returns pure callables. Obtain its publication
+// evidence from the type checker, including the original module identities.
+fn checked_graph_client(text: &str) -> List<verum_ast::Module> {
+    use verum_ast::FileId;
+    use verum_common::Text;
+    use verum_fast_parser::FastParser;
+    use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
+    #[path = "support/selected_stdlib.rs"]
+    mod selected_stdlib;
+    let mut units = List::new();
+    let mut registry = ModuleRegistry::new();
+    for (index, (owner, path, names)) in [
+        ("core.math.hott", "math/hott.vr", "I HottPath IsEquiv Equiv"),
+        ("core.math.cubical", "math/cubical.vr", "Glue unglue"),
+    ].into_iter().enumerate() {
+        let unit = selected_stdlib::source_unit(path, names, index);
+        let path = ModulePath::from_str(owner);
+        let id = registry.allocate_id();
+        let mut info = ModuleInfo::new(id, path.clone(), unit.clone(), unit.file_id, Text::new());
+        info.exports = extract_exports_from_module(&unit, id, &path).unwrap();
+        registry.register(info);
+        units.push(unit);
+    }
+    let mut client = FastParser::new().parse_module_str(text, FileId::new(100)).unwrap();
+    let mut checker = verum_types::TypeChecker::new();
+    checker.set_current_module_path("published_graph");
+    checker.set_module_registry_direct(registry);
+    checker.register_primitives();
+    checker.register_builtins();
+    let mut errors = List::new();
+    let preparation = checker.with_prepared_module(&client, |checker| {
+        errors.extend(checker.check_prepared_module_bodies(&client));
+    });
+    errors.extend(preparation);
+    errors.extend(checker.take_deferred_errors());
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(checker.diagnostic_sources().is_empty(), "{:?}", checker.diagnostic_sources());
+    checker.commit_resolved_call_targets(&mut client);
+    units.push(client);
+    units
+}
+
+#[test]
+fn published_unglue_projects_a_checked_graph_after_archive_round_trip() {
+    use verum_vbc::Value;
+    let units = checked_graph_client(
+        r#"
+            module published_graph;
+            mount core.math.hott.{I, Equiv};
+            mount core.math.cubical.{Glue, unglue};
+            // The host passes the erased ABI of t and e (Type occupies
+            // Unit). Both must survive handoff without being invoked on i0.
+            fn family(j:I) -> () { panic("unexpected family evaluation") }
+            fn evidence(j:I) -> Equiv<(),Int> { panic("unexpected evidence evaluation") }
+            fn pack(t:pure fn(I)->Type,e:fn(j:I)->Equiv<t(j),Int>,x:Int)
+                -> Glue<Int>(@builtin_i0,t,e) { @builtin_glue_empty(@builtin_i0,t,e,x) }
+            fn read(t:pure fn(I)->Type,e:fn(j:I)->Equiv<t(j),Int>,g:Glue<Int>(@builtin_i0,t,e)) -> Int {
+                unglue<Int>(@builtin_i0,t,e,g)
+            }
+        "#,
+    );
+    use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
+    let inputs: List<_> = units.iter().collect();
+    let mut cg = VbcCodegen::new();
+    cg.initialize();
+    cg.collect_unit_declarations(&inputs).unwrap();
+    cg.resolve_pending_imports();
+    cg.compile_unit_items(&inputs, ItemFailurePolicy::Strict).unwrap();
+    let source = cg.finalize_module().unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for module in [source, wire] {
+        let pack = module.find_function_by_name("published_graph.pack").unwrap();
+        let project = module.find_function_by_name("published_graph.read").unwrap();
+        for name in ["published_graph.family", "published_graph.evidence"] {
+            let entry = module.get_function(module.find_function_by_name(name).unwrap()).unwrap();
+            assert!(entry.semantic_callable_signature().is_some(),
+                "{name}: {:?} -> {:?}", entry.semantic_parameter_types(), entry.semantic_return);
+        }
+        let family = Value::from_function(module.find_function_by_name("published_graph.family").unwrap());
+        let evidence = Value::from_function(module.find_function_by_name("published_graph.evidence").unwrap());
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        for n in [42, -79] {
+            let base = Value::from_i64(n);
+            let graph = vm.call(pack, &[family, evidence, base]).unwrap();
+            assert_eq!(vm.call(project, &[family, evidence, graph]).unwrap(), base);
+            let error = vm.call(project, &[family, evidence, base]).unwrap_err();
+            assert!(error.to_string().contains("checked Glue graph"), "{error}");
+        }
+    }
 }

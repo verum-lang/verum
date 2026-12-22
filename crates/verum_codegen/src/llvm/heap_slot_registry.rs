@@ -15,6 +15,10 @@ pub(super) const PREFIX: u64 = 2 * verum_common::layout::POINTER_SIZE;
 pub(super) const RAW: u64 = 1;
 pub(super) const TAKEN: u64 = 2;
 pub(super) const BUSY: u64 = 3;
+/// One native register payload and its ABI width. The latter distinguishes
+/// a narrow negative word from a genuine wide value after type erasure.
+pub(super) const REGISTER_BYTES: u64 = 16;
+pub(super) const REGISTER_SLOT: u64 = REGISTER_BYTES + 8;
 const BUCKETS: u32 = 256;
 
 #[derive(Clone, Copy)]
@@ -27,6 +31,10 @@ pub(super) enum Action {
     Revoke,
     DropRead,
     DropExchange,
+    /// Copy one immutable register into a compiler-owned slot and return its width.
+    /// The caller supplies its output slot in `next` and its descriptor in
+    /// `expected`. Only an exact live match can produce a successful read.
+    CopyRegister,
 }
 
 pub(super) fn call<'ctx>(
@@ -124,6 +132,9 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
     let retire = block("retire");
     let verify = block("verify");
     let live = block("live");
+    let transition = block("transition");
+    let check_copy = block("check_copy");
+    let copy = block("copy_register");
     let absent = block("absent");
     let finish = block("finish");
     let early_zero = block("early_zero");
@@ -428,6 +439,24 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
     let same = b
         .build_int_compare(IntPredicate::EQ, current, expected, "expected_state")
         .or_llvm_err()?;
+    b.build_conditional_branch(action(Action::CopyRegister)?, check_copy, transition)
+        .or_llvm_err()?;
+    b.position_at_end(check_copy);
+    let fits_register = b
+        .build_int_compare(IntPredicate::UGE, extent, word.const_int(REGISTER_SLOT, false), "fits_register")
+        .or_llvm_err()?;
+    let readable = b.build_and(same, fits_register, "readable_register").or_llvm_err()?;
+    b.build_conditional_branch(readable, copy, absent).or_llvm_err()?;
+    b.position_at_end(copy);
+    // Read the registered node, never the candidate address. Retirement
+    // cannot remove the node until the copy completes and we unlock below.
+    let payload = b.build_load(c.i128_type(), user, "register_payload").or_llvm_err()?;
+    let width = b.build_load(word, field(c, &b, user, REGISTER_BYTES as i64)?, "register_width")
+        .or_llvm_err()?.into_int_value();
+    let output = b.build_int_to_ptr(new_value, p, "register_output").or_llvm_err()?;
+    b.build_store(output, payload).or_llvm_err()?;
+    b.build_unconditional_branch(finish).or_llvm_err()?;
+    b.position_at_end(transition);
     let is_exchange = b
         .build_or(action(Action::Exchange)?, is_drop_exchange, "is_any_exchange")
         .or_llvm_err()?;
@@ -448,7 +477,8 @@ pub(super) fn emit(module: &Module<'_>) -> Result<()> {
         (&valid_word, validate),
         (&revoked_one, revoke),
         (&current, retire),
-        (&current, live),
+        (&current, transition),
+        (&width, copy),
         (&word.const_zero(), absent),
     ]);
     b.build_store(lock, small.const_zero())

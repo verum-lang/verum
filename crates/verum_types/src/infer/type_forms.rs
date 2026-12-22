@@ -12,6 +12,12 @@ mod callable_terms;
 #[path = "tuple_terms.rs"]
 mod tuple_terms;
 
+struct CheckedGlueIndices {
+    carrier: Type,
+    relation: Text,
+    terms: [Type; 3],
+}
+
 impl TypeChecker {
     pub(super) fn elaborate_function_type(&mut self, ast_ty: &verum_ast::Type) -> Result<Type> {
         let TypeKind::Function {
@@ -156,7 +162,7 @@ impl TypeChecker {
                 },
             };
             let is_universe_carrier = self.unifier.apply(&space_ty).is_universe();
-            let elaborate_endpoint = |checker: &mut Self, arg: &verum_ast::Expr| -> crate::ty::EqTerm {
+            let elaborate_endpoint = |checker: &mut Self, arg: &verum_ast::Expr| -> Result<crate::ty::EqTerm> {
                 if is_universe_carrier {
                     let mut inner = arg;
                     while let verum_ast::ExprKind::Paren(p) = &inner.kind {
@@ -168,14 +174,45 @@ impl TypeChecker {
                             inner.span,
                         );
                         if let Ok(resolved) = checker.ast_to_type(&ast_ty) {
-                            return crate::ty::EqTerm::Type(Box::new(resolved));
+                            return Ok(crate::ty::EqTerm::Type(Box::new(resolved)));
+                        }
+                    }
+                    // The parser represents an indexed endpoint as a call.
+                    // Resolve declared type families using the same argument
+                    // and index checks as an explicit type argument. Lowering
+                    // a value application here would discard the type arguments.
+                    if let ExprKind::Call { func, type_args, args } = &inner.kind
+                        && let ExprKind::Path(path) = &func.kind
+                        && let Some(head) = path.as_ident()
+                        && checker.ctx.dependent_value_params.contains_key(&head.name)
+                        && !checker.ctx.env.is_bound_value(head.as_str())
+                        && checker.lookup_function_in_module(head.as_str()).is_none()
+                    {
+                        let mut carrier = verum_ast::Type::new(TypeKind::Path(path.clone()), func.span);
+                        if !type_args.is_empty() {
+                            carrier = verum_ast::Type::new(
+                                TypeKind::Generic { base: Box::new(carrier), args: type_args.clone() },
+                                func.span,
+                            );
+                        }
+                        let endpoint = verum_ast::Type::new(
+                            TypeKind::DependentApp { carrier: Box::new(carrier), value_args: args.clone() },
+                            inner.span,
+                        );
+                        let resolved = checker.ast_to_type(&endpoint)?;
+                        // Plain nominal applications do not yet retain their
+                        // value indices. Keep their term identity below.
+                        if Self::glue_signature(&resolved).is_some()
+                            || matches!(resolved, Type::Eq { .. } | Type::Neutral(_))
+                        {
+                            return Ok(crate::ty::EqTerm::Type(Box::new(resolved)));
                         }
                     }
                 }
-                crate::expr_to_eqterm::expr_to_eq_term(arg)
+                Ok(crate::expr_to_eqterm::expr_to_eq_term(arg))
             };
-            let lhs_eq = elaborate_endpoint(self, &value_args[0]);
-            let rhs_eq = elaborate_endpoint(self, &value_args[1]);
+            let lhs_eq = elaborate_endpoint(self, &value_args[0])?;
+            let rhs_eq = elaborate_endpoint(self, &value_args[1])?;
             self.seen_eq_type.set(true);
             return Ok(Type::Eq {
                 ty: Box::new(space_ty),
@@ -190,11 +227,26 @@ impl TypeChecker {
                     code: "E405".into(), msg: "@builtin_glue already has its indices".into(), span: ast_ty.span,
                 });
             }
-            let actuals = self.check_glue_indices(base, relation, value_args, ast_ty.span)?;
+            let actuals = self.check_glue_indices(value_args, ast_ty.span)?;
+            let evidence_span = value_args[2].span;
+            if &actuals.relation != relation {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(),
+                    msg: "@builtin_glue requires its declared equivalence family".into(),
+                    span: evidence_span,
+                });
+            }
+            if !self.types_equivalent(&actuals.carrier, base) {
+                return Err(TypeError::Mismatch {
+                    expected: base.to_text(),
+                    actual: actuals.carrier.to_text(),
+                    span: evidence_span,
+                });
+            }
             // Keep the terms in the primitive application. A value at another
             // face or from another family cannot be used at this one.
             let Type::Named { args, .. } = &mut carrier else { unreachable!("Glue marker") };
-            args.extend(actuals);
+            args.extend(actuals.terms);
         }
         if carrier.contains_record_field() {
             return Err(TypeError::UniverseBinding {
@@ -232,7 +284,69 @@ impl TypeChecker {
         }
     }
 
-    fn check_glue_indices(&mut self, base: &Type, relation: &Text, args: &[Expr], span: Span) -> Result<[Type; 3]> {
+    pub(super) fn glue_type(
+        path: Path, carrier: Type, relation: Text, indices: impl IntoIterator<Item = Type>,
+    ) -> Type {
+        let mut args = List::from_single(carrier);
+        args.push(Type::TypeConstructor {
+            name: relation,
+            arity: 2,
+            kind: crate::advanced_protocols::Kind::binary_constructor(),
+        });
+        args.extend(indices);
+        Type::Named { path, args }
+    }
+
+    /// A face with no walls needs only its base. Derive the carrier and
+    /// relation from the indexed evidence, independently of any expected
+    /// result type. No map is applied and no equivalence law is inferred.
+    pub(super) fn introduce_empty_glue(&mut self, args: &[Expr], span: Span) -> Result<Type> {
+        let [face, _, _, base] = args else {
+            return Err(TypeError::wrong_arg_count("@builtin_glue_empty".into(), 4, args.len(), span));
+        };
+        if !matches!(&face.kind, ExprKind::MetaFunction { name, args, .. }
+            if name.as_str() == "builtin_i0" && args.is_empty())
+        {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: "@builtin_glue_empty requires the empty face @builtin_i0".into(),
+                span: face.span,
+            });
+        }
+        let checked = self.check_glue_indices(&args[..3], span)?;
+        // A graph is persistent: independent eliminations can each recover
+        // the base. A single-use resource cannot satisfy that contract.
+        if self.is_exclusive_owned_component(&checked.carrier)
+            || self.type_contains_affine(&checked.carrier)
+        {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: "@builtin_glue_empty cannot store an exclusive or affine base".into(),
+                span: base.span,
+            });
+        }
+        // The base is outside the witness telescope. Synthesize it first:
+        // an evidence type Rel<t(j),u(j)> cannot export j as the carrier,
+        // and a contextual builtin cannot acquire an inhabitant from it.
+        let value = self.with_call_argument_context(|checker| checker.synth_expr(base))?;
+        let actual = self.unifier.try_apply(&value.ty, base.span)?;
+        if !self.types_equivalent(&actual, &checked.carrier) {
+            return Err(TypeError::Mismatch {
+                expected: checked.carrier.to_text(),
+                actual: actual.to_text(),
+                span: base.span,
+            });
+        }
+        self.check_synthesized_value(base, &checked.carrier, value)?;
+        self.consume_affine_call_args(std::slice::from_ref(base), std::slice::from_ref(&checked.carrier))?;
+        Ok(Self::glue_type(
+            Path::single(Ident::new("@builtin_glue", span)),
+            checked.carrier, checked.relation, checked.terms,
+        ))
+    }
+
+    fn check_glue_indices(&mut self, args: &[Expr], span: Span) -> Result<CheckedGlueIndices> {
+        use crate::computational_properties::PropertyRequirement;
         use crate::ty::NeutralHead;
         let malformed = |span| TypeError::OtherWithCodeSpanned {
             code: "E405".into(),
@@ -246,51 +360,42 @@ impl TypeChecker {
         }
         let fibre = self.index_expression(family)?;
         let witness = self.index_expression(equivalence)?;
-        for (index, (parameter, term)) in [(family, &fibre), (equivalence, &witness)].into_iter().enumerate() {
+        let codomain = |parameter: &Expr, term: &Type, contract: PropertyRequirement| -> Result<Type> {
             let signature = self.unifier.normalize_aliases(&term.type_of());
-            use crate::computational_properties::PropertyRequirement;
             let Type::Function { params, return_type, contexts, property_requirement, properties, .. } = signature
                 else { return Err(malformed(parameter.span)) };
-            let contract = if index == 0 {
-                PropertyRequirement::declared_function(true, false)
-            } else {
-                PropertyRequirement::source_callable(false)
-            };
             if contexts.is_some()
                 || !contract.satisfied_by(&property_requirement, properties.as_ref())
                 || !matches!(params.as_slice(), [domain] if self.types_equivalent(domain, &Type::Interval))
             {
                 return Err(malformed(parameter.span));
             }
-            if index == 0 {
-                if !matches!(*return_type, Type::Universe { .. }) {
-                    return Err(malformed(parameter.span));
-                }
-            } else {
-                let Some((owner, [input, output])) = self.conversion_nominal_head(&return_type) else {
-                    return Err(malformed(parameter.span));
-                };
-                // The function type telescope has already closed its own
-                // interval input. A constant domain or an outer point does
-                // not prove this is the selected family at the bound input.
-                let from_fibre = matches!(input, Type::Neutral(app)
-                    if app.head == NeutralHead::PureApplication
-                        && matches!(app.operands.as_slice(), [source, Type::Neutral(bound)]
-                            if matches!(bound.head, NeutralHead::FunctionInput { depth: 0, slot: 0 })
-                                && self.types_equivalent(source, &fibre)));
-                if &owner != relation || !from_fibre {
-                    return Err(malformed(parameter.span));
-                }
-                if !self.types_equivalent(output, base) {
-                    return Err(TypeError::Mismatch {
-                        expected: base.to_text(),
-                        actual: output.to_text(),
-                        span: parameter.span,
-                    });
-                }
-            }
+            Ok(*return_type)
+        };
+        let fibre_type = codomain(family, &fibre, PropertyRequirement::declared_function(true, false))?;
+        if !matches!(fibre_type, Type::Universe { .. }) {
+            return Err(malformed(family.span));
         }
-        Ok([point, fibre, witness])
+        let relation_type = codomain(equivalence, &witness, PropertyRequirement::source_callable(false))?;
+        let Some((relation, [input, output])) = self.conversion_nominal_head(&relation_type) else {
+            return Err(malformed(equivalence.span));
+        };
+        // The function type telescope has already closed its own interval
+        // input. A constant domain or an outer point does not prove this is
+        // the selected family at the bound input.
+        let from_fibre = matches!(input, Type::Neutral(app)
+            if app.head == NeutralHead::PureApplication
+                && matches!(app.operands.as_slice(), [source, Type::Neutral(bound)]
+                    if matches!(bound.head, NeutralHead::FunctionInput { depth: 0, slot: 0 })
+                        && self.types_equivalent(source, &fibre)));
+        if !from_fibre {
+            return Err(malformed(equivalence.span));
+        }
+        Ok(CheckedGlueIndices {
+            carrier: output.clone(),
+            relation,
+            terms: [point, fibre, witness],
+        })
     }
 
     pub(super) fn elaborate_refinement_type(&mut self, ast_ty: &verum_ast::Type, form: ApplicationForm) -> Result<Type> {

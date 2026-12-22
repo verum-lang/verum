@@ -134,6 +134,9 @@ pub enum NeutralHead {
     Parameter { owner: Text, slot: usize },
     Place(RecordReceiver),
     Constant(IndexConstant),
+    /// A primitive interval endpoint has its own identity. Neither an integer
+    /// literal nor a lexical binding named i0 or i1 denotes this head.
+    IntervalEndpoint(crate::cubical::IntervalEndpoint),
     Method { protocol: Text, method: Text },
     /// The concrete callable at a source site. Its first operand is the call
     /// signature and the remaining operands are the owned environment slots.
@@ -3313,6 +3316,10 @@ impl fmt::Display for TypeDisplay<'_> {
                     }
                     NeutralHead::Place(place) => write!(f, "{place}"),
                     NeutralHead::Constant(value) => write!(f, "{}", value.0),
+                    NeutralHead::IntervalEndpoint(endpoint) => f.write_str(match endpoint {
+                        crate::cubical::IntervalEndpoint::I0 => "@builtin_i0",
+                        crate::cubical::IntervalEndpoint::I1 => "@builtin_i1",
+                    }),
                     NeutralHead::Callable { owner, site } => {
                         write!(f, "the callable at {owner} byte {}", site.start)
                     }

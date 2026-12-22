@@ -1632,6 +1632,7 @@ impl TypeDescriptor {
     pub fn is_unrefined_type_alias(&self) -> bool {
         self.kind == TypeKind::Alias
             && !self.is_refined_alias()
+            && !self.is_glue_family()
             && !(self.alias_target.is_none() && self.alias_storage_target().is_some())
     }
 
@@ -1644,6 +1645,17 @@ impl TypeDescriptor {
             && self.blanket_implementations.is_empty()
             && self.source_inherent_implementations.is_empty()
             && !has_pending_impls
+    }
+
+    /// The source telescope, not a nominal spelling or the storage layout,
+    /// authorizes a graph carrier. The indices themselves remain on the
+    /// source signature; the wire type retains the carrier argument.
+    pub(crate) fn is_glue_family(&self) -> bool {
+        self.kind == TypeKind::Alias
+            && self.alias_target.is_none()
+            && self.source_declaration.as_ref().is_some_and(|decl| {
+                matches!(verum_ast::source_signature::cubical_glue_parameters(decl), Ok(Some(_)))
+            })
     }
 
     /// The cubical interval retains its declared type identity on the wire.
