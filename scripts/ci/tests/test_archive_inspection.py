@@ -13,6 +13,8 @@ CI = Path(__file__).resolve().parents[1]
 MAKEFILE = CI.parents[1] / "Makefile"
 SIZE = CI / "check_archive_size.py"
 PANIC = CI / "check_archive_panic_stubs.py"
+RUNTIME = CI / "check_archive_runtime_gaps.py"
+RUNTIME_MARKER = "implemented"
 MIB = 1024 * 1024
 REPORT = dict(is_stdlib=True, module_count=2, modules_scanned=2,
               string_count=5, match_count=0, matches=[])
@@ -54,10 +56,10 @@ class ArchiveInspectionTests(unittest.TestCase):
         with self.archive.open("wb") as file:
             file.truncate(size)
 
-    def reply(self, report, extra=""):
+    def reply(self, report, extra="", *, marker="compiled to panic-stub:"):
         self.decoder.write_text(
             "import sys\n"
-            "assert sys.argv[2:] == ['--find-strings', 'compiled to panic-stub:']\n"
+            f"assert sys.argv[2:] == ['--find-strings', {marker!r}]\n"
             "with open('calls', 'a') as log: print(sys.argv[1], file=log)\n"
             f"{extra}\n"
             f"print({json.dumps(report)!r})\n",
@@ -69,6 +71,49 @@ class ArchiveInspectionTests(unittest.TestCase):
             list(args), cwd=self.cwd, env=self.env, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, timeout=30,
         )
+
+    def test_runtime_markers_are_distinct_from_sites_and_members(self):
+        msg = "TEST_POOL is not implemented in this runtime"
+        delayed = "tensor-level test() is not yet implemented — see tests"
+        rows = [dict(module="math", id=4, text=msg),
+                dict(module="other", id=4, text=msg),
+                dict(module="math", id=200, text=delayed),
+                dict(module="math", id=100, text="Example: " + msg)]
+        self.reply({**REPORT, "string_count": 8, "match_count": len(rows), "matches": rows},
+                   marker=RUNTIME_MARKER)
+        source = self.cwd / "core"
+        source.mkdir()
+        (source / "math.vr").write_text(
+            f'fn a() {{\n    panic("{msg}")\n}}\n'
+            f'fn b() {{\n    panic("{msg}");\n}}\n// panic("{msg}")\n'
+        )
+        result = self.command(sys.executable, RUNTIME, "--source", source, "--check")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("distinct operations=2, archive members=2", result.stdout)
+        self.assertIn("tensor-level test() [math]", result.stdout)
+        self.assertIn("no matching source line", result.stdout)
+        self.assertIn("math.vr:2, math.vr:5", result.stdout)
+        self.assertNotIn("math.vr:7", result.stdout)
+        self.assertIn("TEST_POOL [math, other]", result.stdout)
+        # A missing source hint cannot turn a marker in the binary into a pass.
+        self.assertEqual(self.command(sys.executable, RUNTIME, "--check").returncode, 1)
+        report = self.command("make", "-f", MAKEFILE, "report-archive-runtime-gaps")
+        self.assertEqual(report.returncode, 0, report.stdout)
+        self.assertIn("::warning::", report.stdout)
+
+    def test_runtime_markers_reject_partial_or_unrelated_scans(self):
+        for bad in (dict(modules_scanned=1),
+                    dict(match_count=1, matches=[
+                        dict(module="other", id=4, text="compiled to panic-stub: bad")
+                    ])):
+            self.reply({**REPORT, **bad}, marker=RUNTIME_MARKER)
+            result = self.command(sys.executable, RUNTIME)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertNotIn("distinct operations=0", result.stdout)
+        self.reply(REPORT, marker=RUNTIME_MARKER)
+        clean = self.command(sys.executable, RUNTIME, "--check")
+        self.assertEqual(clean.returncode, 0, clean.stdout)
+        self.assertNotIn("::warning::", clean.stdout)
 
     def test_release_summary_reports_operation_counts_separately_from_stubs(self):
         tool = CI / "summarize_stdlib_build.py"
@@ -91,6 +136,7 @@ class ArchiveInspectionTests(unittest.TestCase):
             result = self.command(sys.executable, tool, build, "--check")
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertIn("zero unavailable operations", result.stdout)
+            self.assertIn("report-archive-runtime-gaps", result.stdout)
             self.assertIn("separate client tests", result.stdout)
 
     def test_release_summary_rejects_a_previous_or_absent_archive_even_with_counts(self):

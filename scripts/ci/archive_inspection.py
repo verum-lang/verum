@@ -57,8 +57,10 @@ def decoder(override: str | None) -> str:
                      "or build verum in a private CARGO_TARGET_DIR")
 
 
-def validate_report(report: object) -> list[tuple[str, int, str]]:
+def validate_report(report: object, *, marker: str = MARKER) -> list[tuple[str, int, str]]:
     """Reject partial scans even when the decoder exited successfully."""
+    if not marker:
+        raise ValueError("empty string search")
     if not isinstance(report, dict) or report.get("is_stdlib") is not True:
         raise ValueError("decoder did not report a stdlib archive")
     modules = report.get("module_count")
@@ -83,7 +85,7 @@ def validate_report(report: object) -> list[tuple[str, int, str]]:
             raise ValueError("invalid string match")
         owner, sid, text = row.get("module"), row.get("id"), row.get("text")
         if (not isinstance(owner, str) or not owner or type(sid) is not int
-                or sid < 4 or not isinstance(text, str) or MARKER not in text
+                or sid < 4 or not isinstance(text, str) or marker not in text
                 or sid + 4 + len(text.encode("utf-8")) > 0xFFFFFFFF):
             raise ValueError("incomplete or unrelated string match")
         if (owner, sid) in seen:
@@ -95,21 +97,25 @@ def validate_report(report: object) -> list[tuple[str, int, str]]:
     return rows
 
 
-def inspect_archive(path: Path, verum: str | None) -> tuple[int, list[tuple[str, int, str]]]:
-    """Use one verified decode for both the size and panic-stub checks."""
+def inspect_archive(
+    path: Path, verum: str | None, *, marker: str = MARKER,
+) -> tuple[int, list[tuple[str, int, str]]]:
+    """Validate one complete search, including the requested marker."""
+    if not marker:
+        raise ValueError("empty string search")
     path = path.resolve()
     if not path.is_file():
         raise ValueError("archive not found")
     before = path.stat()
     result = subprocess.run(
-        [decoder(verum), "vbc-version", str(path), "--find-strings", MARKER],
+        [decoder(verum), "vbc-version", str(path), "--find-strings", marker],
         capture_output=True,
     )
     if result.returncode:
         reason = result.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"archive decoder exited with {result.returncode}: {reason}")
     report = json.loads(result.stdout)
-    rows = validate_report(report)
+    rows = validate_report(report, marker=marker)
     after = path.stat()
     if (not os.path.samestat(before, after) or before.st_size != after.st_size
             or before.st_mtime_ns != after.st_mtime_ns):

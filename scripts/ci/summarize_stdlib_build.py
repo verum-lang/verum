@@ -68,8 +68,10 @@ def main():
         print(f"Cannot read build log ({error})", file=sys.stderr)
         status, report = 2, "Unknown. The release build log is unavailable."
     heading = "Standard library availability"
-    scope = ("The count covers operations reported by the precompiler. Explicit backend refusals "
-             "and incorrect runtime results require separate client tests.")
+    scope = ("The count covers operations reported by the precompiler. "
+             "Run `make report-archive-runtime-gaps` on this archive to find explicit "
+             "runtime-unavailable messages. Backend refusals and incorrect results "
+             "require separate client tests.")
     print(f"{heading}\n{report}\n{scope}")
     if args.summary:
         with args.summary.open("a", encoding="utf-8") as summary:
