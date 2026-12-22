@@ -853,10 +853,9 @@ fn script_cache_deps(
 /// frontmatter version validation, CLI permission flag merge,
 /// persistent VBC cache lookup-and-store, and lockfile capture.
 ///
-/// **Cache hit path** — deserialise the stored VBC and execute via
-/// `CompilationPipeline::run_compiled_vbc`, skipping every front-end
-/// phase (parse, typecheck, verify, codegen). Cold-start drops to
-/// roughly the cost of zstd decompression + interpreter setup.
+/// **Cache hit path** — validate the persisted VBC before deciding
+/// whether to skip compilation. A project still parses the entry source
+/// to select the requested declaration.
 ///
 /// **Cache miss path** — run the full pipeline, capture the produced
 /// `VbcModule` from the session, serialise to the on-disk cache
@@ -976,8 +975,32 @@ fn run_script_interpreted(
         ScriptCache::at_default().ok()
     };
 
+    // Disk entries are not in-process compiler output. Validate hashes,
+    // instruction revisions and references before skipping dependency
+    // resolution. No execution error can turn into a second invocation.
     let cached = cache.as_ref().and_then(|cache| match ctx.cache_lookup(cache) {
-        Ok(entry) => entry,
+        Ok(Some(entry)) => match verum_vbc::deserialize::deserialize_module_validated(&entry.vbc) {
+            Ok(module) if module.header.flags.is_interpretable() => Some(module),
+            Ok(_) => {
+                ui::warn("cached VBC is not interpretable; recompiling");
+                None
+            }
+            Err(error) => {
+                // A single outdated cache writer can omit evidence from
+                // thousands of declarations. Report the count and first cause.
+                match &error {
+                    verum_vbc::VbcError::MultipleErrors(errors) if !errors.is_empty() => {
+                        ui::warn(&format!(
+                            "cached VBC validation failed; recompiling ({} errors, first: {})",
+                            errors.len(), errors[0]
+                        ));
+                    }
+                    _ => ui::warn(&format!("cached VBC validation failed; recompiling: {error}")),
+                }
+                None
+            }
+        },
+        Ok(None) => None,
         Err(error) => {
             ui::warn(&format!("script cache lookup failed: {error}"));
             None
@@ -1019,12 +1042,12 @@ fn run_script_interpreted(
         session.set_cog_resolver(resolver);
     }
     let quiet_script_banner = in_memory || is_temp_script || is_script_shaped(input);
-    if let Some(entry) = cached {
+    if let Some(module) = cached {
         if !quiet_script_banner || ui::is_verbose() {
             ui::status("Running", &format!("{} (cached VBC)", input.display()));
         }
         let exit_code = execute_cached_vbc(
-            session, args, &entry.vbc, project_file, timings, runtime_report,
+            session, args, module, project_file, timings, runtime_report,
         )?;
         drop(_source_snapshots);
         if let Some(code) = exit_code {
@@ -1077,12 +1100,9 @@ fn run_script_interpreted(
     //  the meantime, and it stays useful afterwards as the invariant that
     //  a lossy artifact is never written.
     if let (Some(c), Some(mut vbc)) = (cache.as_ref(), session.take_compiled_vbc()) {
-        // Strip compile-only source AST metadata (never read by the VBC
-        // interpreter) before serialization so cached `cog.vbc` shrinks ~95%
-        // and warm deserialization skips re-parsing AST signatures.
-        let vbc_mut = std::sync::Arc::make_mut(&mut vbc);
-        vbc_mut.strip_compile_only_metadata();
-        vbc_mut.declaration_type_bindings.clear();
+        // The VBC writer owns the boundary between compile-only data and
+        // the evidence needed to validate and dispatch a cached program.
+        std::sync::Arc::make_mut(&mut vbc).strip_compile_only_metadata();
         {
             match verum_vbc::serialize::serialize_module_compressed(
                 &vbc,
@@ -1115,7 +1135,7 @@ fn run_script_interpreted(
     Ok(())
 }
 
-/// Cache-hit fast-path: deserialise the stored VBC and run via the
+/// Cache-hit fast-path: run the validated module via the
 /// pipeline's `run_compiled_vbc` entry, which skips type checking
 /// and code generation while retaining the requested project declaration. The interpreter still applies all runtime semantics —
 /// CBGR, refinement asserts, intrinsic dispatch — so a cached run is
@@ -1123,29 +1143,13 @@ fn run_script_interpreted(
 fn execute_cached_vbc(
     mut session: Session,
     args: List<Text>,
-    vbc_bytes: &[u8],
+    mut vbc_module: verum_vbc::VbcModule,
     project_file: Option<verum_ast::FileId>,
     timings: bool,
     mut runtime_report: Option<crate::runtime_diagnostics::ReportFile>,
 ) -> Result<Option<i32>, CliError> {
-    let vbc_module = verum_vbc::deserialize::deserialize_module(vbc_bytes)
-        .map_err(|e| CliError::Custom(format!("cached VBC deserialise failed: {e}")))?;
-
-    // POST-ASSEMBLY RESOLUTION, THE SAME THREE PASSES THE COMPILE PATH RUNS
-    // (T0737).
-    //
-    // `resolved_band_map` and `resolved_protocol_dispatch` are `#[serde(skip)]`
-    // ON PURPOSE: they are DERIVED from the assembled module, not authored, so
-    // the format is right not to carry them. What was missing is the other half
-    // of that bargain — recomputing them on the side that loads.
-    //
-    // Their own documentation says what their absence costs: the protocol map
-    // restores a fact codegen destroys when it strips `Heap<dyn P>` to `Heap.m`,
-    // and without it "Tier-0 panics (FunctionNotFound) and Tier-1 silently
-    // zeroes the default arm — the two tiers miss in OPPOSITE directions".
-    // A cache hit was running with both maps empty.
-    let mut vbc_module = vbc_module;
-    let _ = vbc_module.resolve_external_bands();
+    // Deserialization already resolves external bands. Recreate the
+    // remaining derived dispatch tables only after validation (T0737).
     let _ = vbc_module.synthesize_intrinsic_band_wrappers();
     let _ = vbc_module.resolve_protocol_dispatch();
     let result = {

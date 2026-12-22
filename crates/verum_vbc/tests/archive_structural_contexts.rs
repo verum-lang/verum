@@ -119,6 +119,47 @@ fn lazy_import_relocates_context_operations_and_dispatches_the_provider() {
 }
 
 #[test]
+fn compact_script_retains_the_imported_context_and_the_provider() {
+    let mut script = import(&library());
+    script.strip_compile_only_metadata();
+    let bytes = verum_vbc::serialize::serialize_module_compressed(
+        &script,
+        verum_vbc::compression::CompressionOptions::lz4(),
+    )
+    .unwrap();
+    let mut decoded = deserialize_module_validated(&bytes).unwrap();
+    execute(decoded.clone());
+
+    let provider = decoded
+        .functions
+        .iter_mut()
+        .find(|f| {
+            f.source_signature
+                .as_ref()
+                .is_some_and(|decl| decl.name.name == "read")
+        })
+        .expect("the provider signature must survive script compaction");
+    provider.source_signature = None;
+    let error = verum_vbc::validate::validate_module(&decoded).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("incompatible provider declaration"),
+        "{error}"
+    );
+
+    let mut missing = deserialize_module_validated(&bytes).unwrap();
+    for ty in &mut missing.types {
+        ty.structural_context_methods = None;
+    }
+    let error = verum_vbc::validate::validate_module(&missing).unwrap_err();
+    assert!(
+        error.to_string().contains("structural context call lacks"),
+        "{error}"
+    );
+}
+
+#[test]
 fn wrong_context_ordinal_is_rejected_after_import() {
     let mut image = import(&library());
     let bytes = serialize_module(&image).unwrap();

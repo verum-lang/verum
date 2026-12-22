@@ -1090,145 +1090,24 @@ impl VbcModule {
         }
     }
 
-    /// Strip compile-only source AST metadata that the VBC interpreter never
-    /// reads at runtime before persisting a compiled script into `ScriptCache`.
-    ///
-    /// Preserves every invariant required by `serialize_module_compressed` and
-    /// `deserialize_module` (`source_declaration_integrity`, `callable_identity`,
-    /// `declaration_bindings_codec`) while eliminating ~95% of uncompressed
-    /// descriptor bloat (cutting a hello-world `cog.vbc` from 40–111 MB down
-    /// to ~1 MB raw / ~250 KB LZ4 and cutting warm deserialization by >10x).
+    /// Compact a compiled script for interpreter replay. This is still a
+    /// validated module. A protocol implementation needs its source telescope,
+    /// and a structural context call needs the operation catalogue and the
+    /// provider signature. Callable identities also refer to lexical parents
+    /// and to the module's nominal type bindings. Method dispatch checks the
+    /// implementation scope in the source definition identity. The verifier
+    /// also matches a structural provider's source span to its receiver's
+    /// inherent implementation. Preserve the type descriptors as a unit,
+    /// including for dynamically selected declarations.
     pub fn strip_compile_only_metadata(&mut self) {
-        // Retain signature/identity/value-use evidence on declared `clone_fn`
-        // callables (and their lexical parent chain) because `RetainForward`
-        // verifies `Shared.clone` at runtime during `CloneTyped` / global ctors.
-        let mut preserve_fns: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for ty in &self.types {
-            if let Some(raw_clone_fn) = ty.clone_fn {
-                let resolved = self.resolved_function_id(raw_clone_fn);
-                preserve_fns.insert(raw_clone_fn);
-                preserve_fns.insert(resolved.0);
+        for function in &mut self.functions {
+            function.register_type_hints.clear();
+            if function.source_signature.is_none() {
+                function.optimization_hints.is_pure = false;
             }
-        }
-        // Close over any lexical_parent chain so `callable_identity::validate_module`
-        // sees every ancestor signature of a preserved callable.
-        let mut stack: Vec<u32> = preserve_fns.iter().copied().collect();
-        while let Some(fid) = stack.pop() {
-            if let Some(parent) = self
-                .get_function(FunctionId(fid))
-                .and_then(|f| f.declaration_identity.as_ref())
-                .and_then(|id| id.lexical_parent)
-            {
-                if preserve_fns.insert(parent.0) {
-                    stack.push(parent.0);
-                }
-            }
-        }
-
-        for ty in &mut self.types {
-            ty.source_inherent_implementations.clear();
-            ty.blanket_implementations.clear();
-            ty.structural_context_methods = None;
-            for proto in &mut ty.protocols {
-                proto.source_implementation = None;
-            }
-            let keep_source_decl = ty.is_transparent_wrapper
-                || (ty.kind == TypeKind::Alias && ty.alias_target.is_none())
-                || Self::type_descriptor_has_record_field_projection(ty);
-            if !keep_source_decl {
-                ty.source_declaration = None;
-            }
-        }
-        for func in &mut self.functions {
-            if preserve_fns.contains(&func.id.0) {
-                func.source_definition = None;
-                func.register_type_hints.clear();
-                continue;
-            }
-            func.source_signature = None;
-            func.source_definition = None;
-            func.declaration_identity = None;
-            func.optimization_hints.is_pure = false;
-            func.register_type_hints.clear();
-            func.value_uses = None;
         }
         self.theorems.clear();
         self.discharge_receipts.clear();
-        self.declaration_type_bindings.clear();
-    }
-
-    fn type_descriptor_has_record_field_projection(descriptor: &TypeDescriptor) -> bool {
-        let mut pending: Vec<&crate::types::TypeRef> = Vec::new();
-        for field in &descriptor.fields {
-            pending.push(&field.type_ref);
-            if let Some(ty) = &field.declaration_type {
-                pending.push(ty);
-            }
-        }
-        for parameter in &descriptor.type_params {
-            if let Some(ty) = &parameter.default {
-                pending.push(ty);
-            }
-            pending.extend(parameter.type_bounds.iter());
-        }
-        if let Some(ty) = &descriptor.alias_target {
-            pending.push(ty);
-        }
-        for implementation in &descriptor.protocols {
-            pending.extend(implementation.associated_types.iter().map(|(_, ty)| ty));
-        }
-        for variant in &descriptor.variants {
-            if let Some(ty) = &variant.payload {
-                pending.push(ty);
-            }
-            for field in &variant.fields {
-                pending.push(&field.type_ref);
-                if let Some(ty) = &field.declaration_type {
-                    pending.push(ty);
-                }
-            }
-        }
-        while let Some(ty) = pending.pop() {
-            match ty {
-                crate::types::TypeRef::RecordFieldProjection { .. } => return true,
-                crate::types::TypeRef::Dynamic(object) => pending.extend(object.types()),
-                crate::types::TypeRef::Instantiated { args, .. }
-                | crate::types::TypeRef::Tuple(args) => pending.extend(args.iter()),
-                crate::types::TypeRef::Function {
-                    params,
-                    return_type,
-                    ..
-                }
-                | crate::types::TypeRef::Rank2Function {
-                    params,
-                    return_type,
-                    ..
-                } => {
-                    pending.extend(params.iter());
-                    pending.push(return_type.as_ref());
-                }
-                crate::types::TypeRef::Reference { inner, .. }
-                | crate::types::TypeRef::Slice(inner) => pending.push(inner.as_ref()),
-                crate::types::TypeRef::Array { element, .. } => pending.push(element.as_ref()),
-                crate::types::TypeRef::AssociatedProjection {
-                    base,
-                    qualifier,
-                    args,
-                    ..
-                } => {
-                    pending.push(base.as_ref());
-                    pending.extend(args.iter());
-                    if let Some(application) = qualifier {
-                        pending.extend(application.args.iter());
-                    }
-                }
-                crate::types::TypeRef::Concrete(_)
-                | crate::types::TypeRef::Generic(_)
-                | crate::types::TypeRef::ConstValue(_)
-                | crate::types::TypeRef::ConstSequence(_) => {}
-            }
-        }
-        false
     }
 
     /// Gets a string by ID.
