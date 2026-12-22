@@ -756,7 +756,7 @@ fn declaration<'a>(source: &'a str, name: &str) -> &'a str {
             }),
             _ => None,
         })
-        .unwrap();
+        .unwrap_or_else(|| panic!("fixture source no longer declares {name}"));
     // The item span starts at `type` / `fn`. Retain its source-line
     // modifiers so the ordinary mount checks its actual visibility.
     let start = source[..span.start as usize]
@@ -913,7 +913,7 @@ fn collection_methods_inherit_layout_evidence_from_their_actual_body() {
 fn the_fallible_list_constructor_keeps_the_owners_initialized_element_loans() {
     let collections = include_str!("../../../core/collections/list.vr");
     let memory = include_str!("../../../core/intrinsics/memory.vr");
-    let alloc = declaration(include_str!("../../../core/mem/allocator.vr"), "AllocError");
+    let alloc = declaration(include_str!("../../../core/base/memory.vr"), "AllocError");
     let result = declaration(include_str!("../../../core/base/result.vr"), "Result");
     let max = declaration(include_str!("../../../core/base/primitives.vr"), "MAX");
     let functions = ["list_storage_resize", "list_storage_stride", "null_ptr_mut"]
@@ -925,17 +925,17 @@ fn the_fallible_list_constructor_keeps_the_owners_initialized_element_loans() {
     let check = |owner: &str, client: &str| registered_owner_errors(owner, [
         ("core.base.primitives", format!("implement Int {{ {max} }}").into()),
         ("core.base.result", result.into()),
-        ("core.mem.allocator", alloc.into()),
+        ("core.base.memory", alloc.into()),
         ("core.intrinsics.memory", format!("mount core.collections.list.List; {functions}").into()),
         ("core.collections.list", format!("mount core.base.primitives.*; mount core.intrinsics.memory.{{list_storage_resize,list_storage_stride,null_ptr_mut}};
-            mount core.base.result.Result; mount core.mem.allocator.AllocError; {list} {limit}
+            mount core.base.result.Result; mount core.base.memory.AllocError; {list} {limit}
             implement<T> List<T> {{ {methods} }}").into()),
         ("consumer", client.into()),
     ]);
     let found = check("core.collections.list", "");
     assert!(found.is_empty(), "{found:?}");
 
-    let imports = "mount core.collections.list.List; mount core.base.result.Result; mount core.mem.allocator.AllocError;";
+    let imports = "mount core.collections.list.List; mount core.base.result.Result; mount core.base.memory.AllocError;";
     let select = "fn run(n:Int)->Result<List<Int>,AllocError> {
         let allocate:fn(Int)->Result<List<Int>,AllocError> = build; allocate(n)
     }";
