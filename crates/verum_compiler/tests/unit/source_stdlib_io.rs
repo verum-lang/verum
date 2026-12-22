@@ -149,6 +149,26 @@ fn transitive_mounts_respect_the_selected_stdlib() {
                 "the lookup of module `core.probe` changed"
             );
         }
+        drop(current);
+
+        // A relative mount reaches the same owner as an absolute mount.
+        // Use a distinct sibling so a prior lookup cannot mask the bug.
+        let entry = verum_fast_parser::Parser::new("mount super.sibling.Token;")
+            .parse_module()
+            .unwrap();
+        pipeline
+            .load_imported_modules(&entry, "core.consumer", &directory, &mut Default::default())
+            .unwrap();
+        let current = registry.read();
+        let sibling = current.get_by_path("core.sibling");
+        if mode == "archive" {
+            assert!(sibling.is_none(), "an archive must not read the adjacent SDK");
+        } else {
+            assert_eq!(
+                sibling.unwrap().source.as_str(),
+                if mode == "discover" { AMBIENT } else { SELECTED }
+            );
+        }
         std::fs::write(directory.join("verified-mode"), mode).unwrap();
         return;
     }
@@ -158,6 +178,7 @@ fn transitive_mounts_respect_the_selected_stdlib() {
     for (name, source) in [("core", AMBIENT), ("selected", SELECTED)] {
         std::fs::create_dir(root.join(name)).unwrap();
         std::fs::write(root.join(name).join("probe.vr"), source).unwrap();
+        std::fs::write(root.join(name).join("sibling.vr"), source).unwrap();
     }
     for mode in ["archive", "bootstrap", "override", "discover"] {
         let mut command = Command::new(std::env::current_exe().unwrap());

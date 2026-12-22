@@ -241,7 +241,7 @@ impl<'s> CompilationPipeline<'s> {
                         // Actic-dual stdlib (Phase 5 E1).
                         | "action"
                     );
-                    let (resolved_path, base_dir) = if is_stdlib_import {
+                    let (resolved_path, base_dir, is_stdlib_import) = if is_stdlib_import {
                         let Some(stdlib_dir) = &stdlib_root else {
                             continue;
                         };
@@ -257,7 +257,7 @@ impl<'s> CompilationPipeline<'s> {
                         } else {
                             import_path.clone()
                         };
-                        (canonical_path, stdlib_dir.clone())
+                        (canonical_path, stdlib_dir.clone(), true)
                     } else {
                         // User module import - resolve relative paths
                         let resolved_path = match self
@@ -269,7 +269,18 @@ impl<'s> CompilationPipeline<'s> {
                                 continue;
                             }
                         };
-                        (resolved_path, src_root.clone())
+                        // Relative mounts in core also belong to the selected SDK.
+                        // Reading super.tensor from the workspace here would load
+                        // core.math.tensor under the enclosing project's name,
+                        // even when metadata is the only declaration authority.
+                        if let Some(relative) = resolved_path.strip_prefix("core.") {
+                            let Some(stdlib_dir) = &stdlib_root else {
+                                continue;
+                            };
+                            (relative.to_owned(), stdlib_dir.clone(), true)
+                        } else {
+                            (resolved_path, src_root.clone(), false)
+                        }
                     };
 
                     // Skip if already loaded

@@ -51,7 +51,7 @@ fn check(root: &Path, session: &mut Session, mut expected: Set<PathBuf>) -> Resu
     let mut pipeline = CompilationPipeline::new_core(session, config.clone());
     let mut phase = pipeline.session.measure_phase("Stdlib discovery");
     let BootstrapSources { mut selected, .. } =
-        pipeline.read_bootstrap_sources(&config, None, &mut phase)?;
+        pipeline.read_bootstrap_sources(&config, None, None, &mut phase)?;
     let count = expected.len();
     for (owner, path, _) in &selected {
         ensure!(

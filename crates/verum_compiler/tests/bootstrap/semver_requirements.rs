@@ -261,6 +261,7 @@ fn current_semver_sources_publish_real_bodies_signatures_and_private_fields() {
         .read_bootstrap_sources(
             &config,
             None,
+            None,
             &mut pipeline.session.measure_phase("Stdlib discovery"),
         )
         .expect("target-selected standard library sources");

@@ -247,6 +247,10 @@ impl<'s> CompilationPipeline<'s> {
     /// resolutions to the AST without &mut plumbing through eight
     /// upstream phases.
     pub(super) fn phase_type_check(&mut self, module: &Module) -> Result<()> {
+        self.check_entry_types(module, None)
+    }
+
+    pub(super) fn check_entry_types(&mut self, module: &Module, core_owner: Option<&str>) -> Result<()> {
         self.checked_project_entry = None;
         debug!("Type checking module");
 
@@ -269,6 +273,7 @@ impl<'s> CompilationPipeline<'s> {
         // - NormalBuild (stdlib_metadata = Some): Use pre-compiled stdlib types
         // - StdlibBootstrap (stdlib_metadata = None): Use builtins only
         let mut checker = crate::archive_ctx_loader::loadcost::timed("tc_new_with_core", || match self.stdlib_metadata.get() {
+            None if core_owner.is_some() => self.bootstrap_semantics().configured_checker(),
             Some(metadata) => {
                 debug!(
                     "Phase 3: Using stdlib metadata index for type checking ({} types, loaded_shards={})",
@@ -398,6 +403,22 @@ impl<'s> CompilationPipeline<'s> {
             ));
         }
 
+        if let Some(owner) = core_owner {
+            // The selected source registry already contains the entry. Reuse
+            // ordinary stdlib admission, retaining the checker for later phases.
+            self.check_protocol_coherence(module, owner)?;
+            self.check_profile_boundaries(module)?;
+            let body_start = Instant::now();
+            if let Err(diagnostics) = crate::owned_source_semantics::check_source_types(
+                &mut checker, owner, module, &registry,
+                |error| type_error_to_diagnostic(error, Some(self.session)),
+            ) {
+                self.session.emit_diagnostics(diagnostics);
+                self.session.abort_if_errors()?;
+                anyhow::bail!("source admission failed for {owner}");
+            }
+            return self.finish_entry_types(module, checker, owner.to_owned(), start, body_start);
+        }
         self.register_checker_declarations(&mut checker, module)?;
 
         // Compute the current module path for resolving relative imports (self, super)
@@ -778,6 +799,17 @@ impl<'s> CompilationPipeline<'s> {
             }
         }
 
+        self.finish_entry_types(module, checker, current_module_path_str, start, t_bodies)
+    }
+
+    fn finish_entry_types(
+        &mut self,
+        module: &Module,
+        mut checker: TypeChecker,
+        current_module_path_str: String,
+        start: Instant,
+        t_bodies: Instant,
+    ) -> Result<()> {
         self.emit_checker_diagnostics(&mut checker);
 
         // Drain deferred verification goals from the type-checker.

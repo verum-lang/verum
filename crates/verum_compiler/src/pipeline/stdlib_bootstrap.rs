@@ -644,7 +644,7 @@ impl<'s> CompilationPipeline<'s> {
         }
     }
 
-    fn bootstrap_semantics(&self) -> crate::phases::semantic_analysis::SemanticAnalysisPhase {
+    pub(super) fn bootstrap_semantics(&self) -> crate::phases::semantic_analysis::SemanticAnalysisPhase {
         let mut phase = crate::phases::semantic_analysis::SemanticAnalysisPhase::new()
             .with_language_features(self.session.language_features())
             .with_target(self.session.cfg_evaluator().config().clone());
@@ -656,6 +656,68 @@ impl<'s> CompilationPipeline<'s> {
         phase
     }
 
+    /// A module header alone must not give an arbitrary file stdlib authority.
+    /// Use the manifest of the physical entry, never the working directory.
+    pub(super) fn core_entry_root(&self, file: verum_ast::FileId) -> Option<PathBuf> {
+        let source = self.session.get_source(file)?;
+        let entry = source.path.as_deref()?;
+        let root = Self::nearest_manifest_root(entry.parent()?)?;
+        if !root.join("mod.vr").is_file() {
+            return None;
+        }
+        let manifest = Self::project_manifest_path(root)?;
+        let project = crate::linker_config::ProjectConfig::load_from_file(&manifest).ok()?;
+        if project.cog.name != "core" {
+            return None;
+        }
+        // Generated test harnesses and standalone examples are SDK clients.
+        if entry.strip_prefix(root).ok()?.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            name.starts_with('.') || matches!(name.as_ref(), "examples" | "target" | "node_modules")
+        }) {
+            return None;
+        }
+        Some(root.to_path_buf())
+    }
+
+    /// Use the same target selection and declaration graph as stdlib check.
+    /// Select by the physical source and its immutable session snapshot. A
+    /// file excluded on this target cannot borrow another file's declaration.
+    pub(super) fn prepare_core_entry(
+        &mut self,
+        entry: &verum_ast::Module,
+    ) -> Result<Text> {
+        let config = self.bootstrap_config()?.clone();
+        let path = self.session.get_source(entry.file_id)
+            .and_then(|source| source.path.clone())
+            .ok_or_else(|| anyhow::anyhow!("stdlib entry has no physical source"))?;
+        let mut phase = self.session.measure_phase("Stdlib discovery");
+        let BootstrapSources { mut selected, .. } =
+            self.read_bootstrap_sources(&config, None, Some(&path), &mut phase)?;
+        let mut matches = selected.iter_mut().filter(|(_, _, module)| module.file_id == entry.file_id);
+        let Some((owner, _, discovered)) = matches.next() else {
+            anyhow::bail!("stdlib entry absent from the selected target: {}", path.display());
+        };
+        anyhow::ensure!(matches.next().is_none(), "ambiguous stdlib entry {}", path.display());
+        if let Some(prior) = self.session.get_module_by_path(owner.as_str()) {
+            anyhow::ensure!(
+                matches!((self.source_unit_identity(&prior.ast), self.source_unit_identity(entry)),
+                    (Some(previous), Some(current)) if previous == current)
+                    && self.same_source_snapshot(prior.file_id, entry.file_id),
+                "conflicting source parts for owner {owner}"
+            );
+        }
+        // Keep the entry FileId for diagnostics, checked facts and VerifyCommand.
+        *discovered = entry.clone();
+        let owner = owner.clone();
+        phase.next("Stdlib source admission");
+        let graph = crate::phases::semantic_analysis::SemanticAnalysisPhase::source_admission_registry(
+            &selected, self.session,
+        )?;
+        *self.session.module_registry().write() = graph.read().clone();
+        Ok(owner)
+    }
+
     /// Type-check the requested file owners against the full target-selected
     /// stdlib declaration graph. Dependencies supply their declarations; only
     /// the requested bodies are admitted. This operation writes no archive.
@@ -663,7 +725,7 @@ impl<'s> CompilationPipeline<'s> {
         anyhow::ensure!(!owners.is_empty(), "at least one stdlib module is required");
         let config = self.bootstrap_config()?.clone();
         let mut phase = self.session.measure_phase("Stdlib discovery");
-        let BootstrapSources { mut selected, .. } = self.read_bootstrap_sources(&config, None, &mut phase)?;
+        let BootstrapSources { mut selected, .. } = self.read_bootstrap_sources(&config, None, None, &mut phase)?;
         let requested: Set<&str> = owners.iter().map(Text::as_str).collect();
         let mut missing = requested.clone();
         for (owner, _, _) in &selected {
@@ -686,6 +748,7 @@ impl<'s> CompilationPipeline<'s> {
         &mut self,
         config: &CoreConfig,
         origin: Option<&Path>,
+        checked_entry: Option<&Path>,
         phase: &mut crate::session::PhaseTimer,
     ) -> Result<BootstrapSources> {
         // ====================================================================
@@ -727,7 +790,7 @@ impl<'s> CompilationPipeline<'s> {
         let mut all_parsed_modules: Vec<(String, Vec<(PathBuf, verum_ast::Module)>)> = Vec::new();
 
         for module in &modules_to_compile {
-            let ast_modules = Self::parse_stdlib_module_files(self.session, resolver, module)?;
+            let ast_modules = Self::parse_stdlib_module_files(self.session, resolver, module, checked_entry)?;
             all_parsed_modules.push((module.name.clone(), ast_modules));
         }
 
@@ -848,7 +911,7 @@ impl<'s> CompilationPipeline<'s> {
         let mut module_times = std::collections::HashMap::new();
         let mut unavailable_operations = List::new();
         let BootstrapSources { modules: modules_to_compile, groups: mut all_parsed_modules, mut selected } =
-            self.read_bootstrap_sources(&config, origin, &mut phase)?;
+            self.read_bootstrap_sources(&config, origin, None, &mut phase)?;
         // `selected` already owns the active ASTs and overwrites `file.ast` right
         // after source admission; release pre-selection items before peak RAM (T5591).
         for (_, files) in &mut all_parsed_modules {
@@ -1641,6 +1704,7 @@ one module and therefore never seeded",
         session: &Session,
         resolver: &StdlibModuleResolver,
         module: &StdlibModule,
+        checked_entry: Option<&Path>,
     ) -> Result<Vec<(PathBuf, verum_ast::Module)>> {
         use crate::api::SourceFile;
 
@@ -1648,7 +1712,14 @@ one module and therefore never seeded",
             let origin = resolver.source_path(path);
             let source = SourceFile::load(path)
                 .map_err(|e| anyhow::anyhow!("reading {}: {e}", origin.display()))?;
-            let file_id = session.load_source_string(&source.content, origin.to_path_buf())?;
+            // A checked entry already has a physical session snapshot. Use its
+            // FileId and reject a changed file before parsing another revision
+            // or replacing the path-to-FileId binding with a virtual source.
+            let file_id = if checked_entry == Some(path.as_path()) {
+                session.load_file_snapshot(path, Some(source.content.as_str()))?
+            } else {
+                session.load_source_string(&source.content, origin.to_path_buf())?
+            };
             let ast = verum_fast_parser::VerumParser::new()
                 .parse_module_str(&source.content, file_id)
                 .map_err(|e| anyhow::anyhow!("parsing {}: {e:?}", origin.display()))?;

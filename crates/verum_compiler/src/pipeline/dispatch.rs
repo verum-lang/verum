@@ -366,15 +366,34 @@ impl<'s> CompilationPipeline<'s> {
         // which is what lets the load be scoped to it instead of pruned
         // after it.
         let file_id = self.phase_load_source()?;
-        let mut module = self.phase_parse(file_id)?;
-        self.check_parsed_module(&mut module)?;
+        if self.stdlib_metadata.is_embedded()
+            && let Some(root) = self.core_entry_root(file_id)
+        {
+            // Select exactly one declaration authority before projecting any
+            // archive modules. Never overlay SDK sources onto another SDK.
+            if let Some(selected) = self.stdlib_source_root() {
+                anyhow::ensure!(selected.canonicalize()? == root,
+                    "stdlib entry in {} conflicts with selected source root {}",
+                    root.display(), selected.display());
+            }
+            let mut source = CompilationPipeline::new_core(self.session, super::CoreConfig::new(root));
+            let mut module = source.phase_parse(file_id)?;
+            source.check_parsed_module(&mut module)?;
+            source.session.cache_module(file_id, module);
+        } else {
+            let mut module = self.phase_parse(file_id)?;
+            self.check_parsed_module(&mut module)?;
+        }
         info!("Type checking completed in {:.2}s", start.elapsed().as_secs_f64());
         Ok(())
     }
 
-    /// Check a parsed compilation unit against its real project and stdlib.
-    /// All source spans must belong to this pipeline's session.
-    pub fn check_parsed_module(&mut self, module: &mut verum_ast::Module) -> Result<()> {
+    fn load_check_inputs(&mut self, module: &verum_ast::Module) -> Result<Option<Text>> {
+        if let super::BuildMode::StdlibBootstrap { config } = &self.build_mode
+            && self.core_entry_root(module.file_id).as_ref() == Some(&config.stdlib_path)
+        {
+            return self.prepare_core_entry(module).map(Some);
+        }
         // #109 lazy stdlib monomorphization — compute the transitive
         // closure of stdlib modules referenced by the user file's mount
         // tree (plus the implicit prelude). Stdlib modules outside the
@@ -417,6 +436,13 @@ impl<'s> CompilationPipeline<'s> {
         // — not lenient bypasses.
         self.register_modules_for_cross_file_resolution_filtered(reachable.as_ref())?;
 
+        Ok(None)
+    }
+
+    /// Check a parsed compilation unit against its real project and stdlib.
+    /// All source spans must belong to this pipeline's session.
+    pub fn check_parsed_module(&mut self, module: &mut verum_ast::Module) -> Result<()> {
+        let core_owner = self.load_check_inputs(module)?;
         // Get module path for registration and expansion.  Prefer the
         // file's `module <dotted.path>;` declaration (the canonical
         // namespace name) over the filesystem path — the latter
@@ -425,8 +451,8 @@ impl<'s> CompilationPipeline<'s> {
         // resolver expects dotted module-namespace segments.
         //
         // Fundamental fix for #192 (kernel_v0 self-check unblock).
-        let module_path = self
-            .extract_top_level_module_decl_path(module)
+        let module_path = core_owner.clone()
+            .or_else(|| self.extract_top_level_module_decl_path(module))
             .unwrap_or_else(|| {
                 Text::from(self.session.options().input.display().to_string())
             });
@@ -472,34 +498,18 @@ impl<'s> CompilationPipeline<'s> {
         }
         self.phase_safety_gate(module)?;
 
-        if has_meta_functions {
-            // For files with meta functions, run BOTH meta evaluation and type checking.
-            // Meta evaluation runs first to produce M-code errors (needed for meta-fail tests).
-            // Type checking also runs to produce E-code errors (needed for tests expecting E400, etc.).
-            // Both phases emit diagnostics to the session, so all errors are collected
-            // in format_diagnostics() regardless of which phase returned first.
-            let meta_result = self.phase_meta_evaluation(module, &module_path);
-            let type_check_result = self.phase_type_check(module);
-
-            // Return error from whichever phase failed (meta errors take priority)
-            if let Err(e) = meta_result {
-                // Also report type check errors if any
-                if let Err(_tc_err) = type_check_result {
-                    // Both failed - diagnostics from both are in the session
-                }
-                return Err(e);
-            }
-            if let Err(e) = type_check_result {
-                return Err(e);
-            }
+        // A meta diagnostic takes precedence, but both producers must run.
+        let meta_result = has_meta_functions.then(|| self.phase_meta_evaluation(module, &module_path));
+        let type_result = match core_owner.as_deref() {
+            Some(owner) => self.check_entry_types(module, Some(owner)),
+            None => self.phase_type_check(module),
+        };
+        if let Some(meta_result) = meta_result {
+            meta_result?;
+            type_result?;
         } else {
-            // For files without meta functions, original ordering: type check then meta eval
-            let type_check_result = self.phase_type_check(module);
-            if type_check_result.is_ok() {
-                self.phase_meta_evaluation(module, &module_path)?;
-            } else {
-                return type_check_result;
-            }
+            type_result?;
+            self.phase_meta_evaluation(module, &module_path)?;
         }
 
         // SMT verification phase — refinement obligations, contracts,
@@ -524,8 +534,10 @@ impl<'s> CompilationPipeline<'s> {
         // a diagnostic under `verum build` and NOTHING under
         // `verum check <file>`. `check_project` got this in T1095; the
         // single-file path is a third entry point and got it here.
-        let owner = verum_vbc::codegen::VbcCodegen::resolve_full_module_path(module, "")
-            .unwrap_or_default();
+        let owner = core_owner.unwrap_or_else(|| {
+            verum_vbc::codegen::VbcCodegen::resolve_full_module_path(module, "")
+                .unwrap_or_default().into()
+        });
         self.check_context_for_owner(module, &owner);
 
         // Dependency analysis (validates against target constraints)

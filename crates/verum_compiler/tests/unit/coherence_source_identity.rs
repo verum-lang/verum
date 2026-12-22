@@ -357,3 +357,81 @@ fn inline_declarations_in_the_same_file_are_distinct_source_units() {
         pipeline.session.format_diagnostics()
     );
 }
+
+fn source_sdk() -> (TempDir, PathBuf) {
+    let dir = fixture();
+    let core = dir.path().join("core");
+    std::fs::create_dir_all(core.join("math")).unwrap();
+    std::fs::write(
+        core.join("Verum.toml"),
+        "[cog]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    ).unwrap();
+    std::fs::write(core.join("mod.vr"), "module core; public module math;").unwrap();
+    std::fs::write(
+        core.join("math/mod.vr"),
+        "module core.math; public module provider; public module consumer;",
+    ).unwrap();
+    std::fs::write(
+        core.join("math/provider.vr"),
+        "module core.math.provider; public fn value() -> Int { 42 }",
+    ).unwrap();
+    std::fs::write(
+        core.join("math/consumer.vr"),
+        "module core.math.consumer; mount super.provider.value; fn f() -> Int { value() }",
+    ).unwrap();
+    (dir, core)
+}
+
+#[test]
+fn direct_core_check_uses_the_selected_entry_and_its_own_siblings() {
+    let (_dir, core) = source_sdk();
+    let entry = core.join("math/consumer.vr");
+    let mut session = new_session(&entry);
+    let id = session.load_file(&entry).unwrap();
+    CompilationPipeline::new_check(&mut session).run_check_only().unwrap();
+    let registered = session.get_module_by_path("core.math.consumer").unwrap();
+    assert_eq!(registered.file_id, id);
+    assert_eq!(session.get_module(id).unwrap().file_id, id);
+    assert_eq!(session.load_file(&entry).unwrap(), id);
+    assert!(session.get_module_by_path("fixture.core.math.provider").is_none());
+    let provider = session.get_module_by_path("core.math.provider").unwrap();
+    assert!(provider.source.contains("value() -> Int"));
+    std::fs::write(core.join("math/provider.vr"),
+        "module core.math.provider; public fn value() -> Bool { true }").unwrap();
+    let mut session = new_session(&entry);
+    CompilationPipeline::new_check(&mut session).run_check_only()
+        .expect_err("a fresh source declaration disagrees with the consumer");
+    assert!(session.format_diagnostics().contains("E400"), "{}", session.format_diagnostics());
+}
+
+#[test]
+fn direct_core_check_refuses_two_real_sources_even_with_identical_bytes() {
+    let (_dir, core) = source_sdk();
+    let entry = core.join("math/consumer.vr");
+    std::fs::copy(&entry, core.join("math/duplicate.vr")).unwrap();
+    let mut session = new_session(&entry);
+    let error = CompilationPipeline::new_check(&mut session).run_check_only().unwrap_err();
+    let msg = format!("{error:#}");
+    assert!(msg.contains("conflicting source parts for owner core.math.consumer"), "{msg}");
+    assert!(msg.contains("consumer.vr") && msg.contains("duplicate.vr"), "{msg}");
+}
+
+#[test]
+fn direct_core_check_refuses_a_stale_entry_snapshot() {
+    let (_dir, core) = source_sdk();
+    let entry = core.join("math/provider.vr");
+    let mut session = new_session(&entry);
+    session.load_file(&entry).unwrap();
+    std::fs::write(&entry, "module core.math.provider; public fn value() -> Int { 24 }").unwrap();
+    let error = CompilationPipeline::new_check(&mut session).run_check_only().unwrap_err();
+    assert!(format!("{error:#}").contains("source changed during compilation"), "{error:#}");
+}
+
+#[test]
+fn module_header_does_not_grant_a_file_source_sdk_authority() {
+    let dir = fixture();
+    let entry = write(&dir, "impersonator.vr", "module core.math.consumer;");
+    let mut session = new_session(&entry);
+    let id = session.load_file(&entry).unwrap();
+    assert!(CompilationPipeline::new_check(&mut session).core_entry_root(id).is_none());
+}
