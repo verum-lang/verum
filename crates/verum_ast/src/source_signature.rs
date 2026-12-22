@@ -224,6 +224,17 @@ pub fn copy_checked_signature_evidence(target: &mut FunctionDecl, source: &Funct
     }
 }
 
+/// Source constraints visible to diagnostics before and after type checking.
+/// Keep checked evidence in the AST for validation, publication and lowering.
+pub fn declared_where_predicates(
+    clause: Option<&crate::ty::WhereClause>,
+) -> impl Iterator<Item = &crate::ty::WherePredicate> {
+    clause
+        .into_iter()
+        .flat_map(|clause| clause.predicates.iter())
+        .filter(|predicate| !is_checked_evidence_predicate(&predicate.kind))
+}
+
 fn is_checked_evidence_predicate(kind: &WherePredicateKind) -> bool {
     match kind {
         WherePredicateKind::Type { .. }

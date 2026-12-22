@@ -130,7 +130,7 @@ pub fn equal_method_interface(
         result: &'a Option<crate::Type>,
         contexts: &'a [crate::context::ContextRequirement],
         throws: &'a Option<crate::decl::ThrowsClause>,
-        bounds: &'a Option<crate::ty::WhereClause>,
+        bounds: List<&'a crate::ty::WherePredicate>,
         meta_bounds: &'a Option<crate::ty::WhereClause>,
     }
     if left.is_meta != right.is_meta
@@ -146,6 +146,14 @@ pub fn equal_method_interface(
         return Ok(false);
     }
     equal_encoding(left, right, |method, mut sink| {
+        // The checked protocol and its implementation carry different proof
+        // records. Compare authored bounds only, without cloning their terms.
+        let clause = method.generic_where_clause.as_ref();
+        if clause.is_some_and(|clause| clause.predicates.len() > limits.nodes) {
+            return Err(Error::NodeLimit {
+                limit: limits.nodes,
+            });
+        }
         let interface = Interface {
             name: &method.name,
             generics: &method.generics,
@@ -153,7 +161,7 @@ pub fn equal_method_interface(
             result: &method.return_type,
             contexts: &method.contexts,
             throws: &method.throws_clause,
-            bounds: &method.generic_where_clause,
+            bounds: crate::source_signature::declared_where_predicates(clause).collect(),
             meta_bounds: &method.meta_where_clause,
         };
         encode_input(&interface, b"method-interface", limits, &mut sink)

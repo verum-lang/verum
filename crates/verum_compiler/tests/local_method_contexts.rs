@@ -638,10 +638,79 @@ fn required_protocol_contexts_belong_to_the_exact_method_contract() {
         source.replace("Int using [ComputeDevice];", "Bool using [ComputeDevice];"),
         source.replace("word(&self) -> Int using [ComputeDevice];", "word(self) -> Int using [ComputeDevice];"),
         source.replace("ToWord for", "Other for"),
+        source.replace("[ComputeDevice] {", "[ComputeDevice] where type Entry: Clone {"),
         source.replace("using [ComputeDevice] {", "using [ComputeDevice, Other] {"),
     ] {
         assert_eq!(unused(&other).len(), 1, "{other}");
     }
+}
+
+#[test]
+fn meta_protocol_contexts_survive_type_checking() {
+    use verum_ast::{
+        ItemKind, TypeDeclBody,
+        decl::{ImplItemKind, ProtocolItemKind},
+        source_signature::{PureWriteEvidence, pure_write_evidence},
+    };
+
+    let source = "
+        context AstAccess { fn get() -> Int; }
+        type ToTokens is protocol {
+            meta fn to_tokens(&self) -> TokenStream using AstAccess;
+        };
+        type TokenStream is { value: Int };
+        implement ToTokens for TokenStream {
+            meta fn to_tokens(&self) -> TokenStream using AstAccess { *self }
+        }
+        meta fn next(item: TokenStream) -> TokenStream using AstAccess {
+            item.to_tokens()
+        }";
+    let mut module = Parser::new(source).parse_module().unwrap();
+    let warnings = |module: &verum_ast::Module| {
+        ContextValidationPhase::new()
+            .validate_module_public(module)
+            .unwrap()
+            .iter()
+            .filter(|d| {
+                d.message().contains("Context 'AstAccess' declared")
+                    && d.message().contains("never used")
+            })
+            .count()
+    };
+    assert_eq!(warnings(&module), 0);
+    let mut checker = verum_types::TypeChecker::with_minimal_context();
+    checker.register_builtins();
+    checker.set_current_module_path("app.tokens");
+    checker.register_stdlib_types_for_module(&module);
+    let errors = checker.with_prepared_module(&module, |checker| {
+        let errors = checker.check_prepared_module_bodies(&module);
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+    assert!(errors.is_empty(), "{errors:?}");
+    checker.take_commit_state().commit(&mut module);
+
+    let ItemKind::Impl(block) = &module.items[3].kind else {
+        panic!()
+    };
+    let ImplItemKind::Function(method) = &block.items[0].kind else {
+        panic!()
+    };
+    assert_eq!(pure_write_evidence(method), Some(PureWriteEvidence::Body));
+    assert_eq!(warnings(&module), 0);
+    let ItemKind::Type(decl) = &mut module.items[1].kind else {
+        panic!()
+    };
+    let TypeDeclBody::Protocol(protocol) = &mut decl.body else {
+        panic!()
+    };
+    let ProtocolItemKind::Function { decl, .. } = &mut protocol.items[0].kind else {
+        panic!()
+    };
+    assert_eq!(pure_write_evidence(decl), Some(PureWriteEvidence::Protocol));
+    decl.contexts.clear();
+    // Neither the implementation nor its caller can claim a context
+    // obligation through a protocol that does not require it.
+    assert_eq!(warnings(&module), 2);
 }
 
 #[test]

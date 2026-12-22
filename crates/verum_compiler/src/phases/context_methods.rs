@@ -7,6 +7,7 @@ use verum_ast::{
     TypeDeclBody, TypeKind, VariantPatternData, Visibility,
     decl::{FunctionBody, ImplItemKind, ImplKind, ProtocolItemKind, RecordField, VariantData},
     source_definition::{Limits, equal_generic_parameters, equal_method_interface},
+    source_signature::declared_where_predicates,
     ty::{GenericParamKind, TypeBoundKind},
     visitor::{IterativeCallbacks, IterativeVisitor, VisitControl},
 };
@@ -94,7 +95,9 @@ fn generic_name(parameter: &GenericParam) -> Maybe<&Text> {
 fn covers_owner(block: &ImplDecl, decl: &TypeDecl) -> bool {
     let arity = decl.generics.len();
     if block.specialize_attr.is_some()
-        || block.generic_where_clause.is_some()
+        || declared_where_predicates(block.generic_where_clause.as_ref())
+            .next()
+            .is_some()
         || block.meta_where_clause.is_some()
         || block.generics.len() != arity
         || (arity != 0
@@ -165,7 +168,9 @@ fn selected(module: &Module, include: impl Fn(&TypeDecl) -> bool) -> Index<'_> {
             };
             // Even an overload without requirements makes this name ambiguous.
             let eligible = block.specialize_attr.is_none()
-                && func.generic_where_clause.is_none()
+                && declared_where_predicates(func.generic_where_clause.as_ref())
+                    .next()
+                    .is_none()
                 && func.meta_where_clause.is_none();
             entries
                 .entry(func.name.name.clone())
