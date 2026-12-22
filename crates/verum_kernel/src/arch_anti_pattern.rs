@@ -9,12 +9,13 @@
 //! check).
 //! * Structured diagnostic JSON shape (dual-audience: human
 //! `human_message` + agent `auto_fix_diff`).
-//! * Docs URL (`https://verum.lang/docs/ats-v/ap-NNN`).
+//! * Canonical catalog link with a stable per-pattern fragment.
 //!
-//! This module ships the full canonical 32-pattern roster:
+//! This module ships the full canonical 46-pattern roster:
 //! AP-001..010 capability/composition core, AP-011..026 boundary/
 //! lifecycle/capability ontology extensions, AP-027..032 MTAC
-//! modal-temporal arms.
+//! modal-temporal arms, AP-033..040 articulation hygiene, and
+//! AP-041..046 proof honesty.
 //!
 //! ## Discharge route
 //!
@@ -366,24 +367,18 @@ impl AntiPatternCode {
         self.meta().name
     }
 
-    /// Documentation URL — stable per spec §32.4. Format
-    /// `https://verum.lang/docs/ats-v/ap-NNN` where `NNN` is the
-    /// ordinal from [`Self::meta`].
+    /// Canonical documentation for this diagnostic. The proof-honesty
+    /// headings are part of the catalog overview at the catalog root.
     pub fn docs_url(&self) -> String {
-        // The band decides the page, the ordinal the anchor — these are
-        // the real published routes (docs/architecture-types/
-        // anti-patterns/*.md front-matter slugs + `{#ap-NNN}` heading
-        // anchors). The old `/docs/ats-v/ap-NNN` spelling named a page
-        // that never existed, so every diagnostic ended in a dead link.
         let m = self.meta();
         let page = match m.band {
-            AntiPatternBand::Core => "classical",
-            AntiPatternBand::Base | AntiPatternBand::CveAh => "articulation",
-            AntiPatternBand::Mtac => "mtac",
-            AntiPatternBand::ProofHonesty => "proof-honesty",
+            AntiPatternBand::Core => "classical/",
+            AntiPatternBand::Base | AntiPatternBand::CveAh => "articulation/",
+            AntiPatternBand::Mtac => "mtac/",
+            AntiPatternBand::ProofHonesty => "",
         };
         format!(
-            "https://verum.lang/docs/architecture-types/anti-patterns/{page}#ap-{:03}",
+            "https://verum-lang.org/docs/architecture-types/anti-patterns/{page}#ap-{:03}",
             m.ordinal
         )
     }
@@ -3252,23 +3247,23 @@ mod tests {
         // Spot-check format — one per published page.
         assert_eq!(
             AntiPatternCode::CapabilityEscalation.docs_url(),
-            "https://verum.lang/docs/architecture-types/anti-patterns/classical#ap-001"
+            "https://verum-lang.org/docs/architecture-types/anti-patterns/classical/#ap-001"
         );
         assert_eq!(
             AntiPatternCode::AbsoluteBoundaryAttempt.docs_url(),
-            "https://verum.lang/docs/architecture-types/anti-patterns/articulation#ap-011"
+            "https://verum-lang.org/docs/architecture-types/anti-patterns/articulation/#ap-011"
         );
         assert_eq!(
             AntiPatternCode::VacuousContract.docs_url(),
-            "https://verum.lang/docs/architecture-types/anti-patterns/proof-honesty#ap-041"
+            "https://verum-lang.org/docs/architecture-types/anti-patterns/#ap-041"
         );
         assert_eq!(
             AntiPatternCode::MissingNegativeControl.docs_url(),
-            "https://verum.lang/docs/architecture-types/anti-patterns/proof-honesty#ap-046"
+            "https://verum-lang.org/docs/architecture-types/anti-patterns/#ap-046"
         );
         assert_eq!(
             AntiPatternCode::YonedaInequivalentRefactor.docs_url(),
-            "https://verum.lang/docs/architecture-types/anti-patterns/mtac#ap-032"
+            "https://verum-lang.org/docs/architecture-types/anti-patterns/mtac/#ap-032"
         );
     }
 
@@ -4118,16 +4113,18 @@ mod tests {
     fn docs_url_names_the_published_page_for_the_band() {
         for pattern in AntiPatternCode::full_list() {
             let m = pattern.meta();
-            let page = match m.band {
-                AntiPatternBand::Core => "classical",
-                AntiPatternBand::Base | AntiPatternBand::CveAh => "articulation",
-                AntiPatternBand::Mtac => "mtac",
-                AntiPatternBand::ProofHonesty => "proof-honesty",
+            // Independently pin the ranges published on each catalog page.
+            let page = match m.ordinal {
+                1..=10 => "classical/",
+                11..=26 | 33..=40 => "articulation/",
+                27..=32 => "mtac/",
+                41..=46 => "",
+                other => panic!("missing published anchor for AP-{other:03}"),
             };
             assert_eq!(
                 pattern.docs_url(),
                 format!(
-                    "https://verum.lang/docs/architecture-types/anti-patterns/{page}#ap-{:03}",
+                    "https://verum-lang.org/docs/architecture-types/anti-patterns/{page}#ap-{:03}",
                     m.ordinal
                 ),
                 "docs_url() drift on {:?}",
