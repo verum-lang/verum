@@ -1050,15 +1050,24 @@ public type DistributedTensor is protocol {
 };
 
 // =============================================================================
-// Substantive distributed-computation theorems (SMT-discharged)
+// Integer rules for DataParallel.forward on a nonempty batch
 // =============================================================================
 
-/// Worker count is positive.
-theorem worker_count_positive(n: Int{> 0})
-    ensures n > 0
+/// A nonempty device list and a nonempty batch give at least one replica.
+/// Taking the smaller count bounds it by both the device list and the row count.
+theorem active_replica_bounds(rows: Int, devices: Int)
+    requires rows > 0 && devices > 0
+    ensures (if devices < rows { devices } else { rows }) > 0
+        && (if devices < rows { devices } else { rows }) <= rows
+        && (if devices < rows { devices } else { rows }) <= devices
     proof by auto;
 
-/// Partition size times partition count approximates total size.
-theorem partition_approximation(total: Int{>= 0}, parts: Int{> 0})
-    ensures parts > 0
+/// The first extra replicas take one additional row. If start counts the rows
+/// in the first worker shards, advancing by the current count preserves that
+/// prefix formula. This step assumes the width and remainder have been computed.
+theorem shard_prefix_step(start: Int, width: Int, worker: Int, extra: Int, workers: Int)
+    requires 0 <= worker && worker < workers && 0 <= extra && extra < workers && width > 0
+    requires start == worker * width + (if worker < extra { worker } else { extra })
+    ensures start + (width + if worker < extra { 1 } else { 0 }) ==
+        (worker + 1) * width + (if worker + 1 < extra { worker + 1 } else { extra })
     proof by auto;
