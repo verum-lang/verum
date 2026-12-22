@@ -101,6 +101,7 @@ fn operation_evidence(receipt: &Receipt, path: &str, analysis: &Value) -> Result
         "agent":receipt.agent,
         "relation":relation, "path":plan.path, "source_hash":plan.source_hash,
         "declaration":plan.declaration, "proof_profile":plan.proof_profile,
+        "input_diagnostic":receipt.input_diagnostic,
         "termination":receipt.termination, "exit_code":receipt.exit_code,
         "project_revision":null
     }))

@@ -416,6 +416,7 @@ async fn saved_input_results_need_an_explicit_new_worker_invocation() {
     let receipt = restored.list().await;
     assert_eq!(receipt[0]["status"],"inconclusive");
     assert_eq!(receipt[0]["saved_requires"],true);
+    assert_eq!(receipt[0]["input_diagnostic"]["next_action"],"recheck_inputs");
     assert_eq!(std::fs::read_to_string(&calls).unwrap(),"x");
     let next = start_check(&mut restored);
     assert_ne!(first["id"],next["id"]);
@@ -430,4 +431,29 @@ async fn saved_input_results_need_an_explicit_new_worker_invocation() {
     assert_eq!(live["status"],"succeeded");
     assert!(live.get("saved_requires").is_none());
     assert_eq!(std::fs::read_to_string(&calls).unwrap(),"xx");
+}
+
+#[tokio::test]
+async fn finite_input_diagnostics_distinguish_empty_rejected_and_resource_limits() {
+    let profile = verum_source_proof::finite::PROFILE;
+    for (source, status, action) in [
+        ("fn t(a:Bool)->Bool requires a && !a ensures result { false }", "empty", "review_preconditions"),
+        ("fn t(a:Bool)->Bool requires a ensures result { false }", "counterexample", "reproduce_input"),
+        ("fn t(a:Bool,b:Bool,c:Bool,d:Bool,e:Bool,f:Bool,g:Bool,h:Bool,i:Bool,j:Bool,k:Bool,l:Bool,m:Bool)->Bool requires a ensures result { a }", "limit", "decompose_contract"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let request = json!({"profile":profile,"declaration":"t","source":source});
+        let report = verum_source_proof::replay_with_requires(&serde_json::to_vec(&request).unwrap());
+        std::fs::write(root.path().join("answer"), serde_json::to_vec(&report).unwrap()).unwrap();
+        let mut jobs = runner(root.path(), r#"test "$1" = "--check-requires" || exit 9; cat >/dev/null; cat answer"#);
+        jobs.start(&json!({"kind":"proof","path":"entry.vr","source":source,
+            "declaration":"t","proof_profile":profile,"check_requires":true}),
+            root.path().join("entry.vr")).unwrap();
+        let receipt = done(&jobs).await;
+        let hint = &receipt["input_diagnostic"];
+        assert_eq!(hint["status"], status, "{receipt}");
+        assert_eq!(hint["next_action"], action);
+        assert!(hint["span"]["start"].is_number());
+        assert_eq!(receipt["status"], if status == "limit" { "inconclusive" } else { "failed" });
+    }
 }

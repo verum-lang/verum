@@ -28,6 +28,12 @@ fn main() -> std::io::Result<()> {
         mode(&bytes)
     };
     let mut encoded = serde_json::to_vec(&report).map_err(std::io::Error::other)?;
+    // Keep the primary rejection when an optional proof exceeds the envelope.
+    if encoded.len() as u64 > WORKER_LIMITS.process.output_bytes
+        && report.counterexample.take().is_some()
+    {
+        encoded = serde_json::to_vec(&report).map_err(std::io::Error::other)?;
+    }
     if encoded.len() as u64 > WORKER_LIMITS.process.output_bytes
         && let Some(evidence) = report
             .implementation

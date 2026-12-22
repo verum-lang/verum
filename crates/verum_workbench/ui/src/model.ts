@@ -32,6 +32,7 @@ export type Receipt = {
   status: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'exhausted' | 'inconclusive' | 'unsupported';
   stdout: string; stderr: string; exit_code: number | null; elapsed_ms: number; proof?: unknown;
   saved_requires?: boolean;
+  input_diagnostic?: unknown;
   test_summary?: TestRunSummary | null;
   timeout_ms?: number; evidence_path?: string; version?: number; check_snapshot?: string;
   started_unix_ms?: number; termination?: string;

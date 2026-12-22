@@ -46,6 +46,13 @@ fn explicit_mode_preserves_the_original_contract_and_proves_its_input_status() {
         assert_eq!(status, SourceOutcome::Verified);
         assert!(SourceReport::decode_for(extended.as_slice(), &request).is_err());
         assert!(SourceReport::decode_for_mode(standard.as_slice(), &request, true).is_err());
+        if expected == "empty" {
+            let guard = report.diagnostic_span.take().unwrap();
+            assert_eq!(
+                &request.source[guard.start as usize..guard.end as usize],
+                "a && !a"
+            );
+        }
         let outcome = report
             .implementation
             .as_mut()
@@ -199,4 +206,46 @@ fn the_guard_the_complete_motive_and_the_checked_tuple_are_bound() {
         SourceReport::decode_for_mode(&serde_json::to_vec(&altered).unwrap(), &empty, true)
             .is_err()
     );
+}
+
+#[test]
+fn counterexamples_are_closed_native_judgments_bound_to_exact_inputs() {
+    for (source, site, input) in [
+        (
+            "fn t(a:Bool)->Bool requires a ensures result { false }",
+            "result",
+            "true",
+        ),
+        (
+            "fn gated(x:Bool)->Bool requires x { x } fn t(a:Bool)->Bool requires gated(a) ensures result { a }",
+            "gated(a)",
+            "false",
+        ),
+    ] {
+        let req = request(source);
+        let normal = run(&req, "--worker");
+        let (plain, _) = SourceReport::decode_for(normal.as_slice(), &req).unwrap();
+        assert!(plain.counterexample.is_none());
+        let bytes = run(&req, "--check-requires");
+        assert!(SourceReport::decode_for(bytes.as_slice(), &req).is_err());
+        let (report, outcome) =
+            SourceReport::decode_for_mode(bytes.as_slice(), &req, true).unwrap();
+        assert_eq!(outcome, SourceOutcome::Rejected);
+        assert!(!report.native.as_ref().unwrap().accepted);
+        assert!(report.judgment.is_none());
+        let span = report.diagnostic_span.as_ref().unwrap();
+        assert_eq!(&source[span.start as usize..span.end as usize], site);
+        let proof = report.counterexample.as_ref().unwrap();
+        assert_eq!(proof.arguments.len(), 1);
+        assert_eq!(proof.arguments[0].as_str(), input);
+        assert!(admission::replay(&serde_json::to_vec(&proof.judgment).unwrap()).accepted);
+        let mut changed = serde_json::to_value(&report).unwrap();
+        for bad in [serde_json::json!([]), serde_json::json!(["wrong"])] {
+            changed["counterexample"]["arguments"] = bad;
+            assert!(
+                SourceReport::decode_for_mode(&serde_json::to_vec(&changed).unwrap(), &req, true)
+                    .is_err()
+            );
+        }
+    }
 }

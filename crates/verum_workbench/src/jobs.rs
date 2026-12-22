@@ -23,6 +23,8 @@ use verum_source_proof::{
     decode_bounded_json,
 };
 
+mod check;
+
 const OUTPUT_LIMIT: usize = 256 * 1024;
 // Includes the structured proof and escaped raw worker output in a receipt.
 const RECEIPT_LIMIT: u64 = 4 * WORKER_LIMITS.process.output_bytes;
@@ -59,12 +61,19 @@ pub struct Receipt {
     /// Exact sibling filename passed to check. Never infer it from child output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_snapshot: Option<Text>,
+    /// Structured, source-bound diagnostics for completed language-service checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_diagnostics: Option<Value>,
     pub exit_code: Option<i32>,
     pub elapsed_ms: u64,
     pub proof: Option<Value>,
     // Local provenance, never accepted from a receipt on disk.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub saved_requires: Option<bool>,
+    // A compact projection from a live, validated worker response. A
+    // persisted file cannot supply a diagnostic or a counterexample.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub input_diagnostic: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_summary: Option<TestRunSummary>,
     #[serde(default)]
@@ -135,6 +144,9 @@ impl Jobs {
                 continue;
             }
             receipt.evidence_path = entry.path();
+            receipt.check_diagnostics = receipt.check_diagnostics.take().and_then(|saved| {
+                check::restore(saved, &self.root, &receipt.plan, &receipt.status, receipt.exit_code)
+            });
             if receipt.status == "running" {
                 receipt.status = "inconclusive".into();
                 receipt.termination = "Studio stopped before receiving a terminal result".into();
@@ -167,6 +179,7 @@ impl Jobs {
                     // A file on disk cannot attest to native execution. Do not
                     // launch processes during restore or present it as fresh.
                     receipt.saved_requires = Some(true);
+                    receipt.input_diagnostic = Some(json!({"status":"saved","next_action":"recheck_inputs"}));
                     receipt.status = "inconclusive".into();
                     receipt.termination = "Saved proof result. Run the input check again for this source revision.".into();
                     receipt.version = receipt.version.saturating_add(1);
@@ -256,10 +269,12 @@ impl Jobs {
                 stdout: Text::new(),
                 stderr: Text::new(),
                 check_snapshot: None,
+                check_diagnostics: None,
                 exit_code: None,
                 elapsed_ms: 0,
                 proof: None,
                 saved_requires: None,
+                input_diagnostic: None,
                 test_summary: None,
                 runtime: None,
                 runtime_error: None,
@@ -367,6 +382,7 @@ impl Jobs {
             status: "running".into(),
             stdout: Text::new(),
             stderr: Text::new(),
+            check_diagnostics: None,
             check_snapshot: snapshot.as_ref()
                 .and_then(|file| file.path().file_name()?.to_str())
                 .map(Text::from),
@@ -374,6 +390,7 @@ impl Jobs {
             elapsed_ms: 0,
             proof: None,
             saved_requires: None,
+            input_diagnostic: None,
             test_summary: None,
             runtime: None,
             runtime_error: None,
@@ -554,6 +571,9 @@ async fn execute_in_process_check(
             None => std::future::pending().await,
         }
     };
+    let uri = tower_lsp::lsp_types::Url::from_file_path(&source_path).ok();
+    let hash = receipt.lock().await.plan.source_hash.clone();
+    let mut diagnostics = None;
     let (state, exit, stdout, stderr, reason) = tokio::select! {
         biased;
         reason = owner_ended => (
@@ -571,13 +591,19 @@ async fn execute_in_process_check(
             Text::from("Cancelled by user"),
         ),
         result = language.check_snapshot(source_path, source_text, source_mode, timeout) => match result {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                diagnostics = uri.as_ref().and_then(|uri| {
+                    check::project(&mut snapshot, uri, &hash, source_mode)
+                });
                 let ok = snapshot["ok"].as_bool().unwrap_or(false);
                 let error_count = snapshot["error_count"].as_u64().unwrap_or(0);
                 let warning_count = snapshot["warning_count"].as_u64().unwrap_or(0);
                 let out = truncate_output_to_budget(snapshot["stdout"].as_str().unwrap_or(""));
                 let err = truncate_output_to_budget(snapshot["stderr"].as_str().unwrap_or(""));
-                if ok {
+                if diagnostics.is_none() {
+                    ("inconclusive", None, Text::new(), Text::new(),
+                        Text::from("Check snapshot does not match this source, mode or schema. Run the check again."))
+                } else if ok {
                     (
                         "succeeded",
                         Some(0),
@@ -620,6 +646,7 @@ async fn execute_in_process_check(
     let mut record = receipt.lock().await;
     record.status = state.into();
     record.exit_code = exit;
+    record.check_diagnostics = diagnostics;
     record.stdout = stdout;
     record.stderr = stderr;
     record.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -710,6 +737,9 @@ async fn execute(
         match validated {
             Ok((proof, outcome)) => {
                 record.status = proof_status(&proof, outcome).into();
+                if record.plan.check_requires == Some(true) {
+                    record.input_diagnostic = Some(input_diagnostic(&proof));
+                }
                 record.proof = Some(serde_json::to_value(proof).expect("serializable source report"));
             }
             Err(message) => {
@@ -717,6 +747,16 @@ async fn execute(
                 record.stderr.push_str(&format!("\n{message}"));
             }
         }
+    }
+    if record.plan.check_requires == Some(true) && record.input_diagnostic.is_none()
+        && record.status != "cancelled"
+    {
+        let exhausted = record.status == "exhausted";
+        record.input_diagnostic = Some(json!({
+            "status":if exhausted { "limit" } else { "inconclusive" },
+            "reason":record.termination,
+            "next_action":if exhausted { "decompose_contract" } else { "verify_worker" },
+        }));
     }
     if record.plan.kind == OperationKind::Test {
         record.test_summary = parse_test_run_summary(record.stdout.as_str());
@@ -845,6 +885,40 @@ fn load_runtime_report(receipt: &mut Receipt) {
         Err(error) => receipt.runtime_error = Some(error.to_string().into()),
     }
 }
+fn input_diagnostic(report: &SourceReport) -> Value {
+    use verum_source_proof::finite::{ObligationKind, reachability::Outcome};
+    let span = report.diagnostic_span.as_ref().or(report.source.span.as_ref());
+    if let Some(example) = &report.counterexample {
+        let call = example.obligation.kind != ObligationKind::FunctionContract;
+        return json!({
+            "status":"counterexample", "span":span, "owner":example.obligation.owner.declaration,
+            "callee":example.obligation.callee.as_ref().map(|c| c.declaration.as_str()),
+            "kind":example.obligation.kind, "arguments":example.arguments,
+            "next_action":if call { "guard_call" } else { "reproduce_input" },
+        });
+    }
+    let diagnostic = match report.implementation.as_ref().and_then(|i| i.requires_evidence.as_ref()) {
+        Some(Outcome::Empty { .. }) => return json!({
+            "status":"empty", "span":span, "contract":"verified", "next_action":"review_preconditions",
+        }),
+        Some(Outcome::Inhabited { .. }) => return json!({"status":"inhabited","contract":"verified"}),
+        Some(Outcome::Unconditional) => return json!({"status":"unconditional","contract":"verified"}),
+        Some(Outcome::Inconclusive { diagnostic }) => Some(diagnostic),
+        None => report.diagnostic.as_ref(),
+    };
+    let code = diagnostic.map(|d| d.code.as_str());
+    let limited = matches!(code, Some("finite_case_limit" | "finite_reachability_limit" | "output_limit" | "byte_limit"))
+        || report.native.as_ref().is_some_and(|native| native.outcome.tag() == "resource_exhausted");
+    let (status, action) = match report.status.as_str() {
+        _ if limited => ("limit", "decompose_contract"),
+        "unsupported" => ("unsupported", "inspect_scope"),
+        "rejected" => ("rejected", "inspect_rejection"),
+        _ => ("inconclusive", "verify_worker"),
+    };
+    json!({"status":status,"code":code,"span":span,"contract":report.status,
+        "reason":diagnostic.map(|d| d.message.as_str()),"next_action":action})
+}
+
 // The operation requests both facts. The embedded report still records
 // the implication as verified even if no input can satisfy its guard.
 fn proof_status(report: &SourceReport, outcome: SourceOutcome) -> &'static str {

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { formatMessage } from '../src/i18n.ts';
-import { preconditionMessage, proofSourceRange } from '../src/proof.ts';
+import { inputAction, preconditionMessage, proofSourceRange } from '../src/proof.ts';
 import { sourceByteRange, sourceHash } from '../src/source.ts';
 import { rangeOffsets } from '../src/language.ts';
 import type { Receipt } from '../src/model.ts';
@@ -86,4 +86,28 @@ test('finite receipts distinguish existence, impossibility and an unchecked impl
   assert.match(formatMessage(preconditionMessage(checked('succeeded', null, false))!, 'en'), /not checked/);
   assert.match(formatMessage(preconditionMessage(checked('inconclusive', { status: 'inconclusive' }))!, 'en'), /inconclusive/);
   assert.equal(preconditionMessage(checked('succeeded', { status: 'inhabited' })), null);
+});
+
+test('only a live, bound and checked example offers concrete input guidance', async () => {
+  const { receipt, span, hash } = await evidence();
+  receipt.check_requires = true;
+  receipt.status = 'failed';
+  const example = { arguments: ['false'], native: { accepted: true }, judgment: { statement: {} },
+    obligation: { owner: { declaration: 't' }, kind: 'function_contract' } };
+  receipt.proof = { ...receipt.proof as object, status: 'rejected', counterexample: example };
+  receipt.input_diagnostic = { status: 'counterexample', next_action: 'reproduce_input', owner: 't', arguments: ['false'] };
+  assert.match(formatMessage(inputAction(receipt)!, 'ru'), /контрпример t\(false\)/);
+  assert.equal(inputAction({ ...receipt, saved_requires: true }), null);
+  assert.equal(inputAction({ ...receipt, exit_code: 1 }), null);
+  assert.equal(inputAction({ ...receipt, source_hash: 'old' }), null);
+  example.native.accepted = false;
+  assert.equal(inputAction(receipt), null);
+  example.native.accepted = true;
+  example.arguments[0] = 'true';
+  assert.equal(inputAction(receipt), null);
+  receipt.status = 'inconclusive';
+  receipt.proof = { ...receipt.proof as object, status: 'inconclusive', counterexample: undefined };
+  receipt.input_diagnostic = { status: 'limit', next_action: 'decompose_contract' };
+  assert.match(formatMessage(inputAction(receipt)!, 'en'), /disjoint cases/);
+  assert.ok(await proofSourceRange(receipt, span, 't.vr', hash, source));
 });

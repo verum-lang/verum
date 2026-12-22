@@ -270,7 +270,7 @@ fn define_tools() -> Vec<Tool> {
         ),
         (
             "verum_evidence", Route::Evidence,
-            "Inspect compact compiler evidence at a pinned source revision. Take declaration_id and project revision from verum_analyze. Attach an exact operation ID for input-source correspondence, or a checker-bound span for a selected declaration. The operation does not attest to the compiler project revision.",
+            "Inspect compact compiler evidence at a pinned source revision. Take declaration_id and project revision from verum_analyze. Attach an exact operation ID for input-source correspondence, or a checker-bound span for a selected declaration. For explicit finite input checks, operation.input_diagnostic reports status, source span, verified counterexample arguments when available and next_action. The operation does not attest to the compiler project revision.",
             json!({"path":{"type":"string"},"expected_source_hash":{"type":"string","pattern":"^[A-Fa-f0-9]{64}$"},"expected_project_revision":{"type":"string"},"declaration_id":{"type":"string"},"operation_id":{"type":"string"}}),
             json!(["path", "expected_source_hash"]),
         ),
@@ -294,7 +294,7 @@ fn define_tools() -> Vec<Tool> {
         ),
         (
             "verum_check", Route::Start("check"),
-            "Type-check exact Verum source after user approval using the warm language service",
+            "Type-check exact Verum source after user approval using the warm language service. Read check_diagnostics in verum_receipt for UTF-16 ranges, codes and data.verum.help. Check source_hash, saved, project_revision and truncated before editing.",
             json!({"path":{"type":"string"},"source":source,"timeout_ms":timeout}),
             json!(["path", "source"]),
         ),

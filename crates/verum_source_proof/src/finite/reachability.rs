@@ -71,7 +71,9 @@ fn unknown(message: impl Into<verum_common::Text>) -> Error {
     }
 }
 
-fn admit(certificate: Certificate) -> Result<(Judgment, admission::Report, verum_common::Text)> {
+pub(super) fn admit(
+    certificate: Certificate,
+) -> Result<(Judgment, admission::Report, verum_common::Text)> {
     let judgment = Judgment {
         profile: admission::PROFILE.into(),
         statement: certificate.claimed_type.clone(),
@@ -128,7 +130,7 @@ impl Precondition {
         if cases > proof::MAX_LEAVES || domains.len() > proof::MAX_PARAMETERS {
             return Err(unknown("finite precondition exceeds the induction budget"));
         }
-        if let Some(arguments) = self.find(cases)? {
+        if let Some(arguments) = self.find(cases, true)? {
             let claimed_type = self.witness_type();
             let term = arguments
                 .iter()
@@ -180,7 +182,7 @@ impl Precondition {
         abstract_over(self.domains.as_slice(), negated)
     }
 
-    fn find(&self, cases: usize) -> Result<Maybe<List<Term>>> {
+    pub(super) fn find(&self, cases: usize, expected: bool) -> Result<Maybe<List<Term>>> {
         let domains = self.domains.as_slice();
         let arities = domains
             .iter()
@@ -188,7 +190,7 @@ impl Precondition {
             .collect::<Result<List<_>>>()?;
         let env = nbe::Env::new();
         let predicate = nbe::eval(&self.predicate, &env);
-        let yes = nbe::eval(&truth(true), &env);
+        let target = nbe::eval(&truth(expected), &env);
         for index in 0..cases {
             let mut remaining = cases;
             let mut result = predicate.clone();
@@ -199,7 +201,7 @@ impl Precondition {
                 result = nbe::apply_value(result, nbe::eval(&argument, &env));
                 arguments.push(argument);
             }
-            if nbe::def_eq(&result, &yes, 0) {
+            if nbe::def_eq(&result, &target, 0) {
                 return Ok(Some(arguments));
             }
         }

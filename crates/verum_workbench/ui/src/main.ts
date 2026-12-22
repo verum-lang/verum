@@ -12,7 +12,7 @@ import { runtimeSourceLine, runtimeSourceRange } from './runtime';
 import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticPosition, diagnosticRow, moduleDiagnosticFilters, visibleDiagnosticActions } from './diagnostics';
 import { lintCoverage, lintLevel, lintMessage, lintPage, lintReports, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
 import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, workspaceEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
-import { preconditionMessage, proofSourceRange } from './proof';
+import { inputAction, preconditionMessage, proofSourceRange } from './proof';
 import { proofInspector, proofReceiptsChanged, type ProofCard } from './proof-inspector';
 import { TacticDrafts } from './tactic-drafts';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
@@ -1567,7 +1567,17 @@ function renderResults() {
     proof.append(node('p', '', m(receipt.proof_profile === 'verum-source-finite/1' ? 'Finite function contract' : receipt.proof_profile === 'verum-source-pi-id/1' ? 'Logical theorem' : 'Not recorded')));
     const implementation = parseArguments(report.implementation);
     const precondition = preconditionMessage(receipt);
+    const action = inputAction(receipt);
     if (precondition) proof.append(node('p', receipt.status === 'failed' ? 'error' : '', precondition));
+    if (action) {
+      const guidance = node('p', '', action);
+      if (!diagnostic.message) {
+        const hint = parseArguments(receipt.input_diagnostic);
+        if (typeof hint.reason === 'string') proof.append(node('p', 'muted', hint.reason));
+        appendProofLocation(guidance, receipt, hint.span, 'proof-input');
+      }
+      proof.append(guidance);
+    }
     if (receipt.saved_requires && receipt.declaration && receipt.proof_profile === 'verum-source-finite/1'
       && !isStale(receipt, currentPath, currentHash, sourceMode())) {
       const declaration = receipt.declaration;

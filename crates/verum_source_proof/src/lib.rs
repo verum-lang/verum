@@ -86,6 +86,10 @@ pub struct SourceReport {
     /// Half-open UTF-8 source range; an empty range denotes an insertion point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_span: Option<SourceSpan>,
+    /// Only on explicit finite checks. A rejected universal proof is not
+    /// itself evidence for a particular counterexample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<finite::diagnostic::Counterexample>,
     /// Present only for a successfully checked source-function contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub implementation: Option<finite::ImplementationBinding>,
@@ -131,6 +135,7 @@ impl SourceReport {
             conclusion: None,
             universe_bindings: Vec::new(),
             diagnostic_span: None,
+            counterexample: None,
             implementation: None,
             diagnostic: Some(Diagnostic {
                 code: code.into(),
@@ -377,6 +382,7 @@ fn replay_mode(bytes: &[u8], check_requires: bool) -> SourceReport {
             .collect(),
         diagnostic: None,
         diagnostic_span: None,
+        counterexample: None,
         implementation: None,
     }
 }
@@ -387,6 +393,7 @@ fn replay_finite(
     source: SourceBinding,
     check_requires: bool,
 ) -> SourceReport {
+    use finite::diagnostic::{Counterexample, Location, span};
     let mut artifact = match finite::elaborate(&request.source, module, &request.declaration) {
         Ok(artifact) => artifact,
         Err(error) => {
@@ -403,6 +410,11 @@ fn replay_finite(
             let mut report = SourceReport::failure(status, "elaboration", code, &message);
             report.profile = finite::PROFILE.into();
             report.source = source;
+            if check_requires {
+                report.source.span =
+                    span(request, module, &request.declaration, Location::Declaration);
+                report.diagnostic_span = report.source.span.clone();
+            }
             return report;
         }
     };
@@ -433,6 +445,18 @@ fn replay_finite(
                         .call
                         .clone()
                         .or_else(|| candidate.binding.owner.span.clone());
+                    if check_requires {
+                        if candidate.binding.kind == finite::ObligationKind::FunctionContract {
+                            report.diagnostic_span = span(
+                                request,
+                                module,
+                                &candidate.binding.owner.declaration,
+                                Location::Ensures,
+                            );
+                        }
+                        report.counterexample =
+                            Counterexample::prove(&candidate.binding, &component.statement);
+                    }
                     if let Some(diagnostic) = &mut report.diagnostic {
                         diagnostic.message = format!(
                             "{:?} obligation in {}: {}",
@@ -450,6 +474,9 @@ fn replay_finite(
         }
         let mut report = native_refusal(native, &artifact.source);
         report.profile = finite::PROFILE.into();
+        if check_requires {
+            report.diagnostic_span = artifact.source.span.clone();
+        }
         return report;
     }
     if check_requires {
@@ -467,7 +494,14 @@ fn replay_finite(
         telescope: vec![],
         universe_bindings: vec![],
         diagnostic: None,
-        diagnostic_span: None,
+        diagnostic_span: match &artifact.implementation.requires_evidence {
+            Some(
+                finite::reachability::Outcome::Empty { .. }
+                | finite::reachability::Outcome::Inconclusive { .. },
+            ) => span(request, module, &request.declaration, Location::Requires),
+            _ => None,
+        },
+        counterexample: None,
         implementation: Some(artifact.implementation),
     }
 }

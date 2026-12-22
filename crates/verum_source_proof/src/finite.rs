@@ -17,6 +17,7 @@ use verum_common::Maybe;
 use verum_proof::proof_checker::{Certificate, DataConstructor, Level, Term};
 
 pub mod coverage;
+pub mod diagnostic;
 mod obligations;
 pub mod proof;
 pub mod reachability;

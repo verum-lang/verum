@@ -283,6 +283,17 @@ impl SourceReport {
     /// every carried kernel term without native stack recursion.
     pub fn check_logical_limits(&self) -> Result<(), &'static str> {
         let limits = AdmissionLimits::DEFAULT;
+        if let Some(example) = &self.counterexample {
+            let judgment = &example.judgment;
+            check_terms_logical_limits(
+                vec![
+                    (&judgment.statement, 0),
+                    (&judgment.certificate.term, 0),
+                    (&judgment.certificate.claimed_type, 0),
+                ],
+                limits,
+            )?;
+        }
         if let Some(judgment) = &self.judgment {
             check_terms_logical_limits(
                 vec![
@@ -388,6 +399,22 @@ impl SourceReport {
                 return Err(
                     "Proof worker returned an inconsistent or different native checker report",
                 );
+            }
+        }
+        if let Some(example) = &self.counterexample {
+            if !check_requires
+                || self.profile != crate::finite::PROFILE
+                || outcome != SourceOutcome::Rejected
+                || !self
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.outcome == ReplayOutcome::Rejected)
+                || !self
+                    .diagnostic_span
+                    .as_ref()
+                    .is_some_and(|site| example.validate(request, site))
+            {
+                return Err("Counterexample is not bound to the rejected finite obligation");
             }
         }
         if outcome == SourceOutcome::Verified {

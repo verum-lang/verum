@@ -8,6 +8,10 @@ export async function proofSourceRange(receipt: Receipt, span: unknown, path: st
   const report = parseArguments(receipt.proof), binding = parseArguments(report.source), location = parseArguments(span);
   const outcomes: Record<string, Receipt['status']> = { verified: 'succeeded', rejected: 'failed', unsupported: 'unsupported' };
   if (receipt.saved_requires) return null;
+  if (receipt.check_requires) {
+    outcomes.inconclusive = 'inconclusive';
+    outcomes.unavailable = 'inconclusive';
+  }
   if (receipt.check_requires && report.status === 'verified') {
     const diagnostic = preconditionMessage(receipt);
     if (!diagnostic) return null;
@@ -58,4 +62,39 @@ export function preconditionMessage(receipt: Receipt): Localized | null {
   const inputs = evidence.arguments.map(inputLabel);
   if (inputs.includes(null)) return null;
   return m('Verified input ({inputs})', { inputs: inputs.join(', ') });
+}
+
+/** Follow the action chosen by the live host. A kernel refusal alone
+ * supplies neither a failing input nor a disproof. */
+export function inputAction(receipt: Receipt): Localized | null {
+  if (!receipt.check_requires || receipt.kind !== 'proof' || receipt.saved_requires
+    || receipt.proof_profile !== 'verum-source-finite/1') return null;
+  const hint = parseArguments(receipt.input_diagnostic);
+  const report = parseArguments(receipt.proof), binding = parseArguments(report.source);
+  if (receipt.proof && (receipt.exit_code !== 0 || binding.sha256 !== receipt.source_hash || binding.declaration !== receipt.declaration
+    || report.profile !== receipt.proof_profile)) return null;
+  if (hint.status === 'counterexample' && receipt.status === 'failed' && report.status === 'rejected') {
+    const example = parseArguments(report.counterexample), obligation = parseArguments(example.obligation);
+    if (parseArguments(example.native).accepted !== true || !parseArguments(example.judgment).statement
+      || typeof hint.owner !== 'string' || hint.owner !== parseArguments(obligation.owner).declaration
+      || !Array.isArray(hint.arguments) || !hint.arguments.every(a => typeof a === 'string')
+      || JSON.stringify(hint.arguments) !== JSON.stringify(example.arguments)) return null;
+    const call = hint.owner + '(' + hint.arguments.join(', ') + ')';
+    if (hint.next_action === 'guard_call' && typeof hint.callee === 'string' && hint.callee === parseArguments(obligation.callee).declaration)
+      return m('For {call}, the call to {callee} violates its precondition. Check the arguments before calling it.', { call, callee: hint.callee });
+    if (hint.next_action === 'reproduce_input' && obligation.kind === 'function_contract')
+      return m('Verified counterexample {call}. Compare the returned value with the highlighted postcondition.', { call });
+  }
+  if (hint.next_action === 'review_preconditions' && hint.status === 'empty' && receipt.status === 'failed'
+    && parseArguments(parseArguments(report.implementation).requires_evidence).status === 'empty')
+    return m('Inspect the highlighted requirements together and check that one input satisfies every clause.');
+  if (hint.next_action === 'decompose_contract' && ['inconclusive', 'exhausted'].includes(receipt.status))
+    return m('The check reached a resource limit. Split the input domain into disjoint cases and verify full coverage.');
+  if (hint.next_action === 'inspect_rejection' && receipt.status === 'failed')
+    return m('Review the rejected obligation. No counterexample was verified.');
+  if (hint.next_action === 'inspect_scope' && receipt.status === 'unsupported')
+    return m('Check whether the declaration uses only supported finite inputs and local helpers.');
+  if (hint.next_action === 'verify_worker' && receipt.status === 'inconclusive')
+    return m('Inspect the checker diagnostics and retry with a matching verifier.');
+  return null;
 }
