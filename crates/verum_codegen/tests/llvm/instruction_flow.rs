@@ -3367,6 +3367,73 @@ fn nested_arrays_require_matching_installed_and_forwarded_child_words() {
 }
 
 #[test]
+fn lexical_context_keeps_unrelated_packed_float_storage_private() {
+    use verum_vbc::{
+        instruction::{CbgrSubOpcode, MemSubOpcode},
+        module::Constant,
+        types::{TypeId, TypeRef},
+    };
+    let provide = |value| I::CtxProvide { ctx_type: 1, value: Reg(value), body_offset: 0 };
+    let drop_owner = || I::DropTyped {
+        src: Reg(5),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::FLOAT)),
+            length: 1,
+        },
+    };
+    // Like probe_accuracy, jump to the out-of-line cleanup setup before
+    // projecting the Float array alongside an unrelated generic list.
+    let body = [
+        I::LoadTrue { dst: Reg(0) },
+        provide(0),
+        I::LoadI { dst: Reg(1), value: 1 },
+        I::LoadI { dst: Reg(3), value: 0 },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewTypedArray.to_byte(),
+            operands: vec![2, 1, 0x88, 3],
+        },
+        I::LoadK { dst: Reg(3), const_id: 0 },
+        I::LoadI { dst: Reg(4), value: 0 },
+        I::MemExtended {
+            sub_op: MemSubOpcode::TypedArrayStore.to_byte(),
+            operands: vec![2, 4, 3, 8],
+        },
+        I::Mov { dst: Reg(5), src: Reg(2) },
+        I::Jmp { offset: 10 },
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+            operands: vec![6, 5, 4, 1, 8, 1],
+        },
+        I::NewList { dst: Reg(7), capacity_hint: 1 },
+        I::ListPush { list: Reg(7), val: Reg(1) },
+        provide(0),
+        I::CtxEnd,
+        I::CtxEnd,
+        drop_owner(),
+        I::TryEnd,
+        I::RetV,
+        I::TryBegin { handler_offset: 2 },
+        I::Jmp { offset: -10 },
+        drop_owner(),
+        I::RethrowException,
+    ];
+    let admits = |ops: &[I]| {
+        let graph = flow(ops).unwrap();
+        let (inputs, _) = graph.packed_projections(ops, &Default::default()).unwrap();
+        graph.private_typed_tables(ops, 0, &inputs, &[Constant::Float(3.0)]).unwrap()
+            .allocations.contains(&Reg(2))
+    };
+    assert!(admits(&body));
+    // Neither the owner nor the original temporary may be published,
+    // even if the provider is immediately popped after the projection.
+    for published in [2, 5] {
+        let mut changed = body.clone();
+        changed[13] = provide(published);
+        assert!(!admits(&changed), "published r{published}");
+    }
+}
+
+#[test]
 fn private_float_slice_checks_the_literal_lane_before_handoff() {
     use verum_vbc::{
         instruction::{ArithSubOpcode, CbgrSubOpcode, MemSubOpcode, UnaryFloatOp},

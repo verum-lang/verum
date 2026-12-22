@@ -146,7 +146,10 @@ impl Operands {
             | I::StaticSlotRef { dst, .. }
             | I::ProgramStaticGet { dst, .. }
             | I::Len { dst, .. } => Overwrite(*dst),
-            I::ProgramStaticSet { value, .. } => {
+            // The context stack publishes a value, never the address of its
+            // register. Popping the binding cannot undo an earlier escape.
+            I::CtxEnd => None,
+            I::CtxProvide { value, .. } | I::ProgramStaticSet { value, .. } => {
                 escapes.push(*value);
                 None
             }
