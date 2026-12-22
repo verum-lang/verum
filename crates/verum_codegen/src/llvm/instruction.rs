@@ -32943,6 +32943,25 @@ fn lower_sys_extended<'ctx>(
 ) -> Result<()> {
     let sub_opcode = SysSubOpcode::from_byte(sub_op);
     match sub_opcode {
+        Some(op @ (SysSubOpcode::DebugInstructionCount | SysSubOpcode::DebugResetInstructionCount)) => {
+            let mut cursor = 0;
+            let dst = verum_vbc::encoding::decode_instruction_counter_destination(operands, &mut cursor)
+                .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
+            if cursor != operands.len() {
+                return Err(LlvmLoweringError::unsupported("trailing instruction counter operands"));
+            }
+            let counter = ctx.execution_counter.ok_or_else(|| {
+                LlvmLoweringError::internal("missing native instruction counter instrumentation")
+            })?;
+            if op == SysSubOpcode::DebugInstructionCount {
+                let count = counter.read(ctx)?;
+                ctx.set_register(dst.0, count.into());
+            } else {
+                counter.reset(ctx)?;
+                set_unit_register(ctx, dst);
+            }
+            Ok(())
+        }
         Some(SysSubOpcode::IoWaitReadable) => io_readiness::lower(ctx, operands, true),
         Some(SysSubOpcode::IoWaitWritable) => io_readiness::lower(ctx, operands, false),
         Some(SysSubOpcode::LinuxSignalWatch) => {

@@ -1318,6 +1318,18 @@ impl<'a> Validator<'a> {
             Instruction::SysExtended { sub_op, operands } => {
                 use crate::instruction::SysSubOpcode;
                 let Some(operation) = SysSubOpcode::from_byte(*sub_op) else { return };
+                if matches!(operation, SysSubOpcode::DebugInstructionCount | SysSubOpcode::DebugResetInstructionCount) {
+                    if self.module.header.version_minor < crate::format::INSTRUCTION_COUNTER_VERSION {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start, reason: "instruction counter requires VBC 2.152".into(),
+                        });
+                    }
+                    match crate::encoding::decode_instruction_counter_destination(operands, &mut 0) {
+                        Ok(register) => self.check_reg(register, max_reg, &func_name),
+                        Err(error) => self.errors.push(error),
+                    }
+                    return;
+                }
                 if matches!(operation, SysSubOpcode::IoWaitReadable | SysSubOpcode::IoWaitWritable) {
                     if self.module.header.version_minor < crate::format::IO_READINESS_VERSION {
                         self.errors.push(VbcError::InvalidInstructionEncoding {

@@ -334,11 +334,20 @@ pub fn decode_io_wait_operands(data: &[u8]) -> VbcResult<[Reg; 3]> {
 /// RDTSCP has one canonical destination register and no input operands.
 /// Both the archive validator and the interpreter supply the envelope end.
 pub fn decode_rdtscp(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
+    decode_single_destination(data, offset, "RDTSCP")
+}
+
+/// Both instruction counter operations write exactly one destination register.
+pub fn decode_instruction_counter_destination(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
+    decode_single_destination(data, offset, "instruction counter")
+}
+
+fn decode_single_destination(data: &[u8], offset: &mut usize, operation: &str) -> VbcResult<Reg> {
     let start = *offset;
     let dst = decode_reg(data, offset)?;
     if *offset != data.len() || *offset - start != reg_size(dst) || dst.0 > Reg::MAX {
         return Err(VbcError::InvalidInstructionEncoding {
-            offset: start, reason: "invalid RDTSCP destination".into(),
+            offset: start, reason: format!("invalid {operation} destination"),
         });
     }
     Ok(dst)

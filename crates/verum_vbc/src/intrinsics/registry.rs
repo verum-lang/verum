@@ -1738,6 +1738,8 @@ impl Intrinsic {
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopeInference) => Some((&[], INT)),
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopePop) => Some((&[INT], Scalar(TypeId::UNIT))),
             CodegenStrategy::IntegerConstant(_) => Some((&[], INT)),
+            CodegenStrategy::SystemRegisters(SysSubOpcode::DebugInstructionCount) => Some((&[], Scalar(TypeId::U64))),
+            CodegenStrategy::SystemRegisters(SysSubOpcode::DebugResetInstructionCount) => Some((&[], UNIT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotClear
                 | SysSubOpcode::ContextSlotPresent) =>
                 Some((&[INT], INT)),
@@ -2038,6 +2040,8 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(InlineSequenceId::EnvGetSeq)
             | CodegenStrategy::SystemRegisters(
                 crate::instruction::SysSubOpcode::EnvironmentBytes
+                | crate::instruction::SysSubOpcode::DebugInstructionCount
+                | crate::instruction::SysSubOpcode::DebugResetInstructionCount
                 | crate::instruction::SysSubOpcode::ContextSlotGet
                 | crate::instruction::SysSubOpcode::ContextSlotSet
                 | crate::instruction::SysSubOpcode::ContextSlotBind
@@ -7159,6 +7163,26 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     runtime_hygiene("meta_call_site_hygiene", 0, "Runtime hygiene of a macro invocation site"),
     runtime_hygiene("meta_definition_site_hygiene", 1, "Runtime hygiene of a macro definition site"),
     runtime_hygiene("meta_mixed_site_hygiene", 2, "Runtime hygiene of a mixed macro site"),
+    Intrinsic {
+        name: "DEBUG_INSTRUCTION_COUNT",
+        category: IntrinsicCategory::Tier,
+        hints: &[IntrinsicHint::MemoryEffect],
+        param_count: 0,
+        return_count: 1,
+        strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::DebugInstructionCount),
+        mlir_op: None,
+        doc: "Read the current VBC instruction count since the last reset, including this read",
+    },
+    Intrinsic {
+        name: "DEBUG_RESET_INSTRUCTION_COUNT",
+        category: IntrinsicCategory::Tier,
+        hints: &[IntrinsicHint::SideEffect],
+        param_count: 0,
+        return_count: 0,
+        strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::DebugResetInstructionCount),
+        mlir_op: None,
+        doc: "Reset the observation origin without replenishing the instruction budget",
+    },
     Intrinsic {
         name: "backtrace_frames",
         category: IntrinsicCategory::Tier,

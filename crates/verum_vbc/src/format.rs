@@ -245,7 +245,10 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.149 carries the declared storage type on zeroed/uninit memory initialization.
 /// VBC 2.150 carries checked shared-receiver collection mapper and payload-only input summaries.
 /// VBC 2.151 adds checked empty-face graph formation and projection under CubicalExtended.
-pub const VERSION_MINOR: u16 = 151;
+/// VBC 2.152 adds resettable instruction observations under SysExtended.
+pub const VERSION_MINOR: u16 = 152;
+/// First revision with instruction counts independent of execution budgets.
+pub const INSTRUCTION_COUNTER_VERSION: u16 = 152;
 /// First revision with the GlueEmpty and Unglue operations.
 pub const CUBICAL_GLUE_VERSION: u16 = 151;
 /// Checked shared-receiver collection mapper and payload-only input contracts.

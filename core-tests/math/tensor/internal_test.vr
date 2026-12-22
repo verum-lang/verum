@@ -1,6 +1,33 @@
-mount core.math.internal.{get_backend_capabilities, ptr_alignment, tensor_from_handle, tensor_handle};
+mount core.math.internal.{
+    get_backend_capabilities, instruction_count, ptr_alignment, reset_instruction_count,
+    tensor_from_handle, tensor_handle
+};
 mount core.math.gpu.{DeviceSelector, GPUBackend, select_device};
 mount core.math.tensor.{DType, DynTensor};
+
+fn counted_work(steps: Int) -> Int {
+    let mut completed = 0;
+    while completed < steps {
+        completed = completed + 1;
+    }
+    completed
+}
+
+fn measure_work(steps: Int) -> U64 {
+    reset_instruction_count();
+    assert(counted_work(steps) == steps);
+    instruction_count()
+}
+
+@test
+fn instruction_counts_follow_nested_work_and_reset_independently() {
+    let short = measure_work(1);
+    let long = measure_work(64);
+    assert(short > 0);
+    assert(long > short);
+    assert(instruction_count() > long);
+    assert(measure_work(1) == short);
+}
 
 @test
 fn address_alignment_uses_the_lowest_set_bit() {

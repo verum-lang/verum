@@ -84,6 +84,7 @@ pub fn analyze(module: &VbcModule) -> VbcResult<Reachability> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiscoveryMode {
+    Native,
     PostMono,
     PreMonoDeferConcrete,
 }
@@ -121,6 +122,62 @@ pub fn analyze_with_roots_and_sites(
     )
 }
 
+/// Native emission after specialization. Generic templates may remain as
+/// mount roots. Their still-open call witnesses abort before native dispatch.
+/// Do not apply this rule to VM analysis or specialization discovery.
+pub fn analyze_native_bodies(
+    module: &VbcModule,
+    extra_roots: &[u32],
+    ranked_sites: Option<&crate::mono::RankedClosureSites>,
+) -> VbcResult<Reachability> {
+    analyze_body_roots_with_sites(
+        module,
+        extra_roots,
+        std::iter::empty(),
+        Some(ranked_sites),
+        DiscoveryMode::Native,
+        true,
+        None,
+    )
+}
+
+// A CallM immediately following a SetCallWitness starts a new basic block
+// exactly when a branch, switch arm or handler can enter it independently.
+// Use instruction-index displacements, as in LLVM InstructionFlow::build.
+fn native_call_entries(body: &[Instruction]) -> verum_common::List<bool> {
+    let mut entries = verum_common::List::from(vec![false; body.len()]);
+    for (pc, op) in body.iter().enumerate() {
+        let mut mark = |offset: i32| {
+            if let Some(target) = pc.checked_add_signed(offset as isize)
+                && let Some(entry) = entries.get_mut(target)
+            {
+                *entry = true;
+            }
+        };
+        match op {
+            Instruction::Jmp { offset }
+            | Instruction::JmpIf { offset, .. }
+            | Instruction::JmpNot { offset, .. }
+            | Instruction::JmpCmp { offset, .. } => mark(*offset),
+            Instruction::TryBegin { handler_offset } => mark(*handler_offset),
+            Instruction::Guard { deopt_offset, .. } => mark(*deopt_offset),
+            Instruction::CtxProvide { body_offset, .. }
+            | Instruction::ProvideContextMethods { body_offset, .. } => mark(*body_offset),
+            Instruction::Switch {
+                default_offset,
+                cases,
+                ..
+            } => {
+                mark(*default_offset);
+                for (_, offset) in cases {
+                    mark(*offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    entries
+}
 /// Pre-monomorphization program discovery (T5583 / M3B-1B): defers unspecialized
 /// generic bodies behind concrete `CallG`/`NewClosure`/`Spawn` and concrete
 /// witnessed `CallM` sites so `MonomorphizationPhase` specializes them and
@@ -280,6 +337,7 @@ fn analyze_body_roots_with_sites<'a>(
                           out: &mut Reachability, queue: &mut VecDeque<u32>,
                           called_arities: &mut HashSet<(String, u8)>,
                           pending_methods: &mut VecDeque<(String, u8)>| -> VbcResult<()> {
+        let mut entries = None;
         for (index, instr) in instrs.iter().enumerate() {
             if let Some(ty) = crate::drop_plan::destruction_operand(instr)
                 && !scanned_drops.contains(ty)
@@ -379,6 +437,21 @@ fn analyze_body_roots_with_sites<'a>(
                 }
                 Instruction::CallM { method_id, args, .. } => {
                     let method = crate::types::StringId(*method_id);
+                    // Mirror lower_call_method's rejection before selector lookup.
+                    // Restrict this to an adjacent argument witness and a fully
+                    // qualified non-dynamic selector. No call or runtime check
+                    // is removed. Concrete copies are traversed separately.
+                    if mode == DiscoveryMode::Native
+                        && let Some(Instruction::SetCallWitness { type_args }) =
+                            index.checked_sub(1).and_then(|i| instrs.get(i))
+                        && crate::types::unresolved_method_witness(None, None, type_args).is_some()
+                        && module.strings.get(method).is_some_and(|name| {
+                            name.contains('.') && !name.starts_with("dyn:")
+                        })
+                        && !entries.get_or_insert_with(|| native_call_entries(instrs))[index]
+                    {
+                        continue;
+                    }
                     if let Some(targets) = crate::mono::closed_method_bodies_with_defer(
                         module,
                         instrs,
@@ -498,7 +571,7 @@ fn analyze_body_roots_with_sites<'a>(
         if let Some(name) = module.strings.get(f.name) {
             out.reachable_names.insert(name.to_string());
         }
-        let decoded;
+        let mut decoded;
         let instrs = if let Some(body) = f.instructions.as_deref() {
             body
         } else {
@@ -510,6 +583,13 @@ fn analyze_body_roots_with_sites<'a>(
                     size: u32::try_from(module.bytecode.len()).unwrap_or(u32::MAX),
                 })?;
             decoded = crate::bytecode::decode_instructions(bytes)?;
+            if mode == DiscoveryMode::Native {
+                crate::bytecode::checked_jump_offsets_to_instr_indices(&mut decoded)
+                    .map_err(|offset| VbcError::InvalidInstructionEncoding {
+                        offset,
+                        reason: "invalid native branch target".into(),
+                    })?;
+            }
             decoded.as_slice()
         };
         visit_body(instrs, f.func_id_base, f.bytecode_offset as usize, out, queue, called_arities, pending_methods)

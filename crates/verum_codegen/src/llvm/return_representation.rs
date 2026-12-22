@@ -1205,7 +1205,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::SysExtended { sub_op, operands }
                     if matches!(Sys::from_byte(*sub_op),
                         Some(Sys::GetPid | Sys::GetTid | Sys::RandomU64 | Sys::RandomFloat
-                            | Sys::ExecutionTier | Sys::IsInterpreted | Sys::ArgumentCount)) =>
+                            | Sys::ExecutionTier | Sys::IsInterpreted | Sys::ArgumentCount
+                            | Sys::DebugInstructionCount | Sys::DebugResetInstructionCount)) =>
                 {
                     // These queries write one scalar and consume no caller words.
                     // A single destination alone does not prove that contract:

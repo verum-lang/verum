@@ -301,14 +301,15 @@ public fn disassemble_function(func_id: FunctionId) -> Text {
     panic("DEBUG_DISASSEMBLE is not implemented in this runtime")
 }
 
-//Get interpreter instruction count
+/// Count VBC instructions executed on the current interpreter or native thread
+/// since the last observation reset. The read itself is included.
 public fn instruction_count() -> U64 {
-    panic("DEBUG_INSTRUCTION_COUNT is not implemented in this runtime")
+    @vbc(DEBUG_INSTRUCTION_COUNT)
 }
 
-//Reset interpreter instruction count
+/// Start a new measurement after this operation. Execution limits are unchanged.
 public fn reset_instruction_count() {
-    panic("DEBUG_RESET_INSTRUCTION_COUNT is not implemented in this runtime")
+    @vbc(DEBUG_RESET_INSTRUCTION_COUNT);
 }
 
 //Dump tensor storage info

@@ -5473,7 +5473,11 @@ pub enum SysSubOpcode {
     IsInterpreted = 0x21,
     /// Capture the caller's available stack frames in innermost-first order.
     BacktraceFrames = 0x22,
-    // 0x23-0x2F  RESERVED for runtime introspection.
+    /// Read the number of instructions since the last observation reset, including this one.
+    DebugInstructionCount = 0x23,
+    /// Begin a new observation after this instruction without modifying execution limits.
+    DebugResetInstructionCount = 0x24,
+    // 0x25-0x2F  RESERVED for runtime introspection.
     /// Read an environment variable (dst, name) → Text | Unit.
     EnvGet = 0x30,
     /// Set an environment variable (name, value).
@@ -5527,6 +5531,8 @@ impl SysSubOpcode {
             0x20 => Some(Self::ExecutionTier),
             0x21 => Some(Self::IsInterpreted),
             0x22 => Some(Self::BacktraceFrames),
+            0x23 => Some(Self::DebugInstructionCount),
+            0x24 => Some(Self::DebugResetInstructionCount),
             0x30 => Some(Self::EnvGet),
             0x31 => Some(Self::EnvSet),
             0x32 => Some(Self::EnvUnset),
@@ -14644,6 +14650,15 @@ impl Instruction {
             Self::TargetHasAtomic { dst, .. } | Self::TargetHasFeature { dst, .. } => {
                 (*dst, crate::types::TypeId::BOOL)
             }
+            Self::SysExtended { sub_op, operands } => {
+                let ty = match SysSubOpcode::from_byte(*sub_op)? {
+                    SysSubOpcode::DebugInstructionCount => crate::types::TypeId::U64,
+                    SysSubOpcode::DebugResetInstructionCount => crate::types::TypeId::UNIT,
+                    _ => return None,
+                };
+                let dst = crate::encoding::decode_instruction_counter_destination(operands, &mut 0).ok()?;
+                (dst, ty)
+            }
             Self::TimeExtended { sub_op, operands }
                 if TimeSubOpcode::from_byte(*sub_op) == Some(TimeSubOpcode::Rdtscp) =>
             {
@@ -18185,11 +18200,13 @@ mod tests {
         assert_wire_layout(
             SysSubOpcode::from_byte,
             SysSubOpcode::to_byte,
-            |byte| matches!(byte, 0x00..=0x08 | 0x20..=0x22 | 0x30..=0x40),
-            29,
+            |byte| matches!(byte, 0x00..=0x08 | 0x20..=0x24 | 0x30..=0x40),
+            31,
         );
         for (byte, operation) in [
             (0x22, SysSubOpcode::BacktraceFrames),
+            (0x23, SysSubOpcode::DebugInstructionCount),
+            (0x24, SysSubOpcode::DebugResetInstructionCount),
             (0x33, SysSubOpcode::ArgumentCount),
             (0x34, SysSubOpcode::ArgumentBytes),
             (0x35, SysSubOpcode::EnvironmentBytes),

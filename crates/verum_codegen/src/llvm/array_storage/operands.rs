@@ -70,6 +70,15 @@ impl Operands {
     // from publication of a result alias. Other operand consumers retain
     // their own, more restrictive admission.
     pub(in crate::llvm) fn for_packed_result(op: &I) -> Maybe<Self> {
+        // Creating a closure without captures writes only its destination.
+        // In particular a map_err callback between two projections cannot
+        // publish the backing array. Captured registers still require a
+        // separate lifetime proof and remain opaque here.
+        if let I::NewClosure { dst, captures, .. } = op
+            && captures.is_empty()
+        {
+            return Some(Self { assignment: Assignment::Overwrite(*dst), ..Self::default() });
+        }
         let I::CbgrExtended { sub_op, operands } = op else { return Self::decode(op) };
         let mut result = Self::default();
         let mut cursor = 0;

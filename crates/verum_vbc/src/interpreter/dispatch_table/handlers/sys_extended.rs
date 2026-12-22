@@ -391,6 +391,30 @@ fn sys_extended_body(
             Ok(DispatchResult::Continue)
         }
 
+        Some(op @ (SysSubOpcode::DebugInstructionCount | SysSubOpcode::DebugResetInstructionCount)) => {
+            if state.module.header.version_minor < crate::format::INSTRUCTION_COUNTER_VERSION {
+                return Err(InterpreterError::InvalidBytecode {
+                    pc: state.pc() as usize,
+                    message: "instruction counter requires VBC 2.152".into(),
+                });
+            }
+            let dst = super::bytecode_io::read_operand(state, crate::encoding::decode_instruction_counter_destination)?;
+            if state.call_stack.current().is_none_or(|frame| dst.0 >= frame.reg_count) {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "invalid instruction counter destination register".into(),
+                });
+            }
+            // Dispatch charged this instruction before entering its handler.
+            let value = if op == SysSubOpcode::DebugInstructionCount {
+                let elapsed = state.global_instruction_count.wrapping_sub(state.instruction_count_origin);
+                Value::from_i64(elapsed as i64)
+            } else {
+                state.instruction_count_origin = state.global_instruction_count;
+                Value::unit()
+            };
+            state.set_reg(dst, value);
+            Ok(DispatchResult::Continue)
+        }
         Some(SysSubOpcode::BacktraceFrames) => {
             let dst = read_reg(state)?;
             let frames = super::backtrace_runtime::capture_frames(state)?;

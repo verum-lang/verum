@@ -26,6 +26,23 @@ images, the interpreter recognizes the exact qualified standard method.
 The public contract is exercised by
 `vcs/specs/L2-standard/errors/backtrace_capture_identity.vr`.
 
+### VBC instruction observations
+
+VBC 2.152 assigns `SysExtended` suboperations `0x23` and `0x24` to
+`DEBUG_INSTRUCTION_COUNT` and `DEBUG_RESET_INSTRUCTION_COUNT`. Both carry
+one destination register and no source registers. The read returns a
+`U64` count including the read itself. Reset writes unit and starts the
+next measurement immediately after that instruction. A call through the
+`core.math.internal` wrappers also executes their call and return code.
+
+The interpreter keeps a measurement origin in each VM. Resetting it cannot
+extend the instruction budget or delay cancellation checks. Within a native
+image each thread has its own counter, shared by nested VBC calls. LLVM
+emits accounting only for images with a selected observer. The measured
+units are executed VBC instructions. Specialization and dead-code removal
+can change counts between builds and tiers. The count cannot be used to
+infer CPU cycles or elapsed time.
+
 ### x86_64 timestamp observation
 
 The x86_64 target exposes `core.intrinsics.platform.rdtscp()`,

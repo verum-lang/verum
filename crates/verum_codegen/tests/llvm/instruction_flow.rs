@@ -499,6 +499,51 @@ fn a_reused_byte_allocation_requires_the_actual_private_receiver_slot() {
 }
 
 #[test]
+fn packed_owner_survives_only_an_independent_capture_free_callback() {
+    use verum_vbc::{TypeId, TypeRef, array_storage::ArrayResultFact, instruction::{CbgrSubOpcode, MemSubOpcode}};
+    let mut body = [
+        I::LoadI { dst: Reg(1), value: 128 },
+        I::LoadI { dst: Reg(3), value: 0 },
+        I::MemExtended { sub_op: MemSubOpcode::NewByteArray.to_byte(), operands: vec![2, 1, 3] },
+        I::Mov { dst: Reg(4), src: Reg(2) },
+        I::TryBegin { handler_offset: 6 },
+        I::CbgrExtended { sub_op: CbgrSubOpcode::RefSlice.to_byte(), operands: vec![9, 4, 3, 1, 1] },
+        I::NewClosure {
+            dst: Reg(9), func_id: 1, captures: vec![], owns_captures: false,
+            capture_types: Some(vec![]), lexical_types: vec![],
+        },
+        I::CbgrExtended { sub_op: CbgrSubOpcode::RefSlice.to_byte(), operands: vec![6, 4, 3, 1, 1, 1] },
+        I::TryEnd,
+        I::RetV,
+        I::DropTyped { src: Reg(4), type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::U8)), length: 128,
+        } },
+        I::RethrowException,
+    ];
+    let expected = (Reg(4), Some(ArrayResultFact::Packed { width: 1, float: false, count: 128 }));
+    let check = |ops: &[I], preserved| {
+        let flow = flow(ops).unwrap();
+        assert!(flow.reachable[7]);
+        let inputs = flow.packed_projections(ops, &Default::default()).unwrap().0;
+        assert_eq!(inputs.get(&5), Some(&expected));
+        assert_eq!(inputs.get(&7) == Some(&expected), preserved);
+    };
+    check(&body, true);
+    if let I::NewClosure { dst, .. } = &mut body[6] {
+        *dst = Reg(4);
+    }
+    check(&body, false);
+    if let I::NewClosure { dst, captures, capture_types, .. } = &mut body[6] {
+        *dst = Reg(9);
+        captures.push(Reg(4));
+        *capture_types = Some(vec![Some(TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::U8)), length: 128,
+        })]);
+    }
+    check(&body, false);
+}
+
+#[test]
 fn a_rethrow_only_owner_cleanup_preserves_the_normal_packed_projection() {
     use verum_vbc::{TypeId, TypeRef, array_storage::ArrayResultFact, instruction::{CbgrSubOpcode, MemSubOpcode}};
     let mut body = [

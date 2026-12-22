@@ -959,6 +959,10 @@ pub struct InterpreterState {
     /// loops that span nested dispatch calls from bypassing the instruction limit.
     pub global_instruction_count: u64,
 
+    /// Snapshot of the dispatch counter at the last guest observation reset.
+    /// Shared across nested calls. Never consulted by budget or cancellation checks.
+    pub(super) instruction_count_origin: u64,
+
     /// VBC-COOP-SCHED-1 — current depth of nested cooperative
     /// task pumping.  Incremented when a reactor-blocking
     /// intrinsic (`tcp_recv_timeout` etc.) decides to pump a
@@ -3025,6 +3029,7 @@ impl InterpreterState {
             pending_drops: Vec::new(),
             escape_cells: Vec::new(),
             global_instruction_count: 0,
+            instruction_count_origin: 0,
             coop_pump_depth: 0,
             linux_signal_watches: Default::default(),
             blocking_pools: Default::default(),
@@ -3651,6 +3656,7 @@ impl InterpreterState {
         self.cbgr_mutable_ptrs.clear();
         self.stats = ExecutionStats::default();
         self.global_instruction_count = 0;
+        self.instruction_count_origin = 0;
         // Permission cache is per-execution: a fresh interpreter
         // pass shouldn't inherit stale Allow/Deny decisions from
         // a previous run. The configured policy callback is

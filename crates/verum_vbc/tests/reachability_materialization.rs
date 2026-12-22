@@ -49,6 +49,126 @@ fn fixture() -> VbcModule {
     module
 }
 
+#[test]
+fn native_open_qualified_witness_does_not_seed_bare_dispatch() {
+    use verum_vbc::types::TypeParamId;
+    let mut module = fixture();
+    let open = TypeRef::Generic(TypeParamId(0));
+    let produce = |m: &mut VbcModule, selector: &str, ty: TypeRef| {
+        let method_id = m.intern_string(selector).0;
+        vec![
+            Instruction::SetCallWitness {
+                type_args: vec![ty],
+            },
+            Instruction::CallM {
+                dst: Reg(0),
+                receiver: Reg(0),
+                method_id,
+                args: RegRange {
+                    start: Reg(0),
+                    count: 0,
+                },
+            },
+        ]
+    };
+    let qualified = produce(&mut module, "app.Emitter.tick", open.clone());
+    module.functions[0].instructions = Some(qualified.clone());
+    assert_callm_closure(&module);
+    let native = |m: &VbcModule| reachability::analyze_native_bodies(m, &[0], None).unwrap();
+    let reached = native(&module);
+    assert!(!reached.reachable_ids.contains(&1));
+    assert!(!reached.reachable_ids.contains(&3));
+    for (name, ty) in [
+        ("tick", open.clone()),
+        ("dyn:other.Stream.tick", open),
+        ("app.Emitter.tick", TypeRef::Concrete(TypeId::INT)),
+    ] {
+        let mut calls = qualified.clone();
+        calls.extend(produce(&mut module, name, ty));
+        module.functions[0].instructions = Some(calls);
+        let reached = native(&module);
+        assert!(reached.reachable_ids.contains(&1), "{name}");
+        assert!(reached.reachable_ids.contains(&3), "{name}");
+    }
+    let mut calls = qualified;
+    calls.push(call(1));
+    module.functions[0].instructions = Some(calls);
+    assert!(native(&module).reachable_ids.contains(&3));
+}
+
+#[test]
+fn native_callm_alternative_entries_preserve_dispatch() {
+    use verum_vbc::types::TypeParamId;
+    let mut module = fixture();
+    let method_id = module.intern_string("app.Emitter.tick").0;
+    let witness = Instruction::SetCallWitness {
+        type_args: vec![TypeRef::Generic(TypeParamId(0))],
+    };
+    let call = Instruction::CallM {
+        dst: Reg(0),
+        receiver: Reg(0),
+        method_id,
+        args: RegRange {
+            start: Reg(0),
+            count: 0,
+        },
+    };
+    let check = |m: &mut VbcModule, body: Vec<Instruction>, expected: bool| {
+        m.functions[0].instructions = Some(body);
+        let reached = reachability::analyze_native_bodies(m, &[0], None).unwrap();
+        for id in [1, 3] {
+            assert_eq!(reached.reachable_ids.contains(&id), expected, "id {id}");
+        }
+    };
+    for incoming in [
+        Instruction::Jmp { offset: 2 },
+        Instruction::JmpIf {
+            cond: Reg(0),
+            offset: 2,
+        },
+        Instruction::JmpNot {
+            cond: Reg(0),
+            offset: 2,
+        },
+        Instruction::TryBegin { handler_offset: 2 },
+        Instruction::Guard { reg: Reg(0), expected_type: 0, deopt_offset: 2 },
+        Instruction::CtxProvide { ctx_type: 0, value: Reg(0), body_offset: 2 },
+        Instruction::Switch {
+            value: Reg(0),
+            default_offset: 1,
+            cases: vec![(0, 2)],
+        },
+        Instruction::Switch {
+            value: Reg(0),
+            default_offset: 2,
+            cases: vec![(0, 1)],
+        },
+    ] {
+        check(
+            &mut module,
+            vec![incoming, witness.clone(), call.clone()],
+            true,
+        );
+    }
+    // A back edge to CallM matters even when discovered after the call.
+    check(
+        &mut module,
+        vec![
+            Instruction::Jmp { offset: 3 },
+            witness.clone(),
+            call.clone(),
+            Instruction::Jmp { offset: -1 },
+        ],
+        true,
+    );
+    // Entering the witness itself does not bypass it.
+    check(
+        &mut module,
+        vec![Instruction::Jmp { offset: 1 }, witness, call],
+        false,
+    );
+}
+
 fn assert_callm_closure(module: &VbcModule) {
     let reached = reachability::analyze(module).unwrap();
     assert!(reached.reachable_ids.contains(&1), "record method must remain a CallM candidate");
