@@ -1,0 +1,40 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L2
+// @tags: contexts, async, archive
+// @description: Connection factories and their callers need no ambient logger.
+
+module connection_requirements;
+
+mount core.redis.client.{RedisConfig, RedisClient, RedisError, connect, connect_url};
+mount core.cache.adapters.redis.{RedisCacheAdapter, connect_url as cache_connect};
+mount core.cache.types.CacheError;
+mount core.net.http.HttpClient;
+mount core.security.oidc.{
+    OidcAudience, OidcProviderConfig, OidcVerifier, DiscoveryError,
+    discover, oidc_verifier_new,
+};
+
+async fn from_config(config: RedisConfig) -> Result<RedisClient, RedisError> {
+    connect(config).await
+}
+
+async fn from_url(url: &Text) -> Result<RedisClient, RedisError> {
+    connect_url(url).await
+}
+
+async fn cache_from_url(url: &Text) -> Result<RedisCacheAdapter, CacheError> {
+    cache_connect(url).await
+}
+
+async fn provider<C: HttpClient>(client: &C, issuer: &Text) -> Result<OidcProviderConfig, DiscoveryError> {
+    discover(client, issuer).await
+}
+
+async fn verifier<C: HttpClient>(
+    client: C, issuer: Text, audience: OidcAudience,
+) -> Result<OidcVerifier<C>, DiscoveryError> {
+    oidc_verifier_new(client, issuer, audience).await
+}
+
+fn main() {}
