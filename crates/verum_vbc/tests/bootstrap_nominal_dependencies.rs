@@ -6248,11 +6248,22 @@ public fn run_generic_into() -> Int {
     runtime_cg
         .compile_owned_unit_items(&[("core.runtime_sim", &runtime_src)], ItemFailurePolicy::Strict)
         .expect("generic N: Into<Int> receiver must dispatch via Into.into rather than hijacking Opt.from");
-    let module = Arc::new(
-        runtime_cg
-            .finalize_module_from_state()
-            .expect("finalize runtime_sim"),
+    let runtime_mod = runtime_cg
+        .finalize_module_from_state()
+        .expect("finalize runtime_sim");
+    // Opt still carries its provider's From slot even though the call uses Into.
+    // A relocatable consumer alone must fail executable validation on that import.
+    let error = verum_vbc::validate::validate_module(&runtime_mod)
+        .expect_err("unlinked protocol method must not be executable");
+    assert!(
+        matches!(error, verum_vbc::VbcError::InvalidFunctionId(id)
+            if runtime_mod.external_function_names.iter().any(|(symbol, _)| symbol.0 == id)),
+        "unexpected validation error: {error}"
     );
+    let mut linker = verum_vbc::linker::VbcLinker::new("aarch64-apple-darwin");
+    linker.add_user_module(base_mod).expect("link base_into_sim");
+    linker.add_user_module(runtime_mod).expect("link runtime_sim");
+    let module = Arc::new(linker.finalize());
     let fid = module
         .find_function_by_name("core.runtime_sim.run_generic_into")
         .expect("run_generic_into");
