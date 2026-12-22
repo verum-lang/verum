@@ -51,7 +51,7 @@ fn full_and_filtered_archive_imports_preserve_source_and_legacy_body_presence() 
             .into_iter()
             .map(str::to_owned)
             .collect();
-        register_module_filtered(&loaded, "body_archive", &mut filtered, &wanted, &mut 0);
+        register_module_filtered(&loaded, "body_archive", &mut filtered, &wanted, &mut 0).unwrap();
         for (name, has_body) in [
             ("body_archive.empty", true),
             ("body_archive.forward", false),
@@ -116,7 +116,7 @@ fn archived_borrowed_constants_require_the_source_return_declaration() {
         populate_ctx_from_archive(&archive, &mut full, &mut 0).unwrap();
         let mut filtered = CodegenContext::new();
         let wanted = ["MARKER", name].into_iter().map(str::to_owned).collect();
-        register_module_filtered(&loaded, "bytes_archive", &mut filtered, &wanted, &mut 0);
+        register_module_filtered(&loaded, "bytes_archive", &mut filtered, &wanted, &mut 0).unwrap();
         for context in [&full, &filtered] {
             let info = context.lookup_qualified_function(name).unwrap();
             assert!(info.is_const);
@@ -124,5 +124,105 @@ fn archived_borrowed_constants_require_the_source_return_declaration() {
             assert_eq!(actual, if preserved { &borrowed } else { &slice });
             assert_eq!(verum_vbc::drop_plan::build(&loaded, actual).is_ok(), preserved);
         }
+    }
+}
+
+fn contextual_library() -> verum_vbc::archive::VbcArchive {
+    let ast = Parser::new(
+        r#"
+        module instruments;
+        public context Clock { fn tick() -> Int; }
+        public context Sensor { fn read() -> Int; }
+        public fn observe(value: Int) -> Int using [Clock, Sensor] {
+            value + Clock.tick() + Sensor.read()
+        }
+        public fn keep<T>(value: T) -> T using [Sensor, Clock] { value }
+        public fn plain(value: Int) -> Int { value }
+        "#,
+    )
+    .parse_module()
+    .expect("parse named requirements");
+    let module = VbcCodegen::with_config(CodegenConfig::new("instruments"))
+        .compile_module(&ast)
+        .expect("compile contextual declarations");
+    let mut builder = ArchiveBuilder::new();
+    builder
+        .add_module_data("instruments", serialize_module(&module).unwrap(), &[])
+        .unwrap();
+    builder.finish()
+}
+
+#[test]
+fn full_and_filtered_archive_imports_keep_ordered_context_owners() {
+    let archive = contextual_library();
+    let module = archive.load_module("instruments").unwrap();
+    let mut full = CodegenContext::new();
+    let mut filtered = CodegenContext::new();
+    let wanted = ["observe", "keep", "plain"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    populate_ctx_from_archive(&archive, &mut full, &mut 100).unwrap();
+    register_module_filtered(&module, "instruments", &mut filtered, &wanted, &mut 200)
+        .expect("import selected contextual functions");
+    // The two declarations use the very same context IDs in opposite order.
+    // A table scan or a lookup by local spelling would give the wrong owners.
+    for (ctx, first) in [(&full, 100), (&filtered, 200)] {
+        for (name, required) in [
+            (
+                "instruments.observe",
+                ["instruments.Clock", "instruments.Sensor"],
+            ),
+            (
+                "instruments.keep",
+                ["instruments.Sensor", "instruments.Clock"],
+            ),
+        ] {
+            let info = ctx.lookup_qualified_function(name).expect(name);
+            assert!(info.id.0 >= first, "{name}");
+            assert_eq!(info.contexts, required, "{name}");
+            assert!(
+                info.callable_signature.is_none(),
+                "{name} lost its requirements"
+            );
+        }
+        let plain = ctx.lookup_qualified_function("instruments.plain").unwrap();
+        assert!(plain.contexts.is_empty());
+        assert!(matches!(
+            &plain.callable_signature,
+            Some(verum_vbc::TypeRef::Function { contexts, .. }) if contexts.is_empty()
+        ));
+    }
+}
+
+#[test]
+fn invalid_second_context_cannot_register_a_partially_typed_function() {
+    use super::{CtxLoadError, LoadStats, register_module};
+
+    let mut module = contextual_library().load_module("instruments").unwrap();
+    let id = module.find_function_by_name("instruments.keep").unwrap();
+    let past_end = module.context_names.len() as u32;
+    module.get_function_mut(id).unwrap().contexts[1].0 = past_end;
+
+    let mut full = CodegenContext::new();
+    let mut filtered = CodegenContext::new();
+    let wanted = ["keep".to_owned()].into_iter().collect();
+    let full_error = register_module(
+        &module,
+        "instruments",
+        &mut full,
+        &mut LoadStats::default(),
+        &mut 0,
+    )
+    .expect_err("full registration must reject a missing context");
+    let filtered_error =
+        register_module_filtered(&module, "instruments", &mut filtered, &wanted, &mut 0)
+            .expect_err("selected registration must reject a missing context");
+    for (ctx, error) in [(&full, full_error), (&filtered, filtered_error)] {
+        assert!(
+            matches!(&error, CtxLoadError::ModuleImport { module, .. } if module == "instruments"),
+            "{error}"
+        );
+        assert!(ctx.lookup_qualified_function("instruments.keep").is_none());
     }
 }

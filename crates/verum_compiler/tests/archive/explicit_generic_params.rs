@@ -47,7 +47,7 @@ implement<T> Factory<T> { fn build<T, Output>(self) -> Output { Output.default()
     let wanted = ["Factory".to_owned(), "Factory.build".to_owned()]
         .into_iter()
         .collect();
-    register_module_filtered(&loaded, "generic_archive", &mut filtered, &wanted, &mut 0);
+    register_module_filtered(&loaded, "generic_archive", &mut filtered, &wanted, &mut 0).unwrap();
     for ctx in [&full, &filtered] {
         let info = ctx
             .lookup_function("generic_archive.Factory.build")
@@ -100,7 +100,7 @@ implement<F> Stage<F> { fn transform<F: fn(Payload) -> Payload>(self, f: F) -> F
         let wanted = ["Stage".to_owned(), "Stage.transform".to_owned()]
             .into_iter()
             .collect();
-        register_module_filtered(&loaded, "callable_archive", &mut filtered, &wanted, &mut 0);
+        register_module_filtered(&loaded, "callable_archive", &mut filtered, &wanted, &mut 0).unwrap();
         for ctx in [&full, &filtered] {
             let info = ctx
                 .lookup_function("callable_archive.Stage.transform")

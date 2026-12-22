@@ -81,7 +81,7 @@ fn same_leaf_archive_owners_and_bare_first_wins_survive_both_module_orders() {
         } else {
             [("alpha", &alpha), ("beta", &beta)]
         } {
-            register_module_filtered(module, owner, &mut ctx, &names, &mut next);
+            register_module_filtered(module, owner, &mut ctx, &names, &mut next).unwrap();
         }
         let a = ctx.lookup_function("alpha.choose").unwrap().id;
         let b = ctx.lookup_function("beta.choose").unwrap().id;
@@ -106,7 +106,7 @@ fn alias_prefixes_require_whole_segments_in_both_directions() {
         "primitives.other",
     ]);
     let mut ctx = CodegenContext::new();
-    register_module_filtered(&module, "base.primitives", &mut ctx, &names, &mut 0);
+    register_module_filtered(&module, "base.primitives", &mut ctx, &names, &mut 0).unwrap();
     let id = ctx.lookup_function("base.primitives.choose").unwrap().id;
     for alias in ["primitives.choose", "core.base.primitives.choose"] {
         assert_eq!(ctx.lookup_function(alias).unwrap().id, id, "{alias}");
@@ -143,7 +143,7 @@ public fn build()->Choice {Ready(7)}
     ]);
     let mut ctx = CodegenContext::new();
     ctx.prefer_existing_functions = true;
-    register_module_filtered(&module, "surface", &mut ctx, &names, &mut 0);
+    register_module_filtered(&module, "surface", &mut ctx, &names, &mut 0).unwrap();
     let method = ctx.lookup_function("Token.choose").unwrap();
     assert!(method.parent_type_name.is_some());
     let free = ctx.lookup_function("choose").unwrap();
@@ -187,7 +187,7 @@ public fn make_ready(value: Int)->Choice {Ready(value)}
     let module = round_trip("surface", &module);
     let names = wanted(&["Ready", "Choice.Ready", "surface.Ready"]);
     let mut ctx = CodegenContext::new();
-    register_module_filtered(&module, "surface", &mut ctx, &names, &mut 0);
+    register_module_filtered(&module, "surface", &mut ctx, &names, &mut 0).unwrap();
     let bare = ctx.lookup_function("Ready").unwrap();
     assert!(bare.variant_tag.is_some());
     assert!(
@@ -220,7 +220,7 @@ fn measure_wanted_registration_scaling() {
             let mut ctx = CodegenContext::new();
             let begin = std::time::Instant::now();
             let (_, registered) =
-                register_module_filtered(&module, "measurement", &mut ctx, &names, &mut 0);
+                register_module_filtered(&module, "measurement", &mut ctx, &names, &mut 0).unwrap();
             samples.push(begin.elapsed().as_micros());
             assert_eq!(registered.len(), module.functions.len());
             for i in 0..128 {

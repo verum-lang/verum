@@ -24,6 +24,26 @@ fn theory_rpc_preserves_claims_mappings_and_rejected_state() {
 }
 
 #[test]
+fn inferred_factory_result_keeps_the_selected_owner_after_slice_temporaries_expire() {
+    // The temporary operands have no lexical type at the later call to get.
+    // Each instantiation must retain its own element, including after shadowing.
+    let module = compile_from_archive(r#"
+        module app;
+        mount core.math.gpu.{ComputeDevice, CPUDevice};
+        mount core.math.tensor.DynTensor;
+        public fn main() -> Int {
+            provide ComputeDevice = CPUDevice;
+            let a = DynTensor<Float>.from_slice(&[2.5, -1.25], &[2]);
+            assert(a.get(&[1]) == -1.25);
+            let a = DynTensor<Float32>.from_slice(&[3.5 as Float32], &[1]);
+            assert(a.get(&[0]) == 3.5 as Float32);
+            73
+        }
+    "#);
+    assert_eq!(execute_main(module), 73);
+}
+
+#[test]
 fn a_list_method_does_not_mount_a_same_named_transitive_module() {
     // T5814: as_slice reaches an auxiliary owner whose submodule is
     // named push. A bare method seed must not declare that module's

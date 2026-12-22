@@ -373,11 +373,32 @@ pub fn populate_ctx_from_archive(
     // private staging context and publishes only a completely valid table.
     for (index, entry) in archive.index.iter().enumerate() {
         let module = decode_archive_module(archive, index)?;
-        register_module(&module, &entry.name, ctx, &mut stats, next_id);
+        register_module(&module, &entry.name, ctx, &mut stats, next_id)?;
         stats.modules_loaded += 1;
     }
 
     Ok(stats)
+}
+
+/// Context references are local offsets into the declaring module, not
+/// string IDs or positions in the consuming module. Preserve the ordered
+/// source requirements even when a function cannot be used as a value.
+fn archived_context<'a>(
+    module: &VbcModule,
+    function: &verum_vbc::module::FunctionDescriptor,
+    context: verum_vbc::types::ContextRef,
+    lookup: impl Fn(StringId) -> Option<&'a str>,
+) -> Result<&'a str, CtxLoadError> {
+    use verum_vbc::codegen::{CodegenError, CodegenErrorKind};
+    module.context_names.get(context.0 as usize)
+        .and_then(|id| lookup(*id))
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| CtxLoadError::ModuleImport {
+            module: module.name.clone(),
+            source: CodegenError::new(CodegenErrorKind::InvalidSourceSignature(format!(
+                "function #{} has invalid context reference #{}", function.id.0, context.0,
+            ))).into(),
+        })
 }
 
 /// Module-level registration helper.  Builds the variant-name index
@@ -388,7 +409,7 @@ fn register_module(
     ctx: &mut CodegenContext,
     stats: &mut LoadStats,
     next_id: &mut u32,
-) {
+) -> Result<(), CtxLoadError> {
     // **Cold-start optimisation**: O(1) StringId → &str reverse index.
     // See `register_module_filtered` for the full rationale; both
     // paths share the same per-module string-table walk discipline.
@@ -644,7 +665,9 @@ fn register_module(
                 .properties
                 .contains(verum_vbc::types::PropertySet::ASYNC),
             is_generator: fn_desc.is_generator,
-            contexts: vec![],
+            contexts: fn_desc.contexts.iter()
+                .map(|&reference| archived_context(module, fn_desc, reference, lookup).map(str::to_owned))
+                .collect::<Result<_, _>>()?,
             return_type: Some(binding_result_type(fn_desc)),
             yield_type: fn_desc.yield_type.clone(),
             intrinsic_name,
@@ -857,7 +880,7 @@ fn register_module(
     }
 
     stats.functions_registered += register_nominal_constructors(module, module_name, ctx, lookup, |_, _| true);
-
+    Ok(())
 }
 
 /// Restore source-declared constructor values separately from executable
@@ -2840,7 +2863,7 @@ impl<'a> ArchiveCtxCache<'a> {
             // through `apply_lazy_with_types` which performs the
             // merge; this path is kept for the transitional
             // metadata-only consumers and discards the remap.
-            let _ = register_module_filtered(&module, &entry.name, ctx, &wanted, next_id);
+            register_module_filtered(&module, &entry.name, ctx, &wanted, next_id)?;
         }
         let graph = self.graph()?;
         let unqualified_wanted: HashSet<_> = wanted.iter()
@@ -2852,7 +2875,7 @@ impl<'a> ArchiveCtxCache<'a> {
         );
         for (index, name) in entries {
             let module = decode_archive_module(archive, index)?;
-            register_module_filtered(&module, &name, ctx, &unqualified_wanted, next_id);
+            register_module_filtered(&module, &name, ctx, &unqualified_wanted, next_id)?;
         }
         Ok(())
     }
@@ -3061,7 +3084,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 codegen.ctx_mut(),
                 &wanted,
                 next_id_ref,
-            );
+            )?;
             if !module.types.is_empty() {
                 import_module_types(codegen, module)?;
             }
@@ -3609,7 +3632,7 @@ impl<'a> ArchiveCtxCache<'a> {
                     codegen.ctx_mut(),
                     visible,
                     next_id_ref,
-                );
+                )?;
                 fn_modules += 1;
                 registered_ids_by_entry.insert(entry_name.clone(), registered_ids);
                 per_archive_remaps.push((entry_name.clone(), func_id_remap));
@@ -3856,7 +3879,7 @@ impl<'a> ArchiveCtxCache<'a> {
                     codegen.ctx_mut(),
                     &unqualified_wanted,
                     next_id_ref,
-                );
+                )?;
                 fn_modules += 1;
                 // ALSO import the parent type's descriptor so the
                 // typed-form `MakeVariantTyped` gate at
@@ -7143,10 +7166,10 @@ fn register_module_filtered(
     ctx: &mut CodegenContext,
     wanted: &std::collections::HashSet<String>,
     next_id: &mut u32,
-) -> (
-    std::collections::HashMap<u32, verum_vbc::module::FunctionId>,
-    std::collections::HashSet<u32>,
-) {
+) -> Result<(
+    HashMap<u32, verum_vbc::module::FunctionId>,
+    HashSet<u32>,
+), CtxLoadError> {
     // **Cold-start optimisation**: build a `StringId → &str` reverse
     // index once per module call.  The default `module.strings.get(id)`
     // is an O(N) linear scan of the IndexMap (it's keyed by string,
@@ -7637,7 +7660,9 @@ fn register_module_filtered(
                 .properties
                 .contains(verum_vbc::types::PropertySet::ASYNC),
             is_generator: fn_desc.is_generator,
-            contexts: vec![],
+            contexts: fn_desc.contexts.iter()
+                .map(|&reference| archived_context(module, fn_desc, reference, lookup).map(str::to_owned))
+                .collect::<Result<_, _>>()?,
             return_type: Some(binding_result_type(fn_desc)),
             yield_type: fn_desc.yield_type.clone(),
             intrinsic_name,
@@ -8125,7 +8150,7 @@ fn register_module_filtered(
             arm_counts[5],
         );
     }
-    (func_id_remap, registered_ids)
+    Ok((func_id_remap, registered_ids))
 }
 
 /// WHAT THE PROGRAM ACTUALLY FORMATS (T0692).
@@ -9117,7 +9142,7 @@ mod tests {
             &mut ctx,
             &wanted,
             &mut next_id,
-        );
+        ).expect("valid archive declarations");
 
         // Step 4: bare `Text.new` MUST be in ctx.functions for
         // user-side static-method dispatch.
