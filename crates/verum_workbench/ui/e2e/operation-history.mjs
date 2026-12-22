@@ -1,5 +1,5 @@
 // Test the actual embedded bundle against a local Studio and a real module check.
-// node e2e/operation-history.mjs /path/to/verum /path/to/chrome-headless-shell [/path/to/verum-source-replay]
+// node e2e/operation-history.mjs /path/to/verum /path/to/chrome-headless-shell [/path/to/verum-source-replay [/path/to/verum-studio]]
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { connectBrowser, studioAddress } from './studio-session.mjs';
 
-const [binary, browser, worker] = process.argv.slice(2);
+const [binary, browser, worker, standalone] = process.argv.slice(2);
 assert.ok(binary && browser, 'Pass Verum CLI and Chromium executable paths');
 const root = await mkdtemp(join(tmpdir(), 'verum-history-'));
 const children = [];
@@ -16,10 +16,12 @@ try {
   const workspace = join(root, 'workspace');
   await mkdir(workspace);
   const original = 'fn main() -> Int { 42 }\n';
+  const identity = 'theorem identity(A: Type, x: A): A proof = x;';
   await writeFile(join(workspace, 'experiment.vr'), original);
-  const args = ['studio', workspace];
+  if (worker) await writeFile(join(workspace, 'sibling.vr'), identity);
+  const args = standalone ? ['--workspace', workspace, '--verum', resolve(binary)] : ['studio', workspace];
   if (worker) args.push('--proof', resolve(worker));
-  const studio = spawn(resolve(binary), args, {
+  const studio = spawn(resolve(standalone ?? binary), args, {
     stdio: ['ignore','pipe','inherit'], env: {...process.env, VERUM_STUDIO_DATA_HOME: join(root, 'data')},
   });
   children.push(studio);
@@ -36,10 +38,12 @@ try {
   // Hold a real analysis response, never substitute declarations or judgments.
   await rpc('Page.addScriptToEvaluateOnNewDocument', {source: `
     localStorage.setItem('verum.studio.language', 'en');
+    window.tacticCalls = 0;
     const send = window.fetch.bind(window);
     window.fetch = async (url, options) => {
       const request = options?.body && new URL(url, location.href).pathname === '/api'
         ? JSON.parse(options.body) : null;
+      if (request?.method === 'proof.tactic_try') ++window.tacticCalls;
       const response = await send(url, options);
       if (window.holdAnalysis && request?.method === 'language.request'
         && request.params?.method === 'analyze' && request.params.source.includes('theorem identity')) {
@@ -92,7 +96,7 @@ try {
       window.prove = () => Array.from(inspector().querySelectorAll('button')).find(b => b.textContent === 'Check declaration');
       window.holdAnalysis = true;
       byId('inspect-tab').click();`);
-    await replace('theorem identity(A: Type, x: A): A proof = x;');
+    await replace(identity);
     await wait("prove() && inspector().innerText.includes('Unchecked')", 45000);
     await wait("window.releaseAnalysis", 45000);
     assert.equal(await evaluate("prove().disabled"), true);
@@ -100,7 +104,8 @@ try {
     await wait("prove() && !prove().disabled", 45000);
     assert.equal(await evaluate("!!inspector().querySelector('.succeeded')"), false);
     await evaluate(`window.draft = inspector().querySelector('.tactic-repl-input');
-      draft.focus(); draft.value = 'exact x'; draft.setSelectionRange(1, 5, 'backward');
+      draft.focus(); draft.value = 'exact x'; draft.dispatchEvent(new Event('input'));
+      draft.setSelectionRange(1, 5, 'backward');
       window.refreshed = false;
       const observer = new MutationObserver(() => { window.refreshed = true; observer.disconnect(); });
       observer.observe(byId('cbgr-heatmap-body'), {childList: true});
@@ -108,8 +113,11 @@ try {
     await wait('window.refreshed');
     assert.deepEqual(await evaluate("[draft === document.activeElement, draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection]"),
       [true, 'exact x', 1, 5, 'backward']);
+    assert.equal(await evaluate('prove().disabled'), false, 'Inspector refresh disabled the current theorem');
     await evaluate('prove().click()');
-    await wait("rows().length === 2 && rows()[0].querySelector('.succeeded') && details() === rows()[0].dataset.focusKey", 90000);
+    await wait("rows().length === 2 && !rows()[0].querySelector('.running') && details() === rows()[0].dataset.focusKey", 90000);
+    assert.equal(await evaluate("!!rows()[0].querySelector('.succeeded')"), true,
+      await evaluate("byId('result-detail').querySelector('.result-heading').innerText + ' ' + byId('result-detail').querySelector('.result-meta').innerText"));
     const verified = await evaluate("details()");
     await evaluate("byId('inspect-tab').click()");
     await wait("inspector().querySelector('button.succeeded')?.textContent === 'Verified'", 45000);
@@ -118,6 +126,22 @@ try {
     assert.equal(await evaluate("details()"), verified);
     assert.equal(await evaluate("document.activeElement.dataset.focusKey"), verified);
     await evaluate("byId('inspect-tab').click()");
+    // Same theorem, same text and line, different open document. The first
+    // tab is unsaved. Neither its proof judgment nor its draft may migrate.
+    await evaluate(`window.field = () => inspector().querySelector('.tactic-repl-input');
+      window.tab = path => [...document.querySelectorAll('.editor-tab')].find(tab => tab.title === path);
+      document.querySelector('.tree-entry[data-path="sibling.vr"]').click();`);
+    await wait("byId('current-path').textContent === 'sibling.vr' && field() && inspector().innerText.includes('Unchecked')", 45000);
+    assert.equal(await evaluate("field().value"), '');
+    assert.equal(await evaluate("!!inspector().querySelector('.succeeded')"), false);
+    await evaluate("field().value = 'intro'; field().dispatchEvent(new Event('input')); tab('experiment.vr').click()");
+    await wait("byId('current-path').textContent === 'experiment.vr' && field() && inspector().querySelector('button.succeeded')", 45000);
+    assert.deepEqual(await evaluate("[field().value, field().selectionStart, field().selectionEnd, field().selectionDirection]"),
+      ['exact x', 1, 5, 'backward']);
+    assert.equal(await evaluate("window.tacticCalls"), 0);
+    assert.equal(await evaluate("rows().length"), 2);
+    assert.equal(await readFile(join(workspace, 'sibling.vr'), 'utf8'), identity);
+    await evaluate("window.draft = field()");
     await replace('theorem identity(A: Type, x: A): A proof = A;');
     await wait("prove() && !prove().disabled && inspector().innerText.includes('Unchecked')", 45000);
     assert.equal(await evaluate("!draft.isConnected && inspector().querySelector('.tactic-repl-input').value === ''"), true);

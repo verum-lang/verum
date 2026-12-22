@@ -14,6 +14,7 @@ import { lintCoverage, lintLevel, lintMessage, lintPage, lintReports, lintRow, t
 import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, workspaceEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
 import { proofInspector, proofReceiptsChanged, type ProofCard } from './proof-inspector';
+import { TacticDrafts } from './tactic-drafts';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
 import { sourceHash as sha256, sourceRevision } from './source';
 import { runtimeView } from './runtime-view';
@@ -132,10 +133,12 @@ const navigationRequests = new NavigationRequests();
 let navigatingHistory = false;
 const proofTargets = new ProofTargets();
 const tabs = new TabManager<EditorSnapshot>(24);
+const tacticDrafts = new TacticDrafts();
 let cursorLine = 1;
 let inspectTimer = 0;
 const documentRevision = () => ({ path: currentPath, editVersion });
 const editor = makeEditor($('editor'), STARTER, (source, mapPosition) => {
+  tacticDrafts.forget(tabs.get(currentPath));
   const previous = currentSourceRevision; currentSourceRevision = sourceRevision(source);
   navigation.mapEdits(currentPath, previous, currentSourceRevision, mapPosition);
   editVersion++; updateDocumentState(); scheduleHash(); scheduleAnalysis(); scheduleInspectRefresh();
@@ -279,9 +282,9 @@ function loadDocument(path: string, source: string, hash: string | null) {
   }
   editVersion++;
   currentPath = path; currentSourceRevision = sourceRevision(source); savedSource = hash === null ? null : source; savedHash = hash;
-  tabs.open(path, savedSource, savedHash, hash === null);
+  tacticDrafts.forget(tabs.open(path, savedSource, savedHash, hash === null));
   $<HTMLSelectElement>('source-mode').value = sourceMode();
-  editor.document(path); editor.replace(source); scheduleHash(); scheduleAnalysis(); updateDocumentState();
+  editor.document(path); editor.replace(source); scheduleHash(); scheduleAnalysis(); scheduleInspectRefresh(80); updateDocumentState();
   explorer?.reveal(path).catch(fail); setPane('editor'); sourceView(); editor.view.focus();
 }
 async function refreshFiles() {
@@ -1322,6 +1325,7 @@ function operationRequest(kind: Receipt['kind'], diagnostics = input('runtime-di
   };
 }
 function selectSourceMode(mode: SourceMode) {
+  if (mode !== sourceMode()) tacticDrafts.forget(tabs.get(currentPath));
   sourceModes.set(currentPath, mode);
   $<HTMLSelectElement>('source-mode').value = mode;
   editVersion++; scheduleAnalysis(); scheduleInspectRefresh(0); updateDocumentState(); renderResults();
@@ -2868,9 +2872,11 @@ async function renameCurrentFile() {
   const from = currentPath;
   await api('workspace.rename', { from, to: next });
   invalidateSavedLint([from, next]);
+  tacticDrafts.forget(tabs.get(from));
   tabs.rename(from, next);
   currentPath = next;
   editor.document(next);
+  scheduleAnalysis(); scheduleInspectRefresh(80);
   updateDocumentState();
   await refreshFiles();
   announce(m('Renamed {from} → {to}', { from, to: next }));
@@ -3316,6 +3322,9 @@ function scheduleInspectRefresh(delayMs = 350) {
 }
 
 async function refreshInspectPanels() {
+  // Opening or manually refreshing the inspector supersedes the pending
+  // automatic refresh for this tab.
+  window.clearTimeout(inspectTimer);
   if (!isConnected() || !currentPath.endsWith('.vr')) {
     editor.setCbgrBadges([]);
     return;
@@ -3392,6 +3401,7 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
     const revision = documentRevision();
     const cards = proofCards;
     const current = () => isConnected() && proofCards === cards && sameDocumentRevision(revision, documentRevision());
+    const drafts = tacticDrafts.forDocument(tabs.get(currentPath), editor.view.state.doc, sourceMode());
     const inspector = proofInspector(proof.items, sourceMode(), {
       current, jump: jumpToSourceLine,
       receipt(id) {
@@ -3400,7 +3410,7 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
         $('history').querySelector<HTMLButtonElement>('[aria-current="true"]')?.focus();
       },
     });
-    for (const item of proof.items) {
+    for (const [index, item] of proof.items.entries()) {
       const card = document.createElement('div');
       card.className = 'inspect-card';
       let tacticInput: HTMLInputElement | null = null;
@@ -3489,6 +3499,7 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
         tacticInput.autocomplete = 'off';
         setAttribute(tacticInput, 'aria-label', m('Try tactic (e.g. auto, ring, lia)…'));
         tacticInput.spellcheck = false;
+        const remember = drafts.bind(tacticInput, item, index, current);
         const replOut = document.createElement('div');
         replOut.className = 'inspect-validation-box';
         let attempt = 0;
@@ -3499,17 +3510,23 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
         runTacticTry = async () => {
           const ticket = ++attempt;
           if (!current()) return;
+          // Suggestion buttons also set the field without firing an input event.
+          remember();
           replOut.replaceChildren();
           const raw = tacticInput!.value.trim();
           if (!raw) return;
           const tactics = raw.split(';').map(s => s.trim()).filter(Boolean);
+          const stillTrying = () => current() && ticket === attempt && raw === tacticInput!.value.trim();
           const report = await api<TacticTryReport>('proof.tactic_try', {
             path: currentPath,
             source: editor.source(),
             theorem: item.name,
             tactics,
+          }).catch(error => {
+            if (stillTrying()) throw error;
+            return null;
           });
-          if (!current() || ticket !== attempt || raw !== tacticInput!.value.trim()) return;
+          if (!report || !stillTrying()) return;
           replOut.replaceChildren();
           const summary = document.createElement('div');
           summary.className = 'inspect-obligation';
@@ -3783,6 +3800,7 @@ onSessionChange(state => {
     updateDocumentState();
   }
   if (!unlocked) {
+    tacticDrafts.clear();
     moduleFilters.invalidate(true);
     lintRun = null; setLintReport(null); lintFilters.clear(); showDiagnosticScope(false);
     $<HTMLButtonElement>('inspect-project').disabled = false;
