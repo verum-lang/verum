@@ -13,8 +13,15 @@ fn run(source: &str, path: &Path, id: &str) -> Output {
 }
 
 fn run_at(source: &str, path: &Path, id: &str, entry: Option<&Path>) -> Output {
+    // Use an isolated home shared by runs in this test project. In-memory
+    // runs are quiet unless verbose, including genuine named-buffer hits.
+    let home = path.parent().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_verum"));
-    command.args(["run", "--interp"]);
+    command
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .args(["--verbose", "run", "--interp"]);
     if let Some(entry) = entry {
         command.args(["--deny-all", "--stdin-filepath"]).arg(entry);
     }
@@ -72,10 +79,8 @@ fn named_stdin_uses_the_project_closure_and_binds_the_unmodified_buffer_even_on_
                 String::from_utf8_lossy(&output.stdout).trim(),
                 (answer + 1).to_string()
             );
-            assert_eq!(
-                String::from_utf8_lossy(&output.stderr).contains("(cached VBC)"),
-                id == "warm"
-            );
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(log.contains("(cached VBC)"), id == "warm", "{log}");
             let report: RuntimeReport =
                 serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             report.validate_binding(id, &hash).unwrap();
@@ -94,10 +99,11 @@ fn named_stdin_uses_the_project_closure_and_binds_the_unmodified_buffer_even_on_
 #[test]
 fn actual_cli_reports_exact_stdin_identity_and_refuses_reusing_output() {
     let dir = tempfile::tempdir().unwrap();
-    // No trailing newline: the synthetic script adds one as well as a shebang.
+    // Anonymous interpreted stdin is the exact buffer, including the absent
+    // trailing newline. It has no persistent script identity.
     let source = format!("print(42.clone()); // runtime report {}", uuid::Uuid::new_v4());
     let hash = hex::encode(Sha256::digest(source.as_bytes()));
-    for id in ["first", "cached"] {
+    for id in ["first", "repeat"] {
         let path = dir.path().join(format!("{id}.json"));
         let output = run(&source, &path, id);
         assert!(
@@ -105,11 +111,11 @@ fn actual_cli_reports_exact_stdin_identity_and_refuses_reusing_output() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr).contains("(cached VBC)"),
-            id == "cached",
-            "fresh and cached runs must exercise different execution paths"
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("(cached VBC)"),
+            "anonymous stdin must not load persistent bytecode"
         );
+        assert!(!dir.path().join("home/.verum/script-cache").exists());
         assert!(
             String::from_utf8_lossy(&output.stdout)
                 .lines()
@@ -118,15 +124,22 @@ fn actual_cli_reports_exact_stdin_identity_and_refuses_reusing_output() {
         let report: RuntimeReport = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         report.validate_binding(id, &hash).unwrap();
         assert_eq!(report.observation, RuntimeObservation::Captured);
-        assert_eq!(report.wrapper_lines, 1);
+        assert_eq!(report.wrapper_lines, 0);
+        assert_eq!(report.prepared_source_sha256.as_str(), hash);
         assert!(report.cbgr.unwrap().events.is_empty());
         let methods = report.method_dispatch.unwrap();
         let tasks = report.async_tasks.unwrap();
         assert!(tasks.validate());
         assert!(tasks.rows.is_empty());
         assert_eq!(tasks.omitted_tasks, 0);
-        assert!(methods.rows.iter().any(|site| site.selector.as_deref() == Some("Int.clone")
-            && site.count == 1 && site.function.is_some()));
+        assert!(
+            methods.rows.iter().any(|site| {
+                site.selector.as_deref() == Some("core.base.primitives.Int.clone")
+                    && site.count == 1
+                    && site.function.as_deref() == Some("__verum_script_main")
+            }),
+            "expected one call to the declared Int.clone from the script entry: {methods:?}"
+        );
         let retained = std::fs::read(&path).unwrap();
         assert!(!run(&source, &path, "overwrite").status.success());
         assert_eq!(std::fs::read(&path).unwrap(), retained);
