@@ -1,0 +1,23 @@
+mount core.sync.mutex.Mutex;
+
+// Device discovery reads a Bool through MutexGuard.data and deref. Both
+// calls must carry the address of the protected field across the native ABI.
+static DISCOVERY: Mutex<Bool> = Mutex.new(false);
+
+fn exchange_discovery(next: Bool) -> Bool {
+    let mut guard = match DISCOVERY.lock() {
+        Result.Ok(g) => g,
+        Result.Err(_) => panic("discovery flag poisoned"),
+    };
+    let previous = *guard;
+    *guard = next;
+    previous
+}
+
+@test
+fn bool_guard_preserves_the_referent_across_reacquisition() {
+    assert(!exchange_discovery(true));
+    assert(exchange_discovery(true));
+    assert(exchange_discovery(false));
+    assert(!exchange_discovery(false));
+}

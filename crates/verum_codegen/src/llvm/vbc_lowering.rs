@@ -2078,6 +2078,16 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             };
             let return_type = numeric_type(&func_desc.return_type);
             let effective_return_type = match &return_type {
+                // A specialized runtime descriptor can erase &T to T. Keep
+                // the complete register word across the source call even
+                // when T would select i1 or a floating point ABI. This only
+                // preserves bits. The selected producer still determines
+                // whether the caller sees a slot address or a loaded value.
+                _ if func_desc.has_source_body
+                    && matches!(func_desc.semantic_return.as_ref(), Some(TypeRef::Reference { .. })) =>
+                {
+                    TypeRef::Concrete(TypeId::INT)
+                }
                 TypeRef::Concrete(TypeId::UNIT) if func_desc.requires_intrinsic_implementation() => {
                     TypeRef::Concrete(TypeId::UNIT)
                 }

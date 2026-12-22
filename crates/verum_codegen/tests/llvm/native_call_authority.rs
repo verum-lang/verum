@@ -1693,3 +1693,40 @@ fn record_load_is_bound_to_the_original_cell_register_and_final_operand() {
     assert!(instruction.set_operand(0, loaded));
     assert!(loads.matches(edge, Reg(3)));
 }
+
+#[test]
+fn borrowed_scalar_results_keep_the_full_word_through_forwarding() {
+    use verum_vbc::TypeRef;
+
+    let module = compile(r#"
+        type Cell is { pad: Int, flag: Bool, sample: Float32 };
+        fn field(cell: &Cell) -> &Bool { &cell.flag }
+        fn relay(cell: &Cell) -> &Bool { field(cell) }
+        fn writable(cell: &mut Cell) -> &mut Bool { &mut cell.flag }
+        fn sample(cell: &Cell) -> &Float32 { &cell.sample }
+        fn value(cell: &Cell) -> Bool { cell.flag }
+    "#);
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("borrowed_scalar").with_debug_info(false),
+    );
+    lower.lower_module(&module).unwrap();
+    lower.module().verify().unwrap();
+    for name in ["field", "relay", "writable", "sample", "value"] {
+        let key = id(&module, name);
+        let body = module.get_function(verum_vbc::module::FunctionId(key)).unwrap();
+        assert_eq!(
+            matches!(body.semantic_return.as_ref(), Some(TypeRef::Reference { .. })),
+            name != "value",
+            "{name}",
+        );
+        let signature = lower.functions.get(&key).unwrap().get_type();
+        let bits = signature.get_return_type().unwrap().into_int_type().get_bit_width();
+        assert_eq!(bits, if name == "value" { 1 } else { 64 }, "{name}");
+    }
+    let calls = lower.native_calls.resolve(lower.module());
+    let relay = calls.get(&id(&module, "relay")).unwrap();
+    let (_, receipt) = relay.iter().find(|(target, _)| *target == id(&module, "field")).unwrap();
+    assert_eq!(receipt.result_view, ResultView::Word);
+}
