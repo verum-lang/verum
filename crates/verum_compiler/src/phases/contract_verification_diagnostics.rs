@@ -6,7 +6,7 @@
 use verum_ast::Span;
 use verum_diagnostics::{Diagnostic, DiagnosticBuilder, Severity};
 use verum_smt::{CounterExample, FailureCategory};
-use verum_verification::contract_honesty::{HonestyRule, HonestyViolation};
+use verum_verification::contract_honesty::HonestyViolation;
 
 /// Canonical error code for contract and specification verification failures.
 pub const CONTRACT_ERROR_CODE: &str = "E500";
@@ -30,20 +30,7 @@ impl ContractVerificationDiagnostic {
             Severity::Warning => CONTRACT_WARNING_CODE,
             _ => CONTRACT_WARNING_CODE,
         };
-        let help_text = match violation.rule {
-            HonestyRule::EmptyOrDefaultedProposition => {
-                "State an explicit non-trivial `ensures` clause or proposition describing what must hold"
-            }
-            HonestyRule::VacuousPostcondition => {
-                "Replace the tautological postcondition with a substantive invariant over the inputs and result"
-            }
-            HonestyRule::AssumptionEchoing => {
-                "Ensure the postcondition establishes a consequence strictly beyond repeating `requires`"
-            }
-            HonestyRule::ContradictoryPrecondition => {
-                "Fix the contradictory `requires` clauses so at least one valid input satisfies the precondition"
-            }
-        };
+        let help_text = violation.rule.remedy();
 
         DiagnosticBuilder::new(severity)
             .code(code)
@@ -54,7 +41,7 @@ impl ContractVerificationDiagnostic {
                 decl_name,
                 violation.message.as_str()
             ))
-            .span(super::ast_span_to_diagnostic_span(span, None))
+            .span(super::ast_span_to_diagnostic_span(violation.span.unwrap_or(span), None))
             .add_note(format!(
                 "Offending clause ({}): {}",
                 violation.rule.tag(),

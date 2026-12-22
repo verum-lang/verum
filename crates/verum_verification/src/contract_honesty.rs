@@ -58,6 +58,24 @@ pub enum HonestyRule {
 }
 
 impl HonestyRule {
+    /// Shared remediation for early architecture checks and verification.
+    pub const fn remedy(self) -> &'static str {
+        match self {
+            Self::EmptyOrDefaultedProposition => {
+                "State an explicit non-trivial `ensures` clause or proposition describing what must hold"
+            }
+            Self::VacuousPostcondition => {
+                "Replace the tautological postcondition with a substantive invariant over the inputs and result"
+            }
+            Self::AssumptionEchoing => {
+                "Ensure the postcondition establishes a consequence strictly beyond repeating `requires`"
+            }
+            Self::ContradictoryPrecondition => {
+                "Fix the contradictory `requires` clauses so at least one valid input satisfies the precondition"
+            }
+        }
+    }
+
     /// Stable rule identifier string (`"ARH-001"`..`"ARH-004"`).
     pub const fn code(self) -> &'static str {
         match self {
@@ -88,14 +106,23 @@ pub struct HonestyViolation {
     pub message: Text,
     /// Canonicalized rendering of the offending clause/expression.
     pub clause_text: Text,
+    /// Original AST location, absent for contract IR or deserialized verdicts.
+    #[serde(skip)]
+    pub span: Maybe<verum_ast::Span>,
 }
 
 impl HonestyViolation {
+    fn at(mut self, span: impl Into<Maybe<verum_ast::Span>>) -> Self {
+        self.span = span.into();
+        self
+    }
+
     fn new(rule: HonestyRule, message: impl Into<Text>, clause_text: impl Into<Text>) -> Self {
         Self {
             rule,
             message: message.into(),
             clause_text: clause_text.into(),
+            span: None,
         }
     }
 }
@@ -109,7 +136,8 @@ impl HonestyViolation {
 pub fn check_theorem_honesty(decl: &TheoremDecl) -> List<HonestyViolation> {
     let mut violations = List::new();
 
-    // ARH-001: Empty ensures with defaulted/literal `true` proposition.
+    // Without a clause the parser may synthesize a literal with an empty
+    // span. Identify the declaration that needs a proposition instead.
     if decl.ensures.is_empty() && ast_is_all_true_literals(&decl.proposition, 0) {
         violations.push(HonestyViolation::new(
             HonestyRule::EmptyOrDefaultedProposition,
@@ -118,28 +146,20 @@ pub fn check_theorem_honesty(decl: &TheoremDecl) -> List<HonestyViolation> {
                 decl.name.as_str()
             ),
             canonicalize_ast(&decl.proposition, 0),
-        ));
+        ).at(decl.name.span));
         // Still check `requires` for ARH-004 even when proposition is defaulted.
-        check_ast_requires_contradiction(&decl.requires, &mut violations);
+        check_ast_requires_contradiction(decl.requires.as_slice(), &mut violations);
         return violations;
     }
 
     if !decl.ensures.is_empty() {
-        let mut req_slice = List::new();
-        for r in decl.requires.iter() {
-            req_slice.push(r.clone());
-        }
-        let mut ens_slice = List::new();
-        for e in decl.ensures.iter() {
-            ens_slice.push(e.clone());
-        }
-        return check_ast_contract_honesty(req_slice.as_slice(), ens_slice.as_slice());
+        return check_ast_contract_honesty(decl.requires.as_slice(), decl.ensures.as_slice());
     }
 
     // Proposition-style theorem (`theorem foo(...): prop { ... }`).
     // Check explicit requires (if any) + proposition, including top-level
     // implication `R -> E` or `!R || E`.
-    check_ast_requires_contradiction(&decl.requires, &mut violations);
+    check_ast_requires_contradiction(decl.requires.as_slice(), &mut violations);
     check_ast_proposition_honesty(&decl.proposition, &decl.requires, &mut violations);
     violations
 }
@@ -162,7 +182,7 @@ pub fn check_axiom_honesty(decl: &AxiomDecl) -> List<HonestyViolation> {
                 decl.name.as_str()
             ),
             canonicalize_ast(&decl.proposition, 0),
-        ));
+        ).at(decl.name.span));
         return violations;
     }
 
@@ -176,11 +196,7 @@ pub fn check_ast_contract_honesty(requires: &[Expr], ensures: &[Expr]) -> List<H
     let mut violations = List::new();
 
     // ARH-004: contradictory / unsatisfiable preconditions.
-    let mut req_list = List::new();
-    for r in requires {
-        req_list.push(r.clone());
-    }
-    check_ast_requires_contradiction(&req_list, &mut violations);
+    check_ast_requires_contradiction(requires, &mut violations);
 
     // Flatten requires conjuncts.
     let mut req_conjuncts: List<&Expr> = List::new();
@@ -199,6 +215,7 @@ pub fn check_ast_contract_honesty(requires: &[Expr], ensures: &[Expr]) -> List<H
     }
 
     let mut non_vacuous_ensures = 0usize;
+    let mut first_echo = None;
     let mut echoed_ensures = 0usize;
     let mut echoed_texts: List<Text> = List::new();
 
@@ -209,11 +226,12 @@ pub fn check_ast_contract_honesty(requires: &[Expr], ensures: &[Expr]) -> List<H
                 HonestyRule::VacuousPostcondition,
                 format!("postcondition `{}` is a vacuous tautology", text.as_str()),
                 text,
-            ));
+            ).at(conj.span));
         } else {
             non_vacuous_ensures += 1;
             let text = canonicalize_ast(conj, 0);
             if req_canon.contains(&text) || ast_disjunct_in_requires(conj, &req_canon, 0) {
+                first_echo.get_or_insert(conj.span);
                 echoed_ensures += 1;
                 echoed_texts.push(text);
             }
@@ -229,7 +247,7 @@ pub fn check_ast_contract_honesty(requires: &[Expr], ensures: &[Expr]) -> List<H
                 joined.as_str()
             ),
             joined,
-        ));
+        ).at(first_echo));
     }
 
     violations
@@ -342,7 +360,7 @@ fn check_ast_proposition_honesty(
                 HonestyRule::VacuousPostcondition,
                 format!("quantified proposition `{}` is a vacuous tautology", text.as_str()),
                 text,
-            ));
+            ).at(prop.span));
             return;
         }
         check_ast_proposition_honesty(body, extra_requires, violations);
@@ -375,7 +393,7 @@ fn check_ast_proposition_honesty(
                     HonestyRule::VacuousPostcondition,
                     format!("proposition `{}` is a vacuous tautology", text.as_str()),
                     text,
-                ));
+                ).at(conj.span));
             }
         }
     } else {
@@ -845,7 +863,7 @@ fn ast_are_complements(a: &Expr, b: &Expr, depth: usize) -> bool {
 }
 
 fn check_ast_requires_contradiction(
-    requires: &List<Expr>,
+    requires: &[Expr],
     violations: &mut List<HonestyViolation>,
 ) {
     let mut conjuncts: List<&Expr> = List::new();
@@ -860,7 +878,7 @@ fn check_ast_requires_contradiction(
                 HonestyRule::ContradictoryPrecondition,
                 format!("precondition `{}` is unsatisfiable", text.as_str()),
                 text,
-            ));
+            ).at(conj.span));
         }
     }
 
@@ -880,7 +898,7 @@ fn check_ast_requires_contradiction(
                         right.as_str()
                     ),
                     pair,
-                ));
+                ).at(conjuncts[j].span));
                 return;
             }
         }

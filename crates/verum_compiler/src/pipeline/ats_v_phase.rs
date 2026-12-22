@@ -29,10 +29,10 @@ use anyhow::Result;
 use tracing::debug;
 
 use verum_ast::Module;
-use verum_common::{List, Maybe};
+use verum_common::{List, Maybe, Text};
 use verum_diagnostics::{DiagnosticBuilder, Severity};
 use verum_kernel::arch::Foundation;
-use verum_kernel::arch_anti_pattern::{AntiPatternViolation, Severity as KernelSeverity};
+use verum_kernel::arch_anti_pattern::{AntiPatternCode, AntiPatternViolation, Severity as KernelSeverity};
 use verum_kernel::arch_phase::{ModuleArchResult, PhaseInputs};
 
 use super::CompilationPipeline;
@@ -53,7 +53,7 @@ impl<'s> CompilationPipeline<'s> {
                 shape: None,
                 parse_errors: vec![error],
                 violations: Vec::new(),
-            }, module);
+            }, module, &HonestySites::default());
             return Ok(());
         }
 
@@ -134,7 +134,7 @@ impl<'s> CompilationPipeline<'s> {
         //   (composed_foundations / cited_lifecycles / callee_tiers)
         //   + body-level capability inference + AP-041..046 proof-honesty
         //   analysis activate in production.
-        if let Some(result) = self.run_arch_phase_for_attrs_registry_aware(
+        if let Some((result, sites)) = self.run_arch_phase_for_attrs_registry_aware(
             &module.attributes,
             "<module>",
             &module_wide_foreign_constructs,
@@ -142,7 +142,7 @@ impl<'s> CompilationPipeline<'s> {
             HonestyScope::Module(module),
         ) {
             total_violations += result.violations.len();
-            self.emit_arch_phase_result(&result, module);
+            self.emit_arch_phase_result(&result, module, &sites);
         }
 
         // 2. Per-item @arch_module(...) — cog / module / function
@@ -178,7 +178,7 @@ impl<'s> CompilationPipeline<'s> {
             } else {
                 HonestyScope::Item(item, module)
             };
-            if let Some(result) = self.run_arch_phase_for_attrs_registry_aware(
+            if let Some((result, sites)) = self.run_arch_phase_for_attrs_registry_aware(
                 &item.attributes,
                 &item_name,
                 &item_foreign_constructs,
@@ -186,7 +186,7 @@ impl<'s> CompilationPipeline<'s> {
                 honesty_scope,
             ) {
                 total_violations += result.violations.len();
-                self.emit_arch_phase_result(&result, module);
+                self.emit_arch_phase_result(&result, module, &sites);
             }
         }
 
@@ -216,19 +216,19 @@ impl<'s> CompilationPipeline<'s> {
         foreign_foundation_constructs: &[(String, verum_kernel::arch::Foundation)],
         inferred_used_capabilities: &[verum_kernel::arch::Capability],
         honesty_scope: HonestyScope<'_>,
-    ) -> Option<ModuleArchResult> {
+    ) -> Maybe<(ModuleArchResult, HonestySites)> {
         // First pass: locate the @arch_module attribute and parse it
         // to extract the Shape.  We need the Shape's composes_with /
         // foundation / lifecycle / at_tier BEFORE running the check
         // so we can both register it and resolve peers.
         let args_slice = match verum_kernel::arch_parse::arch_module_arguments(attrs) {
             Ok(args) => args?,
-            Err(error) => return Some(ModuleArchResult {
+            Err(error) => return Some((ModuleArchResult {
                 module_name: module_name.into(),
                 shape: None,
                 parse_errors: vec![error],
                 violations: Vec::new(),
-            }),
+            }, HonestySites::default())),
         };
 
         // Parse Shape upfront so we can resolve peers from
@@ -296,23 +296,24 @@ impl<'s> CompilationPipeline<'s> {
             inferred_used_capabilities: inferred_used_capabilities.to_vec(),
             transitive_lifecycle_regressions,
             foundation_downgrades,
-            vacuous_contracts: honesty.vacuous_contracts,
+            vacuous_contracts: honesty.sites.contracts.iter().map(|site| site.summary.to_string()).collect(),
             silent_admit_leaks: honesty.silent_admit_leaks,
-            bare_bool_witness_fields: honesty.bare_bool_witness_fields,
+            bare_bool_witness_fields: honesty.sites.witnesses.iter().map(|site| site.summary.to_string()).collect(),
             missing_non_vacuity_witnesses: honesty.missing_non_vacuity_witnesses,
             uncertified_builtins_or_axioms: honesty.uncertified_builtins_or_axioms,
             missing_negative_controls: honesty.missing_negative_controls,
         };
-        Some(verum_kernel::arch_phase::run_arch_phase_one_with(
+        let result = verum_kernel::arch_phase::run_arch_phase_one_with(
             module_name.to_string(),
             args_slice,
             &inputs,
-        ))
+        );
+        Some((result, honesty.sites))
     }
 
     /// Lower one `ModuleArchResult` (one parse + check pass) into
     /// the compiler diagnostic stream.
-    fn emit_arch_phase_result(&self, result: &ModuleArchResult, module: &Module) {
+    fn emit_arch_phase_result(&self, result: &ModuleArchResult, module: &Module, sites: &HonestySites) {
         // Parse errors first — these block any anti-pattern reasoning
         // since the Shape is unparseable.
         for parse_err in &result.parse_errors {
@@ -328,8 +329,20 @@ impl<'s> CompilationPipeline<'s> {
 
         // Per-violation diagnostics carrying the stable RFC code.
         for v in &result.violations {
-            let diagnostic = build_violation_diagnostic(v, &result.module_name, module, self);
-            self.session.emit_diagnostic(diagnostic);
+            // The kernel judges the whole module. Split a confirmed verdict at
+            // the original AST sites, without parsing the kernel's summary.
+            let findings = sites.for_code(v.code);
+            let emit = |site: Maybe<&HonestySite>| {
+                let diagnostic = build_violation_diagnostic(v, &result.module_name, module.span, site, self);
+                self.session.emit_diagnostic(diagnostic);
+            };
+            if findings.is_empty() {
+                emit(None);
+            } else {
+                for site in findings {
+                    emit(Some(site));
+                }
+            }
         }
     }
 }
@@ -341,7 +354,8 @@ impl<'s> CompilationPipeline<'s> {
 fn build_violation_diagnostic(
     v: &AntiPatternViolation,
     module_name: &str,
-    module: &Module,
+    source_span: verum_ast::Span,
+    site: Maybe<&HonestySite>,
     pipeline: &CompilationPipeline<'_>,
 ) -> verum_diagnostics::Diagnostic {
     // T0866: an architectural verdict is a JUDGMENT, not a type
@@ -377,11 +391,11 @@ fn build_violation_diagnostic(
         v.code.code(),
         v.code.name(),
         module_name,
-        v.summary,
+        site.map_or(v.summary.as_str(), |origin| origin.summary.as_str()),
     );
 
-    let mut builder = DiagnosticBuilder::new(severity).message(main_msg);
-    let span = pipeline.session.convert_span(module.span);
+    let mut builder = DiagnosticBuilder::new(severity).code(v.code.code()).message(main_msg);
+    let span = pipeline.session.convert_span(site.map_or(source_span, |origin| origin.span));
     builder = builder.span(span);
 
     // Append the human-readable explanation as a help label so
@@ -393,8 +407,8 @@ fn build_violation_diagnostic(
     // The auto-fix suggestion (when present) — agents pattern-
     // match on this for autonomous remediation under the
     // dual-audience contract.
-    if let Some(fix) = &v.auto_fix_suggestion {
-        builder = builder.add_note(format!("Suggested fix: {}", fix));
+    if let Some(fix) = site.and_then(|origin| origin.help).or(v.auto_fix_suggestion.as_deref()) {
+        builder = builder.help(fix);
     }
 
     // Stable docs URL — carried verbatim into agent surfaces.
@@ -754,10 +768,50 @@ enum HonestyScope<'a> {
 }
 
 #[derive(Debug, Default)]
+struct HonestySites {
+    contracts: List<HonestySite>,
+    witnesses: List<HonestySite>,
+}
+
+#[derive(Debug)]
+struct HonestySite {
+    span: verum_ast::Span,
+    summary: Text,
+    help: Maybe<&'static str>,
+}
+
+impl HonestySites {
+    #[cfg(feature = "smt-verification")]
+    fn contract(
+        &mut self,
+        item: &verum_ast::Item,
+        violation: &verum_verification::contract_honesty::HonestyViolation,
+        name: Text,
+    ) {
+        self.contracts.push(HonestySite {
+            span: violation.span.unwrap_or(item.span),
+            summary: format!("{name}: [{}] {}", violation.rule.code(), violation.message).into(),
+            help: Some(violation.rule.remedy()),
+        });
+    }
+
+    fn witness(&mut self, name: &verum_ast::ty::Ident, summary: Text) {
+        self.witnesses.push(HonestySite { span: name.span, summary, help: None });
+    }
+
+    fn for_code(&self, code: AntiPatternCode) -> &[HonestySite] {
+        match code {
+            AntiPatternCode::VacuousContract => self.contracts.as_slice(),
+            AntiPatternCode::BareBoolWitnessField => self.witnesses.as_slice(),
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 struct ProofHonestyInputs {
-    vacuous_contracts: Vec<String>,
+    sites: HonestySites,
     silent_admit_leaks: Vec<String>,
-    bare_bool_witness_fields: Vec<String>,
     missing_non_vacuity_witnesses: Vec<String>,
     uncertified_builtins_or_axioms: Vec<String>,
     missing_negative_controls: Vec<String>,
@@ -986,12 +1040,7 @@ fn collect_proof_honesty_for_single_item(
                     func.requires.as_slice(),
                     func.ensures.as_slice(),
                 ) {
-                    out.vacuous_contracts.push(format!(
-                        "fn {}: [{}] {}",
-                        func.name.as_str(),
-                        v.rule.code(),
-                        v.clause_text.as_str()
-                    ));
+                    out.sites.contract(item, &v, format!("fn {}", func.name.as_str()).into());
                     if v.rule == HonestyRule::ContradictoryPrecondition {
                         out.missing_non_vacuity_witnesses.push(format!(
                             "fn {}: contradictory requires ({})",
@@ -1014,12 +1063,7 @@ fn collect_proof_honesty_for_single_item(
                             func.requires.as_slice(),
                             func.ensures.as_slice(),
                         ) {
-                            out.vacuous_contracts.push(format!(
-                                "method {}: [{}] {}",
-                                func.name.as_str(),
-                                v.rule.code(),
-                                v.clause_text.as_str()
-                            ));
+                            out.sites.contract(item, &v, format!("method {}", func.name.as_str()).into());
                             if v.rule == HonestyRule::ContradictoryPrecondition {
                                 out.missing_non_vacuity_witnesses.push(format!(
                                     "method {}: contradictory requires ({})",
@@ -1060,12 +1104,7 @@ fn collect_proof_honesty_for_single_item(
             // AP-041 (+ AP-044 for contradictory requires).
             #[cfg(feature = "smt-verification")]
             for v in check_theorem_honesty(thm) {
-                out.vacuous_contracts.push(format!(
-                    "{}: [{}] {}",
-                    thm.name.as_str(),
-                    v.rule.code(),
-                    v.clause_text.as_str()
-                ));
+                out.sites.contract(item, &v, thm.name.name.clone());
                 if v.rule == HonestyRule::ContradictoryPrecondition {
                     out.missing_non_vacuity_witnesses.push(format!(
                         "{}: contradictory requires ({})",
@@ -1102,12 +1141,7 @@ fn collect_proof_honesty_for_single_item(
             #[cfg(feature = "smt-verification")]
             if !has_kernel_bridge {
                 for v in check_axiom_honesty(axiom) {
-                    out.vacuous_contracts.push(format!(
-                        "axiom {}: [{}] {}",
-                        axiom.name.as_str(),
-                        v.rule.code(),
-                        v.clause_text.as_str()
-                    ));
+                    out.sites.contract(item, &v, format!("axiom {}", axiom.name.as_str()).into());
                     if v.rule == HonestyRule::ContradictoryPrecondition {
                         out.missing_non_vacuity_witnesses.push(format!(
                             "axiom {}: contradictory requires ({})",
@@ -1129,11 +1163,11 @@ fn collect_proof_honesty_for_single_item(
                             if type_is_bare_bool(&field.ty)
                                 && is_witness_bool_member_name(field.name.as_str())
                             {
-                                out.bare_bool_witness_fields.push(format!(
+                                out.sites.witness(&field.name, Text::from(format!(
                                     "{}.{}",
                                     td.name.as_str(),
                                     field.name.as_str()
-                                ));
+                                )));
                             }
                         }
                     }
@@ -1144,11 +1178,11 @@ fn collect_proof_honesty_for_single_item(
                                     && decl.return_type.as_ref().is_some_and(type_is_bare_bool)
                                     && is_witness_bool_member_name(decl.name.as_str())
                                 {
-                                    out.bare_bool_witness_fields.push(format!(
+                                    out.sites.witness(&decl.name, Text::from(format!(
                                         "{}.{}() -> Bool",
                                         td.name.as_str(),
                                         decl.name.as_str()
-                                    ));
+                                    )));
                                 }
                             }
                         }
@@ -1167,11 +1201,11 @@ fn collect_proof_honesty_for_single_item(
                             && decl.return_type.as_ref().is_some_and(type_is_bare_bool)
                             && is_witness_bool_member_name(decl.name.as_str())
                         {
-                            out.bare_bool_witness_fields.push(format!(
+                            out.sites.witness(&decl.name, Text::from(format!(
                                 "{}.{}() -> Bool",
                                 proto.name.as_str(),
                                 decl.name.as_str()
-                            ));
+                            )));
                         }
                     }
                 }

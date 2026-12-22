@@ -50,6 +50,14 @@ check-stdlib-proofs: ## Gate (T0230): stdlib theorem-proof ratchet — clean fil
 
 STDLIB_CHECKS := $(dir $(abspath $(firstword $(MAKEFILE_LIST))))scripts/ci
 
+.PHONY: check-stdlib-sources
+check-stdlib-sources: ## Run Verum's early checks on every .vr source (VERUM_BIN=... STDLIB_SOURCE_REPORT=...)
+	@test -n "$(VERUM_BIN)" || { echo "usage: make check-stdlib-sources VERUM_BIN=<path to verum>" >&2; exit 2; }
+	@python3 "$(STDLIB_CHECKS)/check_stdlib_sources.py" --verum "$(VERUM_BIN)" \
+		$(if $(STDLIB_SOURCE_ROOT),--root "$(STDLIB_SOURCE_ROOT)") \
+		$(if $(STDLIB_SOURCE_TIMEOUT),--timeout "$(STDLIB_SOURCE_TIMEOUT)") \
+		$(if $(STDLIB_SOURCE_REPORT),--output "$(STDLIB_SOURCE_REPORT)")
+
 .PHONY: check-bake-diagnostics
 check-bake-diagnostics: ## Gate (T0723): Check field guesses, panic stubs and unavailable stdlib operations
 	@test -n "$(BAKE_LOG)" || { echo "usage: make check-bake-diagnostics BAKE_LOG=<path>"; exit 2; }

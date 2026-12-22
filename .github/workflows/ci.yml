@@ -700,13 +700,45 @@ jobs:
         with:
           shared-key: vcs-runner
 
-      - name: Build Verum CLI and require complete stdlib availability
+      - name: Build Verum CLI with the standard library
         shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/verum-release.log"
           CARGO_TERM_COLOR=never cargo build -p verum_cli --release --locked 2>&1 | tee "$log"
-          python3 -B scripts/ci/summarize_stdlib_build.py "$log" --check --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Measure source diagnostics independently of archive availability
+        id: stdlib_sources
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts/ci/tests -p test_stdlib_sources.py
+          python3 -B -m unittest discover -s scripts/ci/tests -p test_proof_gate.py
+          target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
+          report="$RUNNER_TEMP/stdlib-sources.json"
+          status=0
+          python3 -B scripts/ci/check_stdlib_sources.py --verum "$target/release/verum" --output "$report" || status=$?
+          test -s "$report" || exit 2
+          jq -r '"### Standard library source diagnostics\n\n\(.source_files) files, \(.statuses.diagnostic // 0) with errors. Complete scan: \(.complete).\n\n" + (.diagnostic_counts | to_entries | map("- \(.key) × \(.value)") | join("\n"))' "$report" >> "$GITHUB_STEP_SUMMARY"
+          # Report existing source debt. A failed or partial scan always blocks.
+          jq -e '.complete == true' "$report" >/dev/null
+          case "$status" in
+            0) ;;
+            1) echo "::warning::Standard library source diagnostics remain. See stdlib-sources.json." ;;
+            *) exit "$status" ;;
+          esac
+
+      - name: Upload per-file diagnostics and source identities
+        if: always() && steps.stdlib_sources.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stdlib-sources
+          path: ${{ runner.temp }}/stdlib-sources.json
+          if-no-files-found: warn
+
+      - name: Require complete stdlib archive availability
+        run: python3 -B scripts/ci/summarize_stdlib_build.py "$RUNNER_TEMP/verum-release.log" --check --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Run admitted finite proofs through the release interpreter (T5317)
         timeout-minutes: 15

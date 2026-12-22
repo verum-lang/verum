@@ -882,3 +882,48 @@ fn aligned_stdlib_math_interop_modules_have_zero_honesty_violations() {
         "anti_patterns.vr roster size invariant must be updated to 46"
     );
 }
+
+#[test]
+fn proof_honesty_points_to_each_clause_and_field_with_structured_help() {
+    let source = r#"@arch_module(lifecycle = Lifecycle.Definition)
+@no_implicit_prelude
+module test.locations;
+fn vac(x: Int) -> Int
+    ensures true
+    ensures x == x
+{ x }
+public type FakeProofWitness is {
+    has_universal_property: Bool,
+};
+theorem omitted() proof by auto;
+axiom missing();
+"#;
+    let temp = create_temp_source(source);
+    let mut session = Session::new(CompilerOptions {
+        input: temp.path().to_path_buf(),
+        verify_mode: VerifyMode::Runtime,
+        ..Default::default()
+    });
+    let _ = CompilationPipeline::new(&mut session).run_check_only();
+    let diagnostics = session.diagnostics();
+    let mut seen = List::new();
+    for diagnostic in diagnostics.iter() {
+        let code = diagnostic.code().unwrap_or_default();
+        if !matches!(code, "ATS-V-AP-041" | "ATS-V-AP-043") {
+            continue;
+        }
+        assert_eq!(diagnostic.severity(), Severity::Error);
+        assert!(!diagnostic.helps().is_empty());
+        let span = diagnostic.primary_span().expect("originating AST site");
+        let line = source.lines().nth(span.line - 1).unwrap();
+        seen.push((code, &line[span.column - 1..span.end_column - 1]));
+    }
+    seen.sort_unstable();
+    assert_eq!(seen.as_slice(), &[
+        ("ATS-V-AP-041", "missing"),
+        ("ATS-V-AP-041", "omitted"),
+        ("ATS-V-AP-041", "true"),
+        ("ATS-V-AP-041", "x == x"),
+        ("ATS-V-AP-043", "has_universal_property"),
+    ]);
+}
