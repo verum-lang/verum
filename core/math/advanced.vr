@@ -114,18 +114,22 @@ public fn matmul_precise<T: RealField>(
     matmul(a, b)
 }
 
-// In-place matrix multiply (stores result in pre-allocated output)
-//
-
-// # Safety
-// `output` must have the correct shape and be writable.
+/// Replace the value of `output` with the matrix product on the selected device.
+/// The destination must already have the product's shape. The kernel allocates
+/// the product separately, so a failed check leaves the destination untouched.
 public fn matmul_into<T: RealField>(
     output: &mut DynTensor<T>,
     a: &DynTensor<T>,
     b: &DynTensor<T>,
 ) using [ComputeDevice]
 {
-    *output = matmul(a, b);
+    let device = Device.current();
+    assert(a.device() == device && b.device() == device, "matmul_into inputs require the selected device");
+    assert(output.device() == device, "matmul_into output requires the selected device");
+    let product: DynTensor<T> = matmul<T>(a, b);
+    assert(product.device() == device, "matmul_into product is on a different device");
+    require_same_shape(output, &product);
+    *output = product;
 }
 
 // =============================================================================

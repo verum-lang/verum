@@ -1,0 +1,32 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, tensor, matmul, advanced
+module external.matmul_destination;
+mount core.math.advanced.matmul_into;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{Device, DynTensor, full};
+
+fn probe_matmul_into() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let av: [Float; 6] = [1.0, -2.0, 3.0, 4.0, 0.0, -1.0];
+    let bv: [Float; 3] = [2.0, -1.0, 3.0];
+    let a = DynTensor<Float>.from_slice(&av[..], &[2, 3]);
+    let b = DynTensor<Float>.from_slice(&bv[..], &[3, 1]);
+    let mut out = full<Float>(&[2, 1], -7.0);
+    matmul_into(&mut out, &a, &b);
+    if !(out.device() is Device.CPU) || out.rank() != 2 { return 1; }
+    if out.dim(0) != 2 || out.dim(1) != 1 { return 2; }
+    if out.get(&[0, 0]) != 13.0 || out.get(&[1, 0]) != 5.0 { return 3; }
+
+    // A vector drops the promoted unit axis from the destination shape.
+    let v = b.reshape(&[3]);
+    let mut values = full<Float>(&[2], -7.0);
+    matmul_into(&mut values, &a, &v);
+    if values.rank() != 1 || values.dim(0) != 2 { return 4; }
+    if values.get(&[0]) != 13.0 || values.get(&[1]) != 5.0 { return 5; }
+    73
+}
+
+fn main() -> Int { if probe_matmul_into() == 73 { 0 } else { 1 } }

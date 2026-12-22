@@ -1,0 +1,34 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: matmul_into inputs require the selected device
+// @tags: math, tensor, matmul, device
+module external.matmul_wrong_device;
+mount core.math.advanced.matmul_into;
+mount core.math.gpu.{ComputeDevice, DeviceId, DeviceInfo};
+mount core.math.tensor.{DynTensor, from_slice};
+
+type SelectedGpu is ();
+implement ComputeDevice for SelectedGpu {
+    fn device_type() -> DeviceId { DeviceId.gpu(17_u16) }
+    fn device() -> DeviceId { DeviceId.gpu(17_u16) }
+    fn device_info() -> &DeviceInfo { panic("unexpected device info query") }
+    fn is_gpu() -> Bool { true }
+}
+
+// from_slice constructs CPU storage independently of the ambient device.
+fn cpu_matrix(data: &[Float], shape: &[USize]) -> DynTensor<Float> {
+    let flat: DynTensor<Float> = from_slice<Float>(data);
+    flat.reshape(shape)
+}
+
+fn probe_wrong_device() -> Int {
+    let a = cpu_matrix(&[1.0, 2.0], &[1, 2]);
+    let b = cpu_matrix(&[3.0, 4.0], &[2, 1]);
+    let mut out = cpu_matrix(&[-7.0], &[1, 1]);
+    provide ComputeDevice = SelectedGpu;
+    matmul_into(&mut out, &a, &b);
+    out.rank() as Int
+}
+
+fn main() -> Int { probe_wrong_device() }

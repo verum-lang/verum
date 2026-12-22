@@ -1,0 +1,21 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: tensor shapes must match
+// @tags: math, tensor, matmul, shape
+module external.matmul_wrong_destination;
+mount core.math.advanced.matmul_into;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.full;
+
+fn probe_wrong_shape() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let a = full<Float>(&[2, 3], 1.0);
+    let b = full<Float>(&[3, 1], 2.0);
+    // Same number of elements as the result, but the axes are transposed.
+    let mut out = full<Float>(&[1, 2], -7.0);
+    matmul_into(&mut out, &a, &b);
+    out.rank() as Int
+}
+
+fn main() -> Int { probe_wrong_shape() }
