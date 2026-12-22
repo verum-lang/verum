@@ -97,15 +97,35 @@ pub fn equal_in_owner(
     owner: &str,
     limits: Limits,
 ) -> std::result::Result<bool, Error> {
+    equal_encoding(left, right, |function, mut sink| {
+        encode(function, owner, None, None, &[], limits, &mut sink)
+    })
+}
+
+/// Compare the complete parameter lists of two declarations in the same
+/// lexical scope. Binder names, bounds and refinements remain significant.
+pub fn equal_generic_parameters(
+    left: &[crate::GenericParam],
+    right: &[crate::GenericParam],
+    limits: Limits,
+) -> std::result::Result<bool, Error> {
+    equal_encoding(left, right, |parameters, mut sink| {
+        encode_input(&parameters, b"generic-parameters", limits, &mut sink)
+    })
+}
+
+fn equal_encoding<T: ?Sized>(
+    left: &T,
+    right: &T,
+    encode: impl Fn(&T, &mut dyn FnMut(&[u8])) -> Result<()>,
+) -> Result<bool> {
     if std::ptr::eq(left, right) {
         return Ok(true);
     }
     let mut original = List::new();
-    encode(left, owner, None, None, &[], limits, &mut |chunk| {
-        original.extend_from_slice(chunk)
-    })?;
+    encode(left, &mut |chunk| original.extend_from_slice(chunk))?;
     let mut remaining = Some(original.as_slice());
-    encode(right, owner, None, None, &[], limits, &mut |chunk| {
+    encode(right, &mut |chunk| {
         remaining = remaining.and_then(|tail| tail.strip_prefix(chunk));
     })?;
     Ok(remaining == Some(&[]))

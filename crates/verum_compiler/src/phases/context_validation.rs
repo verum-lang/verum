@@ -112,15 +112,32 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
-use verum_ast::decl::{ContextDecl, FunctionBody, FunctionDecl, ImplDecl, Item, ItemKind};
+use verum_ast::decl::{FunctionBody, FunctionDecl, ImplDecl, Item, ItemKind};
 use verum_ast::stmt::StmtKind;
 use verum_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use verum_ast::{Expr, ExprKind, Module, Stmt};
-use verum_common::{List, Text};
+use verum_common::{List, Set, Text};
 use verum_diagnostics::{Diagnostic, DiagnosticBuilder, Severity};
 use verum_types::di::{ContextGroup, ContextGroupRegistry, ContextRef};
 
 use super::{CompilationPhase, PhaseData, PhaseInput, PhaseMetrics, PhaseOutput};
+
+#[path = "context_imports.rs"]
+mod imports;
+#[path = "context_methods.rs"]
+mod methods;
+
+fn context_name(item: &Item, exported: bool) -> Option<&Text> {
+    use verum_ast::decl::{TypeDeclBody, Visibility};
+    let (name, visibility) = match &item.kind {
+        ItemKind::Context(c) => (&c.name, &c.visibility),
+        ItemKind::Protocol(p) if p.is_context => (&p.name, &p.visibility),
+        ItemKind::Type(t) if matches!(&t.body, TypeDeclBody::Protocol(p) if p.is_context) =>
+            (&t.name, &t.visibility),
+        _ => return None,
+    };
+    (!exported || *visibility == Visibility::Public).then_some(&name.name)
+}
 
 /// Context validation phase
 ///
@@ -132,6 +149,9 @@ use super::{CompilationPhase, PhaseData, PhaseInput, PhaseMetrics, PhaseOutput};
 pub struct ContextValidationPhase {
     /// Whether to allow undefined contexts (for partial compilation)
     allow_undefined: bool,
+    imported: Set<Text>,
+    forwarded: verum_common::Map<Text, Set<Text>>,
+    mounted_methods: methods::Mounted,
 }
 
 impl ContextValidationPhase {
@@ -139,6 +159,9 @@ impl ContextValidationPhase {
     pub fn new() -> Self {
         Self {
             allow_undefined: false,
+            imported: Set::new(),
+            forwarded: verum_common::Map::new(),
+            mounted_methods: methods::Mounted::new(),
         }
     }
 
@@ -146,6 +169,9 @@ impl ContextValidationPhase {
     pub fn with_undefined_allowed() -> Self {
         Self {
             allow_undefined: true,
+            imported: Set::new(),
+            forwarded: verum_common::Map::new(),
+            mounted_methods: methods::Mounted::new(),
         }
     }
 
@@ -214,13 +240,17 @@ impl ContextValidationPhase {
         let context_registry = self.build_context_group_registry(module);
 
         // Build context declaration registry for type checking
-        let context_decls = self.build_context_declaration_map(module);
+        let mut context_decls = self.imported.clone();
+        context_decls.extend(module.items.iter().filter_map(|item| {
+            context_name(item, false).cloned()
+        }));
 
         // Build function → required contexts map for transitive negative checking.
         // This allows checking that calling a function which requires context X
         // from a function that excludes context X is a compile-time error.
         let function_contexts =
             std::sync::Arc::new(self.build_function_contexts_map(module, &context_registry));
+        let methods = methods::index(module);
 
         // VERUM_TRACE_CTXVALID=1 — the phase's own account of itself.
         // Written because every layer below it looked correct while the
@@ -244,6 +274,7 @@ impl ContextValidationPhase {
                 &context_registry,
                 &context_decls,
                 &function_contexts,
+                &methods,
             ) {
                 Ok(item_warnings) => warnings.extend(item_warnings),
                 Err(item_errors) => errors.extend(item_errors),
@@ -611,29 +642,14 @@ impl ContextValidationPhase {
         map
     }
 
-    /// Build a map of context declarations for type checking
-    ///
-    /// Maps context names to their declarations to enable validation
-    /// of provided values against context interfaces.
-    fn build_context_declaration_map(&self, module: &Module) -> HashMap<String, ContextDecl> {
-        let mut context_decls = HashMap::new();
-
-        for item in &module.items {
-            if let ItemKind::Context(ctx_decl) = &item.kind {
-                context_decls.insert(ctx_decl.name.name.to_string(), ctx_decl.clone());
-            }
-        }
-
-        context_decls
-    }
-
     /// Validate contexts in an item with context information
     fn validate_item_with_context_info(
         &self,
         item: &Item,
         registry: &ContextGroupRegistry,
-        context_decls: &HashMap<String, ContextDecl>,
+        context_decls: &Set<Text>,
         function_contexts: &std::sync::Arc<HashMap<String, HashSet<String>>>,
+        methods: &methods::Index<'_>,
     ) -> Result<List<Diagnostic>, List<Diagnostic>> {
         match &item.kind {
             ItemKind::Function(func) => self.validate_function_with_context_info(
@@ -641,12 +657,15 @@ impl ContextValidationPhase {
                 registry,
                 context_decls,
                 function_contexts,
+                methods,
+                None,
             ),
             ItemKind::Impl(impl_decl) => self.validate_impl_with_context_info(
                 impl_decl,
                 registry,
                 context_decls,
                 function_contexts,
+                methods,
             ),
             _ => Ok(List::new()),
         }
@@ -657,8 +676,10 @@ impl ContextValidationPhase {
         &self,
         func: &FunctionDecl,
         registry: &ContextGroupRegistry,
-        _context_decls: &HashMap<String, ContextDecl>,
+        context_decls: &Set<Text>,
         function_contexts: &std::sync::Arc<HashMap<String, HashSet<String>>>,
+        methods: &methods::Index<'_>,
+        owner: Option<&ImplDecl>,
     ) -> Result<List<Diagnostic>, List<Diagnostic>> {
         tracing::debug!("Validating contexts in function: {}", func.name);
 
@@ -808,13 +829,14 @@ impl ContextValidationPhase {
 
                 // P2-8: Context type existence check
                 // Verify the context name matches a declared context type in the module.
-                if !self.allow_undefined && !_context_decls.contains_key(&context_name) {
+                if !self.allow_undefined && !context_decls.contains(&Text::from(context_name.as_str())) {
                     warnings.push(
                         DiagnosticBuilder::new(Severity::Warning)
                             .message(format!(
                                 "Context '{}' in function '{}' has no matching context declaration",
                                 context_name, func.name
                             ))
+                            .span(super::ast_span_to_diagnostic_span(ctx.span, None))
                             .help(format!(
                                 "Declare it: context {} {{ fn method(&self) -> T; }}",
                                 context_name
@@ -837,9 +859,9 @@ impl ContextValidationPhase {
         // Walk the function body to validate context usage
         match body {
             FunctionBody::Block(block) => {
-                for stmt in &block.stmts {
-                    context_validator.visit_stmt(stmt);
-                }
+                // The validator and unused-context collector must see the
+                // same tail, including calls in expression-only functions.
+                context_validator.visit_block(block);
             }
             FunctionBody::Expr(expr) => {
                 context_validator.visit_expr(expr);
@@ -847,7 +869,17 @@ impl ContextValidationPhase {
         }
 
         // Check for declared but unused contexts (warning)
-        let used_contexts = context_validator.find_used_contexts(body);
+        let mut used_contexts = context_validator.find_used_contexts(func, body, &self.forwarded);
+        if !(methods.is_empty() && self.mounted_methods.is_empty())
+            && !declared_contexts.is_subset(&used_contexts)
+        {
+            let passed = methods::forwarded(methods, &self.mounted_methods, func, owner, body);
+            used_contexts.extend(
+                imports::positive_contexts(func)
+                    .filter(|name| passed.contains(name))
+                    .map(Text::to_string),
+            );
+        }
 
         // Collect errors and warnings from validator
         for error in context_validator.errors {
@@ -953,8 +985,9 @@ impl ContextValidationPhase {
         &self,
         impl_decl: &ImplDecl,
         registry: &ContextGroupRegistry,
-        context_decls: &HashMap<String, ContextDecl>,
+        context_decls: &Set<Text>,
         function_contexts: &std::sync::Arc<HashMap<String, HashSet<String>>>,
+        methods: &methods::Index<'_>,
     ) -> Result<List<Diagnostic>, List<Diagnostic>> {
         let mut warnings = List::new();
         let mut errors = List::new();
@@ -966,6 +999,8 @@ impl ContextValidationPhase {
                     registry,
                     context_decls,
                     function_contexts,
+                    methods,
+                    Some(impl_decl),
                 ) {
                     Ok(w) => warnings.extend(w),
                     Err(e) => errors.extend(e),
@@ -1248,8 +1283,15 @@ impl ContextUsageValidator {
     }
 
     /// Find all contexts used in a function body (for unused context detection)
-    fn find_used_contexts(&self, body: &FunctionBody) -> HashSet<String> {
+    fn find_used_contexts(
+        &self,
+        caller: &FunctionDecl,
+        body: &FunctionBody,
+        forwarded: &verum_common::Map<Text, Set<Text>>,
+    ) -> HashSet<String> {
         let mut finder = ContextUsageFinder {
+            caller,
+            forwarded,
             used_contexts: HashSet::new(),
             function_contexts: self.function_contexts.as_ref(),
         };
@@ -1489,6 +1531,8 @@ impl Visitor for ContextUsageValidator {
 /// that requires it — context *forwarding*, where a `using [Ctx]` function
 /// passes `Ctx` on to a callee without ever spelling `Ctx` itself (T0239).
 struct ContextUsageFinder<'a> {
+    caller: &'a FunctionDecl,
+    forwarded: &'a verum_common::Map<Text, Set<Text>>,
     used_contexts: HashSet<String>,
     /// Function name → the contexts it requires, for forwarding detection.
     function_contexts: &'a HashMap<String, HashSet<String>>,
@@ -1556,6 +1600,12 @@ impl Visitor for ContextUsageFinder<'_> {
                             for ctx in callee_contexts {
                                 self.used_contexts.insert(ctx.clone());
                             }
+                        } else if let Some(names) = self.forwarded.get(&ident.name) {
+                            self.used_contexts.extend(
+                                imports::positive_contexts(self.caller)
+                                    .filter(|name| names.contains(name))
+                                    .map(Text::to_string),
+                            );
                         }
                     }
                 }

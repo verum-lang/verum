@@ -896,7 +896,8 @@ impl<'s> CompilationPipeline<'s> {
         self.current_pass = CompilerPass::Pass1Registration;
         info!("Pass 1: Registration phase");
 
-        for (path, source) in sources.iter() {
+        let mut context_inputs = List::new();
+        let parsed = sources.iter().try_for_each(|(path, source)| -> Result<()> {
             debug!("  Registering meta declarations from: {}", path.as_str());
 
             // Load source as a string (files are already loaded in sources map)
@@ -944,21 +945,6 @@ impl<'s> CompilationPipeline<'s> {
                     // through `phase_parse`, which is how it came to
                     // miss the architectural phase entirely (T0834).
                     self.on_module_parsed(&module)?;
-
-                    // Context validation — the same phase `build` runs.
-                    // `check_project` is a hand-rolled pipeline rather
-                    // than the orchestrated phase list, so it inherited
-                    // none of Phase 4c: measured 2026-09-03, a function
-                    // declaring `using [!Zlog]` and calling one that
-                    // requires `Zlog` produced a warning under `verum
-                    // build` and NOTHING under `verum check` — the
-                    // command whose entire job is to answer that
-                    // question. Guarded on Check so `build`, which runs
-                    // the phase from its own list, does not report
-                    // twice.
-                    if self.mode == CompilationMode::Check {
-                        self.phase_context_validation(&module);
-                    }
 
                     // Implicit prelude — user compiles only; stdlib
                     // bootstrap defines the prelude itself.
@@ -1010,6 +996,9 @@ impl<'s> CompilationPipeline<'s> {
                         self.session.emit_diagnostic(diag);
                     }
 
+                    if self.mode == CompilationMode::Check {
+                        context_inputs.push(path);
+                    }
                     self.modules.insert(path.clone(), Arc::new(module));
                 }
                 Err(errors) => {
@@ -1023,12 +1012,8 @@ impl<'s> CompilationPipeline<'s> {
                     debug!("  Skipping module {} due to parse errors", path.as_str());
                 }
             }
-        }
-
-        // Check for circular dependencies
-        if let Err(e) = self.meta_registry.check_circular_dependencies() {
-            return Err(anyhow::anyhow!("Circular dependency detected: {}", e));
-        }
+            Ok(())
+        });
 
         info!(
             "  Registered {} meta functions and {} macros",
@@ -1041,7 +1026,23 @@ impl<'s> CompilationPipeline<'s> {
         // Build export tables (public items) and extract contexts/protocols
         // for cross-file resolution. Enables `using [Context]` across file boundaries.
         info!("Pass 1.5: Module registration for cross-file resolution");
-        self.register_modules_for_cross_file_resolution()?;
+        let registration = self.register_modules_for_cross_file_resolution();
+
+        // Phase 4c needs the complete mount registry and the same source
+        // identity as type checking, even for files without a module header.
+        // Diagnose each successfully parsed check input exactly once, before
+        // propagating a failure in another file or in registration. Build
+        // runs this phase separately in its own validation pipeline.
+        for path in context_inputs {
+            if let Some(module) = self.modules.get(path) {
+                self.validate_context_for_owner(module, path.as_str());
+            }
+        }
+        parsed?;
+        if let Err(e) = self.meta_registry.check_circular_dependencies() {
+            return Err(anyhow::anyhow!("Circular dependency detected: {}", e));
+        }
+        registration?;
 
         self.session.finish_phase("Parsing and registration", &mut phase);
 
@@ -1645,7 +1646,7 @@ impl<'s> CompilationPipeline<'s> {
             {
                 first_err = Some(err);
             }
-            self.phase_context_validation(module);
+            self.validate_context_for_owner(module, path.as_str());
 
             let mut checker = TypeChecker::with_shared_methods(shared_inherent_methods.clone());
             let registry = self.configure_checker_inputs(&mut checker);

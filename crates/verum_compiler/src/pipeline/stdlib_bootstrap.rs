@@ -233,7 +233,9 @@ fn validate_core_module_local(
             tracing::warn!("stdlib meta evaluation: {}", e);
         }
 
-        diagnostics.extend(CompilationPipeline::validate_context_local(session, ast_module));
+        diagnostics.extend(CompilationPipeline::validate_context_local(
+            session, ast_module, source_owner, None,
+        ));
         CompilationPipeline::validate_send_sync_local(ast_module);
 
         if let Err(e) = CompilationPipeline::validate_ffi_local(ast_module) {

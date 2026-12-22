@@ -1,0 +1,648 @@
+//! Positive forwarding evidence for the unused-context lint only. Never use
+//! this syntactic index to validate a call or discharge a negative obligation.
+use super::imports::positive_contexts;
+use verum_ast::{
+    Block, Expr, ExprKind, FunctionDecl, FunctionParamKind, GenericArg, GenericParam, ImplDecl,
+    Item, ItemKind, Module, PathSegment, Pattern, PatternKind, Span, StmtKind, Type, TypeDecl,
+    TypeDeclBody, TypeKind, Visibility,
+    decl::{FunctionBody, ImplItemKind, ImplKind, ProtocolItemKind},
+    source_definition::{Limits, equal_generic_parameters},
+    ty::{GenericParamKind, TypeBoundKind},
+    visitor::{IterativeCallbacks, IterativeVisitor, VisitControl},
+};
+use verum_common::{List, Map, Maybe, Set, Text};
+
+struct Member<'a> {
+    block: &'a ImplDecl,
+    func: &'a FunctionDecl,
+    whole_owner: bool,
+}
+type Methods<'a> = Map<Text, Maybe<Member<'a>>>;
+pub(super) struct Index<'a> {
+    types: Map<Text, &'a TypeDecl>,
+    methods: Map<Text, Methods<'a>>,
+}
+
+impl Index<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.methods.is_empty()
+            && !self
+                .types
+                .values()
+                .any(|ty| matches!(ty.body, TypeDeclBody::Protocol(_)))
+    }
+}
+
+// Keep only the dispatch shape and re-bound requirements of mounted methods.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Receiver {
+    Static,
+    Value,
+    Bound,
+}
+pub(super) struct Signature {
+    pub(super) receiver: Receiver,
+    pub(super) arity: usize,
+    pub(super) owner_arity: usize,
+    pub(super) contexts: Set<Text>,
+}
+pub(super) type Mounted = Map<Text, Map<Text, Signature>>;
+
+fn nominal(ty: &Type) -> Maybe<(&Text, usize)> {
+    let (base, arity) = match &ty.kind {
+        TypeKind::Generic { base, args } => (base.as_ref(), args.len()),
+        _ => (ty, 0),
+    };
+    let TypeKind::Path(path) = &base.kind else {
+        return None;
+    };
+    Some((&path.as_ident()?.name, arity))
+}
+
+fn owner_type(block: &ImplDecl) -> &Type {
+    match &block.kind {
+        ImplKind::Inherent(ty) | ImplKind::Protocol { for_type: ty, .. } => ty,
+    }
+}
+
+pub(super) fn target(block: &ImplDecl) -> Maybe<&Text> {
+    let (name, _) = nominal(owner_type(block))?;
+    (!block.generics.iter().any(|p| generic_name(p) == Some(name))).then_some(name)
+}
+
+fn generic_name(parameter: &GenericParam) -> Maybe<&Text> {
+    use GenericParamKind::*;
+    match &parameter.kind {
+        Type { name, .. }
+        | HigherKinded { name, .. }
+        | KindAnnotated { name, .. }
+        | Const { name, .. }
+        | Meta { name, .. }
+        | Context { name }
+        | Level { name } => Some(&name.name),
+        Lifetime { .. } => None,
+    }
+}
+
+// Only a direct implementation over the declaration's whole parameter
+// telescope is evidence. A restricted Shape<Int> is not a Shape<T> method.
+fn covers_owner(block: &ImplDecl, decl: &TypeDecl) -> bool {
+    let arity = decl.generics.len();
+    if block.specialize_attr.is_some()
+        || block.generic_where_clause.is_some()
+        || block.meta_where_clause.is_some()
+        || block.generics.len() != arity
+        || (arity != 0
+            && equal_generic_parameters(
+                block.generics.as_slice(),
+                decl.generics.as_slice(),
+                Limits::default(),
+            ) != Ok(true))
+    {
+        return false;
+    }
+    match &owner_type(block).kind {
+        TypeKind::Path(_) => arity == 0,
+        TypeKind::Generic { args, .. } => {
+            args.len() == arity
+                && args.iter().zip(block.generics.iter()).all(|(arg, param)| {
+                    let name = match arg {
+                        GenericArg::Type(ty) => {
+                            nominal(ty).filter(|(_, n)| *n == 0).map(|(name, _)| name)
+                        }
+                        GenericArg::Const(expr) => match &expr.kind {
+                            ExprKind::Path(path) => path.as_ident().map(|id| &id.name),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    name.is_some() && name == generic_name(param)
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn index(module: &Module) -> Index<'_> {
+    selected(module, |_| true)
+}
+
+fn selected(module: &Module, include: impl Fn(&TypeDecl) -> bool) -> Index<'_> {
+    let mut types = Map::new();
+    let mut methods = Map::<Text, Methods<'_>>::new();
+    for item in &module.items {
+        if let ItemKind::Type(ty) = &item.kind
+            && include(ty)
+            && !matches!(ty.body, TypeDeclBody::Alias(_))
+        {
+            types.insert(ty.name.name.clone(), ty);
+        }
+    }
+    for item in &module.items {
+        let ItemKind::Impl(block) = &item.kind else {
+            continue;
+        };
+        let Some(name) = target(block) else {
+            continue;
+        };
+        let Some(declaration) = types.get(name) else {
+            continue;
+        };
+        let mut whole_owner = None;
+        let entries = methods.entry(name.clone()).or_default();
+        for item in &block.items {
+            let ImplItemKind::Function(func) = &item.kind else {
+                continue;
+            };
+            // Even an overload without requirements makes this name ambiguous.
+            let eligible = block.specialize_attr.is_none()
+                && func.generic_where_clause.is_none()
+                && func.meta_where_clause.is_none();
+            entries
+                .entry(func.name.name.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert_with(|| {
+                    eligible.then(|| Member {
+                        block,
+                        func,
+                        whole_owner: *whole_owner
+                            .get_or_insert_with(|| covers_owner(block, declaration)),
+                    })
+                });
+        }
+    }
+    Index { types, methods }
+}
+
+fn has_self(func: &FunctionDecl) -> bool {
+    func.params
+        .first()
+        .is_some_and(|p| p.kind.receiver_type_spelling().is_some())
+}
+
+fn protocol_member<'a>(decl: &'a TypeDecl, name: &Text) -> Maybe<&'a FunctionDecl> {
+    let TypeDeclBody::Protocol(p) = &decl.body else {
+        return None;
+    };
+    if p.is_context || !p.extends.is_empty() {
+        return None;
+    }
+    let mut matches = p.items.iter().filter_map(|item| match &item.kind {
+        ProtocolItemKind::Function { decl, .. } if decl.name.name == *name => Some(decl),
+        _ => None,
+    });
+    let first = matches.next()?;
+    (matches.next().is_none() && has_self(first)).then_some(first)
+}
+
+pub(super) fn public_methods<'a>(
+    module: &'a Module,
+    owners: &Set<Text>,
+) -> List<(Text, Receiver, usize, &'a FunctionDecl)> {
+    let index = selected(module, |ty| {
+        ty.visibility == Visibility::Public && owners.contains(&ty.name.name)
+    });
+    let mut found = List::new();
+    for (name, ty) in &index.types {
+        if let TypeDeclBody::Protocol(p) = &ty.body {
+            for item in &p.items {
+                if let ProtocolItemKind::Function { decl, .. } = &item.kind
+                    && let Some(func) = protocol_member(*ty, &decl.name.name)
+                    && !func.contexts.is_empty()
+                    && func.generics.is_empty()
+                {
+                    found.push((name.clone(), Receiver::Bound, ty.generics.len(), func));
+                }
+            }
+        }
+    }
+    for (name, methods) in index.methods {
+        for Member {
+            block,
+            func,
+            whole_owner,
+        } in methods.values().flatten()
+        {
+            if matches!(block.kind, ImplKind::Inherent(_))
+                && *whole_owner
+                && index
+                    .types
+                    .get(&name)
+                    .is_some_and(|ty| ty.generics.is_empty())
+                && func.visibility == Visibility::Public
+                && func.generics.is_empty()
+                && !func.contexts.is_empty()
+            {
+                let receiver = if has_self(func) {
+                    Receiver::Value
+                } else {
+                    Receiver::Static
+                };
+                found.push((name.clone(), receiver, 0, *func));
+            }
+        }
+    }
+    found
+}
+
+struct Binding {
+    owner: Text,
+    arity: usize,
+    declaration: Span,
+    scope: Span,
+}
+
+struct Calls<'a> {
+    methods: &'a Index<'a>,
+    mounted: &'a Mounted,
+    owner: Maybe<&'a ImplDecl>,
+    caller: &'a FunctionDecl,
+    bindings: Map<Text, Binding>,
+    generic_names: Set<Text>,
+    shadowed: Set<Text>,
+    // A later pattern can make an earlier syntactic match ambiguous. Keep
+    // both names until the complete body has been walked.
+    candidates: List<(Maybe<Text>, Maybe<Text>, &'a Text)>,
+}
+
+fn bare(expr: &Expr) -> Maybe<&Text> {
+    let ExprKind::Path(path) = &expr.kind else {
+        return None;
+    };
+    Some(&path.as_ident()?.name)
+}
+
+fn self_path(expr: &Expr) -> bool {
+    matches!(&expr.kind,ExprKind::Path(path) if matches!(path.segments.as_slice(), [PathSegment::SelfValue]))
+}
+
+impl<'a> Calls<'a> {
+    fn bind(&mut self, pattern: &Pattern, ty: Maybe<&Type>, value: Maybe<&Expr>, scope: Span) {
+        let PatternKind::Ident {
+            name,
+            subpattern: None,
+            by_ref: false,
+            ..
+        } = &pattern.kind
+        else {
+            return;
+        };
+        let ty = if let Some(ty) = ty {
+            nominal(ty)
+        } else {
+            value
+                .and_then(|v| self.constructor(v))
+                .map(|owner| (owner, 0))
+        };
+        let Some((owner, arity)) = ty else { return };
+        let binding = Binding {
+            owner: owner.clone(),
+            arity,
+            declaration: pattern.span,
+            scope,
+        };
+        if self.bindings.insert(name.name.clone(), binding).is_some() {
+            self.shadowed.insert(name.name.clone());
+        }
+    }
+
+    // Infer an unannotated let solely for a unique local static declaration
+    // whose return type is literally Self. Names such as new carry no weight.
+    fn constructor<'b>(&self, value: &'b Expr) -> Maybe<&'b Text> {
+        let ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            type_args,
+        } = &value.kind
+        else {
+            return None;
+        };
+        let owner = bare(receiver)?;
+        let Member {
+            block,
+            func: f,
+            whole_owner,
+        } = self
+            .methods
+            .methods
+            .get(owner)?
+            .get(&method.name)?
+            .as_ref()?;
+        if !matches!(block.kind, ImplKind::Inherent(_))
+            || !whole_owner
+            || !block.generics.is_empty()
+            || has_self(f)
+            || !f.generics.is_empty()
+            || !type_args.is_empty()
+            || args.len() != f.params.len()
+        {
+            return None;
+        }
+        let TypeKind::Path(path) = &f.return_type.as_ref()?.kind else {
+            return None;
+        };
+        (matches!(path.segments.as_slice(), [PathSegment::SelfValue])
+            || path.as_ident().is_some_and(|id| id.as_str() == "Self"))
+        .then_some(owner)
+    }
+
+    fn bound(&self, name: &Text) -> Maybe<&Text> {
+        let mut generics = self
+            .caller
+            .generics
+            .iter()
+            .chain(
+                self.owner
+                    .into_iter()
+                    .flat_map(|block| block.generics.iter()),
+            )
+            .filter(|p| generic_name(p) == Some(name));
+        let GenericParamKind::Type { bounds, .. } = &generics.next()?.kind else {
+            return None;
+        };
+        let [bound] = bounds.as_slice() else {
+            return None;
+        };
+        let TypeBoundKind::Protocol(path) = &bound.kind else {
+            return None;
+        };
+        if generics.next().is_some() {
+            return None;
+        }
+        Some(&path.as_ident()?.name)
+    }
+
+    fn field(&self, name: &Text) -> Maybe<(&Text, usize)> {
+        let decl = self.methods.types.get(target(self.owner?)?)?;
+        let TypeDeclBody::Record(fields) = &decl.body else {
+            return None;
+        };
+        let mut matching = fields.iter().filter(|field| field.name.name == *name);
+        let (head, arity) = nominal(&matching.next()?.ty)?;
+        // The field belongs to the type's lexical scope. Its binder
+        // can be renamed in the impl, or shadow a concrete type here.
+        if matching.next().is_some() || decl.generics.iter().any(|p| generic_name(p) == Some(head))
+        {
+            return None;
+        }
+        Some((head, arity))
+    }
+
+    fn requirements(
+        &self,
+        owner: &Text,
+        arity: usize,
+        kind: Receiver,
+        method: &Text,
+        args: usize,
+        type_args: usize,
+        on_self: bool,
+    ) -> Maybe<List<&'a Text>> {
+        if !on_self && self.generic_names.contains(owner) {
+            return None;
+        }
+        if let Some(mounted) = self.mounted.get(owner) {
+            let signature = mounted.get(method)?;
+            return (!on_self
+                && arity == 0
+                && type_args == 0
+                && signature.receiver == kind
+                && signature.arity == args
+                && signature.owner_arity == arity)
+                .then(|| signature.contexts.iter().collect());
+        }
+        let ty = self.methods.types.get(owner)?;
+        if ty.generics.len() != arity && !on_self {
+            return None;
+        }
+        let func = if kind == Receiver::Bound {
+            protocol_member(ty, method)?
+        } else {
+            let Member {
+                block,
+                func,
+                whole_owner,
+            } = self.methods.methods.get(owner)?.get(method)?.as_ref()?;
+            if on_self {
+                if !self
+                    .owner
+                    .is_some_and(|caller| std::ptr::eq(caller, *block))
+                {
+                    return None;
+                }
+            } else if !whole_owner {
+                return None;
+            }
+            if let ImplKind::Protocol {
+                protocol,
+                protocol_args,
+                ..
+            } = &block.kind
+            {
+                // A protocol method on a field needs both the exact local
+                // implementation and its protocol contract in scope.
+                let protocol = &protocol.as_ident()?.name;
+                if kind != Receiver::Value {
+                    return None;
+                }
+                let contract = if let Some(decl) = self.methods.types.get(protocol) {
+                    let member = protocol_member(decl, method)?;
+                    if member.params.len() != func.params.len()
+                        || decl.generics.len() != protocol_args.len()
+                    {
+                        return None;
+                    }
+                    positive_contexts(member).collect::<Set<_>>()
+                } else {
+                    let signature = self.mounted.get(protocol)?.get(method)?;
+                    if signature.receiver != Receiver::Bound
+                        || signature.arity != args
+                        || signature.owner_arity != protocol_args.len()
+                    {
+                        return None;
+                    }
+                    signature.contexts.iter().collect()
+                };
+                if !positive_contexts(func).all(|ctx| contract.contains(&ctx)) {
+                    return None;
+                }
+            }
+            *func
+        };
+        let instance = kind != Receiver::Static;
+        (has_self(func) == instance
+            && func.params.len() == args + usize::from(instance)
+            && (type_args == 0 || type_args == func.generics.len()))
+        .then(|| positive_contexts(func).collect())
+    }
+
+    fn observe(
+        &mut self,
+        receiver: &Expr,
+        method: &Text,
+        args: usize,
+        type_args: usize,
+    ) -> Maybe<()> {
+        let (owner, arity, kind, on_self, variable) = match &receiver.kind {
+            ExprKind::Path(_) if self_path(receiver) && has_self(self.caller) => {
+                (target(self.owner?)?, 0, Receiver::Value, true, None)
+            }
+            ExprKind::Path(_) => {
+                let name = bare(receiver)?;
+                if name.as_str() == "Self" {
+                    (target(self.owner?)?, 0, Receiver::Static, true, None)
+                } else if let Some(binding) = self.bindings.get(name) {
+                    if !binding.scope.contains(receiver.span) {
+                        return None;
+                    }
+                    if let Some(protocol) = self.bound(&binding.owner) {
+                        (protocol, 0, Receiver::Bound, false, Some(name))
+                    } else {
+                        (
+                            &binding.owner,
+                            binding.arity,
+                            Receiver::Value,
+                            false,
+                            Some(name),
+                        )
+                    }
+                } else {
+                    (name, 0, Receiver::Static, false, None)
+                }
+            }
+            ExprKind::TypeExpr(ty) => {
+                let (name, arity) = nominal(ty)?;
+                (name, arity, Receiver::Static, false, None)
+            }
+            ExprKind::Field { expr, field } if has_self(self.caller) && self_path(expr) => {
+                let (name, arity) = self.field(&field.name)?;
+                (name, arity, Receiver::Value, false, None)
+            }
+            _ => return None,
+        };
+        let requirements =
+            self.requirements(owner, arity, kind, method, args, type_args, on_self)?;
+        let owner = (!on_self).then(|| owner.clone());
+        for ctx in requirements {
+            self.candidates
+                .push((owner.clone(), variable.cloned(), ctx));
+        }
+        Some(())
+    }
+}
+
+impl IterativeCallbacks for Calls<'_> {
+    fn enter_item(&mut self, _: &Item) -> VisitControl {
+        VisitControl::Prune
+    }
+
+    fn enter_block(&mut self, block: &Block) -> VisitControl {
+        for stmt in &block.stmts {
+            if let StmtKind::Let { pattern, ty, value } = &stmt.kind {
+                let mut scope = block.span;
+                scope.start = stmt.span.end;
+                self.bind(pattern, ty.as_ref(), value.as_ref(), scope);
+            }
+        }
+        VisitControl::Descend
+    }
+
+    fn enter_pattern(&mut self, pat: &Pattern) -> VisitControl {
+        // Conservatively reject the whole function on any local shadow,
+        // including destructuring, closures and match arms.
+        if let PatternKind::Ident {
+            name,
+            subpattern: None,
+            ..
+        } = &pat.kind
+        {
+            if self.methods.types.contains_key(&name.name)
+                || self.mounted.contains_key(&name.name)
+                || self
+                    .bindings
+                    .get(&name.name)
+                    .is_some_and(|binding| binding.declaration != pat.span)
+            {
+                self.shadowed.insert(name.name.clone());
+            }
+            return VisitControl::Prune;
+        }
+        for name in self.methods.types.keys().chain(self.mounted.keys()) {
+            if pat.binds_name(name.as_str()) {
+                self.shadowed.insert(name.clone());
+            }
+        }
+        for (name, binding) in &self.bindings {
+            if binding.declaration != pat.span && pat.binds_name(name.as_str()) {
+                self.shadowed.insert(name.clone());
+            }
+        }
+        VisitControl::Prune
+    }
+
+    fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
+        if let ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            type_args,
+        } = &expr.kind
+        {
+            self.observe(receiver, &method.name, args.len(), type_args.len());
+        }
+        VisitControl::Descend
+    }
+}
+
+pub(super) fn forwarded(
+    methods: &Index<'_>,
+    mounted: &Mounted,
+    caller: &FunctionDecl,
+    owner: Maybe<&ImplDecl>,
+    body: &FunctionBody,
+) -> Set<Text> {
+    let generic_names = caller
+        .generics
+        .iter()
+        .chain(owner.into_iter().flat_map(|block| block.generics.iter()))
+        .filter_map(generic_name)
+        .cloned()
+        .collect();
+    let mut calls = Calls {
+        methods,
+        mounted,
+        owner,
+        caller,
+        generic_names,
+        bindings: Map::new(),
+        shadowed: Set::new(),
+        candidates: List::new(),
+    };
+    for param in &caller.params {
+        if let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind {
+            calls.bind(pattern, Some(ty), None, caller.span);
+            calls.enter_pattern(pattern);
+        }
+    }
+    let mut walker = IterativeVisitor::new(calls);
+    let result = match body {
+        FunctionBody::Block(block) => walker.traverse_block(block),
+        FunctionBody::Expr(expr) => walker.traverse_expr(expr),
+    };
+    if result.is_err() {
+        return Set::new();
+    }
+    let calls = walker.into_inner();
+    calls
+        .candidates
+        .into_iter()
+        .filter(|(owner, variable, _)| {
+            owner
+                .iter()
+                .chain(variable.iter())
+                .all(|name| !calls.shadowed.contains(name))
+        })
+        .map(|(_, _, ctx)| ctx.clone())
+        .collect()
+}

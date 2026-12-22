@@ -1503,6 +1503,8 @@ impl<'s> CompilationPipeline<'s> {
     pub(super) fn validate_context_local(
         session: &crate::Session,
         module: &Module,
+        owner: &str,
+        metadata: Option<&super::StdlibMetadataState>,
     ) -> Vec<verum_diagnostics::Diagnostic> {
         use crate::phases::context_validation::ContextValidationPhase;
 
@@ -1524,7 +1526,22 @@ impl<'s> CompilationPipeline<'s> {
             .as_str()
             .to_string();
 
-        let phase = ContextValidationPhase::new();
+        let phase = ContextValidationPhase::new().with_mounts(
+            module, owner, &session.module_registry().read(), |source, name| {
+                let Some(index) = metadata.and_then(|state| state.get()) else { return false };
+                let leaf = verum_common::Text::from(name);
+                let key = verum_common::qualified_name::qualify_module_name(source, name);
+                if index.context_declaring_modules().get(&leaf).is_some_and(|module| module == source)
+                    && index.context_decl_nodes().get(&leaf).is_some_and(|decl| decl.visibility == verum_ast::Visibility::Public)
+                {
+                    return true;
+                }
+                index.type_is_public(&key) == Some(true)
+                    && (index.declared_context_owners().contains(&key)
+                        || matches!(index.get_type(&key).and_then(|d| d.source_declaration.as_ref()).map(|d| &d.body),
+                            Some(verum_ast::TypeDeclBody::Protocol(p)) if p.is_context))
+            },
+        );
         match phase.validate_module_public(module) {
             Ok(warnings) => {
                 let elapsed = t0.elapsed();
@@ -1535,7 +1552,15 @@ impl<'s> CompilationPipeline<'s> {
                         elapsed.as_secs_f64() * 1000.0
                     );
                     for w in warnings.iter() {
-                        warn!("Context: {}", w.message());
+                        // Several impls can have a method called "forward".
+                        // Keep its source location even in a parallel bake.
+                        if let Some(location) = w.primary_span().filter(|s| !s.file.starts_with("<")) {
+                            warn!("{location}: {}", w.message());
+                        } else if !owner.is_empty() {
+                            warn!("{owner}: {}", w.message());
+                        } else {
+                            warn!("{}", w.message());
+                        }
                     }
                 }
             }
@@ -1561,7 +1586,13 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     pub(super) fn phase_context_validation(&self, module: &Module) {
-        for diag in Self::validate_context_local(self.session, module) {
+        let owner = verum_vbc::codegen::VbcCodegen::resolve_full_module_path(module, "")
+            .unwrap_or_default();
+        self.validate_context_for_owner(module, &owner);
+    }
+
+    pub(super) fn validate_context_for_owner(&self, module: &Module, owner: &str) {
+        for diag in Self::validate_context_local(self.session, module, owner, Some(&self.stdlib_metadata)) {
             self.session.emit_diagnostic(diag);
         }
     }
