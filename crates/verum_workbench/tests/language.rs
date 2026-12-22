@@ -13,6 +13,69 @@ fn studio(root: &std::path::Path) -> Studio {
 }
 
 #[tokio::test]
+async fn proposal_retains_the_new_vbc_selector_range_and_help() {
+    let root = tempfile::tempdir().unwrap();
+    let studio = studio(root.path());
+    let before = "fn previous() -> Int { @vbc(SUM, 1) }\n";
+    let prefix = "fn added() -> Int { /* 📦 */ @vbc(";
+    let after = format!("{before}{prefix}SUM, 1) }}\n");
+    let start = prefix.encode_utf16().count();
+    let end = start + "SUM".len();
+    let range = json!({
+        "start": {"line": 1, "character": start},
+        "end": {"line": 1, "character": end}
+    });
+
+    let analysis = studio
+        .call("language.request", json!({"path":"main.vr", "source":after}))
+        .await
+        .unwrap();
+    let added = analysis["result"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["range"] == range && d["code"] == "E433" && d["severity"] == 1)
+        .unwrap_or_else(|| panic!("missing selector error: {analysis}"));
+    let guidance = &added["data"]["verum"];
+    assert!(guidance["help"].as_array().unwrap().iter().any(|h| {
+        h.as_str().is_some_and(|s| s.contains("TENSOR_GET_SCALAR"))
+    }));
+
+    let verdict = studio
+        .call(
+            "proposal.verify",
+            json!({"path":"main.vr", "before":before, "source":after}),
+        )
+        .await
+        .unwrap();
+    let check = &verdict["type_check"];
+    assert_eq!(check["ok"], false, "{verdict}");
+    assert_eq!(check["errors_before"], 1);
+    assert_eq!(check["errors_after"], 2);
+    let errors = check["new_diagnostics"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{check}");
+    let error = &errors[0];
+    assert_eq!(error["code"], "E433");
+    assert_eq!(error["message"], added["message"]);
+    assert_eq!(error["line"], 2);
+    assert_eq!(error["column"], start + 1);
+    assert_eq!(error["end_line"], 2);
+    assert_eq!(error["end_column"], end + 1);
+    assert_eq!(error["help"], guidance["help"]);
+    assert_eq!(error["notes"], guidance["notes"]);
+
+    let unchanged = studio
+        .call(
+            "proposal.verify",
+            json!({"path":"main.vr", "before":after, "source":after}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged["type_check"]["errors_after"], 2);
+    assert_eq!(unchanged["type_check"]["new_diagnostics"], json!([]));
+}
+
+#[tokio::test]
 async fn private_field_diagnostic_points_to_its_provider_and_accepts_its_public_peer() {
     let root = tempfile::tempdir().unwrap();
     let provider = root.path().join("provider.vr");

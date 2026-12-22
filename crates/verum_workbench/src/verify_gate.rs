@@ -16,7 +16,9 @@
 //!
 //! Solver-agnostic by construction: never mentions third-party SMT backend names.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tower_lsp::lsp_types::Range;
 use verum_ast::{
     FileId, Item, ItemKind, Module,
     attr::Attribute,
@@ -61,12 +63,71 @@ pub struct ProposalSummary {
     pub proof_regression: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// Local errors use one-based lines and UTF-16 columns. The end is exclusive.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Hash)]
 pub struct ProposalTypeDiagnostic {
     pub line: u32,
     pub column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
     pub code: Option<Text>,
     pub message: Text,
+    pub notes: List<Text>,
+    pub help: List<Text>,
+}
+
+fn local_errors(snapshot: &Value) -> serde_json::Result<List<ProposalTypeDiagnostic>> {
+    let mut errors = List::new();
+    for d in snapshot["diagnostics"].as_array().into_iter().flatten() {
+        if d["severity"] != 1 {
+            continue;
+        }
+        let range = Range::deserialize(&d["range"])?;
+        let messages = |key: &str| {
+            d["data"]["verum"]
+                .get(key)
+                .map(List::<Text>::deserialize)
+                .transpose()
+                .map(Option::unwrap_or_default)
+        };
+        errors.push(ProposalTypeDiagnostic {
+            line: range.start.line + 1,
+            column: range.start.character + 1,
+            end_line: range.end.line + 1,
+            end_column: range.end.character + 1,
+            code: d["code"]
+                .as_str()
+                .map(Text::from)
+                .or_else(|| d["code"].as_i64().map(|n| Text::from(n.to_string()))),
+            message: Text::deserialize(&d["message"])?,
+            notes: messages("notes")?,
+            help: messages("help")?,
+        });
+    }
+    Ok(errors)
+}
+
+pub(crate) fn new_type_diagnostics(
+    previous: Option<&Value>,
+    current: &Value,
+) -> serde_json::Result<List<ProposalTypeDiagnostic>> {
+    // Consume each prior occurrence once. A matching message at another
+    // selector must not suppress a new error. Keep the checker's order.
+    let mut counts = Map::<ProposalTypeDiagnostic, usize>::new();
+    if let Some(previous) = previous {
+        for error in local_errors(previous)? {
+            *counts.entry(error).or_default() += 1;
+        }
+    }
+    let mut errors = local_errors(current)?;
+    errors.retain(|error| match counts.get_mut(error) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            false
+        }
+        _ => true,
+    });
+    Ok(errors)
 }
 
 #[derive(Clone, Debug, Serialize)]

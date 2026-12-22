@@ -581,60 +581,25 @@ impl Studio {
                             after_snap["error_count"].as_u64().unwrap_or(0) as usize;
                         let ok = after_snap["ok"].as_bool().unwrap_or(false);
                         let elapsed_ms = after_snap["elapsed_ms"].as_u64().unwrap_or(0);
-                        let (errors_before, before_msgs) = if let Some(ref prev_src) = before {
-                            match self
-                                .language
+                        let previous = if let Some(prev_src) = before {
+                            self.language
                                 .check_snapshot(
                                     full_path,
-                                    Text::from(prev_src.as_str()),
+                                    Text::from(prev_src),
                                     verum_common::source_mode::SourceMode::Source,
                                     check_budget,
                                 )
                                 .await
-                            {
-                                Ok(prev_snap) => {
-                                    let count =
-                                        prev_snap["error_count"].as_u64().unwrap_or(0) as usize;
-                                    let msgs: verum_common::Set<Text> = prev_snap["diagnostics"]
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .filter_map(|d| d["message"].as_str().map(Text::from))
-                                        .collect();
-                                    (count, msgs)
-                                }
-                                Err(_) => (0, verum_common::Set::new()),
-                            }
+                                .ok()
                         } else {
-                            (0, verum_common::Set::new())
+                            None
                         };
-                        let mut new_diagnostics = List::new();
-                        if let Some(diags) = after_snap["diagnostics"].as_array() {
-                            for d in diags {
-                                if d["severity"].as_u64() != Some(1) {
-                                    continue;
-                                }
-                                let msg = d["message"].as_str().unwrap_or("");
-                                if before_msgs.contains(&Text::from(msg)) {
-                                    continue;
-                                }
-                                let line = d["range"]["start"]["line"].as_u64().unwrap_or(0) as u32
-                                    + 1;
-                                let column =
-                                    d["range"]["start"]["character"].as_u64().unwrap_or(0) as u32
-                                        + 1;
-                                let code = d["code"]
-                                    .as_str()
-                                    .map(Text::from)
-                                    .or_else(|| d["code"].as_i64().map(|n| Text::from(n.to_string())));
-                                new_diagnostics.push(verify_gate::ProposalTypeDiagnostic {
-                                    line,
-                                    column,
-                                    code,
-                                    message: Text::from(msg),
-                                });
-                            }
-                        }
+                        let errors_before = previous.as_ref()
+                            .and_then(|snapshot| snapshot["error_count"].as_u64())
+                            .unwrap_or(0) as usize;
+                        let new_diagnostics = verify_gate::new_type_diagnostics(
+                            previous.as_ref(), &after_snap,
+                        )?;
                         verdict.type_check = Some(verify_gate::ProposalTypeCheckDelta {
                             ok,
                             errors_before,
