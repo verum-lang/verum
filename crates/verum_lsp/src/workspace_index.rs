@@ -8,7 +8,7 @@ use dashmap::DashMap;
 use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::*;
 use verum_ast::{ItemKind, Module};
-use verum_common::Set;
+use verum_common::{List, Map, Set, Text};
 
 use crate::document::{DocumentState, DocumentStore};
 use crate::position_utils::ast_span_to_range;
@@ -48,34 +48,96 @@ pub struct MountInfo {
     pub range: Range,
 }
 
+struct IndexedModule {
+    name: Text,
+    discovered: bool,
+    open: bool,
+}
+
+/// Both directions change under one lock. Disk discovery and buffer lifetime
+/// are independent, including when a file is open across a rescan.
+#[derive(Default)]
+struct ModulePaths {
+    root: Option<PathBuf>,
+    by_uri: Map<Url, IndexedModule>,
+    by_name: Map<Text, List<Url>>,
+}
+
+impl ModulePaths {
+    fn register(&mut self, uri: Url, entry: IndexedModule) {
+        self.by_name
+            .entry(entry.name.clone())
+            .or_default()
+            .push(uri.clone());
+        self.by_uri.insert(uri, entry);
+    }
+
+    fn open(&mut self, uri: &Url) {
+        if let Some(entry) = self.by_uri.get_mut(uri) {
+            entry.open = true;
+            return;
+        }
+        // Virtual buffers and files outside the project still contribute
+        // symbols, but have no workspace-relative mount identity.
+        let Some(root) = self.root.as_deref() else {
+            return;
+        };
+        let Some(name) = uri
+            .to_file_path()
+            .ok()
+            .and_then(|path| WorkspaceIndex::path_to_module_name(root, &path))
+        else {
+            return;
+        };
+        self.register(
+            uri.clone(),
+            IndexedModule {
+                name,
+                discovered: false,
+                open: true,
+            },
+        );
+    }
+
+    fn close(&mut self, uri: &Url) {
+        let Some(entry) = self.by_uri.get_mut(uri) else {
+            return;
+        };
+        if entry.discovered {
+            entry.open = false;
+            return;
+        }
+        let name = self.by_uri.remove(uri).unwrap().name;
+        if let Some(candidates) = self.by_name.get_mut(&name) {
+            candidates.retain(|candidate| candidate != uri);
+            if candidates.is_empty() {
+                self.by_name.remove(&name);
+            }
+        }
+    }
+}
+
 /// Workspace-wide index for cross-file navigation
 pub struct WorkspaceIndex {
-    /// Map from file URI to module name
-    uri_to_module: DashMap<Url, String>,
-    /// Map from module name to file URI
-    module_to_uri: DashMap<String, Url>,
+    paths: parking_lot::RwLock<ModulePaths>,
     /// Exported symbols: symbol name -> locations across workspace
     exports: DashMap<String, Vec<SymbolLocation>>,
     /// Mount graph: file URI -> list of mount statements
     mount_graph: DashMap<Url, Vec<MountInfo>>,
-    /// Workspace root path
-    workspace_root: parking_lot::RwLock<Option<PathBuf>>,
 }
 
 impl WorkspaceIndex {
     /// Create a new empty workspace index
     pub fn new() -> Self {
         Self {
-            uri_to_module: DashMap::new(),
-            module_to_uri: DashMap::new(),
+            paths: Default::default(),
             exports: DashMap::new(),
             mount_graph: DashMap::new(),
-            workspace_root: parking_lot::RwLock::new(None),
         }
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.workspace_root.read().is_some()
+        self.paths.read().root.is_some()
     }
 
     /// Remove facts derived from an old open-document revision. The file's
@@ -83,52 +145,48 @@ impl WorkspaceIndex {
     pub fn clear_document(&self, uri: &Url) {
         self.remove_exports_for_uri(uri);
         self.mount_graph.remove(uri);
+        self.paths.write().close(uri);
     }
 
     /// Initialize the workspace index by scanning for .vr files
     pub fn initialize(&self, workspace_root: &Path) {
-        *self.workspace_root.write() = Some(workspace_root.to_path_buf());
         tracing::info!("Initializing workspace index at: {:?}", workspace_root);
-
-        // Scan for .vr files recursively
+        let mut next = ModulePaths {
+            root: Some(workspace_root.to_path_buf()),
+            ..Default::default()
+        };
         if let Ok(entries) = Self::find_vr_files(workspace_root) {
             for path in entries {
-                if let Some(module_name) = self.path_to_module_name(workspace_root, &path) {
-                    if let Ok(uri) = Url::from_file_path(&path) {
-                        self.uri_to_module.insert(uri.clone(), module_name.clone());
-                        self.module_to_uri.insert(module_name, uri);
-                    }
+                if let Some(name) = Self::path_to_module_name(workspace_root, &path)
+                    && let Ok(uri) = Url::from_file_path(&path)
+                {
+                    next.register(
+                        uri,
+                        IndexedModule {
+                            name,
+                            discovered: true,
+                            open: false,
+                        },
+                    );
                 }
             }
         }
-
+        let mut paths = self.paths.write();
+        for (uri, entry) in &paths.by_uri {
+            if entry.open {
+                next.open(uri);
+            }
+        }
+        *paths = next;
         tracing::info!(
             "Workspace index initialized: {} modules",
-            self.uri_to_module.len()
+            paths.by_uri.len()
         );
     }
 
     /// Index a document's exports and mount statements
     pub fn index_document(&self, uri: &Url, module: &Module, text: &str) {
-        // Extract module name from URI
-        let module_name = self
-            .uri_to_module
-            .get(uri)
-            .map(|v| v.clone())
-            .unwrap_or_else(|| {
-                // Derive module name from file path
-                uri.to_file_path()
-                    .ok()
-                    .and_then(|p| {
-                        let root = self.workspace_root.read();
-                        root.as_ref().and_then(|r| self.path_to_module_name(r, &p))
-                    })
-                    .unwrap_or_else(|| "unknown".to_string())
-            });
-
-        // Register URI <-> module mapping
-        self.uri_to_module.insert(uri.clone(), module_name.clone());
-        self.module_to_uri.insert(module_name.clone(), uri.clone());
+        self.paths.write().open(uri);
 
         // Clear old exports for this URI
         self.remove_exports_for_uri(uri);
@@ -281,33 +339,53 @@ impl WorkspaceIndex {
 
     /// Resolve a mount path to a file URI
     pub fn resolve_mount(&self, _from_uri: &Url, mount_path: &str) -> Option<Url> {
-        // Try direct module name lookup
-        if let Some(entry) = self.module_to_uri.get(mount_path) {
-            return Some(entry.clone());
+        let name = mount_path.replace('/', ".");
+        if name
+            .split('.')
+            .any(|part| part.is_empty() || part.contains(['\\', ':']))
+        {
+            return None;
         }
+        let paths = self.paths.read();
+        let root = paths.root.clone()?;
+        let indexed: List<_> = paths
+            .by_name
+            .get_borrowed(name.as_str())
+            .into_iter()
+            .flatten()
+            .map(|uri| {
+                let open = paths.by_uri.get(uri).is_some_and(|entry| entry.open);
+                (uri.clone(), open)
+            })
+            .collect();
+        drop(paths);
 
-        // Try with dot-separated path segments
-        let normalized = mount_path.replace('.', "/");
-        for entry in self.module_to_uri.iter() {
-            if entry.key().replace('.', "/") == normalized {
-                return Some(entry.value().clone());
+        // Keep file probes out of the lock. A file can appear or disappear
+        // after discovery, including a second candidate for an active buffer.
+        let relative = name.replace('.', "/");
+        let mut candidates = Set::new();
+        for (uri, open) in indexed {
+            if open || uri.to_file_path().is_ok_and(|path| path.is_file()) {
+                candidates.insert(uri);
             }
         }
-
-        // Try file-path based resolution
-        let root = self.workspace_root.read();
-        if let Some(root) = root.as_ref() {
-            let candidate = root.join(format!("{}.vr", normalized));
-            if candidate.exists() {
-                return Url::from_file_path(&candidate).ok();
-            }
-            let candidate = root.join(&normalized).join("mod.vr");
-            if candidate.exists() {
-                return Url::from_file_path(&candidate).ok();
+        for path in [
+            root.join(format!("{relative}.vr")),
+            root.join(relative).join("mod.vr"),
+        ] {
+            if let Ok(uri) = Url::from_file_path(&path)
+                && !candidates.contains(&uri)
+                && path.is_file()
+            {
+                candidates.insert(uri);
             }
         }
-
-        None
+        // Match ModuleLoader's collision rule for foo.vr and foo/mod.vr.
+        if candidates.len() == 1 {
+            candidates.into_iter().next()
+        } else {
+            None
+        }
     }
 
     /// Find a symbol across the entire workspace
@@ -350,35 +428,35 @@ impl WorkspaceIndex {
 
     /// Get the module name for a URI
     pub fn get_module_name(&self, uri: &Url) -> Option<String> {
-        self.uri_to_module.get(uri).map(|v| v.clone())
+        self.paths
+            .read()
+            .by_uri
+            .get(uri)
+            .map(|entry| entry.name.to_string())
     }
 
-    /// Get all indexed module names
+    /// Number of indexed module paths, counting a disk file with an overlay once.
     pub fn module_count(&self) -> usize {
-        self.uri_to_module.len()
+        self.paths.read().by_uri.len()
     }
 
     /// Convert a file path to a module name relative to the workspace root
-    fn path_to_module_name(&self, root: &Path, path: &Path) -> Option<String> {
+    fn path_to_module_name(root: &Path, path: &Path) -> Option<Text> {
+        if path.extension()? != "vr" {
+            return None;
+        }
         let relative = path.strip_prefix(root).ok()?;
         let stem = relative.with_extension("");
         let module_name = stem
             .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .collect::<Vec<_>>()
+            .map(|c| c.as_os_str().to_str())
+            .collect::<Option<List<_>>>()?
+            .as_slice()
             .join(".");
 
         // Strip trailing ".mod" for directory modules
-        let module_name = module_name
-            .strip_suffix(".mod")
-            .unwrap_or(&module_name)
-            .to_string();
-
-        if module_name.is_empty() {
-            None
-        } else {
-            Some(module_name)
-        }
+        let module_name = module_name.strip_suffix(".mod").unwrap_or(&module_name);
+        (!module_name.is_empty()).then(|| Text::from(module_name))
     }
 
     /// Iteratively find `.vr` files in a directory using an explicit bounded
