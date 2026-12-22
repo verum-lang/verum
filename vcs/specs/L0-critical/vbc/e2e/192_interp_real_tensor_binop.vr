@@ -5,34 +5,31 @@
 // @timeout: 15000
 // @expected-exit: 0
 //
-// Tests REAL tensor binary operation intrinsics through VBC interpreter.
-// Exercises tensor_binop with ops: add(0), sub(1), mul(2), div(3), pow(4), mod(5).
-// Uses zero-difference pattern for verification.
+// Check binary operations and scalar broadcasting against the expected elements.
 
-// Compare tensor elements via zero-diff: if actual[idx] - expected == 0.0
-// then IEEE 754 bits are all zeros which matches NaN-boxed integer 0.
-fn check_zero_diff(actual: Int, idx: Int, expected: Int, exp_idx: Int) -> Int {
-    let diff = tensor_binop(actual, expected, 1);
-    let val = tensor_get_scalar(diff, idx);
-    if val == 0 { 0 } else { 1 }
-}
+mount core.intrinsics.tensor.{
+    DTYPE_F64, tensor_binop, tensor_fill, tensor_get_scalar, tensor_new, tensor_set_scalar
+};
 
 fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    check_zero_diff(t, idx, e, 0)
+    let actual = tensor_get_scalar(t, idx);
+    if actual == expected_val.to_f64() { 0 } else {
+        print(f"index {idx}, expected {expected_val}, got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
     let mut errors = 0;
 
     // Create base tensors: a=[10,20,30,40], b=[2,5,3,4]
-    let a = tensor_new(4, 1);
+    let a = tensor_new(4, DTYPE_F64);
     let a = tensor_set_scalar(a, 0, 10);
     let a = tensor_set_scalar(a, 1, 20);
     let a = tensor_set_scalar(a, 2, 30);
     let a = tensor_set_scalar(a, 3, 40);
 
-    let b = tensor_new(4, 1);
+    let b = tensor_new(4, DTYPE_F64);
     let b = tensor_set_scalar(b, 0, 2);
     let b = tensor_set_scalar(b, 1, 5);
     let b = tensor_set_scalar(b, 2, 3);
@@ -88,12 +85,21 @@ fn main() -> Int {
     errors = errors + check_val(zero, 3, 0);
 
     // --- Test 7: Scalar tensors ---
-    let s1 = tensor_fill(1, 7, 1);
-    let s2 = tensor_fill(1, 3, 1);
+    let s1 = tensor_fill(1, 7, DTYPE_F64);
+    let s2 = tensor_fill(1, 3, DTYPE_F64);
     let s_sum = tensor_binop(s1, s2, 0);
     errors = errors + check_val(s_sum, 0, 10);
     let s_prod = tensor_binop(s1, s2, 2);
     errors = errors + check_val(s_prod, 0, 21);
+
+    // Power (4), remainder (5), and subtraction with a scalar right operand.
+    let power = tensor_binop(s1, s2, 4);
+    errors = errors + check_val(power, 0, 343);
+    let rem = tensor_binop(s1, s2, 5);
+    errors = errors + check_val(rem, 0, 1);
+    let shifted = tensor_binop(a, s2, 1);
+    errors = errors + check_val(shifted, 0, 7);
+    errors = errors + check_val(shifted, 3, 37);
 
     errors
 }

@@ -6,54 +6,54 @@
 
 // Tests REAL tensor binary operations through AOT pipeline.
 
-// Tensor intrinsic declarations
-fn tensor_new(shape: Int, dtype: Int) -> Int { @intrinsic("TENSOR_NEW", shape, dtype) }
-fn tensor_fill(shape: Int, value: Int, dtype: Int) -> Int { @intrinsic("TENSOR_FILL", shape, value, dtype) }
-fn tensor_get_scalar(t: Int, idx: Int) -> Int { @intrinsic("TENSOR_GET_SCALAR", t, idx) }
-fn tensor_set_scalar(t: Int, idx: Int, value: Int) -> Int { @intrinsic("TENSOR_SET_SCALAR", t, idx, value) }
-fn tensor_binop(a: Int, b: Int, op: Int) -> Int { @intrinsic("TENSOR_BINOP", a, b, op) }
+mount core.intrinsics.tensor.tensor_get_scalar;
 
-fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    let a = tensor_get_scalar(t, idx);
-    let b = tensor_get_scalar(e, 0);
-    if a != b { 1 } else { 0 }
+// Raw VBC dtype byte for Float storage (core.intrinsics.tensor.DTYPE_F64).
+const DTYPE_F64: Int = 1;
+
+fn check_val(t: Int, idx: Int, expected: Float) -> Int {
+    let actual: Float = tensor_get_scalar(t, idx);
+    let dtype: Int = @intrinsic("TENSOR_STORAGE_DTYPE", t);
+    if dtype == DTYPE_F64 && actual == expected { 0 } else {
+        print(f"dtype {dtype} index {idx} expected {expected} got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
     let mut errors = 0;
 
-    let a = tensor_new(4, 1);
-    let a = tensor_set_scalar(a, 0, 10);
-    let a = tensor_set_scalar(a, 1, 20);
-    let a = tensor_set_scalar(a, 2, 30);
-    let a = tensor_set_scalar(a, 3, 40);
+    let a: Int = @intrinsic("TENSOR_NEW", 4, DTYPE_F64);
+    let a: Int = @intrinsic("TENSOR_SET_SCALAR", a, 0, 10.0);
+    let a: Int = @intrinsic("TENSOR_SET_SCALAR", a, 1, 20.0);
+    let a: Int = @intrinsic("TENSOR_SET_SCALAR", a, 2, 30.0);
+    let a: Int = @intrinsic("TENSOR_SET_SCALAR", a, 3, 40.0);
 
-    let b = tensor_new(4, 1);
-    let b = tensor_set_scalar(b, 0, 2);
-    let b = tensor_set_scalar(b, 1, 5);
-    let b = tensor_set_scalar(b, 2, 3);
-    let b = tensor_set_scalar(b, 3, 4);
+    let b: Int = @intrinsic("TENSOR_NEW", 4, DTYPE_F64);
+    let b: Int = @intrinsic("TENSOR_SET_SCALAR", b, 0, 2.0);
+    let b: Int = @intrinsic("TENSOR_SET_SCALAR", b, 1, 5.0);
+    let b: Int = @intrinsic("TENSOR_SET_SCALAR", b, 2, 3.0);
+    let b: Int = @intrinsic("TENSOR_SET_SCALAR", b, 3, 4.0);
 
-    let sum = tensor_binop(a, b, 0);
-    errors = errors + check_val(sum, 0, 12);
-    errors = errors + check_val(sum, 1, 25);
+    let sum: Int = @intrinsic("TENSOR_BINOP", a, b, 0);
+    errors = errors + check_val(sum, 0, 12.0);
+    errors = errors + check_val(sum, 1, 25.0);
 
-    let diff = tensor_binop(a, b, 1);
-    errors = errors + check_val(diff, 0, 8);
-    errors = errors + check_val(diff, 1, 15);
+    let diff: Int = @intrinsic("TENSOR_BINOP", a, b, 1);
+    errors = errors + check_val(diff, 0, 8.0);
+    errors = errors + check_val(diff, 1, 15.0);
 
-    let prod = tensor_binop(a, b, 2);
-    errors = errors + check_val(prod, 0, 20);
-    errors = errors + check_val(prod, 1, 100);
+    let prod: Int = @intrinsic("TENSOR_BINOP", a, b, 2);
+    errors = errors + check_val(prod, 0, 20.0);
+    errors = errors + check_val(prod, 1, 100.0);
 
-    let quot = tensor_binop(a, b, 3);
-    errors = errors + check_val(quot, 0, 5);
-    errors = errors + check_val(quot, 1, 4);
+    let quot: Int = @intrinsic("TENSOR_BINOP", a, b, 3);
+    errors = errors + check_val(quot, 0, 5.0);
+    errors = errors + check_val(quot, 1, 4.0);
 
-    let zero = tensor_binop(a, a, 1);
-    errors = errors + check_val(zero, 0, 0);
-    errors = errors + check_val(zero, 3, 0);
+    let zero: Int = @intrinsic("TENSOR_BINOP", a, a, 1);
+    errors = errors + check_val(zero, 0, 0.0);
+    errors = errors + check_val(zero, 3, 0.0);
 
     errors
 }

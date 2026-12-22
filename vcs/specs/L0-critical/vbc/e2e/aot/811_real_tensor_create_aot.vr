@@ -5,49 +5,50 @@
 // @expected-exit: 0
 
 // Tests REAL tensor creation intrinsics through AOT (LLVM) pipeline.
-// Validates tensor_new, tensor_fill, tensor_get_scalar, tensor_set_scalar.
+// Include fractional slice data so an integer return path cannot pass.
 
-// Tensor intrinsic declarations
-fn tensor_new(shape: Int, dtype: Int) -> Int { @intrinsic("TENSOR_NEW", shape, dtype) }
-fn tensor_fill(shape: Int, value: Int, dtype: Int) -> Int { @intrinsic("TENSOR_FILL", shape, value, dtype) }
-fn tensor_get_scalar(t: Int, idx: Int) -> Int { @intrinsic("TENSOR_GET_SCALAR", t, idx) }
-fn tensor_set_scalar(t: Int, idx: Int, value: Int) -> Int { @intrinsic("TENSOR_SET_SCALAR", t, idx, value) }
-fn tensor_from_slice(data: Int, shape: Int, dtype: Int) -> Int { @intrinsic("TENSOR_FROM_SLICE", data, shape, dtype) }
+mount core.intrinsics.tensor.tensor_get_scalar;
 
-fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    let a = tensor_get_scalar(t, idx);
-    let b = tensor_get_scalar(e, 0);
-    if a != b { 1 } else { 0 }
+// Raw VBC dtype byte for Float storage (core.intrinsics.tensor.DTYPE_F64).
+const DTYPE_F64: Int = 1;
+
+fn check_val(t: Int, idx: Int, expected: Float) -> Int {
+    let actual: Float = tensor_get_scalar(t, idx);
+    let dtype: Int = @intrinsic("TENSOR_STORAGE_DTYPE", t);
+    if dtype == DTYPE_F64 && actual == expected { 0 } else {
+        print(f"dtype {dtype} index {idx} expected {expected} got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
     let mut errors = 0;
 
-    let t1 = tensor_new(4, 1);
-    errors = errors + check_val(t1, 0, 0);
-    errors = errors + check_val(t1, 3, 0);
+    let t1: Int = @intrinsic("TENSOR_NEW", 4, DTYPE_F64);
+    errors = errors + check_val(t1, 0, 0.0);
+    errors = errors + check_val(t1, 3, 0.0);
 
-    let t2 = tensor_fill(4, 42, 1);
-    errors = errors + check_val(t2, 0, 42);
-    errors = errors + check_val(t2, 3, 42);
+    let t2: Int = @intrinsic("TENSOR_FILL", [4], 42.0, DTYPE_F64);
+    errors = errors + check_val(t2, 0, 42.0);
+    errors = errors + check_val(t2, 3, 42.0);
 
-    let t3 = tensor_fill(3, 10, 1);
-    let t3 = tensor_set_scalar(t3, 1, 99);
-    errors = errors + check_val(t3, 0, 10);
-    errors = errors + check_val(t3, 1, 99);
-    errors = errors + check_val(t3, 2, 10);
+    let t3: Int = @intrinsic("TENSOR_FILL", [3], 10.0, DTYPE_F64);
+    let t3: Int = @intrinsic("TENSOR_SET_SCALAR", t3, 1, 99.0);
+    errors = errors + check_val(t3, 0, 10.0);
+    errors = errors + check_val(t3, 1, 99.0);
+    errors = errors + check_val(t3, 2, 10.0);
 
-    let t4 = tensor_from_slice(7, 1, 1);
-    errors = errors + check_val(t4, 0, 7);
+    let t4: Int = @intrinsic("TENSOR_FROM_SLICE", [7.0, -0.25], [2], DTYPE_F64);
+    errors = errors + check_val(t4, 0, 7.0);
+    errors = errors + check_val(t4, 1, -0.25);
 
-    let t5 = tensor_new(3, 1);
-    let t5 = tensor_set_scalar(t5, 0, 1);
-    let t5 = tensor_set_scalar(t5, 1, 2);
-    let t5 = tensor_set_scalar(t5, 2, 3);
-    errors = errors + check_val(t5, 0, 1);
-    errors = errors + check_val(t5, 1, 2);
-    errors = errors + check_val(t5, 2, 3);
+    let t5: Int = @intrinsic("TENSOR_NEW", 3, DTYPE_F64);
+    let t5: Int = @intrinsic("TENSOR_SET_SCALAR", t5, 0, 1.0);
+    let t5: Int = @intrinsic("TENSOR_SET_SCALAR", t5, 1, 2.0);
+    let t5: Int = @intrinsic("TENSOR_SET_SCALAR", t5, 2, 3.0);
+    errors = errors + check_val(t5, 0, 1.0);
+    errors = errors + check_val(t5, 1, 2.0);
+    errors = errors + check_val(t5, 2, 3.0);
 
     errors
 }

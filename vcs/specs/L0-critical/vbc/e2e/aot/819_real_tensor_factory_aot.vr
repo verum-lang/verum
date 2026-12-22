@@ -6,58 +6,58 @@
 
 // Tests tensor factory operations through AOT pipeline.
 
-// Tensor intrinsic declarations
-fn tensor_new(shape: Int, dtype: Int) -> Int { @intrinsic("TENSOR_NEW", shape, dtype) }
-fn tensor_fill(shape: Int, value: Int, dtype: Int) -> Int { @intrinsic("TENSOR_FILL", shape, value, dtype) }
-fn tensor_get_scalar(t: Int, idx: Int) -> Int { @intrinsic("TENSOR_GET_SCALAR", t, idx) }
-fn tensor_set_scalar(t: Int, idx: Int, value: Int) -> Int { @intrinsic("TENSOR_SET_SCALAR", t, idx, value) }
-fn tensor_binop(a: Int, b: Int, op: Int) -> Int { @intrinsic("TENSOR_BINOP", a, b, op) }
-fn tensor_reduce(t: Int, op: Int, axis: Int) -> Int { @intrinsic("TENSOR_REDUCE", t, op, axis) }
+mount core.intrinsics.tensor.tensor_get_scalar;
 
-fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    let a = tensor_get_scalar(t, idx);
-    let b = tensor_get_scalar(e, 0);
-    if a != b { 1 } else { 0 }
+// Raw VBC dtype byte for Float storage (core.intrinsics.tensor.DTYPE_F64).
+const DTYPE_F64: Int = 1;
+
+fn check_val(t: Int, idx: Int, expected: Float) -> Int {
+    let actual: Float = tensor_get_scalar(t, idx);
+    let dtype: Int = @intrinsic("TENSOR_STORAGE_DTYPE", t);
+    if dtype == DTYPE_F64 && actual == expected { 0 } else {
+        print(f"dtype {dtype} index {idx} expected {expected} got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
     let mut errors = 0;
 
-    let zeros = tensor_fill(5, 0, 1);
-    errors = errors + check_val(zeros, 0, 0);
-    errors = errors + check_val(zeros, 4, 0);
+    let zeros: Int = @intrinsic("TENSOR_FILL", [5], 0.0, DTYPE_F64);
+    errors = errors + check_val(zeros, 0, 0.0);
+    errors = errors + check_val(zeros, 4, 0.0);
 
-    let ones = tensor_fill(5, 1, 1);
-    errors = errors + check_val(ones, 0, 1);
-    errors = errors + check_val(ones, 4, 1);
+    let ones: Int = @intrinsic("TENSOR_FILL", [5], 1.0, DTYPE_F64);
+    errors = errors + check_val(ones, 0, 1.0);
+    errors = errors + check_val(ones, 4, 1.0);
 
-    let big = tensor_fill(2, 1000000, 1);
-    errors = errors + check_val(big, 0, 1000000);
+    let big: Int = @intrinsic("TENSOR_FILL", [2], 1000000.0, DTYPE_F64);
+    errors = errors + check_val(big, 0, 1000000.0);
 
-    let base = tensor_fill(4, 10, 1);
-    let modified = tensor_set_scalar(base, 2, 99);
-    // tensor_set_scalar modifies in-place, so base and modified share the tensor
-    errors = errors + check_val(modified, 0, 10);
-    errors = errors + check_val(modified, 2, 99);
+    let base: Int = @intrinsic("TENSOR_FILL", [4], 10.0, DTYPE_F64);
+    let modified: Int = @intrinsic("TENSOR_SET_SCALAR", base, 2, 99.0);
+    // Updating the selected lane must preserve the source tensor.
+    errors = errors + check_val(base, 2, 10.0);
+    errors = errors + check_val(modified, 0, 10.0);
+    errors = errors + check_val(modified, 2, 99.0);
 
-    let prod = tensor_binop(ones, ones, 2);
-    errors = errors + check_val(prod, 0, 1);
+    let prod: Int = @intrinsic("TENSOR_BINOP", ones, ones, 2);
+    errors = errors + check_val(prod, 0, 1.0);
 
-    let sum = tensor_binop(zeros, ones, 0);
-    errors = errors + check_val(sum, 0, 1);
+    let sum: Int = @intrinsic("TENSOR_BINOP", zeros, ones, 0);
+    errors = errors + check_val(sum, 0, 1.0);
 
-    let t = tensor_new(5, 1);
-    let t = tensor_set_scalar(t, 0, 0);
-    let t = tensor_set_scalar(t, 1, 1);
-    let t = tensor_set_scalar(t, 2, 4);
-    let t = tensor_set_scalar(t, 3, 9);
-    let t = tensor_set_scalar(t, 4, 16);
-    errors = errors + check_val(t, 2, 4);
-    errors = errors + check_val(t, 4, 16);
+    let t: Int = @intrinsic("TENSOR_NEW", 5, DTYPE_F64);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 0, 0.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 1, 1.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 2, 4.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 3, 9.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 4, 16.0);
+    errors = errors + check_val(t, 2, 4.0);
+    errors = errors + check_val(t, 4, 16.0);
 
-    let sum_sq = tensor_reduce(t, 0, 0);
-    errors = errors + check_val(sum_sq, 0, 30);
+    let sum_sq: Int = @intrinsic("TENSOR_REDUCE", t, 0, 0);
+    errors = errors + check_val(sum_sq, 0, 30.0);
 
     errors
 }

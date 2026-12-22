@@ -6,70 +6,68 @@
 
 // Tests tensor neural network operations through AOT pipeline.
 
-// Tensor intrinsic declarations
-fn tensor_new(shape: Int, dtype: Int) -> Int { @intrinsic("TENSOR_NEW", shape, dtype) }
-fn tensor_fill(shape: Int, value: Int, dtype: Int) -> Int { @intrinsic("TENSOR_FILL", shape, value, dtype) }
-fn tensor_get_scalar(t: Int, idx: Int) -> Int { @intrinsic("TENSOR_GET_SCALAR", t, idx) }
-fn tensor_set_scalar(t: Int, idx: Int, value: Int) -> Int { @intrinsic("TENSOR_SET_SCALAR", t, idx, value) }
-fn tensor_binop(a: Int, b: Int, op: Int) -> Int { @intrinsic("TENSOR_BINOP", a, b, op) }
-fn tensor_unop(t: Int, op: Int) -> Int { @intrinsic("TENSOR_UNOP", t, op) }
-fn tensor_reduce(t: Int, op: Int, axis: Int) -> Int { @intrinsic("TENSOR_REDUCE", t, op, axis) }
+mount core.intrinsics.tensor.tensor_get_scalar;
 
-fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    let a = tensor_get_scalar(t, idx);
-    let b = tensor_get_scalar(e, 0);
-    if a != b { 1 } else { 0 }
+// Raw VBC dtype byte for Float storage (core.intrinsics.tensor.DTYPE_F64).
+const DTYPE_F64: Int = 1;
+
+fn check_val(t: Int, idx: Int, expected: Float) -> Int {
+    let actual: Float = tensor_get_scalar(t, idx);
+    let dtype: Int = @intrinsic("TENSOR_STORAGE_DTYPE", t);
+    if dtype == DTYPE_F64 && actual == expected { 0 } else {
+        print(f"dtype {dtype} index {idx} expected {expected} got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
     let mut errors = 0;
 
-    let x = tensor_new(5, 1);
-    let x = tensor_set_scalar(x, 0, -3);
-    let x = tensor_set_scalar(x, 1, -1);
-    let x = tensor_set_scalar(x, 2, 0);
-    let x = tensor_set_scalar(x, 3, 1);
-    let x = tensor_set_scalar(x, 4, 3);
+    let x: Int = @intrinsic("TENSOR_NEW", 5, DTYPE_F64);
+    let x: Int = @intrinsic("TENSOR_SET_SCALAR", x, 0, -3.0);
+    let x: Int = @intrinsic("TENSOR_SET_SCALAR", x, 1, -1.0);
+    let x: Int = @intrinsic("TENSOR_SET_SCALAR", x, 2, 0.0);
+    let x: Int = @intrinsic("TENSOR_SET_SCALAR", x, 3, 1.0);
+    let x: Int = @intrinsic("TENSOR_SET_SCALAR", x, 4, 3.0);
 
-    let relu = tensor_unop(x, 10);
-    errors = errors + check_val(relu, 0, 0);
-    errors = errors + check_val(relu, 1, 0);
-    errors = errors + check_val(relu, 2, 0);
-    errors = errors + check_val(relu, 3, 1);
-    errors = errors + check_val(relu, 4, 3);
+    let relu: Int = @intrinsic("TENSOR_UNOP", x, 10);
+    errors = errors + check_val(relu, 0, 0.0);
+    errors = errors + check_val(relu, 1, 0.0);
+    errors = errors + check_val(relu, 2, 0.0);
+    errors = errors + check_val(relu, 3, 1.0);
+    errors = errors + check_val(relu, 4, 3.0);
 
-    let w = tensor_new(3, 1);
-    let w = tensor_set_scalar(w, 0, 2);
-    let w = tensor_set_scalar(w, 1, -1);
-    let w = tensor_set_scalar(w, 2, 3);
+    let w: Int = @intrinsic("TENSOR_NEW", 3, DTYPE_F64);
+    let w: Int = @intrinsic("TENSOR_SET_SCALAR", w, 0, 2.0);
+    let w: Int = @intrinsic("TENSOR_SET_SCALAR", w, 1, -1.0);
+    let w: Int = @intrinsic("TENSOR_SET_SCALAR", w, 2, 3.0);
 
-    let inp = tensor_new(3, 1);
-    let inp = tensor_set_scalar(inp, 0, 1);
-    let inp = tensor_set_scalar(inp, 1, 2);
-    let inp = tensor_set_scalar(inp, 2, 3);
+    let inp: Int = @intrinsic("TENSOR_NEW", 3, DTYPE_F64);
+    let inp: Int = @intrinsic("TENSOR_SET_SCALAR", inp, 0, 1.0);
+    let inp: Int = @intrinsic("TENSOR_SET_SCALAR", inp, 1, 2.0);
+    let inp: Int = @intrinsic("TENSOR_SET_SCALAR", inp, 2, 3.0);
 
-    let bias = tensor_new(3, 1);
-    let bias = tensor_set_scalar(bias, 0, -1);
-    let bias = tensor_set_scalar(bias, 1, 1);
-    let bias = tensor_set_scalar(bias, 2, -1);
+    let bias: Int = @intrinsic("TENSOR_NEW", 3, DTYPE_F64);
+    let bias: Int = @intrinsic("TENSOR_SET_SCALAR", bias, 0, -1.0);
+    let bias: Int = @intrinsic("TENSOR_SET_SCALAR", bias, 1, 1.0);
+    let bias: Int = @intrinsic("TENSOR_SET_SCALAR", bias, 2, -1.0);
 
-    let wx = tensor_binop(w, inp, 2);
-    let pre_act = tensor_binop(wx, bias, 0);
-    let output = tensor_unop(pre_act, 10);
+    let wx: Int = @intrinsic("TENSOR_BINOP", w, inp, 2);
+    let pre_act: Int = @intrinsic("TENSOR_BINOP", wx, bias, 0);
+    let output: Int = @intrinsic("TENSOR_UNOP", pre_act, 10);
 
-    errors = errors + check_val(output, 0, 1);
-    errors = errors + check_val(output, 1, 0);
-    errors = errors + check_val(output, 2, 8);
+    errors = errors + check_val(output, 0, 1.0);
+    errors = errors + check_val(output, 1, 0.0);
+    errors = errors + check_val(output, 2, 8.0);
 
-    let target = tensor_new(3, 1);
-    let target = tensor_set_scalar(target, 0, 1);
-    let target = tensor_set_scalar(target, 1, 1);
-    let target = tensor_set_scalar(target, 2, 10);
-    let diff = tensor_binop(output, target, 1);
-    let sq = tensor_binop(diff, diff, 2);
-    let sum_sq = tensor_reduce(sq, 0, 0);
-    errors = errors + check_val(sum_sq, 0, 5);
+    let target: Int = @intrinsic("TENSOR_NEW", 3, DTYPE_F64);
+    let target: Int = @intrinsic("TENSOR_SET_SCALAR", target, 0, 1.0);
+    let target: Int = @intrinsic("TENSOR_SET_SCALAR", target, 1, 1.0);
+    let target: Int = @intrinsic("TENSOR_SET_SCALAR", target, 2, 10.0);
+    let diff: Int = @intrinsic("TENSOR_BINOP", output, target, 1);
+    let sq: Int = @intrinsic("TENSOR_BINOP", diff, diff, 2);
+    let sum_sq: Int = @intrinsic("TENSOR_REDUCE", sq, 0, 0);
+    errors = errors + check_val(sum_sq, 0, 5.0);
 
     errors
 }

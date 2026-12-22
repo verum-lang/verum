@@ -6,55 +6,59 @@
 
 // Tests REAL tensor reduction operations through AOT pipeline.
 
-// Tensor intrinsic declarations
-fn tensor_new(shape: Int, dtype: Int) -> Int { @intrinsic("TENSOR_NEW", shape, dtype) }
-fn tensor_fill(shape: Int, value: Int, dtype: Int) -> Int { @intrinsic("TENSOR_FILL", shape, value, dtype) }
-fn tensor_get_scalar(t: Int, idx: Int) -> Int { @intrinsic("TENSOR_GET_SCALAR", t, idx) }
-fn tensor_set_scalar(t: Int, idx: Int, value: Int) -> Int { @intrinsic("TENSOR_SET_SCALAR", t, idx, value) }
-fn tensor_reduce(t: Int, op: Int, axis: Int) -> Int { @intrinsic("TENSOR_REDUCE", t, op, axis) }
+mount core.intrinsics.tensor.tensor_get_scalar;
 
-fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    let a = tensor_get_scalar(t, idx);
-    let b = tensor_get_scalar(e, 0);
-    if a != b { 1 } else { 0 }
+// Raw VBC dtype byte for Float storage (core.intrinsics.tensor.DTYPE_F64).
+const DTYPE_F64: Int = 1;
+
+fn check_val(t: Int, idx: Int, expected: Float) -> Int {
+    let actual: Float = tensor_get_scalar(t, idx);
+    let dtype: Int = @intrinsic("TENSOR_STORAGE_DTYPE", t);
+    if dtype == DTYPE_F64 && actual == expected { 0 } else {
+        print(f"dtype {dtype} index {idx} expected {expected} got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
     let mut errors = 0;
 
-    let t = tensor_new(5, 1);
-    let t = tensor_set_scalar(t, 0, 1);
-    let t = tensor_set_scalar(t, 1, 2);
-    let t = tensor_set_scalar(t, 2, 3);
-    let t = tensor_set_scalar(t, 3, 4);
-    let t = tensor_set_scalar(t, 4, 5);
+    let t: Int = @intrinsic("TENSOR_NEW", 5, DTYPE_F64);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 0, 1.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 1, 2.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 2, 3.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 3, 4.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 4, 5.0);
 
-    let s = tensor_reduce(t, 0, 0);
-    errors = errors + check_val(s, 0, 15);
+    let s: Int = @intrinsic("TENSOR_REDUCE", t, 0, 0);
+    errors = errors + check_val(s, 0, 15.0);
 
-    let mx = tensor_reduce(t, 2, 0);
-    errors = errors + check_val(mx, 0, 5);
+    let mx: Int = @intrinsic("TENSOR_REDUCE", t, 2, 0);
+    errors = errors + check_val(mx, 0, 5.0);
 
-    let mn = tensor_reduce(t, 3, 0);
-    errors = errors + check_val(mn, 0, 1);
+    let mn: Int = @intrinsic("TENSOR_REDUCE", t, 3, 0);
+    errors = errors + check_val(mn, 0, 1.0);
 
-    let p = tensor_reduce(t, 4, 0);
-    errors = errors + check_val(p, 0, 120);
+    // TensorReduceOp uses 1 for product and 4 for mean.
+    let p: Int = @intrinsic("TENSOR_REDUCE", t, 1, 0);
+    errors = errors + check_val(p, 0, 120.0);
 
-    let neg = tensor_new(4, 1);
-    let neg = tensor_set_scalar(neg, 0, -5);
-    let neg = tensor_set_scalar(neg, 1, 3);
-    let neg = tensor_set_scalar(neg, 2, -1);
-    let neg = tensor_set_scalar(neg, 3, 7);
-    let neg_max = tensor_reduce(neg, 2, 0);
-    errors = errors + check_val(neg_max, 0, 7);
-    let neg_min = tensor_reduce(neg, 3, 0);
-    errors = errors + check_val(neg_min, 0, -5);
+    let mean: Int = @intrinsic("TENSOR_REDUCE", t, 4, 0);
+    errors = errors + check_val(mean, 0, 3.0);
 
-    let z = tensor_new(10, 1);
-    let zs = tensor_reduce(z, 0, 0);
-    errors = errors + check_val(zs, 0, 0);
+    let neg: Int = @intrinsic("TENSOR_NEW", 4, DTYPE_F64);
+    let neg: Int = @intrinsic("TENSOR_SET_SCALAR", neg, 0, -5.0);
+    let neg: Int = @intrinsic("TENSOR_SET_SCALAR", neg, 1, 3.0);
+    let neg: Int = @intrinsic("TENSOR_SET_SCALAR", neg, 2, -1.0);
+    let neg: Int = @intrinsic("TENSOR_SET_SCALAR", neg, 3, 7.0);
+    let neg_max: Int = @intrinsic("TENSOR_REDUCE", neg, 2, 0);
+    errors = errors + check_val(neg_max, 0, 7.0);
+    let neg_min: Int = @intrinsic("TENSOR_REDUCE", neg, 3, 0);
+    errors = errors + check_val(neg_min, 0, -5.0);
+
+    let z: Int = @intrinsic("TENSOR_NEW", 10, DTYPE_F64);
+    let zs: Int = @intrinsic("TENSOR_REDUCE", z, 0, 0);
+    errors = errors + check_val(zs, 0, 0.0);
 
     errors
 }

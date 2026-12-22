@@ -5,39 +5,46 @@
 // @timeout: 15000
 // @expected-exit: 0
 //
-// Tests REAL tensor factory and utility operations through VBC interpreter.
-// Exercises tensor_clone, tensor_fill, and validates tensor independence.
+// Check creation, cloning and independence of tensors after a scalar write.
+
+mount core.intrinsics.tensor.{
+    DTYPE_F64, tensor_binop, tensor_clone, tensor_fill, tensor_get_scalar, tensor_new,
+    tensor_reduce, tensor_set_scalar
+};
 
 fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    let diff = tensor_binop(t, e, 1);
-    let val = tensor_get_scalar(diff, idx);
-    if val == 0 { 0 } else { 1 }
+    let actual = tensor_get_scalar(t, idx);
+    if actual == expected_val.to_f64() { 0 } else {
+        print(f"index {idx}, expected {expected_val}, got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
     let mut errors = 0;
 
     // --- Test 1: tensor_fill with various values ---
-    let zeros = tensor_fill(5, 0, 1);
+    let zeros = tensor_fill(5, 0, DTYPE_F64);
     errors = errors + check_val(zeros, 0, 0);
     errors = errors + check_val(zeros, 4, 0);
 
-    let ones = tensor_fill(5, 1, 1);
+    let ones = tensor_fill(5, 1, DTYPE_F64);
     errors = errors + check_val(ones, 0, 1);
     errors = errors + check_val(ones, 4, 1);
 
-    let neg = tensor_fill(3, -7, 1);
+    let neg = tensor_fill(3, -7, DTYPE_F64);
     errors = errors + check_val(neg, 0, -7);
     errors = errors + check_val(neg, 2, -7);
 
     // --- Test 2: Large fill value ---
-    let big = tensor_fill(2, 1000000, 1);
+    let big = tensor_fill(2, 1000000, DTYPE_F64);
     errors = errors + check_val(big, 0, 1000000);
     errors = errors + check_val(big, 1, 1000000);
 
     // --- Test 3: Fill + set_scalar creates modified copy pattern ---
-    let base = tensor_fill(4, 10, 1);
+    let base = tensor_fill(4, 10, DTYPE_F64);
+    let copy = tensor_clone(base);
+    errors = errors + check_val(copy, 2, 10);
     let modified = tensor_set_scalar(base, 2, 99);
     // base should still have 10 at index 2 (set_scalar returns NEW tensor)
     errors = errors + check_val(base, 2, 10);
@@ -46,11 +53,11 @@ fn main() -> Int {
     errors = errors + check_val(modified, 3, 10);
 
     // --- Test 4: Multiple independent tensors ---
-    let t1 = tensor_fill(3, 1, 1);
-    let t2 = tensor_fill(3, 2, 1);
-    let t3 = tensor_fill(3, 3, 1);
-    let t4 = tensor_fill(3, 4, 1);
-    let t5 = tensor_fill(3, 5, 1);
+    let t1 = tensor_fill(3, 1, DTYPE_F64);
+    let t2 = tensor_fill(3, 2, DTYPE_F64);
+    let t3 = tensor_fill(3, 3, DTYPE_F64);
+    let t4 = tensor_fill(3, 4, DTYPE_F64);
+    let t5 = tensor_fill(3, 5, DTYPE_F64);
 
     errors = errors + check_val(t1, 0, 1);
     errors = errors + check_val(t2, 0, 2);
@@ -70,13 +77,13 @@ fn main() -> Int {
     errors = errors + check_val(sum, 4, 1);
 
     // --- Test 6: Larger tensors ---
-    let large = tensor_fill(1000, 42, 1);
+    let large = tensor_fill(1000, 42, DTYPE_F64);
     errors = errors + check_val(large, 0, 42);
     errors = errors + check_val(large, 500, 42);
     errors = errors + check_val(large, 999, 42);
 
     // --- Test 7: Set many elements ---
-    let t = tensor_new(10, 1);
+    let t = tensor_new(10, DTYPE_F64);
     let t = tensor_set_scalar(t, 0, 0);
     let t = tensor_set_scalar(t, 1, 1);
     let t = tensor_set_scalar(t, 2, 4);

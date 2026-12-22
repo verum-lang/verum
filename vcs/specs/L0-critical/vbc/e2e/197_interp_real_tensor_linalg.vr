@@ -5,16 +5,19 @@
 // @timeout: 15000
 // @expected-exit: 0
 //
-// Tests REAL tensor linear algebra operations through VBC interpreter.
-// Since full linalg (QR, SVD, etc.) requires 2D tensors with list shapes,
-// this test focuses on operations that work with 1D tensors and validates
-// the algebraic properties of basic operations.
+// Check dot products, vector norms, linear combinations and Hadamard products.
+
+mount core.intrinsics.tensor.{
+    DTYPE_F64, tensor_binop, tensor_fill, tensor_get_scalar, tensor_new, tensor_reduce,
+    tensor_set_scalar, tensor_unop
+};
 
 fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    let diff = tensor_binop(t, e, 1);
-    let val = tensor_get_scalar(diff, idx);
-    if val == 0 { 0 } else { 1 }
+    let actual = tensor_get_scalar(t, idx);
+    if actual == expected_val.to_f64() { 0 } else {
+        print(f"index {idx}, expected {expected_val}, got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
@@ -22,12 +25,12 @@ fn main() -> Int {
 
     // --- Test 1: Dot product via mul + reduce ---
     // dot([1,2,3], [4,5,6]) = 4 + 10 + 18 = 32
-    let a = tensor_new(3, 1);
+    let a = tensor_new(3, DTYPE_F64);
     let a = tensor_set_scalar(a, 0, 1);
     let a = tensor_set_scalar(a, 1, 2);
     let a = tensor_set_scalar(a, 2, 3);
 
-    let b = tensor_new(3, 1);
+    let b = tensor_new(3, DTYPE_F64);
     let b = tensor_set_scalar(b, 0, 4);
     let b = tensor_set_scalar(b, 1, 5);
     let b = tensor_set_scalar(b, 2, 6);
@@ -38,7 +41,7 @@ fn main() -> Int {
 
     // --- Test 2: Vector norm squared: ||v||^2 = sum(v * v) ---
     // ||[3, 4]||^2 = 9 + 16 = 25
-    let v = tensor_new(2, 1);
+    let v = tensor_new(2, DTYPE_F64);
     let v = tensor_set_scalar(v, 0, 3);
     let v = tensor_set_scalar(v, 1, 4);
     let vv = tensor_binop(v, v, 2);
@@ -46,12 +49,12 @@ fn main() -> Int {
     errors = errors + check_val(norm_sq, 0, 25);
 
     // --- Test 3: ||v|| via sqrt(sum(v*v)) ---
-    let norm = tensor_unop(norm_sq, 4);
+    let norm = tensor_unop(norm_sq, 2);
     errors = errors + check_val(norm, 0, 5);
 
     // --- Test 4: Linear combination: 2a + 3b ---
-    let two = tensor_fill(3, 2, 1);
-    let three = tensor_fill(3, 3, 1);
+    let two = tensor_fill(3, 2, DTYPE_F64);
+    let three = tensor_fill(3, 3, DTYPE_F64);
     let two_a = tensor_binop(a, two, 2);
     let three_b = tensor_binop(b, three, 2);
     let lincomb = tensor_binop(two_a, three_b, 0);
@@ -62,10 +65,10 @@ fn main() -> Int {
 
     // --- Test 5: Orthogonality check: a . a_perp = 0 ---
     // For [1, 0] and [0, 1]: sum(a*b) = 0
-    let e1 = tensor_new(2, 1);
+    let e1 = tensor_new(2, DTYPE_F64);
     let e1 = tensor_set_scalar(e1, 0, 1);
 
-    let e2 = tensor_new(2, 1);
+    let e2 = tensor_new(2, DTYPE_F64);
     let e2 = tensor_set_scalar(e2, 1, 1);
 
     let e1e2 = tensor_binop(e1, e2, 2);
@@ -82,16 +85,22 @@ fn main() -> Int {
     errors = errors + check_val(aa_sum, 0, 14);
     errors = errors + check_val(bb_sum, 0, 77);
 
+    let dot_sq = tensor_binop(dot, dot, 2);
+    let bound = tensor_binop(aa_sum, bb_sum, 2);
+    errors = errors + check_val(dot_sq, 0, 1024);
+    errors = errors + check_val(bound, 0, 1078);
+    assert(tensor_get_scalar(dot_sq, 0) <= tensor_get_scalar(bound, 0));
+
     // --- Test 7: Hadamard product properties ---
     // a ∘ 1 = a (identity)
-    let ones = tensor_fill(3, 1, 1);
+    let ones = tensor_fill(3, 1, DTYPE_F64);
     let had = tensor_binop(a, ones, 2);
     errors = errors + check_val(had, 0, 1);
     errors = errors + check_val(had, 1, 2);
     errors = errors + check_val(had, 2, 3);
 
     // a ∘ 0 = 0 (annihilation)
-    let zeros = tensor_new(3, 1);
+    let zeros = tensor_new(3, DTYPE_F64);
     let had0 = tensor_binop(a, zeros, 2);
     errors = errors + check_val(had0, 0, 0);
     errors = errors + check_val(had0, 1, 0);

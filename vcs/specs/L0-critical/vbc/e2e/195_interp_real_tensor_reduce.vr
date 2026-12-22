@@ -5,21 +5,26 @@
 // @timeout: 15000
 // @expected-exit: 0
 //
-// Tests REAL tensor reduction intrinsics through VBC interpreter.
-// Exercises tensor_reduce with ops: sum(0), mean(1), max(2), min(3), prod(4).
+// Check axis reductions with sum (0), product (1), maximum (2), minimum (3) and mean (4).
+
+mount core.intrinsics.tensor.{
+    DTYPE_F64, tensor_binop, tensor_fill, tensor_get_scalar, tensor_new, tensor_reduce,
+    tensor_set_scalar
+};
 
 fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    let diff = tensor_binop(t, e, 1);
-    let val = tensor_get_scalar(diff, idx);
-    if val == 0 { 0 } else { 1 }
+    let actual = tensor_get_scalar(t, idx);
+    if actual == expected_val.to_f64() { 0 } else {
+        print(f"index {idx}, expected {expected_val}, got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
     let mut errors = 0;
 
     // Create tensor: [1, 2, 3, 4, 5]
-    let t = tensor_new(5, 1);
+    let t = tensor_new(5, DTYPE_F64);
     let t = tensor_set_scalar(t, 0, 1);
     let t = tensor_set_scalar(t, 1, 2);
     let t = tensor_set_scalar(t, 2, 3);
@@ -41,24 +46,28 @@ fn main() -> Int {
     let mn = tensor_reduce(t, 3, 0);
     errors = errors + check_val(mn, 0, 1);
 
-    // --- Test 4: PROD (op=4) ---
+    // --- Test 4: PROD (op=1) ---
     // prod([1,2,3,4,5]) = 120
-    let p = tensor_reduce(t, 4, 0);
+    let p = tensor_reduce(t, 1, 0);
     errors = errors + check_val(p, 0, 120);
+
+    // Mean (op=4) divides by the number of elements.
+    let avg = tensor_reduce(t, 4, 0);
+    errors = errors + check_val(avg, 0, 3);
 
     // --- Test 5: Sum of constant tensor ---
     // sum([7,7,7]) = 21
-    let c = tensor_fill(3, 7, 1);
+    let c = tensor_fill(3, 7, DTYPE_F64);
     let cs = tensor_reduce(c, 0, 0);
     errors = errors + check_val(cs, 0, 21);
 
     // --- Test 6: Sum of single element ---
-    let single = tensor_fill(1, 42, 1);
+    let single = tensor_fill(1, 42, DTYPE_F64);
     let ss = tensor_reduce(single, 0, 0);
     errors = errors + check_val(ss, 0, 42);
 
     // --- Test 7: Max/Min with negatives ---
-    let neg = tensor_new(4, 1);
+    let neg = tensor_new(4, DTYPE_F64);
     let neg = tensor_set_scalar(neg, 0, -5);
     let neg = tensor_set_scalar(neg, 1, 3);
     let neg = tensor_set_scalar(neg, 2, -1);
@@ -69,13 +78,13 @@ fn main() -> Int {
     errors = errors + check_val(neg_min, 0, -5);
 
     // --- Test 8: Sum of zeros ---
-    let z = tensor_new(10, 1);
+    let z = tensor_new(10, DTYPE_F64);
     let zs = tensor_reduce(z, 0, 0);
     errors = errors + check_val(zs, 0, 0);
 
     // --- Test 9: Chained: sum of (a * b) ---
-    let a = tensor_fill(4, 3, 1);
-    let b = tensor_fill(4, 5, 1);
+    let a = tensor_fill(4, 3, DTYPE_F64);
+    let b = tensor_fill(4, 5, DTYPE_F64);
     let ab = tensor_binop(a, b, 2);
     let ab_sum = tensor_reduce(ab, 0, 0);
     errors = errors + check_val(ab_sum, 0, 60);

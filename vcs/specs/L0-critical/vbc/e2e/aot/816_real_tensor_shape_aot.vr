@@ -6,46 +6,62 @@
 
 // Tests REAL tensor shape operations through AOT pipeline.
 
-// Tensor intrinsic declarations
-fn tensor_new(shape: Int, dtype: Int) -> Int { @intrinsic("TENSOR_NEW", shape, dtype) }
-fn tensor_fill(shape: Int, value: Int, dtype: Int) -> Int { @intrinsic("TENSOR_FILL", shape, value, dtype) }
-fn tensor_get_scalar(t: Int, idx: Int) -> Int { @intrinsic("TENSOR_GET_SCALAR", t, idx) }
-fn tensor_set_scalar(t: Int, idx: Int, value: Int) -> Int { @intrinsic("TENSOR_SET_SCALAR", t, idx, value) }
-fn tensor_reshape(t: Int, shape: Int) -> Int { @intrinsic("TENSOR_RESHAPE", t, shape) }
-fn tensor_transpose(t: Int) -> Int { @intrinsic("TENSOR_TRANSPOSE", t) }
+mount core.intrinsics.tensor.tensor_get_scalar;
 
-fn check_val(t: Int, idx: Int, expected_val: Int) -> Int {
-    let e = tensor_fill(1, expected_val, 1);
-    let a = tensor_get_scalar(t, idx);
-    let b = tensor_get_scalar(e, 0);
-    if a != b { 1 } else { 0 }
+// Raw VBC dtype byte for Float storage (core.intrinsics.tensor.DTYPE_F64).
+const DTYPE_F64: Int = 1;
+
+fn check_val(t: Int, idx: Int, expected: Float) -> Int {
+    let actual: Float = tensor_get_scalar(t, idx);
+    let dtype: Int = @intrinsic("TENSOR_STORAGE_DTYPE", t);
+    if dtype == DTYPE_F64 && actual == expected { 0 } else {
+        print(f"dtype {dtype} index {idx} expected {expected} got {actual}");
+        1
+    }
 }
 
 fn main() -> Int {
     let mut errors = 0;
 
-    let t = tensor_new(4, 1);
-    let t = tensor_set_scalar(t, 0, 10);
-    let t = tensor_set_scalar(t, 1, 20);
-    let t = tensor_set_scalar(t, 2, 30);
-    let t = tensor_set_scalar(t, 3, 40);
+    let t: Int = @intrinsic("TENSOR_NEW", 4, DTYPE_F64);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 0, 10.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 1, 20.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 2, 30.0);
+    let t: Int = @intrinsic("TENSOR_SET_SCALAR", t, 3, 40.0);
 
-    let tr = tensor_transpose(t);
-    errors = errors + check_val(tr, 0, 10);
-    errors = errors + check_val(tr, 3, 40);
+    let flat: Int = @intrinsic("TENSOR_TRANSPOSE", t);
+    errors = errors + check_val(flat, 0, 10.0);
+    errors = errors + check_val(flat, 3, 40.0);
 
-    let r = tensor_reshape(t, 4);
-    errors = errors + check_val(r, 0, 10);
-    errors = errors + check_val(r, 3, 40);
+    let matrix: Int = @intrinsic("TENSOR_RESHAPE", t, [2, 2]);
+    let rank: Int = @intrinsic("TENSOR_STORAGE_RANK", matrix);
+    assert(rank == 2);
+    let tr: Int = @intrinsic("TENSOR_TRANSPOSE", matrix);
+    errors = errors + check_val(tr, 1, 30.0);
+    errors = errors + check_val(tr, 2, 20.0);
+    errors = errors + check_val(tr, 0, 10.0);
+    errors = errors + check_val(tr, 3, 40.0);
 
-    let tt = tensor_transpose(tensor_transpose(t));
-    errors = errors + check_val(tt, 0, 10);
-    errors = errors + check_val(tt, 3, 40);
+    let r: Int = @intrinsic("TENSOR_RESHAPE", matrix, [4]);
+    let flat_rank: Int = @intrinsic("TENSOR_STORAGE_RANK", r);
+    let flat_size: Int = @intrinsic("TENSOR_STORAGE_EXTENT", r, 0);
+    assert(flat_rank == 1 && flat_size == 4);
+    errors = errors + check_val(r, 0, 10.0);
+    errors = errors + check_val(r, 3, 40.0);
 
-    let big = tensor_fill(100, 1, 1);
-    let big_r = tensor_reshape(big, 100);
-    errors = errors + check_val(big_r, 0, 1);
-    errors = errors + check_val(big_r, 99, 1);
+    let tt: Int = @intrinsic("TENSOR_TRANSPOSE", tr);
+    errors = errors + check_val(tt, 0, 10.0);
+    errors = errors + check_val(tt, 1, 20.0);
+    errors = errors + check_val(tt, 2, 30.0);
+    errors = errors + check_val(tt, 3, 40.0);
+
+    let big: Int = @intrinsic("TENSOR_FILL", [100], 1.0, DTYPE_F64);
+    let big_r: Int = @intrinsic("TENSOR_RESHAPE", big, [10, 10]);
+    let rows: Int = @intrinsic("TENSOR_STORAGE_EXTENT", big_r, 0);
+    let cols: Int = @intrinsic("TENSOR_STORAGE_EXTENT", big_r, 1);
+    assert(rows == 10 && cols == 10);
+    errors = errors + check_val(big_r, 0, 1.0);
+    errors = errors + check_val(big_r, 99, 1.0);
 
     errors
 }
