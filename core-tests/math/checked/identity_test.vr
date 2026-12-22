@@ -1,0 +1,52 @@
+mount core.math.checked.{CheckedResult, checked_add, checked_sub, checked_mul};
+
+fn require_value(actual: CheckedResult<Int64>, expected: Int64) {
+    match actual {
+        CheckedResult.Ok(value) => assert(value == expected, "wrong checked arithmetic value"),
+        CheckedResult.Overflow => panic("unexpected signed overflow"),
+    }
+}
+
+fn require_overflow(actual: CheckedResult<Int64>) {
+    match actual {
+        CheckedResult.Ok(_) => panic("signed overflow was not reported"),
+        CheckedResult.Overflow => {},
+    }
+}
+
+fn check_identities(x: Int64) {
+    require_value(checked_add(x, 0), x);
+    require_value(checked_add(0, x), x);
+    require_value(checked_mul(x, 1), x);
+    require_value(checked_mul(1, x), x);
+    require_value(checked_sub(x, x), 0);
+}
+
+@test
+fn signed_identities_preserve_the_actual_payload_at_both_limits() {
+    check_identities(Int64.MIN);
+    check_identities(Int64.MIN + 1);
+    check_identities(-42);
+    check_identities(-1);
+    check_identities(0);
+    check_identities(1);
+    check_identities(42);
+    check_identities(Int64.MAX - 1);
+    check_identities(Int64.MAX);
+}
+
+@test
+fn signed_operations_distinguish_exact_boundaries_from_overflow() {
+    require_value(checked_add(Int64.MAX - 1, 1), Int64.MAX);
+    require_value(checked_add(Int64.MIN + 1, -1), Int64.MIN);
+    require_overflow(checked_add(Int64.MAX, 1));
+    require_overflow(checked_add(Int64.MIN, -1));
+    require_value(checked_sub(Int64.MIN + 1, 1), Int64.MIN);
+    require_value(checked_sub(Int64.MAX - 1, -1), Int64.MAX);
+    require_overflow(checked_sub(Int64.MIN, 1));
+    require_overflow(checked_sub(Int64.MAX, -1));
+    require_value(checked_mul(Int64.MIN / 2, 2), Int64.MIN);
+    require_value(checked_mul(Int64.MAX / 2, 2), Int64.MAX - 1);
+    require_overflow(checked_mul(Int64.MIN, -1));
+    require_overflow(checked_mul(Int64.MAX, 2));
+}
