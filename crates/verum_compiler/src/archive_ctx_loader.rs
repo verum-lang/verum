@@ -3586,8 +3586,15 @@ impl<'a> ArchiveCtxCache<'a> {
         // Each nonempty wave adds a previously undecoded archive entry.
         let primary = decoded.len();
         let mut registered = 0;
+        let dependency_only = HashSet::new();
         let keep_by_entry = loop {
             let t_register = std::time::Instant::now();
+            // Only the initial wave contributes to the client's lexical scope.
+            // Later owners still need total ID remaps and canonical names, but
+            // their bodies are selected by the keep closure below. Registering
+            // aliases from the client's loose method names here could expose a
+            // constant whose body was never selected (T5814).
+            let visible = if registered < primary { &wanted } else { &dependency_only };
             for (entry_name, module) in &decoded[registered..] {
                 // Function side first so Pass 4 (variant ctors) sees
                 // the stable function-id namespace.
@@ -3600,7 +3607,7 @@ impl<'a> ArchiveCtxCache<'a> {
                     module,
                     entry_name,
                     codegen.ctx_mut(),
-                    &wanted,
+                    visible,
                     next_id_ref,
                 );
                 fn_modules += 1;

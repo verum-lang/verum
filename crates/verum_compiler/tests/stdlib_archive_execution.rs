@@ -24,6 +24,31 @@ fn theory_rpc_preserves_claims_mappings_and_rejected_state() {
 }
 
 #[test]
+fn a_list_method_does_not_mount_a_same_named_transitive_module() {
+    // T5814: as_slice reaches an auxiliary owner whose submodule is
+    // named push. A bare method seed must not declare that module's
+    // constants in the client or force their bodies into the executable.
+    let list = compile_from_archive(r#"
+        module app;
+        fn main() -> Int {
+            let mut values: List<Float> = List.new();
+            values.push(7.0);
+            values.as_slice().len() as Int
+        }
+    "#);
+    assert!(list.find_function_by_name("core.net.h3.push.PUSH_STREAM_TYPE").is_none());
+    assert_eq!(execute_main(list), 1);
+
+    // A real import must still select and execute the declaration.
+    let explicit = r#"
+        module app;
+        mount core.net.h3.push.PUSH_STREAM_TYPE;
+        fn main() -> Int { PUSH_STREAM_TYPE as Int }
+    "#;
+    assert_eq!(execute_from_archive(explicit), 1);
+}
+
+#[test]
 fn a_list_owns_its_transferred_cancellation_registration() {
     let source = r#"
         module app;
