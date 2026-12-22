@@ -1194,6 +1194,32 @@ pub(crate) fn trace_module_fingerprint(vbc_module: &VbcModule, site: &str) {
 }
 
 
+/// Use only the exact module in the source companion of the embedded archive.
+/// VBC checks this file's owner and typed header before accepting a default.
+fn embedded_protocol_companion(
+    owner: &str,
+    file_id: verum_ast::FileId,
+) -> verum_vbc::codegen::CodegenResult<Option<verum_ast::Module>> {
+    let Some(file) =
+        crate::stdlib_index::get_module_index().and_then(|index| index.module_to_file(owner))
+    else {
+        return Ok(None);
+    };
+    let Some(source) =
+        crate::embedded_stdlib::get_embedded_stdlib().and_then(|stdlib| stdlib.get_file(file))
+    else {
+        return Ok(None);
+    };
+    verum_fast_parser::FastParser::new()
+        .parse_module_str(source, file_id)
+        .map(Some)
+        .map_err(|error| {
+            verum_vbc::codegen::CodegenError::internal(format!(
+                "cannot parse archived protocol companion {file}: {error:?}"
+            ))
+        })
+}
+
 /// Recover blanket bodies for imported protocol declarations. The sidecar
 /// selects the declaring file, the archive supplies typed nominal identities,
 /// and the matching SDK source supplies executable methods. Source-only
@@ -1213,6 +1239,7 @@ pub(crate) fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::
     if !crate::embedded_stdlib_vbc::has_runtime_archive() {
         return Ok(());
     }
+    codegen.set_archive_protocol_loader(embedded_protocol_companion);
     let Some(meta) = crate::embedded_stdlib_metadata::get_runtime_metadata_index() else {
         if trace {
             eprintln!("[blankets] seed: NO embedded metadata");

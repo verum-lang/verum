@@ -22,6 +22,116 @@ pub(super) struct ProtocolApplication {
 }
 
 impl VbcCodegen {
+    /// Supply executable source only after a client has selected an exact
+    /// archived protocol. The loader cannot register types or change identity.
+    pub fn set_archive_protocol_loader(
+        &mut self,
+        load: fn(&str, verum_ast::FileId) -> CodegenResult<Maybe<verum_ast::Module>>,
+    ) {
+        self.archive_protocol_loader = Some(load);
+    }
+
+    /// An archive carries declaration-owned parameters, required signatures
+    /// and the names of defaults, but intentionally omits executable bodies.
+    /// Hydrate the selected generic declaration only, never its simple name.
+    fn restore_archive_protocol(
+        &mut self,
+        key: &str,
+        id: TypeId,
+        span: verum_ast::Span,
+    ) -> CodegenResult<()> {
+        use verum_ast::{ItemKind, TypeDeclBody};
+        if self.protocol_registry.contains_key(key)
+            || !self.archive_claimed_type_ids.contains(&id.0)
+        {
+            return Ok(());
+        }
+        let Some(descriptor) = self.type_by_id(id) else {
+            return Ok(());
+        };
+        if descriptor.kind != crate::types::TypeKind::Protocol
+            || self.type_declaration_identity(descriptor).as_deref() != Some(key)
+        {
+            return Ok(());
+        }
+        let Some(header) = descriptor.source_declaration.as_ref() else {
+            return Ok(());
+        };
+        let TypeDeclBody::Protocol(signatures) = &header.body else {
+            return Ok(());
+        };
+        let Some((owner, name)) = key.rsplit_once('.') else {
+            return Ok(());
+        };
+        if header.name.name.as_str() != name || header.generics.is_empty() {
+            return Ok(());
+        }
+        if !header
+            .visibility
+            .resolve_declared_scope(owner)
+            .is_ok_and(|policy| {
+                policy.visible_from(owner.split('.'), self.lexical_type_scope().split('.'))
+            })
+        {
+            return Err(invalid(&format!("protocol '{key}' is inaccessible"), span));
+        }
+        verum_ast::source_signature::validate_published_source_type_declaration(header)
+            .map_err(|error| invalid(error.as_str(), span))?;
+        let info = if signatures.declared_default_methods.is_empty() {
+            Self::source_protocol_info(header, signatures, signatures, owner)
+        } else {
+            let Some(load) = self.archive_protocol_loader else {
+                return Ok(());
+            };
+            let file_id = header.span.file_id;
+            let Some(module) = load(owner, file_id)? else {
+                return Ok(());
+            };
+            let mismatch = || {
+                invalid(
+                    &format!("unmatched archived protocol companion for '{key}'"),
+                    span,
+                )
+            };
+            if module.file_id != file_id
+                || Self::resolve_full_module_path(&module, owner).as_deref() != Some(owner)
+                || !self.selected_source_owner(&module, owner)?
+            {
+                return Err(mismatch());
+            }
+            let mut matches = module.items.iter().filter_map(|item| {
+                let ItemKind::Type(declaration) = &item.kind else {
+                    return None;
+                };
+                (declaration.name.name.as_str() == name && self.should_compile_item(item))
+                    .then_some(declaration)
+            });
+            let declaration = matches.next().ok_or_else(mismatch)?;
+            if matches.next().is_some() {
+                return Err(mismatch());
+            }
+            let TypeDeclBody::Protocol(body) = &declaration.body else {
+                return Err(mismatch());
+            };
+            let checked = Self::seeded_protocol_header(declaration, header)?;
+            if &checked != header {
+                return Err(mismatch());
+            }
+            let info = Self::source_protocol_info(header, signatures, body, owner);
+            if info.default_methods.len() != signatures.declared_default_methods.len() {
+                return Err(mismatch());
+            }
+            self.retain_companion_value_scope(
+                owner,
+                &module.items,
+                verum_ast::prelude::implicit_prelude_path(&module),
+            );
+            info
+        };
+        self.protocol_registry.insert(key.to_owned(), info);
+        Ok(())
+    }
+
     pub(super) fn declared_protocol_application(&self, application: &ProtocolApplication) -> Option<TypeRef> {
         let protocol = application.protocol?;
         let source = self.protocol_registry.get(&application.key).filter(|source|
@@ -111,6 +221,9 @@ impl VbcCodegen {
         let written = Self::format_type_path(path);
         let (selected, key) = self.protocol_declaration_identity(path);
         let key = key.into_string();
+        if let Some(id) = selected {
+            self.restore_archive_protocol(&key, id, path.span)?;
+        }
         let protocol = self.protocol_registry.get(&key).cloned().filter(|info| {
             key == crate::module::qualify_module_name(&info.source_module, &info.name)
         });

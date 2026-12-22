@@ -5772,6 +5772,144 @@ fn flow_archive_consumer(provider: &verum_ast::Module) -> VbcCodegen {
     client
 }
 
+const DIRECT_GENERIC_PROTOCOL: &str = r#"
+module core.flow;
+public type Stage<A, B> is protocol {
+    fn forward(&self, input: A) -> B;
+    fn score(&self) -> Int { 73 }
+};
+public type Unrelated<T> is protocol { fn label(&self) -> Int { 11 } };
+"#;
+
+const DIRECT_GENERIC_CLIENT: &str = r#"
+module client.flow;
+mount core.flow.Stage;
+type Probe is { sample: Int };
+implement Stage<Int, Int> for Probe {
+    fn forward(&self, input: Int) -> Int { input }
+}
+fn run() -> Int {
+    let layer = Probe { sample: 11 };
+    layer.score()
+}
+"#;
+
+fn stage_source(
+    owner: &str,
+    file_id: verum_ast::FileId,
+) -> CodegenResult<Option<verum_ast::Module>> {
+    assert_eq!(owner, "core.flow");
+    assert_eq!(file_id, verum_ast::FileId::new(41));
+    Ok(Some(flow_companion(DIRECT_GENERIC_PROTOCOL)))
+}
+
+#[test]
+fn archived_generic_protocol_restores_only_the_selected_header_and_default() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let mut client = flow_archive_consumer(&flow_companion(DIRECT_GENERIC_PROTOCOL));
+    client.collect_protocol_definitions(&source(
+        "module core.peer; public type Stage<T> is protocol { fn score(&self) -> Int { 19 } };",
+    ));
+    client.set_archive_protocol_loader(stage_source);
+    let ast = source(DIRECT_GENERIC_CLIENT);
+    let files = [("client.flow", &ast)];
+    client.collect_owned_unit_declarations(&files).unwrap();
+    client
+        .compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
+        .unwrap();
+    let protocols = client.export_protocols();
+    assert_eq!(protocols["core.flow.Stage"].generics.len(), 2);
+    assert!(
+        protocols["core.flow.Stage"].default_methods["score"]
+            .body
+            .is_some()
+    );
+    assert_eq!(protocols["Stage"].source_module, "core.peer");
+    assert!(!protocols.contains_key("core.flow.Unrelated"));
+    let module = client.finalize_module_from_state().unwrap();
+    let entry = module.find_function_by_name("client.flow.run").unwrap();
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+}
+
+#[test]
+fn archived_generic_protocol_rejects_wrong_owner_file_header_and_arity() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    type Loader = fn(&str, verum_ast::FileId) -> CodegenResult<Option<verum_ast::Module>>;
+
+    let reject = |load: Option<Loader>, text: &str, detail: &str| {
+        let mut client = flow_archive_consumer(&flow_companion(DIRECT_GENERIC_PROTOCOL));
+        if let Some(load) = load {
+            client.set_archive_protocol_loader(load);
+        }
+        let ast = source(text);
+        let files = [("client.flow", &ast)];
+        let error = client
+            .collect_owned_unit_declarations(&files)
+            .and_then(|()| client.compile_owned_unit_items(&files, ItemFailurePolicy::Strict))
+            .expect_err("an unproven protocol application must fail");
+        assert!(
+            matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(msg)
+            if msg.contains(detail)),
+            "{error}"
+        );
+    };
+
+    let mismatch = "unmatched archived protocol companion for 'core.flow.Stage'";
+    reject(
+        None,
+        DIRECT_GENERIC_CLIENT,
+        "lacks its declaration-owned parameter header",
+    );
+    reject(
+        Some(|_, _| {
+            Ok(Some(flow_companion(
+                &DIRECT_GENERIC_PROTOCOL.replace("core.flow", "core.peer"),
+            )))
+        }),
+        DIRECT_GENERIC_CLIENT,
+        mismatch,
+    );
+    reject(
+        Some(|_, _| Ok(Some(source(DIRECT_GENERIC_PROTOCOL)))),
+        DIRECT_GENERIC_CLIENT,
+        mismatch,
+    );
+    reject(
+        Some(|_, _| {
+            Ok(Some(flow_companion(
+                &DIRECT_GENERIC_PROTOCOL.replace("input: A", "input: B"),
+            )))
+        }),
+        DIRECT_GENERIC_CLIENT,
+        mismatch,
+    );
+    reject(
+        Some(stage_source),
+        &DIRECT_GENERIC_CLIENT.replace("Stage<Int, Int>", "Stage<Int>"),
+        "missing a type argument",
+    );
+}
+
+#[test]
+fn archived_generic_protocol_without_defaults_uses_the_published_header_alone() {
+    let provider = flow_companion(
+        "module core.flow; public type Stage<A, B> is protocol { fn forward(&self, input: A) -> B; };",
+    );
+    let mut client = flow_archive_consumer(&provider);
+    let ast = source(&DIRECT_GENERIC_CLIENT.replace("layer.score()", "layer.forward(73)"));
+    let files = [("client.flow", &ast)];
+    client.collect_owned_unit_declarations(&files).unwrap();
+    client
+        .compile_owned_unit_items(&files, verum_vbc::codegen::ItemFailurePolicy::Strict)
+        .unwrap();
+    let protocols = client.export_protocols();
+    assert_eq!(protocols["core.flow.Stage"].generics.len(), 2);
+    assert!(protocols["core.flow.Stage"].default_methods.is_empty());
+}
+
 #[test]
 fn archived_blanket_defaults_bind_only_to_a_proven_client_receiver() {
     use verum_vbc::codegen::ItemFailurePolicy;

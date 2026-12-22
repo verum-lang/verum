@@ -1397,6 +1397,8 @@ pub struct VbcCodegen {
     /// Protocol registry for default method inheritance.
     /// Maps protocol name → protocol info with default method implementations.
     protocol_registry: std::collections::HashMap<String, ProtocolInfo>,
+    /// Lazy access to the source companion of an imported declaration.
+    archive_protocol_loader: Maybe<fn(&str, verum_ast::FileId) -> CodegenResult<Maybe<Module>>>,
 
     /// Type alias registry for method resolution.
     ///
@@ -2831,6 +2833,7 @@ impl VbcCodegen {
             },
             // Protocol registry for default method inheritance
             protocol_registry: std::collections::HashMap::new(),
+            archive_protocol_loader: None,
             // Type alias registry for method resolution
             type_aliases: std::collections::HashMap::new(),
             alias_instantiation_targets: std::collections::HashMap::new(),
