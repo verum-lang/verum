@@ -62,6 +62,9 @@ pub struct Receipt {
     pub exit_code: Option<i32>,
     pub elapsed_ms: u64,
     pub proof: Option<Value>,
+    // Local provenance, never accepted from a receipt on disk.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub saved_requires: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_summary: Option<TestRunSummary>,
     #[serde(default)]
@@ -136,20 +139,37 @@ impl Jobs {
                 receipt.status = "inconclusive".into();
                 receipt.termination = "Studio stopped before receiving a terminal result".into();
             }
-            if receipt.plan.kind == OperationKind::Proof && receipt.status == "succeeded" {
+            if receipt.plan.kind == OperationKind::Proof
+                && (receipt.status == "succeeded" || (receipt.plan.check_requires == Some(true) && receipt.proof.is_some()))
+            {
                 let valid = (|| {
                     let request = SourceRequest {
                         profile: receipt.plan.proof_profile?.as_str().into(),
                         source: std::str::from_utf8(&source).ok()?.into(),
                         declaration: receipt.plan.declaration.as_ref()?.to_string(),
                     };
-                    let proof_bytes = serde_json::to_vec(receipt.proof.as_ref()?).ok()?;
-                    let (_, outcome) = SourceReport::decode_for(&proof_bytes, &request).ok()?;
-                    (outcome == SourceOutcome::Verified).then_some(())
+                    let requested = receipt.plan.check_requires == Some(true);
+                    let retained = receipt.proof.as_ref()?;
+                    let proof_bytes = serde_json::to_vec(retained).ok()?;
+                    let (proof, outcome) = SourceReport::decode_for_mode(&proof_bytes, &request, requested).ok()?;
+                    if requested && (receipt.exit_code != Some(0)
+                        || serde_json::to_vec(&proof).ok()?.as_slice() != receipt.stdout.as_bytes())
+                    {
+                        return None;
+                    }
+                    (proof_status(&proof, outcome) == receipt.status.as_str()).then_some(())
                 })().is_some();
                 if !valid {
                     receipt.status = "inconclusive".into();
+                    receipt.proof = None;
                     receipt.termination = "Retained proof evidence does not match this request and checker version".into();
+                } else if receipt.plan.check_requires == Some(true) {
+                    // A file on disk cannot attest to native execution. Do not
+                    // launch processes during restore or present it as fresh.
+                    receipt.saved_requires = Some(true);
+                    receipt.status = "inconclusive".into();
+                    receipt.termination = "Saved proof result. Run the input check again for this source revision.".into();
+                    receipt.version = receipt.version.saturating_add(1);
                 }
             }
             load_runtime_report(&mut receipt);
@@ -239,6 +259,7 @@ impl Jobs {
                 exit_code: None,
                 elapsed_ms: 0,
                 proof: None,
+                saved_requires: None,
                 test_summary: None,
                 runtime: None,
                 runtime_error: None,
@@ -304,7 +325,7 @@ impl Jobs {
             })
         } else { None };
         let (input, snapshot) = if let Some(request) = &proof_request {
-            command.arg("--worker");
+            command.arg(if plan.check_requires == Some(true) { "--check-requires" } else { "--worker" });
             (Some(List::from(serde_json::to_vec(request)?)), None)
         } else if plan.kind == OperationKind::Run {
             command.args(["run", "--interp"]);
@@ -352,6 +373,7 @@ impl Jobs {
             exit_code: None,
             elapsed_ms: 0,
             proof: None,
+            saved_requires: None,
             test_summary: None,
             runtime: None,
             runtime_error: None,
@@ -680,18 +702,14 @@ async fn execute(
     record.version += 1;
     load_runtime_report(&mut record);
     if record.plan.kind == OperationKind::Proof && state == "succeeded" {
-        let validated = SourceReport::decode_for(
+        let validated = SourceReport::decode_for_mode(
             record.stdout.as_bytes(),
             proof_request.as_ref().expect("proof request retained"),
+            record.plan.check_requires == Some(true),
         );
         match validated {
             Ok((proof, outcome)) => {
-                record.status = match outcome {
-                    SourceOutcome::Verified => "succeeded",
-                    SourceOutcome::Rejected => "failed",
-                    SourceOutcome::Unsupported => "unsupported",
-                    SourceOutcome::Inconclusive | SourceOutcome::Unavailable => "inconclusive",
-                }.into();
+                record.status = proof_status(&proof, outcome).into();
                 record.proof = Some(serde_json::to_value(proof).expect("serializable source report"));
             }
             Err(message) => {
@@ -827,6 +845,22 @@ fn load_runtime_report(receipt: &mut Receipt) {
         Err(error) => receipt.runtime_error = Some(error.to_string().into()),
     }
 }
+// The operation requests both facts. The embedded report still records
+// the implication as verified even if no input can satisfy its guard.
+fn proof_status(report: &SourceReport, outcome: SourceOutcome) -> &'static str {
+    use verum_source_proof::finite::reachability::Outcome;
+    match outcome {
+        SourceOutcome::Verified => match report.implementation.as_ref().and_then(|i| i.requires_evidence.as_ref()) {
+            Some(Outcome::Empty { .. }) => "failed",
+            Some(Outcome::Inconclusive { .. }) => "inconclusive",
+            _ => "succeeded",
+        },
+        SourceOutcome::Rejected => "failed",
+        SourceOutcome::Unsupported => "unsupported",
+        SourceOutcome::Inconclusive | SourceOutcome::Unavailable => "inconclusive",
+    }
+}
+
 fn process_status(status: std::process::ExitStatus, proof: bool) -> &'static str {
     if status.success() {
         return "succeeded";

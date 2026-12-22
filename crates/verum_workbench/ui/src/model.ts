@@ -22,6 +22,7 @@ export type ExecutionPlan = {
   kind: 'run' | 'check' | 'proof' | 'test'; path: string; source_hash: string;
   executable: string; timeout_ms: number; permissions: RunPermissions | null; runtime_diagnostics?: boolean | null; declaration: string | null;
   proof_profile?: ProofProfile | null;
+  check_requires?: boolean | null;
   test_filter?: string | null;
 };
 export type Receipt = {
@@ -30,12 +31,14 @@ export type Receipt = {
   id: string; kind: 'run' | 'check' | 'proof' | 'test'; path: string; source_hash: string;
   status: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'exhausted' | 'inconclusive' | 'unsupported';
   stdout: string; stderr: string; exit_code: number | null; elapsed_ms: number; proof?: unknown;
+  saved_requires?: boolean;
   test_summary?: TestRunSummary | null;
   timeout_ms?: number; evidence_path?: string; version?: number; check_snapshot?: string;
   started_unix_ms?: number; termination?: string;
   runtime_diagnostics?: boolean | null; runtime?: RuntimeReport | null; runtime_error?: string | null;
   permissions?: RunPermissions | null; declaration?: string | null;
   proof_profile?: ProofProfile | null;
+  check_requires?: boolean | null;
   test_filter?: string | null;
 };
 

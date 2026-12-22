@@ -1281,8 +1281,12 @@ impl ProofReceipts {
                 .then_some(report.get("status")?.as_str()?)
         });
         let status = match (receipt.status.as_str(), verdict) {
+            ("inconclusive", Some(_)) if receipt.saved_requires == Some(true) => "saved",
             ("succeeded", Some("verified")) => "verified",
             ("failed", Some("rejected")) => "rejected",
+            ("failed", Some("verified")) if plan.check_requires == Some(true)
+                && receipt.proof.as_ref().and_then(|r| r.pointer("/implementation/requires_evidence/status"))
+                    .and_then(|value| value.as_str()) == Some("empty") => "vacuous",
             ("running", _) => "running",
             _ => "inconclusive",
         };

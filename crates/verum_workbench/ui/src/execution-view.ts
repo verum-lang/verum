@@ -47,6 +47,10 @@ export async function executionPreviewView(preview: ExecutionPreview) {
     if (typeof plan.declaration !== 'string' || !plan.declaration || typeof plan.proof_profile !== 'string' || !plan.proof_profile) throw incomplete();
     field(m('Proof declaration'), plan.declaration);
     field(m('Proof profile'), plan.proof_profile);
+    if (plan.check_requires != null) {
+      if (plan.proof_profile !== 'verum-source-finite/1' || typeof plan.check_requires !== 'boolean') throw incomplete();
+      field(m('Check for admissible inputs'), m(plan.check_requires ? 'On' : 'Off'));
+    }
   }
   if (plan.kind === 'test' && plan.test_filter) {
     field(m('Test filter'), plan.test_filter);

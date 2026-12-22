@@ -149,3 +149,33 @@ async fn a_new_attempt_supersedes_the_old_result_only_within_its_profile() {
     first.lock().await.plan.source_mode = None;
     assert_eq!(view().await["verification_status"], "unchecked");
 }
+
+#[tokio::test]
+async fn an_empty_domain_is_visible_without_rejecting_the_conditional_theorem() {
+    let source = "fn t(x:Bool)->Bool requires x && !x ensures result { false }";
+    let request = json!({"profile":SourceProfile::Finite,"source":source,"declaration":"t"});
+    let report = verum_source_proof::replay_with_requires(&serde_json::to_vec(&request).unwrap());
+    assert_eq!(report.status, "verified");
+    let raw = serde_json::to_string(&report).unwrap();
+    for (status, stdout, expected) in [
+        ("failed",raw.as_str(),"saved"),
+        ("succeeded",raw.as_str(),"inconclusive"),
+        ("failed",&raw[..raw.len()-1],"inconclusive"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        retain(root.path(),"guarded",1,SourceProfile::Finite,source,"t");
+        let path = root.path().join(".verum-studio/runs/guarded/receipt.json");
+        let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        receipt["check_requires"] = json!(true);
+        receipt["proof"] = json!(report);
+        receipt["status"] = json!(status);
+        receipt["stdout"] = json!(stdout);
+        fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let app = studio(root.path());
+        let item = inspect(&app,"original.vr",source).await;
+        assert_eq!(item["verification_status"], expected, "{item}");
+        let history = app.call("operation.list", json!({})).await.unwrap();
+        assert_eq!(history[0]["status"], "inconclusive");
+        assert_eq!(history[0]["saved_requires"] == true, expected == "saved");
+    }
+}

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { proofSourceRange } from '../src/proof.ts';
+import { formatMessage } from '../src/i18n.ts';
+import { preconditionMessage, proofSourceRange } from '../src/proof.ts';
 import { sourceByteRange, sourceHash } from '../src/source.ts';
 import { rangeOffsets } from '../src/language.ts';
 import type { Receipt } from '../src/model.ts';
@@ -62,4 +63,27 @@ test('validated rejected diagnostics can reveal an exact insertion point', async
   const span = { start:0,end:0,sha256:await sourceHash('') };
   assert.deepEqual(await proofSourceRange(receipt,span,'t.vr',hash,source),
     {start:{line:0,character:0},end:{line:0,character:0}});
+});
+
+test('finite receipts distinguish existence, impossibility and an unchecked implication', async () => {
+  const { receipt, span, hash } = await evidence();
+  const checked = (status: Receipt['status'], extra: unknown, selected = true): Receipt => ({
+    ...receipt, status, check_requires: selected, proof: { ...receipt.proof as object, implementation: {
+      requires_count: 1, requires_evidence: extra } } });
+  const base = { native: { accepted: true }, judgment: { statement: {} } };
+  const empty = checked('failed', { ...base, status: 'empty' });
+  assert.match(formatMessage(preconditionMessage(empty)!, 'en'), /No input satisfies/);
+  assert.ok(await proofSourceRange(empty, span, 't.vr', hash, source));
+  assert.equal(preconditionMessage({ ...empty, status: 'succeeded' }), null);
+  assert.equal(preconditionMessage({ ...empty, exit_code: 1 }), null);
+  const restored: Receipt = { ...empty, status: 'inconclusive', saved_requires: true };
+  assert.match(formatMessage(preconditionMessage(restored)!, 'en'), /Saved result.*Check again/);
+  assert.equal(await proofSourceRange(restored, span, 't.vr', hash, source), null);
+  assert.equal(preconditionMessage({ ...empty, source_hash: 'stale' }), null);
+  const value = { Construct: { data: { Data: { name: 'verum-source-finite/1:Bool' } }, constructor: 1 } };
+  const witness = checked('succeeded', { ...base, status: 'inhabited', arguments: [value] });
+  assert.equal(formatMessage(preconditionMessage(witness)!, 'ru'), 'Проверенный вход (true)');
+  assert.match(formatMessage(preconditionMessage(checked('succeeded', null, false))!, 'en'), /not checked/);
+  assert.match(formatMessage(preconditionMessage(checked('inconclusive', { status: 'inconclusive' }))!, 'en'), /inconclusive/);
+  assert.equal(preconditionMessage(checked('succeeded', { status: 'inhabited' })), null);
 });

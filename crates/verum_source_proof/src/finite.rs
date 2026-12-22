@@ -19,6 +19,7 @@ use verum_proof::proof_checker::{Certificate, DataConstructor, Level, Term};
 pub mod coverage;
 mod obligations;
 pub mod proof;
+pub mod reachability;
 use obligations::{CallRequirement, Candidate};
 pub use obligations::{ObligationBinding, ObligationKind};
 pub const PROFILE: &str = "verum-source-finite/1";
@@ -38,12 +39,15 @@ pub struct ImplementationBinding {
     pub ensures_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub obligations: Vec<ObligationBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_evidence: Maybe<reachability::Outcome>,
 }
 pub struct Artifact {
     pub certificate: Certificate,
     pub implementation: ImplementationBinding,
     pub source: SourceBinding,
     pub(crate) candidates: Vec<Candidate>,
+    pub(crate) precondition: Maybe<reachability::Precondition>,
 }
 #[derive(Clone)]
 struct Value {
@@ -797,7 +801,7 @@ impl Elab<'_> {
 pub fn elaborate(source: &str, module: &Module, selected: &str) -> Result<Artifact> {
     let mut remaining_cases = MAX_TOTAL_CASES;
     let mut candidates = Vec::new();
-    let (source, implementation) = collect(
+    let (source, implementation, precondition) = collect(
         source,
         module,
         selected,
@@ -835,6 +839,7 @@ pub fn elaborate(source: &str, module: &Module, selected: &str) -> Result<Artifa
         source,
         implementation,
         candidates,
+        precondition,
     })
 }
 
@@ -845,7 +850,11 @@ fn collect(
     module: &Module,
     selected: &str,
     emit: &mut Emit<'_>,
-) -> Result<(SourceBinding, ImplementationBinding)> {
+) -> Result<(
+    SourceBinding,
+    ImplementationBinding,
+    Maybe<reachability::Precondition>,
+)> {
     if !module.attributes.is_empty() {
         return Err(unsupported("module attributes"));
     }
@@ -910,6 +919,11 @@ fn collect(
             requires_count: f.requires_count,
             ensures_count: f.ensures_count,
             obligations: e.obligations,
+            requires_evidence: None,
         },
+        (f.requires_count != 0).then_some(reachability::Precondition {
+            domains: f.domains.into(),
+            predicate: f.precondition,
+        }),
     ))
 }

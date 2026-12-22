@@ -63,6 +63,15 @@ pub(super) fn goal(domains: &[Term], prefix: &[Term], boolean: &Term, depth: usi
     )
 }
 
+pub(super) fn motive(domains: &[Term], prefix: &[Term], boolean: &Term, depth: usize) -> Term {
+    // The motive replaces the currently scrutinized parameter with its own
+    // binder. Converting Pi to Lam preserves exactly that binder's scope.
+    let Term::Pi(motive_domain, motive_body) = goal(domains, prefix, boolean, depth + 1) else {
+        unreachable!("nonempty domain telescope always has a Pi head")
+    };
+    Term::Lam(motive_domain, motive_body)
+}
+
 pub(super) fn induction(
     domains: &[Term],
     arities: &[usize],
@@ -73,11 +82,7 @@ pub(super) fn induction(
     let Some((domain, tail)) = domains.split_first() else {
         return Term::refl(value(boolean, 1));
     };
-    // The motive replaces the currently scrutinized parameter with its own
-    // binder. Converting Pi to Lam preserves exactly that binder's scope.
-    let Term::Pi(motive_domain, motive_body) = goal(domains, prefix, boolean, depth + 1) else {
-        unreachable!("nonempty domain telescope always has a Pi head")
-    };
+    let motive = motive(domains, prefix, boolean, depth);
     let cases = (0..arities[0])
         .map(|constructor| {
             prefix.push(value(domain, constructor));
@@ -90,7 +95,7 @@ pub(super) fn induction(
         domain.clone(),
         Term::Induct {
             scrutinee: Box::new(Term::var(0)),
-            motive: Box::new(Term::Lam(motive_domain, motive_body)),
+            motive: Box::new(motive),
             cases,
         },
     )

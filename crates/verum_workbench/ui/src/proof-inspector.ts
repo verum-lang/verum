@@ -18,6 +18,7 @@ export function proofReceiptsChanged(before: readonly Receipt[], after: readonly
     const old = previous[i];
     return old.id !== r.id || old.version !== r.version || old.status !== r.status
       || old.source_hash !== r.source_hash || old.source_mode !== r.source_mode
+      || old.saved_requires !== r.saved_requires || old.check_requires !== r.check_requires
       || old.proof_profile !== r.proof_profile || old.declaration !== r.declaration;
   });
 }
@@ -83,9 +84,9 @@ export function proofInspector(items: readonly Item[], sourceMode: 'source' | 's
     const id = item.verification_receipt;
     const status = id ? item.verification_status : undefined;
     const verdict = status === 'verified' ? m('Verified') : status === 'rejected' ? m('Rejected')
-      : status === 'inconclusive' ? m('Inconclusive') : status === 'running' ? m('running') : m('Unchecked');
+      : status === 'saved' ? m('Saved result') : status === 'vacuous' ? m('No admissible inputs') : status === 'inconclusive' ? m('Inconclusive') : status === 'running' ? m('running') : m('Unchecked');
     if (id && status && status !== 'unchecked') {
-      const style = status === 'verified' ? 'succeeded' : status === 'rejected' ? 'failed' : status;
+      const style = status === 'verified' ? 'succeeded' : status === 'rejected' || status === 'vacuous' ? 'failed' : status;
       const scope = item.proof_profile === 'verum-source-finite/1' ? m('Finite function contract') : m('Logical theorem');
       const receipt = action(verdict, () => {
         if (actions.current() && receipt.parentNode) actions.receipt(id);

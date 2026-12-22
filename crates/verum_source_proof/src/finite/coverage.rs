@@ -215,7 +215,7 @@ impl Coverage {
             .parse_module_str(&request.source, verum_common::span::FileId::new(0))
             .map_err(|_| Error::Rejected("source parse error".into()))?;
         let mut plan = Plan::default();
-        let (source, implementation) = collect(
+        let (source, implementation, _) = collect(
             &request.source,
             &module,
             &request.declaration,

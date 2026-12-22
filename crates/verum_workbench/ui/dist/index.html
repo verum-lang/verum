@@ -72,6 +72,7 @@
         <div id="execution-settings" class="execution-settings" hidden>
           <label>Source mode<select id="source-mode"><option value="source">Source declarations</option><option value="script">Script entry</option></select></label>
           <label>Proof scope<select id="proof-profile"><option value="verum-source-pi-id/1">Logical theorem</option><option value="verum-source-finite/1">Finite function contract</option></select></label>
+          <label id="requires-option" class="check-option" hidden><input id="check-requires" type="checkbox"><span>Check for admissible inputs</span></label>
           <label>Proof declaration<select id="declaration" aria-describedby="proof-target-status"><option value="">Select a declaration</option></select></label>
           <label>Time budget (seconds)<input id="timeout" type="number" min="1" max="300" value="60"></label>
           <label>Script permissions<select id="run-permissions" aria-describedby="permission-scope"><option value="source">Source / CLI defaults</option><option value="deny-all">Deny all grants</option><option value="allow-all">Allow all grants</option></select></label>

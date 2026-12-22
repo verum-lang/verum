@@ -197,7 +197,7 @@ export type ProofItemView = {
   honesty_status: 'sound' | 'warn' | 'blocked';
   findings: ProofGateFinding[];
   proof_profile: 'verum-source-pi-id/1' | 'verum-source-finite/1' | null;
-  verification_status?: 'verified' | 'rejected' | 'inconclusive' | 'unchecked' | 'running';
+  verification_status?: 'verified' | 'rejected' | 'saved' | 'vacuous' | 'inconclusive' | 'unchecked' | 'running';
   verification_receipt?: string;
   refinement_sites?: RefinementSite[];
   cursor_goal?: CursorGoalView | null;

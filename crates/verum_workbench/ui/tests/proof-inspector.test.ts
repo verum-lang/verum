@@ -39,7 +39,7 @@ test('a clean source check, axiom, unbound verdict or script never earns a verif
 
 test('a bound judgment opens its own receipt and remains separate from source warnings', () => {
   for (const [status, verdict] of [
-    ['verified', 'Verified'], ['rejected', 'Rejected'], ['inconclusive', 'Inconclusive'], ['running', 'running'],
+    ['verified', 'Verified'], ['rejected', 'Rejected'], ['vacuous', 'No admissible inputs'], ['saved', 'Saved result'], ['inconclusive', 'Inconclusive'], ['running', 'running'],
   ] as const) {
     const item = declaration({ verification_status: status, verification_receipt: 'proof-40', honesty_status: 'warn' });
     const panel = view([item]);

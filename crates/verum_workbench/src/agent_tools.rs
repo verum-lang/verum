@@ -202,6 +202,7 @@ fn define_tools() -> Vec<Tool> {
     let permissions = json!({"type":"string","enum":["source","deny-all","allow-all"],"description":"Script permission mode: source follows CLI/frontmatter defaults; deny-all clears grants; allow-all grants all kinds. Not an OS sandbox."});
     let timeout = json!({"type":"integer","minimum":1,"maximum":300000,"description":"Wall time budget in milliseconds; default 60000"});
     let runtime_diagnostics = json!({"type":"boolean","description":"Record bounded CBGR errors, VBC method dispatch counts and inclusive handler times, and recent cooperative task outcomes including detached failures, bound to this invocation and source. Capture is limited to interpreter execution; nursery jobs and native worker threads are excluded. Default false."});
+    let check_requires = json!({"type":"boolean","description":"Finite contracts only. Also require a checked input satisfying the preconditions. An empty domain fails this request even when the conditional theorem holds."});
     let proof_profile = json!({"type":"string","enum":verum_source_proof::SourceProfile::ALL,"description":"Source proof scope: logical theorem (default), or closed finite function contracts with proved helper-call obligations. Neither proves native compiler correspondence."});
     [
         (
@@ -282,7 +283,7 @@ fn define_tools() -> Vec<Tool> {
         (
             "verum_plan", Route::Plan,
             "Inspect the exact execution contract without launching a process or writing run evidence. Run permission overrides apply only to scripts.",
-            json!({"kind":{"type":"string","enum":["run","check","proof","test"]},"path":{"type":"string"},"source":source,"permissions":permissions,"runtime_diagnostics":runtime_diagnostics,"timeout_ms":timeout,"declaration":{"type":"string"},"proof_profile":proof_profile,"filter":{"type":"string"}}),
+            json!({"kind":{"type":"string","enum":["run","check","proof","test"]},"path":{"type":"string"},"source":source,"permissions":permissions,"runtime_diagnostics":runtime_diagnostics,"timeout_ms":timeout,"declaration":{"type":"string"},"proof_profile":proof_profile,"check_requires":check_requires,"filter":{"type":"string"}}),
             json!(["kind", "path", "source"]),
         ),
         (
@@ -300,7 +301,7 @@ fn define_tools() -> Vec<Tool> {
         (
             "verum_proof", Route::Start("proof"),
             "Check a logical theorem or finite source function contract using the selected proof_profile; not native implementation correspondence",
-            json!({"path":{"type":"string"},"source":source,"declaration":{"type":"string"},"timeout_ms":timeout,"proof_profile":proof_profile}),
+            json!({"path":{"type":"string"},"source":source,"declaration":{"type":"string"},"timeout_ms":timeout,"proof_profile":proof_profile,"check_requires":check_requires}),
             json!(["path", "source", "declaration"]),
         ),
         (

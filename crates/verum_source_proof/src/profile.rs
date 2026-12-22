@@ -78,15 +78,15 @@ pub fn decode_bounded_json<T: DeserializeOwned>(
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     // Physical container nesting is bounded iteratively by `check_json_envelope` above.
     decoder.disable_recursion_limit();
-    let value =
-        T::deserialize(&mut decoder).map_err(|_| "Proof worker returned an invalid JSON payload")?;
+    let value = T::deserialize(&mut decoder)
+        .map_err(|_| "Proof worker returned an invalid JSON payload")?;
     decoder
         .end()
         .map_err(|_| "Proof worker returned trailing bytes after JSON payload")?;
     Ok(value)
 }
 
-fn check_terms_logical_limits(
+pub(crate) fn check_terms_logical_limits(
     roots: Vec<(&Term, usize)>,
     limits: AdmissionLimits,
 ) -> Result<(), &'static str> {
@@ -293,6 +293,13 @@ impl SourceReport {
                 limits,
             )?;
         }
+        if let Some(evidence) = self
+            .implementation
+            .as_ref()
+            .and_then(|i| i.requires_evidence.as_ref())
+        {
+            evidence.check_limits()?;
+        }
         if !self.telescope.is_empty() || self.conclusion.is_some() {
             let mut roots = Vec::with_capacity(self.telescope.len() + 1);
             for (index, entry) in self.telescope.iter().enumerate() {
@@ -309,7 +316,8 @@ impl SourceReport {
     /// Decode a serialized `SourceReport` under explicit byte, physical JSON
     /// nesting, and ordinary logical structural limits.
     pub fn decode_bounded(bytes: &[u8]) -> Result<Self, &'static str> {
-        let report: Self = decode_bounded_json(bytes, REPORT_BYTE_LIMIT, REPORT_JSON_NESTING_LIMIT)?;
+        let report: Self =
+            decode_bounded_json(bytes, REPORT_BYTE_LIMIT, REPORT_JSON_NESTING_LIMIT)?;
         report.check_logical_limits()?;
         Ok(report)
     }
@@ -319,8 +327,18 @@ impl SourceReport {
         bytes: &[u8],
         request: &SourceRequest,
     ) -> Result<(Self, SourceOutcome), &'static str> {
+        Self::decode_for_mode(bytes, request, false)
+    }
+
+    /// Bind the expected mode too. An old worker or a truncated optional
+    /// report must not satisfy a request for constructive input evidence.
+    pub fn decode_for_mode(
+        bytes: &[u8],
+        request: &SourceRequest,
+        check_requires: bool,
+    ) -> Result<(Self, SourceOutcome), &'static str> {
         let report = Self::decode_bounded(bytes)?;
-        let outcome = report.validate_for(request)?;
+        let outcome = report.validate_for_mode(request, check_requires)?;
         Ok((report, outcome))
     }
 
@@ -328,6 +346,14 @@ impl SourceReport {
     /// This is protocol validation, not a second proof checker or a signature:
     /// the configured executable remains trusted to perform native admission.
     pub fn validate_for(&self, request: &SourceRequest) -> Result<SourceOutcome, &'static str> {
+        self.validate_for_mode(request, false)
+    }
+
+    fn validate_for_mode(
+        &self,
+        request: &SourceRequest,
+        check_requires: bool,
+    ) -> Result<SourceOutcome, &'static str> {
         let source_hash = sha256(request.source.as_bytes());
         if !SourceProfile::ALL
             .iter()
@@ -378,7 +404,16 @@ impl SourceReport {
             {
                 return Err("Verified source report lacks consistent native evidence");
             }
+            if check_requires && self.profile != crate::finite::PROFILE {
+                return Err("Checking input existence requires a finite contract");
+            }
             if let Some(implementation) = &self.implementation {
+                if implementation.requires_evidence.is_some() != check_requires {
+                    return Err("Precondition evidence does not match the requested proof mode");
+                }
+                if let Some(evidence) = &implementation.requires_evidence {
+                    evidence.validate(implementation, &self.source, judgment)?;
+                }
                 let dependencies: BTreeMap<_, _> = implementation
                     .dependencies
                     .iter()

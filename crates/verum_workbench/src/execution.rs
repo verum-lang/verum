@@ -57,6 +57,8 @@ pub struct ExecutionPlan {
     #[serde(default)]
     pub proof_profile: Option<SourceProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_requires: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_filter: Option<Text>,
 }
 
@@ -126,6 +128,11 @@ impl ExecutionPlan {
             ensure!(params.get("proof_profile").is_none(), "A proof profile applies only to proof checks");
             None
         };
+        let check_requires = params.get("check_requires").map(|value| {
+            ensure!(proof_profile == Some(SourceProfile::Finite),
+                "Input existence applies only to finite source contracts");
+            value.as_bool().context("check_requires must be a boolean")
+        }).transpose()?;
         let runtime_diagnostics = if kind == OperationKind::Run {
             Some(match params.get("runtime_diagnostics") {
                 None => false,
@@ -171,6 +178,7 @@ impl ExecutionPlan {
             runtime_diagnostics,
             declaration,
             proof_profile,
+            check_requires,
             test_filter,
         })
     }

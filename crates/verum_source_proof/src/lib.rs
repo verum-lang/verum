@@ -144,6 +144,15 @@ impl SourceReport {
 /// Strict JSON admission and exact statement extraction. Resource isolation is
 /// required before calling this function for input not trusted by the caller.
 pub fn replay(bytes: &[u8]) -> SourceReport {
+    replay_mode(bytes, false)
+}
+
+/// Opt-in finite replay. Use the same isolated worker policy as ordinary replay.
+pub fn replay_with_requires(bytes: &[u8]) -> SourceReport {
+    replay_mode(bytes, true)
+}
+
+fn replay_mode(bytes: &[u8], check_requires: bool) -> SourceReport {
     if bytes.len() > admission::MAX_BYTES {
         return SourceReport::failure(
             "inconclusive",
@@ -174,6 +183,15 @@ pub fn replay(bytes: &[u8]) -> SourceReport {
         report.source = source.clone();
         report
     };
+    if check_requires && request.profile != finite::PROFILE {
+        return failure(
+            "unsupported",
+            "profile",
+            "requires_finite_profile",
+            "Checking input existence requires the finite source profile.",
+            &source,
+        );
+    }
     if request.profile != PROFILE && request.profile != finite::PROFILE {
         return failure(
             "unsupported",
@@ -212,7 +230,7 @@ pub fn replay(bytes: &[u8]) -> SourceReport {
         }
     };
     if request.profile == finite::PROFILE {
-        return replay_finite(&request, &module, source);
+        return replay_finite(&request, &module, source, check_requires);
     }
     let mut selected = module.items.iter().filter_map(|item| match &item.kind {
         ItemKind::Theorem(theorem) | ItemKind::Lemma(theorem) | ItemKind::Corollary(theorem)
@@ -367,8 +385,9 @@ fn replay_finite(
     request: &SourceRequest,
     module: &verum_ast::Module,
     source: SourceBinding,
+    check_requires: bool,
 ) -> SourceReport {
-    let artifact = match finite::elaborate(&request.source, module, &request.declaration) {
+    let mut artifact = match finite::elaborate(&request.source, module, &request.declaration) {
         Ok(artifact) => artifact,
         Err(error) => {
             let (status, code, message) = match error {
@@ -432,6 +451,10 @@ fn replay_finite(
         let mut report = native_refusal(native, &artifact.source);
         report.profile = finite::PROFILE.into();
         return report;
+    }
+    if check_requires {
+        artifact.implementation.requires_evidence =
+            Some(finite::reachability::report(artifact.precondition));
     }
     SourceReport {
         profile: finite::PROFILE.into(),

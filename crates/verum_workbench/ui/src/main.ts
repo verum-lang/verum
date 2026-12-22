@@ -12,7 +12,7 @@ import { runtimeSourceLine, runtimeSourceRange } from './runtime';
 import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticPosition, diagnosticRow, moduleDiagnosticFilters, visibleDiagnosticActions } from './diagnostics';
 import { lintCoverage, lintLevel, lintMessage, lintPage, lintReports, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
 import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, workspaceEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
-import { proofSourceRange } from './proof';
+import { preconditionMessage, proofSourceRange } from './proof';
 import { proofInspector, proofReceiptsChanged, type ProofCard } from './proof-inspector';
 import { TacticDrafts } from './tactic-drafts';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
@@ -1272,6 +1272,7 @@ function renderProofTargets() {
   const revision = languageRevision(), selection = proofTargets.selection(revision.path);
   const options = proofTargets.options(revision, selection.profile), field = $<HTMLSelectElement>('declaration');
   $<HTMLSelectElement>('proof-profile').value = selection.profile;
+  $('requires-option').hidden = selection.profile !== 'verum-source-finite/1';
   const placeholder = node('option', '', m('Select a declaration')); placeholder.value = '';
   field.replaceChildren(placeholder);
   for (const target of options ?? []) {
@@ -1315,6 +1316,7 @@ function operationRequest(kind: Receipt['kind'], diagnostics = input('runtime-di
   return {
     kind, source, path, source_mode: kind === 'test' ? 'source' as SourceMode : sourceMode(),
     ...(kind === 'proof' && target ? { declaration: target.declaration, proof_profile: target.profile } : {}),
+    ...(kind === 'proof' && target?.profile === 'verum-source-finite/1' && input('check-requires').checked ? { check_requires: true } : {}),
     ...(kind === 'run' ? { permissions, runtime_diagnostics: diagnostics } : {}),
     ...(kind === 'test' && testFilter ? { test_filter: testFilter } : {}),
     timeout_ms: Math.round(seconds * 1000),
@@ -1327,7 +1329,7 @@ function selectSourceMode(mode: SourceMode) {
   editVersion++; scheduleAnalysis(); scheduleInspectRefresh(0); updateDocumentState(); renderResults();
 }
 $('source-mode').addEventListener('change', () => selectSourceMode($<HTMLSelectElement>('source-mode').value as SourceMode));
-for (const id of ['run-permissions', 'runtime-diagnostics', 'timeout', 'declaration', 'proof-profile']) $(id).addEventListener('input', () => { $('execution-plan').hidden = true; });
+for (const id of ['run-permissions', 'runtime-diagnostics', 'timeout', 'declaration', 'proof-profile', 'check-requires']) $(id).addEventListener('input', () => { $('execution-plan').hidden = true; });
 bind('preview-run', async () => {
   const request = operationRequest('run'), revision = documentRevision();
   const plan = await api<ExecutionPlan>('operation.plan', request);
@@ -1347,6 +1349,8 @@ async function startOperation(kind: Receipt['kind'], diagnostics?: boolean, test
     const plan = await api<ExecutionPlan>('operation.plan', request);
     if (session !== operationSession) return;
     if (plan.source_mode !== request.source_mode) throw new Error(t(m('This Studio host did not preserve the requested source mode.')));
+    if (kind === 'proof' && request.check_requires && plan.check_requires !== true)
+      throw new Error(t(m('This Studio host does not support checking for admissible inputs.')));
     if (kind === 'run' && request.runtime_diagnostics && plan.runtime_diagnostics !== true) throw new Error(t(m('This Studio host does not support runtime diagnostics. Restart with the matching Studio build.')));
     const result = await api<{ id: string }>('operation.start', request);
     if (session !== operationSession) return;
@@ -1562,7 +1566,23 @@ function renderResults() {
     }
     proof.append(node('p', '', m(receipt.proof_profile === 'verum-source-finite/1' ? 'Finite function contract' : receipt.proof_profile === 'verum-source-pi-id/1' ? 'Logical theorem' : 'Not recorded')));
     const implementation = parseArguments(report.implementation);
-    if (receipt.status === 'succeeded' && Array.isArray(implementation.obligations)) {
+    const precondition = preconditionMessage(receipt);
+    if (precondition) proof.append(node('p', receipt.status === 'failed' ? 'error' : '', precondition));
+    if (receipt.saved_requires && receipt.declaration && receipt.proof_profile === 'verum-source-finite/1'
+      && !isStale(receipt, currentPath, currentHash, sourceMode())) {
+      const declaration = receipt.declaration;
+      const recheck = node('button', 'quiet-button', m('Check inputs again'));
+      recheck.type = 'button';
+      recheck.addEventListener('click', () => {
+        if (isStale(receipt, currentPath, currentHash, sourceMode())) return;
+        proofTargets.select(languageRevision(), { profile: 'verum-source-finite/1', declaration });
+        input('check-requires').checked = true;
+        renderProofTargets();
+        void startOperation('proof').catch(fail);
+      });
+      proof.append(recheck);
+    }
+    if (!receipt.saved_requires && (receipt.status === 'succeeded' || precondition) && Array.isArray(implementation.obligations)) {
       const obligations = node('details'); obligations.dataset.key = 'obligations';
       const summary = node('summary', '', m('Checked obligations: {count}', { count: implementation.obligations.length })); summary.dataset.focusKey = 'obligations'; obligations.append(summary);
       const labels: Record<string, Content> = { function_contract: m('Function contract'), body_call: m('Call in function body'), precondition_call: m('Call in precondition'), postcondition_call: m('Call in postcondition') };

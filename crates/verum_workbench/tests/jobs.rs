@@ -383,3 +383,51 @@ async fn deep_finite_orbit_proof_report_decodes_in_jobs_and_survives_receipt_rel
     assert_eq!(list[0]["status"], "succeeded");
     assert_eq!(list[0]["proof"], serde_json::to_value(report).unwrap());
 }
+
+#[tokio::test]
+async fn saved_input_results_need_an_explicit_new_worker_invocation() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "fn t(a:Bool)->Bool requires a ensures result { a }";
+    let profile = verum_source_proof::finite::PROFILE;
+    let request = json!({"profile":profile,"declaration":"t","source":source});
+    let report = verum_source_proof::replay_with_requires(&serde_json::to_vec(&request).unwrap());
+    assert_eq!(report.status, "verified");
+    std::fs::write(root.path().join("answer"), serde_json::to_vec(&report).unwrap()).unwrap();
+    // This fixture checks the actual command and process count. The
+    // source-worker tests exercise the binary and OS limits directly.
+    let fixture = r#"
+        test "$1" = "--check-requires" || exit 9
+        cat >/dev/null
+        printf x >>invocations
+        cat answer
+    "#;
+    let start_check = |jobs: &mut Jobs| {
+        jobs.start(&json!({"kind":"proof","path":"entry.vr","source":source,
+            "declaration":"t","proof_profile":profile,"check_requires":true}),
+            root.path().join("entry.vr")).unwrap()
+    };
+    let mut jobs = runner(root.path(),fixture);
+    let first = start_check(&mut jobs);
+    assert_eq!(done(&jobs).await["status"],"succeeded");
+    let calls = root.path().join("invocations");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(),"x");
+    let mut restored = runner(root.path(),fixture);
+    restored.restore().unwrap();
+    let receipt = restored.list().await;
+    assert_eq!(receipt[0]["status"],"inconclusive");
+    assert_eq!(receipt[0]["saved_requires"],true);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(),"x");
+    let next = start_check(&mut restored);
+    assert_ne!(first["id"],next["id"]);
+    let live = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let history = restored.list().await;
+            let latest = history.as_array().unwrap().iter().find(|item|item["id"] == next["id"]).unwrap();
+            if latest["status"] != "running" { return latest.clone(); }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the explicit recheck should finish");
+    assert_eq!(live["status"],"succeeded");
+    assert!(live.get("saved_requires").is_none());
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(),"xx");
+}
