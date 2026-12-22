@@ -1,0 +1,58 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, coding, hamming
+
+module hamming7_exhaustive;
+mount core.math.coding.{hamming_weight, hamming_syndrome, hamming_correct, hamming_is_codeword, hamming_encode, hamming_decode_data};
+
+// Count every radius-one ball containing this word independently of syndrome.
+fn check_word(w: Int) -> Bool {
+    let fixed = hamming_correct(w);
+    assert(fixed >= 0 && fixed < 128);
+    let mut hits = 0;
+    let mut data = 0;
+    while data < 16 {
+        let cw = hamming_encode(data);
+        assert(cw >= 0 && cw < 128);
+        assert(hamming_decode_data(cw) == data);
+        let delta = w ^ cw;
+        if delta == 0 || (delta & (delta - 1)) == 0 {
+            hits += 1;
+            assert(fixed == cw);
+        }
+        data += 1;
+    }
+    assert(hits == 1);
+    let syndrome = hamming_syndrome(w);
+    assert(syndrome >= 0 && syndrome <= 7);
+    if fixed == w {
+        assert(syndrome == 0);
+    } else {
+        assert(syndrome > 0);
+        assert((fixed ^ w) == (1 << (syndrome - 1)));
+    }
+    let member = hamming_is_codeword(w);
+    assert(member == (fixed == w));
+    member
+}
+
+fn main() {
+    let mut empty = 0;
+    let mut lines = 0;
+    let mut complements = 0;
+    let mut full = 0;
+    let mut w = 0;
+    while w < 128 {
+        if check_word(w) {
+            let weight = hamming_weight(w);
+            if weight == 0 { empty += 1; }
+            else if weight == 3 { lines += 1; }
+            else if weight == 4 { complements += 1; }
+            else { assert(weight == 7); full += 1; }
+        }
+        w += 1;
+    }
+    assert(empty == 1 && lines == 7 && complements == 7 && full == 1);
+}

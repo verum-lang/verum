@@ -1,0 +1,16 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, constants, ieee754
+
+module fundamental_constant_values;
+mount core.math.constants.{PI, E, PHI};
+mount core.intrinsics.conversion.f64_to_bits;
+
+// Nearest binary64 encodings. A positive but rounded-down neighbor must fail.
+fn main() {
+    assert(PI > 0.0 && f64_to_bits(PI) == 0x400921FB54442D18_u64);
+    assert(E > 0.0 && f64_to_bits(E) == 0x4005BF0A8B145769_u64);
+    assert(PHI > 0.0 && f64_to_bits(PHI) == 0x3FF9E3779B97F4A8_u64);
+}

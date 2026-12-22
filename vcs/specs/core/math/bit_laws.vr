@@ -1,0 +1,39 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, bits, signed-shift
+
+module bit_laws;
+mount core.math.bits.{is_power_of_two, popcnt};
+
+fn check_word(x: Int) {
+    assert((x ^ x) == 0);
+    assert((x | 0) == x);
+    assert((x & 0) == 0);
+}
+
+fn main() {
+    check_word(0);
+    check_word(-1);
+    check_word(9223372036854775807);
+    assert(popcnt(0_u64) == 0_u32);
+    assert(!is_power_of_two(0_u64));
+    let mut k = 0;
+    while k < 64 {
+        let bit: Int = 1 << k;
+        check_word(bit);
+        check_word(~bit);
+        assert(popcnt(bit as UInt64) == 1_u32);
+        assert(is_power_of_two(bit as UInt64));
+        if k < 63 { assert(bit > 0); } else { assert(bit < 0); }
+        if k < 62 { assert((bit << 1) == 2 * bit); }
+        k += 1;
+    }
+    assert((-8 >> 1) == -4);
+    assert((-8 >> 64) == -8);
+    assert((-8 >> 65) == -4);
+    assert((-8 >> -1) == -1);
+    assert((1 << 64) == 1);
+    assert((1 << -1) < 0);
+}
