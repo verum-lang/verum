@@ -191,26 +191,28 @@ impl VbcCodegen {
         let Some((method, cursor)) =
             self.proven_member_and_method(actual, protocol, &[], "IntoIter", slot, 0, &mut budget)
         else { return Ok(None); };
-        let method = method.ok_or_else(|| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+        // A transitive import can relocate the slot to a named forward without
+        // carrying its declaration. Require body evidence before checking self.
+        let declaration = method.and_then(|id| {
+            self.declared_callable_descriptors.get(&id)
+                .filter(|entry| entry.id == id && entry.has_source_body)
+        }).ok_or_else(|| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
             "selected IntoIterator implementation has no into_iter body".into(),
         )))?;
-        // Archive filtering controls source visibility. A retained protocol
-        // implementation can still own a selected body without a mounted
-        // name (for example, a collection's private cursor type). Use only
-        // the descriptor whose relocation supplied this proven method slot.
-        // Materialize lazily so other retained dependencies stay private and
-        // generic witness inference observes the same declaration by ID.
+        let method = declaration.id;
+        // Archive filtering may keep a private cursor's method out of name
+        // lookup. Materialize only that slot for implicit dispatch by ID.
         if self.ctx.lookup_function_by_id(method).is_none() {
-            let declaration = self.declared_callable_descriptors.get(&method)
-                .filter(|entry| entry.id == method && entry.has_source_body
-                    && entry.source_signature.is_some() && entry.source_receiver.is_some()
-                    && entry.source_definition.and_then(|id| id.implementation_scope).is_some()
-                    && entry.closure_capture_count.is_none()
-                    && !entry.is_generator && entry.contexts.is_empty()
-                    && !entry.properties.contains(crate::types::PropertySet::ASYNC))
-                .ok_or_else(|| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+            if declaration.source_signature.is_none() || declaration.source_receiver.is_none()
+                || declaration.source_definition.and_then(|id| id.implementation_scope).is_none()
+                || declaration.closure_capture_count.is_some()
+                || declaration.is_generator || !declaration.contexts.is_empty()
+                || declaration.properties.contains(crate::types::PropertySet::ASYNC)
+            {
+                return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
                     "selected IntoIterator slot lacks a retained synchronous method declaration".into(),
-                )))?;
+                )));
+            }
             self.ctx.implicit_protocol_calls.insert(method, super::FunctionInfo {
                 id: method,
                 has_source_body: declaration.has_source_body,
