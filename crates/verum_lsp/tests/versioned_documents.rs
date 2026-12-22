@@ -18,6 +18,34 @@ fn change(start: (u32, u32), end: (u32, u32), text: &str) -> TextDocumentContent
 }
 
 #[test]
+fn syntax_errors_keep_the_parser_code_and_only_the_current_utf16_location() {
+    let uri = Url::parse("file:///unsaved.vr").unwrap();
+    let source = "// in memory\nfn read() -> Int { /*🌱*/ 1 + }";
+    let id = FileId::new(91);
+    let mut doc = DocumentState::new(source.into(), 1, id);
+    let (local, foreign) = verum_lsp::diagnostics::project_diagnostics(
+        &doc.diagnostics, source, &uri, &doc.diagnostic_sources,
+    );
+    assert!(foreign.is_empty());
+    let finding = &local[0];
+    assert_eq!(finding.message, "unexpected token in expression: `}`");
+    assert_eq!(finding.code, Some(NumberOrString::String("E018".into())));
+    let column = source.lines().nth(1).unwrap().trim_end_matches('}').encode_utf16().count() as u32;
+    assert_eq!(finding.range, Range::new(Position::new(1, column), Position::new(1, column + 1)));
+    doc.try_apply_changes(vec![change((1, column), (1, column), "2 ")], 2).unwrap();
+    assert!(doc.module.is_some());
+    assert!(doc.diagnostics.is_empty());
+
+    // A specific parser code and help override the generic syntax error.
+    doc.try_update("fn () {}".into(), 3).unwrap();
+    let missing = verum_lsp::diagnostics::to_lsp_diagnostic(&doc.diagnostics[0], &doc.text, &uri);
+    assert_eq!(missing.code, Some(NumberOrString::String("E030".into())));
+    let help = "provide a function name: `fn my_function()`";
+    assert!(missing.message.ends_with(help));
+    assert_eq!(missing.data.unwrap()["verum"]["help"], json!([help]));
+}
+
+#[test]
 fn a_recovered_variant_error_links_the_owning_function_and_exact_utf16_range() {
     let text = "type Choice is Found(Int) | Empty;\nfn inspect(value: Int) -> Int { /*😀*/ if let Found(n) = value { n } else { 0 } }";
     let document = DocumentState::new(text.into(), 3, FileId::new(1));

@@ -34,10 +34,21 @@ pub(crate) fn parse_with_mode(source: &str, file_id: FileId, mode: SourceMode) -
 }
 
 pub(crate) fn diagnostic(error: ParseError, source: &str) -> Diagnostic {
-    DiagnosticBuilder::new(Severity::Error)
-        .message(error.to_string())
-        .span(verum_common::span_utils::span_to_line_col_span(
-            error.span, source, "",
-        ))
-        .build()
+    // ParseError's Display consults the compiler-global source registry.
+    // Editor FileIds are local to this session and text changes in memory,
+    // so the only authoritative location is the range from this revision.
+    let mut builder = DiagnosticBuilder::new(Severity::Error)
+        .span(verum_common::span_utils::span_to_line_col_span(error.span, source, ""));
+    if let Some(code) = error.code {
+        builder = builder.code(code);
+    }
+    let mut message = error.kind.to_string();
+    if let Some(help) = error.help {
+        // Plain LSP clients show only the message. Also retain the help as
+        // structured data for clients that support Verum diagnostics.
+        message.push_str("\n  help: ");
+        message.push_str(&help);
+        builder = builder.help(help);
+    }
+    builder.message(message).build()
 }
