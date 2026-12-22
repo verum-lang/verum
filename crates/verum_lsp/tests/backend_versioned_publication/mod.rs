@@ -18,6 +18,101 @@ fn token_request(uri: &Url) -> SemanticTokensParams {
 }
 
 #[tokio::test]
+async fn semantic_ranges_recheck_both_version_and_incarnation_after_unlocked_work() {
+    let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+    let server = service.inner();
+    let uri = Url::parse("file:///range-edit.vr").unwrap();
+    let range = Range::new(Position::new(0, 0), Position::new(1, 0));
+    for cached in [false, true] {
+        server.documents.open(uri.clone(), "// first".into(), 1);
+        if cached {
+            server.semantic_tokens_full(token_request(&uri)).await.unwrap().unwrap();
+        }
+        let acquire = || {
+            let input = server.token_input(&uri).unwrap();
+            assert_eq!(matches!(input, TokenInput::Cached(_)), cached);
+            input
+        };
+        // The snapshot holds no guard. These writes can complete before
+        // either the parser or the cache filter has started.
+        let stale = acquire();
+        let closed = acquire();
+        let reopened = acquire();
+        let modified = tower_lsp::jsonrpc::ErrorCode::ContentModified;
+        server.documents.try_update(&uri, "// 🪴".into(), 2).unwrap();
+        assert_eq!(server.token_range(&uri, range, stale).unwrap_err().code, modified);
+        let fresh = server.token_range(&uri, range, server.token_input(&uri).unwrap()).unwrap();
+        assert_eq!(fresh.data.len(), 1);
+        assert_eq!(fresh.data[0].length, 5);
+        assert!(fresh.result_id.is_none());
+        assert_eq!(server.has_cached_semantic_tokens(&uri), cached);
+        server.documents.close(&uri);
+        assert_eq!(server.token_range(&uri, range, closed).unwrap_err().code, modified);
+        server.documents.open(uri.clone(), "// different".into(), 1);
+        assert_eq!(server.token_range(&uri, range, reopened).unwrap_err().code, modified);
+    }
+}
+
+#[tokio::test]
+async fn viewports_share_one_parse_without_displacing_the_delta_base() {
+    let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+    let server = service.inner();
+    let uri = Url::parse("file:///viewport.vr").unwrap();
+    server.documents.open(uri.clone(), "// first".into(), 1);
+    let base = server.semantic_update(&uri, None).unwrap().unwrap().current;
+    let range = Range::new(Position::new(0, 0), Position::new(1, 0));
+    for version in [2, 3] {
+        server.documents.try_update(&uri, format!("// 🪴 {version}\nfn f() {{}}"), version).unwrap();
+        let cold = server.token_input(&uri).unwrap();
+        assert!(matches!(cold, TokenInput::Changed { .. }));
+        let first = server.token_range(&uri, range, cold).unwrap();
+        assert_eq!(first.data.len(), 1);
+        assert!(first.result_id.is_none());
+        let warm = server.token_input(&uri).unwrap();
+        assert!(matches!(warm, TokenInput::Cached(_)));
+        assert_eq!(server.token_range(&uri, range, warm).unwrap(), first);
+        let cache = server.semantic_token_cache.get(&uri).unwrap();
+        assert!(Arc::ptr_eq(cache.delivered.as_ref().unwrap(), &base));
+        assert_eq!(cache.viewport.as_ref().unwrap().version, version);
+    }
+    let viewport = server.semantic_token_cache.get(&uri).unwrap().viewport.clone().unwrap();
+    let update = server.semantic_update(&uri, None).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&update.previous.unwrap(), &base));
+    assert!(Arc::ptr_eq(&update.current, &viewport));
+    assert!(update.current.tokens.data.len() > 1);
+    assert!(server.semantic_token_cache.get(&uri).unwrap().viewport.is_none());
+}
+
+#[tokio::test]
+async fn reparse_replaces_ast_and_symbols_and_drops_them_on_invalid_input() {
+    let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+    let store = &service.inner().documents;
+    let uri = Url::parse("file:///revision.vr").unwrap();
+    store.open(uri.clone(), "fn original() -> Int { 1 }".into(), 1);
+    for (version, source) in [
+        (2, "fn changed() -> Int { 2 }"),
+        (3, "fn broken("),
+        (4, "fn changed() -> Int { 4 }"),
+    ] {
+        let event = TextDocumentContentChangeEvent {
+            range: None, range_length: None, text: source.into(),
+        };
+        if version == 4 {
+            store.try_apply_changes(&uri, vec![event], version).unwrap();
+        } else {
+            store.try_apply_changes_deferred(&uri, vec![event], version).unwrap();
+        }
+        store.with_document(&uri, |doc| {
+            assert_eq!(doc.version, version);
+            assert_eq!(doc.module.is_some(), version != 3);
+            assert_eq!(doc.symbols.contains_key("changed"), version != 3);
+            assert!(!doc.symbols.contains_key("original"));
+            assert_eq!(doc.diagnostics.is_empty(), version != 3);
+        }).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn semantic_requests_follow_queued_changes_on_their_own_document_only() {
     let (service, _socket) = tower_lsp::LspService::new(Backend::new);
     let server = service.inner();

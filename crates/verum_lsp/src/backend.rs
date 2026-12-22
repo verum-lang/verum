@@ -27,7 +27,7 @@ use crate::refinement_validation::{
 };
 use crate::rename;
 use crate::selection_range;
-use crate::semantic_tokens::{SemanticTokenProvider, filter_tokens_by_range};
+use crate::semantic_tokens::{SemanticTokenProvider, TokenTimings, filter_tokens_by_range};
 use crate::workspace_index::WorkspaceIndex;
 
 struct TokenSnapshot {
@@ -39,6 +39,30 @@ struct TokenSnapshot {
 struct TokenUpdate {
     current: Arc<TokenSnapshot>,
     previous: Option<Arc<TokenSnapshot>>,
+}
+
+/// At most one undelivered revision. Range requests can arrive many times
+/// before the next full/delta request, whose base still belongs to the client.
+#[derive(Default)]
+struct TokenCache {
+    delivered: Option<Arc<TokenSnapshot>>,
+    viewport: Option<Arc<TokenSnapshot>>,
+}
+
+enum TokenInput {
+    Cached(TokenUpdate),
+    Changed {
+        file_id: FileId,
+        version: i32,
+        source: Box<str>,
+        previous: Option<Arc<TokenSnapshot>>,
+    },
+}
+
+// VERUM_LOG=verum_lsp::latency=trace isolates timings from source-bearing logs.
+fn latency_start() -> Option<std::time::Instant> {
+    tracing::enabled!(target: "verum_lsp::latency", tracing::Level::TRACE)
+        .then(std::time::Instant::now)
 }
 
 /// A document notification can be waiting for the previous project analysis
@@ -86,7 +110,7 @@ pub struct Backend {
     client: Client,
     /// Document store (tracks open documents)
     pub(crate) documents: Arc<DocumentStore>,
-    pending_text: dashmap::DashMap<Url, PendingText>,
+    pending_text: Arc<dashmap::DashMap<Url, PendingText>>,
     /// Refinement validator
     refinement_validator: RefinementValidator,
     /// CBGR hints provider
@@ -96,7 +120,7 @@ pub struct Backend {
     /// Workspace-wide symbol index for cross-file navigation
     workspace_index: WorkspaceIndex,
     /// Cache for semantic token deltas
-    semantic_token_cache: dashmap::DashMap<Url, Arc<TokenSnapshot>>,
+    semantic_token_cache: dashmap::DashMap<Url, TokenCache>,
     /// Shared, thread-safe view of the client's `initializationOptions`.
     /// Populated in `initialize` and read from every component that needs
     /// a configurable knob (refinement cache size, SMT timeout, etc.).
@@ -125,8 +149,10 @@ impl Backend {
         ));
         let project_gate = Arc::new(tokio::sync::Mutex::new(()));
         let documents = Arc::new(DocumentStore::new());
+        let pending_text = Arc::new(dashmap::DashMap::new());
         let checks = Arc::new(Checks::new(
             client.clone(), config.clone(), project.clone(), project_gate.clone(), documents.clone(),
+            pending_text.clone(),
         ));
         Self {
             project,
@@ -135,7 +161,7 @@ impl Backend {
             workers: Default::default(),
             client,
             documents,
-            pending_text: dashmap::DashMap::new(),
+            pending_text,
             refinement_validator: RefinementValidator::new(),
             cbgr_hints: CbgrHintProvider::new(),
             semantic_provider: SemanticTokenProvider::new(),
@@ -152,59 +178,139 @@ impl Backend {
 
     /// Check whether semantic token delta cache holds an entry for `uri`.
     pub fn has_cached_semantic_tokens(&self, uri: &Url) -> bool {
-        self.semantic_token_cache.contains_key(uri)
+        self.semantic_token_cache.get(uri).is_some_and(|cache| cache.delivered.is_some())
     }
 
-    /// Read only the incarnation that owns this open document. A new open
-    /// starts a new FileId even if the editor restarts its version counter.
-    fn token_base(&self, uri: &Url, file_id: FileId) -> Option<Arc<TokenSnapshot>> {
-        self.semantic_token_cache
-            .get(uri)
-            .filter(|entry| entry.file_id == file_id)
-            .map(|entry| Arc::clone(entry.value()))
+    async fn current_token_update(&self, uri: &Url) -> Result<Option<TokenUpdate>> {
+        let started = latency_start();
+        self.wait_for_text(uri).await?;
+        let ready = started.map(|_| std::time::Instant::now());
+        let mut timings = ready.map(TokenTimings::new);
+        let update = self.semantic_update(uri, timings.as_mut())?;
+        if let (Some(start), Some(ready), Some(update), Some(t)) = (started, ready, &update, timings) {
+            tracing::trace!(
+                target: "verum_lsp::latency",
+                file_id = update.current.file_id.raw(),
+                version = update.current.version,
+                text_wait_us = (ready - start).as_micros() as u64,
+                semantic_us = ready.elapsed().as_micros() as u64,
+                snapshot_us = t.snapshot_us,
+                parse_us = t.parse_us,
+                classify_us = t.classify_us,
+                release_us = t.release_us,
+                publish_us = t.publish_us,
+                cached = update.previous.as_ref().is_some_and(|p| Arc::ptr_eq(p, &update.current)),
+                "semantic tokens"
+            );
+        }
+        Ok(update)
     }
 
-    /// Keep at most one stream per open document. Neither the document nor a
-    /// cache shard stays locked during parsing or the subsequent wire diff.
-    fn semantic_update(&self, uri: &Url) -> Result<Option<TokenUpdate>> {
-        let snapshot = self.documents.with_document(uri, |doc| {
-            let base = self.token_base(uri, doc.file_id);
-            let source = (!base.as_ref().is_some_and(|b| b.version == doc.version))
-                .then(|| doc.text.clone());
-            (doc.file_id, doc.version, source, base)
-        });
-        let Some((file_id, version, source, base)) = snapshot else {
-            return Ok(None);
-        };
-        let Some(source) = source else {
-            return Ok(base.map(|current| TokenUpdate {
-                previous: Some(Arc::clone(&current)),
-                current,
-            }));
-        };
+    /// Neither a document nor a cache shard may stay locked during parsing,
+    /// range filtering, or the subsequent wire diff.
+    fn token_input(&self, uri: &Url) -> Option<TokenInput> {
+        self.documents.with_document(uri, |doc| {
+            // A reopened document can reuse a version, never its FileId.
+            let mut previous = None;
+            if let Some(cache) = self.semantic_token_cache.get(uri) {
+                previous = cache.delivered.as_ref().filter(|s| s.file_id == doc.file_id).cloned();
+                if let Some(current) = previous.iter().chain(cache.viewport.iter())
+                    .find(|s| s.file_id == doc.file_id && s.version == doc.version)
+                    .cloned()
+                {
+                    return TokenInput::Cached(TokenUpdate { current, previous });
+                }
+            }
+            TokenInput::Changed {
+                file_id: doc.file_id,
+                version: doc.version,
+                source: doc.text.as_str().into(),
+                previous,
+            }
+        })
+    }
 
+    fn prepare_tokens(&self, input: TokenInput, timings: Option<&mut TokenTimings>) -> Result<TokenUpdate> {
+        let (file_id, version, source, previous) = match input {
+            TokenInput::Cached(update) => return Ok(update),
+            TokenInput::Changed { file_id, version, source, previous } =>
+                (file_id, version, source, previous),
+        };
         let SemanticTokensResult::Tokens(mut tokens) =
-            self.semantic_provider.compute(&source, file_id)
+            self.semantic_provider.compute_tokens(&source, file_id, None, timings)
         else {
             return Err(tower_lsp::jsonrpc::Error::internal_error());
         };
         tokens.result_id = Some(format!("{}:{}", file_id.raw(), version));
         let current = Arc::new(TokenSnapshot { file_id, version, tokens });
+        Ok(TokenUpdate { current, previous })
+    }
 
+    fn semantic_update(&self, uri: &Url, mut timings: Option<&mut TokenTimings>) -> Result<Option<TokenUpdate>> {
+        let Some(input) = self.token_input(uri) else { return Ok(None); };
+        if let Some(t) = timings.as_mut() {
+            t.snapshot_us = t.lap_us();
+        }
+        let update = self.prepare_tokens(input, timings.as_deref_mut())?;
+        let current = &update.current;
         // Publish under the same document read guard as the revision check.
         // A racing close must either evict this entry afterwards or make this
         // check fail. No reader of the token map is held across insert.
         let published = self.documents.with_document(uri, |doc| {
-            if doc.file_id != file_id || doc.version != version {
+            if doc.file_id != current.file_id || doc.version != current.version {
                 return false;
             }
-            self.semantic_token_cache.insert(uri.clone(), Arc::clone(&current));
+            if !update.previous.as_ref().is_some_and(|base| Arc::ptr_eq(base, current)) {
+                self.semantic_token_cache.insert(uri.clone(), TokenCache {
+                    delivered: Some(Arc::clone(current)),
+                    viewport: None,
+                });
+            }
             true
         });
         if published != Some(true) {
             return Err(tower_lsp::jsonrpc::Error::content_modified());
         }
-        Ok(Some(TokenUpdate { current, previous: base }))
+        if let Some(t) = timings {
+            t.publish_us = t.lap_us();
+        }
+        Ok(Some(update))
+    }
+
+    fn token_range(&self, uri: &Url, range: Range, input: TokenInput) -> Result<SemanticTokens> {
+        if range.start >= range.end {
+            let revision = match input {
+                TokenInput::Cached(update) => (update.current.file_id, update.current.version),
+                TokenInput::Changed { file_id, version, .. } => (file_id, version),
+            };
+            if self.documents.with_document(uri, |doc| (doc.file_id, doc.version)) != Some(revision) {
+                return Err(tower_lsp::jsonrpc::Error::content_modified());
+            }
+            return Ok(SemanticTokens { result_id: None, data: Default::default() });
+        }
+        let cold = matches!(input, TokenInput::Changed { .. });
+        let current = self.prepare_tokens(input, None)?.current;
+        let data = filter_tokens_by_range(&current.tokens.data, &range);
+        let valid = self.documents.with_document(uri, |doc| {
+            if doc.file_id != current.file_id || doc.version != current.version {
+                return false;
+            }
+            if cold {
+                let mut cache = self.semantic_token_cache.entry(uri.clone()).or_default();
+                // A concurrent full request may already have delivered this
+                // revision while this range was being computed.
+                if !cache.delivered.as_ref().is_some_and(|base|
+                    base.file_id == doc.file_id && base.version == doc.version)
+                {
+                    cache.viewport = Some(current);
+                }
+            }
+            true
+        });
+        if valid != Some(true) {
+            return Err(tower_lsp::jsonrpc::Error::content_modified());
+        }
+        Ok(SemanticTokens { result_id: None, data })
     }
 
     /// Number of disk reads performed by `ProjectContext` across refreshes.
@@ -294,15 +400,18 @@ impl Backend {
     }
 
     fn queue_text_write<'a>(&'a self, uri: &'a Url) -> TextWrite<'a> {
-        if let Some(check) = self.checks.interactive_check.lock().take() {
-            check.cancel();
-        }
         let mut pending = self.pending_text.entry(uri.clone()).or_default();
         pending.writers += 1;
         if let Some(readers) = &pending.readers {
             // A new edit supersedes a waiting request. Do not keep a reader
             // waiting indefinitely while the user continues typing.
             readers.send_replace(());
+        }
+        // Register before interrupting. A worker just acquiring the project
+        // gate must either see this writer or have installed its control.
+        drop(pending);
+        if let Some(check) = self.checks.interactive_check.lock().take() {
+            check.cancel();
         }
         TextWrite {
             pending: &self.pending_text,
@@ -738,8 +847,10 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
+        let started = latency_start();
         let write = self.queue_text_write(&params.text_document.uri);
         let project = self.project_gate.clone().lock_owned().await;
+        let acquired = started.map(|_| std::time::Instant::now());
         tracing::debug!("Document changed: {}", params.text_document.uri);
         let in_project = self.uri_in_active_project(&params.text_document.uri);
         let apply_result = if in_project {
@@ -763,6 +874,16 @@ impl LanguageServer for Backend {
         // Re-index document in workspace index
         self.index_document_in_workspace(&params.text_document.uri);
         drop(write);
+
+        if let (Some(start), Some(acquired)) = (started, acquired) {
+            tracing::trace!(
+                target: "verum_lsp::latency",
+                version = params.text_document.version,
+                queue_us = (acquired - start).as_micros() as u64,
+                update_us = acquired.elapsed().as_micros() as u64,
+                "document change"
+            );
+        }
 
         if in_project {
             self.running_checks().schedule_edit(project);
@@ -1024,8 +1145,7 @@ impl LanguageServer for Backend {
         &self,
         params: SemanticTokensDeltaParams,
     ) -> Result<Option<SemanticTokensFullDeltaResult>> {
-        self.wait_for_text(&params.text_document.uri).await?;
-        let Some(update) = self.semantic_update(&params.text_document.uri)? else {
+        let Some(update) = self.current_token_update(&params.text_document.uri).await? else {
             return Ok(None);
         };
         let current = &update.current.tokens;
@@ -1305,9 +1425,8 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
         tracing::debug!("Semantic tokens requested for: {}", uri);
 
-        self.wait_for_text(&uri).await?;
         Ok(self
-            .semantic_update(&uri)?
+            .current_token_update(&uri).await?
             .map(|update| SemanticTokensResult::Tokens(update.current.tokens.clone())))
     }
 
@@ -1327,25 +1446,9 @@ impl LanguageServer for Backend {
         // A range request must never displace the full stream used as a
         // delta base. Reuse that stream only when the revision still matches.
         self.wait_for_text(&uri).await?;
-        let tokens = self
-            .documents
-            .with_document(&uri, |doc| {
-                if let Some(snapshot) = self
-                    .token_base(&uri, doc.file_id)
-                    .filter(|snapshot| snapshot.version == doc.version)
-                {
-                    return Some(SemanticTokens {
-                        result_id: None,
-                        data: filter_tokens_by_range(&snapshot.tokens.data, &range),
-                    });
-                }
-                match self.semantic_provider.compute_range(&doc.text, doc.file_id, range) {
-                    SemanticTokensResult::Tokens(tokens) => Some(tokens),
-                    _ => None,
-                }
-            })
-            .flatten();
-        Ok(tokens.map(SemanticTokensRangeResult::Tokens))
+        self.token_input(&uri)
+            .map(|input| self.token_range(&uri, range, input).map(SemanticTokensRangeResult::Tokens))
+            .transpose()
     }
 
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {

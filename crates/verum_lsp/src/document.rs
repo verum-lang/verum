@@ -607,6 +607,7 @@ impl DocumentState {
     }
 
     fn reparse_with_check(&mut self, run_typecheck: bool) {
+        self.module = None;
         self.analysis_revision = None;
         self.library_metadata = None;
         self.project_bindings.clear();
@@ -626,10 +627,8 @@ impl DocumentState {
 
         match parse_result {
             Ok(module) => {
-                // Parsing succeeded
-                self.module = Some(module.clone());
-
-                // Build symbol table from AST
+                // Both passes borrow this revision. Move it into the
+                // document once instead of cloning the AST on every edit.
                 self.build_symbol_table(&module);
 
                 // Perform standalone type checking only when project refresh will
@@ -641,11 +640,9 @@ impl DocumentState {
                 } else {
                     self.last_type_check_us = 0;
                 }
+                self.module = Some(module);
             }
             Err(parse_errors) => {
-                // Parsing failed
-                self.module = None;
-
                 // No type-check ran this round. Leaving the previous
                 // round's figure in place would report a stale duration
                 // as if it were current (T1137).

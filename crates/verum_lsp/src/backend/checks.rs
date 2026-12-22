@@ -26,13 +26,28 @@ struct LintJob {
     generation: watch::Receiver<Option<EditWindow>>,
 }
 
+// A queued job owns the gate only until a writer cancels it. Once the
+// worker takes the gate, only that worker may release it.
+pub(super) struct InteractiveCheck {
+    pub(super) control: crate::AnalysisControl,
+    pub(super) queued: parking_lot::Mutex<Option<OwnedMutexGuard<()>>>,
+}
+
+impl InteractiveCheck {
+    pub(super) fn cancel(&self) {
+        self.control.cancel();
+        self.queued.lock().take();
+    }
+}
+
 pub(super) struct Checks {
     project: Arc<parking_lot::Mutex<crate::project_context::ProjectContext>>,
     project_gate: Arc<tokio::sync::Mutex<()>>,
     documents: Arc<DocumentStore>,
+    pending_text: Arc<dashmap::DashMap<Url, PendingText>>,
     client: Client,
     config: Arc<SharedLspConfig>,
-    pub(super) interactive_check: parking_lot::Mutex<Option<crate::AnalysisControl>>,
+    pub(super) interactive_check: parking_lot::Mutex<Option<Arc<InteractiveCheck>>>,
     next_lint: parking_lot::Mutex<Option<LintJob>>,
     lint_ready: tokio::sync::Notify,
     /// Every generation invalidates the previous inspection. During typing,
@@ -51,11 +66,13 @@ impl Checks {
         project: Arc<parking_lot::Mutex<crate::project_context::ProjectContext>>,
         project_gate: Arc<tokio::sync::Mutex<()>>,
         documents: Arc<DocumentStore>,
+        pending_text: Arc<dashmap::DashMap<Url, PendingText>>,
     ) -> Self {
         Self {
             project,
             project_gate,
             documents,
+            pending_text,
             client,
             config,
             interactive_check: Default::default(),
@@ -118,53 +135,80 @@ impl Checks {
         }
     }
 
-    async fn check_latest(&self, guard: OwnedMutexGuard<()>) {
+    // The next writer is already queued for the gate. Retry the current
+    // revision if that writer is refused or dropped. A successful edit
+    // replaces this retry with its own scheduling window.
+    fn retry_after_writer(&self) {
+        let now = Instant::now();
+        self.diagnostic_generation.send_replace(Some(EditWindow {
+            limit: now + Duration::from_secs(1),
+            due: now,
+        }));
+    }
+
+    pub(super) async fn check_latest(self: &Arc<Self>, guard: OwnedMutexGuard<()>) {
         // tower-lsp polls requests on the transport task. Keep that task
         // responsive to incoming writes even during type checking. Transfer
         // the gate to the job so dropping a handler cannot race a mutation.
         let project = Arc::clone(&self.project);
         let documents = Arc::clone(&self.documents);
-        let control = crate::AnalysisControl::with_deadline(
-            std::time::Instant::now() + crate::ANALYSIS_TIMEOUT,
-        );
-        *self.interactive_check.lock() = Some(control.clone());
+        let check = Arc::new(InteractiveCheck {
+            control: crate::AnalysisControl::with_deadline(
+                std::time::Instant::now() + crate::ANALYSIS_TIMEOUT,
+            ),
+            queued: parking_lot::Mutex::new(Some(guard)),
+        });
         let generation = self.diagnostic_generation.subscribe();
+        {
+            // A write can queue after this worker started waiting for the
+            // gate but before it obtained a cancellation handle. Check for
+            // these writers atomically with registering the handle.
+            let mut active = self.interactive_check.lock();
+            if !self.pending_text.is_empty() {
+                drop(active);
+                self.retry_after_writer();
+                return;
+            }
+            *active = Some(check.clone());
+        }
+        let queued = super::latency_start();
         let outcome = tokio::task::spawn_blocking(move || {
-            let result = project.lock().refresh_for_edit(&documents, control);
-            (guard, result)
+            let guard = check.queued.lock().take()?;
+            let started = queued.map(|_| std::time::Instant::now());
+            let result = project
+                .lock()
+                .refresh_for_edit(&documents, check.control.clone());
+            // Even a successful result may be superseded before the executor
+            // polls its JoinHandle. Never hold the gate in that result.
+            drop(guard);
+            if let (Some(queued), Some(started)) = (queued, started) {
+                tracing::trace!(
+                    target: "verum_lsp::latency",
+                    spawn_us = (started - queued).as_micros() as u64,
+                    refresh_us = started.elapsed().as_micros() as u64,
+                    interrupted = check.control.is_cancelled(),
+                    "interactive project check"
+                );
+            }
+            Some(result)
         })
         .await;
-        let (guard, result) = match outcome {
-            Ok(checked) => checked,
-            Err(error) => {
-                // A failed blocking job releases the gate. Reacquire it and
-                // never attach that failure to a newer document generation.
-                let guard = self.project_gate.clone().lock_owned().await;
-                if generation.has_changed().unwrap_or(true) {
-                    self.interactive_check.lock().take();
-                    return;
-                }
-                (
-                    guard,
-                    Err(anyhow::anyhow!("interactive checker failed: {error}")),
-                )
-            }
-        };
-
+        let guard = self.project_gate.clone().lock_owned().await;
         let interrupted = self.interactive_check.lock().take().is_none();
-        if interrupted {
-            // Give the waiting writer priority and a fresh scheduling window.
-            // If it was dropped or refused, the previous edit still needs a
-            // verdict. A cancelled analysis never publishes partial findings.
-            let now = Instant::now();
-            self.diagnostic_generation.send_replace(Some(EditWindow {
-                limit: now + Duration::from_secs(1),
-                due: now,
-            }));
-            // Re-enter the same cancellable worker after the queued writer.
-            // A newer successful edit will replace this retry.
+        // An accepted edit (or save/close) already scheduled or published
+        // a newer generation. Do not overwrite it with a result or retry.
+        if generation.has_changed().unwrap_or(true) {
             return;
         }
+        if interrupted {
+            self.retry_after_writer();
+            return;
+        }
+        let result = match outcome {
+            Ok(Some(result)) => result,
+            Ok(None) => return,
+            Err(error) => Err(anyhow::anyhow!("interactive checker failed: {error}")),
+        };
         if let Err(error) = result {
             self.invalidate_project_documents(&error);
         }

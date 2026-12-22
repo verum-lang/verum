@@ -125,6 +125,30 @@ impl SemanticTokenModifier {
 /// Provides semantic tokens from syntax tree.
 pub struct SemanticTokenProvider;
 
+/// Constructed only for an enabled latency trace. The parser owns its green
+/// tree, so releasing it is separate work from classifying the tokens.
+pub(crate) struct TokenTimings {
+    last: std::time::Instant,
+    pub snapshot_us: u64,
+    pub parse_us: u64,
+    pub classify_us: u64,
+    pub release_us: u64,
+    pub publish_us: u64,
+}
+
+impl TokenTimings {
+    pub fn new(start: std::time::Instant) -> Self {
+        Self { last: start, snapshot_us: 0, parse_us: 0, classify_us: 0, release_us: 0, publish_us: 0 }
+    }
+
+    pub fn lap_us(&mut self) -> u64 {
+        let now = std::time::Instant::now();
+        let elapsed = now - self.last;
+        self.last = now;
+        elapsed.as_micros() as u64
+    }
+}
+
 impl SemanticTokenProvider {
     /// Create a new semantic token provider.
     pub fn new() -> Self {
@@ -141,7 +165,7 @@ impl SemanticTokenProvider {
 
     /// Compute semantic tokens for source code.
     pub fn compute(&self, source: &str, file_id: FileId) -> SemanticTokensResult {
-        self.compute_tokens(source, file_id, None)
+        self.compute_tokens(source, file_id, None, None)
     }
 
     /// Compute intersecting tokens, encoded relative to the document start.
@@ -151,21 +175,32 @@ impl SemanticTokenProvider {
         file_id: FileId,
         range: Range,
     ) -> SemanticTokensResult {
-        self.compute_tokens(source, file_id, Some(range))
+        self.compute_tokens(source, file_id, Some(range), None)
     }
 
-    fn compute_tokens(
+    pub(crate) fn compute_tokens(
         &self,
         source: &str,
         file_id: FileId,
         range: Maybe<Range>,
+        mut timings: Option<&mut TokenTimings>,
     ) -> SemanticTokensResult {
         let mut stream = TokenStream::new(range);
         if !range.is_some_and(|r| r.start >= r.end) {
             // LosslessParser builds this same green tree, then lowers it to an
             // AST. Highlighting only needs the tree, including incomplete edits.
             let parsed = EventBasedParser::new().parse(source, file_id);
+            if let Some(t) = timings.as_mut() {
+                t.parse_us = t.lap_us();
+            }
             self.collect_tokens(&parsed.green, source, &mut stream);
+            if let Some(t) = timings.as_mut() {
+                t.classify_us = t.lap_us();
+            }
+            drop(parsed);
+            if let Some(t) = timings {
+                t.release_us = t.lap_us();
+            }
         }
         SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,

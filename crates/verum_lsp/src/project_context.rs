@@ -464,9 +464,11 @@ impl ProjectContext {
             }
             registry.register(info);
         }
+        control.check()?;
         if let Err(error) = resolve_glob_reexports(&mut registry) {
             issues.push(error.to_string().into());
         }
+        control.check()?;
         if let Err(error) = resolve_specific_reexport_kinds(&mut registry) {
             issues.push(error.to_string().into());
         }
@@ -501,6 +503,7 @@ impl ProjectContext {
         let mut has_manifest = false;
         let mut seen_disk_paths: Set<PathBuf> = Set::new();
         for name in ["Verum.toml", "verum.toml"] {
+            control.check()?;
             let manifest = root.join(name);
             if manifest.is_file() {
                 has_manifest = true;
@@ -565,6 +568,9 @@ impl ProjectContext {
             roots.push((name.clone(), path.canonicalize()?));
         }
         let mut open = documents.flat_collect_from_documents(|uri, doc| {
+            // Stop copying open ASTs when an edit supersedes this check.
+            // The partial list never reaches dependency resolution.
+            if control.is_cancelled() { return Default::default(); }
             uri.to_file_path()
                 .ok()
                 .map(|path| {
@@ -579,11 +585,13 @@ impl ProjectContext {
                 })
                 .unwrap_or_default()
         });
+        control.check()?;
         open.sort_by(|a, b| a.0.cmp(&b.0));
         // Resolve inline `// /// script` frontmatter path dependencies from open
         // standalone scripts so hover, go-to-definition, completion, and
         // diagnostics work across local path deps without a `verum.toml`.
         for (doc_path, doc_text, ..) in &open {
+            control.check()?;
             if let Some(script_dir) = doc_path.parent() {
                 for (dep_name, dep_path) in extract_script_frontmatter_path_deps(doc_text.as_str()) {
                     let resolved_root = script_dir.join(&dep_path);
@@ -638,6 +646,7 @@ impl ProjectContext {
             }
         }
         for (path, text, ..) in &open {
+            control.check()?;
             if !owners.contains_key(path) {
                 if path.starts_with(&source_root) {
                     owners.insert(
@@ -690,6 +699,7 @@ impl ProjectContext {
             self.analyses.clear();
         }
         for path in &paths {
+            control.check()?;
             hash.update(path.to_string_lossy().as_bytes());
             hash.update([0]);
             let mode = open.iter().find(|(p, ..)| p == path).map_or(SourceMode::Source, |entry| entry.5);
@@ -971,6 +981,7 @@ impl ProjectContext {
                 self.analyses.remove(&path);
                 continue;
             };
+            control.check()?;
             let mut checker = if let Some(library) = &self.library {
                 let mut checker = TypeChecker::new_with_core_snapshot(library.snapshot.clone());
                 checker.set_module_registry(registry.as_inner().clone());
@@ -1344,6 +1355,7 @@ fn capture(
     let mut worklist: List<(PathBuf, usize)> = List::new();
     worklist.push((root.to_path_buf(), 0));
     while let Some((directory, depth)) = worklist.pop() {
+        control.check()?;
         ensure!(depth <= 64, "Project directory depth exceeded");
         for entry in std::fs::read_dir(&directory)? {
             control.check()?;

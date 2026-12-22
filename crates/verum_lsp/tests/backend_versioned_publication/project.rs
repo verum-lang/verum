@@ -179,6 +179,144 @@ async fn typing_at_the_deadline_checks_even_if_the_timer_has_not_been_polled() {
     );
 }
 
+#[tokio::test]
+async fn cancelled_worker_releases_project_before_the_join_is_polled() {
+    let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+    let server = service.inner();
+    let uri = Url::parse("file:///waiting.vr").unwrap();
+    let gate = server.project_gate.clone().lock_owned().await;
+    let mut check = std::pin::pin!(server.checks.check_latest(gate));
+    let writer = {
+        let _state = server.project.lock();
+        assert!(poll_once(check.as_mut()).is_pending());
+        assert!(server.checks.interactive_check.lock().is_some());
+        server.queue_text_write(&uri)
+    };
+    // The background future stays parked while the new editor write runs.
+    let guard = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server.project_gate.lock(),
+    )
+    .await
+    .expect("cancelled job retained the gate in its JoinHandle");
+    drop(writer);
+    drop(guard);
+    check.await;
+}
+
+#[tokio::test]
+async fn completed_worker_holds_no_gate_or_claim_to_a_newer_generation() {
+    let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+    let server = service.inner();
+    let uri = Url::parse("file:///finished.vr").unwrap();
+    let gate = server.project_gate.clone().lock_owned().await;
+    let mut check = std::pin::pin!(server.checks.check_latest(gate));
+    assert!(poll_once(check.as_mut()).is_pending());
+    // No cancellation yet. Wait until the blocking worker itself has
+    // released the gate, keeping the result future parked throughout.
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server.project_gate.clone().lock_owned(),
+    )
+    .await
+    .expect("successful result retained the gate in its JoinHandle");
+    let writer = server.queue_text_write(&uri);
+    drop(writer);
+    server.checks.schedule_edit(next);
+    let generation = server.checks.diagnostic_generation.subscribe();
+    check.await;
+    assert!(
+        !generation.has_changed().unwrap(),
+        "old result displaced the new edit"
+    );
+}
+
+#[test]
+fn cancelling_a_queued_worker_releases_the_gate_before_a_thread_is_available() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (service, _socket) = tower_lsp::LspService::new(Backend::new);
+            let server = service.inner();
+            let uri = Url::parse("file:///queued.vr").unwrap();
+            let (release, resume) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let busy = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = resume.recv();
+            });
+            ready.await.unwrap();
+            let gate = server.project_gate.clone().lock_owned().await;
+            let mut check = std::pin::pin!(server.checks.check_latest(gate));
+            assert!(poll_once(check.as_mut()).is_pending());
+            let writer = server.queue_text_write(&uri);
+            let next = server
+                .project_gate
+                .try_lock()
+                .expect("queued job retained gate");
+            drop(writer);
+            drop(next);
+            release.send(()).unwrap();
+            busy.await.unwrap();
+            check.await;
+            assert!(server.checks.diagnostic_generation.borrow().is_some());
+        });
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_writer_overtakes_a_check_waiting_for_the_project_gate() {
+    for version in [3, 2] {
+        let project = Project::new();
+        let uri = project.open("main.vr", "");
+        let server = project.service.inner();
+        let change = |version, text: &str| {
+            server.did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: uri.clone(),
+                    version,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: text.to_owned(),
+                }],
+            })
+        };
+        change(2, "fn first() -> MissingType { 2 }").await;
+        // Queue the due worker first, then an edit, while a project reader
+        // owns the gate. No running control yet exists for the edit to cancel.
+        let reader = server.project_gate.lock().await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_millis(300)).await;
+        tokio::task::yield_now().await;
+        let mut edit = change(version, "fn corrected() -> Int { 3 }");
+        assert!(poll_once(edit.as_mut()).is_pending());
+        assert!(server.checks.interactive_check.lock().is_none());
+        let mut request = server.semantic_tokens_full(token_request(&uri));
+        assert!(poll_once(request.as_mut()).is_pending());
+        drop(reader);
+        edit.await;
+        let Some(SemanticTokensResult::Tokens(tokens)) = request.await.unwrap() else {
+            panic!("expected current tokens before project analysis");
+        };
+        let name = if version == 3 { "corrected" } else { "first" };
+        assert_eq!(tokens.data[1].length, name.len() as u32);
+        assert_eq!(
+            server.project_refresh_count(),
+            0,
+            "checked the superseded revision"
+        );
+        wait_for_check(server).await;
+        assert_eq!(server.project_refresh_count(), 1);
+        let snapshot = server.documents.diagnostic_snapshot(&uri).unwrap();
+        assert_eq!(snapshot.version, version);
+        assert_eq!(snapshot.diagnostics.is_empty(), version == 3);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn typing_supersedes_inflight_checks_but_refused_edits_keep_the_last_verdict() {
     for version in [2, 3] {
@@ -207,9 +345,13 @@ async fn typing_supersedes_inflight_checks_but_refused_edits_keep_the_last_verdi
         tokio::time::advance(std::time::Duration::from_millis(300)).await;
         tokio::task::yield_now().await;
         let running = server.checks.interactive_check.lock().clone().unwrap();
+        // Wait for the running case, distinct from cancelling a queued job.
+        while running.queued.lock().is_some() {
+            tokio::task::yield_now().await;
+        }
         let mut next = change(version, "fn corrected() -> Int { 3 }");
         assert!(poll_once(next.as_mut()).is_pending());
-        assert!(running.is_cancelled());
+        assert!(running.control.is_cancelled());
         release.send(()).unwrap();
         blocker.await.unwrap();
         next.await;
