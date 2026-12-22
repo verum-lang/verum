@@ -3,19 +3,9 @@
 // @description: Lexical gradient guards preserve the tape, detach intermediate products and restore the active policy.
 module scoped_gradient;
 
-mount core.math.autodiff.{AutodiffContext, ComputeGraph, DiffMode, GradientScope, JVPResult, VJPResult, jvp, vjp};
-
-type Inference is ();
-implement Inference {
-    fn is_recording(&self) -> Bool { false }
-    fn mode(&self) -> DiffMode { DiffMode.ReverseMode }
-    fn graph(&self) -> &mut ComputeGraph { panic("no graph was requested") }
-    fn memory_budget(&self) -> USize { 0 }
-    fn use_mixed_precision(&self) -> Bool { false }
-}
+mount core.math.autodiff.{GradientScope, JVPResult, VJPResult, jvp, vjp};
 
 fn curve(x: Float) -> Float {
-    provide AutodiffContext = Inference;
     let detached = {
         let paused = GradientScope.no_grad();
         x * x
@@ -29,7 +19,6 @@ fn curve(x: Float) -> Float {
 }
 
 fn nested(x: Float) -> Float {
-    provide AutodiffContext = Inference;
     let detached = {
         let inference = GradientScope.inference_mode();
         let active = GradientScope.enable_grad();
@@ -65,7 +54,6 @@ fn probe_inference() -> Int {
 }
 
 fn probe_nested_transforms() -> Int {
-    provide AutodiffContext = Inference;
     let paused = GradientScope.no_grad();
     let active = GradientScope.enable_grad();
     let reverse: VJPResult<Float, Float> = vjp(square, -3.0);

@@ -12,7 +12,7 @@
 //
 
 // Operations use Verum's context system for:
-// - AutodiffContext: Gradient recording state and mode
+// - AutodiffContext: Graph and differentiation services for context-aware operations
 // - GradientAccumulation: Micro-batching support
 //
 
@@ -691,24 +691,25 @@ public fn memory_efficient_attention_pullback<T: AutodiffScalar>(
 // Gradient scope - enables/disables gradient tracking
 //
 
-// RAII-style scope guard for controlling gradient computation.
+// Recording policy belongs to the active numerical execution. Each guard
+// owns its stack entry and restores the enclosing policy when dropped.
 public type GradientScope is { token: Int };
 
 implement GradientScope {
     /// Suspend recording while preserving the active numeric tape.
-    public fn no_grad() -> Self using [AutodiffContext] {
+    public fn no_grad() -> Self {
         let token: Int = @vbc(GRAD_SCOPE_PUSH, false);
         GradientScope { token }
     }
 
     /// Enable recording inside an ordinary no-gradient scope.
-    public fn enable_grad() -> Self using [AutodiffContext] {
+    public fn enable_grad() -> Self {
         let token: Int = @vbc(GRAD_SCOPE_PUSH, true);
         GradientScope { token }
     }
 
     /// Suppress recording, including attempts to enable it, until this guard closes.
-    public fn inference_mode() -> Self using [AutodiffContext] {
+    public fn inference_mode() -> Self {
         let token: Int = @vbc(GRAD_SCOPE_PUSH_INFERENCE);
         GradientScope { token }
     }
@@ -729,13 +730,13 @@ implement Drop for GradientScope {
 //  model.forward(&input)
 // });
 // ```
-public fn with_no_grad<T, F: fn() -> T>(f: F) -> T using [AutodiffContext] {
+public fn with_no_grad<T, F: fn() -> T>(f: F) -> T {
     let _scope = GradientScope.no_grad();
     f()
 }
 
 // Execute function in inference mode
-public fn with_inference<T, F: fn() -> T>(f: F) -> T using [AutodiffContext] {
+public fn with_inference<T, F: fn() -> T>(f: F) -> T {
     let _scope = GradientScope.inference_mode();
     f()
 }

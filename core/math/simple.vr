@@ -81,7 +81,7 @@ mount super.nn.{
 // one source of truth, not a stripped parallel copy. Downstream code keeps
 // `mount core.math.simple.Module` working, but it resolves to core.math.nn.Module.
 public mount super.nn.Module;
-mount super.autodiff.{AutodiffContext, GradientScope};
+mount super.autodiff.GradientScope;
 mount super.gpu.{ComputeDevice, default_device, has_gpu};
 mount core.random.deterministic.{RandomKey};
 // The DI context is mounted here rather than arriving ambiently: the
@@ -332,7 +332,7 @@ public fn train<M: Trainable<SimpleTensor, SimpleTensor> + Parameterized, D: Dat
 /// Fraction of correctly classified samples. An empty loader has accuracy zero.
 public fn evaluate<M: Module<SimpleTensor, SimpleTensor>, D: DataLoader>(
     model: &M, data: &D,
-) -> Float using [AutodiffContext] {
+) -> Float {
     let _scope = GradientScope.no_grad();
     let mut correct: USize = 0;
     let mut total: USize = 0;

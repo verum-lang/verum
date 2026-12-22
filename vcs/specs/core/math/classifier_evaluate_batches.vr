@@ -5,22 +5,10 @@
 // @tags: math, classifier, inference
 
 module classifier_evaluate_batches;
-mount core.math.autodiff.{AutodiffContext, ComputeGraph, DiffMode};
 mount core.math.gpu.{ComputeDevice, CPUDevice};
 mount core.math.nn.Module;
 mount core.math.simple.{Batch, DataLoader, SimpleTensor, evaluate};
 mount core.math.tensor.{DynTensor, from_list};
-
-type Inference is ();
-implement Inference {
-    fn is_recording(&self) -> Bool { false }
-    fn mode(&self) -> DiffMode { DiffMode.ReverseMode }
-    fn graph(&self) -> &mut ComputeGraph {
-        panic("this inference-only provider forbids a gradient graph")
-    }
-    fn memory_budget(&self) -> USize { 0 }
-    fn use_mixed_precision(&self) -> Bool { false }
-}
 
 type BatchCursor is { next_batch: Maybe<Batch> };
 implement Iterator for BatchCursor {
@@ -47,7 +35,6 @@ implement Module<SimpleTensor, SimpleTensor> for Identity {
 
 fn probe_accuracy() -> Int {
     provide ComputeDevice = CPUDevice;
-    provide AutodiffContext = Inference;
     let scores: [Float; 4] = [1.0, 3.0, 5.0, 2.0];
     let logits = from_list<Float>(&scores[..], &[2, 2]);
     let layer: Identity = Identity;
