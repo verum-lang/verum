@@ -35,7 +35,9 @@ mount core.math.tensor.{
     DType, Layout, Device,
     DynTensor, TensorHandle,
 };
-mount core.math.linalg.Numeric;
+mount core.base.protocols.Numeric;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.internal.{tensor_handle, tensor_from_handle};
 mount core.math.tensor.{
     Tensor, RuntimeShapedTensor, TensorView,
     TensorSVD, TensorQR, TensorEig, TensorLU,
@@ -333,19 +335,27 @@ fn test_device_gpu_multiple() {
 // =============================================================================
 // TensorHandle Type Tests
 // =============================================================================
-// Note: Direct TensorHandle construction requires @vbc(MEM_ALLOC_TENSOR) which
-// returns Unit in typecheck mode. Use TensorHandle.allocate() at runtime instead.
+// Typed factories own allocation. Borrow the handle from an existing tensor
+// and restore its element type through the checked conversion.
 
 @test
 fn test_tensor_handle_type_exists() {
-    // Verify TensorHandle type exists and can be used in type position
-    let _: fn(DType, &[USize], Device) -> TensorHandle = TensorHandle.allocate;
+    let make_indices: fn(&[USize], &[USize]) -> DynTensor<USize> = DynTensor<USize>.from_indices;
+    let indices: DynTensor<USize> = make_indices(&[1], &[1]);
+    let handle: &TensorHandle = tensor_handle(&indices);
+    let _: DynTensor<USize> = tensor_from_handle<USize>(*handle);
 }
 
 @test
 fn test_tensor_handle_allocate_type() {
-    // Verify allocate method signature exists
-    let _ = TensorHandle.allocate;
+    let allocate: fn(&[USize]) -> DynTensor<Float> using [ComputeDevice] = DynTensor<Float>.zeros;
+    provide ComputeDevice = CPUDevice;
+    let allocated: DynTensor<Float> = allocate(&[2, 3]);
+    let handle: &TensorHandle = tensor_handle(&allocated);
+    let restored: DynTensor<Float> = tensor_from_handle<Float>(*handle);
+    let _: DType = restored.dtype();
+    let _: Device = restored.device();
+    let _: &[USize] = restored.shape();
 }
 
 // =============================================================================
