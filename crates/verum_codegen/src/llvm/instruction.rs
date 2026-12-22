@@ -40062,9 +40062,6 @@ fn mark_register_from_return_type<'ctx>(
     }
 }
 
-// Operand encoding for TensorExtended: [dst:1b] [arg0:1b] [arg1:1b] ...
-// Registers are stored as u8 indices into the register file.
-
 /// Helper: call an LLVM IR runtime function with i64 args, returning i64
 fn call_tensor_runtime_i64<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
@@ -40135,6 +40132,44 @@ fn call_tensor_runtime_f64<'ctx>(
     Ok(result)
 }
 
+/// ReduceFromArgs has a one-byte mode after a variable-width destination.
+/// Mode 1 still returns tensor storage, unlike the native scalar SumAll ABI.
+fn lower_tensor_reduction<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
+    use verum_vbc::encoding::{decode_reg, decode_u8, reg_size};
+    let register = |cursor: &mut usize| -> Result<Reg> {
+        let start = *cursor;
+        let reg = decode_reg(operands, cursor)
+            .map_err(|_| LlvmLoweringError::unsupported("missing tensor reduction register"))?;
+        if reg.0 > Reg::MAX || *cursor - start != reg_size(reg) {
+            return Err(LlvmLoweringError::unsupported("invalid tensor reduction register"));
+        }
+        Ok(reg)
+    };
+    let mut offset = 0;
+    let dst = register(&mut offset)?;
+    let mode = decode_u8(operands, &mut offset)
+        .map_err(|_| LlvmLoweringError::unsupported("missing tensor reduction mode"))?;
+    if mode > 2 {
+        return Err(LlvmLoweringError::unsupported("unknown tensor reduction mode"));
+    }
+    let storage = register(&mut offset)?;
+    let operation = register(&mut offset)?;
+    let axis = if mode == 1 { None } else { Some(register(&mut offset)?) };
+    if offset != operands.len() {
+        return Err(LlvmLoweringError::unsupported("unexpected trailing tensor reduction operands"));
+    }
+    let tensor = as_i64(ctx, ctx.get_register(storage.0)?, "tensor")?;
+    let op = as_i64(ctx, ctx.get_register(operation.0)?, "operation")?;
+    let axis = match axis {
+        Some(reg) => as_i64(ctx, ctx.get_register(reg.0)?, "axis")?,
+        None => ctx.types().i64_type().const_all_ones(),
+    };
+    let function = if mode == 2 { "verum_tensor_reduce_keepdim" } else { "verum_tensor_reduce" };
+    let result = call_tensor_runtime_i64(ctx, function, &[tensor, op, axis], "reduced")?;
+    ctx.set_register(dst.0, result.into());
+    Ok(())
+}
+
 fn lower_tensor_extended<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     sub_op: u8,
@@ -40146,6 +40181,9 @@ fn lower_tensor_extended<'ctx>(
     // before the legacy empty-operand handling for tensor operations.
     if sub_op == TensorSubOpcode::RandomFloat01 as u8 {
         return lower_unit_random_float(ctx, operands);
+    }
+    if sub_op == TensorSubOpcode::ReduceFromArgs as u8 {
+        return lower_tensor_reduction(ctx, operands);
     }
 
     if operands.is_empty() {
@@ -40270,52 +40308,6 @@ fn lower_tensor_extended<'ctx>(
         }
         Some(TensorSubOpcode::SliceFromArgs) => tensor_indices::slice(ctx, operands)?,
         Some(TensorSubOpcode::FillFromArgs) => tensor_indices::fill(ctx, operands)?,
-        Some(TensorSubOpcode::ReduceFromArgs) => {
-            // Moded wire (T0193): operands = [dst][mode][t][op][axis?]
-            //   mode 0 → verum_tensor_reduce(t, op, axis)
-            //   mode 1 → verum_tensor_reduce_all(t, op)
-            //   mode 2 → keepdim — panics via its stub until the
-            //            Tier-1 body lands (T0179).
-            let mode = operands.get(1).copied().unwrap_or(0);
-            let tensor = get_arg(ctx, 1)?;
-            let op = get_arg(ctx, 2)?;
-            let result = match mode {
-                // mode 1 (reduce_all) routes through the SAME
-                // handle-returning runtime fn with axis = -1: the
-                // separate verum_tensor_reduce_all body returns a
-                // scalar double (a different contract) and calling
-                // it through the i64 channel aborts native codegen
-                // for the whole bake.
-                1 => {
-                    let all_axis = i64_ty.const_int(u64::MAX, true);
-                    call_tensor_runtime_i64(
-                        ctx,
-                        "verum_tensor_reduce",
-                        &[tensor, op, all_axis],
-                        "reduce_all",
-                    )?
-                }
-                2 => {
-                    let axis = get_arg(ctx, 3)?;
-                    call_tensor_runtime_i64(
-                        ctx,
-                        "verum_tensor_reduce_keepdim",
-                        &[tensor, op, axis],
-                        "reduce_keepdim",
-                    )?
-                }
-                _ => {
-                    let axis = get_arg(ctx, 3)?;
-                    call_tensor_runtime_i64(
-                        ctx,
-                        "verum_tensor_reduce",
-                        &[tensor, op, axis],
-                        "reduce",
-                    )?
-                }
-            };
-            ctx.set_register(dst_reg, result.into());
-        }
         Some(TensorSubOpcode::ReshapeFromArgs) => tensor_indices::reshape(ctx, operands)?,
         Some(operation @ (TensorSubOpcode::Complex128FromComponents | TensorSubOpcode::Complex128Components)) => {
             let [dst, source] = exact_operand_registers(operands)?;

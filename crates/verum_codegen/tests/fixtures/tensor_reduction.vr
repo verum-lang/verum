@@ -1,0 +1,118 @@
+fn filled(shape: &[USize], value: Float, dtype: Int) -> TensorStorage {
+    @vbc(TENSOR_FILL, shape, value, dtype)
+}
+
+fn cell(storage: TensorStorage, index: Int) -> Float {
+    @vbc(TENSOR_GET_SCALAR, storage, index)
+}
+
+fn reduce(storage: TensorStorage, op: ReduceOp, axis: Int) -> TensorStorage {
+    @vbc(TENSOR_REDUCE, storage, op, axis)
+}
+
+fn matrix(storage: TensorStorage, rows: Int, columns: Int, dtype: Int) {
+    assert(@vbc(TENSOR_STORAGE_DTYPE, storage) == dtype);
+    assert(@vbc(TENSOR_STORAGE_RANK, storage) == 2);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, storage, 0) == rows);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, storage, 1) == columns);
+}
+
+fn check_axes(dtype: Int) {
+    let source = filled(&[2, 3, 4], 1.0, dtype);
+    let first: TensorStorage = @vbc(TENSOR_SET_SCALAR, source, 5, 9.0);
+    let x: TensorStorage = @vbc(TENSOR_SET_SCALAR, first, 18, 13.0);
+    let a = reduce(x, ReduceOp.Sum, 0);
+    matrix(a, 3, 4, dtype);
+    assert(cell(a, 0) == 2.0 && cell(a, 5) == 10.0 && cell(a, 6) == 14.0);
+    let b = reduce(x, ReduceOp.Sum, 1);
+    matrix(b, 2, 4, dtype);
+    assert(cell(b, 0) == 3.0 && cell(b, 1) == 11.0 && cell(b, 6) == 15.0);
+    let c = reduce(x, ReduceOp.Sum, 2);
+    matrix(c, 2, 3, dtype);
+    assert(cell(c, 0) == 4.0 && cell(c, 1) == 12.0 && cell(c, 4) == 16.0);
+    let kept: TensorStorage = @vbc(TENSOR_REDUCE_KEEPDIM, x, ReduceOp.Sum, 1);
+    assert(@vbc(TENSOR_STORAGE_RANK, kept) == 3 && @vbc(TENSOR_STORAGE_DTYPE, kept) == dtype);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, kept, 0) == 2);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, kept, 1) == 1);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, kept, 2) == 4);
+    assert(cell(kept, 1) == 11.0 && cell(kept, 6) == 15.0);
+    let scalar: TensorStorage = @vbc(TENSOR_REDUCE_ALL, x, ReduceOp.Sum);
+    assert(@vbc(TENSOR_STORAGE_RANK, scalar) == 0 && @vbc(TENSOR_STORAGE_DTYPE, scalar) == dtype);
+    assert(cell(scalar, 0) == 44.0);
+}
+
+fn window(x: TensorStorage, bounds: &[USize]) -> TensorStorage {
+    @vbc(TENSOR_SLICE, x, bounds)
+}
+
+fn check_norm(dtype: Int) {
+    let source = filled(&[2, 4], 0.0, dtype);
+    let first: TensorStorage = @vbc(TENSOR_SET_SCALAR, source, 1, -3.0);
+    let second: TensorStorage = @vbc(TENSOR_SET_SCALAR, first, 2, 4.0);
+    let third: TensorStorage = @vbc(TENSOR_SET_SCALAR, second, 7, 12.0);
+    let x = window(third, &[0, 2, 1, 4]);
+    let rows = reduce(x, ReduceOp.Norm, 1);
+    assert(@vbc(TENSOR_STORAGE_RANK, rows) == 1 && @vbc(TENSOR_STORAGE_DTYPE, rows) == dtype);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, rows, 0) == 2);
+    assert(cell(rows, 0) == 5.0 && cell(rows, 1) == 12.0);
+    let scalar = reduce(rows, ReduceOp.Norm, 0);
+    assert(@vbc(TENSOR_STORAGE_RANK, scalar) == 0 && cell(scalar, 0) == 13.0);
+    let mask: TensorStorage = @vbc(TENSOR_CMP, x, filled(&[2, 3], 0.0, dtype), 0);
+    let any_true = reduce(mask, ReduceOp.Any, 0);
+    let every = reduce(mask, ReduceOp.All, 1);
+    assert(@vbc(TENSOR_STORAGE_DTYPE, any_true) == 12 && @vbc(TENSOR_STORAGE_DTYPE, every) == 12);
+    assert(cell(any_true, 0) == 1.0 && cell(any_true, 1) == 1.0 && cell(any_true, 2) == 1.0);
+    assert(cell(every, 0) == 0.0 && cell(every, 1) == 0.0);
+}
+
+fn check_values(dtype: Int) {
+    let source = filled(&[2], 2.0, dtype);
+    let x: TensorStorage = @vbc(TENSOR_SET_SCALAR, source, 1, 6.0);
+    assert(cell(reduce(x, ReduceOp.Prod, 0), 0) == 12.0);
+    assert(cell(reduce(x, ReduceOp.Mean, 0), 0) == 4.0);
+    assert(cell(reduce(x, ReduceOp.Min, 0), 0) == 2.0);
+    assert(cell(reduce(x, ReduceOp.Max, 0), 0) == 6.0);
+    assert(cell(reduce(x, ReduceOp.Var, 0), 0) == 4.0);
+    assert(cell(reduce(x, ReduceOp.Std, 0), 0) == 2.0);
+    let product: TensorStorage = @vbc(TENSOR_REDUCE_ALL, x, 1);
+    let mean: TensorStorage = @vbc(TENSOR_REDUCE_ALL, x, 4);
+    assert(cell(product, 0) == 12.0 && cell(mean, 0) == 4.0);
+    let weights = reduce(filled(&[2], 1000.0, dtype), ReduceOp.LogSumExp, 0);
+    assert(cell(weights, 0) > 1000.6931 && cell(weights, 0) < 1000.6932);
+    let rounded = reduce(filled(&[3], 5592407.0, dtype), ReduceOp.Sum, 0);
+    let expected = if dtype == 0 { 16777220.0 } else { 16777221.0 };
+    assert(cell(rounded, 0) == expected);
+}
+
+fn check_empty(dtype: Int) {
+    let empty = filled(&[2, 0], 1.0, dtype);
+    let zeros = reduce(empty, ReduceOp.Sum, 1);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, zeros, 0) == 2);
+    assert(cell(zeros, 0) == 0.0 && cell(zeros, 1) == 0.0);
+    assert(cell(reduce(empty, ReduceOp.Norm, 1), 0) == 0.0);
+    assert(cell(reduce(empty, ReduceOp.Prod, 1), 0) == 1.0);
+    assert(cell(reduce(empty, ReduceOp.Any, 1), 0) == 0.0);
+    assert(cell(reduce(empty, ReduceOp.All, 1), 0) == 1.0);
+    let nan = cell(reduce(empty, ReduceOp.Mean, 1), 0);
+    assert(nan != nan);
+    let no_lines = reduce(empty, ReduceOp.Min, 0);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, no_lines, 0) == 0);
+}
+
+fn main() -> Int {
+    check_axes(0);
+    check_axes(1);
+    check_norm(0);
+    check_norm(1);
+    check_values(0);
+    check_values(1);
+    check_empty(0);
+    check_empty(1);
+    let source = filled(&[2], 0.0, 1);
+    let signed: TensorStorage = @vbc(TENSOR_SET_SCALAR, source, 0, -0.0);
+    assert(@intrinsic("f64_to_bits", cell(reduce(signed, ReduceOp.Min, 0), 0)) == @intrinsic("f64_to_bits", -0.0));
+    assert(@intrinsic("f64_to_bits", cell(reduce(signed, ReduceOp.Max, 0), 0)) == @intrinsic("f64_to_bits", -0.0));
+    assert(cell(reduce(filled(&[1], 1.0e200, 1), ReduceOp.Norm, 0), 0) == 1.0e200);
+    assert(cell(reduce(filled(&[1], 1.0e-200, 1), ReduceOp.Norm, 0), 0) == 1.0e-200);
+    73
+}

@@ -32,6 +32,7 @@ use verum_llvm::{AddressSpace, FloatPredicate, IntPredicate};
 
 mod components;
 mod index_vector;
+mod reduction;
 mod selection;
 mod slice;
 mod storage;
@@ -86,12 +87,6 @@ const TENSOR_UNOP_FLOOR: u64 = 0x0D;
 const TENSOR_UNOP_CEIL: u64 = 0x0E;
 const TENSOR_UNOP_ROUND: u64 = 0x0F;
 
-const TENSOR_REDUCE_SUM: u64 = 0;
-const TENSOR_REDUCE_MEAN: u64 = 1;
-const TENSOR_REDUCE_MAX: u64 = 2;
-const TENSOR_REDUCE_MIN: u64 = 3;
-const TENSOR_REDUCE_PROD: u64 = 4;
-
 /// Emit tensor runtime functions as LLVM IR.
 pub struct TensorIR<'ctx> {
     context: &'ctx Context,
@@ -132,8 +127,7 @@ impl<'ctx> TensorIR<'ctx> {
         // Core tensor operations
         self.emit_tensor_unop(module)?;
         self.emit_tensor_binop(module)?;
-        self.emit_tensor_reduce_all(module)?;
-        self.emit_tensor_reduce(module)?;
+        self.emit_tensor_reductions(module)?;
         self.emit_tensor_matmul(module)?;
         self.emit_tensor_reshape(module)?;
         self.emit_tensor_transpose(module)?;
@@ -2285,314 +2279,6 @@ impl<'ctx> TensorIR<'ctx> {
         Ok(())
     }
 
-    /// verum_tensor_reduce_all(handle: i64, op: i64) -> f64
-    fn emit_tensor_reduce_all(&self, module: &Module<'ctx>) -> Result<()> {
-        let ctx = self.context;
-        let i64_type = ctx.i64_type();
-        let f64_type = ctx.f64_type();
-        let fn_type = f64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-
-        let func = match self.get_or_declare_new(module, "verum_tensor_reduce_all", fn_type) {
-            Some(f) => f,
-            None => return Ok(()),
-        };
-
-        let builder = ctx.create_builder();
-        let entry = ctx.append_basic_block(func, "entry");
-        let bb_null = ctx.append_basic_block(func, "null");
-        let bb_init = ctx.append_basic_block(func, "init");
-        let bb_loop = ctx.append_basic_block(func, "loop");
-        let bb_body = ctx.append_basic_block(func, "body");
-        let bb_done = ctx.append_basic_block(func, "done");
-
-        builder.position_at_end(entry);
-        let handle = self.param_as_i64(
-            &builder,
-            func.get_nth_param(0).or_internal("missing param")?,
-            "p0_i64",
-        )?;
-        let op = self.param_as_i64(
-            &builder,
-            func.get_nth_param(1).or_internal("missing param")?,
-            "p1_i64",
-        )?;
-        let is_null = builder
-            .build_int_compare(IntPredicate::EQ, handle, i64_type.const_zero(), "is_null")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(is_null, bb_null, bb_init)
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_null);
-        builder
-            .build_return(Some(&f64_type.const_float(0.0)))
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_init);
-        let ptr = self.handle_to_ptr(&builder, handle, "hdr")?;
-        let numel = self.load_header_i64(&builder, ptr, OFF_NUMEL, "numel")?;
-        let data_ptr = self.load_header_ptr(&builder, ptr, OFF_DATA, "data_ptr")?;
-
-        // Initialize accumulator based on op
-        let is_sum = builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                op,
-                i64_type.const_int(TENSOR_REDUCE_SUM, false),
-                "is_sum",
-            )
-            .or_llvm_err()?;
-        let is_mean = builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                op,
-                i64_type.const_int(TENSOR_REDUCE_MEAN, false),
-                "is_mean",
-            )
-            .or_llvm_err()?;
-        let is_prod = builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                op,
-                i64_type.const_int(TENSOR_REDUCE_PROD, false),
-                "is_prod",
-            )
-            .or_llvm_err()?;
-        let is_sum_or_mean = builder
-            .build_or(is_sum, is_mean, "sum_or_mean")
-            .or_llvm_err()?;
-        // For sum/mean: init=0, for prod: init=1, for max/min: init=data[0]
-        let zero = f64_type.const_float(0.0);
-        let one = f64_type.const_float(1.0);
-        let first_elem_ptr = unsafe {
-            builder
-                .build_in_bounds_gep(f64_type, data_ptr, &[i64_type.const_zero()], "first")
-                .or_llvm_err()?
-        };
-        let first = builder
-            .build_load(f64_type, first_elem_ptr, "first_val")
-            .or_llvm_err()?
-            .into_float_value();
-        let prod_or_first = builder
-            .build_select(is_prod, one, first, "prod_or_first")
-            .or_llvm_err()?
-            .into_float_value();
-        let init_val = builder
-            .build_select(is_sum_or_mean, zero, prod_or_first, "init")
-            .or_llvm_err()?
-            .into_float_value();
-        builder.build_unconditional_branch(bb_loop).or_llvm_err()?;
-
-        // Loop
-        builder.position_at_end(bb_loop);
-        let phi_i = builder.build_phi(i64_type, "i").or_llvm_err()?;
-        phi_i.add_incoming(&[(&i64_type.const_zero(), bb_init)]);
-        let phi_acc = builder.build_phi(f64_type, "acc").or_llvm_err()?;
-        phi_acc.add_incoming(&[(&init_val, bb_init)]);
-        let i_val = phi_i.as_basic_value().into_int_value();
-        let acc = phi_acc.as_basic_value().into_float_value();
-        let cmp = builder
-            .build_int_compare(IntPredicate::ULT, i_val, numel, "cmp")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(cmp, bb_body, bb_done)
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_body);
-        let elem = unsafe {
-            builder
-                .build_in_bounds_gep(f64_type, data_ptr, &[i_val], "elem")
-                .or_llvm_err()?
-        };
-        let val = builder
-            .build_load(f64_type, elem, "val")
-            .or_llvm_err()?
-            .into_float_value();
-
-        // Dispatch based on op using select chains (cheaper than switch for 5 ops)
-        let sum_acc = builder.build_float_add(acc, val, "sum_acc").or_llvm_err()?;
-        let prod_acc = builder
-            .build_float_mul(acc, val, "prod_acc")
-            .or_llvm_err()?;
-        let is_gt = builder
-            .build_float_compare(FloatPredicate::OGT, val, acc, "is_gt")
-            .or_llvm_err()?;
-        let max_acc = builder
-            .build_select(is_gt, val, acc, "max_acc")
-            .or_llvm_err()?
-            .into_float_value();
-        let is_lt = builder
-            .build_float_compare(FloatPredicate::OLT, val, acc, "is_lt")
-            .or_llvm_err()?;
-        let min_acc = builder
-            .build_select(is_lt, val, acc, "min_acc")
-            .or_llvm_err()?
-            .into_float_value();
-
-        let is_max = builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                op,
-                i64_type.const_int(TENSOR_REDUCE_MAX, false),
-                "is_max",
-            )
-            .or_llvm_err()?;
-        let _is_min = builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                op,
-                i64_type.const_int(TENSOR_REDUCE_MIN, false),
-                "is_min",
-            )
-            .or_llvm_err()?;
-
-        let mx_mn = builder
-            .build_select(is_max, max_acc, min_acc, "mx_mn")
-            .or_llvm_err()?
-            .into_float_value();
-        let p_mx = builder
-            .build_select(is_prod, prod_acc, mx_mn, "p_mx")
-            .or_llvm_err()?
-            .into_float_value();
-        let new_acc = builder
-            .build_select(is_sum_or_mean, sum_acc, p_mx, "new_acc")
-            .or_llvm_err()?
-            .into_float_value();
-
-        let next = builder
-            .build_int_add(i_val, i64_type.const_int(1, false), "next")
-            .or_llvm_err()?;
-        phi_i.add_incoming(&[(&next, bb_body)]);
-        phi_acc.add_incoming(&[(&new_acc, bb_body)]);
-        builder.build_unconditional_branch(bb_loop).or_llvm_err()?;
-
-        // Done: if mean, divide by numel
-        builder.position_at_end(bb_done);
-        let numel_f = builder
-            .build_signed_int_to_float(numel, f64_type, "numel_f")
-            .or_llvm_err()?;
-        let mean_result = builder
-            .build_float_div(acc, numel_f, "mean")
-            .or_llvm_err()?;
-        let final_result = builder
-            .build_select(is_mean, mean_result, acc, "final")
-            .or_llvm_err()?;
-        builder.build_return(Some(&final_result)).or_llvm_err()?;
-        Ok(())
-    }
-
-    /// verum_tensor_reduce(handle: i64, op: i64, axis: i64) -> i64
-    /// Axis-specific reduction. For 1D tensors, reduces to a scalar tensor.
-    /// Calls reduce_all internally and wraps result in a 1-element tensor.
-    fn emit_tensor_reduce(&self, module: &Module<'ctx>) -> Result<()> {
-        let ctx = self.context;
-        let i64_type = ctx.i64_type();
-        let f64_type = ctx.f64_type();
-        let _i8_type = ctx.i8_type();
-        let _ptr_type = ctx.ptr_type(AddressSpace::default());
-        let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
-
-        let func = match self.get_or_declare_new(module, "verum_tensor_reduce", fn_type) {
-            Some(f) => f,
-            None => return Ok(()),
-        };
-
-        let builder = ctx.create_builder();
-        let entry = ctx.append_basic_block(func, "entry");
-        let bb_null = ctx.append_basic_block(func, "null");
-        let bb_ok = ctx.append_basic_block(func, "ok");
-        let bb_ret = ctx.append_basic_block(func, "ret");
-
-        builder.position_at_end(entry);
-        let handle = self.param_as_i64(
-            &builder,
-            func.get_nth_param(0).or_internal("missing param")?,
-            "p0_i64",
-        )?;
-        let op = self.param_as_i64(
-            &builder,
-            func.get_nth_param(1).or_internal("missing param")?,
-            "p1_i64",
-        )?;
-        let _axis = self.param_as_i64(
-            &builder,
-            func.get_nth_param(2).or_internal("missing param")?,
-            "p2_i64",
-        )?;
-
-        let is_null = builder
-            .build_int_compare(IntPredicate::EQ, handle, i64_type.const_zero(), "is_null")
-            .or_llvm_err()?;
-        builder
-            .build_conditional_branch(is_null, bb_null, bb_ok)
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_null);
-        builder
-            .build_return(Some(&i64_type.const_zero()))
-            .or_llvm_err()?;
-
-        builder.position_at_end(bb_ok);
-        // Call reduce_all to get the scalar result
-        let reduce_all_fn = self.get_or_declare(
-            module,
-            "verum_tensor_reduce_all",
-            f64_type.fn_type(&[i64_type.into(), i64_type.into()], false),
-        );
-        let scalar = builder
-            .build_call(reduce_all_fn, &[handle.into(), op.into()], "scalar")
-            .or_llvm_err()?
-            .basic_value_or("expected basic value")?
-            .into_float_value();
-
-        // Create a 1-element result tensor via tensor_fill
-        let fill_fn = self.get_or_declare(
-            module,
-            "verum_tensor_fill",
-            i64_type.fn_type(
-                &[
-                    i64_type.into(),
-                    i64_type.into(),
-                    f64_type.into(),
-                    i64_type.into(),
-                ],
-                false,
-            ),
-        );
-        let ndim_1 = i64_type.const_int(1, false);
-        // Build shape [1] on stack
-        let shape_alloca = builder.build_alloca(i64_type, "shape").or_llvm_err()?;
-        builder.build_store(shape_alloca, ndim_1).or_llvm_err()?;
-        let shape_i64 = builder
-            .build_ptr_to_int(shape_alloca, i64_type, "shape_i64")
-            .or_llvm_err()?;
-        // Read dtype from source tensor
-        let src_ptr = self.handle_to_ptr(&builder, handle, "src_hdr")?;
-        let dtype = self.load_header_i8(&builder, src_ptr, OFF_DTYPE, "dtype")?;
-        let dtype_i64 = builder
-            .build_int_z_extend(dtype, i64_type, "dtype_i64")
-            .or_llvm_err()?;
-        let result = builder
-            .build_call(
-                fill_fn,
-                &[
-                    ndim_1.into(),
-                    shape_i64.into(),
-                    scalar.into(),
-                    dtype_i64.into(),
-                ],
-                "result_tensor",
-            )
-            .or_llvm_err()?
-            .basic_value_or("expected basic value")?
-            .into_int_value();
-        builder.build_unconditional_branch(bb_ret).or_llvm_err()?;
-
-        builder.position_at_end(bb_ret);
-        builder.build_return(Some(&result)).or_llvm_err()?;
-        Ok(())
-    }
-
     /// verum_tensor_matmul(a: i64, b: i64) -> i64
     /// Matrix multiply (2D, triple loop — LLVM will autovectorize)
     fn emit_tensor_matmul(&self, module: &Module<'ctx>) -> Result<()> {
@@ -3593,7 +3279,6 @@ impl<'ctx> TensorIR<'ctx> {
             "verum_tensor_masked_fill_i",
             "verum_tensor_arange_i",
             "verum_tensor_linspace_i",
-            "verum_tensor_reduce_keepdim",
             "verum_tensor_broadcast_to",
         ];
         for name in stubs_i64_3 {
