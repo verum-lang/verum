@@ -19,8 +19,8 @@ import { ProofTargets, declarationProfile, type ProofProfile } from './proof-tar
 import { sourceHash as sha256, sourceRevision } from './source';
 import { runtimeView } from './runtime-view';
 import { executionPreviewView, onlyLaunchStatus, operationLabel, permissionLabel, type ExecutionPreview } from './execution-view';
-import { makeEditor, type EditorSnapshot, type InlayHintBadge } from './editor';
-import { decodeSemanticTokens, type LspFoldingRange } from './semantic-tokens';
+import { makeEditor, type EditorSnapshot } from './editor';
+import { decodeInlayHints, decodeSemanticTokens, documentRange, type LspFoldingRange } from './semantic-tokens';
 import { StudioEventStream, type StudioPushEvent } from './events';
 import { TabManager } from './tabs';
 import { computeLineDiff, renderUnifiedDiff } from './diff';
@@ -49,7 +49,7 @@ import { moduleNeighborhood, importDependencyPath, type ProjectAnalysis, type Im
 import { topologyCoverage } from './topology-coverage';
 import { fileName, parentPath, type GitChange } from './project-tree';
 import type { Pane } from './layout';
-import { analysisScopeLabel, languageRequest, offsetAt, positionAt, sameRevision, type DocumentRevision, type Analysis, type ArchitectureAnnotation, type SourceLocation, type Range } from './language';
+import { analysisScopeLabel, languageRequest, positionAt, sameRevision, type LanguageReply, type DocumentRevision, type Analysis, type ArchitectureAnnotation, type SourceLocation, type Range } from './language';
 import { initializeLanguage, setLocale, currentLocale, m, t, setText, setAttribute, type Content, type Locale } from './i18n';
 import { api, initialToken, invalidateSession, isConnected, connectSession, onSessionChange, openEventStream } from './api';
 import { SessionAccessError, SessionChangedError } from './session';
@@ -539,10 +539,17 @@ bind('architecture-toggle', async () => {
   $('architecture').hidden = false; $('editor').hidden = true;
   setAttribute($('architecture-toggle'), 'aria-label', m('Return to source')); $('architecture-toggle').setAttribute('aria-expanded', 'true');
   setAttribute($('architecture-toggle'), 'data-tooltip', m('Return to source'));
+  showArchitecture();
   await inspectProject();
 });
 let projectRequest = 0;
 let currentAnalysis: Analysis | null = null;
+let architectureRendered = false;
+function replaceAnalysis(next: Analysis | null) {
+  currentAnalysis = next;
+  architectureRendered = false;
+  $('architecture-content').replaceChildren();
+}
 let lastProject: { root: string; analysis: ProjectAnalysis } | null = null;
 
 function selectedProjectDocument(snapshot: Analysis) {
@@ -893,7 +900,7 @@ lintScope.addEventListener('change', () => {
 document.addEventListener('studio:language', renderLint);
 bind('language-status', () => { showDiagnosticScope(false); resultView(true); setPane('results'); });
 function scheduleAnalysis() {
-  ++analysisGeneration; currentAnalysis = null; moduleFilters.invalidate(); $('module-topology').replaceChildren();
+  ++analysisGeneration; replaceAnalysis(null); moduleFilters.invalidate(); $('module-topology').replaceChildren();
   proofTargets.begin(languageRevision()); renderProofTargets();
   window.clearTimeout(analysisTimer);
   editor.clearDiagnostics();
@@ -906,7 +913,7 @@ function scheduleAnalysis() {
     setText($('language-status'), m('Plain text · no Verum analysis'));
     updateFindingCount('0');
     $('diagnostics-list').replaceChildren(node('p', 'muted', m('Plain text · no Verum analysis')));
-    $('architecture-content').replaceChildren(); closeSettings(); return;
+    closeSettings(); return;
   }
   setText($('language-status'), m('Analyzing…'));
   updateFindingCount('…');
@@ -928,11 +935,10 @@ async function analyzeSource() {
         next.project_revision !== currentAnalysis.project_revision ||
         next.source_hash !== currentAnalysis.source_hash || next.analysis_scope !== currentAnalysis.analysis_scope ||
         next.library_metadata?.sha256 !== currentAnalysis.library_metadata?.sha256) renderAnalysis(next);
-    void refreshInlayHints(revision, generation);
-    void refreshSemanticTokensAndFolding(revision, generation);
+    void refreshEditorDecorations(revision, generation, reply);
   } catch (error) {
     if (generation === analysisGeneration && sameRevision(revision, languageRevision())) {
-      currentAnalysis = null; moduleFilters.invalidate(); editor.clearDiagnostics();
+      replaceAnalysis(null); moduleFilters.invalidate(); editor.clearDiagnostics();
       proofTargets.begin(revision); renderProofTargets();
       $('module-topology').replaceChildren(); $('analysis-scope').replaceChildren(); updateFindingCount('…');
       setText($('language-status'), m('Analysis unavailable'));
@@ -943,51 +949,23 @@ async function analyzeSource() {
     }
   } finally { analysisBusy = false; if (analysisPending) analysisTimer = window.setTimeout(analyzeSource, 50); }
 }
-async function refreshInlayHints(revision: DocumentRevision, generation: number) {
+async function refreshEditorDecorations(revision: DocumentRevision, generation: number, analysis: LanguageReply<Analysis>) {
   if (!isConnected() || !revision.path.endsWith('.vr')) return;
-  const lineCount = revision.source.split('\n').length;
-  try {
-    const reply = await languageRequest<Array<{
-      position: { line: number; character: number };
-      label: string | Array<{ value: string }>;
-      paddingLeft?: boolean;
-      paddingRight?: boolean;
-      tooltip?: string | { value: string };
-    }> | null>(revision, 'textDocument/inlayHint', {
-      range: { start: { line: 0, character: 0 }, end: { line: Math.max(0, lineCount), character: 0 } },
-    });
-    if (generation !== analysisGeneration || !sameRevision(revision, languageRevision())) return;
-    const raw = Array.isArray(reply.result) ? reply.result : [];
-    const badges: InlayHintBadge[] = [];
-    for (const item of raw.slice(0, 256)) {
-      const offset = offsetAt(revision.source, item.position);
-      if (offset === null) continue;
-      const label = typeof item.label === 'string'
-        ? item.label
-        : Array.isArray(item.label)
-          ? item.label.map(part => part.value).join('')
-          : '';
-      const tooltip = typeof item.tooltip === 'string' ? item.tooltip : item.tooltip?.value;
-      if (label) {
-        badges.push({ offset, label, paddingLeft: item.paddingLeft, paddingRight: item.paddingRight, tooltip });
-      }
-    }
-    editor.setInlayHints(badges);
-  } catch {
-    // Inlay hints are best-effort; never interrupt active diagnostics.
-  }
-}
-async function refreshSemanticTokensAndFolding(revision: DocumentRevision, generation: number) {
-  if (!isConnected() || !revision.path.endsWith('.vr')) return;
-  const current = () => generation === analysisGeneration && sameRevision(revision, languageRevision());
-  // Publish each result as soon as it arrives. A slow or failed sibling
-  // request must not delay the other, and each checks its own generation.
+  const snapshot = currentAnalysis;
+  const current = (reply: LanguageReply<unknown>) => generation === analysisGeneration &&
+    snapshot === currentAnalysis && analysis.source_hash === reply.source_hash &&
+    analysis.version === reply.version && sameRevision(revision, languageRevision());
+  // Start the fast requests first. Each result can arrive independently,
+  // including after revalidation of a project with unchanged editor text.
   await Promise.allSettled([
     languageRequest<{ data?: number[] } | null>(revision, 'textDocument/semanticTokens/full').then(reply => {
-      if (current()) editor.setSemanticTokens(decodeSemanticTokens(revision.source, reply.result?.data));
+      if (current(reply)) editor.setSemanticTokens(decodeSemanticTokens(revision.source, reply.result?.data));
     }),
     languageRequest<LspFoldingRange[] | null>(revision, 'textDocument/foldingRange').then(reply => {
-      if (current()) editor.setFoldingRanges(Array.isArray(reply.result) ? reply.result : []);
+      if (current(reply)) editor.setFoldingRanges(Array.isArray(reply.result) ? reply.result : []);
+    }),
+    languageRequest<unknown>(revision, 'textDocument/inlayHint', { range: documentRange(revision.source) }).then(reply => {
+      if (current(reply)) editor.setInlayHints(decodeInlayHints(revision.source, reply.result));
     }),
   ]);
 }
@@ -1018,16 +996,12 @@ async function inspectEvidence(revision: DocumentRevision, hash: string, project
   }
 }
 function renderAnalysis(snapshot: Analysis) {
-  currentAnalysis = snapshot;
+  replaceAnalysis(snapshot);
   if (!$('architecture').hidden) {
     drawTopology();
     if (snapshot.project_revision && !selectedProjectDocument(snapshot)) void inspectProject().catch(fail);
   }
   const revision = languageRevision();
-  const reveal = (range: Range) => {
-    if (!sameRevision(revision, languageRevision())) throw new Error(t(m('Source changed. Select a declaration from the current analysis.')));
-    showRange(range);
-  };
   proofTargets.accept(revision, snapshot); renderProofTargets();
   const current = () => currentAnalysis === snapshot && sameRevision(revision, languageRevision());
   const dependencyDiagnostics = snapshot.dependency_diagnostics ?? [];
@@ -1100,7 +1074,7 @@ function renderAnalysis(snapshot: Analysis) {
       diagnostics.append(link);
     }
   };
-  for (const diagnostic of snapshot.diagnostics) appendDiagnostic(diagnostic, () => reveal(diagnostic.range));
+  for (const diagnostic of snapshot.diagnostics) appendDiagnostic(diagnostic, () => showRange(diagnostic.range));
   for (const finding of dependencyDiagnostics) {
     const location = { uri: finding.uri, range: finding.diagnostic.range };
     const path = workspaceFilePath(finding.uri, workspaceRoot) ?? finding.uri;
@@ -1115,11 +1089,29 @@ function renderAnalysis(snapshot: Analysis) {
     editor.diagnostics(revision.source, local, checked);
     marked = local;
   });
-  const structure = $('architecture-content'); structure.replaceChildren();
+  showArchitecture();
+}
+
+// The source editor needs diagnostics and target metadata, not a hidden DOM
+// tree for every declaration, contract, record field and resolved import.
+function showArchitecture() {
+  const snapshot = currentAnalysis;
+  if (!snapshot || architectureRendered || $('architecture').hidden) return;
+  const revision = languageRevision();
+  const assertCurrent = () => {
+    if (snapshot !== currentAnalysis || !sameRevision(revision, languageRevision())) {
+      throw new Error(t(m('Source changed. Select a declaration from the current analysis.')));
+    }
+  };
+  const reveal = (range: Range) => { assertCurrent(); showRange(range); };
+  const evidence = (declaration?: string) => {
+    assertCurrent();
+    return inspectEvidence(revision, snapshot.source_hash, snapshot.project_revision, declaration);
+  };
+  const structure = document.createDocumentFragment();
   const receipt = node('div', 'architecture-receipt');
   receipt.append(node('h3', '', m('Declarations and contexts')));
-  receipt.append(iconButton('source', m('Inspect document evidence'), () =>
-    inspectEvidence(revision, snapshot.source_hash, snapshot.project_revision)));
+  receipt.append(iconButton('source', m('Inspect document evidence'), () => evidence()));
   structure.append(receipt);
   renderArchitectureAnnotations(structure, snapshot.architecture ?? [], reveal);
   if (!snapshot.declarations.length) structure.append(node('p', 'muted', m('No declarations available for this revision.')));
@@ -1128,8 +1120,7 @@ function renderAnalysis(snapshot: Analysis) {
     const heading = button(declaration.name, () => reveal(declaration.selection_range), 'declaration-name');
     const bar = node('header', 'declaration-heading');
     bar.append(node('span', 'badge', declaration.kind), heading,
-      iconButton('source', m('Inspect evidence for {name}', { name: declaration.name }), () =>
-        inspectEvidence(revision, snapshot.source_hash, snapshot.project_revision, declaration.id)));
+      iconButton('source', m('Inspect evidence for {name}', { name: declaration.name }), () => evidence(declaration.id)));
     card.append(bar);
     renderArchitectureAnnotations(card, declaration.architecture ?? [], reveal);
     if (declaration.type_display) card.append(node('code', 'muted', declaration.type_display));
@@ -1161,7 +1152,7 @@ function renderAnalysis(snapshot: Analysis) {
     }
     const profile = declarationProfile(declaration);
     if (profile) bar.append(iconButton('proof', m(profile === 'verum-source-finite/1' ? 'Check finite function contract' : 'Check logical theorem'), () => {
-      if (!sameRevision(revision, languageRevision())) throw new Error(t(m('Source changed. Select a declaration from the current analysis.')));
+      assertCurrent();
       proofTargets.select(revision, { profile, declaration: declaration.name }); renderProofTargets();
       return startOperation('proof');
     }));
@@ -1218,7 +1209,10 @@ function renderAnalysis(snapshot: Analysis) {
     for (const binding of snapshot.bindings) {
       const definition = binding.definition;
       const entry = definition
-        ? button(binding.name, () => navigateDefinition(definition), 'context-requirement')
+        ? button(binding.name, () => {
+          assertCurrent();
+          return navigateDefinition(definition, snapshot.project_revision ?? undefined);
+        }, 'context-requirement')
         : node('span', 'context-requirement', binding.name);
       entry.title = `${binding.type_display} · ${definition?.uri ?? binding.source_module ?? ''}`;
       structure.append(entry);
@@ -1228,8 +1222,10 @@ function renderAnalysis(snapshot: Analysis) {
     structure.append(node('h3', '', m('Mounts')));
     for (const mount of snapshot.mounts) structure.append(button(mount.source, () => reveal(mount.range), 'context-requirement'));
   }
+  $('architecture-content').replaceChildren(structure);
+  architectureRendered = true;
 }
-function renderArchitectureAnnotations(parent: HTMLElement, annotations: ArchitectureAnnotation[], reveal: (range: Range) => void) {
+function renderArchitectureAnnotations(parent: HTMLElement | DocumentFragment, annotations: ArchitectureAnnotation[], reveal: (range: Range) => void) {
   for (const annotation of annotations) {
     const block = node('section', 'architecture-annotation');
     const header = node('header', 'declaration-heading');
@@ -3806,7 +3802,7 @@ onSessionChange(state => {
     $<HTMLButtonElement>('inspect-project').disabled = false;
     $('lint-summary').replaceChildren();
     navigationRequests.invalidate(); navigation.clear(); updateNavigation();
-    projectRequest++; lastProject = null; currentAnalysis = null; $('module-topology').replaceChildren();
+    projectRequest++; lastProject = null; replaceAnalysis(null); $('module-topology').replaceChildren();
     proofTargets.clear(); renderProofTargets();
     document.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach(dialog => dialog.close('session-locked'));
     document.title = 'Verum Studio';

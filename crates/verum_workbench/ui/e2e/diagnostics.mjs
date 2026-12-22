@@ -86,7 +86,7 @@ try {
   // page so this test never alters the developer's desktop clipboard.
   await rpc('Page.addScriptToEvaluateOnNewDocument', {source: [
     "localStorage.setItem('verum.studio.language', 'en');",
-    "window.writes = []; window.analyses = []; window.explanations = []; window.editRequests = [];",
+    "window.writes = []; window.analyses = []; window.explanations = []; window.editRequests = []; window.inlayRequests = [];",
     "Object.defineProperty(navigator, 'clipboard', {value:{async writeText(value) { writes.push(value); }}});",
     "const send = window.fetch.bind(window);",
     "window.fetch = async (url, options) => {",
@@ -94,6 +94,13 @@ try {
     "  if (request?.method === 'diagnostic.explain') explanations.push(request.params.code);",
     "  if (request?.method === 'language.request' && ['textDocument/codeAction','textDocument/rename'].includes(request.params.method)) editRequests.push(request.params);",
     "  const response = await send(url, options);",
+    "  if (request?.method === 'language.request' && request.params.method === 'textDocument/inlayHint') {",
+    "    const {result, error} = await response.clone().json();",
+    "    inlayRequests.push({range:request.params.range, hash:result?.source_hash, error});",
+    "  }",
+    "  if (request?.method === 'language.request' && request.params.method === 'textDocument/semanticTokens/full' && !window.releaseTokens) {",
+    "    await new Promise(resolve => { window.releaseTokens = resolve; });",
+    "  }",
     "  if (window.holdAction && request?.params?.method === 'textDocument/codeAction') {",
     "    await new Promise(resolve => { window.releaseAction = resolve; });",
     "  }",
@@ -122,6 +129,29 @@ try {
   const first = await evaluate("analyses.find(item => item.path === 'experiment.vr')");
   assert.equal(first.source, source);
   assert.ok(first.snapshot.project_revision);
+  await wait('inlayRequests.length > 0 && window.releaseTokens');
+  const hints = await evaluate('inlayRequests[0]');
+  assert.ok(first.snapshot.declarations.some(item => item.name === 'identity'));
+  const cards = "byId('architecture-content').querySelectorAll('.declaration-heading')";
+  console.log('Initial hidden declaration cards', await evaluate(cards + '.length'), 'inlay request', hints);
+  assert.equal(hints.error, undefined);
+  assert.equal(hints.hash, first.snapshot.source_hash);
+  const lines = source.split('\n');
+  assert.deepEqual(hints.range, {start:{line:0, character:0}, end:{line:lines.length - 1, character:lines.at(-1).length}});
+  assert.equal(await evaluate(cards + '.length'), 0);
+  const toggleArchitecture = async () => {
+    await evaluate("byId('architecture-toggle').click()");
+    await wait("!byId('project-content').hasAttribute('aria-busy')");
+  };
+  await toggleArchitecture();
+  assert.deepEqual(await evaluate("[..." + cards + "].map(header => header.querySelector('.declaration-name').textContent)"),
+    first.snapshot.declarations.map(item => item.name));
+  await evaluate("window.identityButton = [..." + cards + "].map(header => header.querySelector('.declaration-name')).find(button => button.textContent === 'identity')");
+  await toggleArchitecture();
+  await toggleArchitecture();
+  assert.equal(await evaluate('identityButton.isConnected'), true, 'reuse unchanged declaration view');
+  await evaluate('identityButton.click()');
+  await wait("byId('architecture').hidden && getSelection().toString() === 'identity'");
   const resize = width => rpc('Emulation.setDeviceMetricsOverride',
     {width, height: 900, deviceScaleFactor: 1, mobile: false}, sessionId);
   const visibleSource = "Array.from(editor().querySelectorAll('.cm-line'), line => line.textContent)";
@@ -226,8 +256,20 @@ try {
   assert.equal(await evaluate("byId('current-path').textContent"), 'experiment.vr');
   await rpc('Input.insertText', {text:' '}, sessionId);
   await wait("!localRow.isConnected && !foreignRow.isConnected");
+  assert.equal(await evaluate('identityButton.isConnected'), false);
   await wait("analyses.at(-1)?.source !== analyses[0].source && findings().length === 1", 60000);
   const second = await evaluate("analyses.at(-1)");
+  assert.equal(await evaluate(cards + '.length'), 0);
+  await evaluate("identityButton.click()");
+  await wait("!byId('notice').hidden && byId('notice-text').textContent.includes('Source changed.')");
+  await evaluate("byId('notice-close').click()");
+  // The second revision moved the declaration. Its tokens must stay in place
+  // when the much later response from the initial source finally arrives.
+  const identityMark = "[...editor().querySelectorAll('.cm-sem-function')].find(node => node.textContent === 'identity')";
+  await wait(identityMark);
+  await evaluate("window.currentIdentity = " + identityMark + "; releaseTokens()");
+  await rpc('Runtime.evaluate', {expression:'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))', awaitPromise:true}, sessionId);
+  assert.equal(await evaluate("currentIdentity.isConnected && currentIdentity.textContent === 'identity'"), true);
   console.log('After edit', second.snapshot.diagnostics.map(describe),
     second.snapshot.dependency_diagnostics.map(item => describe(item.diagnostic)));
   assert.equal(second.path, first.path);

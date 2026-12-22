@@ -15,6 +15,7 @@ import type { CbgrGutterBadge } from './debug-view.ts';
 import {
   formatSignatureParts,
   indexFoldingRanges,
+  type InlayHintBadge,
   type LspFoldingRange,
   type SemanticTokenSpan,
   type SignatureInfo,
@@ -31,14 +32,6 @@ const setSignatureTooltipEffect = StateEffect.define<Tooltip | null>();
 export type EditorTypography = {
   fontSize: number;
   ligatures: boolean;
-};
-
-export type InlayHintBadge = {
-  offset: number;
-  label: string;
-  paddingLeft?: boolean;
-  paddingRight?: boolean;
-  tooltip?: string;
 };
 
 class InlayHintWidget extends WidgetType {

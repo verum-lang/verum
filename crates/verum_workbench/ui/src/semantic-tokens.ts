@@ -1,11 +1,46 @@
 /**
  * Pure LSP decoders for Verum Studio Wave 3:
  * - `textDocument/semanticTokens/full` delta decoding (matches `verum_lsp/src/semantic_tokens.rs` legend)
+ * - `textDocument/inlayHint` full-document range and inline annotations
  * - `textDocument/foldingRange` line-range mapping
  * - `textDocument/signatureHelp` activeParameter slicing
  */
 
-import { sourcePositions } from './language.ts';
+import { sourcePositions, type Range } from './language.ts';
+
+export type InlayHintBadge = {
+  offset: number;
+  label: string;
+  paddingLeft?: boolean;
+  paddingRight?: boolean;
+  tooltip?: string;
+};
+
+export function documentRange(source: string): Range {
+  // The host rejects a synthetic line beyond EOF, even with column zero.
+  return { start: { line: 0, character: 0 }, end: sourcePositions(source).position(source.length) };
+}
+
+export function decodeInlayHints(source: string, result: unknown): InlayHintBadge[] {
+  if (!Array.isArray(result) || !result.length) return [];
+  const positions = sourcePositions(source);
+  const badges: InlayHintBadge[] = [];
+  for (const item of result) {
+    if (!item?.position) continue;
+    // Clamping a bad position could attach the hint to a different expression.
+    const offset = positions.offset(item.position.line, item.position.character);
+    if (offset === null) continue;
+    const raw: unknown = item.label;
+    const label = typeof raw === 'string' ? raw :
+      Array.isArray(raw) && raw.every(part => typeof part?.value === 'string')
+        ? raw.map(part => part.value).join('') : '';
+    if (!label) continue;
+    const tooltip = typeof item.tooltip === 'string' ? item.tooltip : item.tooltip?.value;
+    badges.push({ offset, label, paddingLeft: item.paddingLeft === true, paddingRight: item.paddingRight === true,
+      tooltip: typeof tooltip === 'string' ? tooltip : undefined });
+  }
+  return badges;
+}
 
 export const SEMANTIC_TOKEN_TYPES = [
   'namespace',

@@ -1,10 +1,45 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  decodeInlayHints,
   decodeSemanticTokens,
+  documentRange,
   indexFoldingRanges,
   formatSignatureParts,
 } from '../src/semantic-tokens.ts';
+
+describe('Studio inlay hints', () => {
+  it('requests the actual EOF in UTF-16, including the empty final line', () => {
+    for (const [source, line, character] of [
+      ['', 0, 0], ['α🙂', 0, 3], ['abc\n', 1, 0], ['a\r\nβ\rc😀', 2, 3], ['\r\n\n', 2, 0],
+    ] as const) {
+      assert.deepEqual(documentRange(source), { start: { line: 0, character: 0 }, end: { line, character } });
+    }
+  });
+
+  it('keeps hints near the end of a large source and ignores invalid ranges without clamping', () => {
+    const lines = 10_000;
+    const source = 'α🙂\r\n'.repeat(lines - 1) + 'α🙂';
+    const hints = Array.from({ length: lines }, (_, line) => ({ position: { line, character: 3 }, label: String(line) }));
+    const position = { line: lines - 1, character: 3 };
+    const badges = decodeInlayHints(source, [
+      null, {}, { label: 'no position' }, { position, label: [null] }, { position, label: ['invalid part'] },
+      { position: { line: 0, character: 2 }, label: 'surrogate' },
+      { position: { line: 0, character: 4 }, label: 'beyond first line' },
+      { position: { line: lines, character: 0 }, label: 'beyond document' },
+      ...hints,
+      { position, label: [{ value: '0' }, { value: 'ns' }], paddingLeft: true, tooltip: { value: 'explanation' } },
+    ]);
+    assert.equal(badges.length, lines + 1);
+    assert.equal(badges[0].offset, 3);
+    assert.equal(badges[lines - 1].offset, source.length);
+    assert.equal(badges[lines - 1].label, '9999');
+    assert.deepEqual(badges.at(-1), {
+      offset: source.length, label: '0ns', paddingLeft: true, paddingRight: false, tooltip: 'explanation',
+    });
+    assert.deepEqual(decodeInlayHints(source, null), []);
+  });
+});
 
 describe('Studio Wave 3 semantic tokens, folding, and signatureHelp helpers', () => {
   it('decodes LSP delta-encoded semantic tokens with Verum &checked/&unsafe/deprecated modifiers', () => {
