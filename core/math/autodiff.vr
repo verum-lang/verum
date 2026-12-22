@@ -915,6 +915,7 @@ context GradientAccumulation {
 
 // Scales gradients by 1/accumulation_steps and only
 // synchronizes on the final micro-batch.
+@stub_runtime(ACCUMULATED_BACKWARD)
 public fn accumulated_backward<T: RealField>(
     loss: &DynTensor<T>,
     accumulation_steps: USize,
@@ -1185,6 +1186,7 @@ fn broadcast_to<T: RealField>(x: &DynTensor<T>, target_shape: &[USize]) -> DynTe
 // GRAD_BACKWARD now drives the SCALAR tape (grad()/vjp), taking a tape handle +
 // seed; routing a tensor through it would misread the handle. Fail loudly rather
 // than silently mis-differentiate.
+@stub_runtime(TENSOR_BACKWARD)
 fn backward<T: RealField>(loss: &DynTensor<T>) {
     panic("tensor-level backward() is not yet implemented — see T0460 (AOT) / T0179 (tensor autodiff)")
 }

@@ -21,9 +21,48 @@ impl TypeChecker {
         })
     }
 
-    pub(super) fn check_selected_unsafe_call(&self, span: verum_ast::Span) -> Result<()> {
+    pub(super) fn runtime_stub<'a>(
+        function: &'a FunctionDecl, span: verum_ast::Span,
+    ) -> Result<Option<&'a verum_common::Text>> {
+        verum_ast::source_signature::runtime_stub_operation(function).map_err(|msg| {
+            crate::TypeError::OtherWithCodeSpanned { code: "E434".into(), msg, span }
+        })
+    }
+
+    fn require_available(function: &FunctionDecl, span: verum_ast::Span) -> Result<()> {
+        if let Some(operation) = Self::runtime_stub(function, span)? {
+            return Err(crate::TypeError::UnavailableRuntimeOperation {
+                name: function.name.name.clone(),
+                operation: operation.clone(),
+                span,
+            });
+        }
+        Ok(())
+    }
+
+    /// Taking a reference selects a declaration immediately. A direct callee
+    /// must first be applied so that invalid arguments keep their own errors.
+    /// The callee may be parenthesized or a method bound to a receiver.
+    pub(super) fn check_callable_availability(
+        &mut self, scheme: &crate::TypeScheme, span: verum_ast::Span,
+    ) -> Result<()> {
+        if let Some((_, function)) = &scheme.callable_source
+            && let Err(error) = Self::require_available(function, span)
+        {
+            if self.source_type_registration.direct_callee != Some(span) {
+                return Err(error);
+            }
+            self.source_type_registration.direct_stub = Some(Box::new(error));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_selected_call_contract(&self, span: verum_ast::Span) -> Result<()> {
         if let Some(name) = self.type_registry.unsafe_callable_name(span) {
             self.require_unsafe_callable(name, span)?;
+        }
+        if let Some((_, function)) = self.type_registry.callable_declaration(span) {
+            Self::require_available(function, span)?;
         }
         Ok(())
     }

@@ -304,3 +304,23 @@ fn empty_glue_checks_the_actual_result_of_a_base_call() {
     let error = lower(&wrong, true).unwrap_err();
     assert!(error.to_string().contains("builtin_glue_empty"), "{error}");
 }
+
+#[test]
+fn declared_runtime_limits_survive_strict_lowering_without_matching_panic_text() {
+    let source = r#"
+module application.sample;
+@stub_runtime(SOURCE_OPERATION)
+fn limited() -> Int { panic("use another runtime") }
+@stub_runtime
+fn advisory() -> Int { 73 }
+fn ordinary() -> Int { panic("OTHER is not implemented in this runtime") }
+"#;
+    for strict in [true, false] {
+        let (_, sites) = lower(source, strict).unwrap();
+        assert_eq!(sites.len(), 1, "{sites:?}");
+        let site = &sites[0];
+        assert_eq!(site.operation.as_str(), "SOURCE_OPERATION");
+        assert!(site.function.ends_with("limited"), "{site:?}");
+        assert_eq!(site.offset as usize, source.find("limited").unwrap());
+    }
+}

@@ -367,6 +367,7 @@ impl TypeChecker {
         if let Some(name) = scheme.unsafe_callable_name() {
             self.require_unsafe_callable(name, span)?;
         }
+        self.check_callable_availability(scheme, span)?;
         if receiver.is_none() && !span.is_empty() && self.source_type_registration.direct_callee != Some(span)
         {
             if let Some(origin) = scheme.local_closure_site {

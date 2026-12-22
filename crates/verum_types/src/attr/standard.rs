@@ -2090,7 +2090,7 @@ fn register_measured_attributes(registry: &mut AttributeRegistry) {
                 .targets(AttributeTarget::Function)
                 .args(ArgSpec::Optional(ArgType::Ident))
                 .category(AttributeCategory::LanguageCore)
-                .doc("stub_runtime — target inferred from 3 uses in core/, vcs/ and core-tests/")
+                .doc("A bare marker is advisory. @stub_runtime(OPERATION) rejects selection of the function or method in this runtime.")
                 .build(),
         )
         .ok();

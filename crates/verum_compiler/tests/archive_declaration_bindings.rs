@@ -131,6 +131,96 @@ fn a_safe_implementation_cannot_certify_raw_callback_lifetimes() {
 }
 
 #[test]
+fn archived_runtime_refusals_are_selected_by_declaration_not_by_name_or_message() {
+    let provider = Parser::new(
+        r#"module core.provider;
+        @stub_runtime(SAMPLE)
+        public fn render(n: Int) -> Int { let _ = n; panic("offline") }
+        public type Handle is { public n: Int };
+        implement Handle {
+            @stub_runtime(CREATE)
+            public fn create(n: Int) -> Handle { let _ = n; panic("offline") }
+            @stub_runtime(READ)
+            public fn read(&self) -> Int { let _ = self; panic("offline") }
+        }
+        public fn checked_value(n: Int) -> Int {
+            if n < 0 { panic("SAMPLE is not implemented in this runtime") }
+            n
+        }
+        public fn fatal(n: Int) -> Int { let _ = n; panic("offline") }
+        "#,
+    )
+    .parse_module()
+    .unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("core.provider"))
+        .collect_owned_declaration_interface(&[("core.provider", &provider)])
+        .unwrap();
+    let metadata = round_trip_metadata(&module);
+    let mut malformed = metadata.clone();
+    let descriptor = malformed
+        .functions
+        .values_mut()
+        .find(|f| f.name == "render")
+        .unwrap();
+    let signature = descriptor.source_signature.as_mut().unwrap();
+    assert_eq!(
+        verum_ast::source_signature::runtime_stub_operation(signature)
+            .unwrap()
+            .map(|label| label.as_str()),
+        Some("SAMPLE")
+    );
+    let marker = signature
+        .attributes
+        .iter()
+        .find(|a| a.is_named("stub_runtime"))
+        .unwrap()
+        .clone();
+    signature.attributes.push(marker);
+    assert!(verum_types::core_metadata::encode_metadata(&malformed).is_err());
+    for eager in [false, true] {
+        for (use_site, operation) in [
+            ("render(73)", "SAMPLE"),
+            ("let f = render; f(73)", "SAMPLE"),
+            ("unsafe { render(73) }", "SAMPLE"),
+            ("Handle.create(73).n", "CREATE"),
+            ("h.read()", "READ"),
+            ("let f = h.read; f()", "READ"),
+        ] {
+            let source = format!(
+                "mount core.provider.{{render, Handle}}; fn test(h: &Handle) -> Int {{ {use_site} }}"
+            );
+            let got = errors(&metadata, &source, eager);
+            assert!(
+                got.iter().any(|e| {
+                    e.contains("UnavailableRuntimeOperation") && e.contains(operation)
+                }),
+                "{eager} {source}: {got:?}"
+            );
+        }
+        for source in [
+            "fn probe() -> Int { core.provider.render(73) }",
+            "mount core.provider.render as call_it; fn probe() -> Int { call_it(73) }",
+            "mount core.provider.render as call_it; fn probe() -> Int { let f = call_it; f(73) }",
+        ] {
+            let got = errors(&metadata, source, eager);
+            assert!(
+                got.iter()
+                    .any(|e| { e.contains("UnavailableRuntimeOperation") && e.contains("SAMPLE") }),
+                "{eager} {source}: {got:?}"
+            );
+        }
+        for source in [
+            "mount core.provider.{render, checked_value}; fn probe() -> Int { checked_value(73) }",
+            "mount core.provider.fatal; fn probe() -> Int { fatal(73) }",
+            "mount core.provider.render; fn probe() -> Int { let render = |n: Int| n; render(73) }",
+        ] {
+            let got = errors(&metadata, source, eager);
+            assert!(got.is_empty(), "{eager} {source}: {got:?}");
+        }
+    }
+}
+
+#[test]
 fn archived_unsafe_calls_and_function_values_keep_their_declaration_scope() {
     let provider = Parser::new(r#"module core.provider;
         public unsafe fn raw(value: Int) -> Int { value }

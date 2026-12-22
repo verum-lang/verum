@@ -78,6 +78,41 @@ use verum_common::{List, Map, Text};
 
 type Result<T> = std::result::Result<T, Text>;
 
+/// The operation is an opaque declaration label, never a request to invoke
+/// an intrinsic. A bare marker carries no operation and remains advisory.
+/// Check the same representation in source and in body-free signatures.
+pub fn runtime_stub_operation(function: &FunctionDecl) -> Result<Option<&Text>> {
+    let mut markers = function
+        .attributes
+        .iter()
+        .filter(|attr| attr.is_named("stub_runtime"));
+    let Some(marker) = markers.next() else {
+        return Ok(None);
+    };
+    if markers.next().is_some() {
+        return Err("duplicate @stub_runtime on a function".into());
+    }
+    let Some(args) = &marker.args else {
+        return Ok(None);
+    };
+    if let [argument] = args.as_slice()
+        && let crate::ExprKind::Path(path) = &argument.kind
+        && let Some(ident) = path.as_ident()
+        && !ident.name.is_empty()
+        && ident
+            .name
+            .chars()
+            .enumerate()
+            .all(|(index, c)| c == '_' || c.is_alphabetic() || (index != 0 && c.is_numeric()))
+    {
+        return Ok(Some(&ident.name));
+    }
+    Err(
+        "@stub_runtime requires one operation identifier, e.g. @stub_runtime(MISSING_OPERATION)"
+            .into(),
+    )
+}
+
 /// Determine whether a source signature needs the universe-preserving carrier.
 /// The executable function body is neither inspected nor cloned.
 pub fn signature_uses_universes(function: &FunctionDecl) -> Result<bool> {
@@ -1358,6 +1393,9 @@ impl Visitor for SignatureScan {
         self.nominal_depth -= 1;
     }
     fn visit_function(&mut self, function: &FunctionDecl) {
+        if let Err(message) = runtime_stub_operation(function) {
+            self.fail(message);
+        }
         self.uses_pure_callable_result |= needs_pure_callable_results(function);
         match scoped_borrow_operands(function) {
             Ok(operands) => {

@@ -28,6 +28,7 @@ mount core.intrinsics.float.{f64_from_bits, f64_to_bits};
 
 // Runtime opcode emission is unsupported. Intrinsics require a typed,
 // registered operation and a checked operand list at compile time.
+@stub_runtime(VBC_EMIT_RAW)
 public fn emit_raw_opcode(opcode: U8, operands: &[Value]) -> Value {
     let _ = opcode;
     let _ = operands;
@@ -38,6 +39,7 @@ public fn emit_raw_opcode(opcode: U8, operands: &[Value]) -> Value {
 //
 
 //TensorExtended (0xFF) uses sub-opcodes for specialized operations.
+@stub_runtime(VBC_EMIT_TENSOR_EXTENDED)
 public fn emit_tensor_extended(sub_opcode: U8, operands: &[Value]) -> Value {
     let _ = sub_opcode;
     let _ = operands;
@@ -45,6 +47,7 @@ public fn emit_tensor_extended(sub_opcode: U8, operands: &[Value]) -> Value {
 }
 
 //Emit an ArithExtended sub-opcode
+@stub_runtime(VBC_EMIT_ARITH_EXTENDED)
 public fn emit_arith_extended(sub_opcode: U8, operands: &[Value]) -> Value {
     let _ = sub_opcode;
     let _ = operands;
@@ -56,6 +59,7 @@ public fn emit_arith_extended(sub_opcode: U8, operands: &[Value]) -> Value {
 // =============================================================================
 
 // Neither execution tier supports dynamic MLIR emission.
+@stub_runtime(MLIR_EMIT)
 public fn emit_mlir(dialect: Text, operation: Text, operands: &[Value]) -> Value {
     let _ = dialect;
     let _ = operation;
@@ -64,6 +68,7 @@ public fn emit_mlir(dialect: Text, operation: Text, operands: &[Value]) -> Value
 }
 
 //Emit MLIR with explicit types
+@stub_runtime(MLIR_EMIT_TYPED)
 public fn emit_mlir_typed(
     dialect: Text,
     operation: Text,
@@ -101,12 +106,14 @@ public type MemRefLayout is
 // =============================================================================
 
 // Get raw pointer to tensor data (unsafe: pointer validity not guaranteed)
+@stub_runtime(TENSOR_DATA_PTR)
 public fn tensor_ptr<T>(t: &DynTensor<T>) -> USize {
     let _ = t;
     panic("TENSOR_DATA_PTR is not implemented in this runtime")
 }
 
 // Get raw pointer to tensor data with const qualifier
+@stub_runtime(TENSOR_DATA_PTR_CONST)
 public fn tensor_ptr_const<T>(t: &DynTensor<T>) -> USize {
     let _ = t;
     panic("TENSOR_DATA_PTR_CONST is not implemented in this runtime")
@@ -127,18 +134,21 @@ public fn tensor_from_handle<T>(handle: TensorHandle) -> DynTensor<T> {
 // =============================================================================
 
 // Direct memory copy (no bounds checking)
+@stub_runtime(MEM_COPY_RAW)
 public fn memcpy_raw(dst: USize, src: USize, size: USize) {
     let _ = (dst, src, size);
     panic("MEM_COPY_RAW is not implemented in this runtime")
 }
 
 // Direct memory set
+@stub_runtime(MEM_SET_RAW)
 public fn memset_raw(dst: USize, value: U8, size: USize) {
     let _ = (dst, value, size);
     panic("MEM_SET_RAW is not implemented in this runtime")
 }
 
 // Direct memory compare
+@stub_runtime(MEM_CMP_RAW)
 public fn memcmp_raw(a: USize, b: USize, size: USize) -> ISize {
     let _ = (a, b, size);
     panic("MEM_CMP_RAW is not implemented in this runtime")
@@ -179,6 +189,7 @@ public fn cbgr_bypass<T, F: fn() -> T>(f: F) -> T {
 // =============================================================================
 
 //Access gradient tape directly
+@stub_runtime(TAPE_PUSH_OP)
 public fn tape_push_op(op: TapeOp, inputs: &[TensorId], output: TensorId) {
     let _ = (op, inputs, output);
     panic("TAPE_PUSH_OP is not implemented in this runtime")
@@ -213,18 +224,21 @@ public type TapeOp is
     | Custom { name: Text, saved_tensors: List<TensorId> };
 
 //Get tensor ID for gradient tracking
+@stub_runtime(TENSOR_GET_ID)
 public fn tensor_id<T>(t: &DynTensor<T>) -> TensorId {
     let _ = t;
     panic("TENSOR_GET_ID is not implemented in this runtime")
 }
 
 //Get accumulated gradient for a tensor
+@stub_runtime(GRAD_GET)
 public fn get_grad<T>(tensor_id: TensorId) -> Maybe<DynTensor<T>> {
     let _ = tensor_id;
     panic("GRAD_GET is not implemented in this runtime")
 }
 
 //Set gradient for a tensor
+@stub_runtime(GRAD_SET)
 public fn set_grad<T>(tensor_id: TensorId, grad: DynTensor<T>) {
     let _ = (tensor_id, grad);
     panic("GRAD_SET is not implemented in this runtime")
@@ -235,6 +249,7 @@ public fn set_grad<T>(tensor_id: TensorId, grad: DynTensor<T>) {
 // =============================================================================
 
 // Direct kernel invocation (bypasses dispatch layer)
+@stub_runtime(KERNEL_INVOKE_DIRECT)
 public fn invoke_kernel_direct(
     kernel_ptr: USize,
     args: &[USize],
@@ -296,6 +311,7 @@ public type BackendCapabilities is {
 // =============================================================================
 
 //Print VBC bytecode for a function
+@stub_runtime(DEBUG_DISASSEMBLE)
 public fn disassemble_function(func_id: FunctionId) -> Text {
     let _ = func_id;
     panic("DEBUG_DISASSEMBLE is not implemented in this runtime")
@@ -313,6 +329,7 @@ public fn reset_instruction_count() {
 }
 
 //Dump tensor storage info
+@stub_runtime(TENSOR_DEBUG_INFO)
 public fn tensor_debug_info<T>(t: &DynTensor<T>) -> TensorDebugInfo {
     let _ = t;
     panic("TENSOR_DEBUG_INFO is not implemented in this runtime")
@@ -338,12 +355,14 @@ public type TensorDebugInfo is {
 // =============================================================================
 
 // Get function pointer for FFI symbol
+@stub_runtime(FFI_GET_SYMBOL)
 public fn ffi_symbol(library: Text, symbol: Text) -> USize {
     let _ = (library, symbol);
     panic("FFI_GET_SYMBOL is not implemented in this runtime")
 }
 
 // Call FFI function with raw arguments
+@stub_runtime(FFI_CALL_RAW)
 public fn ffi_call_raw(
     func_ptr: USize,
     args: &[USize],
@@ -388,6 +407,7 @@ fn overlaps_value_header(bits: U64) -> Bool {
 
 implement Value {
     //Create value from integer
+    @stub_runtime(VALUE_FROM_INT)
     public fn from_int(i: I64) -> Self {
         let _ = i;
         panic("VALUE_FROM_INT is not implemented in this runtime")
@@ -413,6 +433,7 @@ implement Value {
     }
 
     // Extract integer (unchecked)
+    @stub_runtime(VALUE_TO_INT_UNCHECKED)
     public fn to_int_unchecked(self) -> I64 {
         let _ = self;
         panic("VALUE_TO_INT_UNCHECKED is not implemented in this runtime")

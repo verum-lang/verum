@@ -183,6 +183,7 @@ public type SimdLevel is
 //  ],
 // );
 // ```
+@stub_runtime(KERNEL_REGISTER)
 public fn register_kernel<Op: TensorOp>(
     name: Text,
     kernel: fn(&[TensorHandle]) -> TensorHandle,
@@ -224,6 +225,7 @@ public type TensorOp is protocol {
 //  &[64, 1], // Row-major strides
 // );
 // ```
+@stub_runtime(TENSOR_FROM_BUFFER)
 public fn tensor_with_buffer<T: RealField>(
     buffer: &mut [T],
     shape: &[USize],
@@ -604,6 +606,7 @@ implement<T: RealField, S: CheckpointSegment<T>> GradientCheckpoint<T, S> {
 //  },
 // );
 // ```
+@stub_runtime(GRAD_REGISTER_VJP)
 public fn register_vjp<F, V>(
     name: Text,
     forward: F,
@@ -656,6 +659,7 @@ public fn profile_cbgr<T, F: fn() -> T>(label: Text, sample_rate: Float, f: F) -
 // =============================================================================
 
 // Execute operations on a specific stream
+@stub_runtime(STREAM_PUSH)
 public fn with_stream<T, F: fn() -> T>(stream: &GpuStream, f: F) -> T
     using [ComputeDevice]
 {
@@ -664,18 +668,21 @@ public fn with_stream<T, F: fn() -> T>(stream: &GpuStream, f: F) -> T
 }
 
 // Record an event on the current stream
+@stub_runtime(EVENT_RECORD)
 public fn record_event(event: &mut GpuEvent) using [ComputeDevice] {
     let _ = event;
     panic("EVENT_RECORD is not implemented in this runtime")
 }
 
 // Wait for an event to complete
+@stub_runtime(EVENT_WAIT)
 public fn wait_event(event: &GpuEvent) using [ComputeDevice] {
     let _ = event;
     panic("EVENT_WAIT is not implemented in this runtime")
 }
 
 // Synchronize the current stream
+@stub_runtime(STREAM_SYNC)
 public fn stream_synchronize() using [ComputeDevice] {
     panic("STREAM_SYNC is not implemented in this runtime")
 }

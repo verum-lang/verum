@@ -366,6 +366,7 @@ pub static REGISTRY: Lazy<HashMap<&'static str, ErrorCodeEntry>> = Lazy::new(|| 
         ErrorCodeEntry { code: "E428", numeric: 428, category: ErrorCategory::Type, description: "a type property is not defined for this type" },
         ErrorCodeEntry { code: "E429", numeric: 429, category: ErrorCategory::Type, description: "a refutable pattern in a position that must always match" },
         ErrorCodeEntry { code: "E433", numeric: 433, category: ErrorCategory::Type, description: "unknown or malformed @vbc operation selector" },
+        ErrorCodeEntry { code: "E434", numeric: 434, category: ErrorCategory::Type, description: "operation explicitly unavailable in this runtime or invalid @stub_runtime declaration" },
 
         // ── E5xx: Verification ────────────────────────────────────────────────
         ErrorCodeEntry { code: "E500", numeric: 500, category: ErrorCategory::Verification, description: "contract violated" },

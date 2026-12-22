@@ -9618,6 +9618,7 @@ impl TypeChecker {
         if !self.cfg_evaluator.should_include(&func.attributes) {
             return Ok(None);
         }
+        Self::runtime_stub(func, func.span)?;
         // The rigid set belongs to ONE body. Restoring it here rather than
         // at the end of `check_function_inner` is what makes that true on
         // the error paths too — the inner function exits through many `?`,
@@ -17387,7 +17388,7 @@ impl TypeChecker {
                 checker.borrow_tracker.end_two_phase_borrow(name);
             }
             let result = result?;
-            checker.check_selected_unsafe_call(span)?;
+            checker.check_selected_call_contract(span)?;
             Ok(result)
         })
     }

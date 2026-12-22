@@ -290,6 +290,9 @@ impl From<TypeError> for VerumError {
             TypeError::InvalidVbcOperation { message, help, span } => VerumError::Other {
                 message: format!("E433 {message} at {span}. {help}").into(),
             },
+            TypeError::UnavailableRuntimeOperation { name, operation, span } => VerumError::Other {
+                message: format!("E434 function `{name}` requires operation `{operation}`, unavailable in this runtime at {span}. Use an implemented alternative or a runtime that provides this operation.").into(),
+            },
             TypeError::OtherWithCode { msg, .. } => VerumError::Other {
                 message: msg.clone(),
             },

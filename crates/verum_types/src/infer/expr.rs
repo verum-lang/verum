@@ -7253,13 +7253,18 @@ impl TypeChecker {
         let mut callee = func.as_ref();
         while let ExprKind::Paren(inner) = &callee.kind { callee = inner; }
         let previous = self.source_type_registration.direct_callee.replace(callee.span);
+        let outer_stub = self.source_type_registration.direct_stub.take();
         let prepared = self.prepare_expr_call(expr);
+        let stub = std::mem::replace(&mut self.source_type_registration.direct_stub, outer_stub);
         self.source_type_registration.direct_callee = previous;
         let result = match prepared? {
             CallPreparation::Inferred(result) => Ok(result),
             CallPreparation::Apply(prepared) => self.apply_expr_call(expr, prepared),
         }?;
-        self.check_selected_unsafe_call(expr.span)?;
+        self.check_selected_call_contract(expr.span)?;
+        if let Some(error) = stub {
+            return Err(*error);
+        }
         Ok(result)
     }
 
@@ -7375,6 +7380,7 @@ impl TypeChecker {
         } else { None };
         if let Some((target, scheme)) = &static_method {
             self.record_resolved_static_call(expr.span, target.clone(), scheme);
+            self.check_callable_availability(scheme, func.span)?;
         }
 
         // Record call site for call graph building

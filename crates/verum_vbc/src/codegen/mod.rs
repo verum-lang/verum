@@ -19270,6 +19270,8 @@ impl VbcCodegen {
     ) -> CodegenResult<()> {
         let source_signature = verum_ast::source_signature::source_signature(func, impl_type_name.is_some())
             .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.to_string())))?;
+        let unavailable = verum_ast::source_signature::runtime_stub_operation(func)
+            .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.to_string())))?;
         let lexical_parent = self.current_source_callable_parent;
         let base_name = func.name.name.to_string();
 
@@ -19445,6 +19447,12 @@ impl VbcCodegen {
         );
         self.ctx
             .set_current_callable(func_info.id, func_info.type_param_ids.clone());
+
+        // Include explicit runtime limits in the same producer report as
+        // unresolved operations. Ordinary panic bodies carry no such claim.
+        if let Some(operation) = unavailable {
+            self.record_unavailable_operation(func.name.span, operation.clone());
+        }
 
         // Set current function's return type name for variant disambiguation.
         // When a variant name collides (e.g., "Lt" in both user's "Ordering" and

@@ -2,7 +2,7 @@ use verum_common::{List, Text};
 use verum_fast_parser::Parser;
 use verum_types::{Type, TypeChecker, TypeError, computational_properties::PropertyRequirement};
 
-fn check(source: &str) -> (TypeChecker, List<TypeError>) {
+pub(super) fn check(source: &str) -> (TypeChecker, List<TypeError>) {
     let module = Parser::new(source).parse_module().unwrap();
     let mut checker = TypeChecker::new();
     checker.register_builtins();

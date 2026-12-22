@@ -37541,7 +37541,7 @@ impl VbcCodegen {
         })
     }
 
-    fn record_unavailable_operation(&mut self, span: verum_ast::Span, operation: verum_common::Text) {
+    pub(super) fn record_unavailable_operation(&mut self, span: verum_ast::Span, operation: verum_common::Text) {
         let module = self.mounted_file_owners.get(&span.file_id).map(|name| name.as_str())
             .or_else(|| self.ctx.lexical_source_module.as_ref().map(|name| name.as_str()))
             .or(self.ctx.current_source_module.as_deref())

@@ -217,6 +217,8 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) receiver_proofs: Option<super::callable_properties::ReceiverProofs>,
     /// The callee of a direct call has its own selected-call receipt.
     pub(super) direct_callee: Option<verum_ast::Span>,
+    /// Availability failure held only while preparing its direct application.
+    pub(super) direct_stub: Option<Box<crate::TypeError>>,
     /// Concrete signature required at this one function-value expression.
     pub(super) expected_callable: Option<(verum_ast::Span, Type)>,
     /// Contextual result at this exact method expression. A nested call cannot inherit it.

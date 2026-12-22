@@ -1610,6 +1610,17 @@ pub enum TypeError {
         span: verum_ast::span::Span,
     },
 
+    /// An explicitly unavailable operation selected by a call or function reference.
+    #[error("function `{name}` requires operation `{operation}`, unavailable in this runtime")]
+    UnavailableRuntimeOperation {
+        /// Name from the selected declaration, independent of import aliases.
+        name: Text,
+        /// Availability label from the declaration.
+        operation: Text,
+        /// Client use site.
+        span: verum_ast::span::Span,
+    },
+
     /// Impure meta function (E501)
     ///
     /// Meta functions (`meta fn`) must be pure - they run at compile-time and
@@ -2258,6 +2269,7 @@ impl TypeError {
             ImportItemNotFound { span, .. } => *span,
             ImportModuleNotFound { span, .. } => *span,
             UndefinedFunction { span, .. } | InvalidVbcOperation { span, .. } => *span,
+            UnavailableRuntimeOperation { span, .. } => *span,
             // Meta function purity error
             ImpureMetaFunction { span, .. } => *span,
             // Meta function context error
@@ -3591,6 +3603,16 @@ impl TypeError {
             InvalidVbcOperation { message, help, span } => {
                 let mut builder = DiagnosticBuilder::error()
                     .code("E433").message(message.as_str()).help(help.as_str());
+                if let Some(primary) = convert_span(*span) {
+                    builder = builder.span(primary);
+                }
+                builder.build()
+            }
+            UnavailableRuntimeOperation { name, operation, span } => {
+                let mut builder = DiagnosticBuilder::error()
+                    .code("E434")
+                    .message(format!("function `{name}` requires operation `{operation}`, unavailable in this runtime"))
+                    .help("Use an implemented alternative or a runtime that provides this operation.");
                 if let Some(primary) = convert_span(*span) {
                     builder = builder.span(primary);
                 }
