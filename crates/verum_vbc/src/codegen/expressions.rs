@@ -8952,6 +8952,22 @@ impl VbcCodegen {
                 sub_op: 0x10, // CallFfiC
                 operands,
             });
+            // Both () and ! use C void. Only the selected declaration can
+            // establish divergence. A foreign implementation can still
+            // violate it, so guard the continuation in both execution tiers
+            // before any postcondition or expression can observe a result.
+            if func_info.return_type.as_ref().is_some_and(|ty| {
+                matches!(
+                    self.expand_declared_alias(ty.clone()),
+                    Some(crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER))
+                )
+            }) {
+                let message_id = self.intern_string(&format!(
+                    "non-returning FFI function `{func_name}` returned"
+                ));
+                self.ctx.emit(Instruction::Panic { message_id });
+                return Ok(None);
+            }
             if let Some(span) = self.ctx.selected_call_result_span {
                 // Several Verum types share each C carrier. Only the selected
                 // foreign declaration can publish its source return type.

@@ -31,7 +31,7 @@
 //! FfiBoundaryPhase
 //! ├── FfiBoundaryValidator // Validates boundaries and types
 //! │ ├── validate_boundary() // Main entry point
-//! │ ├── validate_ffi_safe_type() // Type safety
+//! │ ├── validate_slot() // Type safety
 //! │ └── check_cbgr_crossing() // CBGR protection
 //! ├── Marshaller // Generates wrappers
 //! │ ├── generate_wrapper() // Wrapper generation
@@ -60,6 +60,7 @@ use verum_ast::ffi::{CallingConvention, FFIBoundary, FFIFunction, MemoryEffects,
 use verum_ast::ty::{Type, TypeKind};
 use verum_common::{List, Set, Text};
 use verum_diagnostics::{Diagnostic, DiagnosticBuilder, Severity};
+pub use verum_vbc::codegen::FfiDirection as Direction;
 
 use verum_ast::Module;
 use verum_ast::decl::FunctionParamKind;
@@ -109,7 +110,8 @@ impl FfiValidationResult {
 
 /// Validate all FFI declarations in a module.
 ///
-/// `extern {}` blocks always use warn-only mode (stdlib compat).
+/// `extern {}` layout concerns are warnings for compatibility. Impossible
+/// signatures such as a parameter of type `!` are errors for either form.
 /// `ffi {}` blocks use strict mode (errors) — these are user-written contracts.
 pub fn validate_module_ffi(module: &Module, _warn_only: bool) -> FfiValidationResult {
     let mut result = FfiValidationResult::default();
@@ -124,28 +126,34 @@ pub fn validate_module_ffi(module: &Module, _warn_only: bool) -> FfiValidationRe
                 result.extern_blocks_validated += 1;
                 for func in extern_block.functions.iter() {
                     result.functions_validated += 1;
-                    // extern {} blocks: always warn-only (stdlib uses &Byte, &mut Int etc.)
                     for param in func.params.iter() {
-                        if let FunctionParamKind::Regular { ref ty, .. } = param.kind {
-                            let param_name = format!("{:?}", param.kind);
-                            if let Err(diag) = validator.validate_ffi_safe_type_with_context(
+                        if let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind {
+                            let param_name = match &pattern.kind {
+                                verum_ast::pattern::PatternKind::Ident { name, .. } => {
+                                    name.as_str()
+                                }
+                                _ => "parameter",
+                            };
+                            if let Err(diag) = validator.validate_slot(
                                 ty,
                                 Direction::Input,
-                                &param_name,
-                                FfiContext::ExternBlock,
+                                param_name,
+                                Some(FfiContext::ExternBlock),
+                                Some(func.name.as_str()),
                             ) {
-                                result.diagnostics.push(downgrade_to_warning(diag));
+                                result.diagnostics.push(diag);
                             }
                         }
                     }
                     if let verum_common::Maybe::Some(ref ret_ty) = func.return_type {
-                        if let Err(diag) = validator.validate_ffi_safe_type_with_context(
+                        if let Err(diag) = validator.validate_slot(
                             ret_ty,
                             Direction::Output,
                             "return value",
-                            FfiContext::ExternBlock,
+                            Some(FfiContext::ExternBlock),
+                            Some(func.name.as_str()),
                         ) {
-                            result.diagnostics.push(downgrade_to_warning(diag));
+                            result.diagnostics.push(diag);
                         }
                     }
                 }
@@ -156,20 +164,22 @@ pub fn validate_module_ffi(module: &Module, _warn_only: bool) -> FfiValidationRe
                     result.functions_validated += 1;
                     // ffi {} blocks: STRICT mode — errors, not warnings
                     for (param_name, param_type) in func.signature.params.iter() {
-                        if let Err(diag) = validator.validate_ffi_safe_type_with_context(
+                        if let Err(diag) = validator.validate_slot(
                             param_type,
                             Direction::Input,
                             param_name.name.as_str(),
-                            FfiContext::FfiBoundary,
+                            Some(FfiContext::FfiBoundary),
+                            Some(func.name.as_str()),
                         ) {
                             result.diagnostics.push(diag);
                         }
                     }
-                    if let Err(diag) = validator.validate_ffi_safe_type_with_context(
+                    if let Err(diag) = validator.validate_slot(
                         &func.signature.return_type,
                         Direction::Output,
                         "return value",
-                        FfiContext::FfiBoundary,
+                        Some(FfiContext::FfiBoundary),
+                        Some(func.name.as_str()),
                     ) {
                         result.diagnostics.push(diag);
                     }
@@ -239,16 +249,6 @@ fn collect_repr_c_types(module: &Module) -> Set<Text> {
         }
     }
     repr_c
-}
-
-fn downgrade_to_warning(diag: Diagnostic) -> Diagnostic {
-    if diag.severity() == Severity::Error {
-        DiagnosticBuilder::new(Severity::Warning)
-            .message(format!("[FFI] {}", diag.message()))
-            .build()
-    } else {
-        diag
-    }
 }
 
 /// FFI Boundary Processing Phase - Production Implementation
@@ -796,18 +796,24 @@ impl FfiBoundaryValidator {
 
         // 1. Validate parameters are FFI-safe
         for (param_name, param_type) in &function.signature.params {
-            if let Err(diag) =
-                self.validate_ffi_safe_type(param_type, Direction::Input, param_name.name.as_str())
-            {
+            if let Err(diag) = self.validate_slot(
+                param_type,
+                Direction::Input,
+                param_name.name.as_str(),
+                None,
+                Some(function.name.as_str()),
+            ) {
                 diagnostics.push(diag);
             }
         }
 
         // 2. Validate return type is FFI-safe
-        if let Err(diag) = self.validate_ffi_safe_type(
+        if let Err(diag) = self.validate_slot(
             &function.signature.return_type,
             Direction::Output,
             "return value",
+            None,
+            Some(function.name.as_str()),
         ) {
             diagnostics.push(diag);
         }
@@ -837,24 +843,76 @@ impl FfiBoundaryValidator {
         }
     }
 
-    /// Validate a type is FFI-safe
-    fn validate_ffi_safe_type(
+    /// Validate a type independently of the declaration diagnostic policy.
+    pub fn validate_ffi_safe_type_with_context(
         &self,
         ty: &Type,
         direction: Direction,
         context: &str,
+        ffi_context: FfiContext,
     ) -> Result<(), Diagnostic> {
+        self.validate_slot(ty, direction, context, Some(ffi_context), None)
+    }
+
+    /// Check uninhabited positions once per signature slot, before either
+    /// layout pass or the extern block's compatibility downgrade. In particular,
+    /// extern references normally skip layout validation of the pointee.
+    fn validate_slot(
+        &self,
+        ty: &Type,
+        direction: Direction,
+        context: &str,
+        ffi_context: Option<FfiContext>,
+        symbol: Option<&str>,
+    ) -> Result<(), Diagnostic> {
+        let describe = |message: &str| match symbol {
+            Some(name) => format!("FFI function '{name}': {message}"),
+            None => message.to_owned(),
+        };
+        if let Some(span) = direction.misplaced_never(ty) {
+            return Err(DiagnosticBuilder::error()
+                .message(describe(&format!(
+                    "the never type (!) in {context} is only valid as a direct function or callback result"
+                )))
+                .span(super::ast_span_to_diagnostic_span(span, None))
+                .build());
+        }
+        let layout = match ffi_context {
+            Some(mode) => self.validate_context_layout(ty, context, mode),
+            None => self.validate_strict_layout(ty, context),
+        };
+        layout.map_err(|diag| {
+            let severity = if symbol.is_some() && ffi_context == Some(FfiContext::ExternBlock) {
+                Severity::Warning
+            } else {
+                diag.severity()
+            };
+            let mut builder = DiagnosticBuilder::new(severity)
+                .message(describe(diag.message()))
+                .span(super::ast_span_to_diagnostic_span(ty.span, None));
+            for note in diag.notes() {
+                builder = builder.add_note(note.message.clone());
+            }
+            for help in diag.helps() {
+                builder = builder.help(help.message.clone());
+            }
+            builder.build()
+        })
+    }
+
+    /// Validate the layout after the position check in `validate_slot`.
+    fn validate_strict_layout(&self, ty: &Type, context: &str) -> Result<(), Diagnostic> {
         match &ty.kind {
             // Safe primitive types
             TypeKind::Bool | TypeKind::Int | TypeKind::Float | TypeKind::Char => Ok(()),
 
-            // Unit type is safe (void in C)
-            TypeKind::Unit => Ok(()),
+            // Both return forms use a void ABI.
+            TypeKind::Unit | TypeKind::Never => Ok(()),
 
             // Raw pointers are FFI-safe (but require manual safety)
             TypeKind::Pointer { mutable: _, inner } => {
                 // Check pointee type is also FFI-safe
-                self.validate_ffi_safe_type(inner, direction, context)
+                self.validate_strict_layout(inner, context)
             }
 
             // CBGR references CANNOT cross FFI boundaries
@@ -916,7 +974,7 @@ impl FfiBoundaryValidator {
                         .help("Specify array size: [T; N]".to_string())
                         .build());
                 }
-                self.validate_ffi_safe_type(element, direction, context)
+                self.validate_strict_layout(element, context)
             }
 
             // Function pointers are FFI-safe if properly declared
@@ -927,18 +985,10 @@ impl FfiBoundaryValidator {
             } => {
                 // Validate all parameter types
                 for param in params {
-                    self.validate_ffi_safe_type(
-                        param,
-                        Direction::Input,
-                        "function pointer parameter",
-                    )?;
+                    self.validate_strict_layout(param, "function pointer parameter")?;
                 }
                 // Validate return type
-                self.validate_ffi_safe_type(
-                    return_type,
-                    Direction::Output,
-                    "function pointer return",
-                )
+                self.validate_strict_layout(return_type, "function pointer return")
             }
 
             // Tuples are not directly FFI-safe
@@ -997,7 +1047,7 @@ impl FfiBoundaryValidator {
             // sigma surface forms all live here) need base type validation
             TypeKind::Refined { base, predicate: _ } => {
                 // Refinement is compile-time only, validate base type
-                self.validate_ffi_safe_type(base, direction, context)
+                self.validate_strict_layout(base, context)
             }
 
             // Other types are not FFI-safe
@@ -1009,19 +1059,21 @@ impl FfiBoundaryValidator {
     }
 
     /// Context-aware FFI type safety validation.
-    pub fn validate_ffi_safe_type_with_context(
+    fn validate_context_layout(
         &self,
         ty: &Type,
-        direction: Direction,
         context: &str,
         ffi_context: FfiContext,
     ) -> Result<(), Diagnostic> {
         match &ty.kind {
-            TypeKind::Bool | TypeKind::Int | TypeKind::Float | TypeKind::Char | TypeKind::Unit => {
-                Ok(())
-            }
+            TypeKind::Bool
+            | TypeKind::Int
+            | TypeKind::Float
+            | TypeKind::Char
+            | TypeKind::Unit
+            | TypeKind::Never => Ok(()),
             TypeKind::Pointer { inner, .. } => {
-                self.validate_ffi_safe_type_with_context(inner, direction, context, ffi_context)
+                self.validate_context_layout(inner, context, ffi_context)
             }
             TypeKind::Reference { mutable, inner: _ } => match ffi_context {
                 FfiContext::ExternBlock => {
@@ -1048,7 +1100,7 @@ impl FfiBoundaryValidator {
                 ))
                 .build()),
             TypeKind::UnsafeReference { inner, .. } => {
-                self.validate_ffi_safe_type_with_context(inner, direction, context, ffi_context)
+                self.validate_context_layout(inner, context, ffi_context)
             }
             TypeKind::Function {
                 params,
@@ -1056,19 +1108,9 @@ impl FfiBoundaryValidator {
                 ..
             } => {
                 for param in params {
-                    self.validate_ffi_safe_type_with_context(
-                        param,
-                        Direction::Input,
-                        "function pointer parameter",
-                        ffi_context,
-                    )?;
+                    self.validate_context_layout(param, "function pointer parameter", ffi_context)?;
                 }
-                self.validate_ffi_safe_type_with_context(
-                    return_type,
-                    Direction::Output,
-                    "function pointer return",
-                    ffi_context,
-                )
+                self.validate_context_layout(return_type, "function pointer return", ffi_context)
             }
             TypeKind::Array { element, size } => {
                 if size.is_none() {
@@ -1079,7 +1121,7 @@ impl FfiBoundaryValidator {
                         ))
                         .build());
                 }
-                self.validate_ffi_safe_type_with_context(element, direction, context, ffi_context)
+                self.validate_context_layout(element, context, ffi_context)
             }
             TypeKind::Path(path) => {
                 let path_str = path.as_ident().map(|i| i.as_str()).unwrap_or("");
@@ -1112,7 +1154,7 @@ impl FfiBoundaryValidator {
                 }
             }
             TypeKind::Refined { base, .. } => {
-                self.validate_ffi_safe_type_with_context(base, direction, context, ffi_context)
+                self.validate_context_layout(base, context, ffi_context)
             }
             TypeKind::Slice(_) => Err(DiagnosticBuilder::new(Severity::Error)
                 .message(format!(
@@ -1225,13 +1267,6 @@ impl TypeSafetyRules {
     fn is_ffi_safe(&self, type_name: &str) -> bool {
         self.safe_types.contains(&Text::from(type_name))
     }
-}
-
-/// Parameter direction
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    Input,
-    Output,
 }
 
 // ============================================================================
@@ -1462,6 +1497,8 @@ impl Marshaller {
         match &return_type.kind {
             // Unit: no conversion
             TypeKind::Unit => Ok("".to_string()),
+            // Mirror the VBC guard on unexpected fallthrough.
+            TypeKind::Never => Ok("    panic(\"non-returning FFI function returned\")\n".to_string()),
 
             // Bool: convert from u8/i32
             TypeKind::Bool => {
@@ -1636,6 +1673,7 @@ impl Marshaller {
     fn format_type_verum(&self, ty: &Type) -> String {
         match &ty.kind {
             TypeKind::Unit => "()".to_string(),
+            TypeKind::Never => "!".to_string(),
             TypeKind::Bool => "Bool".to_string(),
             TypeKind::Int => "Int".to_string(),
             TypeKind::Float => "Float".to_string(),

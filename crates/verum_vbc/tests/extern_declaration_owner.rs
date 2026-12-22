@@ -117,6 +117,107 @@ fn an_ordinary_declaration_keeps_its_body_despite_a_foreign_extern() {
     );
 }
 
+#[test]
+fn only_never_protects_the_continuation_of_a_void_ffi_call() {
+    use verum_vbc::module::CType;
+
+    for declaration in [r#"extern "C" {"#, r#"ffi Strict { @extern("C")"#] {
+        for (result, diverges) in [("!", true), ("()", false)] {
+            let source = format!(
+                "module owner; {declaration} fn signal_done() -> {result}; }}
+                 fn probe() -> Int {{ unsafe {{ signal_done(); }}; 73 }}"
+            );
+            let ast = Parser::new(&source).parse_module().unwrap();
+            let original = VbcCodegen::with_config(CodegenConfig::new("owner"))
+                .compile_module(&ast)
+                .unwrap();
+            let wire = verum_vbc::deserialize::deserialize_module_validated(
+                &serialize_module(&original).unwrap(),
+            )
+            .unwrap();
+            for module in [&original, &wire] {
+                let id = module.find_ffi_symbol("signal_done").unwrap();
+                assert_eq!(
+                    module.get_ffi_symbol(id).unwrap().signature.return_type,
+                    CType::Void
+                );
+                let entry = module.find_function_by_name("owner.probe").unwrap();
+                let probe = module.get_function(entry).unwrap();
+                let start = probe.bytecode_offset as usize;
+                let ops = decode_instructions(
+                    &module.bytecode[start..start + probe.bytecode_length as usize],
+                )
+                .unwrap();
+                let call = ops
+                    .iter()
+                    .position(|op| matches!(op, Instruction::FfiExtended { sub_op: 0x10, .. }))
+                    .unwrap();
+                assert_eq!(
+                    matches!(ops.get(call + 1), Some(Instruction::Panic { .. })),
+                    diverges,
+                    "{source}: {ops:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_vbc_entry_rejects_never_data_even_under_aliases() {
+    for declaration in [r#"extern "C" {"#, r#"ffi Strict { @extern("C")"#] {
+        for signature in [
+            "(value: !)",
+            "(handler: fn(!) -> Int)",
+            "() -> *const !",
+            "(value: Bottom)",
+            "() -> &unsafe Bottom",
+        ] {
+            let source = format!("type Bottom is !; {declaration} fn bad{signature}; }}");
+            let ast = Parser::new(&source).parse_module().unwrap();
+            let error = VbcCodegen::new().compile_module(&ast).unwrap_err();
+            assert!(
+                error.to_string().contains("never type"),
+                "{source}: {error}"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "ffi", target_os = "macos"))]
+#[test]
+fn a_returning_system_function_cannot_produce_a_never_value() {
+    // pthread_testcancel has the real ABI void(void). With no cancellation
+    // pending it returns, violating the second declaration's source promise.
+    for (result, diverges) in [("()", false), ("!", true)] {
+        let source = format!(
+            r#"module owner;
+               @ffi("libSystem.B.dylib") extern "C" {{ fn pthread_testcancel() -> {result}; }}
+               fn probe() -> Int {{ unsafe {{ pthread_testcancel(); }}; 73 }}"#
+        );
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let module = VbcCodegen::with_config(CodegenConfig::new("owner"))
+            .compile_module(&ast)
+            .unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(
+            &serialize_module(&module).unwrap(),
+        )
+        .unwrap();
+        let entry = wire.find_function_by_name("owner.probe").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::new(std::sync::Arc::new(wire));
+        let result = vm.execute_function(entry);
+        if diverges {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("non-returning FFI function")
+                    && error.contains("pthread_testcancel"),
+                "{error}"
+            );
+        } else {
+            assert_eq!(result.unwrap().try_as_i64(), Some(73));
+        }
+    }
+}
+
 fn mounted_foreign(
     member: &str,
     decoy: bool,

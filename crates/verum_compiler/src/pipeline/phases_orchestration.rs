@@ -1588,7 +1588,8 @@ impl<'s> CompilationPipeline<'s> {
 
     /// Phase 4b: FFI Boundary Validation
     ///
-    /// `extern {}` blocks: warn-only (stdlib compatibility).
+    /// `extern {}` layout warnings remain advisory. An uninhabited FFI
+    /// parameter cannot be lowered in either declaration form.
     /// `ffi {}` blocks: strict errors (user-written contracts must be correct).
     pub(super) fn validate_ffi_local(module: &Module) -> Result<()> {
         use crate::phases::ffi_boundary::validate_module_ffi;
@@ -1611,9 +1612,13 @@ impl<'s> CompilationPipeline<'s> {
             .iter()
             .filter(|d| d.severity() != Severity::Error)
         {
-            warn!("FFI: {}", diag.message());
+            if let Some(location) = diag.primary_span() {
+                warn!("{location}: {}", diag.message());
+            } else {
+                warn!("{}", diag.message());
+            }
         }
-        // Errors (from ffi blocks) — fail compilation
+        // All hard signature errors fail compilation.
         let errors: Vec<_> = result
             .diagnostics
             .iter()
@@ -1622,7 +1627,7 @@ impl<'s> CompilationPipeline<'s> {
         if !errors.is_empty() {
             let mut msg = format!("{} FFI type safety error(s):\n", errors.len());
             for err in &errors {
-                msg.push_str(&format!("  - {}\n", err.message()));
+                msg.push_str(&format!("  - {}\n", err.short_summary()));
             }
             return Err(anyhow::anyhow!("{}", msg));
         }

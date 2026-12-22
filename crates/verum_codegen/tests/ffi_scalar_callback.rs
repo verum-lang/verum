@@ -14,6 +14,68 @@ fn the_system_search_calls_the_selected_byte_comparator() {
 }
 
 #[test]
+fn native_void_calls_retain_the_source_divergence_contract() {
+    use verum_llvm::values::AnyValue;
+
+    for (result, diverges) in [("!", true), ("()", false)] {
+        let source = format!(
+            r#"extern "C" {{ fn signal_done() -> {result}; }}
+               fn probe() -> Int {{ unsafe {{ signal_done(); }}; 73 }}"#
+        );
+        let wire = source_image::specialize(source_image::module(&source));
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("ffi_void").with_debug_info(false),
+        );
+        lower.lower_module(&wire).unwrap();
+        let module = lower.module();
+        module.verify().unwrap();
+        let external = module.get_function("signal_done").unwrap();
+        assert!(external.get_type().get_return_type().is_none());
+        let ir = module
+            .get_function("probe")
+            .unwrap()
+            .print_to_string()
+            .to_string();
+        let (_, continuation) = ir.split_once("call void @signal_done(").expect(&ir);
+        assert_eq!(
+            continuation.contains("call void @verum_panic"),
+            diverges,
+            "{ir}"
+        );
+        if diverges {
+            assert!(continuation.contains("unreachable"), "{ir}");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unexpected_native_return_panics_instead_of_reaching_the_next_expression() {
+    // The real pthread_testcancel is void(void). Without a pending cancellation
+    // it returns, violating the second declaration's source promise.
+    for (result, diverges) in [("()", false), ("!", true)] {
+        let source = format!(
+            r#"@ffi("libSystem.B.dylib") extern "C" {{ fn pthread_testcancel() -> {result}; }}
+               fn main() -> Int {{ unsafe {{ pthread_testcancel(); }}; 73 }}"#
+        );
+        let run = source_image::execute_module(source_image::module(&source), |_| {});
+        let stderr = verum_common::Text::from_utf8_lossy(&run.stderr);
+        if diverges {
+            assert_eq!(run.status.code(), Some(134), "{stderr}");
+            assert!(
+                stderr.contains("non-returning FFI function")
+                    && stderr.contains("pthread_testcancel"),
+                "{stderr}"
+            );
+        } else {
+            assert_eq!(run.status.code(), Some(73), "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn narrow_callback_values_use_the_target_c_abi() {
     let wire = source_image::specialize(source_image::module(
         r#"module narrow_callbacks;

@@ -171,6 +171,8 @@ mod const_arguments;
 mod callable_owner_rosters;
 mod field_visibility;
 mod ffi_aggregates;
+mod ffi_signatures;
+pub use ffi_signatures::FfiDirection;
 
 #[cfg(test)]
 mod tests_comprehensive;
@@ -14198,22 +14200,12 @@ impl VbcCodegen {
         func: &verum_ast::ffi::FFIFunction,
     ) -> CodegenResult<FfiSignature> {
         let scope = self.lexical_type_scope();
-        let (expanded_ret, _) = self.expand_ffi_type(&func.signature.return_type, scope)?;
-        if matches!(expanded_ret.kind, verum_ast::ty::TypeKind::Array { .. }) {
-            return Err(CodegenError::unsupported_expr(
-                "native FFI signatures cannot pass or return fixed arrays by value; pass a pointer or reference instead",
-            ));
-        }
+        self.validate_ffi_slot(&func.signature.return_type, scope, FfiDirection::Output)?;
         let mut param_types: smallvec::SmallVec<[CType; 4]> = smallvec::SmallVec::new();
         let mut param_layout_indices: smallvec::SmallVec<[Option<u16>; 4]> =
             smallvec::SmallVec::new();
         for (_name, ty) in func.signature.params.iter() {
-            let (expanded_param, _) = self.expand_ffi_type(ty, scope)?;
-            if matches!(expanded_param.kind, verum_ast::ty::TypeKind::Array { .. }) {
-                return Err(CodegenError::unsupported_expr(
-                    "native FFI signatures cannot pass or return fixed arrays by value; pass a pointer or reference instead",
-                ));
-            }
+            self.validate_ffi_slot(ty, scope, FfiDirection::Input)?;
             let param_ty = verum_common::Maybe::Some(ty.clone());
             param_types.push(self.verum_type_to_ctype(&param_ty));
             param_layout_indices.push(self.get_struct_layout_index(&param_ty));
@@ -15061,12 +15053,7 @@ impl VbcCodegen {
 
         let scope = self.lexical_type_scope();
         if let verum_common::Maybe::Some(ret_ty) = &func.return_type {
-            let (expanded_ret, _) = self.expand_ffi_type(ret_ty, scope)?;
-            if matches!(expanded_ret.kind, verum_ast::ty::TypeKind::Array { .. }) {
-                return Err(CodegenError::unsupported_expr(
-                    "native FFI signatures cannot pass or return fixed arrays by value; pass a pointer or reference instead",
-                ));
-            }
+            self.validate_ffi_slot(ret_ty, scope, FfiDirection::Output)?;
         }
 
         // Map return type
@@ -15082,12 +15069,7 @@ impl VbcCodegen {
         for param in func.params.iter() {
             let param_ty = match &param.kind {
                 FunctionParamKind::Regular { ty, .. } => {
-                    let (expanded_param, _) = self.expand_ffi_type(ty, scope)?;
-                    if matches!(expanded_param.kind, verum_ast::ty::TypeKind::Array { .. }) {
-                        return Err(CodegenError::unsupported_expr(
-                            "native FFI signatures cannot pass or return fixed arrays by value; pass a pointer or reference instead",
-                        ));
-                    }
+                    self.validate_ffi_slot(ty, scope, FfiDirection::Input)?;
                     verum_common::Maybe::Some(ty.clone())
                 }
                 _ => verum_common::Maybe::None, // Self parameters
