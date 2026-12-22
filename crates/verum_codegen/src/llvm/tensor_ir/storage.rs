@@ -134,27 +134,40 @@ impl<'ctx> TensorIR<'ctx> {
             .into_float_value())
     }
 
-    /// Convert a checked USize sequence to the tensor allocator's fixed-width dimension vector.
+    /// Both constructors normalize the same logical shape before allocation.
     pub(super) fn emit_tensor_fill_sequence(&self, module: &Module<'ctx>) -> Result<()> {
+        self.emit_sequence_constructor(module, false)?;
+        self.emit_sequence_constructor(module, true)
+    }
+
+    fn emit_sequence_constructor(&self, module: &Module<'ctx>, from_data: bool) -> Result<()> {
         use verum_vbc::dtype::DType;
         let ctx = self.context;
         let word = ctx.i64_type();
         let zero = word.const_zero();
         let one = word.const_int(1, false);
         let real = ctx.f64_type();
-        let signature = word.fn_type(
-            &[
-                word.into(),
-                word.into(),
-                word.into(),
-                real.into(),
-                word.into(),
-            ],
-            false,
-        );
-        let Some(function) =
-            self.get_or_declare_new(module, "verum_tensor_fill_sequence", signature)
-        else {
+        let (name, signature) = if from_data {
+            (
+                "verum_tensor_from_sequence",
+                word.fn_type(&[word.into(); 8], false),
+            )
+        } else {
+            (
+                "verum_tensor_fill_sequence",
+                word.fn_type(
+                    &[
+                        word.into(),
+                        word.into(),
+                        word.into(),
+                        real.into(),
+                        word.into(),
+                    ],
+                    false,
+                ),
+            )
+        };
+        let Some(function) = self.get_or_declare_new(module, name, signature) else {
             return Ok(());
         };
         let b = ctx.create_builder();
@@ -183,10 +196,7 @@ impl<'ctx> TensorIR<'ctx> {
                 .or_internal("tensor shape width")?,
             "width",
         )?;
-        let scalar = function
-            .get_nth_param(3)
-            .or_internal("tensor fill scalar")?
-            .into_float_value();
+        let payload = function.get_nth_param(3).or_internal("tensor input")?;
         let dtype = self.param_as_i64(
             &b,
             function.get_nth_param(4).or_internal("tensor dtype")?,
@@ -309,10 +319,94 @@ impl<'ctx> TensorIR<'ctx> {
         let fits = b
             .build_int_compare(IntPredicate::ULE, count, maximum, "allocation_fits")
             .or_llvm_err()?;
-        b.build_conditional_branch(fits, allocate, reject)
+        let valid = if from_data {
+            let data = payload.into_int_value();
+            let length = function
+                .get_nth_param(5)
+                .or_internal("tensor data length")?
+                .into_int_value();
+            let stride = function
+                .get_nth_param(6)
+                .or_internal("tensor data width")?
+                .into_int_value();
+            let lane = function
+                .get_nth_param(7)
+                .or_internal("tensor input encoding")?
+                .into_int_value();
+            let same = b
+                .build_int_compare(IntPredicate::EQ, count, length, "same_length")
+                .or_llvm_err()?;
+            let empty = b
+                .build_int_compare(IntPredicate::EQ, length, zero, "empty_payload")
+                .or_llvm_err()?;
+            let present = b
+                .build_int_compare(IntPredicate::NE, data, zero, "payload_present")
+                .or_llvm_err()?;
+            let four = b
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    stride,
+                    word.const_int(4, false),
+                    "packed_lane",
+                )
+                .or_llvm_err()?;
+            let eight = b
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    stride,
+                    word.const_int(8, false),
+                    "slot_lane",
+                )
+                .or_llvm_err()?;
+            let width_ok = b.build_or(four, eight, "numeric_width").or_llvm_err()?;
+            let readable = b
+                .build_and(present, width_ok, "readable_data")
+                .or_llvm_err()?;
+            let accessible = b
+                .build_or(empty, readable, "accessible_data")
+                .or_llvm_err()?;
+            let known = b
+                .build_int_compare(
+                    IntPredicate::ULE,
+                    lane,
+                    word.const_int(2, false),
+                    "known_encoding",
+                )
+                .or_llvm_err()?;
+            let real = b
+                .build_int_compare(
+                    IntPredicate::ULE,
+                    dtype,
+                    word.const_int(DType::F64 as u64, false),
+                    "real_output",
+                )
+                .or_llvm_err()?;
+            let numeric = b.build_and(known, real, "numeric_input").or_llvm_err()?;
+            let valid = b
+                .build_and(same, accessible, "valid_payload")
+                .or_llvm_err()?;
+            let valid = b.build_and(valid, numeric, "real_sequence").or_llvm_err()?;
+            b.build_and(valid, fits, "valid_extent").or_llvm_err()?
+        } else {
+            fits
+        };
+        b.build_conditional_branch(valid, allocate, reject)
             .or_llvm_err()?;
         b.position_at_end(allocate);
         let shape_ptr = self.ptr_to_handle(&b, shape, "shape_address")?;
+        if from_data {
+            self.copy_real_sequence(module, &b, function, shape_ptr, count)?;
+            b.position_at_end(reject);
+            self.emit_failure(
+                module,
+                &b,
+                "invalid real tensor data, shape or dtype",
+                "tensor_data_input",
+            )?;
+            b.build_unreachable().or_llvm_err()?;
+            return Ok(());
+        }
+        let scalar = payload.into_float_value();
         let fill = self.get_or_declare(
             module,
             "verum_tensor_fill",
@@ -335,6 +429,157 @@ impl<'ctx> TensorIR<'ctx> {
             "tensor_fill_input",
         )?;
         b.build_unreachable().or_llvm_err()?;
+        Ok(())
+    }
+
+    /// The caller has established shape product == data length, bounded by
+    /// the allocation ceiling. The two descriptors may use different strides.
+    fn copy_real_sequence(
+        &self,
+        module: &Module<'ctx>,
+        b: &Builder<'ctx>,
+        function: FunctionValue<'ctx>,
+        shape: IntValue<'ctx>,
+        count: IntValue<'ctx>,
+    ) -> Result<()> {
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let zero = word.const_zero();
+        let param = |i| {
+            function
+                .get_nth_param(i)
+                .or_internal("tensor sequence argument")
+                .map(|value| value.into_int_value())
+        };
+        let rank = param(1)?;
+        let data = param(3)?;
+        let dtype = param(4)?;
+        let width = param(6)?;
+        let lane = param(7)?;
+        let create = self.get_or_declare(
+            module,
+            "verum_tensor_new",
+            word.fn_type(&[word.into(); 3], false),
+        );
+        let handle = b
+            .build_call(create, &[rank.into(), shape.into(), dtype.into()], "tensor")
+            .or_llvm_err()?
+            .basic_value_or("tensor allocation")?
+            .into_int_value();
+        let failed = ctx.append_basic_block(function, "allocation_failed");
+        let ready = ctx.append_basic_block(function, "payload_ready");
+        let head = ctx.append_basic_block(function, "next_cell");
+        let body = ctx.append_basic_block(function, "read_cell");
+        let done = ctx.append_basic_block(function, "copied");
+        let allocated = b
+            .build_int_compare(IntPredicate::NE, handle, zero, "allocated")
+            .or_llvm_err()?;
+        b.build_conditional_branch(allocated, ready, failed)
+            .or_llvm_err()?;
+        b.position_at_end(failed);
+        self.emit_failure(
+            module,
+            b,
+            "tensor allocation failed",
+            "tensor_from_sequence_allocation",
+        )?;
+        b.build_unreachable().or_llvm_err()?;
+        b.position_at_end(ready);
+        let header = self.handle_to_ptr(b, handle, "tensor_header")?;
+        let output = self.load_header_ptr(b, header, OFF_DATA, "tensor_data")?;
+        let base = self.handle_to_ptr(b, data, "input_data")?;
+        let packed = b
+            .build_int_compare(IntPredicate::EQ, width, word.const_int(4, false), "packed")
+            .or_llvm_err()?;
+        let floating = b
+            .build_int_compare(IntPredicate::EQ, lane, zero, "float_input")
+            .or_llvm_err()?;
+        let signed = b
+            .build_int_compare(
+                IntPredicate::EQ,
+                lane,
+                word.const_int(1, false),
+                "signed_input",
+            )
+            .or_llvm_err()?;
+        b.build_unconditional_branch(head).or_llvm_err()?;
+
+        b.position_at_end(head);
+        let cursor = b.build_phi(word, "index").or_llvm_err()?;
+        cursor.add_incoming(&[(&zero, ready)]);
+        let index = cursor.as_basic_value().into_int_value();
+        let more = b
+            .build_int_compare(IntPredicate::ULT, index, count, "more")
+            .or_llvm_err()?;
+        b.build_conditional_branch(more, body, done).or_llvm_err()?;
+
+        b.position_at_end(body);
+        let offset = b
+            .build_int_mul(index, width, "source_offset")
+            .or_llvm_err()?;
+        // SAFETY: the validated input spans count cells of width 4 or 8.
+        // The loop does not dereference empty slices.
+        let address = unsafe {
+            b.build_in_bounds_gep(ctx.i8_type(), base, &[offset], "source_cell")
+                .or_llvm_err()?
+        };
+        let cell = super::super::slice_cell::CellEnv {
+            llvm: ctx,
+            heap_floor: super::super::target_triple::heap_floor(module),
+        };
+        let bits = cell.elem_load(b, width, address, "tensor_input")?;
+        // Packed F32 slices contain IEEE singles. List slots, including
+        // widened F32 values, carry the binary64 encoding.
+        let low = b
+            .build_int_truncate(bits, ctx.i32_type(), "low_word")
+            .or_llvm_err()?;
+        let single = b
+            .build_bit_cast(low, ctx.f32_type(), "single")
+            .or_llvm_err()?
+            .into_float_value();
+        let widened = b
+            .build_float_ext(single, ctx.f64_type(), "expanded")
+            .or_llvm_err()?;
+        let double = b
+            .build_bit_cast(bits, ctx.f64_type(), "double")
+            .or_llvm_err()?
+            .into_float_value();
+        let real = b
+            .build_select(packed, widened, double, "real_lane")
+            .or_llvm_err()?;
+        let sign_extended = b
+            .build_int_s_extend(low, word, "sign_extended")
+            .or_llvm_err()?;
+        let integer = b
+            .build_select(packed, sign_extended, bits, "signed_number")
+            .or_llvm_err()?
+            .into_int_value();
+        let positive = b
+            .build_unsigned_int_to_float(bits, ctx.f64_type(), "unsigned_real")
+            .or_llvm_err()?;
+        let signed_real = b
+            .build_signed_int_to_float(integer, ctx.f64_type(), "signed_real")
+            .or_llvm_err()?;
+        let number = b
+            .build_select(signed, signed_real, positive, "int_lane")
+            .or_llvm_err()?;
+        let value = b
+            .build_select(floating, real, number, "lane")
+            .or_llvm_err()?
+            .into_float_value();
+        let rounded = self.round_real_storage(b, dtype, value)?;
+        let target = word_slot(b, word, output, index, "destination")?;
+        b.build_store(target, rounded).or_llvm_err()?;
+        let next = b
+            .build_int_add(index, word.const_int(1, false), "next")
+            .or_llvm_err()?;
+        cursor.add_incoming(&[(
+            &next,
+            b.get_insert_block().or_internal("sequence copy latch")?,
+        )]);
+        b.build_unconditional_branch(head).or_llvm_err()?;
+        b.position_at_end(done);
+        b.build_return(Some(&handle)).or_llvm_err()?;
         Ok(())
     }
 }

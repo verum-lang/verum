@@ -11,6 +11,56 @@ fn image(source: &str) -> verum_vbc::VbcModule {
 }
 
 #[test]
+fn from_slice_materializes_every_real_lane_in_both_tiers() {
+    let module = image(include_str!("fixtures/tensor_from_sequence.vr"));
+    joined_task::check_both_images(module.clone(), "core.math.tensor.main", 73);
+    #[cfg(target_os = "macos")]
+    {
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        source_image::run_module(wire, |_| {});
+    }
+}
+
+#[test]
+fn from_slice_rejects_length_mismatches_before_reading_input() {
+    for shape in ["&[2, 2]", "&[1]", "&[0]", "&[]"] {
+        let source = format!(
+            r#"fn construct(values: &[Float], shape: &[USize]) -> TensorStorage {{
+                @vbc(TENSOR_FROM_SLICE, values, shape, 1)
+            }}
+            fn main() -> Int {{
+                let value = construct(&[1.0, 2.0], {shape});
+                @vbc(TENSOR_STORAGE_RANK, value)
+            }}"#
+        );
+        let module = image(&source);
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        for candidate in [module, wire.clone()] {
+            let entry = candidate
+                .find_function_by_name("core.math.tensor.main")
+                .unwrap();
+            let mut vm =
+                verum_vbc::interpreter::Interpreter::try_new_validated(candidate.into()).unwrap();
+            vm.run_global_ctors().unwrap();
+            let error = vm.execute_function(entry).unwrap_err();
+            assert!(
+                error.to_string().contains("tensor data length must match"),
+                "{error}"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let program = source_image::execute_module(wire, |_| {});
+            assert!(!program.status.success());
+            let stderr = verum_common::Text::from_utf8_lossy(&program.stderr);
+            assert!(stderr.contains("invalid real tensor data"), "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn nested_slices_preserve_rows_dtype_and_storage_after_the_source_drops() {
     let module = image(include_str!("fixtures/tensor_slice_storage.vr"));
     joined_task::check_both_images(module.clone(), "core.math.tensor.main", 73);

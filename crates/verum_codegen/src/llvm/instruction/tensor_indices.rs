@@ -70,7 +70,7 @@ fn geometry<'ctx>(
     ctx.builder().position_at_end(absent);
     emit_runtime_abort(
         ctx,
-        "expected a live tensor USize sequence",
+        "expected a live tensor sequence",
         "index_source_error",
     )?;
     ctx.builder().build_unreachable().or_llvm_err()?;
@@ -93,17 +93,23 @@ fn numeric_value<'ctx>(
         .or_llvm_err()
 }
 
-pub(super) fn fill<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
-    let [dst, source, value, dtype] = exact_operand_registers(operands)?;
+fn shape_geometry<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    source: Reg,
+) -> Result<(IntValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
     let word = ctx.types().i64_type();
-    let (data, length, width) = if is_sequence(ctx, source) {
-        geometry(ctx, source)?
+    if is_sequence(ctx, source) {
+        geometry(ctx, source)
     } else {
         let dimension = ctx.get_register(source.0)?;
-        let declared_integer = ctx.get_scalar_register_type(source.0)
+        let declared_integer = ctx
+            .get_scalar_register_type(source.0)
             .and_then(verum_vbc::TypeId::from_well_known_scalar_name)
             .is_some_and(verum_vbc::TypeId::is_integer);
-        let integer_constant = matches!(ctx.array_storage_fact(source), Some(ArrayResultFact::Integer(_)));
+        let integer_constant = matches!(
+            ctx.array_storage_fact(source),
+            Some(ArrayResultFact::Integer(_))
+        );
         if !declared_integer && !integer_constant {
             return Err(LlvmLoweringError::UnprovenArrayStorage(
                 format!("unresolved tensor shape operand in {}", ctx.function_name()).into(),
@@ -119,8 +125,86 @@ pub(super) fn fill<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -
             .builder()
             .build_ptr_to_int(temp, word, "tensor_single_data")
             .or_llvm_err()?;
-        (data, word.const_int(1, false), word.const_int(8, false))
+        Ok((data, word.const_int(1, false), word.const_int(8, false)))
+    }
+}
+
+/// A numeric sequence and its shape are two independent container views.
+/// A caller's output dtype cannot determine the input lane representation.
+pub(super) fn from_slice<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
+    let [dst, values, shape, dtype] = exact_operand_registers(operands)?;
+    let word = ctx.types().i64_type();
+    let (axes, rank, axis_width) = shape_geometry(ctx, shape)?;
+    let (source, length, width, lane) = if is_sequence(ctx, values) {
+        let lane = match ctx
+            .get_generic_type_args(values.0)
+            .and_then(|args| args.first())
+        {
+            Some(TypeRef::Concrete(TypeId::FLOAT | TypeId::F32)) => 0,
+            Some(TypeRef::Concrete(TypeId::INT | TypeId::I32)) => 1,
+            // PTR, ISize and USize share a wire ID. It cannot prove a
+            // numeric element or select signed versus unsigned conversion.
+            Some(TypeRef::Concrete(TypeId::U64 | TypeId::U32)) => 2,
+            _ => {
+                return Err(LlvmLoweringError::unsupported(format!(
+                    "tensor data requires an established numeric element type in {}",
+                    ctx.function_name()
+                )));
+            }
+        };
+        let (data, length, width) = geometry(ctx, values)?;
+        (data, length, width, lane)
+    } else {
+        let input = ctx.get_register(values.0)?;
+        let integer = ctx
+            .get_scalar_register_type(values.0)
+            .and_then(TypeId::from_well_known_scalar_name)
+            .is_some_and(TypeId::is_integer)
+            || matches!(
+                ctx.array_storage_fact(values),
+                Some(ArrayResultFact::Integer(_))
+            );
+        if !integer && !scalar_reg_is_float(ctx, values.0, input) {
+            return Err(LlvmLoweringError::UnprovenArrayStorage(
+                format!("unresolved tensor data operand in {}", ctx.function_name()).into(),
+            ));
+        }
+        let scalar = numeric_value(ctx, values)?;
+        let slot = ctx
+            .builder()
+            .build_alloca(ctx.types().f64_type(), "tensor_single_value")
+            .or_llvm_err()?;
+        ctx.builder().build_store(slot, scalar).or_llvm_err()?;
+        let ptr = ctx
+            .builder()
+            .build_ptr_to_int(slot, word, "tensor_single_address")
+            .or_llvm_err()?;
+        (ptr, word.const_int(1, false), word.const_int(8, false), 0)
     };
+    let dtype = as_i64(ctx, ctx.get_register(dtype.0)?, "tensor_dtype")?;
+    let result = call_tensor_runtime_i64(
+        ctx,
+        "verum_tensor_from_sequence",
+        &[
+            axes,
+            rank,
+            axis_width,
+            source,
+            dtype,
+            length,
+            width,
+            word.const_int(lane, false),
+        ],
+        "tensor_from_sequence",
+    )?;
+    ctx.set_register(dst.0, result.into());
+    Ok(())
+}
+
+pub(super) fn fill<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
+    let [dst, source, value, dtype] = exact_operand_registers(operands)?;
+    let word = ctx.types().i64_type();
+    let (data, length, width) = shape_geometry(ctx, source)?;
     let scalar = numeric_value(ctx, value)?;
     let dtype = as_i64(ctx, ctx.get_register(dtype.0)?, "tensor_dtype")?;
     let signature = word.fn_type(

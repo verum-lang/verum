@@ -40171,72 +40171,7 @@ fn lower_tensor_extended<'ctx>(
                     .basic_value_or("NewFromArgs: expected return value")?;
             ctx.set_register(dst_reg, result);
         }
-        Some(TensorSubOpcode::FromSliceArgs) => {
-            // @intrinsic("TENSOR_FROM_SLICE", data_val, shape_size, dtype)
-            let data_val = get_arg(ctx, 0)?;
-            let shape_size = get_arg(ctx, 1)?;
-            let dtype = get_arg(ctx, 2)?;
-            // Build shape on stack
-            let shape_alloca = ctx
-                .builder()
-                .build_alloca(i64_ty, "fslice_shape")
-                .or_llvm_err()?;
-            ctx.builder()
-                .build_store(shape_alloca, shape_size)
-                .or_llvm_err()?;
-            // Convert shape pointer to i64 — all verum_tensor_new params are i64
-            let shape_i64 = ctx
-                .builder()
-                .build_ptr_to_int(shape_alloca, i64_ty, "fslice_shape_i64")
-                .or_llvm_err()?;
-            let ndim = i64_ty.const_int(1, false);
-            let fn_type_new = i64_ty.fn_type(&[i64_ty.into(), i64_ty.into(), i64_ty.into()], false);
-            let f_new = ctx
-                .get_module()
-                .get_function("verum_tensor_new")
-                .unwrap_or_else(|| {
-                    ctx.get_module()
-                        .add_function("verum_tensor_new", fn_type_new, None)
-                });
-            let tensor = ctx
-                .builder()
-                .build_call(
-                    f_new,
-                    &[ndim.into(), shape_i64.into(), dtype.into()],
-                    "fslice_new",
-                )
-                .or_llvm_err()?
-            .basic_value_or("FromSliceArgs: expected return value")?;
-            let tensor_i64 = as_i64(ctx, tensor, "fslice_t")?;
-            // Set scalar at index 0 with the data value
-            let f64_ty = ctx.types().f64_type();
-            let void_ty = ctx.types().void_type();
-            let fn_type_set =
-                void_ty.fn_type(&[i64_ty.into(), i64_ty.into(), f64_ty.into()], false);
-            let f_set = ctx
-                .get_module()
-                .get_function("verum_tensor_set_scalar")
-                .unwrap_or_else(|| {
-                    ctx.get_module()
-                        .add_function("verum_tensor_set_scalar", fn_type_set, None)
-                });
-            let data_f64 = ctx
-                .builder()
-                .build_signed_int_to_float(data_val, f64_ty, "data_f64")
-                .or_llvm_err()?;
-            ctx.builder()
-                .build_call(
-                    f_set,
-                    &[
-                        tensor_i64.into(),
-                        i64_ty.const_zero().into(),
-                        data_f64.into(),
-                    ],
-                    "",
-                )
-                .or_llvm_err()?;
-            ctx.set_register(dst_reg, tensor);
-        }
+        Some(TensorSubOpcode::FromSliceArgs) => tensor_indices::from_slice(ctx, operands)?,
         Some(TensorSubOpcode::BinopFromArgs) => {
             // @intrinsic("TENSOR_BINOP", a, b, op)
             let a = get_arg(ctx, 0)?;

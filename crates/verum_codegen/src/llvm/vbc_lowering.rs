@@ -4059,8 +4059,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                             // yielded U+0010/U+0002 for every string, so
                             // reverse/parse/to_ascii round-trips built empty
                             // or control-char garbage at Tier-1 only.
-                            TypeRef::Slice(_) => {
+                            TypeRef::Slice(element) => {
                                 ctx.mark_slice_register(reg);
+                                ctx.set_generic_type_args(reg, vec![(**element).clone()]);
                             }
                             // The reference annotation alone does not prove that
                             // a selected caller materialized a slice descriptor.
