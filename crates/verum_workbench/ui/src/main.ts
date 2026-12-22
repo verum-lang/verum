@@ -1,15 +1,19 @@
 import { stdlibReportSection } from './stdlib-report';
 import { Conversation } from './conversation';
+import { ReviewNavigator, awaitingReviewCount, type AgentReview as PendingAgentReview } from './agent-reviews';
 import { providerCatalog, type Provider } from './providers';
 import { verifiedHandoff, quotedHandoff, sameAddress, type ConversationAddress, type Handoff } from './handoff';
 import { renderSequence, type ActionSequence } from './sequence-view';
 import { continueSourcePage, projectSourceIndex, workspaceFilePath, type SourcePage } from './project-tree';
 import './style.css';
+import { historyRefresh, historyRows, visibleReceipts } from './receipt-history.ts';
+import './agent-reviews.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
 import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticPosition, diagnosticRow, moduleDiagnosticFilters, visibleDiagnosticActions } from './diagnostics';
 import { lintCoverage, lintLevel, lintMessage, lintPage, lintReports, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
 import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, workspaceEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
+import { proofInspector, proofReceiptsChanged, type ProofCard } from './proof-inspector';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
 import { sourceHash as sha256, sourceRevision } from './source';
 import { runtimeView } from './runtime-view';
@@ -49,7 +53,7 @@ import { initializeLanguage, setLocale, currentLocale, m, t, setText, setAttribu
 import { api, initialToken, invalidateSession, isConnected, connectSession, onSessionChange, openEventStream } from './api';
 import { SessionAccessError, SessionChangedError } from './session';
 import type { SourceMode } from './model';
-import { STARTER, IDENTITY, sameDocumentRevision, replaceDocumentRevision, isStale, mergeReceipts, knownReceiptVersions, receiptHistorySignature, receiptDetailSignature, reviewedOperationId, safeAuthUrl, relativeVerumPath, approvalKind, approvalReply, parseArguments, type AgentReview, type Receipt, type RunPermissions, type ExecutionPlan } from './model';
+import { STARTER, IDENTITY, sameDocumentRevision, replaceDocumentRevision, isStale, mergeReceipts, knownReceiptVersions, receiptDetailSignature, reviewedOperationId, safeAuthUrl, relativeVerumPath, approvalKind, approvalReply, parseArguments, type AgentReview, type Receipt, type RunPermissions, type ExecutionPlan } from './model';
 
 // Register before command/editor handlers. The connection page keeps ordinary
 // text input and browser defaults, but cannot dispatch workspace commands.
@@ -972,21 +976,17 @@ async function refreshInlayHints(revision: DocumentRevision, generation: number)
 }
 async function refreshSemanticTokensAndFolding(revision: DocumentRevision, generation: number) {
   if (!isConnected() || !revision.path.endsWith('.vr')) return;
-  try {
-    const [semReply, foldReply] = await Promise.all([
-      languageRequest<{ data?: number[] } | null>(revision, 'textDocument/semanticTokens/full').catch(() => null),
-      languageRequest<LspFoldingRange[] | null>(revision, 'textDocument/foldingRange').catch(() => null),
-    ]);
-    if (generation !== analysisGeneration || !sameRevision(revision, languageRevision())) return;
-    if (semReply?.result?.data) {
-      editor.setSemanticTokens(decodeSemanticTokens(revision.source, semReply.result.data));
-    }
-    if (foldReply && Array.isArray(foldReply.result)) {
-      editor.setFoldingRanges(foldReply.result);
-    }
-  } catch {
-    // Best-effort semantic highlighting and folding; never disrupt diagnostics.
-  }
+  const current = () => generation === analysisGeneration && sameRevision(revision, languageRevision());
+  // Publish each result as soon as it arrives. A slow or failed sibling
+  // request must not delay the other, and each checks its own generation.
+  await Promise.allSettled([
+    languageRequest<{ data?: number[] } | null>(revision, 'textDocument/semanticTokens/full').then(reply => {
+      if (current()) editor.setSemanticTokens(decodeSemanticTokens(revision.source, reply.result?.data));
+    }),
+    languageRequest<LspFoldingRange[] | null>(revision, 'textDocument/foldingRange').then(reply => {
+      if (current()) editor.setFoldingRanges(Array.isArray(reply.result) ? reply.result : []);
+    }),
+  ]);
 }
 type EvidencePacket = {
   schema: string; path: string;
@@ -1251,7 +1251,25 @@ bind('lesson-proof', () => newDocument(IDENTITY, 'identity.vr'));
 $<HTMLSelectElement>('language').value = currentLocale();
 $('language').addEventListener('change', () => { setLocale($<HTMLSelectElement>('language').value as Locale); editor.language(); editor.view.requestMeasure(); });
 function openExecutionSettings() { $('execution-settings').hidden = false; $('run-settings').setAttribute('aria-expanded', 'true'); }
+// The inspector and editor analysis may arrive in either order. Only enable
+// checks for a unique, independently discovered target of this same revision.
+function syncInspectorChecks() {
+  const revision = languageRevision();
+  const profiles = new Map<ProofProfile, Set<string> | null>();
+  for (const button of $('proof-infoview-body').querySelectorAll<HTMLButtonElement>('button[data-check-profile]')) {
+    const profile = button.dataset.checkProfile as ProofProfile;
+    if (!profiles.has(profile)) {
+      const options = proofTargets.options(revision, profile);
+      profiles.set(profile, options ? new Set(options.map(d => d.name)) : null);
+    }
+    const names = profiles.get(profile);
+    button.disabled = !names?.has(button.dataset.checkDeclaration!);
+    setAttribute(button, 'title', !names ? m('Waiting for current source analysis…')
+      : button.disabled ? m('The selected declaration is no longer available. Choose a current declaration.') : m('Check declaration'));
+  }
+}
 function renderProofTargets() {
+  syncInspectorChecks();
   const revision = languageRevision(), selection = proofTargets.selection(revision.path);
   const options = proofTargets.options(revision, selection.profile), field = $<HTMLSelectElement>('declaration');
   $<HTMLSelectElement>('proof-profile').value = selection.profile;
@@ -1306,7 +1324,7 @@ function operationRequest(kind: Receipt['kind'], diagnostics = input('runtime-di
 function selectSourceMode(mode: SourceMode) {
   sourceModes.set(currentPath, mode);
   $<HTMLSelectElement>('source-mode').value = mode;
-  editVersion++; scheduleAnalysis(); updateDocumentState(); renderResults();
+  editVersion++; scheduleAnalysis(); scheduleInspectRefresh(0); updateDocumentState(); renderResults();
 }
 $('source-mode').addEventListener('change', () => selectSourceMode($<HTMLSelectElement>('source-mode').value as SourceMode));
 for (const id of ['run-permissions', 'runtime-diagnostics', 'timeout', 'declaration', 'proof-profile']) $(id).addEventListener('input', () => { $('execution-plan').hidden = true; });
@@ -1319,37 +1337,83 @@ bind('preview-run', async () => {
   $('execution-plan-content').textContent = pretty(plan); $('execution-plan').hidden = false;
   announce(m('Run plan ready; no process started.'));
 });
+let operationSession = 0;
 async function startOperation(kind: Receipt['kind'], diagnostics?: boolean, testFilter?: string) {
   if (starting) return;
+  const session = operationSession;
   const request = operationRequest(kind, diagnostics, testFilter);
   starting = true; ['run', 'check', 'prove', 'run-tests'].forEach(id => { $<HTMLButtonElement>(id).disabled = true; });
   try {
     const plan = await api<ExecutionPlan>('operation.plan', request);
+    if (session !== operationSession) return;
     if (plan.source_mode !== request.source_mode) throw new Error(t(m('This Studio host did not preserve the requested source mode.')));
     if (kind === 'run' && request.runtime_diagnostics && plan.runtime_diagnostics !== true) throw new Error(t(m('This Studio host does not support runtime diagnostics. Restart with the matching Studio build.')));
     const result = await api<{ id: string }>('operation.start', request);
-    selectReceipt(result.id); await refreshOperations(); resultView(false); setPane('results'); announce(m('{kind} started for {path}', { kind: operationLabel(kind), path: request.path }));
+    if (session !== operationSession) return;
+    revealReceipt(result.id);
+    await refreshOperations();
+    if (session !== operationSession) return;
+    resultView(false); setPane('results'); announce(m('{kind} started for {path}', { kind: operationLabel(kind), path: request.path }));
   } finally { starting = false; updateDocumentState(); }
 }
 bind('run', () => startOperation('run')); bind('check', () => startOperation('check')); bind('prove', () => startOperation('proof')); bind('run-tests', () => startOperation('test'));
-let operationsBusy = false;
-async function refreshOperations() {
-  if (operationsBusy) return; operationsBusy = true;
-  try {
-    const previous = new Map(receipts.map(receipt => [receipt.id, receipt.status]));
-    const known = knownReceiptVersions(receipts);
-    const changes = await api<Receipt[]>('operation.list', known ? { known } : {});
-    receipts = mergeReceipts(receipts, changes);
-    for (const receipt of receipts) if (previous.get(receipt.id) === 'running' && receipt.status !== 'running') announce(m('{kind} {status}: {path}', { kind: operationLabel(receipt.kind), status: m(receipt.status), path: receipt.path }));
-    if (!selectedReceipt && receipts.length) selectedReceipt = receipts[receipts.length - 1].id;
-    renderResults();
-  } finally { operationsBusy = false; }
-}
+const refreshOperations = historyRefresh(async () => {
+  if (!isConnected()) return;
+  const session = operationSession;
+  const requested = pendingReceipt;
+  const previous = new Map(receipts.map(receipt => [receipt.id, receipt.status]));
+  const known = knownReceiptVersions(receipts);
+  const {changes, removed} = await api<{changes: Receipt[]; removed: string[]}>(
+    'operation.list', { known, include_removed: true });
+  if (session !== operationSession) return;
+  const priorReceipts = receipts;
+  receipts = mergeReceipts(receipts, changes, removed);
+  for (const receipt of receipts) if (previous.get(receipt.id) === 'running' && receipt.status !== 'running') announce(m('{kind} {status}: {path}', { kind: operationLabel(receipt.kind), status: m(receipt.status), path: receipt.path }));
+  if (proofReceiptsChanged(priorReceipts, receipts, currentPath)) refreshProofReceipt();
+  if (pendingReceipt && receipts.some(r => r.id === pendingReceipt)) pendingReceipt = null;
+  if (requested && pendingReceipt === requested) {
+    pendingReceipt = null;
+    notice(m('This operation is no longer in the history.'));
+  }
+  renderResults();
+});
 const elapsed = (receipt: Receipt) => receipt.status === 'running' && receipt.started_unix_ms ? Math.max(0, Date.now() - receipt.started_unix_ms) : receipt.elapsed_ms;
 let detailSignature = '';
-let historySignature = '';
-function selectReceipt(id: string) {
+const operationQuery = input('operation-query');
+const operationScope = $<HTMLSelectElement>('operation-scope');
+const historyList = $('operation-rows');
+const updateHistory = historyRows(historyList, selectReceipt);
+const initialResults = $('result-detail').firstElementChild!;
+let pendingReceipt: string | null = null;
+function changeFilter() {
+  receiptNavigation++; pendingReceipt = null;
+  renderResults();
+  historyList.scrollTop = 0;
+}
+function clearFilters() {
+  operationQuery.value = ''; operationScope.value = 'all';
+}
+operationQuery.addEventListener('input', changeFilter);
+operationScope.addEventListener('change', changeFilter);
+operationQuery.addEventListener('keydown', event => {
+  if (event.isComposing) return;
+  if (event.key === 'ArrowDown' || event.key === 'Enter') {
+    event.preventDefault();
+    (historyList.firstElementChild as HTMLButtonElement | null)?.focus();
+  } else if (event.key === 'Escape' && (operationQuery.value || operationScope.value !== 'all')) {
+    event.preventDefault(); event.stopPropagation();
+    clearFilters(); changeFilter();
+  }
+});
+document.addEventListener('studio:language', () => { if (operationQuery.value) renderResults(); });
+function revealReceipt(id: string) {
+  clearFilters();
+  pendingReceipt = receipts.some(r => r.id === id) ? null : id;
   receiptNavigation++; selectedReceipt = id; renderResults();
+  historyList.scrollTop = 0;
+}
+function selectReceipt(id: string) {
+  pendingReceipt = null; receiptNavigation++; selectedReceipt = id; renderResults();
 }
 async function openReviewedReceipt(id: string, review: AgentReview, active: () => boolean) {
   if (!active()) return;
@@ -1361,7 +1425,8 @@ async function openReviewedReceipt(id: string, review: AgentReview, active: () =
   const history = mergeReceipts(receipts, [receipt]);
   if (reviewedOperationId(history.find(item => item.id === id), review) !== id) throw unavailable();
   receipts = history;
-  selectReceipt(id); resultView(false); setPane('results');
+  revealReceipt(id); resultView(false); setPane('results');
+  if (receipt.kind === 'proof' && receipt.path === currentPath) refreshProofReceipt();
   $('history').querySelector<HTMLButtonElement>('[aria-current="true"]')?.focus();
 }
 function restoreFocusAfterRender(container: HTMLElement) {
@@ -1411,33 +1476,42 @@ function renderResultSummary(receipt = receipts.find(receipt => receipt.id === s
   const count = diagnostics ? (lintScope.value === 'project' ? lintCount : fileCount) : String(receipts.length);
   const summary = $('result-summary');
   summary.classList.toggle('collapsed-only', diagnostics || !receipt);
-  setText(summary, diagnostics ? m('Diagnostics · {count}', { count }) : receipt
-    ? m('{kind} · {status}', { kind: operationLabel(receipt.kind), status: m(receipt.status) })
-    : m('No operations yet'));
+  const stale = receipt && receipt.kind !== 'test' && isStale(receipt, currentPath, currentHash, sourceMode());
+  const state = receipt && {kind: operationLabel(receipt.kind), status: m(receipt.status)};
+  setText(summary, diagnostics ? m('Diagnostics · {count}', { count })
+    : state && receipt ? stale ? m('{kind} · {status} · {revision}', { ...state, revision: revisionLabel(receipt) })
+      : m('{kind} · {status}', state)
+    : pendingReceipt ? m('Waiting for operation details…') : receipts.length ? m('No matches found.') : m('No operations yet'));
   setText($('mobile-result-count'), count.includes('/') || Number(count) > 0 ? count : '');
 }
+function revisionLabel(receipt: Receipt) {
+  return currentHash === null && currentPath === receipt.path ? m('Checking revision') : m('Different revision');
+}
 function renderResults() {
-  const receipt = receipts.find(receipt => receipt.id === selectedReceipt);
-  setText($('result-count'), String(receipts.length));
+  const visible = visibleReceipts(receipts, currentPath, operationScope.value, operationQuery.value);
+  const receipt = pendingReceipt ? undefined : visible.find(r => r.id === selectedReceipt) ?? visible[0];
+  selectedReceipt = receipt?.id ?? pendingReceipt;
+  $('history').hidden = receipts.length === 0;
+  updateHistory(visible, selectedReceipt, elapsed);
+  setText($('result-count'), visible.length === receipts.length ? String(receipts.length) : visible.length + '/' + receipts.length);
   renderResultSummary(receipt);
-  const running = receipts.filter(receipt => receipt.status === 'running').length;
+  const running = receipts.filter(r => r.status === 'running').length;
   setText($('running-count'), running ? m('{count} running', { count: running }) : '');
-  const nextHistory = receiptHistorySignature(receipts, selectedReceipt, receipt => Math.floor(elapsed(receipt) / 1000));
-  if (nextHistory !== historySignature) {
-    const restoreFocus = restoreFocusAfterRender($('history'));
-    historySignature = nextHistory; $('history').replaceChildren();
-    for (const receipt of [...receipts].reverse()) {
-    const entry = button('', () => selectReceipt(receipt.id), 'history-item');
-    entry.dataset.focusKey = receipt.id;
-    entry.setAttribute('aria-current', String(receipt.id === selectedReceipt));
-    const row = node('span', 'history-row'); row.append(icon(receipt.kind === 'proof' ? 'proof' : receipt.kind === 'check' ? 'check' : 'run'), node('span', '', operationLabel(receipt.kind)), node('span', `badge ${receipt.status}`, m(receipt.status)));
-    entry.append(row, node('span', 'history-path', receipt.path), node('span', 'history-path', m('{seconds}s · {hash}', { seconds: Math.max(0, elapsed(receipt) / 1000), hash: receipt.source_hash.slice(0, 7) })));
-    setAttribute(entry, 'title', m('{kind} · {path} · {status}', { kind: operationLabel(receipt.kind), path: receipt.path, status: m(receipt.status) }));
-      $('history').append(entry);
-    }
-    restoreFocus();
+  if (!receipt) {
+    const empty = pendingReceipt ? 'pending' : receipts.length ? 'filtered' : 'empty';
+    if (detailSignature === empty) return;
+    detailSignature = empty;
+    const detail = $('result-detail');
+    delete detail.dataset.receipt;
+    if (empty === 'empty') { detail.replaceChildren(initialResults); return; }
+    const state = node('div', 'empty-state');
+    state.append(node('p', '', pendingReceipt ? m('Waiting for operation details…') : m('No matches found.')));
+    if (!pendingReceipt) state.append(button(m('Reset filters'), () => {
+      clearFilters(); changeFilter(); setPane('results'); operationQuery.focus();
+    }));
+    detail.replaceChildren(state);
+    return;
   }
-  if (!receipt) return;
   const nextDetail = receiptDetailSignature(receipt, currentPath, currentHash, sourceMode(), Math.floor(elapsed(receipt) / 1000));
   if (detailSignature === nextDetail) return;
   detailSignature = nextDetail;
@@ -1452,7 +1526,7 @@ function renderResults() {
   if (receipt.kind === 'test') {
     heading.append(node('span', 'badge', m('Project test suite')));
   } else if (isStale(receipt, currentPath, currentHash, sourceMode())) {
-    const badge = node('span', 'badge stale', currentHash === null && currentPath === receipt.path ? m('Checking revision') : m('Different revision'));
+    const badge = node('span', 'badge stale', revisionLabel(receipt));
     setAttribute(badge, 'title', m('This result does not describe the current editor source.')); heading.append(badge);
   } else heading.append(node('span', 'badge', m('Current source')));
   if (receipt.status === 'running') {
@@ -1623,6 +1697,22 @@ function createConversation(provider = '') {
   return conversation;
 }
 let selected = createConversation();
+const reviewNavigator = new ReviewNavigator();
+function nextReview() {
+  reviewNavigator.visit(conversations, selected, owner => {
+    setPane('agent');
+    if (owner !== selected) selectConversation(owner);
+  });
+}
+const reviewBar = node('div', 'agent-review-bar');
+const nextReviewButton = button(m('Next review'), nextReview, 'quiet-button agent-next-review');
+nextReviewButton.id = 'agent-next-review';
+nextReviewButton.hidden = true;
+nextReviewButton.setAttribute('aria-controls', 'agent-messages');
+setAttribute(nextReviewButton, 'data-tooltip', m('Go to next pending agent request'));
+const progress = $('agent-progress');
+progress.before(reviewBar);
+reviewBar.append(progress, nextReviewButton);
 
 function renderEvents(conversation: Conversation) {
   setText($('event-count'), String(conversation.events.length));
@@ -1661,21 +1751,24 @@ function addMessage(role: 'user' | 'agent' | 'system', text: Content, id?: strin
   return body;
 }
 function agentState() {
-  let totalReviews = 0, anyBusy = false;
+  let totalReviews = 0, pending = 0, anyBusy = false;
   const session = sessionFor(selected);
   const driver = providers.get(selected.provider), caps = driver?.capabilities;
   const live = [...conversations].filter(c => addressOf(c));
   for (const c of conversations) {
-    totalReviews += c.reviews.size;
-    anyBusy ||= c.busy;
+    const count = awaitingReviewCount(c);
+    totalReviews += count;
+    if (c === selected) pending = count;
+    anyBusy ||= c.busy || c.reviews.size > count;
     const title = c.title || t(m('New conversation'));
     const role = t(c.role === 'reviewer' ? m('Reviewer') : m('Author'));
-    const state = c.reviews.size ? t(m('Awaiting review: {count}', {count: c.reviews.size})) : c.busy ? t(m('Working')) : '';
+    const state = count ? t(m('Awaiting review: {count}', {count})) : c.reviews.size ? t(m('Sending decision…')) : c.busy ? t(m('Working')) : '';
     const label = [providerName(c.provider), providers.get(c.provider)?.capabilities.reviewedTools ? role : '', title, state].filter(Boolean).join(' · ');
     if (c.option.text !== label) c.option.text = label;
     c.log.toggleAttribute('data-can-forward', live.includes(c) && live.length > 1);
   }
-  const busy = selected.busy, pending = selected.reviews.size;
+  const busy = selected.busy;
+  nextReviewButton.hidden = totalReviews === 0;
   $('conversation-switcher').hidden = conversations.size < 2;
   $('agent-welcome').hidden = selected.log.childElementCount !== 0;
   $<HTMLButtonElement>('agent-send').disabled = !session?.authenticated || busy;
@@ -1703,7 +1796,13 @@ function agentState() {
   setAttribute($('agent-model'), 'title', selected.thread ? m('Model is fixed for this conversation. Start a new conversation to choose another model.') : m('Choose the model for a new conversation'));
   setAttribute($('agent-context-info'), 'title', selected.role === 'reviewer' ? m('Only the selected path and saved revision accompany the review task.') : m('The current editor source is included with each message'));
   $('agent-stop').hidden = !busy;
-  setText($('agent-progress'), pending ? m('Awaiting review: {count}', { count: pending }) : totalReviews > pending ? m('Other conversations awaiting review: {count}', {count: totalReviews - pending}) : busy ? m('{provider} is working…', {provider:providerName(selected.provider)}) : session ? session.authenticated ? caps?.reviewedTools ? m('Connected · edits and tools require review') : m('Connected · text only') : m('Local provider ready · sign in to start a conversation') : '');
+  const status = pending ? m('Awaiting review: {count}', { count: pending })
+    : totalReviews ? m('Other conversations awaiting review: {count}', {count: totalReviews})
+    : selected.reviews.size ? m('Sending decision…')
+    : busy ? m('{provider} is working…', {provider:providerName(selected.provider)})
+    : session ? session.authenticated ? caps?.reviewedTools ? m('Connected · edits and tools require review') : m('Connected · text only') : m('Local provider ready · sign in to start a conversation') : '';
+  // Streaming deltas do not need to repeat an unchanged live announcement.
+  if (progress.textContent !== t(status)) setText(progress, status);
   setText($('approval-count'), totalReviews ? String(totalReviews) : '');
   setText($('agent-rail-status'), totalReviews ? m('{count} review', { count: totalReviews }) : anyBusy ? m('Working') : session?.authenticated ? m('Ready') : session ? m('Sign in') : m('Offline'));
   $('agent-rail').dataset.attention = String(totalReviews > 0);
@@ -1832,7 +1931,7 @@ function removeConversations(provider?: string) {
   const previous = selected, draft = composer.value;
   for (const c of conversations) {
     if (provider && provider !== c.provider) continue;
-    for (const expire of c.reviews.values()) expire();
+    for (const review of c.reviews.values()) review.expire();
     c.log.remove(); c.option.remove();
     conversations.delete(c);
   }
@@ -1879,7 +1978,7 @@ async function pollConversation(c: Conversation) {
     c.actionSequence = sequence;
     if (c === selected) renderSequence($<HTMLDetailsElement>('agent-sequence'), sequence);
   }
-  for (const [id, expire] of c.reviews) if (!pending.has(id)) expire();
+  for (const [id, review] of c.reviews) if (!pending.has(id)) review.expire();
   if (result.gap && owner) addMessage('system', m('Some session events are no longer available. This conversation history is incomplete; inspect source and results before continuing.'), undefined, c);
   for (const event of [...result.recoveredReviews, ...result.events]) {
     if (!live()) return;
@@ -1898,7 +1997,7 @@ async function receiveEvent(c: Conversation, event: AgentEvent) {
   const { message, reviewId, reviewKind:hostKind } = event;
   c.record(pretty(message));
   const method = message.method, params = message.params || {};
-  if (message.id !== undefined && method) { if (reviewId) await showApproval(c, reviewId, method, params, hostKind); return; }
+  if (message.id !== undefined && method) { if (reviewId) showApproval(c, reviewId, method, params, hostKind); return; }
   if (method === 'item/agentMessage/delta') {
     const id = JSON.stringify([params.turnId, params.itemId || 'stream']);
     const body = c.messageBodies.get(id) || addMessage('agent', '', id, c);
@@ -2058,13 +2157,13 @@ $('mailbox-scope').addEventListener('change', () => {
   mailboxScope = $<HTMLSelectElement>('mailbox-scope').value;
   renderMailbox(selected); void loadMailbox(selected);
 });
-async function showApproval(c: Conversation, reviewId: string, method: string, params: Record<string, unknown>, hostKind: unknown) {
+function showApproval(c: Conversation, reviewId: string, method: string, params: Record<string, unknown>, hostKind: unknown) {
   if (c.reviews.has(reviewId)) return;
   const owner = typeof params.threadId === 'string' ? params.threadId : null;
   if (owner !== null && owner !== c.thread) return;
   const connection = c.connectionId;
   const kind = approvalKind(method, hostKind);
-  const needsPreview = kind === 'execution' || kind === 'handoff';
+  const needsPreview = kind === 'execution' || kind === 'handoff' || kind === 'source';
   const readHeading = params.tool === 'verum_inbox' ? m('Review inbox access') : params.tool === 'verum_action_sequence' ? m('Review action-order inspection') :
     params.tool === 'verum_analyze' ? m('Review language analysis') : m('Review a workspace read');
   const readAction = params.tool === 'verum_action_sequence' ? m('Allow inspection') :
@@ -2074,56 +2173,26 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
   card.append(node('div', 'approval-heading', kind === 'source' ? m('Review a source proposal') : kind === 'execution' ? m('Review a Verum operation') : kind === 'handoff' ? m('Review message transfer') : kind === 'read' ? readHeading : m('Unsupported agent request')));
   const content = node('div', 'approval-content');
   let reviewAvailable = owner !== null && !needsPreview && kind !== 'unsupported';
-  if (needsPreview) {
-    if (!owner) content.append(node('p', 'preview-error', kind === 'handoff' ? m('The sender or recipient connection has changed.') : m('The execution request is missing its conversation ID.')));
-  } else {
+  if (needsPreview && !owner) {
+    content.append(node('p', 'preview-error', kind === 'handoff' ? m('The sender or recipient connection has changed.')
+      : kind === 'source' ? m('The source proposal is missing its conversation ID.') : m('The execution request is missing its conversation ID.')));
+  } else if (!needsPreview || kind === 'source') {
     content.append(node('p', '', kind === 'unsupported' ? m('This request is outside the Verum tool boundary. Decline it to let the agent continue.') : `${String(params.tool || method)}${typeof args.path === 'string' ? ` · ${args.path}` : ''}`));
   }
   let gateBlocked = false;
   let gateOverride = false;
-  if (kind === 'source') {
-    let beforeText = '';
-    let before: Content = m('(A new file is proposed; the server will check that it does not already exist.)');
-    if (typeof args.path === 'string' && args.expected_hash !== null) {
-      try { const file = await api<SourceFile>('workspace.read', { path: args.path }); before = file.source; beforeText = file.source; }
-      catch (error) { before = m('Current source could not be read: {error}', { error: errorText(error) }); reviewAvailable = false; }
-    }
-    if (typeof args.source !== 'string' || typeof args.path !== 'string' || !('expected_hash' in args)) reviewAvailable = false;
-    if (args.path === currentPath && dirty()) content.append(node('p', '', m('You have unsaved editor changes. Accepting writes the file on disk; your editor draft will be preserved.')));
-    if (typeof args.path === 'string' && typeof args.source === 'string') {
-      try {
-        const verdict = await api<ProposalVerdict>('proposal.verify', {
-          path: args.path,
-          source: args.source,
-          before: args.expected_hash === null ? undefined : beforeText,
-        });
-        content.append(renderVerdictCard(verdict));
-        const newTypeErrors = verdict.type_check
-          ? !verdict.type_check.ok && verdict.type_check.errors_after > verdict.type_check.errors_before
-          : false;
-        if (verdict.verdict === 'block' || newTypeErrors) {
-          gateBlocked = true;
-        }
-      } catch (error) {
-        content.append(node('p', 'preview-error', m('Verification gate unavailable: {error}', { error: errorText(error) })));
-      }
-      const diff = computeLineDiff(beforeText, args.source);
-      content.append(node('span', 'approval-source-label', m('Unified diff (+{added} / −{removed})', { added: diff.added, removed: diff.removed })));
-      content.append(renderUnifiedDiff(diff, document));
-    } else {
-      content.append(node('span', 'approval-source-label', m('Before · saved workspace source')), node('pre', '', before), node('span', 'approval-source-label', m('Proposed source')), node('pre', '', m('(Missing source)')));
-    }
-    content.append(node('p', '', m('Expected file revision: {revision}', { revision: args.expected_hash === null ? m('new file') : typeof args.expected_hash === 'string' ? args.expected_hash : m('not supplied') })));
-  } else if (!needsPreview) appendDetails(content, m('Request details'), params, 'request', kind === 'read');
+  if (!needsPreview) appendDetails(content, m('Request details'), params, 'request', kind === 'read');
   const actions = node('div', 'approval-actions');
   const waiting = m('Awaiting your decision. No requested action has been approved.');
-  const status = node('div', 'approval-status', needsPreview && owner ? kind === 'handoff' ? m('Loading message preview…') : m('Loading execution plan…') : waiting);
+  const loading = kind === 'source' ? m('Checking the proposed edit…')
+    : kind === 'handoff' ? m('Loading message preview…') : m('Loading execution plan…');
+  const status = node('div', 'approval-status', needsPreview && owner ? loading : waiting);
   let handoffTarget: Conversation | undefined;
   let targetRetired = false;
   const targetIsLive = () => !targetRetired && (!handoffTarget || !!addressOf(handoffTarget));
-  let responding = false;
+  const entry: PendingAgentReview = { card, expire, responding: false };
   const current = () => conversations.has(c) && connection === sessionFor(c)?.id && (owner === null || owner === c.thread);
-  const pending = () => current() && c.reviews.get(reviewId) === expire;
+  const pending = () => current() && c.reviews.get(reviewId) === entry;
   function invalidateTarget(id: string) {
     if (kind !== 'handoff' || args.connectionId !== id) return;
     targetRetired = true;
@@ -2133,24 +2202,27 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
   }
   function expire() {
     retiredReviewTargets.delete(invalidateTarget);
-    c.reviews.delete(reviewId);
+    if (c.reviews.get(reviewId) === entry) c.reviews.delete(reviewId);
     actions.querySelectorAll('button').forEach(button => { button.disabled = true; });
-    if (!responding) setText(status, m('This review is no longer pending.'));
+    if (!entry.responding) setText(status, m('This review is no longer pending.'));
     agentState();
   }
   async function respond(approved: boolean) {
-    if (responding || c !== selected || !pending() || (approved && (!reviewAvailable || !targetIsLive()))) return;
-    responding = true;
+    if (entry.responding || c !== selected || !pending() || (approved && (!reviewAvailable || !targetIsLive() || (gateBlocked && !gateOverride)))) return;
+    entry.responding = true;
+    agentState();
     actions.querySelectorAll('button').forEach(button => { button.disabled = true; });
     setText(status, approved ? m('Approved · waiting for the tool result…') : m('Declining request…'));
     let result: unknown;
     try { result = await api('agent.respond', { connectionId:connection, reviewId, threadId:owner, result:approvalReply(method, approved, gateOverride) }); }
     catch (error) {
-      responding = false;
+      entry.responding = false;
       if (pending()) {
         setText(status, m('Request response failed: {error}', { error: errorText(error) }));
         actions.querySelectorAll('button').forEach(button => { button.disabled = false; });
+        approve.disabled = gateBlocked && !gateOverride;
       } else setText(status, m('This review is no longer pending.'));
+      agentState();
       return;
     }
     if (!current()) return;
@@ -2158,7 +2230,9 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
       const response = parseArguments(result);
       setText(status, !approved ? m('Request declined.') : response.success === true ? m('Tool completed. Its result is available below.') : response.success === false ? m('The tool reported a failure. Inspect the response below.') : m('Approval delivered. Inspect the tool result and evidence before treating the request as successful.'));
       if (result !== undefined && result !== null) appendDetails(content, m('Tool response'), result, 'response');
-      retiredReviewTargets.delete(invalidateTarget); c.reviews.delete(reviewId); agentState();
+      retiredReviewTargets.delete(invalidateTarget);
+      if (c.reviews.get(reviewId) === entry) c.reviews.delete(reviewId);
+      agentState();
       if (approved && kind === 'execution' && connection && owner && typeof params.turnId === 'string') {
         const review = { connection, conversation: owner, turn: params.turnId, review_id: reviewId };
         const id = reviewedOperationId(response.tool_result, review);
@@ -2177,32 +2251,64 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
     } catch (error) { status.append(node('p', '', m('Refresh unavailable: {error}', { error: errorText(error) }))); }
   }
   const approve = button(kind === 'source' ? m('Accept edit') : kind === 'read' ? readAction : kind === 'handoff' ? m('Send to inbox') : m('Approve operation'), () => respond(true), 'button primary');
-  if (gateBlocked) {
-    approve.disabled = true;
-    const overrideWrap = node('label', 'verify-gate-override');
-    const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.addEventListener('change', () => {
-      gateOverride = checkbox.checked;
-      approve.disabled = !gateOverride;
-    });
-    overrideWrap.append(checkbox, node('span', '', m('Override verification gate and accept anyway')));
-    content.append(overrideWrap);
-  }
   actions.append(button(m('Decline'), () => respond(false)));
   if (reviewAvailable) actions.append(approve);
   if (!current()) return;
-  c.reviews.set(reviewId, expire);
+  c.reviews.set(reviewId, entry);
   if (kind === 'handoff') retiredReviewTargets.add(invalidateTarget);
   card.append(content, actions, status); c.log.append(card); agentState();
   announce(m('Agent request awaiting your review'));
   // Keep polling while the host resolves the plan. A recovered request can
   // expire, be declined, or lose its connection before its preview arrives.
   if (needsPreview && owner) void loadPreview(owner);
+  async function sourcePreview() {
+    const { path, source, expected_hash: expected } = args;
+    if (params.tool !== 'verum_propose' || typeof path !== 'string' || !path || typeof source !== 'string' ||
+        !(expected === null || (typeof expected === 'string' && expected.length))) {
+      throw new Error(t(m('Incomplete source proposal.')));
+    }
+    let before: string | undefined;
+    if (expected !== null) {
+      const file = await api<SourceFile>('workspace.read', { path });
+      if (!pending()) return null;
+      if (file.hash !== expected) throw new Error(t(m('The saved file no longer matches the proposed revision.')));
+      before = file.source;
+    }
+    const verdict = await api<ProposalVerdict>('proposal.verify', { path, source, before });
+    if (!pending()) return null;
+    if (!['pass', 'warn', 'block'].includes(verdict.verdict)) throw new Error(t(m('Unknown verification verdict.')));
+    const view = document.createDocumentFragment();
+    if (path === currentPath && dirty()) view.append(node('p', '', m('You have unsaved editor changes. Accepting writes the file on disk; your editor draft will be preserved.')));
+    if (expected === null) view.append(node('p', '', m('(A new file is proposed; the server will check that it does not already exist.)')));
+    view.append(renderVerdictCard(verdict));
+    const diff = computeLineDiff(before ?? '', source);
+    view.append(node('span', 'approval-source-label', m('Unified diff (+{added} / −{removed})', { added: diff.added, removed: diff.removed })));
+    view.append(renderUnifiedDiff(diff, document));
+    view.append(node('p', '', m('Expected file revision: {revision}', { revision: expected ?? m('new file') })));
+    const check = verdict.type_check;
+    gateBlocked = verdict.verdict === 'block' || !!(check && !check.ok && check.errors_after > check.errors_before);
+    if (gateBlocked) {
+      approve.disabled = true;
+      const overrideWrap = node('label', 'verify-gate-override');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.addEventListener('change', () => {
+        gateOverride = checkbox.checked;
+        approve.disabled = !gateOverride || entry.responding || !pending();
+      });
+      overrideWrap.append(checkbox, node('span', '', m('Override verification gate and accept anyway')));
+      view.append(overrideWrap);
+    }
+    return view;
+  }
   async function loadPreview(threadId: string) {
     try {
       let view: HTMLElement | DocumentFragment;
-      if (kind === 'handoff') {
+      if (kind === 'source') {
+        const preview = await sourcePreview();
+        if (!preview) return;
+        view = preview;
+      } else if (kind === 'handoff') {
         if (params.tool !== 'verum_handoff' || !connection || typeof args.connectionId !== 'string' || typeof args.threadId !== 'string' ||
             typeof args.seq !== 'number' || !Number.isSafeInteger(args.seq) || args.seq < 1 || Object.keys(args).length !== 3)
           throw new Error(t(m('The host could not verify this exact message.')));
@@ -2217,15 +2323,16 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
         view = await executionPreviewView(preview);
       }
       if (!pending()) return;
-      content.replaceChildren(view);
+      if (kind === 'source') content.append(view); else content.replaceChildren(view);
       reviewAvailable = true;
-      approve.disabled = responding;
+      approve.disabled = entry.responding || gateBlocked;
       actions.append(approve);
     } catch (error) {
       if (!pending()) return;
-      content.replaceChildren(node('p', 'preview-error', kind === 'handoff' ? m('Message preview unavailable. {error}', {error:errorText(error)}) : m('Execution plan unavailable. {error}', { error: errorText(error) })));
+      if (kind === 'source') content.append(node('p', 'preview-error', m('Verification gate unavailable: {error}', { error: errorText(error) })));
+      else content.replaceChildren(node('p', 'preview-error', kind === 'handoff' ? m('Message preview unavailable. {error}', {error:errorText(error)}) : m('Execution plan unavailable. {error}', { error: errorText(error) })));
     }
-    if (!responding) setText(status, waiting);
+    if (!entry.responding) setText(status, waiting);
   }
 }
 
@@ -3163,7 +3270,7 @@ $('dbg-eval-input').addEventListener('keydown', event => {
 
 // ── Studio S4: Live Proof Infoview & CBGR Reference Heatmap ─────────────────
 let latestCbgrReport: CbgrHeatmapReport | null = null;
-let latestProofReport: ProofInfoviewReport | null = null;
+let proofCards: ProofCard[] = [];
 let inspectRequestSeq = 0;
 let cbgrGutterEnabled = localStorage.getItem('verum.studio.cbgrGutter') !== 'false';
 const cbgrGutterSetting = input('setting-cbgr-gutter');
@@ -3174,8 +3281,31 @@ cbgrGutterSetting.addEventListener('change', () => {
   editor.setCbgrBadges(cbgrGutterEnabled && latestCbgrReport ? buildCbgrGutterBadges(latestCbgrReport) : []);
 });
 
+let inspectRevision: ReturnType<typeof documentRevision> | null = null;
+function refreshProofReceipt() {
+  // A newly started or finished check supersedes the displayed judgment
+  // even when the user did not edit the source.
+  // Retire a hidden panel too. It may become visible while the next host
+  // request is pending, and the previous receipt must no longer be clickable.
+  ++inspectRequestSeq;
+  for (const card of proofCards) card.invalidate();
+  setText($('inspect-summary'), m('Waiting for current source analysis…'));
+  if (!$('inspect-panel').hidden) scheduleInspectRefresh(0);
+}
+
 function scheduleInspectRefresh(delayMs = 350) {
   window.clearTimeout(inspectTimer);
+  if (!inspectRevision || !sameDocumentRevision(inspectRevision, documentRevision())) {
+    ++inspectRequestSeq;
+    inspectRevision = documentRevision();
+    proofCards = [];
+    latestCbgrReport = null;
+    $('proof-infoview-body').replaceChildren();
+    $('cbgr-heatmap-body').replaceChildren();
+    $<HTMLButtonElement>('cbgr-promote-all').disabled = true;
+    setText($('inspect-count'), '0');
+    setText($('inspect-summary'), currentPath.endsWith('.vr') ? m('Waiting for current source analysis…') : '');
+  }
   if (!isConnected() || !currentPath.endsWith('.vr')) {
     editor.setCbgrBadges([]);
     return;
@@ -3207,7 +3337,8 @@ async function refreshInspectPanels() {
   ]);
   if (seq !== inspectRequestSeq || !sameDocumentRevision(revision, documentRevision())) return;
   latestCbgrReport = cbgr;
-  latestProofReport = proof;
+  if (!inspectRevision || !sameDocumentRevision(inspectRevision, revision)) proofCards = [];
+  inspectRevision = revision;
   editor.setCbgrBadges(cbgrGutterEnabled ? buildCbgrGutterBadges(cbgr) : []);
   renderInspectPanels(proof, cbgr);
 }
@@ -3246,54 +3377,50 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
   }));
 
   const proofBody = $('proof-infoview-body');
-  proofBody.replaceChildren();
-  if (!proof.items.length) {
-    const empty = document.createElement('p'); empty.className = 'muted';
-    empty.textContent = t(m('No theorems, axioms, or contract functions in this file.'));
-    proofBody.append(empty);
+  const reuse = proof.parsed && proof.items.length > 0 && proofCards.length === proof.items.length
+    && proofCards.every((card, i) => card.matches(proof.items[i]));
+  if (!reuse) {
+    proofCards = [];
+    proofBody.replaceChildren();
+  }
+  if (reuse) {
+    proofCards.forEach((card, i) => card.update(proof.items[i]));
+  } else if (!proof.parsed || !proof.items.length) {
+    proofBody.append(node('p', 'muted', proof.parsed ? m('No theorems, axioms, or contract functions in this file.')
+      : m('Fix parse errors to inspect proofs.')));
   } else {
+    const revision = documentRevision();
+    const cards = proofCards;
+    const current = () => isConnected() && proofCards === cards && sameDocumentRevision(revision, documentRevision());
+    const inspector = proofInspector(proof.items, sourceMode(), {
+      current, jump: jumpToSourceLine,
+      receipt(id) {
+        revealReceipt(id); resultView(false); setPane('results');
+        if (pendingReceipt) void refreshOperations().catch(fail);
+        $('history').querySelector<HTMLButtonElement>('[aria-current="true"]')?.focus();
+      },
+    });
     for (const item of proof.items) {
       const card = document.createElement('div');
-      card.className = `inspect-card${item.active ? ' active' : ''}`;
-      const head = document.createElement('div');
-      head.className = 'inspect-card-head';
-      const titleBtn = document.createElement('button');
-      titleBtn.type = 'button';
-      titleBtn.className = 'quiet-button';
-      titleBtn.textContent = `${item.kind} ${item.name} · Ln ${item.line}`;
-      titleBtn.title = t(m('Jump to line {line}', { line: item.line }));
-      titleBtn.addEventListener('click', () => jumpToSourceLine(item.line));
-      const honesty = document.createElement('span');
-      honesty.className = `honesty-pill ${item.honesty_status}`;
-      honesty.textContent = item.honesty_status === 'sound'
-        ? t(m('PASS'))
-        : item.honesty_status === 'warn'
-          ? t(m('WARN'))
-          : t(m('BLOCKED'));
-      const modeBadge = document.createElement('span');
-      modeBadge.className = 'badge';
-      modeBadge.textContent = item.proof_mode ? `${item.verify_mode} · ${item.proof_mode}` : item.verify_mode;
-      head.append(titleBtn, honesty, modeBadge);
-      if (item.verification_status) {
-        const vBadge = document.createElement('span');
-        vBadge.className = `honesty-pill ${item.verification_status === 'verified' ? 'sound' : item.verification_status === 'rejected' ? 'blocked' : 'warn'}`;
-        vBadge.textContent = t(
-          item.verification_status === 'verified'
-            ? m('Verified')
-            : item.verification_status === 'rejected'
-              ? m('Rejected')
-              : item.verification_status === 'inconclusive'
-                ? m('Inconclusive')
-                : m('Unchecked'),
-        );
-        head.append(vBadge);
-      }
-      if (item.proof_profile) {
+      card.className = 'inspect-card';
+      let tacticInput: HTMLInputElement | null = null;
+      let runTacticTry: (() => Promise<void>) | null = null;
+      const controller = inspector.bindCard(card, item, snippet => {
+        if (!tacticInput || !runTacticTry) return;
+        tacticInput.value = snippet;
+        void runTacticTry().catch(fail);
+      });
+      cards.push(controller);
+      const head = controller.head;
+      if (inspector.canCheck(item)) {
         const proveBtn = document.createElement('button');
         proveBtn.type = 'button';
+        proveBtn.dataset.checkProfile = item.proof_profile!;
+        proveBtn.dataset.checkDeclaration = item.name;
         proveBtn.className = 'quiet-button';
-        proveBtn.textContent = t(m('Check declaration'));
+        setText(proveBtn, m('Check declaration'));
         proveBtn.addEventListener('click', () => {
+          if (!current()) return;
           $<HTMLSelectElement>('proof-profile').value = item.proof_profile!;
           proofTargets.select(languageRevision(), { profile: item.proof_profile!, declaration: item.name });
           renderProofTargets();
@@ -3316,6 +3443,7 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
             'verum/validateRefinement',
             { uri: rev.path, position: pos },
           ).then(reply => {
+            if (!current()) return;
             const res = reply.result;
             const status = res?.status ?? (res?.valid === true ? 'valid' : res?.valid === false ? 'invalid' : 'checked');
             const timing = typeof res?.performance_ms === 'number' ? ` (${res.performance_ms}ms)` : '';
@@ -3350,50 +3478,7 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
         });
         head.append(valBtn);
       }
-      if (item.transitive_axioms && item.transitive_axioms.length > 0) {
-        const axBadge = document.createElement('span');
-        axBadge.className = 'honesty-pill warn';
-        axBadge.textContent = `⚠ ${t(m('Axioms: {axioms}', { axioms: item.transitive_axioms.join(', ') }))}`;
-        head.append(axBadge);
-      }
-      if (item.has_unproved_dep) {
-        const unpBadge = document.createElement('span');
-        unpBadge.className = 'honesty-pill warn';
-        unpBadge.textContent = `⚠ ${t(m('Unproved dependency'))}`;
-        head.append(unpBadge);
-      }
-      card.append(head);
       const isTheoremLike = item.kind === 'theorem' || item.kind === 'lemma' || item.kind === 'corollary';
-      let tacticInput: HTMLInputElement | null = null;
-      let runTacticTry: (() => Promise<void>) | null = null;
-      if (item.cursor_goal) {
-        const goalBox = document.createElement('div');
-        goalBox.className = 'inspect-obligation';
-        const hypText = item.cursor_goal.hypotheses.length
-          ? `${item.cursor_goal.hypotheses.join(', ')} ⊢ `
-          : '⊢ ';
-        goalBox.textContent = `${hypText}${item.cursor_goal.goal}`;
-        card.append(goalBox);
-        if (item.cursor_goal.suggested_tactics && item.cursor_goal.suggested_tactics.length > 0) {
-          const pills = document.createElement('div');
-          pills.className = 'tactic-pills';
-          for (const sug of item.cursor_goal.suggested_tactics) {
-            const pill = document.createElement('button');
-            pill.type = 'button';
-            pill.className = 'tactic-pill';
-            pill.textContent = sug.snippet;
-            pill.title = `${sug.rationale} (${Math.round(sug.score * 100)}%)`;
-            pill.addEventListener('click', () => {
-              if (tacticInput) {
-                tacticInput.value = sug.snippet;
-                if (runTacticTry) void runTacticTry().catch(fail);
-              }
-            });
-            pills.append(pill);
-          }
-          card.append(pills);
-        }
-      }
       if (isTheoremLike) {
         const replRow = document.createElement('div');
         replRow.className = 'tactic-repl-row';
@@ -3402,10 +3487,19 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
         tacticInput.className = 'tactic-repl-input';
         tacticInput.placeholder = t(m('Try tactic (e.g. auto, ring, lia)…'));
         tacticInput.autocomplete = 'off';
+        setAttribute(tacticInput, 'aria-label', m('Try tactic (e.g. auto, ring, lia)…'));
         tacticInput.spellcheck = false;
         const replOut = document.createElement('div');
         replOut.className = 'inspect-validation-box';
+        let attempt = 0;
+        tacticInput.addEventListener('input', () => {
+          ++attempt;
+          replOut.replaceChildren();
+        });
         runTacticTry = async () => {
+          const ticket = ++attempt;
+          if (!current()) return;
+          replOut.replaceChildren();
           const raw = tacticInput!.value.trim();
           if (!raw) return;
           const tactics = raw.split(';').map(s => s.trim()).filter(Boolean);
@@ -3415,11 +3509,12 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
             theorem: item.name,
             tactics,
           });
+          if (!current() || ticket !== attempt || raw !== tacticInput!.value.trim()) return;
           replOut.replaceChildren();
           const summary = document.createElement('div');
           summary.className = 'inspect-obligation';
           summary.textContent = report.complete
-            ? t(m('Proof goal closed'))
+            ? t(m('Draft has no remaining goals. Run the checker to verify the declaration.'))
             : t(m('{count} remaining goal(s)', { count: report.remaining_goals }));
           replOut.append(summary);
           for (const st of report.steps) {
@@ -3456,6 +3551,7 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
         insertBtn.className = 'quiet-button';
         insertBtn.textContent = t(m('Insert'));
         insertBtn.addEventListener('click', () => {
+          if (!current()) return;
           const text = tacticInput!.value.trim();
           if (!text) return;
           const sel = editor.selection();
@@ -3466,24 +3562,12 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
           scheduleInspectRefresh(80);
         });
         tacticInput.addEventListener('keydown', ev => {
-          if (ev.key === 'Enter') { ev.preventDefault(); void runTacticTry!().catch(fail); }
+          if (!ev.isComposing && ev.key === 'Enter') { ev.preventDefault(); void runTacticTry!().catch(fail); }
         });
         replRow.append(tacticInput, tryBtn, insertBtn);
         card.append(replRow, replOut);
       }
-      if (item.dependencies && item.dependencies.length > 0) {
-        const depRow = document.createElement('p');
-        depRow.className = 'muted';
-        const depList = item.dependencies.map(d => `${d.name} (${d.kind})`).join(', ');
-        depRow.textContent = `${item.uses_axiom ? '⚠ ' : ''}${t(m('Depends on'))}: ${depList}`;
-        card.append(depRow);
-      }
-      for (const ob of item.obligations) {
-        const row = document.createElement('div');
-        row.className = 'inspect-obligation';
-        row.textContent = `${ob.kind} (Ln ${ob.line}): ${ob.text}`;
-        card.append(row);
-      }
+      for (const ob of item.obligations) card.append(inspector.obligation(ob));
       card.append(validationBox);
       for (const finding of item.findings) {
         const frow = document.createElement('p');
@@ -3493,6 +3577,7 @@ function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport
       }
       proofBody.append(card);
     }
+    syncInspectorChecks();
   }
 
   const cbgrBody = $('cbgr-heatmap-body');
@@ -3560,6 +3645,7 @@ const commandRegistry = new CommandRegistry([
   command('lint.project', m('Inspect project with linter'), '', inspectProjectLint, everywhere, () => !lintRun),
   control('agent-connect', m('Connect agent')), control('agent-login', m('Sign in'), '', everywhere, () => !!sessionFor(selected)),
   control('new-thread', m('New conversation')),
+  command('agent.nextReview', m('Go to next pending agent request'), '', nextReview, everywhere, () => !nextReviewButton.hidden, '#agent-next-review'),
   command('agent.switchConversation', m('Switch conversation'), '', () => { setPane('agent'); picker.focus(); }, everywhere, () => conversations.size > 1), control('agent-stop', m('Stop agent turn'), '', everywhere, () => selected.turn !== null),
   command('agent.send', m('Send agent message'), 'Mod+Enter', sendMessage, ['agent'], () => !$<HTMLButtonElement>('agent-send').disabled, '#agent-send'),
   command('view.files', m('Toggle explorer'), 'Mod+B', () => panels.toggle('files'), everywhere, undefined, '[data-toggle-panel="files"]'),
@@ -3645,6 +3731,7 @@ async function initialize() {
   }
   await refreshOperations();
   scheduleAnalysis();
+  scheduleInspectRefresh(0);
 }
 updateDocumentState(); scheduleHash();
 let sessionWasConnected = false;
@@ -3709,7 +3796,11 @@ onSessionChange(state => {
       setText($('session-error'), m('Session access expired. Reconnect using the current launch URL.'));
       // A replacement host has its own operation and agent identities. Keep
       // the editor draft and readable conversation, but retire old actions.
-      receipts = []; selectedReceipt = null; renderResults();
+      operationSession++; receiptNavigation++; clearFilters(); pendingReceipt = null; receipts = []; selectedReceipt = null; renderResults();
+      // The editor can survive a reconnect, but evidence, CBGR overlays and
+      // in-flight inspector actions belong to the host that issued them.
+      inspectRevision = null;
+      scheduleInspectRefresh(0);
       analysisGeneration++; analysisPending = false;
       archive.sharedMessages = []; archive.nextShared = null; archive.mailboxLoaded = false; ++archive.mailboxRequest;
       providerSessions.clear(); removeConversations();

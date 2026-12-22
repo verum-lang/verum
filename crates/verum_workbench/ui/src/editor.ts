@@ -1,4 +1,4 @@
-import { EditorState, Compartment, StateEffect, StateField, RangeSet } from '@codemirror/state';
+import { EditorState, Compartment, StateEffect, StateField, RangeSet, RangeSetBuilder, type Transaction } from '@codemirror/state';
 import { EditorView, Decoration, WidgetType, type DecorationSet, gutter, GutterMarker, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, hoverTooltip, activateHover, closeHoverTooltips, hasHoverTooltips, showTooltip, type Tooltip } from '@codemirror/view';
 import { diagnosticCount, forEachDiagnostic, lintGutter, nextDiagnostic, previousDiagnostic, setDiagnostics, setDiagnosticsEffect } from '@codemirror/lint';
 import { defaultKeymap, history, historyKeymap, undo, redo, toggleComment, isolateHistory } from '@codemirror/commands';
@@ -65,10 +65,38 @@ class InlayHintWidget extends WidgetType {
   }
 }
 
+// Preserve marks away from an edit without painting a changed identifier
+// with its old role. Inlays describe expressions, so retire the whole line.
+// Restrict the filter to changed chunks for the common single-keystroke case.
+function mapUnedited(decos: DecorationSet, tr: Transaction, wholeLines = false): DecorationSet {
+  if (!tr.docChanged || !decos.size) return decos;
+  const changed: { from: number; to: number }[] = [];
+  tr.changes.iterChangedRanges((from, to) => {
+    if (wholeLines) {
+      from = tr.startState.doc.lineAt(from).from;
+      to = tr.startState.doc.lineAt(to).to;
+    }
+    changed.push({ from, to });
+  });
+  return decos.update({
+    filterFrom: changed[0].from, filterTo: changed[changed.length - 1].to,
+    filter(from, to) {
+      // Binary search keeps a multi-cursor rename from scanning every edit
+      // for every marked identifier.
+      let lo = 0, hi = changed.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (changed[mid].to < from) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo === changed.length || changed[lo].from > to;
+    },
+  }).map(tr.changes);
+}
+
 const inlayHintField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(decos, tr) {
-    let next = decos.map(tr.changes);
     for (const effect of tr.effects) {
       if (effect.is(setInlayHintsEffect)) {
         const len = tr.state.doc.length;
@@ -76,10 +104,10 @@ const inlayHintField = StateField.define<DecorationSet>({
           .filter(h => Number.isInteger(h.offset) && h.offset >= 0 && h.offset <= len && h.label.length > 0)
           .sort((a, b) => a.offset - b.offset)
           .map(h => Decoration.widget({ widget: new InlayHintWidget(h), side: 1 }).range(h.offset));
-        next = Decoration.set(widgets, true);
+        return Decoration.set(widgets);
       }
     }
-    return next;
+    return mapUnedited(decos, tr, true);
   },
   provide: field => EditorView.decorations.from(field),
 });
@@ -87,18 +115,27 @@ const inlayHintField = StateField.define<DecorationSet>({
 const semanticTokensField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
   update(decos, tr) {
-    let next = decos.map(tr.changes);
     for (const effect of tr.effects) {
-      if (effect.is(setSemanticTokensEffect)) {
-        const len = tr.state.doc.length;
-        const marks = effect.value
-          .filter(s => s.from >= 0 && s.to > s.from && s.to <= len)
-          .sort((a, b) => a.from - b.from || a.to - b.to)
-          .map(s => Decoration.mark({ class: s.className }).range(s.from, s.to));
-        next = Decoration.set(marks, true);
+      if (!effect.is(setSemanticTokensEffect)) continue;
+      // The decoder already delivers ordered, non-overlapping spans. Build
+      // once and share each mark across all occurrences of the same role.
+      const marks = new RangeSetBuilder<Decoration>();
+      const styles = new Map<string, Decoration>();
+      let end = 0;
+      for (const span of effect.value) {
+        if (!Number.isInteger(span.from) || !Number.isInteger(span.to) ||
+            span.from < end || span.to <= span.from || span.to > tr.newDoc.length) continue;
+        let mark = styles.get(span.className);
+        if (!mark) {
+          mark = Decoration.mark({ class: span.className });
+          styles.set(span.className, mark);
+        }
+        marks.add(span.from, span.to, mark);
+        end = span.to;
       }
+      return marks.finish();
     }
-    return next;
+    return mapUnedited(decos, tr);
   },
   provide: field => EditorView.decorations.from(field),
 });
@@ -120,7 +157,7 @@ const signatureTooltipField = StateField.define<Tooltip | null>({
     for (const effect of tr.effects) {
       if (effect.is(setSignatureTooltipEffect)) return effect.value;
     }
-    if (tr.docChanged) return null;
+    if (tr.docChanged || tr.selection) return null;
     return current;
   },
   provide: field => showTooltip.from(field),
@@ -383,6 +420,19 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
   let verumEnabled = true;
   let currentTypography: EditorTypography = { fontSize: 13, ligatures: true };
   let hoverGeneration = 0, pendingHovers = 0;
+  let pendingSignature: symbol | undefined;
+  // CodeMirror documents are immutable. Reuse their serialized text across
+  // selection, diagnostics and language requests until the document changes.
+  let serialized: { doc: EditorState['doc']; text: string } | undefined;
+  function textOf(doc: EditorState['doc']) {
+    if (serialized?.doc !== doc) serialized = { doc, text: doc.toString() };
+    return serialized.text;
+  }
+  function switchDocument() {
+    pendingSignature = undefined;
+    hoverGeneration++;
+    serialized = undefined;
+  }
   const syntax = new Compartment();
   // These bindings belong to Studio's editable registry, including their removal.
   const hover = (editor: EditorView) => {
@@ -498,7 +548,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
             const range = item.textEdit ? rangeOffsets(revision.source, item.textEdit.range) : { from: word.from, to: word.to };
             if (!range) return [];
             return [{ label: item.label, detail: item.detail, apply: (editor: EditorView) => {
-              if (editor.state.doc.toString() !== revision.source) return;
+              if (textOf(editor.state.doc) !== revision.source) return;
               const insert = item.textEdit?.newText ?? item.insertText ?? item.label;
               if (item.insertTextFormat === 2) { snippet(insert)(editor, { label: item.label }, range.from, range.to); return; }
               editor.dispatch({ changes: { ...range, insert }, selection: { anchor: range.from + insert.length }, userEvent: 'input.complete' });
@@ -507,7 +557,8 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
         } catch { return null; }
       }] }),
       keymap.of([{ key: 'Escape', run: editor => {
-        if (editor.state.field(signatureTooltipField)) {
+        if (pendingSignature || editor.state.field(signatureTooltipField)) {
+          pendingSignature = undefined;
           editor.dispatch({ effects: setSignatureTooltipEffect.of(null) });
           return true;
         }
@@ -522,13 +573,14 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
       theme.of(editorTheme(document.documentElement.dataset.theme === 'dark')),
       typography.of(typographyExtension(currentTypography)),
       EditorView.updateListener.of(update => {
+        if (update.docChanged || update.selectionSet) pendingSignature = undefined;
         if (update.docChanged) {
           if (originalSeparators !== null) {
             const edits: { from: number; to: number; insert: string }[] = [];
             update.changes.iterChanges((from, to, _from, _to, insert) => edits.push({ from, to, insert: insert.toString() }));
             originalSeparators = editFileText(originalSeparators, edits);
           }
-          onChange(update.state.doc.toString(), (position, association) => update.changes.mapPos(position, association));
+          onChange(textOf(update.state.doc), (position, association) => update.changes.mapPos(position, association));
         }
         if (update.selectionSet || update.docChanged) {
           const offset = update.state.selection.main.head;
@@ -540,8 +592,8 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
   const view = new EditorView({ parent, state: stateFor(source) });
   return {
     view,
-    source: () => view.state.doc.toString(),
-    fileSource: () => originalSeparators ?? view.state.doc.toString(),
+    source: () => textOf(view.state.doc),
+    fileSource: () => originalSeparators ?? textOf(view.state.doc),
     connectLanguage(value: LanguageHooks) { hooks = value; },
     onToggleBreakpoint(cb: (line: number) => void) { breakpointToggle = cb; },
     setBreakpoints(lines: number[]) {
@@ -578,13 +630,15 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
       if (!hooks || !verumEnabled) return;
       const revision = hooks.revision();
       const head = view.state.selection.main.head;
+      const request = pendingSignature = Symbol();
+      const current = () => pendingSignature === request && hooks && sameRevision(revision, hooks.revision());
       try {
         const reply = await languageRequest<{
           signatures?: SignatureInfo[];
           activeSignature?: number;
           activeParameter?: number;
         } | null>(revision, 'textDocument/signatureHelp', positionAt(revision.source, head));
-        if (!sameRevision(revision, hooks.revision())) return;
+        if (!current()) return;
         const sigs = reply.result?.signatures;
         if (!sigs || !sigs.length) {
           view.dispatch({ effects: setSignatureTooltipEffect.of(null) });
@@ -625,10 +679,20 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
         };
         view.dispatch({ effects: setSignatureTooltipEffect.of(tip) });
       } catch {
-        view.dispatch({ effects: setSignatureTooltipEffect.of(null) });
+        if (current()) view.dispatch({ effects: setSignatureTooltipEffect.of(null) });
+      } finally {
+        if (pendingSignature === request) pendingSignature = undefined;
       }
     },
-    document(path: string) { verumEnabled = path.endsWith('.vr'); view.dispatch({ effects: [syntax.reconfigure(verumEnabled ? verum : []), language.reconfigure(editorLanguage(verumEnabled))] }); },
+    document(path: string) {
+      switchDocument();
+      verumEnabled = path.endsWith('.vr');
+      view.dispatch({ effects: [
+        setSignatureTooltipEffect.of(null),
+        syntax.reconfigure(verumEnabled ? verum : []),
+        language.reconfigure(editorLanguage(verumEnabled)),
+      ] });
+    },
     definition,
     typeDefinition,
     implementation,
@@ -651,9 +715,14 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
       };
     },
     restoreSnapshot(snapshot: EditorSnapshot) {
+      switchDocument();
       originalSeparators = snapshot.originalSeparators;
       verumEnabled = snapshot.verumEnabled;
-      view.setState(snapshot.state);
+      // A tooltip belongs to the previous activation, even if the restored
+      // tab has identical text and cursor coordinates.
+      view.setState(snapshot.state.field(signatureTooltipField)
+        ? snapshot.state.update({ effects: setSignatureTooltipEffect.of(null) }).state
+        : snapshot.state);
       view.scrollDOM.scrollTop = snapshot.scrollTop;
       const offset = view.state.selection.main.head;
       const line = view.state.doc.lineAt(offset);
@@ -669,7 +738,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     hasDiagnostics: () => diagnosticCount(view.state) > 0,
     clearDiagnostics() { view.dispatch(setDiagnostics(view.state, [])); },
     diagnostics(source: string, diagnostics: Diagnostic[], checked: DiagnosticGuard) {
-      if (view.state.doc.toString() !== source) return;
+      if (textOf(view.state.doc) !== source) return;
       view.dispatch(setDiagnostics(view.state, diagnostics.flatMap(diagnostic => {
         const range = rangeOffsets(source, diagnostic.range);
         const label = [diagnostic.source, diagnostic.code].filter(value => value != null).join(' ');
@@ -690,10 +759,11 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
       })));
     },
     select(range: Range) {
-      const offsets = rangeOffsets(view.state.doc.toString(), range);
+      const offsets = rangeOffsets(textOf(view.state.doc), range);
       if (offsets) { view.dispatch({ selection: { anchor: offsets.from, head: offsets.to }, scrollIntoView: true }); view.focus(); }
     },
     replace(source: string) {
+      switchDocument();
       originalSeparators = source.includes('\r') ? source : null;
       // Each opened file owns its undo history; an undo must never restore another file.
       view.setState(stateFor(source)); onSelection(1, 1);

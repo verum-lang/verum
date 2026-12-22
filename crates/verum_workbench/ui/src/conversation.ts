@@ -2,13 +2,14 @@
 // selected conversation controls presentation only, never protocol routing.
 import type { ActionSequence } from './sequence-view';
 import type { Handoff } from './handoff';
+import type { AgentReview } from './agent-reviews';
 
 export class Conversation {
   constructor(public provider: string, public connectionId: string | null = null) {}
   readonly log = document.createElement('div');
   readonly option = document.createElement('option');
   readonly messageBodies = new Map<string, HTMLElement>();
-  readonly reviews = new Map<string, () => void>();
+  readonly reviews = new Map<string, AgentReview>();
   readonly completed = new Set<string>();
   readonly events: string[] = [];
   eventLength = 0;

@@ -65,14 +65,28 @@ export function isStale(receipt: Receipt, path: string, hash: string | null, sou
   return receipt.path !== path || hash === null || receipt.source_hash !== hash || receipt.source_mode !== sourceMode;
 }
 
-export function mergeReceipts(existing: Receipt[], changes: Receipt[]): Receipt[] {
+const receiptLimit = 128;
+
+export function mergeReceipts(existing: Receipt[], changes: Receipt[], removed: readonly string[] = []): Receipt[] {
   const records = new Map(existing.map(receipt => [receipt.id, receipt]));
   for (const receipt of changes) {
     const previous = records.get(receipt.id);
     if (previous?.version !== undefined && receipt.version !== undefined && previous.version > receipt.version) continue;
     records.set(receipt.id, receipt);
   }
-  return [...records.values()].sort((left, right) => (left.started_unix_ms ?? 0) - (right.started_unix_ms ?? 0)).slice(-128);
+  // Only the host knows which jobs it evicted. A job may have completed and
+  // disappeared between polls, or been skipped because its record was locked.
+  for (const id of removed) records.delete(id);
+  const ordered = [...records.values()].sort((left, right) => (left.started_unix_ms ?? 0) - (right.started_unix_ms ?? 0));
+  // A single operation.read can arrive ahead of the next list. Mirror the
+  // host's terminal-first eviction so slow jobs remain reachable for cancel.
+  let excess = ordered.length - receiptLimit;
+  if (excess <= 0) return ordered;
+  return ordered.filter(receipt => {
+    if (excess <= 0 || receipt.status === 'running') return true;
+    excess--;
+    return false;
+  });
 }
 
 export function knownReceiptVersions(receipts: Receipt[]): Record<string, number> | null {

@@ -448,21 +448,58 @@ export type DocumentRevision = { path: string; source: string; source_mode?: Sou
 export type LanguageReply<T> = { source_hash: string; source_mode: SourceMode; version: number; result: T };
 export const sameRevision = (left: DocumentRevision, right: DocumentRevision) => left.path === right.path && left.source === right.source && (left.source_mode ?? 'source') === (right.source_mode ?? 'source');
 
-// JavaScript and LSP both count UTF-16 code units. Never convert these columns to bytes.
+// One immutable source can serve thousands of hints, decorations and edits.
+// Keep only the last index, so closing tabs cannot accumulate old buffers.
+class SourcePositions {
+  private readonly starts = [0];
+  private readonly ends: number[] = [];
+  readonly source: string;
+
+  constructor(source: string) {
+    this.source = source;
+    for (let i = 0; i < source.length; ++i) {
+      const unit = source.charCodeAt(i);
+      if (unit !== 10 && unit !== 13) continue;
+      this.ends.push(i);
+      if (unit === 13 && source.charCodeAt(i + 1) === 10) i++;
+      this.starts.push(i + 1);
+    }
+    this.ends.push(source.length);
+  }
+
+  // JavaScript and LSP count UTF-16 units. Only navigation may clamp.
+  offset(line: number, character: number, clamp = false): number | null {
+    if (!Number.isInteger(line) || !Number.isInteger(character) || line < 0 || character < 0 || line >= this.starts.length) return null;
+    const at = this.starts[line] + character;
+    if (at > this.ends[line]) return clamp ? this.ends[line] : null;
+    const before = this.source.charCodeAt(at - 1), after = this.source.charCodeAt(at);
+    if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) return null;
+    return at;
+  }
+
+  position(offset: number): Position {
+    const at = Math.min(this.source.length, Math.max(0, offset));
+    let low = 0, high = this.ends.length - 1;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (this.ends[mid] < at) low = mid + 1;
+      else high = mid;
+    }
+    // A cursor between CR and LF denotes the start of the following line.
+    return { line: low, character: Math.max(0, at - this.starts[low]) };
+  }
+}
+
+let lastPositions: SourcePositions | undefined;
+export function sourcePositions(source: string): SourcePositions {
+  if (lastPositions?.source !== source) lastPositions = new SourcePositions(source);
+  return lastPositions;
+}
 export function positionAt(source: string, offset: number): Position {
-  const prefix = source.slice(0, offset), lines = prefix.split(/\r\n|\r|\n/);
-  return { line: lines.length - 1, character: lines[lines.length - 1].length };
+  return sourcePositions(source).position(offset);
 }
 export function offsetAt(source: string, position: Position): number | null {
-  if (!Number.isInteger(position.line) || !Number.isInteger(position.character) || position.line < 0 || position.character < 0) return null;
-  const lines = source.split(/\r\n|\r|\n/);
-  if (position.line >= lines.length) return null;
-  let offset = 0, line = 0;
-  for (const match of source.matchAll(/\r\n|\r|\n/g)) { if (line++ === position.line) break; offset = match.index! + match[0].length; }
-  const column = Math.min(position.character, lines[position.line].length);
-  const before = lines[position.line].charCodeAt(column - 1), after = lines[position.line].charCodeAt(column);
-  if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) return null;
-  return offset + column;
+  return sourcePositions(source).offset(position.line, position.character, true);
 }
 export function rangeOffsets(source: string, range: Range): { from: number; to: number } | null {
   const from = offsetAt(source, range.start), to = offsetAt(source, range.end);
@@ -474,14 +511,15 @@ export function textEditChanges(source: string, edits: unknown): Array<{ from: n
   if (edits === null) return [];
   if (!Array.isArray(edits)) return null;
   const changes = [];
+  const positions = sourcePositions(source);
   const position = (value: unknown): value is Position => !!value && typeof value === 'object' && 'line' in value && 'character' in value;
   for (const edit of edits) {
     if (!edit || typeof edit.newText !== 'string' || !position(edit.range?.start) || !position(edit.range?.end)) return null;
-    const range = rangeOffsets(source, edit.range);
-    if (!range) return null;
-    // Navigation clamps long columns; a mutation needs exact endpoints.
-    if (positionAt(source, range.from).character !== edit.range.start.character || positionAt(source, range.to).character !== edit.range.end.character) return null;
-    changes.push({ ...range, insert: edit.newText });
+    const { start, end } = edit.range;
+    const from = positions.offset(start.line, start.character);
+    const to = positions.offset(end.line, end.character);
+    if (from === null || to === null || from > to) return null;
+    changes.push({ from, to, insert: edit.newText });
   }
   changes.sort((left, right) => left.from - right.from || left.to - right.to);
   for (let i = 1; i < changes.length; i++) {

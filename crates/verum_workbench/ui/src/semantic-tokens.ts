@@ -5,6 +5,8 @@
  * - `textDocument/signatureHelp` activeParameter slicing
  */
 
+import { sourcePositions } from './language.ts';
+
 export const SEMANTIC_TOKEN_TYPES = [
   'namespace',
   'type',
@@ -50,7 +52,7 @@ export type SemanticTokenSpan = {
   from: number;
   to: number;
   tokenType: string;
-  modifiers: string[];
+  modifiers: readonly string[];
   className: string;
 };
 
@@ -80,14 +82,6 @@ export type SignatureLabelParts = {
   paramDoc: string | null;
 };
 
-function computeLineStarts(source: string): number[] {
-  const starts = [0];
-  for (let i = 0; i < source.length; i++) {
-    if (source.charCodeAt(i) === 10) starts.push(i + 1);
-  }
-  return starts;
-}
-
 /**
  * Decode an LSP delta-encoded `data: number[]` array (5-tuples:
  * `[deltaLine, deltaStart, length, tokenType, tokenModifiers]`) into sorted
@@ -100,38 +94,36 @@ function computeLineStarts(source: string): number[] {
 export function decodeSemanticTokens(
   source: string,
   data: readonly number[] | null | undefined,
-  maxTokens = 8192,
 ): SemanticTokenSpan[] {
   if (!data || data.length < 5) return [];
-  const lineStarts = computeLineStarts(source);
+  const positions = sourcePositions(source);
   const spans: SemanticTokenSpan[] = [];
+  const roles = new Map<number, Pick<SemanticTokenSpan, 'modifiers' | 'className'>>();
+  const mask = (1 << SEMANTIC_TOKEN_MODIFIERS.length) - 1;
   let line = 0;
   let col = 0;
 
-  const limit = Math.min(data.length - (data.length % 5), maxTokens * 5);
-  for (let i = 0; i < limit; i += 5) {
+  // Each non-overlapping token consumes at least one UTF-16 unit. Bound
+  // the work by the document itself, never by a fixed prefix of the file.
+  let previousEnd = 0;
+  const limit = Math.min(data.length, source.length * 5);
+  for (let i = 0; i + 4 < limit; i += 5) {
     const deltaLine = data[i];
     const deltaStart = data[i + 1];
     const length = data[i + 2];
     const typeIdx = data[i + 3];
     const modBits = data[i + 4];
-    if (deltaLine < 0 || deltaStart < 0 || length <= 0) continue;
-
+    // Without valid deltas all following positions are unknowable.
+    if (!Number.isSafeInteger(deltaLine) || !Number.isSafeInteger(deltaStart) || deltaLine < 0 || deltaStart < 0) break;
     line += deltaLine;
     col = deltaLine === 0 ? col + deltaStart : deltaStart;
-    if (line >= lineStarts.length) break;
-
-    const lineFrom = lineStarts[line];
-    const lineEnd = line + 1 < lineStarts.length ? lineStarts[line + 1] - 1 : source.length;
-    const from = Math.min(lineFrom + col, source.length);
-    const to = Math.min(from + length, Math.max(from, lineEnd));
-    if (to <= from) continue;
-
-    const tokenType = SEMANTIC_TOKEN_TYPES[typeIdx] ?? 'variable';
-    const modifiers: string[] = [];
-    for (let bit = 0; bit < SEMANTIC_TOKEN_MODIFIERS.length; bit++) {
-      if ((modBits & (1 << bit)) !== 0) modifiers.push(SEMANTIC_TOKEN_MODIFIERS[bit]);
-    }
+    if (!Number.isSafeInteger(length) || length <= 0 || !Number.isInteger(typeIdx) ||
+        !Number.isInteger(modBits) || modBits < 0 || modBits > 0x7fffffff) continue;
+    const tokenType = SEMANTIC_TOKEN_TYPES[typeIdx];
+    if (!tokenType) continue;
+    const from = positions.offset(line, col), to = positions.offset(line, col + length);
+    if (from === null || to === null || from < previousEnd) continue;
+    previousEnd = to;
 
     const isLexicalOnly =
       tokenType === 'keyword' ||
@@ -139,22 +131,35 @@ export function decodeSemanticTokens(
       tokenType === 'string' ||
       tokenType === 'number' ||
       tokenType === 'operator';
-    if (isLexicalOnly && modifiers.length === 0) continue;
+    const bits = modBits & mask;
+    if (isLexicalOnly && bits === 0) continue;
 
-    const classes = [`cm-sem-${tokenType}`];
-    for (const mod of modifiers) {
-      if (
-        mod === 'checked' ||
-        mod === 'unsafe' ||
-        mod === 'deprecated' ||
-        mod === 'readonly' ||
-        mod === 'async' ||
-        mod === 'declaration'
-      ) {
-        classes.push(`cm-sem-mod-${mod}`);
+    // A large script generally uses only a few distinct type/modifier pairs.
+    const key = typeIdx * (mask + 1) + bits;
+    let role = roles.get(key);
+    if (!role) {
+      const modifiers: string[] = [];
+      for (let bit = 0; bit < SEMANTIC_TOKEN_MODIFIERS.length; bit++) {
+        if ((modBits & (1 << bit)) !== 0) modifiers.push(SEMANTIC_TOKEN_MODIFIERS[bit]);
       }
+
+      const classes = [`cm-sem-${tokenType}`];
+      for (const mod of modifiers) {
+        if (
+          mod === 'checked' ||
+          mod === 'unsafe' ||
+          mod === 'deprecated' ||
+          mod === 'readonly' ||
+          mod === 'async' ||
+          mod === 'declaration'
+        ) {
+          classes.push(`cm-sem-mod-${mod}`);
+        }
+      }
+      role = { modifiers, className: classes.join(' ') };
+      roles.set(key, role);
     }
-    spans.push({ from, to, tokenType, modifiers, className: classes.join(' ') });
+    spans.push({ from, to, tokenType, modifiers: role.modifiers, className: role.className });
   }
   return spans;
 }

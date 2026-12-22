@@ -97,7 +97,17 @@
             <button id="search-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="search-panel">Search <span id="search-count" class="count">0</span></button>
           </div>
           <div class="button-row"><span id="running-count" class="muted"></span><button id="toggle-results" class="icon-button panel-toggle" data-toggle-panel="results" aria-controls="results-body" aria-expanded="true"><span data-icon="chevronDown"></span></button></div></div>
-        <div id="results-body" class="results-body"><div id="operations-panel" class="result-layout" role="tabpanel" aria-labelledby="operations-tab"><div id="history" class="history" aria-label="Operation history"></div><div id="result-detail" class="result-detail"><div class="empty-state"><span class="empty-symbol" data-icon="terminal"></span><h3>Make an idea executable</h3><p>Run, check or prove the current source.<br>Every result stays linked to the version that produced it.</p></div></div></div><div id="diagnostics-panel" class="diagnostics-panel" role="tabpanel" aria-labelledby="diagnostics-tab" hidden><div class="lint-toolbar"><select id="diagnostics-scope" aria-label="Diagnostics scope"><option value="file">Current file</option><option value="project">Project lint</option></select><div id="diagnostic-filters" role="group" aria-label="Filter module and dependency diagnostics">
+        <div id="results-body" class="results-body"><div id="operations-panel" class="result-layout" role="tabpanel" aria-labelledby="operations-tab"><section id="history" class="history" aria-label="Operation history" hidden>
+          <div class="history-filters">
+            <input type="search" autocomplete="off" id="operation-query" placeholder="Find a result" aria-label="Find by file, declaration, test or ID" aria-controls="operation-rows">
+            <select id="operation-scope" aria-label="Filter operations" aria-controls="operation-rows">
+              <option value="all">All operations</option><option value="file">Current file</option>
+              <option value="running">In progress</option><option value="attention">Needs attention</option>
+              <option value="proof">Proof checks</option><option value="agent">Agent operations</option>
+            </select>
+          </div>
+          <div id="operation-rows" aria-label="Operation history" role="group"></div>
+        </section><div id="result-detail" class="result-detail"><div class="empty-state"><span class="empty-symbol" data-icon="terminal"></span><h3>Make an idea executable</h3><p>Run, check or prove the current source.<br>Every result stays linked to the version that produced it.</p></div></div></div><div id="diagnostics-panel" class="diagnostics-panel" role="tabpanel" aria-labelledby="diagnostics-tab" hidden><div class="lint-toolbar"><select id="diagnostics-scope" aria-label="Diagnostics scope"><option value="file">Current file</option><option value="project">Project lint</option></select><div id="diagnostic-filters" role="group" aria-label="Filter module and dependency diagnostics">
             <input id="diagnostic-query" type="search" placeholder="Code, message or path" aria-label="Code, message or path" aria-controls="diagnostics-list" autocomplete="off" spellcheck="false">
             <select id="diagnostic-level" aria-label="Diagnostic severity" aria-controls="diagnostics-list"><option value="" selected>All levels</option><option value="1">Error</option><option value="2">Warning</option><option value="3">Information</option><option value="4">Hint</option></select>
             <button type="button" class="quiet-button" id="diagnostic-reset" disabled>Reset filters</button>
