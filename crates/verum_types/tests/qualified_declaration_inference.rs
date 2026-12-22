@@ -207,8 +207,8 @@ fn sibling_errors(reverse: bool, source: &str) -> List<Text> {
         r#"
         public type State<T> is { public value: T, public alpha_only: Int };
         implement<T> State<T> {
-            fn choose<Output>(self, value: Output) -> Output { value }
-            fn own_value(&self) -> T { self.value }
+            public fn choose<Output>(self, value: Output) -> Output { value }
+            public fn own_value(&self) -> T { self.value }
         }
     "#,
     )
@@ -218,9 +218,10 @@ fn sibling_errors(reverse: bool, source: &str) -> List<Text> {
         r#"
         public type State<T> is { beta_only: Int, public value: Bool };
         implement<T> State<T> {
-            fn choose(self, value: Bool) -> Bool { value }
-            fn own_value(&self) -> Bool { self.value }
-            fn only_beta(&self) -> Bool { self.value }
+            public fn choose(self, value: Bool) -> Bool { value }
+            public fn own_value(&self) -> Bool { self.value }
+            fn hidden(&self) -> Bool { self.value }
+            public fn only_beta(&self) -> Bool { self.value }
         }
     "#,
     )
@@ -237,6 +238,20 @@ fn sibling_errors(reverse: bool, source: &str) -> List<Text> {
     let consumer = Parser::new(source).parse_module().expect("consumer source");
     register(&mut checker, "consumer", &consumer);
     check(&mut checker, &consumer)
+}
+
+#[test]
+fn qualified_owner_does_not_grant_access_to_private_sibling_methods() {
+    for reverse in [false, true] {
+        let errors = sibling_errors(
+            reverse,
+            "fn probe(s: &beta.State<Int>) -> Bool { s.hidden() }",
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("VisibilityError") && e.contains("hidden")),
+            "reverse={reverse}: {errors:?}"
+        );
+    }
 }
 
 #[test]
