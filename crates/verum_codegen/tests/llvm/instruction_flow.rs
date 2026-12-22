@@ -3467,3 +3467,75 @@ fn private_shared_slice_requires_the_live_exact_packed_owner_on_every_path() {
         assert!(!admitted(&changed), "accepted pc {pc}: {:?}", changed[pc]);
     }
 }
+
+#[test]
+fn unresolved_method_witness_stops_only_the_mandatory_call_fallthrough() {
+    use verum_vbc::{
+        instruction::RegRange,
+        types::{TypeId, TypeParamId, TypeRef},
+    };
+    let staged = I::SetCallWitness {
+        type_args: vec![TypeRef::Generic(TypeParamId(0))],
+    };
+    let call = I::CallM {
+        dst: Reg(2),
+        receiver: Reg(0),
+        method_id: 0,
+        args: RegRange::new(Reg(1), 0),
+    };
+    let body = [I::Nop, staged, call, I::Ret { value: Reg(2) }];
+    let reaches_return = |ops: &[I]| flow(ops).unwrap().reachable[ops.len() - 1];
+    let cfg = flow(&body).unwrap();
+    assert!(cfg.reachable[2]); // The existing executable refusal is emitted.
+    assert!(!cfg.reachable[3]);
+
+    for (pc, replacement) in [
+        (
+            0,
+            I::JmpIf {
+                cond: Reg(1),
+                offset: 2,
+            },
+        ), // Alternate entry at CallM
+        (
+            0,
+            I::JmpIf {
+                cond: Reg(1),
+                offset: 3,
+            },
+        ), // Alternate entry after CallM
+        (0, I::TryBegin { handler_offset: 3 }), // Exceptional edge
+        (1, I::Nop),
+        (
+            1,
+            I::SetCallWitness {
+                type_args: vec![TypeRef::Concrete(TypeId::FLOAT)],
+            },
+        ),
+        (
+            1,
+            I::SetCallWitness {
+                type_args: vec![TypeRef::Concrete(TypeId::PTR)],
+            },
+        ),
+        (
+            2,
+            I::Call {
+                dst: Reg(2),
+                func_id: 0,
+                args: RegRange::new(Reg(0), 1),
+            },
+        ),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = replacement;
+        assert!(reaches_return(&changed), "{changed:?}");
+    }
+    // Staged side effects must remain local to a proven adjacent pair.
+    assert!(reaches_return(&[
+        body[1].clone(),
+        I::Nop,
+        body[2].clone(),
+        body[3].clone()
+    ]));
+}
