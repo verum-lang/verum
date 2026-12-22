@@ -3636,7 +3636,7 @@ impl TypeChecker {
         name: &str,
         canonical_module: &str,
         span: Span,
-    ) -> Result<Option<Type>> {
+    ) -> Result<Option<(Type, Text)>> {
         let Some((ty, key)) = self.load_mounted_type_checked(name, canonical_module, true, span)?
         else {
             return Ok(None);
@@ -3651,12 +3651,13 @@ impl TypeChecker {
             else {
                 return Ok(None);
             };
-            return Ok(Some(Type::Named {
+            let nominal = Type::Named {
                 path: Self::text_to_path(&Self::metadata_declaring_key(descriptor)),
                 args: List::new(),
-            }));
+            };
+            return Ok(Some((nominal, key)));
         }
-        Ok(Some(ty))
+        Ok(Some((ty, key)))
     }
 
     /// Keep the selected registration key with its template. A same-owner

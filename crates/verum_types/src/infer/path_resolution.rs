@@ -136,7 +136,7 @@ impl TypeChecker {
             .map(|(ty, _)| ty)
     }
 
-    fn resolve_type_name_with_parameter_key(
+    pub(super) fn resolve_type_name_with_parameter_key(
         &mut self,
         name: &str,
         span: Span,
@@ -1535,7 +1535,7 @@ impl TypeChecker {
     fn qualified_member_type(&mut self, path: &Path, span: Span) -> Result<Option<Text>> {
         use verum_ast::ty::PathSegment;
         use verum_modules::{ModulePath, visibility::VisibilityChecker};
-        let Some((PathSegment::Name(_), prefix)) = path.segments.split_last() else {
+        let Some((PathSegment::Name(member), prefix)) = path.segments.split_last() else {
             return Ok(None);
         };
         if prefix.len() < 2 { return Ok(None); }
@@ -1576,6 +1576,7 @@ impl TypeChecker {
             }
         }
         let selected = match self.resolve_qualified_type_with_parameter_key(&prefix, span) {
+            Ok((ty, Some(owner))) if self.has_scalar_alias_static(&owner, &ty, &member.name, span)? => owner,
             Ok((_, Some(owner))) => self.canonical_alias_target(&owner),
             Ok((_, None)) => return Ok(None),
             Err(TypeError::TypeNotFound { name, .. }) if name.as_str() == qualified => return Ok(None),

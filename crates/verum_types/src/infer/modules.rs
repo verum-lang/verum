@@ -1238,6 +1238,20 @@ impl TypeChecker {
         }
     }
 
+    /// Mirror a source mount's two facets for a restored context protocol.
+    /// Only publish a local context at a successful lexical mount. Merely
+    /// loading the protocol for a signature must not expose its short name.
+    fn bind_restored_type_import(&mut self, local: &str, ty: Type, key: &Text) {
+        self.ctx.define_type(local, ty);
+        if self.context_declarations.contains_key(key)
+            && let Some(metadata) = self.core_metadata.clone()
+            && let Some(declaration) = Self::metadata_type_with_declaring_key(metadata.as_ref(), key)
+                .and_then(|descriptor| descriptor.source_declaration.as_ref())
+        {
+            self.publish_context_protocol_binding(declaration, key, local.into());
+        }
+    }
+
     /// Import a single item from an inline module.
     ///
     /// Name resolution across modules: qualified paths, import disambiguation, re-exports, path resolution in imports — Named Imports
@@ -2637,7 +2651,7 @@ impl TypeChecker {
                             module_path.as_str(),
                             import_span.unwrap_or_else(Span::dummy),
                         )?
-                        .map(|ty| {
+                        .map(|(ty, key)| {
                             // Publish under the LOCAL name so
                             // `mount m.{X as Y}` binds `Y`, matching
                             // how the free-fn arm uses `bind_name`.
@@ -2688,7 +2702,7 @@ impl TypeChecker {
                                 }
                                 _ => ty,
                             };
-                            self.ctx.define_type(bind_name, ty);
+                            self.bind_restored_type_import(bind_name, ty, &key);
                             true
                         })
                         .unwrap_or(false);
@@ -3648,7 +3662,7 @@ impl TypeChecker {
             // degrades into either missing-item or a silent Ok(()).
             {
                 let span = import_span.unwrap_or_else(Span::dummy);
-                if let Some(ty) = self.ensure_visible_mounted_type_loaded_qualified(
+                if let Some((ty, key)) = self.ensure_visible_mounted_type_loaded_qualified(
                     item_name,
                     module_path.as_str(),
                     span,
@@ -3680,7 +3694,7 @@ impl TypeChecker {
                         }
                         _ => ty,
                     };
-                    self.ctx.define_type(bind_name, ty);
+                    self.bind_restored_type_import(bind_name, ty, &key);
                     return Ok(());
                 }
             }
@@ -3772,13 +3786,13 @@ impl TypeChecker {
                             canonical = src.as_str().to_string();
                         }
                     }
-                    if let Some(ty) = self.ensure_visible_mounted_type_loaded_qualified(
+                    if let Some((ty, key)) = self.ensure_visible_mounted_type_loaded_qualified(
                         &load_name,
                         &canonical,
                         span,
                     )? {
                         let bind = local_name.unwrap_or(item_name);
-                        self.ctx.define_type(bind, ty);
+                        self.bind_restored_type_import(bind, ty, &key);
                         return Ok(());
                     }
                     return Err(TypeError::ImportItemNotFound {
@@ -4543,12 +4557,12 @@ impl TypeChecker {
                         // with the leaf would discard declaration/field authority.
                         // A failed source declaration keeps its own error path.
                         if !registered_successfully && !has_source_declaration {
-                            if let Some(ty) = self.ensure_visible_mounted_type_loaded_qualified(
+                            if let Some((ty, key)) = self.ensure_visible_mounted_type_loaded_qualified(
                                 item_name,
                                 resolved_module_path.as_str(),
                                 import_span.unwrap_or_else(Span::dummy),
                             )? {
-                                self.ctx.define_type(register_name, ty);
+                                self.bind_restored_type_import(register_name, ty, &key);
                                 registered_successfully = true;
                             } else if self.core_metadata.is_some() {
                                 // An archive export is not a declaration. Do not
@@ -24862,6 +24876,67 @@ impl TypeChecker {
         Ok(None)
     }
 
+    /// A scalar representation cannot identify the alias owning a static
+    /// member. Check the alias at the lexical declaration's exact key.
+    pub(super) fn is_scalar_alias_for(&self, key: &Text, ty: &Type) -> bool {
+        let Some((_, leaf)) = key.rsplit_once('.') else { return false; };
+        if self.ctx.builtin_type_definition(leaf).is_some() { return false; }
+        let Some(target) = self.ctx.type_aliases.get(key) else { return false; };
+        if !self.forwarding_scalar(target) { return false; }
+        let resolved = self.unifier.normalize_aliases(ty);
+        self.forwarding_scalar(&resolved) && match (target, &resolved) {
+            (Type::Named { path: left, .. }, Type::Named { path: right, .. }) =>
+                Type::canonical_primitive(left.last_segment_name())
+                    == Type::canonical_primitive(right.last_segment_name()),
+            _ => *target == resolved,
+        }
+    }
+
+    /// After preparation, individual body checks can run outside the
+    /// declaration frame. Resolve a renamed mount against that exact file.
+    fn static_alias_mount_key(&mut self, name: &str, span: Span) -> Option<Text> {
+        let state = &self.source_type_registration;
+        let Some(snapshot) = state.prepared_source.as_ref().filter(|(path, module)| {
+            path == &self.current_module_path && module.file_id == span.file_id
+                && !state.local_declarations.iter().any(|(active, _)| active == path)
+        }).cloned() else {
+            return self.archive_type_key_in_scope(name);
+        };
+        self.source_type_registration.local_declarations.push(snapshot);
+        let key = self.archive_type_key_in_scope(name);
+        self.source_type_registration.local_declarations.pop();
+        key
+    }
+
+    /// Prefer only the alias's own inherent static member. A same-spelled
+    /// free function, instance member or method on the scalar does not count.
+    pub(super) fn has_scalar_alias_static(
+        &mut self, key: &Text, ty: &Type, method: &Text, span: Span,
+    ) -> Result<bool> {
+        if !self.is_scalar_alias_for(key, ty) {
+            return Ok(false);
+        }
+        let receiver = Type::Named { path: Self::text_to_path(key), args: List::new() };
+        if self.source_receiver_declaration(&receiver).is_some() {
+            self.load_source_receiver_methods(&receiver)?;
+            self.check_source_method_visibility(&receiver, method.as_str(), span)?;
+        } else if let Some(metadata) = self.core_metadata.clone()
+            && let Some(descriptor) = Self::metadata_type_with_declaring_key(&metadata, key)
+            && metadata.has_inherent_implementations(key.as_str())
+        {
+            let module = descriptor.origin_module_path.as_ref()
+                .filter(|owner| !owner.is_empty()).unwrap_or(&descriptor.module_path);
+            self.check_archived_type_visibility(descriptor, module, &descriptor.name, span)?;
+            self.register_metadata_inherent_sources(key, descriptor)?;
+        }
+        let slot = Text::from(format!("$static${method}"));
+        Ok(self.inherent_methods.read().get(key).and_then(|methods| methods.get(&slot))
+            .is_some_and(|scheme| scheme.declared_inherent
+                && scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::None)
+                && scheme.callable_source.as_ref().is_some_and(|(_, declaration)|
+                    declaration.name.name == *method)))
+    }
+
     /// Resolve static method calls on single-segment Path receivers:
     /// variant constructors (`Maybe.Some(x)`), type-param bound dispatch
     /// (`U.from(self)` where `U: From<T>`), inherent static methods, and
@@ -24928,10 +25003,29 @@ impl TypeChecker {
                 // Resolve the lexical receiver exactly as a type annotation does.
                 // A source declaration can carry a qualified nominal head even
                 // when this call spells only its local name.
-                let nominal_owner = self
-                    .resolve_type_name(type_name.as_str(), span)
-                    .ok()
-                    .and_then(|ty| match ty {
+                let resolved = self.resolve_type_name_with_parameter_key(&type_name, span).ok();
+                let mut alias_static = None;
+                if let Some((ty, Some(key))) = &resolved
+                    && self.ctx.builtin_type_definition(&type_name).is_none()
+                    && let Some(owner) = (if key.as_str().contains('.') {
+                        Some(key.clone())
+                    } else if self.imported_names.contains_key(&Text::from(type_name.as_str()))
+                        && self.forwarding_scalar(&self.unifier.normalize_aliases(ty))
+                    {
+                        self.static_alias_mount_key(&type_name, span)
+                    } else { None })
+                {
+                    if self.ctx.env.is_locally_bound_value(&type_name)
+                        && self.is_scalar_alias_for(&owner, ty)
+                    {
+                        return Ok(None);
+                    }
+                    if self.has_scalar_alias_static(&owner, ty, &method.name, span)? {
+                        alias_static = Some(owner);
+                    }
+                }
+                let nominal_owner = resolved
+                    .and_then(|(ty, _)| match ty {
                         Type::Named { path, .. } => Some(self.path_to_string(&path)),
                         Type::Generic { name, .. } => Some(name),
                         Type::Variant(_) | Type::Record(_) | Type::Tuple(_) | Type::Refined { .. } => {
@@ -24947,7 +25041,7 @@ impl TypeChecker {
                             .map(Text::from),
                     });
                 let type_name = nominal_owner.unwrap_or_else(|| type_name.into());
-                let canonical = self.canonical_alias_target(type_name.as_str());
+                let canonical = alias_static.unwrap_or_else(|| self.canonical_alias_target(type_name.as_str()));
                 if canonical != type_name {
                     // A transparent alias can import its target's type without
                     // importing its inherent implementations. The target owns

@@ -660,6 +660,21 @@ fn non_unconstrained_blanket_templates_do_not_emit_orphan_method_bodies() {
 #[test]
 fn imported_type_protocol_slots_rehome_into_xmod_band_without_local_collision() {
     use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    use verum_vbc::module::XMOD_CALL_ID_BAND_BASE;
+    use verum_vbc::stub_ranges::{STAGE1_BASE, STUB_RANGE_WIDTH, in_stage1, in_xmod_call_band};
+
+    const FRAME_METHOD: &str = "core.mod_a.FrameA.fmt_a";
+    // Forward methods retain their named stage-1 ID in an archive member.
+    // The linker relocates them into the same XMOD band as ordinary imports.
+    let symbolic_method = |id| in_stage1(id) || in_xmod_call_band(id);
+    for (first, last) in [
+        (STAGE1_BASE - STUB_RANGE_WIDTH, STAGE1_BASE),
+        (XMOD_CALL_ID_BAND_BASE, XMOD_CALL_ID_BAND_BASE + 0x07ff_ffff),
+    ] {
+        assert!(symbolic_method(first) && symbolic_method(last));
+        assert!(!symbolic_method(first - 1) && !symbolic_method(last + 1));
+    }
+
     let root = tempfile::tempdir().unwrap();
     let core_dir = root.path().join("core");
     std::fs::create_dir_all(core_dir.join("mod_a")).unwrap();
@@ -706,6 +721,7 @@ fn imported_type_protocol_slots_rehome_into_xmod_band_without_local_collision() 
     .expect("compile two-module core archive");
     assert!(result.errors.is_empty(), "{:?}", result.errors);
     let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let mut imported = false;
     for entry in &archive.index {
         let m = archive.load_module(&entry.name).unwrap();
         if let Some(frame) = m
@@ -715,23 +731,54 @@ fn imported_type_protocol_slots_rehome_into_xmod_band_without_local_collision() 
         {
             for row in &frame.protocols {
                 for &slot in &row.methods {
+                    if slot == u32::MAX {
+                        continue;
+                    }
                     assert!(
-                        slot == u32::MAX || verum_vbc::stub_ranges::in_xmod_call_band(slot),
-                        "imported FrameA slot {slot} in {} must be u32::MAX or in xmod band, never a local ID",
+                        symbolic_method(slot) && !m.functions.iter().any(|f| f.id.0 == slot),
+                        "imported FrameA slot {slot} in {} must be symbolic and disjoint from local IDs",
                         m.name
                     );
+                    let mut names = m
+                        .external_function_names
+                        .iter()
+                        .filter(|(id, _)| id.0 == slot);
+                    assert_eq!(
+                        names.next().and_then(|(_, name)| m.get_string(*name)),
+                        Some(FRAME_METHOD),
+                        "wrong or missing linkage for slot {slot} in {}",
+                        m.name
+                    );
+                    assert!(names.next().is_none(), "duplicate linkage for slot {slot}");
+                    imported |= m.name == "core.mod_b";
                 }
             }
         }
     }
-    archive_to_core_metadata(&archive)
-        .unwrap_or_else(|e| panic!("two-module imported protocol slots should publish cleanly: {e}"));
+    assert!(imported, "core.mod_b must retain FrameA.fmt_a");
+    archive_to_core_metadata(&archive).unwrap_or_else(|e| {
+        panic!("two-module imported protocol slots should publish cleanly: {e}")
+    });
 
     let mut linker = verum_vbc::linker::VbcLinker::new("aarch64-apple-darwin");
     linker
         .add_archive(&archive)
         .expect("linked archive must resolve xmod protocol slots");
-    let _linked = linker.finalize();
+    let linked = linker.finalize();
+    let (band, _) = linked
+        .external_function_names
+        .iter()
+        .find(|(_, name)| linked.get_string(*name) == Some(FRAME_METHOD))
+        .expect("linked FrameA.fmt_a name");
+    assert!(in_xmod_call_band(band.0));
+    let target = linked.resolve_band_id(band.0).expect("FrameA.fmt_a body");
+    assert!(linked.get_function(target).unwrap().has_definition());
+    let frame = linked
+        .types
+        .iter()
+        .find(|ty| linked.get_string(ty.name) == Some("FrameA"))
+        .expect("linked FrameA");
+    assert!(frame.protocols.iter().any(|row| row.methods == [target.0]));
 }
 
 #[test]
@@ -1807,6 +1854,115 @@ implement FromLike<CredErr> for TlsErr {
 }
 
 #[test]
+fn mounted_context_protocol_preserves_lexical_and_provider_identity() {
+    use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
+    let provider = r#"
+module core.impl_telescope;
+public context protocol ComputeDevice {
+    fn device_id() -> Int;
+}
+public type CPUDevice is ();
+implement ComputeDevice for CPUDevice {
+    fn device_id() -> Int { 7 }
+}
+public type TensorClient is { id: Int };
+implement TensorClient {
+    public fn current() -> Int using [ComputeDevice] { ComputeDevice.device_id() }
+}
+"#;
+    let metadata =
+        Arc::new(publish(&source_module(provider)).expect("round trip context protocol"));
+    let client = r#"
+mount core.impl_telescope.{ComputeDevice, CPUDevice, TensorClient};
+public fn main() -> Int {
+    provide ComputeDevice = CPUDevice;
+    TensorClient.current()
+}
+"#;
+    for archived in [false, true] {
+        let check = |source: &str| {
+            let mut registry = ModuleRegistry::new();
+            let mut checker = if archived {
+                for module in
+                    verum_types::module_projection::project_modules(&metadata, None, |_| {
+                        registry.allocate_id()
+                    })
+                    .unwrap()
+                {
+                    registry.register(module);
+                }
+                TypeChecker::new_with_core(metadata.clone())
+            } else {
+                let ast = Parser::new(provider).parse_module().unwrap();
+                let mut module = ModuleInfo::new(
+                    registry.allocate_id(),
+                    ModulePath::from_str(OWNER),
+                    ast,
+                    verum_ast::FileId::new(0),
+                    provider.into(),
+                );
+                module.exports =
+                    extract_exports_from_module(&module.ast, module.id, &module.path).unwrap();
+                registry.register(module);
+                TypeChecker::new()
+            };
+            checker.set_module_registry_direct(registry);
+            checker.set_current_module_path("consumer");
+            checker.register_primitives();
+            diagnostics(&mut checker, source)
+        };
+        let renamed = client.replace(
+            "ComputeDevice, CPUDevice",
+            "ComputeDevice as Hardware, CPUDevice",
+        );
+        let alias = renamed.replace("provide ComputeDevice", "provide Hardware");
+        for source in [client, alias.as_str()] {
+            let errors = check(source);
+            assert!(
+                errors.is_empty(),
+                "archived={archived}: {source}: {errors:?}"
+            );
+        }
+        let foreign = renamed
+            .replace(
+                "public fn main()",
+                "
+            context ComputeDevice { fn tick() -> Int; }
+            type LocalDevice is ();
+            implement LocalDevice { fn tick(&self) -> Int { 0 } }
+            public fn main()",
+            )
+            .replace("= CPUDevice;", "= LocalDevice;");
+        for (source, expected) in [
+            (renamed, "E605"),
+            (
+                client.replace("provide ComputeDevice = CPUDevice;", ""),
+                "E613",
+            ),
+            (foreign, "E613"),
+            (client.replace("= CPUDevice;", "= 42;"), "E405"),
+        ] {
+            let errors = check(&source);
+            let matched = errors.iter().any(|e| {
+                e.contains(expected)
+                    || match expected {
+                        "E605" => e.contains("undefined context: ComputeDevice"),
+                        "E613" => e.contains("missing context:") && e.contains("ComputeDevice"),
+                        "E405" => {
+                            e.contains("no implementation proves") && e.contains("ComputeDevice")
+                        }
+                        _ => false,
+                    }
+            });
+            assert!(
+                matched,
+                "archived={archived}, expected {expected}: {source}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn archived_context_protocol_and_context_using_clauses_respect_scope_and_visibility() {
     use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2008,6 +2164,10 @@ public type BoxedVal is U64;
 public type OtherVal is U64;
 
 implement BoxedVal {
+    public fn from_bool(flag: Bool) -> Self {
+        if flag { 1_u64 } else { 0_u64 }
+    }
+    private fn hidden() -> Self { 0_u64 }
     public fn zero() -> Self {
         0 as U64
     }
@@ -2034,6 +2194,41 @@ implement BoxedVal {
     let metadata = archive_to_core_metadata(&archive).unwrap_or_else(|e| {
         panic!("transparent scalar alias inherent impl must validate under its declared alias owner: {e}")
     });
+
+    let client = |source: &str| {
+        let mut registry = verum_modules::ModuleRegistry::new();
+        let modules = verum_types::module_projection::project_modules(&metadata, None, |_| {
+            registry.allocate_id()
+        })
+        .unwrap();
+        for module in modules {
+            registry.register(module);
+        }
+        let mut checker = TypeChecker::new_with_core(Arc::new(metadata.clone()));
+        checker.set_module_registry_direct(registry);
+        checker.set_current_module_path("consumer");
+        checker.register_primitives();
+        diagnostics(&mut checker, source)
+    };
+    for source in [
+        "mount core.num.BoxedVal; fn read() -> U64 { BoxedVal.from_bool(true) }",
+        "mount core.num.BoxedVal as Word; fn read() -> Word { Word.from_bool(false) }",
+        "fn read() -> U64 { core.num.BoxedVal.from_bool(true) }",
+    ] {
+        let errors = client(source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+    for (call, member) in [
+        ("OtherVal.from_bool(true)", "from_bool"),
+        ("UInt64.from_bool(true)", "from_bool"),
+        ("U64.from_bool(true)", "from_bool"),
+        ("BoxedVal.hidden()", "hidden"),
+    ] {
+        let errors = client(&format!(
+            "mount core.num.{{BoxedVal, OtherVal}}; fn read() -> U64 {{ let _ = BoxedVal.zero(); {call} }}"
+        ));
+        assert!(errors.iter().any(|e| e.contains(member)), "{call}: {errors:?}");
+    }
 
     // Negative controls: mutate ONLY the impl target (`U64` / `OtherVal`) while keeping
     // the exact original method signatures so we specifically verify the alias owner check.

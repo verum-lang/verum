@@ -1025,6 +1025,50 @@ fn inherent_calls_must_prove_the_declaring_implementations_conditions() {
 }
 
 #[test]
+fn static_scalar_alias_members_follow_the_selected_declaration() {
+    let modules = [
+        ("demo.words", r#"
+            public type Value is U64;
+            public type Other is U64;
+            implement Value {
+                public fn from_bool(b: Bool) -> Self { if b { 1_u64 } else { 0_u64 } }
+                private fn secret() -> Self { 0_u64 }
+            }
+        "#),
+        ("demo.other", "public type Value is U64;"),
+    ];
+    for source in [
+        "mount demo.words.Value; fn read() -> U64 { Value.from_bool(true) }",
+        "mount demo.words.Value as Word; fn read() -> Word { Word.from_bool(false) }",
+    ] {
+        let errors = check(source, &modules);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+    let imports = "mount demo.words.{Value, Other}; mount demo.other.Value as Foreign;";
+    for (call, member) in [
+        ("U64.from_bool(true)", "from_bool"),
+        ("UInt64.from_bool(true)", "from_bool"),
+        ("Other.from_bool(true)", "from_bool"),
+        ("Foreign.from_bool(true)", "from_bool"),
+        ("Value.secret()", "secret"),
+    ] {
+        // Select the public member first to exercise warm caches.
+        let errors = check(&format!(
+            "{imports} fn read() -> U64 {{ let _ = Value.from_bool(false); {call} }}"
+        ), &modules);
+        assert!(errors.iter().any(|error| error.contains(member)), "{call}: {errors:?}");
+    }
+    for body in [
+        "fn bad() -> U64 { Value.from_bool(1) }",
+        "fn bad() -> Bool { Value.from_bool(true) }",
+        "fn bad(Value: Bool) -> U64 { Value.from_bool(true) }",
+    ] {
+        let errors = check(&format!("mount demo.words.Value; {body}"), &modules);
+        assert!(!errors.is_empty(), "{body}");
+    }
+}
+
+#[test]
 fn scalar_receiver_aliases_use_the_methods_of_the_same_language_type() {
     let modules = [
         ("demo.numbers", r#"

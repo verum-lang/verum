@@ -5233,6 +5233,17 @@ impl TypeChecker {
                 // Inherent methods attach to the same declaration identity as
                 // protocol implementations, including sums and transparent aliases.
                 let self_type = self.ast_to_type_for_protocol_impl(for_type)?;
+                // Unification can reduce an alias to its scalar. A static
+                // declaration belongs to the written type, not every scalar
+                // with that representation. Keep instance dispatch unchanged.
+                let static_alias = if self.forwarding_scalar(&self_type)
+                    && let verum_ast::TypeKind::Path(path) = &for_type.kind
+                {
+                    self.resolve_qualified_type_with_parameter_key(path, for_type.span)?.1
+                        .filter(|key| self.is_scalar_alias_for(key, &self_type))
+                } else {
+                    None
+                };
                 let previous_self_type = self.current_self_type.clone();
                 self.set_current_self_type(Maybe::Some(self_type.clone()));
 
@@ -5332,6 +5343,7 @@ impl TypeChecker {
                                 };
 
                                 if is_static {
+                                    let type_name_str = static_alias.as_ref().unwrap_or(&type_name_str);
                                     // Register static method
                                     // Signature admission preserves every declared value-domain obligation.
                                     let param_types: List<Type> = func
@@ -5410,7 +5422,7 @@ impl TypeChecker {
                                         && checker.core_metadata.as_ref().is_some_and(|metadata| {
                                             metadata.nullary_record_factories().get(&Text::from(qualified_name.as_str())) == Some(&func.span)
                                                 && metadata.matches_nullary_record_factory(
-                                                    &type_name_str, &checker.current_module_path, func,
+                                                    type_name_str, &checker.current_module_path, func,
                                                 )
                                         });
                                     // Record how many ordered vars are impl-level so method-level params
@@ -5426,7 +5438,7 @@ impl TypeChecker {
                                     func_scheme.static_result_forwarder = Self::is_static_result_forwarder(func);
 
                                     checker.register_static_method(
-                                        &Text::from(type_name_str.as_str()), &func.name.name, func_scheme, false,
+                                        type_name_str, &func.name.name, func_scheme, false,
                                     );
 
                                     tracing::debug!(
