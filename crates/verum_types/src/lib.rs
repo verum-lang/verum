@@ -1599,6 +1599,17 @@ pub enum TypeError {
         span: verum_ast::span::Span,
     },
 
+    /// An opcode selector cannot be resolved by source-level VBC dispatch.
+    #[error("{message}")]
+    InvalidVbcOperation {
+        /// Description of the offending selector.
+        message: Text,
+        /// Suggested spelling or migration guidance.
+        help: Text,
+        /// Exact selector expression.
+        span: verum_ast::span::Span,
+    },
+
     /// Impure meta function (E501)
     ///
     /// Meta functions (`meta fn`) must be pure - they run at compile-time and
@@ -2246,7 +2257,7 @@ impl TypeError {
             LanguageLaw { span, .. } => *span,
             ImportItemNotFound { span, .. } => *span,
             ImportModuleNotFound { span, .. } => *span,
-            UndefinedFunction { span, .. } => *span,
+            UndefinedFunction { span, .. } | InvalidVbcOperation { span, .. } => *span,
             // Meta function purity error
             ImpureMetaFunction { span, .. } => *span,
             // Meta function context error
@@ -3577,6 +3588,14 @@ impl TypeError {
                 .message(msg.as_str())
                 .build(),
 
+            InvalidVbcOperation { message, help, span } => {
+                let mut builder = DiagnosticBuilder::error()
+                    .code("E433").message(message.as_str()).help(help.as_str());
+                if let Some(primary) = convert_span(*span) {
+                    builder = builder.span(primary);
+                }
+                builder.build()
+            }
             OtherWithCodeSpanned { code, msg, span } => {
                 let mut builder = DiagnosticBuilder::error()
                     .code(code.as_str())

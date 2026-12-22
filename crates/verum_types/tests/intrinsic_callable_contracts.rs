@@ -92,6 +92,33 @@ fn heap_storage_uses_the_declared_raw_pointee_for_reads_and_writes() {
 }
 
 #[test]
+fn raw_syscall_words_have_a_checked_type_without_result_context() {
+    for mode in 0..=6 {
+        let words = ", 0".repeat(mode + 1);
+        for source in [
+            format!(r#"@intrinsic("syscall{mode}"{words})"#),
+            format!("@vbc(syscall{mode}{words})"),
+        ] {
+            let mut checker = TypeChecker::new();
+            checker.register_builtins();
+            let expression = Parser::new(&source).parse_expr().unwrap();
+            assert_eq!(checker.synth_expr(&expression).unwrap().ty, Type::Int, "{source}");
+        }
+    }
+    for (source, reason) in [
+        (r#"fn bad() { @intrinsic("syscall0", 1, 2); }"#, "requires 1 operand of type `Int` after the selector, found 2"),
+        ("fn bad() { @vbc(syscall1, 1); }", "requires 2 operands of type `Int` after the selector, found 1"),
+        (r#"fn bad() { @intrinsic("syscall1", 1, false); }"#, "fixed representation"),
+        ("fn bad() { @vbc(syscall0, missing); }", "missing"),
+        ("fn bad() -> Bool { @vbc(syscall0, 1) }", "operation returns"),
+        (r#"@intrinsic("syscall1") fn bad(x: Int, y: Bool) -> Int;"#, "syscall1 requires"),
+    ] {
+        let got = errors(source);
+        assert!(got.iter().any(|msg| msg.contains(reason)), "{source}: {got:?}");
+    }
+}
+
+#[test]
 fn a_checked_intrinsic_body_cannot_invent_purity() {
     for source in [
         "pure fn probe(number: Int) -> Int { @intrinsic(\"syscall0\", number) }",
@@ -118,9 +145,34 @@ fn an_unrestricted_body_can_still_use_an_intrinsic() {
 
 #[test]
 fn unknown_intrinsic_properties_do_not_satisfy_a_callback_bound() {
-    let source = "fn invoke(number: Int) -> Int { @intrinsic(\"syscall0\", number) }
-        static mut CALLBACK: fn(Int) -> Int = invoke;";
-    assert_open_callback_rejected(source, "invoke", List::from_single(Type::Int));
+    use verum_vbc::{
+        intrinsics::{lookup_intrinsic, registry::IntrinsicCallBound},
+        types::TypeId,
+    };
+
+    // These are type-checking fixtures only. Both operations have a registered
+    // (Int) -> Int surface. Guard the distinction used by the source graph,
+    // destructor, and default-argument tests against future registry changes.
+    for (operation, bound) in [
+        ("syscall0", IntrinsicCallBound::Synchronous),
+        ("GPU_SET_DEVICE", IntrinsicCallBound::Unknown),
+    ] {
+        let target = lookup_intrinsic(operation).expect("registered operation").intrinsic;
+        assert_eq!((target.param_count, target.return_count), (1, 1), "{operation}");
+        assert_eq!(target.call_bound_for_operands(&[TypeId::INT]), bound, "{operation}");
+        let declaration = format!(
+            r#"fn invoke(number: Int) -> Int {{ @intrinsic("{operation}", number) }}"#
+        );
+        let accepted = errors(&declaration);
+        assert!(accepted.is_empty(), "{operation}: {accepted:?}");
+        let source = format!("{declaration} static mut CALLBACK: fn(Int) -> Int = invoke;");
+        if bound == IntrinsicCallBound::Unknown {
+            assert_open_callback_rejected(&source, "invoke", List::from_single(Type::Int));
+        } else {
+            let accepted = errors(&source);
+            assert!(accepted.is_empty(), "{operation}: {accepted:?}");
+        }
+    }
 }
 
 #[test]
@@ -218,7 +270,7 @@ fn identity_surfaces_infer_the_same_unsigned_carrier() {
     }
     assert!(errors("meta fn identity<T>() -> UInt64 { @vbc(TYPE_ID, T) }").is_empty());
     assert!(errors("meta fn unsound<T>() -> UInt64 { @vbc(NO_SUCH_TYPE_QUERY, T) }")
-        .iter().any(|error| error.contains("ImpureMetaFunction")));
+        .iter().any(|error| error.contains("InvalidVbcOperation") && error.contains("NO_SUCH_TYPE_QUERY")));
 }
 
 #[test]
@@ -395,5 +447,46 @@ fn direct_replace_intrinsic_applies_checked_slot_write_and_payload_provenance() 
                 .any(|error| error.to_lowercase().contains(&expected_fragment.to_lowercase())),
             "{label}: expected diagnostic containing `{expected_fragment}`, got: {rejected:?}"
         );
+    }
+}
+
+#[test]
+fn unresolved_vbc_selector_is_a_local_type_error_before_codegen() {
+    for (selector, hint) in [
+        ("TENSOR_REDUCE_AL", "TENSOR_REDUCE_ALL"),
+        ("SUM", "TENSOR_GET_SCALAR"),
+        ("NO_SUCH_TYPE_QUERY", "registered"),
+    ] {
+        let source = format!("@vbc({selector}, 1)");
+        let expression = Parser::new(&source).parse_expr().unwrap();
+        let mut checker = TypeChecker::new();
+        checker.register_builtins();
+        let Err(error) = checker.synth_expr(&expression) else {
+            panic!("unexpected acceptance of {selector}");
+        };
+        let span = error.span();
+        assert_eq!(&source[span.start as usize..span.end as usize], selector);
+        let diag = error.to_diagnostic();
+        assert_eq!(diag.code(), Some("E433"));
+        assert!(diag.helps().iter().any(|h| h.message.contains(hint)), "{error:?}");
+    }
+    // The meta-function schema owns the argument form, before name lookup.
+    for selector in ["17", "\"TYPE_ID\""] {
+        let source = format!("@vbc({selector}, Int)");
+        let expression = Parser::new(&source).parse_expr().unwrap();
+        let mut checker = TypeChecker::new();
+        checker.register_builtins();
+        let Err(error) = checker.synth_expr(&expression) else {
+            panic!("unexpected acceptance of {selector}");
+        };
+        let span = error.span();
+        assert_eq!(&source[span.start as usize..span.end as usize], selector);
+        assert_eq!(error.to_diagnostic().code(), Some("E0444"));
+    }
+    for source in ["@vbc(TYPE_ID, Int)", "@vbc(type_id, Int)"] {
+        let expression = Parser::new(source).parse_expr().unwrap();
+        let mut checker = TypeChecker::new();
+        checker.register_builtins();
+        assert_eq!(checker.synth_expr(&expression).unwrap().ty, Type::uint64(), "{source}");
     }
 }

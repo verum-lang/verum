@@ -478,7 +478,7 @@ fn private_callback_alias_checks_capture_cleanup_at_installation() {
     for (cleanup, accepts) in [
         ("self.value = self.value + 1;", true),
         ("later();", false),
-        (r#"@intrinsic("syscall0", 1);"#, false),
+        (r#"@intrinsic("GPU_SET_DEVICE", 1);"#, false),
     ] {
         for statement in [
             "install(move |v: Int| { let x = token.value + v; });",
@@ -687,7 +687,7 @@ fn named_constructor_callbacks_preserve_their_checked_dependencies() {
         static mut OPEN:async fn(Int)->Int = delayed;
         public fn forwarded(n:Int)->Int {local_only(n)}
         public fn make(n:Int)->Int {let mut c=Counter{n}; c.bump(); c.n}
-        public fn opaque(n:Int)->Int {@intrinsic(\"syscall0\",n)}
+        public fn opaque(n:Int)->Int {@intrinsic(\"GPU_SET_DEVICE\",n)}
         public async fn delayed(n:Int)->Int {n}";
     for (body, accepts) in [
         ("let callback:fn(Int)->Int = build; callback(5)", true),
@@ -735,7 +735,7 @@ fn owned_iteration_checks_conversion_next_and_cursor_cleanup() {
             mount core.base.maybe.Maybe; mount core.base.protocols.Drop;
             type Items is {{ n:Int }}; type Cursor<T> is {{ n:Int, stamp:Stamp }};
             type Element is {{ n:Int }}; type Stamp is {{}}; {component_cleanup}
-            fn opaque() {{ @intrinsic("syscall0",73); }}
+            fn opaque() {{ @intrinsic("GPU_SET_DEVICE",73); }}
             implement IntoIterator for Items {{
                 type Item=Element; type IntoIter=Cursor<Element>;
                 fn into_iter(self)->Cursor<Element> {{ {conversion} Cursor {{n:self.n,stamp:Stamp{{}}}} }}
@@ -768,7 +768,7 @@ fn callback_cleanup_checks_the_selected_affine_destructor_and_nested_owners() {
             type affine Handle is {{n: Int}};
             implement Drop for Handle {{fn drop(&mut self) {{{step}}}}}
             type HandleAlias is Handle; type Packet is Data {{ public value:HandleAlias }} | Empty;
-            fn opaque() {{ @intrinsic("syscall0", 1); }}
+            fn opaque() {{ @intrinsic("GPU_SET_DEVICE", 1); }}
             async fn later() {{}}
             fn consume(owner:Packet)->Int {{ 7 }}
             fn create(n:Int)->Packet {{ Data{{value:Handle{{n}}}} }}
@@ -791,7 +791,7 @@ fn a_tuple_protocol_method_keeps_its_body_without_a_returned_value_summary() {
     for (call, accepts) in [("", true), ("later();", false), ("opaque();", false)] {
         let provider = format!(r#"public type Measure is protocol {{fn number(&self)->Int;}};
             async fn later() {{}}
-            fn opaque() {{ @intrinsic("syscall0", 1); }}
+            fn opaque() {{ @intrinsic("GPU_SET_DEVICE", 1); }}
             implement Measure for (Int, Bool) {{
                 fn number(&self)->Int {{
                     let (n, enabled) = *self;
@@ -817,7 +817,7 @@ fn nested_callback_evidence_checks_the_inner_selected_body() {
         let source = format!(r#"mount core.base.protocols.Drop;
             type affine Handle is {{ n: Int }};
             implement Drop for Handle {{ fn drop(&mut self) {{ {cleanup} }} }}
-            fn opaque() {{ @intrinsic("syscall0", 1); }}
+            fn opaque() {{ @intrinsic("GPU_SET_DEVICE", 1); }}
             async fn later() {{}}
             fn cleanup_value(n: Int) -> Int {{ let h = Handle {{ n }}; n }}
             fn invoke<F: fn(Int) -> Int>(f: F, n: Int) -> Int {{ f(n) }}
@@ -846,7 +846,7 @@ fn nested_callback_evidence_checks_the_inner_selected_body() {
 fn moving_an_entire_affine_field_preserves_the_returned_destructor() {
     let provider = r#"mount core.base.protocols.Drop;
         public type affine Guard is { n:Int };
-        implement Drop for Guard { fn drop(&mut self) { @intrinsic("syscall0", 42); } }
+        implement Drop for Guard { fn drop(&mut self) { @intrinsic("GPU_SET_DEVICE", 42); } }
         public type Tagged<T> is { item:T };
         public type Pair<T> is { first:T, second:T };
         implement<T> Tagged<T> { public fn unwrap(self)->T { let Tagged { item } = self; item } }
@@ -867,7 +867,7 @@ fn moving_an_entire_affine_field_preserves_the_returned_destructor() {
 
 #[test]
 fn nested_sum_fields_retire_the_declared_owner() {
-    for (cleanup, accepts) in [("", true), ("@intrinsic(\"syscall0\", 17);", false)] {
+    for (cleanup, accepts) in [("", true), ("@intrinsic(\"GPU_SET_DEVICE\", 17);", false)] {
         for case in ["Named { public field: Slot<Int> }", "Single(Slot<Int>)", "Pair(Slot<Int>, Bool)"] {
             let provider = format!(r#"mount core.base.protocols.Drop;
                 public type Slot<T> is Vacant | Occupied(T);
@@ -889,7 +889,8 @@ fn nested_sum_fields_retire_the_declared_owner() {
 fn inserting_the_prelude_checks_the_selected_neighbouring_function() {
     for (body, accepts) in [
         ("let step = n + 1; step", true),
-        ("@intrinsic(\"syscall0\", n); n", false),
+        ("@intrinsic(\"syscall0\", n); n", true),
+        ("@intrinsic(\"GPU_SET_DEVICE\", n); n", false),
     ] {
         let provider = format!("fn step(n:Int)->Int {{ {body} }}
             public fn dispatch(n:Int)->Int {{ let ticket = n; step(ticket) }}");
@@ -902,12 +903,28 @@ fn inserting_the_prelude_checks_the_selected_neighbouring_function() {
 }
 
 #[test]
+fn discarded_scalar_results_preserve_the_operation_and_operand_obligations() {
+    let client = "mount provider.dispatch; fn verify() { let task: fn(Int)->Int = dispatch; }";
+    for (body, accepts) in [
+        ("@vbc(syscall1, n, n); n", true),
+        (r#"let unused = @intrinsic("syscall0", n); n"#, true),
+        (r#"let unused: Int = @intrinsic("GPU_SET_DEVICE", n); n"#, false),
+        (r#"@intrinsic("syscall0", opaque(n)); n"#, false),
+    ] {
+        let provider = format!(r#"
+            fn opaque(n:Int)->Int {{ @intrinsic("GPU_SET_DEVICE", n) }}
+            public fn dispatch(n:Int)->Int {{ {body} }}"#);
+        assert_callback_check(registry(&[("provider", &provider), ("client", client)]), accepts, body);
+    }
+}
+
+#[test]
 fn an_owned_recursive_element_preserves_every_reachable_destructor() {
     let protocols = "public type Drop is protocol { fn drop(&mut self); };";
     let lists = "public type List<T> is { count:Int };";
     for (declaration, target, cleanup, accepts) in [
         ("Tree is End(LeafValue) | Children(List<Tree>);", "Tree", "", true),
-        ("Tree is End(LeafValue) | Children(List<Tree>);", "Tree", "@intrinsic(\"syscall0\", 17);", false),
+        ("Tree is End(LeafValue) | Children(List<Tree>);", "Tree", "@intrinsic(\"GPU_SET_DEVICE\", 17);", false),
         ("Tree is End(LeafValue) | Children(List<Tree>);", "Tree", "later();", false),
         ("Tree<T> is End(T) | Children(List<Tree<(T,T)>>);", "Tree<Int>", "", false),
     ] {
@@ -938,7 +955,7 @@ fn an_owned_recursive_element_preserves_every_reachable_destructor() {
 fn parenthesized_temporaries_retain_the_selected_cleanup() {
     let protocol = "public type Drop is protocol { fn drop(&mut self); };";
     let client = "mount provider.inspect; fn select() { let callback:fn(Int)->Int = inspect; }";
-    for (drop_body, accepts) in [("", true), ("@intrinsic(\"syscall0\", self.n);", false)] {
+    for (drop_body, accepts) in [("", true), ("@intrinsic(\"GPU_SET_DEVICE\", self.n);", false)] {
         for value in ["Ticket{n}", "(Ticket{n})", "((Ticket{n}))"] {
             let provider = format!("mount core.base.protocols.Drop;
                 type Ticket is {{ n:Int }};
@@ -1045,7 +1062,7 @@ fn a_closure_can_pass_two_transferred_fields_to_its_callback() {
 #[test]
 fn a_matched_temporary_retires_only_the_payload_that_stays_in_the_callback() {
     let protocol = "public type Drop is protocol { fn drop(&mut self); };";
-    for (drop_body, can_retire) in [("", true), ("@intrinsic(\"syscall0\", self.n);", false), ("later();", false)] {
+    for (drop_body, can_retire) in [("", true), ("@intrinsic(\"GPU_SET_DEVICE\", self.n);", false), ("later();", false)] {
         let provider = format!("mount core.base.protocols.Drop;
             public type affine Ticket is {{ n:Int }};
             async fn later() {{}}
@@ -1125,7 +1142,7 @@ fn returning_a_copy_of_a_callback_table_keeps_its_captures_alive() {
         public type Table is { call:fn(Int)->Int };
         public type Receiver is { tag:Int, table:Table };
         public type Custom is { table:Table };
-        implement Drop for Custom { fn drop(&mut self) { @intrinsic("syscall0", 17); } }
+        implement Drop for Custom { fn drop(&mut self) { @intrinsic("GPU_SET_DEVICE", 17); } }
         public type Owned is { custom:Custom };
         public fn store(tag:Int, input:Table)->Receiver { Receiver{tag,table:input} }
         public fn discard(input:Table)->Int { let gone=store(1,input); 7 }
@@ -1165,7 +1182,7 @@ fn returning_a_copy_of_a_callback_table_keeps_its_captures_alive() {
 #[test]
 fn closure_invocations_retire_their_own_parameters() {
     let protocols = "public type Drop is protocol { fn drop(&mut self); };";
-    for (drop_body, can_drop) in [("", true), ("later();", false), ("@intrinsic(\"syscall0\", 17);", false)] {
+    for (drop_body, can_drop) in [("", true), ("later();", false), ("@intrinsic(\"GPU_SET_DEVICE\", 17);", false)] {
         let provider = format!("mount core.base.protocols.Drop;
             public type Owner is {{ public n:Int }};
             public type Stored is {{ public value:Owner }};
@@ -1418,7 +1435,7 @@ fn immutable_callable_uses_retain_their_own_capture_cleanup() {
     for (cleanup, synchronous) in [
         ("self.line = self.line + 1;", true),
         ("pending_cleanup();", false),
-        ("@intrinsic(\"syscall0\", 1);", false),
+        ("@intrinsic(\"GPU_SET_DEVICE\", 1);", false),
     ] {
         for body in [
             "consume(move |i: Int| marker.line + i)",
@@ -1505,7 +1522,7 @@ fn snapshots_preserve_the_generic_sum_owner_and_its_payload_obligations() {
         ("fn(Int) -> Int", "", false),
         ("Token", "self.line = self.line + 1;", true),
         ("Token", "pending_cleanup();", false),
-        ("Token", r#"@intrinsic("syscall0", 1);"#, false),
+        ("Token", r#"@intrinsic("GPU_SET_DEVICE", 1);"#, false),
     ] {
         for (modifier, read) in [("", "STORED"), ("mut ", "unsafe { STORED }")] {
             let provider = format!(r#"
@@ -1567,7 +1584,7 @@ fn retiring_a_fresh_slot_requires_the_selected_installation_and_all_its_captures
         (synchronous, "", "slot", "slot", "owner", true),
         (synchronous, "", "slot", "slot", "_", true),
         ("pending_cleanup();", "", "slot", "slot", "owner", false),
-        (r#"@intrinsic("syscall0", 1);"#, "", "slot", "slot", "owner", false),
+        (r#"@intrinsic("GPU_SET_DEVICE", 1);"#, "", "slot", "slot", "owner", false),
         (synchronous, "", "slot", "slot", "mut owner", false),
         (synchronous, "", "other", "other", "owner", false),
         (synchronous, "", "other", "slot", "owner", false),
@@ -1624,7 +1641,7 @@ fn explicit_slot_retirement_tracks_the_selected_owner_not_the_consumer_name() {
         (sync, "let owner = Heap.store(action); { let owner = foreign(); consume(owner); };", "", "slot", false),
         ("pending_cleanup();", local, "", "slot", false),
         ("pending_cleanup();", direct, "", "slot", false),
-        (r#"@intrinsic("syscall0", 1);"#, local, "", "slot", false),
+        (r#"@intrinsic("GPU_SET_DEVICE", 1);"#, local, "", "slot", false),
         (sync, direct, "pending_cleanup();", "slot", false),
         (sync, local, "pending_cleanup();", "slot", false),
         (sync, local, "", "other", false),
@@ -1681,7 +1698,7 @@ fn generic_cleanup_uses_the_declaring_scope_of_each_value_argument() {
         ("public", "retire(line, slot);", "", "", true),
         ("", "retire(line, slot);", "self.line = self.line + 1;", "", true),
         ("", "retire(slot, line);", "later();", "", false),
-        ("", "retire(line, slot);", r#"@intrinsic("syscall0", 1);"#, "", false),
+        ("", "retire(line, slot);", r#"@intrinsic("GPU_SET_DEVICE", 1);"#, "", false),
         ("", "retire(slot, line);", "", "wait_for_value();", false),
         ("", "retire(slot, line); retire(line, pending);", "", "", false),
         ("", "retire(pending, slot);", "", "", false),

@@ -1718,6 +1718,21 @@ impl OpcodeType {
 }
 
 impl Intrinsic {
+    /// The selector takes the syscall number followed by zero to six Int
+    /// words. The raw result, including a negative errno, is another Int.
+    /// Keep this separate from opcode_signature: a first-class syscall
+    /// declaration still goes through the permission-bearing dispatch path.
+    pub fn raw_syscall_signature(&self) -> Option<(&'static [OpcodeType], OpcodeType)> {
+        let CodegenStrategy::OpcodeWithMode(Opcode::SyscallLinux, mode @ 0..=6) = self.strategy
+            else { return None; };
+        if self.param_count != mode + 1 || self.return_count != 1 {
+            return None;
+        }
+        const WORD: OpcodeType = OpcodeType::Scalar(crate::types::TypeId::INT);
+        const WORDS: [OpcodeType; 7] = [WORD; 7];
+        Some((&WORDS[..usize::from(self.param_count)], WORD))
+    }
+
     /// Fixed source ABI for operations that can also be invoked as values.
     pub fn opcode_signature(&self) -> Option<(&'static [OpcodeType], OpcodeType)> {
         use crate::instruction::SysSubOpcode;
@@ -1799,7 +1814,7 @@ impl Intrinsic {
         result: Option<&crate::types::TypeRef>,
         carrier: impl Fn(crate::types::TypeId) -> Option<verum_common::well_known_types::WellKnownType>,
     ) -> Option<(SignaturePart, verum_common::Text)> {
-        let (arguments, ret) = self.opcode_signature()?;
+        let (arguments, ret) = self.raw_syscall_signature().or_else(|| self.opcode_signature())?;
         #[cfg(feature = "codegen")]
         let parameter = SignaturePart::Parameter;
         #[cfg(not(feature = "codegen"))]
@@ -1945,6 +1960,10 @@ impl Intrinsic {
 
     /// The operation, not its surface spelling or `Pure` hint, owns this bound.
     pub fn call_bound(&self) -> IntrinsicCallBound {
+        // A kernel trap returns directly on the calling thread's stack.
+        if self.raw_syscall_signature().is_some() {
+            return IntrinsicCallBound::Synchronous;
+        }
         match self.strategy {
             CodegenStrategy::CompileTimeConstant | CodegenStrategy::IntegerConstant(_)
             | CodegenStrategy::TargetHasAtomic | CodegenStrategy::TargetHasFeature
@@ -2105,10 +2124,6 @@ impl Intrinsic {
             // Both tiers read the calling thread's identifier without
             // entering a scheduler or invoking a callback.
             | CodegenStrategy::InlineSequence(InlineSequenceId::SysGettid)
-            // Direct Linux syscalls (0..=6 args) trap into the kernel and
-            // return directly on the calling thread's stack without entering
-            // a Verum async scheduler or invoking user callbacks.
-            | CodegenStrategy::OpcodeWithMode(Opcode::SyscallLinux, 0..=6)
             // Tape recording and reverse replay run to completion on the
             // caller's stack. They may allocate, change tape state or fail.
             | CodegenStrategy::DirectOpcode(Opcode::GradBegin | Opcode::GradEnd)

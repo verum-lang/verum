@@ -2163,6 +2163,33 @@ let squares = [1, 2, 3].map(square);"#
     );
 
     map.insert(
+        "E433".into(),
+        ErrorExplanation {
+            code: "E433".into(),
+            title: "Unknown @vbc operation".into(),
+            description: "The first argument of @vbc selects an operation registered in this compiler. The checker resolves this name before lowering the call, even inside a branch that will never run.".into(),
+            examples: List::from_single(Example {
+                description: "A misspelled type query".into(),
+                code: "fn identity() -> UInt64 { @vbc(TYPE_I, Int) }".into(),
+                correct: Some("fn identity() -> UInt64 { @vbc(TYPE_ID, Int) }".into()),
+            }),
+            solutions: List::from_iter([
+                Solution {
+                    title: "Check the selector".into(),
+                    description: "Use an unquoted identifier. Confirm the operand and result types before accepting a spelling suggestion. For application code prefer the public library operation.".into(),
+                    code: None,
+                },
+                Solution {
+                    title: "Migrate old tensor code".into(),
+                    description: "SUM was retired. TENSOR_REDUCE_ALL produces rank-zero tensor storage. Use TENSOR_GET_SCALAR at index zero to read its value, then rebuild the bytecode with the matching standard library.".into(),
+                    code: None,
+                },
+            ]),
+            see_also: List::from_iter(["E0443".into(), "E0444".into()]),
+        },
+    );
+
+    map.insert(
         "E404".into(),
         ErrorExplanation {
             code: "E404".into(),

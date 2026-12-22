@@ -303,6 +303,15 @@ fn test_explanation_e0310() {
 }
 
 #[test]
+fn vbc_selector_explanation_includes_a_checked_form_and_migration() {
+    let article = get_explanation("E433").unwrap();
+    let rendered = render_explanation(article, false);
+    assert!(rendered.contains("TYPE_ID"));
+    assert!(rendered.contains("TENSOR_REDUCE_ALL"));
+    assert!(rendered.contains("TENSOR_GET_SCALAR"));
+}
+
+#[test]
 fn test_explanation_not_found() {
     let explanation = get_explanation("E9999");
     assert!(explanation.is_none());

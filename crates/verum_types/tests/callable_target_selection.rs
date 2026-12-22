@@ -158,7 +158,7 @@ fn an_async_static_body_requires_both_known_operations_and_concrete_input_cleanu
         type Batch<T> is { item: T };
         implement<T> Batch<T> {
             public async fn later(item: T) -> Int { 17 }
-            public async fn opaque(item: T) -> Int { @intrinsic("syscall0", 1); 17 }
+            public async fn opaque(item: T) -> Int { @intrinsic("GPU_SET_DEVICE", 1); 17 }
         }
         type Counts is Batch<Int>;
         type Jobs is Batch<fn(Int) -> Int>;

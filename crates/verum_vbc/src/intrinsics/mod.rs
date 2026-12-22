@@ -42,6 +42,7 @@ pub mod expand;
 #[cfg(feature = "codegen")]
 pub mod lowering;
 pub mod registry;
+pub mod source;
 
 #[cfg(feature = "codegen")]
 pub use lowering::IntrinsicLowering;

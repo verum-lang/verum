@@ -9,12 +9,52 @@ use super::atomic_access::AtomicAccess;
 mod split_slices;
 
 pub(super) fn intrinsic_operation_name(surface: &str, args: &[Expr]) -> Option<Text> {
-    match (surface, &args.first()?.kind) {
-        ("intrinsic", ExprKind::Literal(verum_ast::Literal {
-            kind: verum_ast::LiteralKind::Text(name), ..
-        })) => Some(name.as_str().into()),
-        ("vbc", ExprKind::Path(path)) => path.as_ident().map(|name| name.name.clone()),
-        _ => None,
+    verum_vbc::intrinsics::source::operand_name(surface, args.first()?)
+        .map(|name| Text::from(name.as_ref()))
+}
+
+/// Diagnose an invalid opcode before its arguments are lowered. Only
+/// suggest a unique nearest registered name and bound work on long tokens.
+pub(super) fn invalid_vbc_operation(name: Option<&str>, span: verum_ast::Span) -> crate::TypeError {
+    use verum_vbc::intrinsics::{INTRINSIC_REGISTRY, source::CELL_OPERATIONS};
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return crate::TypeError::InvalidVbcOperation {
+            message: "expected an operation name as the first argument of `@vbc`".into(),
+            help: "Supply a registered opcode identifier without quotes.".into(),
+            span,
+        };
+    };
+    let help: Text = if name == "SUM" {
+        "Use `TENSOR_REDUCE_ALL` with the sum operation and read element zero with `TENSOR_GET_SCALAR`. Rebuild old bytecode.".into()
+    } else {
+        let mut closest = None;
+        if (3..=96).contains(&name.len()) {
+            let mut distance = verum_diagnostics::name_distance::EditDistance::new(name);
+            let mut bound = if name.len() < 6 { 1 } else { 2 };
+            let mut tied = false;
+            for candidate in INTRINSIC_REGISTRY.names().chain(CELL_OPERATIONS.iter().copied()) {
+                if let Some(d) = distance.within(candidate, bound) {
+                    if d < bound || closest.is_none() {
+                        closest = Some(candidate);
+                        bound = d;
+                        tied = false;
+                    } else if closest != Some(candidate) {
+                        tied = true;
+                    }
+                }
+            }
+            if tied { closest = None; }
+        }
+        match closest {
+            Some(candidate) => format!("Did you mean `{candidate}`?").into(),
+            None => "Check the spelling and use an operation registered for this compiler version.".into(),
+        }
+    };
+    let mut shown = Text::new();
+    for ch in name.chars().take(96) { shown.push(ch); }
+    let suffix = if shown.len() < name.len() { "…" } else { "" };
+    crate::TypeError::InvalidVbcOperation {
+        message: format!("unknown `@vbc` operation `{shown}{suffix}`").into(), help, span,
     }
 }
 

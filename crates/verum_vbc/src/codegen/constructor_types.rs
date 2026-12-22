@@ -1170,7 +1170,7 @@ impl VbcCodegen {
     pub(super) fn result_directed_intrinsic(expr: &Expr) -> bool {
         let ExprKind::MetaFunction { name, args, .. } = &Self::normalized_place(expr).kind else { return false; };
         args.first()
-            .and_then(|operand| Self::intrinsic_operand_name(name.as_str(), operand))
+            .and_then(|operand| crate::intrinsics::source::operand_name(name.as_str(), operand))
             .and_then(|name| crate::intrinsics::lookup_intrinsic(name.as_ref()))
             .is_some_and(|info| matches!(
                 info.intrinsic.strategy,

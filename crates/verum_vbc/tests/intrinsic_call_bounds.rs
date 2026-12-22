@@ -269,6 +269,28 @@ fn pointer_address_operations_exclude_suspension_without_certifying_the_pointee(
 }
 
 #[test]
+fn syscall_shape_comes_from_the_registered_mode() {
+    use verum_vbc::{intrinsics::registry::OpcodeType::Scalar, types::TypeId};
+
+    for mode in 0..=6 {
+        let name = format!("syscall{mode}");
+        let mut operation = lookup_intrinsic(&name).unwrap().intrinsic.clone();
+        operation.name = "renamed_operation";
+        let (words, result) = operation.raw_syscall_signature().unwrap();
+        assert_eq!(words.len(), mode + 1);
+        assert!(words.iter().all(|word| matches!(word, Scalar(TypeId::INT))));
+        assert!(matches!(result, Scalar(TypeId::INT)));
+        operation.param_count -= 1;
+        assert!(operation.raw_syscall_signature().is_none());
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Unknown);
+        operation.param_count += 1;
+        operation.return_count = 0;
+        assert!(operation.raw_syscall_signature().is_none());
+        assert_eq!(operation.call_bound(), IntrinsicCallBound::Unknown);
+    }
+}
+
+#[test]
 fn slice_pointer_and_linux_syscalls_exclude_suspension_only_for_valid_arities() {
     use verum_vbc::instruction::Opcode;
 

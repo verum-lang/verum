@@ -15,7 +15,7 @@ impl TypeChecker {
     // still need independent witnesses, resolved after checking the call.
     fn fixed_scalar_signature(
         operation: &verum_vbc::intrinsics::registry::Intrinsic,
-    ) -> Option<(TypeId, Type, Type)> {
+    ) -> Option<(usize, TypeId, Type, Type)> {
         use verum_vbc::intrinsics::registry::OpcodeType::Scalar;
 
         fn representation(id: TypeId) -> Option<Type> {
@@ -28,11 +28,16 @@ impl TypeChecker {
             }
         }
 
+        // Discarded expressions have no result context. Their checked type
+        // still determines which cleanup the selected callback must prove.
+        if let Some((words, Scalar(TypeId::INT))) = operation.raw_syscall_signature() {
+            return Some((words.len(), TypeId::INT, Type::Int, Type::Int));
+        }
         let ([Scalar(input)], Scalar(output)) = operation.opcode_signature()? else {
             return None;
         };
         let (source, result) = (representation(*input)?, representation(output)?);
-        Some((*input, source, result))
+        Some((1, *input, source, result))
     }
 
     // Before publishing either the source name or the opcode name, validate
@@ -90,17 +95,23 @@ impl TypeChecker {
         args: &[verum_ast::Expr],
         span: Span,
     ) -> Option<Result<Type>> {
-        let (input, source, result) = Self::fixed_scalar_signature(operation)?;
-        let [_, value] = args else {
-            return Some(Err(TypeError::wrong_arg_count(
-                operation.name.into(),
-                1,
-                args.len().saturating_sub(1),
-                span,
-            )));
-        };
+        let (arity, input, source, result) = Self::fixed_scalar_signature(operation)?;
+        if args.len() != arity + 1 {
+            let actual = args.len().saturating_sub(1);
+            let noun = if arity == 1 { "operand" } else { "operands" };
+            return Some(Err(TypeError::OtherWithCodeSpanned {
+                code: "E0443".into(),
+                msg: format!(
+                    "operation `{}` requires {arity} {noun} of type `{source}` after the selector, found {actual}",
+                    operation.name,
+                ).into(),
+                span: args.get(arity + 1).map_or(span, |extra| extra.span),
+            }));
+        }
         Some(
-            self.check_fixed_operand(value, &source, input)
+            args[1..]
+                .iter()
+                .try_for_each(|value| self.check_fixed_operand(value, &source, input))
                 .map(|_| result),
         )
     }
@@ -121,12 +132,17 @@ impl TypeChecker {
         let ExprKind::MetaFunction { name, args, .. } = &expr.kind else {
             return Ok(());
         };
-        let Some(([Scalar(_)], Scalar(output))) =
-            super::callable_properties::intrinsic_operation_name(name.name.as_str(), args)
-                .and_then(|key| lookup_intrinsic(&key))
-                .and_then(|info| info.intrinsic.opcode_signature())
+        let Some(info) = super::callable_properties::intrinsic_operation_name(name.name.as_str(), args)
+            .and_then(|key| lookup_intrinsic(&key))
         else {
             return Ok(());
+        };
+        let output = match info.intrinsic.raw_syscall_signature() {
+            Some((_, Scalar(output))) => output,
+            _ => match info.intrinsic.opcode_signature() {
+                Some(([Scalar(_)], Scalar(output))) => output,
+                _ => return Ok(()),
+            },
         };
         let expected = self
             .unifier

@@ -12506,9 +12506,17 @@ impl TypeChecker {
         expr: &Expr,
     ) -> Result<Type> {
         use ExprKind::*;
-        if let Some(operation) = super::callable_properties::intrinsic_operation_name(name.name.as_str(), args)
-            .and_then(|operation| verum_vbc::intrinsics::lookup_intrinsic(&operation))
+        let selector = super::callable_properties::intrinsic_operation_name(name.name.as_str(), args);
+        let resolved = selector.as_ref().and_then(|op| verum_vbc::intrinsics::lookup_intrinsic(op));
+        if name.name.as_str() == "vbc" && resolved.is_none()
+            && !selector.as_ref().is_some_and(|op| verum_vbc::intrinsics::source::CELL_OPERATIONS.contains(&op.as_str()))
         {
+            let span = args.first().map_or(expr.span, |arg| arg.span);
+            return Err(super::callable_properties::invalid_vbc_operation(
+                selector.as_ref().map(|op| op.as_str()), span,
+            ));
+        }
+        if let Some(operation) = resolved {
             use verum_vbc::{
                 instruction::{Opcode, TypeInspection},
                 intrinsics::registry::{CodegenStrategy, InlineSequenceId},

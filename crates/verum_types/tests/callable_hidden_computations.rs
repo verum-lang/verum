@@ -40,7 +40,7 @@ fn a_local_wrapper_retains_the_default_computation() {
 #[test]
 fn synchronous_callback_cannot_hide_an_unknown_default() {
     let errors = check(r#"
-        fn leaf(value:Int=@intrinsic("syscall0",73))->Int {value}
+        fn leaf(value:Int=@intrinsic("GPU_SET_DEVICE",73))->Int {value}
         fn wrapper()->Int {leaf()}
         fn invoke<F:fn()->Int>(operation:F)->Int {operation()}
         fn caller()->Int {invoke(wrapper)}

@@ -287,6 +287,9 @@ impl From<TypeError> for VerumError {
                 // The unified error currently has no structured span carrier.
                 message: format!("invalid universe annotation at {span}: {message}").into(),
             },
+            TypeError::InvalidVbcOperation { message, help, span } => VerumError::Other {
+                message: format!("E433 {message} at {span}. {help}").into(),
+            },
             TypeError::OtherWithCode { msg, .. } => VerumError::Other {
                 message: msg.clone(),
             },

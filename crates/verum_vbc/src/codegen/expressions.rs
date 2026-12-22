@@ -38133,24 +38133,6 @@ impl VbcCodegen {
         Ok(Some(dest))
     }
 
-    pub(super) fn intrinsic_operand_name<'a>(
-        spelling: &str, operand: &'a Expr,
-    ) -> Option<std::borrow::Cow<'a, str>> {
-        match (spelling, &operand.kind) {
-            ("intrinsic" | "vbc", ExprKind::Literal(lit)) => match &lit.kind {
-                LiteralKind::Text(text) => Some(text.as_str().into()),
-                _ => None,
-            },
-            ("vbc", ExprKind::Path(path)) => Some(std::borrow::Cow::Owned(path.segments.iter()
-                .filter_map(|segment| match segment {
-                    verum_ast::PathSegment::Name(name) => Some(name.as_str()),
-                    _ => None,
-                })
-                .collect::<verum_common::List<_>>().join("_").into())),
-            _ => None,
-        }
-    }
-
     /// Compiles @intrinsic("name", args...) call.
     ///
     /// Maps the intrinsic name to optimal VBC instruction sequences using
@@ -38165,7 +38147,7 @@ impl VbcCodegen {
         // An unchecked AST can bypass the parser and the meta-function
         // argument check. Only a literal names an operation in the registry.
         let name = args.first()
-            .and_then(|op| Self::intrinsic_operand_name("intrinsic", op))
+            .and_then(|op| crate::intrinsics::source::operand_name("intrinsic", op))
             .ok_or_else(|| CodegenError::unsupported_expr(
                 "@intrinsic requires a literal Text operation name",
             ).at_source(args.first().map_or(expr_span, |op| op.span)))?;
@@ -38366,8 +38348,9 @@ impl VbcCodegen {
         expr_span: verum_ast::Span,
         demand: ResultDemand,
     ) -> CodegenResult<Option<Reg>> {
-        let intrinsic_name = args.first().and_then(|op| Self::intrinsic_operand_name("vbc", op))
-            .ok_or_else(|| CodegenError::unsupported_expr("@vbc requires an operation name"))?
+        let intrinsic_name = args.first().and_then(|op| crate::intrinsics::source::operand_name("vbc", op))
+            .ok_or_else(|| CodegenError::unsupported_expr("@vbc requires an operation identifier")
+                .at_source(args.first().map_or(expr_span, |op| op.span)))?
             .into_owned();
 
         // **Cell-family interior-mutability intrinsics.**
@@ -38383,18 +38366,7 @@ impl VbcCodegen {
         // specific carrier type (Cell vs RefCell vs OnceCell): the
         // intrinsic *name* is the contract; the receiver's runtime
         // type is whatever its descriptor says.
-        if matches!(
-            intrinsic_name.as_str(),
-            "CELL_SET"
-                | "REFCELL_SET"
-                | "REFCELL_REPLACE"
-                | "ONCECELL_SET"
-                | "ONCECELL_TAKE"
-                | "REFCELL_BORROW"
-                | "REFCELL_BORROW_MUT"
-                | "LAZYCELL_FORCE"
-                | "LAZYCELL_INIT"
-        ) {
+        if crate::intrinsics::source::CELL_OPERATIONS.contains(&intrinsic_name.as_str()) {
             return self.compile_cell_intrinsic(&intrinsic_name, args, dest);
         }
 

@@ -493,7 +493,7 @@ fn checked_method_contracts_reach_static_and_instance_callers() {
 fn checked_method_contracts_do_not_leak_to_sibling_owners() {
     for marker in ["async ", ""] {
         let body = if marker.is_empty() {
-            "@intrinsic(\"syscall0\", value); Event.Value(value)"
+            "@intrinsic(\"GPU_SET_DEVICE\", value); Event.Value(value)"
         } else { "Event.Value(value)" };
         let source = format!(
             "type Event is Value(Int); type First is (); type Second is ();
