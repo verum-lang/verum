@@ -1,0 +1,25 @@
+// @test: typecheck-pass
+// @level: L2
+// @tier: 0
+// @tags: contexts, using, warnings, tail-expression
+// @description: Only the function that ignores the clock should report an unused context.
+// @expected-warning-count: 1
+// @expected-warning: "never used in function 'constant_time'"
+
+context Clock {
+    fn now(&self) -> Int;
+}
+
+fn timestamp() -> Int using [Clock] {
+    Clock.now()
+}
+
+fn forwarded_timestamp() -> Int using [Clock] {
+    timestamp()
+}
+
+fn constant_time() -> Int using [Clock] {
+    0
+}
+
+fn main() {}

@@ -6,7 +6,9 @@ use verum_ast::{
     decl::ImplItemKind,
     mount_paths::{MountPathKind, mount_paths},
 };
-use verum_common::{List, Map, Set, Text, qualified_name::qualify_module_name};
+use verum_common::{
+    List, Map, Set, Text, qualified_name::qualify_module_name, well_known_types::WellKnownType,
+};
 use verum_modules::{
     ExportKind, ModulePath, ModuleRegistry, imports::path_to_module_path_resolved,
 };
@@ -225,6 +227,29 @@ impl ContextValidationPhase {
             let Some(source) = registry.get_by_path_aliased(&path) else {
                 continue;
             };
+            // A published prelude name may be renamed. Only the actual
+            // defining module can establish the language List item type.
+            for (name, alias) in &names {
+                if !blocked.contains(alias)
+                    && let Some(export) = source.exports.get(name)
+                    && export.kind == ExportKind::Type
+                    && export.visibility == Visibility::Public
+                    && export.original_name.as_ref().unwrap_or(name).as_str()
+                        == WellKnownType::List.as_str()
+                    && let Some(origin) = registry.get(export.source_module)
+                    && WellKnownType::List
+                        .canonical_archive_modules()
+                        .contains(&origin.path.to_string().as_str())
+                    && origin.ast.items.iter().any(|item| {
+                        matches!(&item.kind, ItemKind::Type(ty)
+                        if ty.name.as_str() == WellKnownType::List.as_str()
+                            && ty.visibility == Visibility::Public && ty.generics.len() == 1
+                            && matches!(ty.body, verum_ast::TypeDeclBody::Record(_)))
+                    })
+                {
+                    self.mounted_methods.entry(alias.clone()).or_default().list = true;
+                }
+            }
             let functions: List<_> = source
                 .ast
                 .items
@@ -289,6 +314,7 @@ impl ContextValidationPhase {
                     self.mounted_methods
                         .entry(alias.clone())
                         .or_default()
+                        .signatures
                         .insert(
                             f.name.name.clone(),
                             methods::Signature {

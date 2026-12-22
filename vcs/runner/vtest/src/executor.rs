@@ -1156,10 +1156,7 @@ impl Executor {
         match self.run_compiler_phase(directives, tier, "check").await {
             Ok(output) => {
                 if output.exit_code == Some(0) {
-                    TestOutcome::Pass {
-                        tier,
-                        duration: start.elapsed(),
-                    }
+                    self.typecheck_success(directives, tier, start, &output.stderr)
                 } else {
                     TestOutcome::Fail {
                         tier,
@@ -1323,33 +1320,7 @@ impl Executor {
         };
 
         match result {
-            Ok(()) => {
-                // A passing typecheck must still honour its warning
-                // assertions — before this check existed these
-                // directives were parsed and silently ignored.
-                // (Filed as T0648, whose ID was folded into T0394 by a
-                // 2026-07-31 pool consolidation; the work landed HERE,
-                // so the id is history rather than an owner.)
-                if let Err(reason) = self.check_expected_warnings(
-                    &diagnostics_str,
-                    &directives.expected_warnings,
-                    directives.expected_warning_count,
-                ) {
-                    return TestOutcome::Fail {
-                        tier,
-                        reason: format!("Typecheck passed but {}", reason).into(),
-                        expected: Some(
-                            format!("{:?}", directives.expected_warnings).into(),
-                        ),
-                        actual: Some(diagnostics_str.into()),
-                        duration: start.elapsed(),
-                    };
-                }
-                TestOutcome::Pass {
-                    tier,
-                    duration: start.elapsed(),
-                }
-            }
+            Ok(()) => self.typecheck_success(directives, tier, start, &diagnostics_str),
             Err(e) => {
                 // Collect error output from session diagnostics
                 let error_output = format!("{}", e);
@@ -3241,13 +3212,33 @@ impl Executor {
     }
 
     /// Check if actual errors match expected errors.
-    /// Warning twin of `check_expected_errors` — `@expected-warning`
-    /// / `@expected-warning-count` were parsed and never compared, so the
-    /// five .vr tests carrying them could not fail on their warning
-    /// assertions. Same matching ladder (structured parse first,
-    /// string-match fallback); counts compare against parsed
-    /// warning-severity records. Returns `Err(reason)` naming exactly
-    /// what was missing.
+    /// Successful library and process checks enforce identical warning assertions.
+    fn typecheck_success(
+        &self,
+        directives: &TestDirectives,
+        tier: Tier,
+        start: Instant,
+        diagnostics: &str,
+    ) -> TestOutcome {
+        if let Err(reason) = self.check_expected_warnings(
+            diagnostics,
+            &directives.expected_warnings,
+            directives.expected_warning_count,
+        ) {
+            return TestOutcome::Fail {
+                tier,
+                reason: format!("Typecheck passed but {reason}").into(),
+                expected: Some(format!("{:?}", directives.expected_warnings).into()),
+                actual: Some(diagnostics.into()),
+                duration: start.elapsed(),
+            };
+        }
+        TestOutcome::Pass {
+            tier,
+            duration: start.elapsed(),
+        }
+    }
+
     fn check_expected_warnings(
         &self,
         diagnostics: &str,
@@ -3271,8 +3262,9 @@ impl Executor {
             }
         }
         for exp in expected {
-            let found = actual.iter().any(|a| a.matches(exp));
-            if !found && !exp.matches_stderr(diagnostics) {
+            // Source excerpts, status lines, notes and other severities
+            // cannot satisfy a warning assertion, even an unqualified "any".
+            if !actual.iter().any(|a| a.severity == "warning" && a.matches(exp)) {
                 return Err(format!(
                     "expected warning {:?} not present in diagnostics",
                     exp

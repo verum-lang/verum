@@ -956,10 +956,13 @@ impl ContextValidationPhase {
                 .build();
             warnings.push(diag);
         }
+        let protocol_obligation = !declared_contexts.is_subset(&used_contexts)
+            && owner.is_some_and(|block| methods::repeats_protocol_interface(methods, block, func));
         for declared in &declared_contexts {
             if !used_contexts.contains(declared)
                 && !declared.as_str().is_empty()
                 && !module_inherited.contains(declared)
+                && !protocol_obligation
             {
                 let diag = DiagnosticBuilder::warning()
                     .message(format!(

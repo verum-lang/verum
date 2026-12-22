@@ -47,6 +47,11 @@ use crate::phases::type_error_to_diagnostic;
 
 use super::CompilationPipeline;
 
+enum ContextWarnings {
+    Trace,
+    Session,
+}
+
 impl<'s> CompilationPipeline<'s> {
     /// Source registration records both successful and failed lookups. Install
     /// the session's registry before the first declaration can be elaborated,
@@ -1493,18 +1498,37 @@ impl<'s> CompilationPipeline<'s> {
 
     // Two-tier execution: Interpreter (fast startup, full CBGR) and AOT (LLVM, 50-90% check elimination).
 
-    /// Phase 4b: FFI Boundary Validation
     /// Phase 4c: Context System Validation
     ///
-    /// Validates context usage: undeclared contexts, unprovided contexts,
-    /// negative context violations (direct + transitive), and conflicts.
-    /// Runs as warnings for now (errors would break existing code that
-    /// doesn't yet declare all contexts).
+    /// Build, run and bake retain their existing warning trace. Checks use
+    /// the session as their sole sink, including for cached project results.
     pub(super) fn validate_context_local(
         session: &crate::Session,
         module: &Module,
         owner: &str,
         metadata: Option<&super::StdlibMetadataState>,
+    ) -> Vec<verum_diagnostics::Diagnostic> {
+        Self::context_diagnostics(session, module, owner, metadata, ContextWarnings::Trace)
+    }
+
+    pub(super) fn check_context_for_owner(&self, module: &Module, owner: &str) {
+        for diagnostic in Self::context_diagnostics(
+            self.session,
+            module,
+            owner,
+            Some(&self.stdlib_metadata),
+            ContextWarnings::Session,
+        ) {
+            self.session.emit_diagnostic(diagnostic);
+        }
+    }
+
+    fn context_diagnostics(
+        session: &crate::Session,
+        module: &Module,
+        owner: &str,
+        metadata: Option<&super::StdlibMetadataState>,
+        output: ContextWarnings,
     ) -> Vec<verum_diagnostics::Diagnostic> {
         use crate::phases::context_validation::ContextValidationPhase;
 
@@ -1551,6 +1575,10 @@ impl<'s> CompilationPipeline<'s> {
                         warnings.len(),
                         elapsed.as_secs_f64() * 1000.0
                     );
+                    if matches!(output, ContextWarnings::Session) {
+                        emitted.extend(warnings);
+                        return emitted;
+                    }
                     for w in warnings.iter() {
                         // Several impls can have a method called "forward".
                         // Keep its source location even in a parallel bake.
@@ -1568,6 +1596,9 @@ impl<'s> CompilationPipeline<'s> {
                 match policy.as_str() {
                     "allow" => {
                         // Silently suppress all context errors.
+                    }
+                    "warn" if matches!(output, ContextWarnings::Session) => {
+                        emitted.extend(errors.into_iter().map(|error| error.into_warning()));
                     }
                     "warn" => {
                         for e in errors.iter() {

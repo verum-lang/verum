@@ -76,23 +76,36 @@ fn ambiguous_or_shadowed_methods_do_not_hide_warnings() {
     }
 }
 
-fn mounted_unused(providers: &[(&str, &str)], source: &str) -> List<Text> {
-    use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry};
+fn source_registry(providers: &[(&str, &str)]) -> verum_modules::ModuleRegistry {
+    use verum_modules::{
+        ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module,
+        resolve_specific_reexport_kinds,
+    };
     let mut registry = ModuleRegistry::new();
     for &(path, code) in providers {
         let module = Parser::new(code).parse_module().unwrap();
         let file = module.file_id;
-        registry.register(ModuleInfo::new(
+        let mut info = ModuleInfo::new(
             registry.allocate_id(),
             ModulePath::from_str(path),
             module,
             file,
             code.into(),
-        ));
+        );
+        info.exports = extract_exports_from_module(&info.ast, info.id, &info.path).unwrap();
+        registry.register(info);
     }
+    resolve_specific_reexport_kinds(&mut registry).unwrap();
+    registry
+}
+
+fn mounted_unused(providers: &[(&str, &str)], source: &str) -> List<Text> {
+    let registry = source_registry(providers);
     let module = Parser::new(source).parse_module().unwrap();
+    let owner = verum_vbc::codegen::VbcCodegen::resolve_full_module_path(&module, "app.main")
+        .unwrap_or_else(|| "app.main".into());
     ContextValidationPhase::new()
-        .with_mounts(&module, "core.math.simple", &registry, |_, _| false)
+        .with_mounts(&module, &owner, &registry, |_, _| false)
         .validate_module_public(&module)
         .expect("valid context declarations")
         .iter()
@@ -195,9 +208,21 @@ fn named_function_import_never_rebinds_a_qualified_requirement_by_leaf() {
 #[test]
 fn project_check_resolves_mounts_after_registration_and_keeps_partial_diagnostics()
 -> anyhow::Result<()> {
-    use std::fs;
+    use std::{fs, path::PathBuf, sync::Arc};
     use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
 
+    // Check mode registers stdlib declarations from the metadata sidecar.
+    // With automatic precompilation disabled the binary may embed no prelude.
+    let frozen = if let Some(archive) = std::env::var_os("VERUM_TEST_FROZEN_STDLIB") {
+        let archive = PathBuf::from(archive);
+        anyhow::ensure!(archive.is_file(), "missing archive {}", archive.display());
+        let bytes = fs::read(archive.with_extension("core_metadata"))?;
+        let metadata = verum_compiler::embedded_stdlib_metadata::decode_metadata(&bytes)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        Some(Arc::new(metadata))
+    } else {
+        None
+    };
     for partial in [false, true] {
         let project = tempfile::tempdir()?;
         let src = project.path().join("src");
@@ -237,14 +262,21 @@ fn project_check_resolves_mounts_after_registration_and_keeps_partial_diagnostic
             ..Default::default()
         });
         let report = tracing::subscriber::with_default(trace, || {
-            CompilationPipeline::new_check(&mut session).check_project()
+            let mut pipeline = CompilationPipeline::new_check(&mut session);
+            if let Some(metadata) = &frozen {
+                pipeline.set_stdlib_metadata(Arc::clone(metadata));
+            }
+            pipeline.check_project()
         })?;
-        let output = fs::read_to_string(log)?;
-        assert_eq!(
-            report.user_errors > 0,
-            partial,
-            "{}",
-            session.format_diagnostics()
+        let trace_output = fs::read_to_string(log)?;
+        let output = session.format_diagnostics();
+        assert_eq!(report.user_errors > 0, partial, "{output}");
+        assert_eq!(report.warnings, session.warning_count(), "{output}");
+        assert_eq!(report.warnings, 1, "{output}");
+        assert!(
+            !trace_output.contains("never used in function 'ping'")
+                && !trace_output.contains("has no matching context declaration"),
+            "{trace_output}"
         );
         assert!(
             !output.contains("has no matching context declaration"),
@@ -255,12 +287,19 @@ fn project_check_resolves_mounts_after_registration_and_keeps_partial_diagnostic
             1,
             "{output}"
         );
-        let warning = output
-            .lines()
-            .find(|line| line.contains("never used in function 'ping'"))
+        let diagnostics = session.diagnostics();
+        let warning = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.is_warning())
             .unwrap();
-        assert!(warning.contains("client.vr:1:") || warning.contains("client: Context"), "{warning}");
-        assert!(!warning.contains("Context: Context"), "{warning}");
+        let span = warning
+            .primary_span()
+            .expect("source location of unused context");
+        assert!(
+            span.file.ends_with("client.vr") && span.line == 1,
+            "{output}"
+        );
+        assert!(!warning.message().contains("Context: Context"), "{output}");
     }
     Ok(())
 }
@@ -361,9 +400,9 @@ fn neural_layer_fields_and_parameter_initializers_forward_real_contexts() {
     let mutation = source
         .replace(
             "weight.kaiming_uniform(fan_in)",
-            "unknown.kaiming_uniform(fan_in)",
+            "unbound_receiver.kaiming_uniform(fan_in)",
         )
-        .replace("self.dropout.forward(", "unknown.dropout.forward(");
+        .replace("self.dropout.forward(", "unbound_receiver.dropout.forward(");
     let changed = mounted_unused(&providers, &mutation);
     for (name, additional) in [("new", 2), ("forward", 4)] {
         let suffix = format!("function '{name}'");
@@ -374,6 +413,93 @@ fn neural_layer_fields_and_parameter_initializers_forward_real_contexts() {
             count(&baseline) + additional,
             "{name}: {baseline:?} / {changed:?}"
         );
+    }
+}
+
+#[test]
+fn matched_attention_layer_forwards_both_requirements_of_its_protocol() {
+    let providers = [
+        ("core.math.nn", include_str!("../../../core/math/nn.vr")),
+        (
+            "core.math.gpu",
+            "public context protocol ComputeDevice { fn device() -> Int; }",
+        ),
+        (
+            "core.context.random",
+            "public context Random { fn sample() -> Int; }",
+        ),
+    ];
+    let source = include_str!("../../../core/math/ssm.vr");
+    let original = mounted_unused(&providers, source);
+    let changed = mounted_unused(
+        &providers,
+        &source.replace(
+            "let h_attn = attention.forward(",
+            "let h_attn = unrelated.forward(",
+        ),
+    );
+    for context in ["Random", "ComputeDevice"] {
+        let count = |messages: &List<Text>| {
+            messages
+                .iter()
+                .filter(|m| {
+                    m.contains(&format!("'{context}'")) && m.ends_with("function 'forward'")
+                })
+                .count()
+        };
+        assert_eq!(
+            count(&changed),
+            count(&original) + 1,
+            "{context}: {original:?} / {changed:?}"
+        );
+    }
+}
+
+#[test]
+fn variant_receiver_requires_its_own_arm_and_mounted_protocol_contract() {
+    let provider = "
+        public context Clock { fn now() -> Int; }
+        public type Tick is protocol { fn read(&self) -> Int using [Clock]; };
+        public type Timer is { id: Int };
+        implement Tick for Timer {
+            fn read(&self) -> Int using [Clock] { Clock.now() }
+        }";
+    let source = "
+        mount app.clock.{Clock, Tick, Timer};
+        type Mode is Active { timer: Timer } | Idle;
+        implement Mode {
+            fn run(&self) -> Int using [Clock] {
+                match self { Mode.Active { timer } => timer.read(), Mode.Idle => 0 }
+            }
+        }";
+    let found = |api: &str, src: &str| mounted_unused(&[("app.clock", api)], src);
+    let warnings = found(provider, source);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for changed in [
+        source.replace("match self", "match other"),
+        source.replace("Mode.Active", "Other.Active"),
+        source.replace("timer: Timer", "timer: Int"),
+        source.replace("Clock, Tick, Timer", "Clock, Timer"),
+        source.replace("timer.read()", "{ let timer = 0; timer.read() }"),
+        source.replace(
+            "timer.read(), Mode.Idle => 0",
+            "0, Mode.Idle => timer.read()",
+        ),
+    ] {
+        let warnings = found(provider, &changed);
+        assert_eq!(warnings.len(), 1, "{changed}: {warnings:?}");
+    }
+    for changed in [
+        provider.replace("using [Clock];", ";"),
+        provider.replace("public type Tick", "type Tick"),
+        provider.replace(
+            "read(&self) -> Int using [Clock];",
+            "read(&self, x: Int) -> Int using [Clock];",
+        ),
+        format!("{provider} implement Timer {{ public fn read(&self) -> Int {{ 0 }} }}"),
+    ] {
+        let warnings = found(&changed, source);
+        assert_eq!(warnings.len(), 1, "{changed}: {warnings:?}");
     }
 }
 
@@ -392,7 +518,10 @@ fn distributed_layer_initializer_uses_mounted_instance_method() {
     ];
     let source = include_str!("../../../core/math/distributed.vr");
     let baseline = mounted_unused(&providers, source);
-    let mutation = source.replace("weight.kaiming_uniform(", "unknown.kaiming_uniform(");
+    let mutation = source.replace(
+        "weight.kaiming_uniform(",
+        "unbound_receiver.kaiming_uniform(",
+    );
     let changed = mounted_unused(&providers, &mutation);
     let count = |messages: &List<Text>| {
         messages
@@ -490,4 +619,90 @@ fn meta_parameters_match_structurally_and_resource_exhaustion_is_not_equality() 
     );
     let warnings = unused(&stronger);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+#[test]
+fn required_protocol_contexts_belong_to_the_exact_method_contract() {
+    let source = "
+        context ComputeDevice { fn device() -> Int; }
+        type ToWord is protocol { fn word(&self) -> Int using [ComputeDevice]; };
+        type Entry is { value: Int };
+        implement ToWord for Entry {
+            fn word(&self) -> Int using [ComputeDevice] { self.value }
+        }";
+    assert!(unused(source).is_empty());
+    for other in [
+        source.replace("implement ToWord for", "implement"),
+        source.replace("implement ToWord", "implement other.ToWord"),
+        source.replace("using [ComputeDevice];", ";"),
+        source.replace("Int using [ComputeDevice];", "Bool using [ComputeDevice];"),
+        source.replace("word(&self) -> Int using [ComputeDevice];", "word(self) -> Int using [ComputeDevice];"),
+        source.replace("ToWord for", "Other for"),
+        source.replace("using [ComputeDevice] {", "using [ComputeDevice, Other] {"),
+    ] {
+        assert_eq!(unused(&other).len(), 1, "{other}");
+    }
+}
+
+#[test]
+fn to_tokens_implementations_share_the_ast_access_obligation() {
+    let source = include_str!("../../../core/meta/contexts.vr");
+    let section = &source[source.find("public type ToTokens is protocol").unwrap()..];
+    let warnings = |text: &str| {
+        let module = Parser::new(text).parse_module().unwrap();
+        ContextValidationPhase::with_undefined_allowed()
+            .validate_module_public(&module).unwrap().iter()
+            .filter(|d| d.message().contains("Context 'AstAccess' declared")
+                && d.message().contains("never used"))
+            .count()
+    };
+    assert_eq!(warnings(section), 0);
+    assert_eq!(warnings(&section.replacen("using AstAccess;", ";", 1)), 5);
+}
+
+#[test]
+fn borrowed_list_field_dispatch_requires_the_real_list_export_and_loop_binding() {
+    let registry = source_registry(&[
+        (
+            "core.collections.list",
+            "public type List<T> is { item: T };",
+        ),
+        ("core.prelude", "public mount super.collections.list.List;"),
+        ("app.counterfeit", "public type List<T> is { item: T };"),
+    ]);
+    let source = "
+        mount core.prelude.List as Layers;
+        context ComputeDevice { fn device() -> Int; }
+        type Layer<T> is { item: T };
+        implement<T> Layer<T> {
+            fn forward(&self) -> Int using [ComputeDevice] { ComputeDevice.device() }
+        }
+        type Network<T> is { layers: Layers<Layer<T>> };
+        implement<T> Network<T> {
+            fn run(&self) -> Int using [ComputeDevice] {
+                for lyr in &self.layers { lyr.forward(); }
+                0
+            }
+        }";
+    let warnings = |src: &str| {
+        let module = Parser::new(src).parse_module().unwrap();
+        ContextValidationPhase::new()
+            .with_mounts(&module, "app.net", &registry, |_, _| false)
+            .validate_module_public(&module)
+            .unwrap()
+            .iter()
+            .filter(|d| d.message().contains("never used"))
+            .count()
+    };
+    assert_eq!(warnings(source), 0);
+    for changed in [
+        source.replace("core.prelude", "app.counterfeit"),
+        source.replace("&self.layers", "&other.layers"),
+        source.replace("lyr.forward();", "let lyr = 1; lyr.forward();"),
+        source.replace("{ lyr.forward(); }", "{} lyr.forward();"),
+        source.replace("implement<T> Layer<T>", "implement Layer<Int>"),
+        source.replace("Layers<Layer<T>>", "Layers<Int>"),
+    ] {
+        assert_eq!(warnings(&changed), 1, "{changed}");
+    }
 }

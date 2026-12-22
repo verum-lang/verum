@@ -524,7 +524,9 @@ impl<'s> CompilationPipeline<'s> {
         // a diagnostic under `verum build` and NOTHING under
         // `verum check <file>`. `check_project` got this in T1095; the
         // single-file path is a third entry point and got it here.
-        self.phase_context_validation(module);
+        let owner = verum_vbc::codegen::VbcCodegen::resolve_full_module_path(module, "")
+            .unwrap_or_default();
+        self.check_context_for_owner(module, &owner);
 
         // Dependency analysis (validates against target constraints)
         self.phase_dependency_analysis(module)?;

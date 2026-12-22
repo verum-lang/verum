@@ -1203,3 +1203,56 @@ async fn typecheck_fail_direct_counts_errors_from_this_source_session() {
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn typecheck_pass_process_matches_only_warning_records() {
+    use std::os::unix::fs::PermissionsExt;
+    use vtest::executor::Executor;
+
+    let dir = tempdir().unwrap();
+    let cli = dir.path().join("compiler");
+    std::fs::write(&cli, "#!/bin/sh\ncat \"$0.stderr\" >&2\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executor = Executor::new(ExecutorConfig {
+        verum_cli_path: Some(cli.clone()),
+        use_direct_integration: false,
+        ..Default::default()
+    });
+    let spec = dir.path().join("source.vr");
+    let message = "never used in function 'constant_time'";
+    let wanted = format!("warning: {message}\n  --> source.vr:8:1\n");
+    let other = "warning: other\n  --> source.vr:9:1\n";
+    let expected = format!("\"{message}\"\n// @expected-warning-count: 1");
+    for (stderr, assertion, accepted) in [
+        (wanted.clone(), expected.as_str(), true),
+        (format!("{wanted}{wanted}"), expected.as_str(), false),
+        (
+            format!("{other}note: {message}\n"),
+            expected.as_str(),
+            false,
+        ),
+        (
+            format!("{other}8 | // {message}\n"),
+            expected.as_str(),
+            false,
+        ),
+        ("Finished checking source.vr".into(), "any", false),
+    ] {
+        std::fs::write(cli.with_extension("stderr"), &stderr).unwrap();
+        let source = format!(
+            "// @test: typecheck-pass\n// @tier: 0\n// @expected-warning: {assertion}\nfn main() {{}}"
+        );
+        std::fs::write(&spec, &source).unwrap();
+        let directives =
+            TestDirectives::parse(&source, spec.to_string_lossy().as_ref().into()).unwrap();
+        let result = executor.execute(directives).await.unwrap();
+        assert_eq!(result.outcomes.len(), 1);
+        assert_eq!(
+            result.all_pass(),
+            accepted,
+            "{stderr}: {:?}",
+            result.outcomes
+        );
+    }
+}

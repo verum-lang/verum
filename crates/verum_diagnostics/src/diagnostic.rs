@@ -316,6 +316,13 @@ impl Diagnostic {
         self.severity
     }
 
+    /// Apply a warning policy without rebuilding labels, fixes or provenance.
+    pub fn into_warning(mut self) -> Self {
+        self.severity = Severity::Warning;
+        self.dedup_key = None;
+        self
+    }
+
     /// Get the error code
     pub fn code(&self) -> Option<&str> {
         self.code.as_deref()

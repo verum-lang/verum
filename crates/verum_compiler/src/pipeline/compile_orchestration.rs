@@ -1035,7 +1035,7 @@ impl<'s> CompilationPipeline<'s> {
         // runs this phase separately in its own validation pipeline.
         for path in context_inputs {
             if let Some(module) = self.modules.get(path) {
-                self.validate_context_for_owner(module, path.as_str());
+                self.check_context_for_owner(module, path.as_str());
             }
         }
         parsed?;

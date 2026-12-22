@@ -114,6 +114,52 @@ pub fn equal_generic_parameters(
     })
 }
 
+/// Compare the callable interface of two methods in one lexical scope.
+/// For diagnostics only. Matching this projection does not establish
+/// implementation identity, enforce contracts, or authorize body reuse.
+pub fn equal_method_interface(
+    left: &FunctionDecl,
+    right: &FunctionDecl,
+    limits: Limits,
+) -> std::result::Result<bool, Error> {
+    #[derive(verum_ast_derive::DefinitionNode)]
+    struct Interface<'a> {
+        name: &'a crate::Ident,
+        generics: &'a [crate::GenericParam],
+        params: &'a [crate::decl::FunctionParam],
+        result: &'a Option<crate::Type>,
+        contexts: &'a [crate::context::ContextRequirement],
+        throws: &'a Option<crate::decl::ThrowsClause>,
+        bounds: &'a Option<crate::ty::WhereClause>,
+        meta_bounds: &'a Option<crate::ty::WhereClause>,
+    }
+    if left.is_meta != right.is_meta
+        || left.stage_level != right.stage_level
+        || left.is_async != right.is_async
+        || left.is_pure != right.is_pure
+        || left.is_generator != right.is_generator
+        || left.is_cofix != right.is_cofix
+        || left.is_unsafe != right.is_unsafe
+        || left.is_variadic != right.is_variadic
+        || left.extern_abi != right.extern_abi
+    {
+        return Ok(false);
+    }
+    equal_encoding(left, right, |method, mut sink| {
+        let interface = Interface {
+            name: &method.name,
+            generics: &method.generics,
+            params: &method.params,
+            result: &method.return_type,
+            contexts: &method.contexts,
+            throws: &method.throws_clause,
+            bounds: &method.generic_where_clause,
+            meta_bounds: &method.meta_where_clause,
+        };
+        encode_input(&interface, b"method-interface", limits, &mut sink)
+    })
+}
+
 fn equal_encoding<T: ?Sized>(
     left: &T,
     right: &T,
