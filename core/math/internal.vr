@@ -4,33 +4,9 @@
 // Layer: API (Progressive Disclosure Level 4)
 //
 
-// This module exposes low-level primitives for library development.
-// NOT intended for application code - requires @allow(internal_api).
-//
-
-// # Warning
-//
-
-// These APIs are:
-// - Unstable: May change without notice
-// - Unsafe: Can violate memory safety if misused
-// - Expert-only: Require deep understanding of VBC internals
-//
-
-// # Usage
-//
-
-// ```verum
-// @allow(internal_api)
-// mount core.math.internal.*;
-//
-
-// fn custom_kernel_impl(input: &TensorHandle) -> TensorHandle {
-//  let ptr = tensor_ptr(input);
-//  // ... low-level manipulation
-// }
-// ```
-//
+// Low-level library utilities. Tensor handles retain ownership and CBGR
+// semantics. Encoded words and backend snapshots are descriptive data.
+// Unsupported raw operations fail explicitly when called.
 
 // Spec: math-spec.md §6.4 - Internal API
 // =============================================================================
@@ -43,28 +19,15 @@
 module core.math.internal;
 
 mount super.tensor.{DynTensor, TensorHandle, DType, Device};
-mount super.algebra.RealField;
+mount super.gpu.{DeviceSelector, GPUBackend, select_device};
+mount core.intrinsics.float.{f64_from_bits, f64_to_bits};
 
 // =============================================================================
 // Raw VBC Opcode Emission
 // =============================================================================
 
-//Emit a raw VBC opcode with operands
-//
-
-//# Safety
-//- Opcode must be valid
-//- Operand count and types must match opcode specification
-//- Incorrect usage can corrupt interpreter state
-//
-
-//# Example
-//```verum
-//@allow(internal_api)
-//fn custom_add(a: Value, b: Value) -> Value {
-//  emit_raw_opcode(0x20, &[a, b]) // 0x20 = AddF opcode
-//}
-//```
+// Runtime opcode emission is unsupported. Intrinsics require a typed,
+// registered operation and a checked operand list at compile time.
 public fn emit_raw_opcode(opcode: U8, operands: &[Value]) -> Value {
     let _ = opcode;
     let _ = operands;
@@ -92,26 +55,7 @@ public fn emit_arith_extended(sub_opcode: U8, operands: &[Value]) -> Value {
 // Direct MLIR Dialect Access
 // =============================================================================
 
-//Emit a direct MLIR operation
-//
-
-//Bypasses VBC and emits directly to MLIR for AOT compilation.
-//No-op in interpreter mode.
-//
-
-//# Parameters
-//- `dialect`: MLIR dialect name (e.g., "linalg", "tensor", "gpu")
-//- `operation`: Operation name (e.g., "matmul", "fill")
-//- `operands`: Operation operands
-//
-
-//# Example
-//```verum
-//@allow(internal_api)
-//fn linalg_fill(tensor: &TensorHandle, value: Float) -> TensorHandle {
-//  emit_mlir("linalg", "fill", &[Value.from(tensor), Value.from(value)])
-//}
-//```
+// Neither execution tier supports dynamic MLIR emission.
 public fn emit_mlir(dialect: Text, operation: Text, operands: &[Value]) -> Value {
     let _ = dialect;
     let _ = operation;
@@ -168,16 +112,14 @@ public fn tensor_ptr_const<T>(t: &DynTensor<T>) -> USize {
     panic("TENSOR_DATA_PTR_CONST is not implemented in this runtime")
 }
 
-//Get raw TensorHandle from DynTensor
+/// Borrow the handle for the lifetime of the tensor.
 public fn tensor_handle<T>(t: &DynTensor<T>) -> &TensorHandle {
-    let _ = t;
-    panic("TENSOR_GET_HANDLE is not implemented in this runtime")
+    t.borrowed_handle()
 }
 
-//Create DynTensor from TensorHandle (takes ownership)
+/// Take ownership without reinterpreting the stored elements.
 public fn tensor_from_handle<T>(handle: TensorHandle) -> DynTensor<T> {
-    let _ = handle;
-    panic("TENSOR_FROM_HANDLE is not implemented in this runtime")
+    DynTensor<T>.from_checked_handle(handle)
 }
 
 // =============================================================================
@@ -202,10 +144,10 @@ public fn memcmp_raw(a: USize, b: USize, size: USize) -> ISize {
     panic("MEM_CMP_RAW is not implemented in this runtime")
 }
 
-// Get memory alignment of a pointer
+/// Largest power of two dividing the address. Zero has no finite maximum.
 public fn ptr_alignment(ptr: USize) -> USize {
-    let _ = ptr;
-    panic("PTR_ALIGNMENT is not implemented in this runtime")
+    if ptr == 0 { return 0; }
+    ptr & ~(ptr - 1)
 }
 
 // =============================================================================
@@ -302,26 +244,51 @@ public fn invoke_kernel_direct(
     panic("KERNEL_INVOKE_DIRECT is not implemented in this runtime")
 }
 
-//Get current backend capabilities
+/// Target features enabled for CPU dispatch and devices in the active registry.
 public fn get_backend_capabilities() -> BackendCapabilities {
-    panic("BACKEND_GET_CAPS is not implemented in this runtime")
+    let cuda = select_device(DeviceSelector.ByBackend(GPUBackend.CUDA));
+    let has_cuda = cuda is Maybe.Some(_);
+    let has_metal = select_device(DeviceSelector.ByBackend(GPUBackend.Metal)) is Maybe.Some(_);
+    let cuda_compute_capability = match cuda {
+        Maybe.Some((_, device)) => match device.as_gpu() {
+            Maybe.Some(info) => info.cuda_compute_capability(),
+            Maybe.None => Maybe.None,
+        },
+        Maybe.None => Maybe.None,
+    };
+    BackendCapabilities {
+        has_sse42: @intrinsic("target_has_feature", "sse4.2"),
+        has_avx: @intrinsic("target_has_feature", "avx"),
+        has_avx2: @intrinsic("target_has_feature", "avx2"),
+        has_fma: @intrinsic("target_has_feature", "fma"),
+        has_avx512f: @intrinsic("target_has_feature", "avx512f"),
+        has_avx512bw: @intrinsic("target_has_feature", "avx512bw"),
+        has_avx512vl: @intrinsic("target_has_feature", "avx512vl"),
+        has_neon: @intrinsic("target_has_feature", "neon"),
+        has_sve: @intrinsic("target_has_feature", "sve"),
+        has_cuda,
+        cuda_compute_capability,
+        has_metal,
+        // Metal enumeration does not report a family identifier.
+        metal_gpu_family: Maybe.None,
+    }
 }
 
-//Backend capability flags
+/// Descriptive snapshot only. Dispatch still checks the target and selected device.
 public type BackendCapabilities is {
-    has_sse42: Bool,
-    has_avx: Bool,
-    has_avx2: Bool,
-    has_fma: Bool,
-    has_avx512f: Bool,
-    has_avx512bw: Bool,
-    has_avx512vl: Bool,
-    has_neon: Bool,
-    has_sve: Bool,
-    has_cuda: Bool,
-    cuda_compute_capability: Maybe<(USize, USize)>,
-    has_metal: Bool,
-    metal_gpu_family: Maybe<USize>,
+    public has_sse42: Bool,
+    public has_avx: Bool,
+    public has_avx2: Bool,
+    public has_fma: Bool,
+    public has_avx512f: Bool,
+    public has_avx512bw: Bool,
+    public has_avx512vl: Bool,
+    public has_neon: Bool,
+    public has_sve: Bool,
+    public has_cuda: Bool,
+    public cuda_compute_capability: Maybe<(USize, USize)>,
+    public has_metal: Bool,
+    public metal_gpu_family: Maybe<USize>,
 };
 
 // =============================================================================
@@ -399,8 +366,24 @@ public type FFIAbi is
 // Value Type (Internal Representation)
 // =============================================================================
 
-//Internal value representation (NaN-boxed)
+/// An encoded VBC word. Inspecting it never dereferences a pointer or table index.
 public type Value is U64;
+
+// Mirrors verum_vbc::value::nanbox. Positive quiet NaNs overlap the tag
+// space. Among negative quiet NaNs only high addresses and the boxed NaN
+// header are reserved. A high address stores address bit 47 in the sign.
+private const VALUE_BOOL: U64 = 0x7ffa000000000000_u64;
+private const VALUE_UNIT: U64 = 0x7ffb000000000000_u64;
+private const VALUE_TAG_MASK: U64 = 0x0007000000000000_u64;
+
+fn boxed_nan(bits: U64) -> Bool {
+    (bits & 0x7fff000000000000_u64) == 0x7fff000000000000_u64
+}
+
+fn overlaps_value_header(bits: U64) -> Bool {
+    (bits & 0xfff8000000000000_u64) == 0x7ff8000000000000_u64
+        || (bits & 0xffff800000000000_u64) == 0xfff8000000000000_u64
+}
 
 implement Value {
     //Create value from integer
@@ -409,22 +392,23 @@ implement Value {
         panic("VALUE_FROM_INT is not implemented in this runtime")
     }
 
-    //Create value from float
+    /// Escape colliding NaNs, preserving the sign and low 48 fraction bits.
     public fn from_float(f: Float) -> Self {
-        let _ = f;
-        panic("VALUE_FROM_FLOAT is not implemented in this runtime")
+        let bits = f64_to_bits(f);
+        if overlaps_value_header(bits) { bits | VALUE_TAG_MASK } else { bits }
     }
 
-    //Create value from bool
     public fn from_bool(b: Bool) -> Self {
-        let _ = b;
-        panic("VALUE_FROM_BOOL is not implemented in this runtime")
+        if b { VALUE_BOOL | 1_u64 } else { VALUE_BOOL }
     }
 
-    // Create value from pointer
+    /// Encode a 48-bit address as a word. This grants no access to memory.
     public fn from_ptr(p: USize) -> Self {
-        let _ = p;
-        panic("VALUE_FROM_PTR is not implemented in this runtime")
+        let address = p as U64;
+        assert((address & 0xffff000000000000_u64) == 0, "VBC requires a representable 48-bit address");
+        // Reserve payload bit 47 for indexed VM handles.
+        let sign = (address & 0x0000800000000000_u64) << 16;
+        0x7ff8000000000000_u64 | sign | (address & 0x00007fffffffffff_u64)
     }
 
     // Extract integer (unchecked)
@@ -433,29 +417,42 @@ implement Value {
         panic("VALUE_TO_INT_UNCHECKED is not implemented in this runtime")
     }
 
-    // Extract float (unchecked)
+    /// The caller must first establish TagFloat.
     public fn to_float_unchecked(self) -> Float {
-        let _ = self;
-        panic("VALUE_TO_FLOAT_UNCHECKED is not implemented in this runtime")
+        if boxed_nan(self) { f64_from_bits(self & ~VALUE_TAG_MASK) }
+        else { f64_from_bits(self) }
     }
 
-    //Get value tag
+    /// Classify encoded words without projecting the payload into a VM value.
     public fn tag(self) -> ValueTag {
-        let _ = self;
-        panic("VALUE_GET_TAG is not implemented in this runtime")
+        if !overlaps_value_header(self) || boxed_nan(self) { return ValueTag.TagFloat; }
+        if self == 0x7ff8000000000000_u64 { return ValueTag.TagNull; }
+        if self == VALUE_UNIT { return ValueTag.TagUnit; }
+        let kind = (self & VALUE_TAG_MASK) >> 48;
+        if kind == 0 {
+            if (self & 0x0000800000000000_u64) == 0 { return ValueTag.TagPointer; }
+            // Both boxed integer widths use marker 110. Fat references use 111.
+            if (self & 0x0000e00000000000_u64) == 0x0000c00000000000_u64 {
+                return ValueTag.TagInt;
+            }
+        }
+        if kind == 1 { return ValueTag.TagInt; }
+        if kind == 2 { return ValueTag.TagBool; }
+        if kind == 4 { return ValueTag.TagString; }
+        ValueTag.TagObject
     }
 }
 
-//Value type tags (NaN-boxing)
+/// Semantic categories. Indexed references and non-scalar VM handles are opaque.
 public type ValueTag is
-    | TagFloat    // 0x0000-0x7FF7 (normal IEEE 754 double)
-    | TagInt      // 0x7FF8
-    | TagBool     // 0x7FF9
-    | TagNull     // 0x7FFA
-    | TagUnit     // 0x7FFB
-    | TagPointer  // 0x7FFC
-    | TagString   // 0x7FFD
-    | TagObject;  // 0x7FFE
+    | TagFloat
+    | TagInt
+    | TagBool
+    | TagNull
+    | TagUnit
+    | TagPointer
+    | TagString
+    | TagObject;
 
 // =============================================================================
 // Function ID Type

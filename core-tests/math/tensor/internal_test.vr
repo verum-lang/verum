@@ -1,0 +1,57 @@
+mount core.math.internal.{get_backend_capabilities, ptr_alignment, tensor_from_handle, tensor_handle};
+mount core.math.gpu.{DeviceSelector, GPUBackend, select_device};
+mount core.math.tensor.{DType, DynTensor};
+
+@test
+fn address_alignment_uses_the_lowest_set_bit() {
+    assert(ptr_alignment(0) == 0);
+    assert(ptr_alignment(15) == 1);
+    assert(ptr_alignment(24) == 8);
+    assert(ptr_alignment(4096) == 4096);
+    let maximum = ~(0 as USize);
+    let top = (1 as USize) << (USize.BITS - 1);
+    assert(ptr_alignment(top) == top);
+    assert(ptr_alignment(maximum) == 1);
+}
+
+@test
+fn index_tensor_handle_preserves_storage_and_shape() {
+    let original = DynTensor<USize>.from_indices(&[4, 3, 2, 1], &[2, 2]);
+    let restored = tensor_from_handle<USize>(*tensor_handle(&original));
+    assert(restored.dtype() is DType.U64);
+    assert(restored.rank() == 2 && restored.dim(0) == 2 && restored.dim(1) == 2);
+    let values = restored.to_indices();
+    assert(values[0] == 4 && values[1] == 3 && values[2] == 2 && values[3] == 1);
+    assert(original.to_indices()[1] == 3);
+}
+
+@test
+fn real_tensor_handle_retains_ownership_after_source_scope() {
+    let restored = {
+        let source = DynTensor<USize>.from_indices(&[3, 5], &[2]).cast<Float>();
+        tensor_from_handle<Float>(*tensor_handle(&source))
+    };
+    assert(restored.dtype() is DType.F64);
+    assert(restored.get(&[1]) == 5.0);
+}
+
+@test
+@should_panic(expected = "tensor handle element type does not match storage")
+fn equal_storage_width_does_not_allow_reinterpretation() {
+    let source = DynTensor<USize>.from_indices(&[2], &[1]);
+    let _ = tensor_from_handle<Float>(*tensor_handle(&source));
+}
+
+@test
+fn dispatch_snapshot_reports_target_features_and_registered_devices() {
+    let caps = get_backend_capabilities();
+    assert(caps.has_neon == @intrinsic("target_has_feature", "neon"));
+    assert(caps.has_avx2 == @intrinsic("target_has_feature", "avx2"));
+    assert(caps.has_sve == @intrinsic("target_has_feature", "sve"));
+    let cuda = select_device(DeviceSelector.ByBackend(GPUBackend.CUDA));
+    let metal = select_device(DeviceSelector.ByBackend(GPUBackend.Metal));
+    assert(caps.has_cuda == (cuda is Maybe.Some(_)));
+    assert(caps.has_metal == (metal is Maybe.Some(_)));
+    assert((caps.cuda_compute_capability is Maybe.Some(_)) == caps.has_cuda);
+    assert(caps.metal_gpu_family is Maybe.None);
+}

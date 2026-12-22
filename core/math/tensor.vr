@@ -394,6 +394,35 @@ implement<T: RealField> Indexable for DynTensor<T> {}
 public type RuntimeShapedTensor<T> is DynTensor<T>;
 
 implement<T> DynTensor<T> {
+    public(in core.math) fn borrowed_handle(&self) -> &TensorHandle {
+        &self.data
+    }
+
+    // The generic element type is erased in TensorHandle. Check the allocation
+    // before restoring it. The handle's private view metadata moves intact.
+    public(in core.math) fn from_checked_handle(handle: TensorHandle) -> DynTensor<T> {
+        let code: Int = @vbc(TENSOR_STORAGE_DTYPE, handle.storage);
+        let compatible = match storage_dtype(code) {
+            DType.F64 => T.id == Float.id,
+            DType.F32 => T.id == Float32.id,
+            DType.I64 => T.id == Int64.id,
+            DType.I32 => T.id == Int32.id,
+            DType.I16 => T.id == Int16.id,
+            DType.I8 => T.id == Int8.id,
+            DType.U64 => T.id == UInt64.id || T.id == USize.id,
+            DType.U32 => T.id == UInt32.id,
+            DType.U16 => T.id == UInt16.id,
+            DType.U8 => T.id == UInt8.id,
+            DType.Bool => T.id == Bool.id,
+            DType.Complex64 => T.id == Complex<Float32>.id,
+            DType.Complex128 => T.id == Complex<Float>.id,
+            // There is no public scalar witness for F16 or BF16.
+            _ => false,
+        };
+        assert(compatible, "tensor handle element type does not match storage");
+        DynTensor { data: handle }
+    }
+
     /// Convert numeric elements or a predicate mask to a supported real representation.
     public fn cast<U: RealField>(&self) -> DynTensor<U> {
         let dtype = dtype_of<U>();

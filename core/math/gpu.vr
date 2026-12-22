@@ -414,6 +414,15 @@ public type GpuInfo is {
 };
 
 implement GpuInfo {
+    // Only CUDA devices report an SM compute capability during enumeration.
+    public(in core.math) fn cuda_compute_capability(&self) -> Maybe<(USize, USize)> {
+        if self.backend is GPUBackend.CUDA {
+            Maybe.Some((self.compute_capability.major as USize, self.compute_capability.minor as USize))
+        } else {
+            Maybe.None
+        }
+    }
+
     // Check if GPU has tensor cores
     public fn has_tensor_cores(&self) -> Bool {
         self.compute_capability.tensor_cores
