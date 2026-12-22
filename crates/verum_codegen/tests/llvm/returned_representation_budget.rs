@@ -1,6 +1,60 @@
 use super::*;
 
 #[test]
+fn scalar_read_preserves_the_outer_record_dependency_only_for_an_exact_operand_list() {
+    use verum_vbc::instruction::TensorSubOpcode;
+    let ast = verum_fast_parser::Parser::new("fn load(owner: Int, index: Int) -> Int { owner }")
+        .parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("load").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for (operands, valid) in [
+        (vec![4, 3, 1], true),
+        (vec![4, 3], false),
+        (vec![4, 3, 1, 2], false),
+    ] {
+        let f = module.functions.iter_mut().find(|f| f.id == id).unwrap();
+        f.register_count = 5;
+        f.instructions = Some(vec![
+            I::GetF { dst: Reg(2), obj: Reg(0), field_idx: 0 },
+            I::GetF { dst: Reg(3), obj: Reg(2), field_idx: 4 },
+            I::TensorExtended { sub_op: TensorSubOpcode::GetScalar.to_byte(), operands },
+            I::Ret { value: Reg(4) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+        if valid {
+            assert_eq!(facts.parameter_uses.as_slice(), [1, 8]);
+            assert!(!facts.may_write);
+        } else {
+            assert!(facts.parameter_uses.is_empty());
+        }
+    }
+}
+
+#[test]
+fn iteration_forgets_both_destinations_but_keeps_unrelated_parameter_origins() {
+    let ast = verum_fast_parser::Parser::new("fn step(owner: Int, range: Int) -> Int { owner }")
+        .parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("step").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for (iter, value, flag, remains) in [(2, 3, 4, true), (0, 3, 4, false), (2, 0, 4, false), (2, 3, 0, false)] {
+        let f = module.functions.iter_mut().find(|f| f.id == id).unwrap();
+        f.register_count = 5;
+        f.instructions = Some(vec![
+            I::IterNew { dst: Reg(iter), iterable: Reg(1) },
+            I::IterNext { dst: Reg(value), has_next: Reg(flag), iter: Reg(iter) },
+            I::Ret { value: Reg(0) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+        assert_eq!(facts.parameter_uses.as_slice(), [if remains { 4 } else { 0 }, 8]);
+        // The cursor mutation still invalidates heap projections.
+        assert!(!matches!(facts.result, R::Parameter(0, _)));
+        assert!(facts.may_write);
+    }
+}
+
+#[test]
 fn adopting_text_storage_preserves_the_independent_owner_and_tracks_the_buffer() {
     let source = "fn replace(owner: Int, buffer: Int, len: Int, cap: Int) -> Int { owner }";
     let ast = verum_fast_parser::Parser::new(source).parse_module().unwrap();

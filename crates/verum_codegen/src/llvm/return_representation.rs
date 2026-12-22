@@ -1180,6 +1180,39 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 | I::NewList { dst, .. }
                 | I::New { dst, .. }
                 | I::NewG { dst, .. } => write = Some((*dst, R::Value)),
+                // Creating an iterator consumes the iterable word. Advancing it
+                // mutates its cursor and can replace both output slots. Neither
+                // operation changes the carrier of an unrelated, unaddressed
+                // parameter forwarded from inside the loop.
+                I::IterNew { dst, iterable } => {
+                    use_input(*iterable, 8, &state);
+                    write = Some((*dst, R::Value));
+                }
+                I::IterNext { dst, has_next, iter } => {
+                    if dst == has_next {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    use_input(*iter, 8, &state);
+                    may_write = true;
+                    state.invalidate_storage();
+                    state.put(*has_next, R::Value);
+                    write = Some((*dst, R::Unknown));
+                    written_cell = None;
+                }
+                // The scalar kernel reads a storage handle and a logical
+                // index. Its floating result carries no reference. In
+                // particular it cannot consume a slot used to read a field
+                // of the outer record earlier in this function.
+                I::TensorExtended { sub_op, operands }
+                    if *sub_op == verum_vbc::instruction::TensorSubOpcode::GetScalar.to_byte() =>
+                {
+                    let Ok([dst, handle, index]) = super::instruction::exact_operand_registers(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    use_input(handle, 8, &state);
+                    use_input(index, 8, &state);
+                    write = Some((dst, R::Value));
+                }
                 I::ListPush { list, val } => {
                     // The selected list operation may grow its backing store and
                     // retain the appended word. Its receiver may already have
