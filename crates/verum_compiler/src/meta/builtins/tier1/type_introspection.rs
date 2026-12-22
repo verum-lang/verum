@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_type_name() {
-        let mut ctx = MetaContext::new();
+        let ctx = MetaContext::new();
         let ty = verum_ast::ty::Type::int(Span::dummy());
         let result = ctx.eval_type_property(&ty, verum_ast::expr::TypeProperty::Name).unwrap();
         assert_eq!(result, ConstValue::Text(Text::from("Int")));

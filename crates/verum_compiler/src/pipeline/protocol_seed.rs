@@ -298,6 +298,7 @@ mod tests {
     use crate::{CompilerOptions, Session, pipeline::CoreConfig};
     use std::fs;
     use verum_ast::{ItemKind, TypeDeclBody, decl::ProtocolItemKind};
+    use verum_types::core_metadata_index::CoreMetadataIndex;
     use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
 
     #[test]
@@ -389,9 +390,7 @@ mod tests {
         assert!(declared["Hash"].default_methods.contains_key("hash_value"));
         // The bootstrap compiler embeds the source SDK before the first
         // runtime archive exists. That source alone cannot authorize headers.
-        let empty_index = verum_types::core_metadata_index::CoreMetadataIndex::from_metadata(
-            Arc::new(Default::default()),
-        );
+        let empty_index = CoreMetadataIndex::from_metadata(Arc::new(Default::default()));
         assert!(archived_headers(module, &empty_index).is_err());
         assert_eq!(
             crate::embedded_stdlib_metadata::has_runtime_metadata(),
@@ -409,15 +408,17 @@ mod tests {
                 panic!("expected protocol")
             };
             let key = verum_common::Text::from(format!("{PROTOCOLS}.{}", ty.name.name));
-            let descriptor = metadata.types.get(&key).unwrap();
+            let descriptor = metadata.get_type(key.as_str()).unwrap();
             assert_eq!(descriptor.source_declaration.as_ref(), Some(ty));
             verum_ast::source_signature::validate_source_type_declaration(ty).unwrap();
             projected.types.insert(key, descriptor.clone());
         }
         let key = verum_common::Text::from("core.base.protocols.PartialEq");
         projected.types.get_mut(&key).unwrap().origin_module_path = Some("foreign".into());
-        assert!(archived_headers(module, &projected).is_err());
+        let foreign = CoreMetadataIndex::from_metadata(projected.clone().into());
+        assert!(archived_headers(module, &foreign).is_err());
         projected.types.remove(&key);
-        assert!(archived_headers(module, &projected).is_err());
+        let missing = CoreMetadataIndex::from_metadata(projected.into());
+        assert!(archived_headers(module, &missing).is_err());
     }
 }

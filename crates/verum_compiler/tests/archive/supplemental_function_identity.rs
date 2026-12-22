@@ -1,6 +1,6 @@
 //! T1744: one archive-local function keeps one consumer ID per compilation.
 use super::{ArchiveCtxCache, SymbolGraph};
-use verum_common::{List, Shared, Text};
+use verum_common::{List, Shared};
 use verum_fast_parser::Parser;
 use verum_vbc::archive::{ArchiveBuilder, VbcArchive, read_archive, write_archive};
 use verum_vbc::codegen::{CodegenConfig, VbcCodegen};

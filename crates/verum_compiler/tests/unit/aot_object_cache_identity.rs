@@ -119,7 +119,10 @@ fn native_object_cache_follows_embedded_declarations() {
         let prepare = |metadata| AotObjectCache::prepare(&root, &source, "target=A", metadata);
         let embedded = StdlibMetadataState::LazyEmbedded(Default::default());
         let empty = StdlibMetadataState::Eager(None);
-        let injected = StdlibMetadataState::Eager(Some(Default::default()));
+        let index = verum_types::core_metadata_index::CoreMetadataIndex::from_metadata(
+            verum_types::core_metadata::CoreMetadata::default().into(),
+        );
+        let injected = StdlibMetadataState::Eager(Some(index.into()));
         assert!(prepare(&empty).is_none());
         assert!(prepare(&injected).is_none());
         if case == "explicit" || !crate::embedded_stdlib_vbc::has_runtime_archive() {
