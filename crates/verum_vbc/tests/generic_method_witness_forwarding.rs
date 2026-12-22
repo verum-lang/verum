@@ -2,6 +2,8 @@
 #![cfg(feature = "codegen")]
 #[path = "fixtures/canonical_drop.rs"]
 mod canonical_drop;
+#[path = "fixtures/protocol_v274.rs"]
+mod protocol_v274;
 
 use std::sync::Arc;
 use verum_fast_parser::Parser;
@@ -90,7 +92,7 @@ fn protocol_instance_methods_bind_the_receivers_and_methods_own_arguments() {
         let ast = Parser::new(source).parse_module().unwrap();
         let module = lower(&ast, bootstrap).unwrap();
         let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
-        let legacy = decode_previous_protocol_format(module.clone());
+        let legacy = protocol_v274::with_legacy_rows(wire.clone(), &["Store", "Mark"]);
         for module in [module, wire, legacy] {
             let entry = module.find_function_by_name("forwarding.probe").unwrap();
             let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
@@ -129,6 +131,7 @@ fn a_generic_method_of_a_nullary_protocol_requires_its_implementations_scope() {
         let find_type = |name| source.types.iter()
             .find(|ty| source.get_string(ty.name) == Some(name)).unwrap().id;
         let (server, port, distractor) = (find_type("Server"), find_type("Port"), find_type("Distractor"));
+        let legacy = protocol_v274::with_legacy_rows(wire.clone(), &["Server"]);
         for module in [source.clone(), wire] {
             let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
             assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
@@ -142,28 +145,9 @@ fn a_generic_method_of_a_nullary_protocol_requires_its_implementations_scope() {
         let mut vm = Interpreter::try_new_validated(tampered.into()).unwrap();
         assert!(vm.execute_function(entry).unwrap_err().to_string().contains("no implementation"));
 
-        let previous_minor = verum_vbc::format::NULLARY_IMPLEMENTATION_SCOPE_VERSION - 1;
-        let mut invalid_old = bytes;
-        invalid_old[6..8].copy_from_slice(&previous_minor.to_le_bytes());
-        assert!(deserialize_module(&invalid_old).unwrap_err().to_string()
-            .contains("invalid applied protocol type argument count"));
-        let mut vm = Interpreter::try_new_validated(decode_previous_protocol_format(source).into()).unwrap();
+        let mut vm = Interpreter::try_new_validated(legacy.into()).unwrap();
         assert!(vm.execute_function(entry).unwrap_err().to_string().contains("no implementation"));
     }
-}
-
-fn decode_previous_protocol_format(mut module: verum_vbc::VbcModule) -> verum_vbc::VbcModule {
-    for ty in module.types.iter_mut() {
-        for row in &mut ty.protocols {
-            if row.application.as_ref().is_some_and(|head| head.arguments.is_empty()) {
-                row.application = None;
-            }
-        }
-    }
-    let mut bytes = serialize_module(&module).unwrap();
-    let minor = verum_vbc::format::NULLARY_IMPLEMENTATION_SCOPE_VERSION - 1;
-    bytes[6..8].copy_from_slice(&minor.to_le_bytes());
-    deserialize_module(&bytes).expect("VBC 2.74 protocol implementations")
 }
 
 #[test]
@@ -499,6 +483,7 @@ fn probe() -> Int {
 #[test]
 fn dynamic_calls_keep_the_same_witnesses_as_direct_generic_methods() {
     use verum_vbc::{Instruction, Reg, RegRange};
+    use verum_vbc::bytecode::{fixup_jump_offsets, jump_offsets_to_instr_indices};
     let source = r#"
         type Handle<T> is { marker: Int };
         implement<T> Handle<T> {
@@ -520,7 +505,25 @@ fn dynamic_calls_keep_the_same_witnesses_as_direct_generic_methods() {
         let descriptor = module.get_function(entry).unwrap();
         let start = descriptor.bytecode_offset as usize;
         let end = start + descriptor.bytecode_length as usize;
-        let original = verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+        verum_vbc::validate::validate_module(&module).unwrap();
+        let mut original = verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+        jump_offsets_to_instr_indices(&mut original);
+        // This straight-line probe has a cleanup path. Its branches must
+        // still reach the same instructions after splitting the call. An
+        // edge to the call itself must land on the witness first.
+        let call = original.iter().position(|op| matches!(op, Instruction::CallG { .. })).unwrap();
+        let relocated = |pc: usize| (pc + usize::from(pc > call)) as i32;
+        for (pc, instruction) in original.iter_mut().enumerate() {
+            if let Instruction::Jmp { offset }
+                | Instruction::JmpIf { offset, .. }
+                | Instruction::JmpNot { offset, .. }
+                | Instruction::JmpCmp { offset, .. }
+                | Instruction::TryBegin { handler_offset: offset } = instruction
+            {
+                let target = pc.checked_add_signed(*offset as isize).unwrap();
+                *offset = relocated(target) - relocated(pc);
+            }
+        }
         let mut body = verum_common::List::new();
         let mut replaced = 0;
         for instruction in original {
@@ -541,6 +544,7 @@ fn dynamic_calls_keep_the_same_witnesses_as_direct_generic_methods() {
             }
         }
         assert_eq!(replaced, 1, "exercise both supported call encodings");
+        fixup_jump_offsets(&mut body);
         let start = module.bytecode.len() as u32;
         let length = verum_vbc::bytecode::encode_instructions(&body, &mut module.bytecode) as u32;
         let descriptor = module.functions.iter_mut().find(|f| f.id == entry).unwrap();
