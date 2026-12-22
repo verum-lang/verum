@@ -79,6 +79,31 @@ impl Expr {
         Self::new(ExprKind::Path(path), span)
     }
 
+    /// A single unshadowed name returned directly by a synchronous closure.
+    /// Both elaboration and lowering still have to resolve the name in the
+    /// enclosing scope and establish the callable's purity and universe.
+    pub fn constant_family_term(&self) -> Option<&Expr> {
+        let ExprKind::Closure { params, body, async_: false, contexts, .. } = &self.kind else {
+            return None;
+        };
+        if !contexts.is_empty() {
+            return None;
+        }
+        let mut term = body.as_ref();
+        loop {
+            match &term.kind {
+                ExprKind::Block(block) if block.stmts.is_empty() => term = block.expr.as_deref()?,
+                ExprKind::Paren(inner) => term = inner,
+                _ => break,
+            }
+        }
+        let ExprKind::Path(path) = &term.kind else { return None };
+        let ident = path.as_ident()?;
+        params.iter().all(|param| matches!(&param.pattern.kind,
+            crate::PatternKind::Ident { name, subpattern: None, .. } if name.name != ident.name
+        )).then_some(term)
+    }
+
     pub fn ident(name: Ident) -> Self {
         let _span = name.span;
         Self::path(Path::single(name))

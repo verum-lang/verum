@@ -30,6 +30,14 @@ pub struct ClosureReturnHint {
     pub name: Option<Text>,
     /// Instantiated result issued by the selected callable declaration.
     pub declaration: Option<TypeRef>,
+    /// Storage at the declared boundary paired with its independently checkable body result.
+    pub(super) family: Option<verum_common::Heap<FamilyResult>>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct FamilyResult {
+    pub(super) storage: TypeRef,
+    pub(super) reduced: TypeRef,
 }
 
 /// ARCH-P2 canonical id→name choice — ONE total order over a

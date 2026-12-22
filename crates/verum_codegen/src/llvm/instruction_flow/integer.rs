@@ -51,6 +51,21 @@ impl IntegerInputs {
 }
 
 impl InstructionFlow {
+    /// Physical width propagation alone. These edges do not transfer
+    /// ownership or callable provenance to a constant path.
+    pub(in crate::llvm) fn width_transfer(op: &I) -> Maybe<(Reg, Reg)> {
+        match op {
+            I::Mov { dst, src } => Some((*dst, *src)),
+            I::CubicalExtended { sub_op, dst, args }
+                if *sub_op == CubicalSubOpcode::PathRefl.to_byte() =>
+            {
+                let [point] = args.as_slice() else { return None };
+                Some((*dst, *point))
+            }
+            _ => None,
+        }
+    }
+
     /// A width bit is needed only at an ambiguous input or on a move feeding it.
     pub(in crate::llvm) fn integer_width_flags(
         &self,
@@ -67,11 +82,11 @@ impl InstructionFlow {
         }
         let mut sources: Map<Reg, List<Reg>> = Map::new();
         for (pc, op) in body.iter().enumerate() {
-            if let I::Mov { dst, src } = op
+            if let Some((dst, src)) = Self::width_transfer(op)
                 && self.reachable[pc]
                 && wide_slots.contains(&src.0)
             {
-                sources.entry(*dst).or_default().push(*src);
+                sources.entry(dst).or_default().push(src);
             }
         }
         let mut pending: List<_> = required.iter().copied().collect();
@@ -200,8 +215,7 @@ impl InstructionFlow {
                             };
                             (*dst, width)
                         }
-                        I::Mov { dst, src }
-                        | I::UnaryI { dst, src, .. }
+                        I::UnaryI { dst, src, .. }
                         | I::Bitwise {
                             op: BitwiseOp::Not | BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::Ushr,
                             dst,
@@ -235,10 +249,13 @@ impl InstructionFlow {
                         | I::TryEnd
                         | I::Ret { .. }
                         | I::RetV => continue,
-                        // An unmodelled operation may write through an exposed place.
                         _ => {
-                            widths.clear();
-                            continue;
+                            let Some((dst, src)) = Self::width_transfer(op) else {
+                                // An unmodelled operation may write through an exposed place.
+                                widths.clear();
+                                continue;
+                            };
+                            (dst, widths.get(&src).copied())
                         }
                     };
                     if let Some(width) = width {

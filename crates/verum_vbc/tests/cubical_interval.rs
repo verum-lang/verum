@@ -499,6 +499,60 @@ fn glue_instructions_require_their_wire_revision() {
 }
 
 #[test]
+fn cubical_endpoints_check_the_entire_integer() {
+    use CubicalSubOpcode::{GlueEmpty, IntervalRev, Unglue};
+    use verum_vbc::{Value, module::ParamDescriptor};
+    let reverse = operation_image(IntervalRev.to_byte(), &[], &[0]);
+    let graph = [
+        Instruction::LoadI {
+            dst: Reg(1),
+            value: 73,
+        },
+        Instruction::CubicalExtended {
+            sub_op: GlueEmpty.to_byte(),
+            dst: Reg(1),
+            args: [Reg(0), Reg(1)].into_iter().collect(),
+        },
+    ];
+    let glue = operation_image(Unglue.to_byte(), &graph, &[1]);
+    for (mut image, zero_result, one_result, message) in [
+        (reverse, 1, Some(0), "invalid cubical interval coordinate"),
+        (glue, 73, None, "requires i0"),
+    ] {
+        let face = ParamDescriptor {
+            name: image.intern_string("face"),
+            type_ref: TypeRef::Concrete(TypeId::I64),
+            ..Default::default()
+        };
+        let entry = image.get_function_mut(FunctionId(0)).unwrap();
+        entry.params.push(face);
+        let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+        let mut vm = Interpreter::try_new_validated(wire.into()).unwrap();
+        let mut evaluate = |face| vm.execute_function_with_args(FunctionId(0), &[face]);
+        for face in [Value::from_i64(0), Value::from_i128_raw(0)] {
+            assert_eq!(evaluate(face).unwrap().try_as_i64(), Some(zero_result));
+        }
+        for face in [Value::from_i64(1), Value::from_i128_raw(1)] {
+            match one_result {
+                Some(value) => assert_eq!(evaluate(face).unwrap().try_as_i64(), Some(value)),
+                None => assert!(evaluate(face).unwrap_err().to_string().contains(message)),
+            }
+        }
+        let last_index = (1_u64 << 44) - 1;
+        for face in [
+            Value::from_bool(false),
+            Value::from_i128_raw(1_u128 << 64),
+            Value::from_i128_raw((1_u128 << 64) | 1),
+            Value::from_bits(Value::from_i64(i64::MAX).bits() | last_index),
+            Value::from_bits(Value::from_i128_raw(0).bits() | last_index),
+        ] {
+            let error = evaluate(face).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+}
+
+#[test]
 fn glue_formation_refuses_nonempty_faces_and_malformed_operands() {
     let op = CubicalSubOpcode::GlueEmpty.to_byte();
     for face in [1, 2, -1] {
@@ -603,6 +657,31 @@ fn check_closed_glue(source_text: &str) {
     let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
     for module in [source, wire] {
         let entry = module.find_function_by_name("published_graph.main").unwrap();
+        // The empty face never invokes either closure. A successful VM result
+        // alone therefore cannot establish that native copies are well typed.
+        let main = module.get_function(entry).unwrap();
+        let offset = main.bytecode_offset as usize;
+        let body = verum_vbc::bytecode::decode_instructions(
+            &module.bytecode[offset..offset + main.bytecode_length as usize],
+        ).unwrap();
+        let producers: List<_> = body.iter().filter_map(|instruction| {
+            let Instruction::NewClosure { func_id, captures, lexical_types, .. } = instruction else {
+                return None;
+            };
+            Some(module.resolve_callable_producer(
+                FunctionId(*func_id), captures.len(), lexical_types,
+            ).unwrap().signature)
+        }).collect();
+        assert_eq!(producers.len(), 2);
+        for name in ["published_graph.pack", "published_graph.read"] {
+            let callee = module.get_function(module.find_function_by_name(name).unwrap()).unwrap();
+            for (index, producer) in producers.iter().enumerate() {
+                let expected = &callee.params[index].type_ref;
+                module.validate_callable_contract(producer, expected)
+                    .unwrap_or_else(|error| panic!("{name}[{index}] {producer:?} vs {expected:?}: {error}"));
+                assert!(module.validate_callable_contract(&producers[1 - index], expected).is_err());
+            }
+        }
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
         assert_eq!(vm.call(entry, &[]).unwrap(), verum_vbc::Value::from_i64(73));
     }

@@ -781,6 +781,14 @@ impl VbcCodegen {
             // Packed allocations return before the inner function's epilogue.
             if let Some(ty) = ty {
                 self.publish_binding_type(name.name.as_str(), ty);
+                if let Some(value) = value
+                    && matches!(value.kind, verum_ast::ExprKind::Closure { .. })
+                    && let Some(arity) = self.ctx.lookup_var(&name.name).and_then(|v| v.type_family_arity)
+                    && let Some(literal) = self.local_family_literal(value, arity)
+                    && let Some(binding) = self.ctx.lookup_var_mut(&name.name)
+                {
+                    binding.type_family_literal = Some(literal);
+                }
             } else if let Some(declared) = &inferred_result {
                 self.publish_resolved_binding_type(name.as_str(), declared);
             }

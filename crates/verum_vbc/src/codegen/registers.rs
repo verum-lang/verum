@@ -146,6 +146,8 @@ pub struct RegisterInfo {
     /// A local type family erases its result, unlike a function declared
     /// to return Unit. Keep that distinction on the lexical binding.
     pub(super) type_family_arity: Option<usize>,
+    /// Known only for an immutable, pure family containing one scalar type literal.
+    pub(super) type_family_literal: Option<crate::types::TypeId>,
 
     /// Scope level where this was defined.
     pub scope_level: usize,
@@ -282,6 +284,7 @@ impl RegisterAllocator {
                     task_output: None,
                     glue_carrier: None,
                     type_family_arity: None,
+                    type_family_literal: None,
                     scope_level: 0,
                     kind: RegisterKind::Parameter,
                     conditional_owner: false,
@@ -347,6 +350,7 @@ impl RegisterAllocator {
                 task_output: None,
                 glue_carrier: None,
                 type_family_arity: None,
+                type_family_literal: None,
                 scope_level,
                 kind: RegisterKind::Local,
                 conditional_owner: false,

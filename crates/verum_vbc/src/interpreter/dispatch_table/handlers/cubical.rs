@@ -50,7 +50,7 @@ pub(in super::super) fn handle_cubical_extended(
         Some(op @ (CubicalSubOpcode::GlueEmpty | CubicalSubOpcode::Unglue)) => {
             let (dst, args) = read_cubical_args(state)?;
             let value = match (op, args.as_slice()) {
-                (CubicalSubOpcode::GlueEmpty, [face, base]) if face.try_as_i64() == Some(0) => {
+                (CubicalSubOpcode::GlueEmpty, [face, base]) if face.try_as_u128_bits() == Some(0) => {
                     state.heap.alloc_glue_graph(*base)?
                 }
                 (CubicalSubOpcode::Unglue, [graph]) => state.heap.project_glue_graph(*graph)?,
@@ -399,9 +399,10 @@ fn handle_interval_algebra(
     state: &mut InterpreterState,
     operation: CubicalSubOpcode,
 ) -> InterpreterResult<DispatchResult> {
+    // A wider integer can end in 0 or 1 without being an interval endpoint.
     fn coordinate(value: Value) -> InterpreterResult<i64> {
-        match value.try_as_i64() {
-            Some(endpoint @ (0 | 1)) => Ok(endpoint),
+        match value.try_as_u128_bits() {
+            Some(endpoint @ (0 | 1)) => Ok(endpoint as i64),
             _ => Err(InterpreterError::InvalidOperand {
                 message: "invalid cubical interval coordinate".into(),
             }),

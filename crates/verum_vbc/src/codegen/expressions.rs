@@ -25677,7 +25677,7 @@ impl VbcCodegen {
         let lexical = self.current_callable_param_ids()?;
         let id = self.compile_closure_body_with_patterns(
             &lexical, 0, &[(capture_name.into(), cell.is_some())], &types, &[None], &parameters, &names, &declarations,
-            &[], &call, None, None, Some(*return_type), true, is_async,
+            &[], &call, None, Default::default(), Some(*return_type), true, is_async,
         )?;
         let dst = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::NewClosure {
@@ -34325,6 +34325,80 @@ impl VbcCodegen {
         }
     }
 
+    /// Mirror only the scalar-literal case of constant_family_body. The
+    /// lexical binding, not the spelling of a function, owns this fact.
+    pub(super) fn local_family_literal(&self, value: &Expr, arity: usize) -> Option<crate::types::TypeId> {
+        use crate::types::{TypeId, TypeRef};
+        let ExprKind::Closure { params, .. } = &value.kind else { return None };
+        if params.len() != arity { return None; }
+        let term = value.constant_family_term()?;
+        let ExprKind::Path(path) = &term.kind else { return None };
+        let name = path.as_ident()?.name.as_str();
+        let id = TypeId::from_well_known_scalar_name(name)?;
+        if !matches!(id, TypeId::INT | TypeId::BOOL | TypeId::FLOAT | TypeId::CHAR
+            | TypeId::TEXT | TypeId::UNIT | TypeId::NEVER)
+            || self.ctx.lookup_var(name).is_some()
+            || self.ctx.generic_type_params.contains(name)
+        {
+            return None;
+        }
+        let ty = verum_ast::Type::new(verum_ast::TypeKind::Path(path.clone()), term.span);
+        (self.explicit_type_witness(&ty, None)? == TypeRef::Concrete(id)).then_some(id)
+    }
+
+    /// A directly annotated local lambda can return a nominal application
+    /// whose arguments mention an enclosing constant family. Its body computes
+    /// at the reduced type, while copies and drops use the declared carrier.
+    /// Preserve both and require an exact body match before selecting storage.
+    fn local_family_result(
+        &self, closure: &Expr, annotation: &verum_ast::Type,
+    ) -> Option<super::context::FamilyResult> {
+        use crate::types::{TypeId, TypeRef};
+        use verum_ast::ty::{GenericArg, TypeKind};
+        let ExprKind::Closure { params, contexts: required, return_type: None, async_: false, .. } =
+            &closure.kind else { return None };
+        if !required.is_empty() { return None; }
+        let TypeKind::Function {
+            params: inputs, return_type, is_async: false, calling_convention: None, contexts,
+        } = annotation.kind.callable_form() else { return None };
+        if inputs.len() != params.len() || !contexts.requirements.is_empty() { return None; }
+        let TypeKind::Generic { args, .. } = &return_type.kind else { return None };
+        if !args.iter().any(|a| matches!(a, GenericArg::Type(t)
+            if matches!(t.kind, TypeKind::DependentApp { .. }))) { return None; }
+        let storage = self.explicit_type_witness(return_type, None)?;
+        let mut reduced = storage.clone();
+        let TypeRef::Instantiated { base, args: slots } = &mut reduced else { return None };
+        let owner = self.type_by_id(*base)?;
+        if owner.kind != crate::types::TypeKind::Record || owner.type_params.len() != args.len()
+            || slots.len() != args.len()
+        {
+            return None;
+        }
+        for (arg, slot) in args.iter().zip(slots) {
+            let GenericArg::Type(ty) = arg else { return None };
+            let TypeKind::DependentApp { carrier, value_args } = &ty.kind else {
+                if self.source_type_in_current_scope(ty)? != *slot { return None; }
+                continue;
+            };
+            let TypeKind::Path(path) = &carrier.kind else { return None };
+            let name = path.as_ident()?.name.as_str();
+            let binding = self.ctx.lookup_var(name)?;
+            if binding.kind != super::RegisterKind::Local || binding.is_mutable
+                || self.current_source_substitution.get(name).is_some()
+                || self.current_source_substitution.get_value(name).is_some()
+                || self.ctx.generic_type_params.contains(name)
+                || binding.type_family_arity != Some(value_args.len())
+                || *slot != TypeRef::Concrete(TypeId::UNIT)
+                || !params.iter().all(|param| matches!(&param.pattern.kind,
+                    verum_ast::PatternKind::Ident { name: id, .. } if id.name.as_str() != name))
+            {
+                return None;
+            }
+            *slot = TypeRef::Concrete(binding.type_family_literal?);
+        }
+        Some(super::context::FamilyResult { storage, reduced })
+    }
+
     /// Local annotations resolve in the binder scope that owns the closure.
     /// Each input carries its original VBC type, including references and
     /// generic slots, across the transition into the closure body.
@@ -34336,6 +34410,9 @@ impl VbcCodegen {
             return;
         }
         self.set_closure_return_from_annotation(closure, ty);
+        if let Some(family) = self.local_family_result(closure, ty) {
+            self.ctx.closure_return_type_hints.entry(closure.span).or_default().family = Some(Box::new(family));
+        }
         if let Some(crate::types::TypeRef::Function { params, .. }) =
             self.source_type_in_current_scope(ty).and_then(|ty| self.expand_declared_alias(ty))
         {
@@ -34469,7 +34546,7 @@ impl VbcCodegen {
         // Claim only this closure's contextual signature; sibling callbacks
         // and closures compiled inside the receiver keep their own entries.
         let elem_hints = hint_key.and_then(|key| self.ctx.closure_param_type_hints.remove(&key));
-        let return_hint = hint_key.and_then(|key| self.ctx.closure_return_type_hints.remove(&key))
+        let mut return_hint = hint_key.and_then(|key| self.ctx.closure_return_type_hints.remove(&key))
             .unwrap_or_default();
         let lexical_param_ids = self.current_callable_param_ids()?;
         let ranked = hint_key.filter(|span| Some(*span) == self.ctx.expected_value_span)
@@ -34500,7 +34577,7 @@ impl VbcCodegen {
         let expected_result = ranked_function
             .map(|(_, output)| (**output).clone())
             .or_else(|| expected_function.as_ref().map(|(_, output)| output.clone()))
-            .or(return_hint.declaration);
+            .or(return_hint.declaration.take());
         // Step 1: Extract parameter info for the closure
         // For simple ident patterns, use the name directly
         // For complex patterns (tuple, etc.), generate synthetic names
@@ -34589,7 +34666,7 @@ impl VbcCodegen {
             &complex_patterns,
             body,
             return_type,
-            return_hint.name,
+            return_hint,
             expected_result,
             signature_is_plain,
             is_async,
@@ -34645,7 +34722,7 @@ impl VbcCodegen {
         complex_patterns: &[(usize, &verum_ast::Pattern)],
         body: &Expr,
         return_type_ast: Option<&verum_ast::ty::Type>,
-        return_hint: verum_common::Maybe<verum_common::Text>,
+        return_hint: super::context::ClosureReturnHint,
         expected_result: Option<crate::types::TypeRef>,
         signature_is_plain: bool,
         is_async: bool,
@@ -34882,7 +34959,7 @@ impl VbcCodegen {
         // expression hint may describe an unrelated enclosing field or return.
         self.ctx.function_return_type_name = return_type_ast
             .and_then(|ty| self.extract_type_name(ty)).map(Into::into)
-            .or(return_hint)
+            .or(return_hint.name)
             .or_else(|| self.extract_expr_type_name(body).map(Into::into))
             .or_else(|| self.infer_expr_type_name(body).map(Into::into));
 
@@ -34976,7 +35053,12 @@ impl VbcCodegen {
         self.ctx.registers.source_returns.record_evidence(self.ctx.instructions.len() - 1, return_evidence);
 
         let inferred_return_type = self.ctx.registers.source_returns.completed(&self.ctx.instructions);
-        let closure_return_type_ref = closure_return_type_ref.or(inferred_return_type);
+        let closure_return_type_ref = closure_return_type_ref.or_else(|| {
+            match return_hint.family {
+                Some(family) if inferred_return_type.as_ref() == Some(&family.reduced) => Some(family.storage),
+                _ => inferred_return_type,
+            }
+        });
 
         // End function compilation
         let (closure_instructions, register_count) = self.ctx.end_function();

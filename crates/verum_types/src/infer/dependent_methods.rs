@@ -315,27 +315,12 @@ impl TypeChecker {
     /// entire body computes definitionally. Never execute arbitrary source
     /// during type checking, even if its result happens to be a universe.
     pub(super) fn constant_family_body(&mut self, value: &Expr, signature: &Type) -> Option<Type> {
-        let ExprKind::Closure { body, params, async_: false, .. } = &value.kind else { return None };
+        let term = value.constant_family_term()?;
         let Type::Function { return_type, property_requirement, properties, contexts: None, .. } = signature
             else { return None };
         if !matches!(return_type.as_ref(), Type::Universe { .. })
             || !PropertyRequirement::declared_function(true, false)
                 .satisfied_by(property_requirement, properties.as_ref())
-        {
-            return None;
-        }
-        let mut term = body.as_ref();
-        loop {
-            match &term.kind {
-                ExprKind::Block(block) if block.stmts.is_empty() => term = block.expr.as_deref()?,
-                ExprKind::Paren(inner) => term = inner,
-                _ => break,
-            }
-        }
-        let ExprKind::Path(path) = &term.kind else { return None };
-        let ident = path.as_ident()?;
-        if !params.iter().all(|param| matches!(&param.pattern.kind,
-            PatternKind::Ident { name, .. } if name.name != ident.name))
         {
             return None;
         }

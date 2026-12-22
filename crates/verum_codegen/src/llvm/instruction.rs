@@ -31037,6 +31037,19 @@ fn lower_cubical_extended<'ctx>(
     match operation {
         CubicalSubOpcode::GlueEmpty => cubical_glue::empty(ctx, dst, args[0], args[1]),
         CubicalSubOpcode::Unglue => cubical_glue::project(ctx, dst, args[0]),
+        // A constant path carries its point, as in the VBC interpreter.
+        // Constructing one neither calls a function-valued point nor
+        // authorizes the path itself as a callable. Keep elimination separate.
+        CubicalSubOpcode::PathRefl => {
+            let src = args[0]; // checked against the opcode arity above
+            let width = ctx.tracks_integer_width(dst)
+                .then(|| ctx.read_integer_width(src)).transpose()?;
+            lower_value_identity(ctx, dst, src)?;
+            if let Some(wide) = width {
+                ctx.write_integer_width(dst, wide)?;
+            }
+            Ok(())
+        }
         CubicalSubOpcode::IntervalI0 | CubicalSubOpcode::IntervalI1 => {
             let bit = u64::from(operation == CubicalSubOpcode::IntervalI1);
             ctx.set_register(dst.0, i64_ty.const_int(bit, false).into());
@@ -31051,11 +31064,12 @@ fn lower_cubical_extended<'ctx>(
                     callable_lifecycle::guard(ctx, ctx.types().bool_type().const_zero(), "invalid cubical interval coordinate")?;
                     return Ok(i64_ty.const_zero());
                 }
-                let value = as_i64(ctx, input, "interval_coordinate")?;
+                // Check the entire operand before projecting a valid endpoint to I64.
+                let value = input.into_int_value();
                 let valid = ctx.builder().build_int_compare(verum_llvm::IntPredicate::ULE,
-                    value, i64_ty.const_int(1, false), "valid_interval").or_llvm_err()?;
+                    value, value.get_type().const_int(1, false), "valid_interval").or_llvm_err()?;
                 callable_lifecycle::guard(ctx, valid, "invalid cubical interval coordinate")?;
-                Ok(value)
+                as_i64(ctx, input, "interval_coordinate")
             };
             let left = coordinate(args[0])?;
             let value = match operation {
@@ -31066,11 +31080,10 @@ fn lower_cubical_extended<'ctx>(
             ctx.set_register(dst.0, value.into());
             return Ok(());
         }
-        // Non-interval cubical proof operations have no native AOT runtime
+        // The remaining cubical proof operations have no native AOT runtime
         // externs; refuse explicitly rather than emitting unresolved
         // `@verum_cubical_*` C-ABI symbols (T2248, AGENTS.md).
-        CubicalSubOpcode::PathRefl
-        | CubicalSubOpcode::PathLambda
+        CubicalSubOpcode::PathLambda
         | CubicalSubOpcode::PathApp
         | CubicalSubOpcode::PathSym
         | CubicalSubOpcode::PathTrans

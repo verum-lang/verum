@@ -1411,7 +1411,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         let module = self.vbc_module.or_internal("native callable contract requires a VBC module")?;
         module.validate_callable_contract(&signature, expected)
             .map_err(|reason| LlvmLoweringError::unsupported(format!(
-                "native callable copy producer does not match the declared signature: {reason}")))?;
+                "native callable copy producer does not match the declared signature in {} at VBC instruction {} (r{}): {reason}",
+                self.function_name(), self.current_vbc_instr_idx(), register.0)))?;
         Ok(())
     }
 

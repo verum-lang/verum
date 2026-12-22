@@ -50,6 +50,55 @@ fn image_with_constants(body: &[Op], constants: &[Constant]) -> VbcModule {
 }
 
 #[test]
+fn nested_constant_path_carries_the_whole_point_after_wire_reload() {
+    let refl = |dst, src| Op::CubicalExtended {
+        sub_op: Cubical::PathRefl.to_byte(),
+        dst: Reg(dst),
+        args: vec![Reg(src)],
+    };
+    for point in [
+        Constant::Int(73),
+        Constant::Int128 {
+            raw: (1_u128 << 90) + 73,
+            signed: false,
+        },
+    ] {
+        let module = image_with_constants(
+            &[
+                Op::LoadK {
+                    dst: Reg(0),
+                    const_id: 0,
+                },
+                refl(1, 0),
+                refl(2, 1),
+                Op::CmpI {
+                    op: CompareOp::Ne,
+                    dst: Reg(3),
+                    a: Reg(2),
+                    b: Reg(0),
+                },
+                Op::JmpIf {
+                    cond: Reg(3),
+                    offset: 3,
+                },
+                Op::LoadI {
+                    dst: Reg(4),
+                    value: 73,
+                },
+                Op::Ret { value: Reg(4) },
+                Op::LoadI {
+                    dst: Reg(4),
+                    value: 9,
+                },
+                Op::Ret { value: Reg(4) },
+            ],
+            &[point],
+        );
+        source_image::run_module(module, |_| {});
+    }
+}
+
+#[test]
 fn projection_retains_the_high_bits_and_the_width_of_subsequent_narrow_values() {
     let module = image_with_constants(
         &[
@@ -177,6 +226,56 @@ fn refuses(body: &[Op], reason: &str) {
         "{} {error}",
         output.status
     );
+}
+
+#[test]
+fn native_cubical_endpoints_compare_before_narrowing() {
+    // Pass a wide i1 through reversal and then use the resulting i0 to form Glue.
+    // The same low word with any high bit set must fail at reversal, not at Glue.
+    for (point, reason) in [
+        (1, None),
+        (
+            (1_u128 << 64) | 1,
+            Some("invalid cubical interval coordinate"),
+        ),
+        (1_u128 << 64, Some("invalid cubical interval coordinate")),
+    ] {
+        let module = image_with_constants(
+            &[
+                Op::LoadK {
+                    dst: Reg(0),
+                    const_id: 0,
+                },
+                Op::CubicalExtended {
+                    sub_op: Cubical::IntervalRev.to_byte(),
+                    dst: Reg(1),
+                    args: [Reg(0)].into_iter().collect(),
+                },
+                Op::LoadI {
+                    dst: Reg(2),
+                    value: 73,
+                },
+                empty(3, 1, 2),
+                project(4, 3),
+                Op::Ret { value: Reg(4) },
+            ],
+            &[Constant::Int128 {
+                raw: point,
+                signed: false,
+            }],
+        );
+        if let Some(message) = reason {
+            let output = source_image::execute_module(module, |_| {});
+            let error = Text::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && error.contains(message),
+                "{} {error}",
+                output.status
+            );
+        } else {
+            source_image::run_module(module, |_| {});
+        }
+    }
 }
 
 #[test]

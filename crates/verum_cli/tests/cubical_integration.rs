@@ -14,6 +14,63 @@ fn run(args: &[&str]) -> Output {
         .expect("CLI invocation must succeed")
 }
 
+// The client must import the packaged declarations, including equiv_id's
+// synchrony proof. Compiling its source as part of the producer skips that path.
+#[test]
+fn imported_closed_glue_survives_both_execution_tiers() {
+    let fixture = include_str!("../../verum_vbc/tests/fixtures/closed_glue.vr");
+    let source = fixture.strip_prefix("module published_graph;\n").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let invoke = |file: &str, text: &str, args: &[&str]| {
+        std::fs::write(root.path().join(file), text).unwrap();
+        Command::new(verum_bin())
+            .current_dir(root.path())
+            .args(args)
+            .arg(file)
+            .output()
+            .expect("execute packaged Verum")
+    };
+    for mode in ["--interp", "--aot"] {
+        let output = invoke("graph.vr", source, &["run", mode]);
+        assert_eq!(output.status.code(), Some(73), "{mode}: {output:?}");
+    }
+    for (file, mutation, diagnostic) in [
+        (
+            "mismatch.vr",
+            source.replace("Type { Int }", "Type { Bool }"),
+            "E400",
+        ),
+        (
+            "forged.vr",
+            source.replace("Type { Int }", "Type { 7 }"),
+            "E400",
+        ),
+        (
+            "nonempty.vr",
+            source.replace("@builtin_i0", "@builtin_i1"),
+            "E405",
+        ),
+        (
+            "swapped.vr",
+            source
+                .replace(
+                    "let g =",
+                    "let other: pure fn(I)->Type = |point:I| -> Type { Int }; let g =",
+                )
+                .replace("read(family,", "read(other,"),
+            "E400",
+        ),
+    ] {
+        assert_ne!(source, mutation, "{file}: missing mutation");
+        let output = invoke(file, &mutation, &["check"]);
+        let errors = verum_common::Text::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && errors.contains(diagnostic),
+            "{file}: {output:?}"
+        );
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // primitives
 // ─────────────────────────────────────────────────────────────────────
