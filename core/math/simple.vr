@@ -527,19 +527,25 @@ public fn info(a: &SimpleTensor) {
 // Substantive simple-math theorems (SMT-discharged)
 // =============================================================================
 
-/// Integer absolute value: |x| >= 0 (via squared proxy).
+/// The signed magnitude is defined exactly when its positive value fits in
+/// Int. The magnitude of Int.MIN, 2^63, requires unsigned_abs().
 theorem simple_abs_nonneg(x: Int)
-    ensures x * x >= 0
+    requires x >= -9223372036854775807
+    ensures (if x < 0 { -x } else { x }) >= 0
+    ensures (if x < 0 { -x } else { x }) == x || (if x < 0 { -x } else { x }) == -x
     proof by auto;
 
-/// Integer maximum is at least the first argument when a >= b.
+/// Expand the branch in Int.max. Both inputs are bounded above by the
+/// selected value, which must itself be one of the inputs.
 theorem simple_max_geq(a: Int, b: Int)
-    requires a >= b
-    ensures a >= b
+    ensures (if a > b { a } else { b }) >= a
+    ensures (if a > b { a } else { b }) >= b
+    ensures (if a > b { a } else { b }) == a || (if a > b { a } else { b }) == b
     proof by auto;
 
-/// Integer minimum is at most the second argument when a <= b.
+/// Expand the branch in Int.min, including ties and signed endpoints.
 theorem simple_min_leq(a: Int, b: Int)
-    requires a <= b
-    ensures a <= b
+    ensures (if a < b { a } else { b }) <= a
+    ensures (if a < b { a } else { b }) <= b
+    ensures (if a < b { a } else { b }) == a || (if a < b { a } else { b }) == b
     proof by auto;

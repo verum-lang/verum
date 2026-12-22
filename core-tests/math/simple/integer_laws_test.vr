@@ -1,0 +1,24 @@
+// Compare the executable Int operations to the branch definitions used in
+// core.math.simple, including ties, either operand order and signed endpoints.
+@test
+fn integer_extrema_and_magnitudes() {
+    let cases: [Int; 7] = [Int.MIN, -9223372036854775807, -1, 0, 1, 2, Int.MAX];
+    for i in 0..cases.len() {
+        let a: Int = cases[i];
+        if a != Int.MIN {
+            let magnitude: Int = if a < 0 { -a } else { a };
+            assert(a.abs() == magnitude && magnitude >= 0);
+        } else {
+            assert(a.unsigned_abs() == 9223372036854775808_u64);
+        }
+        for j in 0..cases.len() {
+            let b: Int = cases[j];
+            let upper: Int = if a > b { a } else { b };
+            let lower: Int = if a < b { a } else { b };
+            assert(a.max(b) == upper && upper >= a && upper >= b);
+            assert(a.min(b) == lower && lower <= a && lower <= b);
+        }
+    }
+}
+
+fn main() { integer_extrema_and_magnitudes(); }
