@@ -10,7 +10,7 @@ use verum_common::{
     List, Map, Set, Text, qualified_name::qualify_module_name, well_known_types::WellKnownType,
 };
 use verum_modules::{
-    ExportKind, ModulePath, ModuleRegistry, imports::path_to_module_path_resolved,
+    ExportKind, ModuleId, ModulePath, ModuleRegistry, imports::path_to_module_path_resolved,
 };
 
 fn positive_paths(f: &FunctionDecl) -> impl Iterator<Item = &verum_ast::Path> {
@@ -140,6 +140,79 @@ fn bindings(
     resolved
 }
 
+#[derive(Default)]
+struct Requests {
+    direct: List<(Text, Text)>,
+    qualified: Map<Text, List<ModulePath>>,
+}
+
+// The parser represents root.module.fn() as a method call on a field.
+// Prove a single explicit public edge from the mounted module to the
+// defining function. A glob, a second edge, or an incomplete export table
+// is insufficient evidence, even when the last identifier matches.
+fn qualified_exports(
+    surface: &verum_modules::ModuleInfo,
+    registry: &ModuleRegistry,
+    requests: &mut Map<ModuleId, Requests>,
+) {
+    let mut names = Map::new();
+    for item in &surface.ast.items {
+        let ItemKind::Mount(mount) = &item.kind else {
+            continue;
+        };
+        if mount.visibility != Visibility::Public {
+            continue;
+        }
+        for leaf in mount_paths(&mount.tree) {
+            if leaf.kind != MountPathKind::Named {
+                return;
+            }
+            let path = path_to_module_path_resolved(&leaf.path, &surface.path);
+            let Some(name) = path.name() else { continue };
+            let alias = leaf
+                .alias
+                .or(mount.alias.as_ref())
+                .map_or(name, |id| &id.name);
+            names
+                .entry(alias.clone())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(path));
+        }
+    }
+    for (alias, path) in names {
+        let Some(path) = path else { continue };
+        let Some(export) = surface.exports.get(&alias) else {
+            continue;
+        };
+        if export.kind != ExportKind::Function
+            || export.visibility != Visibility::Public
+            || export.source_module == surface.id
+        {
+            continue;
+        }
+        let Some(origin) = registry.get(export.source_module) else {
+            continue;
+        };
+        let name = export.original_name.as_ref().unwrap_or(&alias);
+        if path.parent().as_ref() != Some(&origin.path)
+            || path.name() != Some(name)
+            || !origin.exports.get(name).is_some_and(|entry| {
+                entry.kind == ExportKind::Function
+                    && entry.visibility == Visibility::Public
+                    && entry.source_module == origin.id
+            })
+        {
+            continue;
+        }
+        requests
+            .entry(origin.id)
+            .or_default()
+            .qualified
+            .entry(name.clone())
+            .or_default()
+            .push(surface.path.join(alias));
+    }
+}
 impl ContextValidationPhase {
     /// Check mounted names and forwarded requirements without inheriting any
     /// unrelated declarations from the registry. This information is only for
@@ -186,8 +259,15 @@ impl ContextValidationPhase {
         // declarations and extensions can change dispatch for that spelling.
         let mut blocked = Set::new();
         let mut seen = Set::new();
+        let mut globs = List::<Text>::new();
+        let mut namespaces = Set::new();
         for item in &module.items {
             let ItemKind::Mount(mount) = &item.kind else {
+                if let ItemKind::Module(m) = &item.kind
+                    && m.items.is_some()
+                {
+                    namespaces.insert(m.name.name.clone());
+                }
                 let local = match &item.kind {
                     ItemKind::Const(c) => Some(&c.name.name),
                     ItemKind::Static(s) => Some(&s.name.name),
@@ -202,10 +282,22 @@ impl ContextValidationPhase {
             };
             for leaf in mount_paths(&mount.tree) {
                 if leaf.kind != MountPathKind::Named {
+                    globs.push(
+                        path_to_module_path_resolved(&leaf.path, &current)
+                            .to_string()
+                            .into(),
+                    );
                     continue;
                 }
                 let path = path_to_module_path_resolved(&leaf.path, &current);
                 let (Some(parent), Some(name)) = (path.parent(), path.name()) else {
+                    if let Some(name) = path.name() {
+                        let alias = leaf
+                            .alias
+                            .or(mount.alias.as_ref())
+                            .map_or(name, |id| &id.name);
+                        namespaces.insert(alias.clone());
+                    }
                     continue;
                 };
                 let alias = leaf
@@ -223,8 +315,46 @@ impl ContextValidationPhase {
                 }
             }
         }
+        // Group all direct imports and public forwarding edges by the
+        // defining module. Resolve providers once per owner, including when
+        // several facades or aliases point at the same declaration.
+        let mut requests = Map::<ModuleId, Requests>::new();
         for (path, names) in imports {
             let Some(source) = registry.get_by_path_aliased(&path) else {
+                continue;
+            };
+            if let Some(root) = source.path.segments().first()
+                && source.path.to_string() == path.as_str()
+                && !namespaces.contains(root)
+                && !blocked.contains(root)
+                && !seen.contains(root)
+                && !local_functions.contains(root)
+                && names.iter().any(|(name, alias)| {
+                    !blocked.contains(alias)
+                        && source
+                            .exports
+                            .get(name)
+                            .is_some_and(|e| e.visibility == Visibility::Public)
+                })
+                && !globs.iter().any(|glob| {
+                    registry
+                        .get_by_path_aliased(glob)
+                        .is_none_or(|m| m.exports.get(root).is_some())
+                })
+            {
+                qualified_exports(&source, registry, &mut requests);
+            }
+            requests.entry(source.id).or_default().direct.extend(names);
+        }
+        for (
+            id,
+            Requests {
+                direct: names,
+                mut qualified,
+            },
+        ) in requests
+        {
+            let Some(source) = registry.get(id) else {
                 continue;
             };
             // A published prelude name may be renamed. Only the actual
@@ -250,27 +380,37 @@ impl ContextValidationPhase {
                     self.mounted_methods.entry(alias.clone()).or_default().list = true;
                 }
             }
-            let functions: List<_> = source
-                .ast
-                .items
-                .iter()
-                .filter_map(|item| match &item.kind {
-                    ItemKind::Function(f)
-                        if f.visibility == Visibility::Public
-                            && !f.contexts.is_empty()
-                            && names.iter().any(|(name, _)| *name == f.name.name) =>
-                    {
-                        Some(f)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let owners = names
+            let mut aliases = Map::<Text, List<&Text>>::new();
+            for (name, alias) in &names {
+                aliases.entry(name.clone()).or_default().push(alias);
+            }
+            let mut functions = List::new();
+            let mut declarations = Set::new();
+            for item in &source.ast.items {
+                let ItemKind::Function(f) = &item.kind else {
+                    continue;
+                };
+                let name = &f.name.name;
+                if qualified.contains_key(name) && !declarations.insert(name.clone()) {
+                    qualified.remove(name);
+                }
+                if f.visibility == Visibility::Public
+                    && !f.contexts.is_empty()
+                    && (aliases.contains_key(name) || qualified.contains_key(name))
+                {
+                    functions.push(f);
+                }
+            }
+            let owners: Set<_> = names
                 .iter()
                 .filter(|(_, alias)| !blocked.contains(alias))
                 .map(|(name, _)| name.clone())
                 .collect();
-            let members = methods::public_methods(&source.ast, &owners);
+            let members = if owners.is_empty() {
+                List::new()
+            } else {
+                methods::public_methods(&source.ast, &owners)
+            };
             if functions.is_empty() && members.is_empty() {
                 continue;
             }
@@ -294,11 +434,24 @@ impl ContextValidationPhase {
                 matched
             };
             for f in functions {
-                for (_, alias) in names.iter().filter(|(name, _)| *name == f.name.name) {
+                let matched = requirements(f);
+                for alias in aliases.get(&f.name.name).into_iter().flatten() {
                     self.forwarded
-                        .entry(alias.clone())
+                        .entry((*alias).clone())
                         .or_default()
-                        .extend(requirements(f));
+                        .extend(matched.iter().cloned());
+                }
+                if matched.is_empty() || !f.generics.is_empty() || f.is_variadic {
+                    continue;
+                }
+                for route in qualified.remove(&f.name.name).into_iter().flatten() {
+                    if let Some(root) = route.segments().first() {
+                        self.mounted_methods
+                            .entry(root.clone())
+                            .or_default()
+                            .reexports
+                            .insert(route, (f.params.len(), matched.clone()));
+                    }
                 }
             }
             for (owner, receiver, owner_arity, f) in members {

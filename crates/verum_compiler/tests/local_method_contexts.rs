@@ -116,6 +116,122 @@ fn mounted_unused(providers: &[(&str, &str)], source: &str) -> List<Text> {
 }
 
 #[test]
+fn qualified_public_reexport_forwards_the_defining_context() {
+    let service = "mount app.time.Clock; public fn read() -> Int using [Clock] { Clock.now() }";
+    let facade = "public type Marker is (); public mount .inner.{read as tick};";
+    let clock = "public context Clock { fn now() -> Int; }";
+    let source = "mount app.time.Clock as Timer; mount app.services.Marker;
+        fn stamp() -> Int using [Timer] { app.services.tick() }";
+    let check = |source: &str, facade: &str, service: &str| {
+        mounted_unused(
+            &[
+                ("app.time", clock),
+                ("app.other", clock),
+                ("app.services", facade),
+                ("app.services.inner", service),
+                ("app.services.second", service),
+            ],
+            source,
+        )
+    };
+    let found = check(source, facade, service);
+    assert!(found.is_empty(), "{found:?}");
+    for changed in [
+        source.replace("app.services.tick()", "app.services.read()"),
+        source.replace("app.services.tick()", "other.services.tick()"),
+        source.replace("app.services.tick()", "app.services.tick(1)"),
+        source.replace("fn stamp()", "fn stamp(app: Int)"),
+        source.replace("app.services.tick()", "let app = 1; app.services.tick()"),
+        source.replace("app.time.Clock", "app.other.Clock"),
+        source.replace("fn stamp", "mount app.other.Clock as app; fn stamp"),
+        source.replace("fn stamp", "mount other as app; fn stamp"),
+        source.replace("app.services.Marker", "app.services.Missing"),
+        source.replace("app.services.Marker", "app.services.*"),
+    ] {
+        assert_eq!(check(&changed, facade, service).len(), 1, "{changed}");
+    }
+    for changed in [
+        facade.replace("public mount", "mount"),
+        facade.replace(".inner.{read as tick}", "app.services.{tick}"),
+        format!("{facade} public mount .second.{{read as tick}};"),
+    ] {
+        assert_eq!(check(source, &changed, service).len(), 1, "{changed}");
+    }
+    let cyclic = "public mount app.services.{tick as read};";
+    assert_eq!(check(source, facade, cyclic).len(), 1);
+    let private = service.replace("public fn", "fn");
+    assert_eq!(check(source, facade, &private).len(), 1);
+}
+
+#[test]
+fn redis_cache_adapter_uses_the_public_client_reexport() {
+    let providers = [
+        ("core.redis", include_str!("../../../core/redis/mod.vr")),
+        (
+            "core.redis.client",
+            include_str!("../../../core/redis/client.vr"),
+        ),
+        (
+            "core.context.standard",
+            include_str!("../../../core/context/standard.vr"),
+        ),
+        (
+            "core.collections.slice",
+            include_str!("../../../core/collections/slice.vr"),
+        ),
+    ];
+    let source = include_str!("../../../core/cache/adapters/redis.vr");
+    let found = mounted_unused(&providers, source);
+    assert!(found.is_empty(), "{found:?}");
+    let changed = source.replace(
+        "core.redis.connect_url(url)",
+        "other.redis.connect_url(url)",
+    );
+    let found = mounted_unused(&providers, &changed);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("Logger") && found[0].ends_with("function 'connect_url'"));
+}
+
+#[test]
+fn qualified_reexport_compares_the_entire_module_path() {
+    let providers = [
+        ("app.time", "public context Clock { fn now() -> Int; }"),
+        (
+            "app.time.backend",
+            "mount app.time.Clock; public fn read() -> Int using [Clock] { Clock.now() }",
+        ),
+        (
+            "services",
+            "public type Short is (); public mount app.time.backend.{read as tick};",
+        ),
+        (
+            "app.api.v1.services",
+            "public type Long is (); public mount app.time.backend.{read as tick, read as current};",
+        ),
+    ];
+    let source = "mount app.time.Clock; mount services.Short; mount app.api.v1.services.Long;
+        fn short() -> Int using [Clock] { services.tick() }
+        fn long() -> Int using [Clock] { app.api.v1.services.tick() }
+        fn second() -> Int using [Clock] { app.api.v1.services.current() }";
+    let found = mounted_unused(&providers, source);
+    assert!(found.is_empty(), "{found:?}");
+    for changed in [
+        "app.api.v2.services",
+        "api.v1.services",
+        "my.app.api.v1.services",
+        "services",
+    ] {
+        let changed = source.replace(
+            "app.api.v1.services.current()",
+            &format!("{changed}.current()"),
+        );
+        let found = mounted_unused(&providers, &changed);
+        assert_eq!(found.len(), 1, "{changed}: {found:?}");
+        assert!(found[0].ends_with("function 'second'"));
+    }
+}
+
+#[test]
 fn simple_factories_forward_exactly_the_contexts_of_the_mounted_constructor() {
     let providers = [
         ("core.math.nn", include_str!("../../../core/math/nn.vr")),

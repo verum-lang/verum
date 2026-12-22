@@ -12,6 +12,7 @@ use verum_ast::{
     visitor::{IterativeCallbacks, IterativeVisitor, VisitControl},
 };
 use verum_common::{List, Map, Maybe, Set, Text};
+use verum_modules::ModulePath;
 
 struct Member<'a> {
     block: &'a ImplDecl,
@@ -51,6 +52,7 @@ pub(super) struct Signature {
 pub(super) struct MountedOwner {
     pub(super) list: bool,
     pub(super) signatures: Map<Text, Signature>,
+    pub(super) reexports: Map<ModulePath, (usize, Set<Text>)>,
 }
 pub(super) type Mounted = Map<Text, MountedOwner>;
 
@@ -628,6 +630,38 @@ impl<'a> Calls<'a> {
         .then(|| positive_contexts(func).collect())
     }
 
+    // A dotted free call is parsed as a field receiver ending in a
+    // MethodCall. Compare every segment, including the lexical root.
+    fn reexport(&mut self, receiver: &Expr, method: &Text, args: usize) -> Maybe<()> {
+        let mut cursor = receiver;
+        let mut fields = List::new();
+        while let ExprKind::Field { expr, field } = &cursor.kind {
+            fields.push(&field.name);
+            cursor = expr;
+        }
+        let root = bare(cursor)?;
+        let mounted = self.mounted.get(root)?;
+        if mounted.reexports.is_empty()
+            || self.generic_names.contains(root)
+            || self.bindings.contains_key(root)
+        {
+            return None;
+        }
+        let mut path = ModulePath::single(root.clone());
+        for field in fields.iter().rev() {
+            path.push((*field).clone());
+        }
+        path.push(method.clone());
+        let (arity, contexts) = mounted.reexports.get(&path)?;
+        if *arity != args {
+            return None;
+        }
+        for ctx in contexts {
+            self.candidates.push((Some(root.clone()), None, ctx));
+        }
+        Some(())
+    }
+
     fn observe(
         &mut self,
         receiver: &Expr,
@@ -758,6 +792,12 @@ impl IterativeCallbacks for Calls<'_> {
             type_args,
         } = &expr.kind
         {
+            if !self.mounted.is_empty()
+                && type_args.is_empty()
+                && expr.resolved_call_target.is_none()
+            {
+                self.reexport(receiver, &method.name, args.len());
+            }
             self.observe(receiver, &method.name, args.len(), type_args.len());
         }
         VisitControl::Descend
