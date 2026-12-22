@@ -38,6 +38,31 @@ async fn check(studio: &Studio, source: &str) -> Value {
 }
 
 #[tokio::test]
+async fn agent_check_reports_the_runtime_requirement_at_the_value_reference() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "@stub_runtime(SAMPLE)\nfn render(n: Int) -> Int { panic(\"unavailable\") }\nfn main() -> Int { let f = render; f(73) }";
+    std::fs::write(root.path().join("main.vr"), source).unwrap();
+    let studio = open(root.path());
+    let failed = check(&studio, source).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let report = &failed["check_diagnostics"];
+    assert_eq!(report["source_hash"], digest(source.as_bytes()).as_str());
+    let error = report["diagnostics"].as_array().unwrap().iter()
+        .find(|d| d["code"] == "E434")
+        .unwrap_or_else(|| panic!("missing E434 in {report}"));
+    assert_eq!(error["range"], json!({
+        "start": {"line":2,"character":27},
+        "end": {"line":2,"character":33}
+    }));
+    assert!(error["message"].as_str().unwrap().contains("SAMPLE"));
+    assert!(error["data"]["verum"]["help"][0].as_str().unwrap().contains("runtime"));
+    let supported = "fn render(n: Int) -> Int { n }\nfn main() -> Int { let f = render; f(73) }";
+    let ok = check(&studio, supported).await;
+    assert_eq!(ok["status"], "succeeded", "{ok}");
+    assert_ne!(ok["source_hash"], failed["source_hash"]);
+}
+
+#[tokio::test]
 async fn exact_ranges_and_help_survive_the_job_boundary_but_cannot_rebind() {
     let root = tempfile::tempdir().unwrap();
     let valid = "fn main() -> Int { 1 }";

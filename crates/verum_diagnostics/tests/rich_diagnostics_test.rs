@@ -312,6 +312,14 @@ fn vbc_selector_explanation_includes_a_checked_form_and_migration() {
 }
 
 #[test]
+fn unavailable_operation_explanation_covers_values_and_aliases() {
+    let article = render_explanation(get_explanation("E434").unwrap(), false);
+    assert!(article.contains("@stub_runtime(SAMPLE)"));
+    assert!(article.contains("let f = render"));
+    assert!(article.contains("import alias"));
+}
+
+#[test]
 fn test_explanation_not_found() {
     let explanation = get_explanation("E9999");
     assert!(explanation.is_none());

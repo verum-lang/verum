@@ -2190,6 +2190,33 @@ let squares = [1, 2, 3].map(square);"#
     );
 
     map.insert(
+        "E434".into(),
+        ErrorExplanation {
+            code: "E434".into(),
+            title: "Unavailable runtime operation".into(),
+            description: "A declaration marked @stub_runtime(OPERATION) needs an operation the selected runtime cannot perform. Checking fails where you call the function or take its value, including through an import alias. E434 also identifies malformed availability markers at their declaration.".into(),
+            examples: List::from_single(Example {
+                description: "A function value still needs its runtime implementation".into(),
+                code: "@stub_runtime(SAMPLE)\nfn render(n: Int) -> Int { panic(\"unavailable\") }\nfn main() -> Int { let f = render; f(73) }".into(),
+                correct: None,
+            }),
+            solutions: List::from_iter([
+                Solution {
+                    title: "Check the selected declaration".into(),
+                    description: "Use the operation name in the diagnostic to find a supported implementation. If you change runtimes, rebuild the library and application together. Renaming the import cannot supply an implementation.".into(),
+                    code: None,
+                },
+                Solution {
+                    title: "Check the availability marker".into(),
+                    description: "Use a single unquoted identifier for the missing operation. Keep the marker until the implementation works in the target runtime.".into(),
+                    code: Some("@stub_runtime(SAMPLE)".into()),
+                },
+            ]),
+            see_also: List::from_single("E433".into()),
+        },
+    );
+
+    map.insert(
         "E404".into(),
         ErrorExplanation {
             code: "E404".into(),
