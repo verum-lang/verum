@@ -299,6 +299,42 @@ fn contracts_cannot_justify_their_own_evaluation_or_assume_helper_promises() {
 }
 
 #[test]
+fn large_finite_contract_reports_the_case_budget_without_a_verdict() {
+    let parameters = |width| {
+        (0..width)
+            .map(|n| format!("x{n}:Bool"))
+            .collect::<verum_common::List<_>>()
+            .join(",")
+    };
+    // Neither a true contract nor its negation has a verdict before replay.
+    for (width, body, cases, budget) in [
+        (16, "x15", "65536 cases", "total case budget"),
+        (16, "!x15", "65536 cases", "total case budget"),
+        (13, "x12", "8192 cases", "per-obligation leaf budget"),
+    ] {
+        let params = parameters(width);
+        let last = width - 1;
+        let source = format!("fn pulse({params})->Bool ensures result == x{last} {{ {body} }}");
+        let report = check(&source, "pulse");
+        assert_eq!(report.status, "inconclusive", "{report:?}");
+        assert!(report.native.is_none() && report.judgment.is_none());
+        assert!(report.implementation.is_none());
+        let diagnostic = report.diagnostic.unwrap();
+        assert_eq!(diagnostic.stage, "elaboration");
+        assert_eq!(diagnostic.code, "finite_case_limit");
+        for detail in [
+            "FunctionContract obligation in pulse",
+            cases,
+            budget,
+            "16384 remaining of 16384",
+            "4096 per obligation",
+        ] {
+            assert!(diagnostic.message.contains(detail), "{diagnostic:?}");
+        }
+    }
+}
+
+#[test]
 fn circular_specs_and_compositional_resource_exhaustion_do_not_verify() {
     for source in [
         "fn t(x:Bool)->Bool ensures result == t(x) { x }",

@@ -23,6 +23,7 @@ pub use obligations::{ObligationBinding, ObligationKind};
 pub const PROFILE: &str = "verum-source-finite/1";
 type Result<T> = std::result::Result<T, Error>;
 type Env = Vec<(String, Term)>;
+const MAX_TOTAL_CASES: usize = 16_384;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -425,13 +426,24 @@ impl Elab<'_> {
         binding: ObligationBinding,
     ) -> Result<()> {
         let count = input_cases(domains)?;
-        self.remaining_cases =
-            self.remaining_cases
-                .checked_sub(count)
-                .ok_or_else(|| Error::Inconclusive {
-                    code: "finite_case_limit",
-                    message: "compositional proof exceeds its total constructor-case budget".into(),
-                })?;
+        if count > self.remaining_cases || count > proof::MAX_LEAVES {
+            let exhausted = if count > self.remaining_cases {
+                "total case budget"
+            } else {
+                "per-obligation leaf budget"
+            };
+            return Err(Error::Inconclusive {
+                code: "finite_case_limit",
+                message: format!(
+                    "{:?} obligation in {} needs {count} cases, {} remaining of {MAX_TOTAL_CASES} total ({} per obligation), exceeds {exhausted}",
+                    binding.kind,
+                    binding.owner.declaration,
+                    self.remaining_cases,
+                    proof::MAX_LEAVES,
+                ),
+            });
+        }
+        self.remaining_cases -= count;
         let certificate =
             proof::certificate(domains, &abstract_over(domains, predicate), &boolean())?;
         self.candidates.push(Candidate {
@@ -831,7 +843,7 @@ pub fn elaborate(source: &str, module: &Module, selected: &str) -> Result<Artifa
         active: BTreeSet::new(),
         dependencies: BTreeSet::new(),
         remaining: 20_000,
-        remaining_cases: 16_384,
+        remaining_cases: MAX_TOTAL_CASES,
         candidates: Vec::new(),
     };
     let f = e.function(selected)?;

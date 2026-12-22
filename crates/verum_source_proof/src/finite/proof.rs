@@ -7,7 +7,7 @@
 use crate::scoped::Error;
 use verum_proof::proof_checker::{self as kernel, Certificate, Context, Term};
 
-const MAX_LEAVES: usize = 4096;
+pub(super) const MAX_LEAVES: usize = 4096;
 const MAX_PARAMETERS: usize = 64;
 
 fn exhausted(message: &str) -> Error {
@@ -121,7 +121,11 @@ pub fn certificate(
         leaves = leaves
             .checked_mul(count)
             .filter(|n| *n <= MAX_LEAVES)
-            .ok_or_else(|| exhausted("finite induction exceeds 4096 constructor leaves"))?;
+            .ok_or_else(|| {
+                exhausted(&format!(
+                    "finite induction exceeds {MAX_LEAVES} constructor leaves"
+                ))
+            })?;
         arities.push(count);
     }
     // Check input typing and closure with the existing kernel, not a second
