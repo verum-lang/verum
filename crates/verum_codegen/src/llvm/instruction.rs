@@ -8928,8 +8928,15 @@ fn lower_instruction_impl<'ctx>(
             frame.lower_scope(ctx, op, verum_vbc::encoding::decode_jvp_registers(data)
                 .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?)
         }
-        Instruction::Raw { .. } => {
-            // Raw bytecode: should not appear after decoding
+        Instruction::Raw { opcode, data } => {
+            // Older ML bytecode carries RDMA in a raw, length-prefixed envelope.
+            if *opcode == verum_vbc::instruction::Opcode::MlExtended
+                && let Some(op) = data.first().copied()
+                    .and_then(verum_vbc::instruction::MlSubOpcode::from_byte)
+                && op.meta().category == verum_vbc::instruction::MlCategory::Rdma
+            {
+                return Err(unsupported_rdma(ctx, op.mnemonic()));
+            }
             Ok(())
         }
 
@@ -40081,12 +40088,28 @@ fn lower_tensor_scalar<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8
     Ok(())
 }
 
+fn unsupported_rdma(ctx: &FunctionContext<'_, '_>, mnemonic: &str) -> LlvmLoweringError {
+    LlvmLoweringError::unsupported(format!(
+        "{} at VBC instruction {} ({mnemonic}): native RDMA transport is unavailable. Remove this operation from the native execution path.",
+        ctx.function_name(), ctx.current_vbc_instr_idx(),
+    ))
+}
+
 fn lower_tensor_extended<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     sub_op: u8,
     operands: &[u8],
 ) -> Result<()> {
     use verum_vbc::instruction::TensorSubOpcode;
+
+    // Reject even before the legacy empty-operand path. No native reference,
+    // transfer or validity result can be represented by a fabricated zero.
+    let decoded = TensorSubOpcode::from_byte(sub_op);
+    if let Some(op @ (TensorSubOpcode::RdmaCreateRef | TensorSubOpcode::RdmaFetch
+        | TensorSubOpcode::RdmaWrite | TensorSubOpcode::RdmaCheckValid)) = decoded
+    {
+        return Err(unsupported_rdma(ctx, op.mnemonic()));
+    }
 
     // RANDOM_FLOAT_01 has no shape or dtype operands. Validate its destination
     // before the legacy empty-operand handling for tensor operations.
@@ -40151,8 +40174,6 @@ fn lower_tensor_extended<'ctx>(
             Ok(i64_ty.const_zero())
         }
     };
-
-    let decoded = TensorSubOpcode::from_byte(sub_op);
 
     match decoded {
         // ==================================================================
@@ -40847,14 +40868,9 @@ fn lower_tensor_extended<'ctx>(
         }
 
         // ==================================================================
-        // Actor/Mesh/RDMA (0xD6-0xDB)
+        // Actor/Mesh (0xD6-0xD7)
         // ==================================================================
-        Some(TensorSubOpcode::MeshSelect)
-        | Some(TensorSubOpcode::ActorNewId)
-        | Some(TensorSubOpcode::RdmaCreateRef)
-        | Some(TensorSubOpcode::RdmaFetch)
-        | Some(TensorSubOpcode::RdmaWrite)
-        | Some(TensorSubOpcode::RdmaCheckValid) => {
+        Some(TensorSubOpcode::MeshSelect | TensorSubOpcode::ActorNewId) => {
             ctx.set_register(dst_reg, i64_ty.const_zero().into());
         }
 

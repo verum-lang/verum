@@ -157,3 +157,98 @@ fn declared_foreign_function_keeps_external_linkage() {
         lower.module().verify().expect("valid native module");
     }
 }
+
+fn assert_rdma_refusal(module: VbcModule, mnemonic: &str) {
+    for module in routes(module) {
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("remote").with_debug_info(false),
+        );
+        let error = lower
+            .lower_module(&module)
+            .expect_err("missing RDMA transport");
+        let verum_codegen::llvm::LlvmLoweringError::UnsupportedInstruction(reason) = error else {
+            panic!("unexpected refusal for {mnemonic}: {error}");
+        };
+        assert!(
+            reason.contains("main")
+                && reason.contains("VBC instruction ")
+                && reason.contains(&format!("({mnemonic})"))
+                && reason.contains("native RDMA"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn reachable_rdma_cannot_produce_an_empty_handle_or_fake_a_transfer() {
+    // Compile the registry route only. The operand slots are never executed.
+    for (source, mnemonic) in [
+        (
+            "fn main() -> Int { @vbc(RDMA_CREATE_REF, 0, 0) }",
+            "RDMA_CREATE_REF",
+        ),
+        ("fn main() -> Int { @vbc(RDMA_FETCH, 0) }", "RDMA_FETCH"),
+        (
+            "fn main() -> Int { @vbc(RDMA_WRITE, 0, 0); 17 }",
+            "RDMA_WRITE",
+        ),
+        (
+            "fn main() -> Bool { @vbc(RDMA_CHECK_VALID, 0) }",
+            "RDMA_CHECK_VALID",
+        ),
+    ] {
+        assert_rdma_refusal(compile(source), mnemonic);
+    }
+}
+
+#[test]
+fn legacy_ml_rdma_cannot_fall_through_the_raw_instruction_arm() {
+    use verum_vbc::instruction::{MlSubOpcode as Ml, Opcode};
+    for op in [
+        Ml::RdmaCreateRef,
+        Ml::RdmaFetch,
+        Ml::RdmaWrite,
+        Ml::RdmaCheckValid,
+    ] {
+        let mut module = compile("fn main() -> Int { 17 }");
+        let main = module.find_function_by_name("main").unwrap();
+        let body = module
+            .get_function_mut(main)
+            .unwrap()
+            .instructions
+            .as_mut()
+            .unwrap();
+        // All four ML operations have two short register operands.
+        body.insert(
+            0,
+            Instruction::Raw {
+                opcode: Opcode::MlExtended,
+                data: vec![op as u8, 2, 0, 0],
+            },
+        );
+        assert_rdma_refusal(module, op.mnemonic());
+    }
+}
+
+#[test]
+fn unused_rdma_does_not_block_a_program_that_never_reaches_it() {
+    for module in routes(compile(
+        "fn remote() -> Int { @vbc(RDMA_FETCH, 0) } fn main() -> Int { 17 }",
+    )) {
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("local").with_debug_info(false),
+        );
+        let result = lower.lower_module(&module);
+        if verum_vbc::reachability::scope_program_bodies(true) {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(verum_codegen::llvm::LlvmLoweringError::UnsupportedInstruction(reason)) if reason.contains("RDMA_FETCH"))
+            );
+        }
+    }
+}
