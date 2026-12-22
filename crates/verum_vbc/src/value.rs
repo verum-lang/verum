@@ -1665,14 +1665,11 @@ impl Value {
         self.try_as_u64_bits().map(u128::from)
     }
 
-    /// Tries to extract as i64.
+    /// Project the low word like `as_i64`, but reject missing side-table
+    /// entries instead of reporting them as a genuine integer zero.
     #[inline]
     pub fn try_as_i64(&self) -> Option<i64> {
-        if self.is_int() {
-            Some(self.as_i64())
-        } else {
-            None
-        }
+        self.try_as_u128_bits().map(|bits| bits as i64)
     }
 
     /// Tries to extract as bool.
