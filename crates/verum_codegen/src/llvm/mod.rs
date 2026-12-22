@@ -93,6 +93,7 @@ pub mod context;
 pub mod target_settings;
 pub mod jit;
 mod native_call;
+pub(crate) mod native_verify;
 mod callable_registry;
 mod linux_signal;
 mod array_storage;

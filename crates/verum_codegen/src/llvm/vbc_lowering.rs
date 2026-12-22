@@ -1969,13 +1969,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
         }
 
-        // Phase 4: Verify the module
-        // Skip verification here — GlobalDCE in pipeline.rs will remove dead
-        // functions first, then the module can be verified post-DCE if needed.
-        // Phase 4: Module verification deferred to after GlobalDCE (pipeline.rs).
-        // Dead functions from text.vr may have invalid IR that would crash the
-        // verifier. GlobalDCE removes them first, then pipeline.rs verifies.
-
+        // The native pipeline sweeps orphan blocks after all code emission,
+        // then verifies the whole module before serialization or any pass.
         Ok(())
     }
 
@@ -5419,51 +5414,28 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         }
     }
 
-    /// Verify the LLVM module.
+    /// Finalize debug metadata and check the actual native call ABIs and
+    /// LLVM IR. Source arity collisions do not exempt a module from either.
     pub fn verify(&self) -> Result<()> {
-        // Finalize debug info before verification — LLVM verifier checks DI metadata consistency
         self.finalize_debug_info();
-
-        // Skip LLVM module verification when the module has arity
-        // collisions. The arity-collision fixup creates bitcast
-        // wrapper functions whose types the LLVM verifier can't
-        // validate — visiting them causes SIGSEGV in
-        // Verifier::visitCallBase when it dereferences a null
-        // FunctionType. The compiled binary still works correctly
-        // because the wrappers are only for linking, not for
-        // optimization.
-        //
-
-        if self.has_arity_collisions {
-            // **VERUM_FORCE_VERIFY=1** — diagnostic override.  Forces LLVM
-            // module verification even when we know the IR has issues.
-            // Used to locate the EXACT invalid IR that prevents `default<O2>`
-            // from running on arity-collided / skip-body modules (#96).
-            // Verifier output names the offending function + instruction.
-            if std::env::var("VERUM_FORCE_VERIFY").is_ok() {
-                if let Err(e) = self.module.verify() {
-                    eprintln!(
-                        "[verum-verify] LLVM verifier reports invalid IR (arity_collisions={}):\n{}",
-                        self.has_arity_collisions,
-                        e
-                    );
-                    return Err(LlvmLoweringError::VerificationFailed(e.to_string().into()));
-                }
-                eprintln!("[verum-verify] LLVM module verified clean despite arity_collisions flag");
-            }
-            tracing::debug!(
-                "Skipping LLVM module verification (arity collisions = {})",
-                self.has_arity_collisions,
-            );
-            return Ok(());
-        }
-
-        self.module
-            .verify()
-            .map_err(|e| LlvmLoweringError::VerificationFailed(e.to_string().into()))
+        super::native_verify::verify(&self.module)
     }
 
-    /// Get the LLVM IR as a string.
+    /// Finish admission before the first bitcode write. Disabling the
+    /// round-trip for diagnosis still requires verification before passes.
+    pub fn prepare_for_optimization(&mut self, roundtrip: bool) -> Result<()> {
+        self.verify()?;
+        if roundtrip {
+            let bitcode = self.module.write_bitcode_to_memory();
+            let fresh = Module::parse_bitcode_from_buffer(&bitcode, self.context)
+                .map_err(|error| LlvmLoweringError::VerificationFailed(
+                    format!("failed to read verified native bitcode: {error}").into(),
+                ))?;
+            self.replace_module(fresh);
+        }
+        Ok(())
+    }
+
     /// Check if any function declarations had arity collisions.
     pub fn has_arity_collisions(&self) -> bool {
         self.has_arity_collisions

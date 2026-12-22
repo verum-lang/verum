@@ -1100,110 +1100,16 @@ impl<'s> CompilationPipeline<'s> {
                 eprintln!("[verum-passes] pre-pass IR -> {}", pre_path.display());
             }
 
-            // **#98 bitcode round-trip** — fresh-parse the module
-            // before `run_passes` to flush dirty analysis-manager
-            // state.
-            //
-            // **Why this is needed**: LLVM's `Module::run_passes`
-            // builds analyses (LoopInfo, DominatorTree, etc.) on
-            // demand and caches them in a per-function
-            // `AnalysisManager`.  Codegen-time mutations (orphan-
-            // block deletion, function attribute updates, debug-info
-            // touches) can leave the cache pointing to deleted /
-            // moved IR — when `default<O2>` triggers loop-pass
-            // pipelines, `LoopInfoBase::verify` walks the stale loop
-            // graph and SIGBUSes / SIGSEGVs in
-            // `appendLoopsToWorklist` → `IntervalMap::deleteNode`.
-            //
-            // **Why text-roundtrip works**: serialising to bitcode
-            // and parsing back into a fresh `Module` rebuilds every
-            // internal data structure from canonical IR — there's
-            // no analysis cache to be stale.  Standalone `opt`
-            // succeeds because it does exactly this on every input.
-            //
-            // **Cost**: one bitcode write + one parse per
-            // compilation, both bounded by IR size.  For the
-            // hello-world cross-smoke build this is ~50ms additional
-            // time vs ~3s total compile — negligible.  In return we
-            // unblock the full `default<O2>` pipeline for every
-            // arity-collided / multi-typed-alloca module (the perf
-            // wins from #96 commits f019b131 + 31e6587e land for
-            // *every* AOT binary, not just clean modules).
-            //
-            // **VERUM_NO_BITCODE_ROUNDTRIP=1** opts out for
-            // bisection / regression diagnostics.
-            // **#98** — IR round-trip explored but doesn't fix the
-            // SIGBUS in `default<O2>` for arity-collided modules.
-            //
-            // Findings (this session):
-            //   * `module.write_bitcode_to_memory()` SIGSEGVs.
-            //   * `module.print_to_string()` SIGSEGVs in the same
-            //     run.  (Pre-`d5195189` the text dump succeeded —
-            //     probable interaction with stdlib growth from
-            //     concurrent agent commits.)
-            //   * Standalone `opt --passes='default<O2>'` against a
-            //     PREVIOUSLY-dumped text IR exits 0 — the textual
-            //     form is structurally valid; the in-memory module
-            //     has SOMETHING that LLVM's bitcode/text serializer
-            //     AND loop-pass infrastructure both walk into.
-            //   * Disabling per-function and module-wide orphan
-            //     deletion (`VERUM_SKIP_ORPHAN_SWEEP=1`) does not
-            //     change the crash — it's not orphan-deletion-induced.
-            //
-            // The actual root cause is metadata corruption AT a
-            // level that even textual `printToString` can't traverse
-            // safely — likely dangling Use chains, debug-info refs
-            // to unlinked instructions, or a metadata cycle.
-            //
-            // Future investigation (deferred):
-            //   1. Bisect via `--passes='argpromotion'`,
-            //      `'instcombine'`, etc. one at a time to find
-            //      which pass triggers IR walk that segfaults.
-            //   2. Run `module.verify()` with
-            //      `LLVMVerifierFailureAction::ReturnStatus` to
-            //      enumerate every invalid instruction (the existing
-            //      `verify()` short-circuits on first error).
-            //   3. Check if `skip_body_count() > 0` modules emit
-            //      partially-initialised bodies that confuse Use-list
-            //      walks.
-            // **#98 round-trip — WIRED** (T0272 endgame): the in-memory
-            // module carries state the pass pipeline walks into —
-            // measured on int128_full_width: the pre-pass dump writes
-            // AND verifies clean, standalone `opt -passes='default<O2>'`
-            // and `llc -O2` on that text BOTH exit 0, while the
-            // in-process run_passes SIGSEGVs in instruction-list
-            // transfer. The serializer-crash era that shelved this plan
-            // (findings block above) is over. Round-trip the module through
-            // in-memory LLVM bitcode (`write_bitcode_to_memory` ->
-            // `parse_bitcode_from_buffer` in the same LLVM context) so passes
-            // and emission run on canonical IR without disk I/O or textual
-            // IR formatting/parsing overhead (T5582 / M3A Win 2).
-            // `finalize_debug_info()` runs first so no temporary MDNodes enter
-            // the bitcode writer, and `replace_module()` tears down the old
-            // `DIBuilder` before dropping the old module.
-            // `VERUM_NO_BITCODE_ROUNDTRIP=1` opts out for bisection.
-            if std::env::var_os("VERUM_NO_BITCODE_ROUNDTRIP").is_none() {
-                lowering.finalize_debug_info();
-                let bc = lowering.module().write_bitcode_to_memory();
-                match verum_codegen::llvm::verum_llvm::module::Module::parse_bitcode_from_buffer(
-                    &bc,
-                    lowering.llvm_context(),
-                ) {
-                    Ok(fresh) => {
-                        lowering.replace_module(fresh);
-                        if std::env::var("VERUM_TRACE_PASSES").is_ok() {
-                            eprintln!(
-                                "[verum-passes] #98 bitcode round-trip installed a fresh-parsed module"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "#98 bitcode round-trip parse failed (keeping in-memory module): {}",
-                            e
-                        );
-                    }
-                }
+            // A freshly parsed module avoids stale loop analysis after
+            // lowering. Admit the original IR first: LLVM's reader can
+            // terminate the process on an invalid call record before
+            // post-pass verification could diagnose the instruction.
+            let roundtrip = std::env::var_os("VERUM_NO_BITCODE_ROUNDTRIP").is_none();
+            lowering
+                .prepare_for_optimization(roundtrip)
+                .map_err(|e| anyhow::anyhow!("LLVM module rejected before optimization: {e}"))?;
+            if roundtrip && std::env::var_os("VERUM_TRACE_PASSES").is_some() {
+                eprintln!("[verum-passes] #98 bitcode round-trip installed a fresh-parsed module");
             }
             if let Err(e) = lowering
                 .module()
@@ -1236,89 +1142,20 @@ impl<'s> CompilationPipeline<'s> {
             info!("  LLVM IR dumped to {}", ir_path.display());
         }
 
-        // Verify the module AFTER GlobalDCE removed dead functions.
-        // Dead stdlib functions may have invalid IR (unresolved intrinsics),
-        // but GlobalDCE eliminates them, leaving only valid reachable code.
-        //
-
-        // Debug info verification failures (!dbg location on inlined calls) are
-        // non-fatal — the code is correct, only metadata is inconsistent. Emit
-        // a warning instead of aborting compilation.
-        //
-        // CLASSIFY PER ASSERTION, not per batch: the verifier reports
-        // EVERY failure in one message, and an any-substring match let a
-        // genuine code failure ride a debug-info failure into the
-        // non-fatal arm (observed: "Incorrect number of arguments passed
-        // to called function! … call i64 @DialogState.next(i64 %r4)" was
-        // waved through because an unrelated "!dbg location" line sat in
-        // the same batch — the invalid call then SIGBUSed the O2 pass
-        // pipeline instead of failing verification, T0278/T0322 class).
-        // Non-fatal requires every assertion line to be debug-info-class.
-        if let Err(e) = lowering.verify() {
-            let err_str = format!("{:?}", e);
-            let is_debug_info_line = |l: &str| {
-                l.contains("!dbg")
-                    || l.contains("debug info")
-                    || l.contains("debug location")
-                    || l.contains("DILocation")
-                    || l.contains("DISubprogram")
-                    || l.contains("DIExpression")
-            };
-            // Assertion headers end with '!' in LLVM verifier prose
-            // ("Incorrect number of arguments passed to called function!",
-            // "invalid #dbg record expression!", …). Lines that are not
-            // headers are the offending-value printouts belonging to the
-            // preceding header; a code-class header poisons the batch.
-            let mut code_class_lines: Vec<&str> = Vec::new();
-            for line in err_str.split("\\n").flat_map(|l| l.split('\n')) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed.ends_with('!') {
-                    // The flag is header-local (assigned and read in this
-                    // branch only) — the loop-carried `mut` seed was a
-                    // dead write under -D warnings.
-                    let in_debug_assertion = is_debug_info_line(trimmed);
-                    if !in_debug_assertion {
-                        code_class_lines.push(trimmed);
-                    }
-                }
-                // Non-header (value printout) lines inherit their header's
-                // classification — nothing to do.
-            }
-            if code_class_lines.is_empty() {
-                tracing::warn!(
-                    "LLVM module has debug info inconsistency (non-fatal): {}",
-                    err_str.chars().take(200).collect::<String>()
-                );
-                // Continue compilation — the actual code is correct
-            } else {
+        // Passes may introduce new calls. Retain the second verification
+        // before native or LTO emission. A diagnostic does not need to end
+        // in punctuation to be an error.
+        if let Err(error) = lowering.verify() {
+            if !lowering.has_arity_collisions() {
                 let ir_path = build_dir.join(format!("{}_debug.ll", module_name));
-                let headline = code_class_lines
-                    .iter()
-                    .take(4)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                if !lowering.has_arity_collisions() {
-                    let _ = lowering.write_ir_to_file(&ir_path);
+                if lowering.write_ir_to_file(&ir_path).is_ok() {
                     return Err(anyhow::anyhow!(
-                        "LLVM module verification failed — {} code-class assertion(s), first: [{}] (IR dumped to {}): {:?}",
-                        code_class_lines.len(),
-                        headline,
+                        "LLVM module verification failed after optimization (IR dumped to {}): {error}",
                         ir_path.display(),
-                        e
-                    ));
-                } else {
-                    return Err(anyhow::anyhow!(
-                        "LLVM module verification failed — {} code-class assertion(s), first: [{}]: {:?}",
-                        code_class_lines.len(),
-                        headline,
-                        e
                     ));
                 }
             }
+            return Err(anyhow::anyhow!("LLVM module verification failed after optimization: {error}"));
         }
 
         // **#100 GPU-usage detection** — after `run_passes` (which

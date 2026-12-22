@@ -488,6 +488,7 @@ fn optimize_and_emit_member<'ctx>(
     out_obj: &Path,
 ) -> Result<()> {
     let _ = sweep_module_orphan_blocks_on(ctx, &module);
+    super::native_verify::verify(&module)?;
     let bc = module.write_bitcode_to_memory();
     let fresh = Module::parse_bitcode_from_buffer(&bc, ctx).map_err(|e| {
         LlvmLoweringError::internal(format!("runtime member bitcode roundtrip failed: {e}"))
@@ -508,6 +509,7 @@ fn optimize_and_emit_member<'ctx>(
         );
     }
 
+    super::native_verify::verify(&fresh)?;
     tm.write_to_file(&fresh, FileType::Object, out_obj)
         .map_err(|e| {
             LlvmLoweringError::internal(format!(

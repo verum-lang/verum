@@ -1556,6 +1556,10 @@ impl PreparedLink {
                     let module = ctx.create_module_from_ir(mem_buf).map_err(|e| {
                         LinkError::Backend(format!("Failed to parse LLVM IR: {}", e.to_string()))
                     })?;
+                    crate::llvm::native_verify::verify(&module)
+                        .map_err(|error| LinkError::Backend(format!(
+                            "LLVM IR rejected before LTO for {}: {error}", path.display(),
+                        )))?;
                     let bc = module.write_bitcode_to_memory();
                     bitcode_files.push(bc.as_slice().to_vec());
                 }
