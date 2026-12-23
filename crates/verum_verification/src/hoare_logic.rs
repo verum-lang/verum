@@ -10,7 +10,7 @@
 //! The weakest precondition wp(c, Q) gives the most liberal precondition guaranteeing Q.
 //! WP rules: wp(skip, Q) = Q; wp(x:=e, Q) = Q[e/x]; wp(S1;S2, Q) = wp(S1, wp(S2, Q));
 //! wp(if b then S1 else S2, Q) = (b => wp(S1,Q)) /\ (!b => wp(S2,Q));
-//! wp(while b inv I, Q) = I /\ (I /\ b => wp(S, I)) /\ (I /\ !b => Q).
+//! wp(while b inv I, Q) = I ∧ ∀modified. ((I ∧ b ⇒ wp(S, I)) ∧ (I ∧ ¬b ⇒ Q)).
 //!
 //! # Theory
 //!
@@ -30,7 +30,7 @@
 //! wp(x := e, Q) = Q[x := eval(e)]
 //! wp(c1; c2, Q) = wp(c1, wp(c2, Q))
 //! wp(if b then c1 else c2, Q) = (b => wp(c1, Q)) ∧ (¬b => wp(c2, Q))
-//! wp(while b inv I, Q) = I ∧ ∀v. (I ∧ b => wp(c, I)) ∧ (I ∧ ¬b => Q)
+//! wp(while b inv I, Q) = I ∧ ∀modified. ((I ∧ b ⇒ wp(c, I)) ∧ (I ∧ ¬b ⇒ Q))
 //! ```
 //!
 //! # Examples
@@ -69,9 +69,10 @@ use verum_ast::expr::{BinOp, Block, Expr, ExprKind, UnOp};
 use verum_ast::pattern::{Pattern, PatternKind};
 use verum_ast::stmt::{Stmt, StmtKind};
 use verum_ast::ty::PathSegment;
+use verum_ast::visitor::{IterativeCallbacks, IterativeVisitor, VisitControl};
 use verum_smt::counterexample::{CounterExample, CounterExampleExtractor};
 // Use verum_common types to match verum_ast (List = Vec, Heap = Box, Maybe = Option)
-use verum_common::{Heap, List, Maybe, Text};
+use verum_common::{Heap, List, Map, Maybe, Set, Text};
 use z3::ast::{Array, Ast, BV, Bool, Dynamic, Int, Real};
 use z3::{SatResult, Solver, Sort};
 
@@ -254,7 +255,10 @@ pub enum Command {
 
     /// Function call: x := f(args)
     ///
-    /// Requires function contract for verification.
+    /// The caller supplies an instantiated contract, with all aliases
+    /// resolved to variables in the caller. Arguments describe the call
+    /// site. Preconditions and the write frame must both be explicit.
+    /// The optional return assignment happens after the callee's writes.
     Call {
         /// Variable to assign result (if any)
         result: Maybe<Variable>,
@@ -262,9 +266,14 @@ pub enum Command {
         function: Text,
         /// Arguments
         args: List<SmtExpr>,
-        /// Function contract (precondition)
+        /// Complete write frame of the callee, empty only for a pure call.
+        /// Does not include the caller's assignment of the return value.
+        writes: List<Variable>,
+        /// Evaluated in the caller's incoming state.
         requires: Formula,
-        /// Function contract (postcondition)
+        /// Written variables denote their post-call values. Other variables
+        /// retain the incoming value. Unversioned `result` names the return
+        /// value, including when it is discarded by the caller.
         ensures: Formula,
     },
 
@@ -377,7 +386,7 @@ impl fmt::Display for Command {
 /// Given a command c and postcondition Q, computes the weakest precondition
 /// wp(c, Q) such that {wp(c, Q)} c {Q} is valid.
 pub struct WPCalculator {
-    /// Fresh variable counter for SSA
+    /// Shared counter for loop-state binders and measure snapshots
     var_counter: AtomicU64,
     /// Symbol table for variable types
     symbol_table: HashMap<Text, VarType>,
@@ -409,10 +418,38 @@ impl WPCalculator {
         }
     }
 
-    /// Generate a fresh variable for SSA
-    fn fresh_var(&self, base: &str) -> Variable {
-        let version = self.var_counter.fetch_add(1, Ordering::SeqCst);
-        Variable::versioned(base, version)
+    // The separator cannot occur in source identifiers. Unlike reusing
+    // the original name, this also avoids capturing a later substitution
+    // from a preceding assignment such as saved := x.
+    fn fresh_bound(&self, role: &str, ty: VarType) -> Variable {
+        let id = self.var_counter.fetch_add(1, Ordering::SeqCst);
+        Variable::typed(format!("vc!{role}!{id}"), ty)
+    }
+
+    /// Quantify only modified values that occur free at this loop head.
+    /// Entry facts about the unmodified frame must remain available.
+    fn quantify_iteration(
+        &self,
+        body: &Command,
+        mut obligation: Formula,
+    ) -> Result<Formula, WPError> {
+        let modified = self.collect_modified_vars(body)?;
+        let mut state: List<Variable> = obligation
+            .free_variables()
+            .into_iter()
+            .filter(|v| modified.contains_key(&v))
+            .collect();
+        if state.is_empty() {
+            return Ok(obligation);
+        }
+        state.sort_unstable_by(|a, b| (&a.name, a.version).cmp(&(&b.name, b.version)));
+        let mut bounds = List::new();
+        for var in state {
+            let fresh = self.post_state("loop", &var, modified.get(&&var).copied(), None)?;
+            obligation = obligation.substitute(&var, &SmtExpr::Var(fresh.clone()));
+            bounds.push(fresh);
+        }
+        Ok(Formula::Forall(bounds, Heap::new(obligation)))
     }
 
     /// Compute weakest precondition: wp(c, Q)
@@ -450,18 +487,6 @@ impl WPCalculator {
                 ]))
             }
 
-            // wp(while b inv I, Q) = I ∧ ∀v. (I ∧ b => wp(c, I)) ∧ (I ∧ ¬b => Q)
-            //
-
-            // For total correctness with termination, we additionally verify:
-            // - Single measure: measure >= 0 ∧ measure decreases strictly
-            // - Lexicographic: (m1, m2, ..., mn) decreases lexicographically
-            //
-
-            // Loop WP rule: wp(while b inv I, Q) = I /\ (I /\ b => wp(body, I)) /\ (I /\ !b => Q)
-            // For total correctness with termination, additionally verify:
-            // - Single measure: measure >= 0 and strictly decreases each iteration
-            // - Lexicographic: (m1, m2, ..., mn) decreases lexicographically
             Command::While {
                 condition,
                 invariant,
@@ -469,81 +494,32 @@ impl WPCalculator {
                 decreases,
                 lexicographic_decreases,
             } => {
-                let wp_body = self.wp(body, invariant)?;
-
-                // Collect all variables modified in the loop body
-                let modified_vars = self.collect_modified_vars(body);
-
-                // Create fresh variables for universal quantification
-                let fresh_vars: List<Variable> = modified_vars
-                    .iter()
-                    .map(|v| self.fresh_var(v.name.as_str()))
-                    .collect();
-
-                // Build the verification conditions:
-                // 1. Invariant holds initially: I
-                // 2. Invariant is preserved: ∀v. (I ∧ b => wp(c, I))
-                // 3. Invariant + ¬b implies postcondition: I ∧ ¬b => Q
-                let mut conditions = Vec::new();
-
-                // Condition 1: I (invariant holds initially)
-                conditions.push(invariant.clone());
-
-                // Condition 2: ∀v. (I ∧ b => wp(c, I)) (invariant preservation)
-                let preservation = Formula::implies(
-                    Formula::and(vec![invariant.clone(), condition.clone()]),
-                    wp_body,
-                );
-                if !fresh_vars.is_empty() {
-                    let list_vars: List<Variable> = fresh_vars.into_iter().collect();
-                    conditions.push(Formula::Forall(list_vars, Box::new(preservation)));
-                } else {
-                    conditions.push(preservation);
-                }
-
-                // Condition 3: I ∧ ¬b => Q (loop exit implies postcondition)
-                conditions.push(Formula::implies(
-                    Formula::and(vec![invariant.clone(), Formula::not(condition.clone())]),
-                    postcondition.clone(),
-                ));
-
-                // =================================================================
-                // Termination Verification Conditions
-                // =================================================================
-                //
-
-                // For total correctness, we must prove the loop terminates.
-                // This requires:
-                // 1. A well-founded measure (non-negative for integers)
-                // 2. Strict decrease of the measure on each iteration
-                //
-
-                // For lexicographic measures (m1, m2, ..., mn), the ordering is:
-                // (m1', m2', ..., mn') < (m1, m2, ..., mn) iff
-                //  m1' < m1, OR
-                //  (m1' = m1 AND m2' < m2), OR
-                //  (m1' = m1 AND m2' = m2 AND m3' < m3), OR
-                //  ...
-                // =================================================================
-
-                // Check for lexicographic measures first (higher priority)
-                if let Maybe::Some(measures) = lexicographic_decreases {
-                    if !measures.is_empty() {
-                        // Generate termination VCs for lexicographic ordering
-                        let termination_vcs = self.generate_lexicographic_termination_vcs(
-                            invariant, condition, body, measures,
-                        )?;
-                        conditions.extend(termination_vcs);
+                // Only initiation is checked in the incoming state. Every
+                // iteration, including the one where the guard fails, must
+                // satisfy its obligations for an arbitrary invariant state.
+                let measures = match lexicographic_decreases.as_deref() {
+                    Some([]) => {
+                        return Err(WPError::InvalidCommand(Text::from(
+                            "empty lexicographic decreases clause",
+                        )));
                     }
-                } else if let Maybe::Some(measure) = decreases {
-                    // Single measure termination verification
-                    let termination_vcs = self.generate_single_measure_termination_vcs(
-                        invariant, condition, body, measure,
-                    )?;
-                    conditions.extend(termination_vcs);
-                }
-
-                Ok(Formula::and(conditions))
+                    Some(measures) => measures,
+                    None => decreases.as_slice(),
+                };
+                let step = if measures.is_empty() {
+                    Formula::implies(
+                        Formula::and([invariant.clone(), condition.clone()]),
+                        self.wp(body, invariant)?,
+                    )
+                } else {
+                    Formula::and(self.measured_step(invariant, condition, body, measures)?)
+                };
+                let exit = Formula::implies(
+                    Formula::and([invariant.clone(), Formula::not(condition.clone())]),
+                    postcondition.clone(),
+                );
+                let iteration = self.quantify_iteration(body, Formula::and([step, exit]))?;
+                Ok(Formula::and([invariant.clone(), iteration]))
             }
 
             // wp(for x in start..end, Q) - desugar to while loop
@@ -597,39 +573,28 @@ impl WPCalculator {
             // wp(assume(P), Q) = P => Q
             Command::Assume(p) => Ok(Formula::implies(p.clone(), postcondition.clone())),
 
-            // wp(havoc(x), Q) = ∀x. Q
-            Command::Havoc(var) => Ok(Formula::Forall(
-                vec![var.clone()].into(),
-                Box::new(postcondition.clone()),
-            )),
+            // Bind a new state, leaving pre-havoc references introduced
+            // by an earlier assignment free in the surrounding formula.
+            Command::Havoc(var) => {
+                let free = postcondition.free_variables();
+                let Some(occurrence) = free.get(var) else {
+                    return Ok(postcondition.clone());
+                };
+                let next = self.post_state("havoc", var, Some(occurrence), None)?;
+                let post = postcondition.substitute(var, &SmtExpr::Var(next.clone()));
+                Ok(Formula::Forall(
+                    [next].into_iter().collect(),
+                    Heap::new(post),
+                ))
+            }
 
-            // wp(x := f(args), Q) = requires(f) ∧ ∀result. ensures(f) => Q[x := result]
             Command::Call {
                 result,
+                writes,
                 requires,
                 ensures,
                 ..
-            } => {
-                let mut conditions = vec![requires.clone()];
-
-                match result {
-                    Maybe::Some(res_var) => {
-                        let result_var = Variable::result();
-                        let subst_q =
-                            postcondition.substitute(res_var, &SmtExpr::Var(result_var.clone()));
-                        let post_cond = Formula::Forall(
-                            vec![result_var].into(),
-                            Box::new(Formula::implies(ensures.clone(), subst_q)),
-                        );
-                        conditions.push(post_cond);
-                    }
-                    Maybe::None => {
-                        conditions.push(ensures.clone());
-                    }
-                }
-
-                Ok(Formula::and(conditions))
-            }
+            } => self.wp_call(result.as_ref(), writes, requires, ensures, postcondition),
 
             // wp(arr[idx] := val, Q) = Q[arr := store(arr, idx, val)]
             Command::ArrayUpdate {
@@ -671,207 +636,188 @@ impl WPCalculator {
         }
     }
 
-    /// Collect variables modified by a command
-    fn collect_modified_vars(&self, command: &Command) -> HashSet<Variable> {
-        let mut vars = HashSet::new();
-        self.collect_modified_vars_rec(command, &mut vars);
-        vars
+    fn post_state(
+        &self,
+        role: &str,
+        target: &Variable,
+        occurrence: Maybe<&Variable>,
+        contract: Maybe<&Variable>,
+    ) -> Result<Variable, WPError> {
+        let mut hints = [
+            target.ty.as_ref(),
+            self.symbol_table.get(&target.name),
+            occurrence.and_then(|v| v.ty.as_ref()),
+            contract.and_then(|v| v.ty.as_ref()),
+        ]
+        .into_iter()
+        .flatten();
+        let ty = hints.next().cloned().unwrap_or(VarType::Int);
+        if hints.any(|other| *other != ty) {
+            return Err(WPError::TypeError(
+                format!("conflicting sorts for {}", target).into(),
+            ));
+        }
+        Ok(self.fresh_bound(role, ty))
     }
 
-    fn collect_modified_vars_rec(&self, command: &Command, vars: &mut HashSet<Variable>) {
-        match command {
-            Command::Assign { var, .. } => {
-                vars.insert(var.clone());
+    /// Requires is checked outside the new state. For every allowed
+    /// outcome prove the continuation, even when the return is ignored.
+    /// Also require at least one outcome, so inconsistent guarantees
+    /// cannot discharge an arbitrary assertion by vacuity.
+    fn wp_call(
+        &self,
+        result: Maybe<&Variable>,
+        writes: &[Variable],
+        requires: &Formula,
+        ensures: &Formula,
+        postcondition: &Formula,
+    ) -> Result<Formula, WPError> {
+        let returned = Variable::result();
+        let mut seen = Set::with_capacity(writes.len());
+        let post_vars = postcondition.free_variables();
+        let contract_vars = ensures.free_variables();
+        let mut guarantee = ensures.clone();
+        let mut post = postcondition.clone();
+        let mut bounds = List::new();
+
+        for var in writes {
+            if var == &returned || result == Some(var) || !seen.insert(var) {
+                return Err(WPError::InvalidCommand(
+                    format!("ambiguous call frame entry: {var}").into(),
+                ));
             }
-            Command::Seq { first, second } => {
-                self.collect_modified_vars_rec(first, vars);
-                self.collect_modified_vars_rec(second, vars);
-            }
-            Command::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                self.collect_modified_vars_rec(then_branch, vars);
-                if let Maybe::Some(eb) = else_branch {
-                    self.collect_modified_vars_rec(eb, vars);
-                }
-            }
-            Command::While { body, .. } | Command::For { body, .. } => {
-                self.collect_modified_vars_rec(body, vars);
-            }
-            Command::Call { result, .. } => {
-                if let Maybe::Some(v) = result {
-                    vars.insert(v.clone());
-                }
-            }
-            Command::ArrayUpdate { array, .. } => {
-                vars.insert(array.clone());
-            }
-            Command::Havoc(v) => {
-                vars.insert(v.clone());
-            }
-            Command::Block(cmds) => {
-                for cmd in cmds.iter() {
-                    self.collect_modified_vars_rec(cmd, vars);
-                }
-            }
-            Command::Skip | Command::Assert(_) | Command::Assume(_) => {}
+            let after =
+                self.post_state("write", var, post_vars.get(var), contract_vars.get(var))?;
+            let value = SmtExpr::Var(after.clone());
+            guarantee = guarantee.substitute(var, &value);
+            post = post.substitute(var, &value);
+            bounds.push(after);
         }
+        let formal = contract_vars.get(&returned);
+        if let Some(target) = result.or(formal) {
+            let occurrence = result.and_then(|v| post_vars.get(v));
+            let answer = self.post_state("return", target, occurrence, formal)?;
+            let value = SmtExpr::Var(answer.clone());
+            guarantee = guarantee.substitute(&returned, &value);
+            if let Some(target) = result {
+                post = post.substitute(target, &value);
+            }
+            bounds.push(answer);
+        }
+        if bounds.is_empty() {
+            return Ok(Formula::and([requires.clone(), guarantee, post]));
+        }
+
+        let feasible = Formula::Exists(bounds.clone(), Heap::new(guarantee.clone()));
+        let safe = Formula::Forall(bounds, Heap::new(Formula::implies(guarantee, post)));
+        Ok(Formula::and([requires.clone(), feasible, safe]))
+    }
+
+    /// Walk the write frame without recursing into nested commands. Variable
+    /// identity ignores sort hints, so a typed write must refine a previous
+    /// untyped occurrence in either traversal order.
+    fn collect_modified_vars<'a>(
+        &self,
+        command: &'a Command,
+    ) -> Result<Map<&'a Variable, &'a Variable>, WPError> {
+        let mut vars = Map::<&Variable, &Variable>::new();
+        let mut record = |var: &'a Variable| -> Result<(), WPError> {
+            if let Some(old) = vars.get(&var) {
+                if var.ty.is_none() {
+                    return Ok(());
+                }
+                if old.ty.is_some() && old.ty != var.ty {
+                    return Err(WPError::TypeError(format!("conflicting writes to {var}").into()));
+                }
+            }
+            vars.insert(var, var);
+            Ok(())
+        };
+        let mut pending = List::from_iter([command]);
+        while let Some(cmd) = pending.pop() {
+            match cmd {
+                Command::Assign { var, .. }
+                | Command::ArrayUpdate { array: var, .. }
+                | Command::Havoc(var) => record(var)?,
+                Command::Seq { first, second } => {
+                    pending.push(second);
+                    pending.push(first);
+                }
+                Command::If { then_branch, else_branch, .. } => {
+                    if let Some(branch) = else_branch {
+                        pending.push(branch);
+                    }
+                    pending.push(then_branch);
+                }
+                Command::While { body, .. } => pending.push(body),
+                Command::For { var, body, .. } => {
+                    // Even an empty range assigns the induction variable.
+                    record(var)?;
+                    pending.push(body);
+                }
+                Command::Call { result, writes, .. } => {
+                    for var in result.iter().chain(writes.iter()) {
+                        record(var)?;
+                    }
+                }
+                Command::Block(cmds) => pending.extend(cmds.iter().rev()),
+                Command::Skip | Command::Assert(_) | Command::Assume(_) => {}
+            }
+        }
+        Ok(vars)
     }
 
     // =========================================================================
     // Termination Verification
     // =========================================================================
 
-    /// Generate termination verification conditions for a single measure
-    ///
-    /// For a loop with measure M, generates:
-    /// 1. Well-foundedness: I ∧ b => M >= 0
-    /// 2. Strict decrease: I ∧ b => wp(body, M' < M)
-    ///
-    /// where M' is the measure after executing the body.
-    ///
-    /// Generates termination VCs for a single measure expression:
-    /// 1. Well-foundedness: I /\ b => M >= 0
-    /// 2. Strict decrease: I /\ b => wp(body, M' < M)
-    fn generate_single_measure_termination_vcs(
+    /// Check the lower bounds, then save the measures before the step.
+    /// A scalar is the one-component case. Prove preservation and strict
+    /// decrease with one traversal of the body, including nested loops.
+    fn measured_step(
         &self,
         invariant: &Formula,
         condition: &Formula,
         body: &Command,
-        measure: &SmtExpr,
-    ) -> Result<Vec<Formula>, WPError> {
-        let mut vcs = Vec::new();
-
-        // Create a fresh variable to represent the measure value before body execution
-        let measure_before_name = format!(
-            "__measure_before_{}",
-            self.var_counter.fetch_add(1, Ordering::SeqCst)
-        );
-        let measure_before = SmtExpr::var(measure_before_name.as_str());
-        let measure_before_var = Variable::typed(measure_before_name.as_str(), VarType::Int);
-
-        // VC1: Well-foundedness - measure is non-negative when loop continues
-        // I ∧ b => measure >= 0
-        let well_foundedness = Formula::implies(
-            Formula::and(vec![invariant.clone(), condition.clone()]),
-            Formula::ge(measure.clone(), SmtExpr::int(0)),
-        );
-        vcs.push(well_foundedness);
-
-        // VC2: Strict decrease - measure strictly decreases after body execution
-        // ∀measure_before. (I ∧ b ∧ measure = measure_before) => wp(body, measure < measure_before)
-        //
-
-        // This ensures that after executing the body, the new measure value is strictly
-        // less than the old measure value.
-        let measure_decreases_post = Formula::lt(measure.clone(), measure_before.clone());
-        let termination_wp = self.wp(body, &measure_decreases_post)?;
-
-        let measure_snapshot = Formula::eq(measure.clone(), measure_before.clone());
-        let termination_cond = Formula::Forall(
-            vec![measure_before_var].into(),
-            Box::new(Formula::implies(
-                Formula::and(vec![invariant.clone(), condition.clone(), measure_snapshot]),
-                termination_wp,
-            )),
-        );
-        vcs.push(termination_cond);
-
-        Ok(vcs)
-    }
-
-    /// Generate termination verification conditions for lexicographic measures
-    ///
-    /// For measures (m1, m2, ..., mn), the lexicographic ordering is:
-    /// (m1', m2', ..., mn') < (m1, m2, ..., mn) iff
-    ///  m1' < m1, OR
-    ///  (m1' = m1 AND m2' < m2), OR
-    ///  (m1' = m1 AND m2' = m2 AND m3' < m3), OR
-    ///  ...
-    ///
-    /// We generate:
-    /// 1. Well-foundedness for all measures: I ∧ b => (m1 >= 0 ∧ m2 >= 0 ∧ ... ∧ mn >= 0)
-    /// 2. Lexicographic decrease: I ∧ b => wp(body, lexicographic_lt(measures', measures))
-    ///
-    /// Generates termination VCs for lexicographic measures:
-    /// 1. Well-foundedness: I /\ b => (m1 >= 0 /\ m2 >= 0 /\ ... /\ mn >= 0)
-    /// 2. Lexicographic decrease: I /\ b => wp(body, lex_lt(measures', measures))
-    fn generate_lexicographic_termination_vcs(
-        &self,
-        invariant: &Formula,
-        condition: &Formula,
-        body: &Command,
-        measures: &List<SmtExpr>,
-    ) -> Result<Vec<Formula>, WPError> {
-        let mut vcs = Vec::new();
-
-        if measures.is_empty() {
-            return Ok(vcs);
+        measures: &[SmtExpr],
+    ) -> Result<[Formula; 2], WPError> {
+        for (index, measure) in measures.iter().enumerate() {
+            if !self.validate_measure(measure) {
+                return Err(WPError::TypeError(Text::from(format!(
+                    "decreases component {} must be an integer expression",
+                    index + 1
+                ))));
+            }
         }
-
-        // Create fresh variables for all measure values before body execution
-        let base_id = self
-            .var_counter
-            .fetch_add(measures.len() as u64, Ordering::SeqCst);
-        let measures_before: Vec<(SmtExpr, Variable)> = measures
-            .iter()
-            .enumerate()
-            .map(|(i, _)| {
-                let name = format!("__measure_before_{}_{}", base_id, i);
-                let var = Variable::typed(name.as_str(), VarType::Int);
-                (SmtExpr::var(name.as_str()), var)
-            })
-            .collect();
-
-        // VC1: Well-foundedness - all measures are non-negative
-        // I ∧ b => (m1 >= 0 ∧ m2 >= 0 ∧ ... ∧ mn >= 0)
-        let non_neg_conditions: Vec<Formula> = measures
-            .iter()
-            .map(|m| Formula::ge(m.clone(), SmtExpr::int(0)))
-            .collect();
-        let well_foundedness = Formula::implies(
-            Formula::and(vec![invariant.clone(), condition.clone()]),
-            Formula::and(non_neg_conditions),
-        );
-        vcs.push(well_foundedness);
-
-        // VC2: Lexicographic decrease
-        // Build the lexicographic less-than formula for post-body measures
-        let lex_decrease = self.build_lexicographic_decrease(
-            measures,
-            &measures_before
+        let enabled = Formula::and([invariant.clone(), condition.clone()]);
+        let lower_bounds = Formula::and(
+            measures
                 .iter()
-                .map(|(e, _)| e.clone())
-                .collect::<Vec<_>>(),
+                .map(|m| Formula::ge(m.clone(), SmtExpr::int(0))),
         );
+        let bounded = Formula::implies(enabled.clone(), lower_bounds);
 
-        // Compute wp(body, lex_decrease)
-        let termination_wp = self.wp(body, &lex_decrease)?;
-
-        // Build the snapshot conditions: measure_i = measure_before_i for all i
-        let snapshot_conditions: Vec<Formula> = measures
-            .iter()
-            .zip(measures_before.iter())
-            .map(|(m, (m_before, _))| Formula::eq(m.clone(), m_before.clone()))
-            .collect();
-
-        // Extract just the variables for quantification
-        let quantified_vars: List<Variable> =
-            measures_before.iter().map(|(_, var)| var.clone()).collect();
-
-        // Build the complete termination VC with quantification
-        let mut premises = vec![invariant.clone(), condition.clone()];
-        premises.extend(snapshot_conditions);
-
-        let termination_cond = Formula::Forall(
-            quantified_vars,
-            Box::new(Formula::implies(Formula::and(premises), termination_wp)),
+        let mut snapshots = List::new();
+        let mut before = List::new();
+        let mut obligations = List::new();
+        for measure in measures {
+            let snapshot = self.fresh_bound("snapshot", VarType::Int);
+            let value = SmtExpr::Var(snapshot.clone());
+            obligations.push(Formula::eq(measure.clone(), value.clone()));
+            snapshots.push(snapshot);
+            before.push(value);
+        }
+        let decreases = self.build_lexicographic_decrease(measures, &before);
+        obligations.push(self.wp(body, &Formula::and([invariant.clone(), decreases]))?);
+        // In backward order a preceding assignment may still substitute a
+        // fractional term for an untyped variable. Require an actual integer
+        // snapshot on each enabled step. Its value is fixed by the equalities,
+        // so no choice of witness can hide a failed assertion or invariant.
+        let preservation = Formula::implies(
+            enabled,
+            Formula::Exists(snapshots, Box::new(Formula::and(obligations))),
         );
-        vcs.push(termination_cond);
-
-        Ok(vcs)
+        Ok([bounded, preservation])
     }
 
     /// Build a formula representing lexicographic less-than
@@ -886,7 +832,7 @@ impl WPCalculator {
     /// This is the standard lexicographic ordering used in termination proofs.
     fn build_lexicographic_decrease(
         &self,
-        current_measures: &List<SmtExpr>,
+        current_measures: &[SmtExpr],
         before_measures: &[SmtExpr],
     ) -> Formula {
         if current_measures.is_empty() {
@@ -922,39 +868,35 @@ impl WPCalculator {
         Formula::or(disjuncts)
     }
 
-    /// Validate that a measure expression is well-formed
-    ///
-    /// A well-formed measure must:
-    /// 1. Be of an ordered type (integers, natural numbers, tuples thereof)
-    /// 2. Have a well-founded ordering (non-negative integers satisfy this)
-    ///
-    /// Returns true if the measure appears to be well-formed.
-    ///
-    /// Currently exercised only by tests; gated `#[cfg(test)]` so the
-    /// production binary doesn't carry it. Promoting to a non-test API
-    /// requires a proper caller in the verification pipeline (the
-    /// well-foundedness obligation is currently produced inline by
-    /// the verification-condition generator).
-    #[cfg(test)]
+    /// Only accept measure forms with an integer interpretation in both
+    /// backends. Plain unannotated variables use the API's default Int sort.
+    /// Non-negativity is a separate obligation under the loop guard.
     fn validate_measure(&self, measure: &SmtExpr) -> bool {
-        // For now, we accept any integer expression as a valid measure
-        // The well-foundedness is enforced by the >= 0 verification condition
-        //
+        use SmtBinOp::{Add, Div, Mod, Mul, Sub};
+        use SmtUnOp::{Abs, Len, Neg};
 
-        // Future enhancements could:
-        // - Check type information from the symbol table
-        // - Support custom well-founded orderings
-        // - Handle ordinal measures for more complex termination proofs
-        match measure {
-            SmtExpr::IntConst(n) => *n >= 0,
-            SmtExpr::Var(_) => true, // Variables are assumed to be integers
-            SmtExpr::BinOp(SmtBinOp::Sub, _, _) => true, // Subtraction is valid
-            SmtExpr::BinOp(SmtBinOp::Add, _, _) => true, // Addition is valid
-            SmtExpr::BinOp(SmtBinOp::Mul, _, _) => true, // Multiplication is valid
-            SmtExpr::UnOp(SmtUnOp::Len, _) => true, // Length is always non-negative
-            SmtExpr::UnOp(SmtUnOp::Abs, _) => true, // Absolute value is always non-negative
-            _ => true,               // Accept other expressions and let SMT solver validate
+        let mut pending = List::new();
+        pending.push(measure);
+        while let Some(expr) = pending.pop() {
+            match expr {
+                SmtExpr::IntConst(_) => {}
+                SmtExpr::Var(v)
+                    if matches!(v.ty, None | Some(VarType::Int))
+                        && matches!(self.symbol_table.get(&v.name), None | Some(VarType::Int)) => {}
+                SmtExpr::UnOp(Neg | Abs | Len, inner) => pending.push(inner),
+                SmtExpr::BinOp(Add | Sub | Mul | Div | Mod, left, right)
+                | SmtExpr::Ite(_, left, right) => {
+                    pending.push(left);
+                    pending.push(right);
+                }
+                SmtExpr::Let(v, value, body) if matches!(v.ty, None | Some(VarType::Int)) => {
+                    pending.push(value);
+                    pending.push(body);
+                }
+                _ => return false,
+            }
         }
+        true
     }
 
     /// Add variable type information
@@ -1221,16 +1163,18 @@ impl HoareLogic {
                 Ok(z3::ast::exists_const(&bound_refs, &[], &inner_z3))
             }
 
-            Formula::Eq(left, right) => {
+            Formula::Eq(left, right) | Formula::Ne(left, right) => {
                 let left_z3 = self.expr_to_z3(left)?;
                 let right_z3 = self.expr_to_z3(right)?;
-                Ok(left_z3.eq(&right_z3))
-            }
-
-            Formula::Ne(left, right) => {
-                let left_z3 = self.expr_to_z3(left)?;
-                let right_z3 = self.expr_to_z3(right)?;
-                Ok(left_z3.eq(&right_z3).not())
+                // Substitution may reveal incompatible sorts after WP generation.
+                let eq = left_z3
+                    .safe_eq(&right_z3)
+                    .map_err(|e| WPError::TypeError(Text::from(e.to_string())))?;
+                Ok(if matches!(formula, Formula::Ne(..)) {
+                    eq.not()
+                } else {
+                    eq
+                })
             }
 
             Formula::Lt(left, right) => {
@@ -1788,6 +1732,27 @@ impl HoareLogic {
     ) -> Result<List<VerificationCondition>, WPError> {
         let mut vcs = Vec::new();
 
+        // This adapter has neither a contract resolver nor frame
+        // information. Check calls inside value expressions too, before
+        // a pure-looking parent can discard a child during lowering.
+        let mut scan = IterativeVisitor::new(UnresolvedCall::default());
+        match &func.body {
+            FunctionBody::Expr(expr) => scan.traverse_expr(expr),
+            FunctionBody::Block(stmts) => {
+                stmts.iter().try_for_each(|stmt| scan.traverse_stmt(stmt))
+            }
+        }
+        .map_err(|limit| WPError::Unsupported(limit.to_string().into()))?;
+        if let Some(span) = scan.inner().span {
+            return Err(WPError::Unsupported(
+                format!(
+                    "call in {} at bytes {}..{} requires an instantiated contract and write frame",
+                    func.name, span.start, span.end
+                )
+                .into(),
+            ));
+        }
+
         // Convert function body to command
         let command = self.function_to_command(&func.body)?;
 
@@ -1825,7 +1790,7 @@ impl HoareLogic {
     /// 4. **Assignments**: Produce Assign command
     /// 5. **If expressions**: Produce If command
     /// 6. **While/For loops**: Produce While/For command
-    /// 7. **Function calls**: Produce Call command
+    /// 7. **Function calls**: Rejected before lowering without resolved contracts
     /// 8. **Blocks**: Produce Block command
     fn expr_to_command(&self, expr: &Expr) -> Result<Command, WPError> {
         match &expr.kind {
@@ -1925,40 +1890,6 @@ impl HoareLogic {
 
             // Assignment is handled via Binary with BinOp::Assign
             // Check for assignment in Binary handling below
-
-            // Function call
-            ExprKind::Call { func, args, .. } => {
-                let func_name = self.expr_to_func_name(func)?;
-                let arg_exprs: Result<List<SmtExpr>, WPError> =
-                    args.iter().map(|a| self.expr_to_smt(a)).collect();
-                Ok(Command::Call {
-                    result: Maybe::None, // No result assignment in expression position
-                    function: func_name,
-                    args: arg_exprs?,
-                    requires: Formula::True, // Default - actual contract from context
-                    ensures: Formula::True,
-                })
-            }
-
-            // Method call (desugars to function call)
-            ExprKind::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            } => {
-                let mut all_args = vec![self.expr_to_smt(receiver)?];
-                for arg in args.iter() {
-                    all_args.push(self.expr_to_smt(arg)?);
-                }
-                Ok(Command::Call {
-                    result: Maybe::None,
-                    function: Text::from(method.name.as_str()),
-                    args: all_args.into_iter().collect(),
-                    requires: Formula::True,
-                    ensures: Formula::True,
-                })
-            }
 
             // Return expression (for now, just evaluate the value)
             ExprKind::Return(maybe_expr) => {
@@ -2238,12 +2169,6 @@ impl HoareLogic {
                 };
                 Ok((start_smt, end_smt))
             }
-            ExprKind::Call { .. } => {
-                // Iterator from function call (e.g., iter(), into_iter())
-                // Use symbolic bounds representing the iterator's length
-                let iter_name = format!("iter_{}", self.fresh_id());
-                Ok((SmtExpr::int(0), SmtExpr::var(format!("{}_len", iter_name))))
-            }
             ExprKind::Path(path) => {
                 // Variable holding an iterable (e.g., array, list)
                 // Model as iteration from 0 to length
@@ -2410,12 +2335,6 @@ impl HoareLogic {
                 let base_smt = self.expr_to_smt(base)?;
                 let index_smt = self.expr_to_smt(index)?;
                 Ok(SmtExpr::Select(Box::new(base_smt), Box::new(index_smt)))
-            }
-            ExprKind::Call { func, args, .. } => {
-                let func_name = self.expr_to_func_name(func)?;
-                let arg_smts: Result<Vec<SmtExpr>, WPError> =
-                    args.iter().map(|a| self.expr_to_smt(a)).collect();
-                Ok(SmtExpr::Apply(func_name, arg_smts?.into()))
             }
             _ => {
                 // For complex expressions, create a fresh variable
@@ -3211,20 +3130,6 @@ impl HoareLogic {
         }
     }
 
-    /// Extract function name from a function expression
-    fn expr_to_func_name(&self, expr: &Expr) -> Result<Text, WPError> {
-        match &expr.kind {
-            ExprKind::Path(path) => Ok(path
-                .segments
-                .iter()
-                .map(|s| path_segment_to_str(s).to_string())
-                .collect::<Vec<_>>()
-                .join(".")
-                .into()),
-            _ => Ok(Text::from("unknown_func")),
-        }
-    }
-
     /// Get statistics
     pub fn stats(&self) -> &HoareStats {
         &self.stats
@@ -3265,11 +3170,11 @@ impl FrameRule {
         wp_calc: &WPCalculator,
     ) -> Result<HoareTriple, WPError> {
         // Check that frame variables are not modified by command
-        let modified = wp_calc.collect_modified_vars(&triple.command);
+        let modified = wp_calc.collect_modified_vars(&triple.command)?;
         let frame_vars = frame.free_variables();
 
         for var in &frame_vars {
-            if modified.contains(var) {
+            if modified.contains_key(&var) {
                 return Err(WPError::FrameViolation {
                     var: var.clone(),
                     frame: frame.to_smtlib(),
@@ -3292,8 +3197,9 @@ impl FrameRule {
         frame_vars: &HashSet<Variable>,
         wp_calc: &WPCalculator,
     ) -> bool {
-        let modified = wp_calc.collect_modified_vars(command);
-        frame_vars.is_disjoint(&modified)
+        wp_calc.collect_modified_vars(command).is_ok_and(|modified| {
+            frame_vars.iter().all(|v| !modified.contains_key(&v))
+        })
     }
 }
 
@@ -3345,6 +3251,27 @@ pub enum VCKind {
     AssertionCheck,
     /// Frame condition
     FrameCondition,
+}
+
+#[derive(Default)]
+struct UnresolvedCall {
+    span: Maybe<verum_ast::Span>,
+}
+
+impl IterativeCallbacks for UnresolvedCall {
+    fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
+        if matches!(
+            expr.kind,
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. }
+        ) {
+            self.span.get_or_insert(expr.span);
+        }
+        if self.span.is_some() {
+            VisitControl::Prune
+        } else {
+            VisitControl::Descend
+        }
+    }
 }
 
 /// Function contract for VC generation
@@ -4007,12 +3934,12 @@ mod tests {
         let measure = SmtExpr::var("x");
 
         let vcs = calc
-            .generate_single_measure_termination_vcs(&invariant, &condition, &body, &measure)
+            .measured_step(&invariant, &condition, &body, &[measure])
             .unwrap();
 
         // Should generate exactly 2 VCs:
         // 1. Well-foundedness: I ∧ b => measure >= 0
-        // 2. Strict decrease: ∀m_before. I ∧ b ∧ m = m_before => wp(body, m < m_before)
+        // 2. Preservation and decrease: I ∧ b => ∃s. m = s ∧ wp(body, I ∧ m < s)
         assert_eq!(vcs.len(), 2);
 
         // First VC should be the well-foundedness condition
@@ -4024,14 +3951,14 @@ mod tests {
             _ => panic!("Expected Implies formula for well-foundedness"),
         }
 
-        // Second VC should be quantified termination condition
-        match &vcs[1] {
-            Formula::Forall(vars, _) => {
-                assert_eq!(vars.len(), 1);
-                assert!(vars[0].name.starts_with("__measure_before"));
-            }
-            _ => panic!("Expected Forall formula for termination"),
-        }
+        let Formula::Implies(_, step) = &vcs[1] else {
+            panic!("expected a guarded step");
+        };
+        let Formula::Exists(vars, _) = step.as_ref() else {
+            panic!("the step must witness an integer measure");
+        };
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].ty, Some(VarType::Int));
     }
 
     #[test]
@@ -4053,12 +3980,12 @@ mod tests {
         let measures: List<SmtExpr> = vec![SmtExpr::var("x"), SmtExpr::var("y")].into();
 
         let vcs = calc
-            .generate_lexicographic_termination_vcs(&invariant, &condition, &body, &measures)
+            .measured_step(&invariant, &condition, &body, &measures)
             .unwrap();
 
         // Should generate exactly 2 VCs:
         // 1. Well-foundedness: I ∧ b => (m1 >= 0 ∧ m2 >= 0)
-        // 2. Lexicographic decrease: ∀m1_before, m2_before. ... => wp(body, lex_lt)
+        // 2. Preservation and decrease: I ∧ b => ∃s. measures = s ∧ wp(body, I ∧ lex_lt)
         assert_eq!(vcs.len(), 2);
 
         // First VC should be well-foundedness for both measures
@@ -4070,14 +3997,14 @@ mod tests {
             _ => panic!("Expected Implies formula for well-foundedness"),
         }
 
-        // Second VC should be quantified over all measure snapshot variables
-        match &vcs[1] {
-            Formula::Forall(vars, _) => {
-                // Should have 2 quantified variables (one per measure)
-                assert_eq!(vars.len(), 2);
-            }
-            _ => panic!("Expected Forall formula for lexicographic termination"),
-        }
+        let Formula::Implies(_, step) = &vcs[1] else {
+            panic!("expected a guarded step");
+        };
+        let Formula::Exists(vars, _) = step.as_ref() else {
+            panic!("the step must witness every measure component");
+        };
+        assert_eq!(vars.len(), 2);
+        assert!(vars.iter().all(|v| v.ty == Some(VarType::Int)));
     }
 
     #[test]
