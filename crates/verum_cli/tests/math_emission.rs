@@ -11,6 +11,10 @@ use verum_vbc::{
 };
 
 fn run_sdk(name: &str, source: &str) -> (u32, Output) {
+    invoke_sdk(name, source, &["run", "--interp"])
+}
+
+fn invoke_sdk(name: &str, source: &str, command: &[&str]) -> (u32, Output) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(name), source).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_verum"))
@@ -19,7 +23,8 @@ fn run_sdk(name: &str, source: &str) -> (u32, Output) {
         .env("USERPROFILE", dir.path())
         .env_remove("VERUM_STDLIB_PATH")
         .env_remove("VERUM_CORE_DIR")
-        .args(["run", "--interp", "--color", "never", name])
+        .args(command)
+        .args(["--color", "never", name])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -38,6 +43,72 @@ fn interpret(name: &str, source: &str) -> (u32, Text) {
         std::str::from_utf8(&output.stderr).unwrap()
     );
     (id, Text::from(std::str::from_utf8(&output.stdout).unwrap()))
+}
+
+#[test]
+fn rounding_constructors_are_checked_against_the_mounted_sum_before_emission() {
+    // Both declarations are public, monomorphic and named RoundingMode.
+    // A valid decimal case must never be admitted through the matrix owner.
+    let aliased = r#"
+module rounding;
+mount core.math.advanced.{RoundingMode as MatrixRounding};
+mount core.text.numeric.decimal.{RoundingMode as DecimalRounding};
+fn main() {
+    let d: DecimalRounding = DecimalRounding.HalfEven;
+    assert(d is DecimalRounding.HalfEven);
+    let q: MatrixRounding = core.math.advanced.RoundingMode.RoundDown;
+    assert(q is MatrixRounding.RoundDown);
+    let r: MatrixRounding = MatrixRounding.RoundNearest;
+    match r {
+        MatrixRounding.RoundNearest => println("nearest"),
+        MatrixRounding.RoundToZero => println("zero"),
+        MatrixRounding.RoundUp => println("up"),
+        MatrixRounding.RoundDown => println("down"),
+    }
+}
+"#;
+    let direct = aliased
+        .replace("RoundingMode as MatrixRounding", "RoundingMode")
+        .replace("MatrixRounding", "RoundingMode");
+    let name = "rounding.vr";
+    for source in [aliased, direct.as_str()] {
+        let (_, checked) = invoke_sdk(name, source, &["check"]);
+        assert!(
+            checked.status.success(),
+            "{}",
+            Text::from_utf8_lossy(&checked.stderr)
+        );
+        let (_, output) = interpret(name, source);
+        assert_eq!(output.as_str().trim(), "nearest");
+    }
+
+    for (owner, case) in [
+        ("MatrixRounding", "HalfEven"),
+        ("core.math.advanced.RoundingMode", "HalfEven"),
+        ("core.math.advanced.RoundingMode", "MissingMode"),
+    ] {
+        let source = aliased.replace(
+            "= MatrixRounding.RoundNearest;",
+            &format!("= {owner}.{case};"),
+        );
+        let (_, checked) = invoke_sdk(name, &source, &["check"]);
+        let diagnostic = Text::from_utf8_lossy(&checked.stderr);
+        assert_eq!(
+            checked.status.code(),
+            Some(101),
+            "{owner}.{case}: {diagnostic}"
+        );
+        // A source excerpt can also mention the foreign case. Require the
+        // actual diagnostic and distinguish it from a later VBC refusal.
+        let message = format!("Unknown variant constructor '{case}'");
+        assert!(
+            diagnostic
+                .as_str()
+                .lines()
+                .any(|line| line.contains("error<E400>") && line.contains(&message)),
+            "{owner}.{case}: {diagnostic}"
+        );
+    }
 }
 
 #[test]

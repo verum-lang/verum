@@ -2775,6 +2775,19 @@ impl TypeChecker {
         {
             return;
         }
+        // A monomorphic sum still owns a constructor template with zero
+        // parameters. The simple-name loader may have registered a different
+        // declaration. Publish only the exact owner's body and slots here:
+        // loading a qualified type must not import its bare cases.
+        if descriptor.source_declaration.is_none()
+            && descriptor.generic_params.is_empty()
+            && declaring_key.contains(".")
+            && self.unifier.declared_variant_template(&declaring_key).is_none()
+        {
+            let body = self.type_descriptor_to_type(descriptor);
+            self.unifier.register_original_variant_type(declaring_key.clone(), body);
+            self.unifier.register_variant_parameters(declaring_key.clone(), List::new());
+        }
         let arity = Some(descriptor.generic_params.len());
         let mut registry = self.protocol_checker.write();
         registry.register_type_declaration_kind(

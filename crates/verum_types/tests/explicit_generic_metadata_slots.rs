@@ -394,6 +394,93 @@ fn errors_with_root_only(
     errors_with_registry(TypeChecker::new_with_core_index(index.clone()), registry, caller, source)
 }
 
+fn check_rounding_owners(index: &Arc<verum_types::CoreMetadataIndex>) {
+    assert!(index.is_sharded());
+    for (binding, local) in [
+        ("RoundingMode", "RoundingMode"),
+        ("RoundingMode as MatrixMode", "MatrixMode"),
+    ] {
+        let imports = format!(
+            "mount core.math.advanced.{{{binding}}};
+             mount core.text.numeric.decimal.{{RoundingMode as DecimalMode}};"
+        );
+        let ok = format!(
+            "{imports}
+             fn decimal() -> DecimalMode {{ DecimalMode.HalfEven }}
+             fn matrix() -> {local} {{ {local}.RoundNearest }}
+             fn explicit() -> {local} {{ core.math.advanced.RoundingMode.RoundDown }}"
+        );
+        let errors = errors_with_root_only(index, "consumer", &ok);
+        assert!(errors.is_empty(), "{ok}: {errors:?}");
+        for (owner, case) in [
+            (local, "HalfEven"),
+            ("core.math.advanced.RoundingMode", "HalfEven"),
+            ("core.math.advanced.RoundingMode", "MissingMode"),
+        ] {
+            let source = format!("{imports} fn probe() -> {local} {{ {owner}.{case} }}");
+            let errors = errors_with_root_only(index, "consumer", &source);
+            assert!(
+                errors.iter().any(|error| error.contains("UnknownVariantConstructor")
+                    && error.contains(case)
+                    && error.contains("RoundNearest")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn archived_monomorphic_sums_own_their_cases_across_mounts_and_renames() {
+    use verum_types::{CoreMetadataIndex, core_metadata_index::encode_metadata_v2};
+
+    // Use the actual wire format even when no release artifacts are installed.
+    // The decimal declaration wins the short slot, as in the full archive.
+    let mut metadata = CoreMetadata {
+        version: CORE_METADATA_VERSION,
+        ..Default::default()
+    };
+    for (bundle, owner, tags) in [
+        ("core.math", "core.math.advanced", ["RoundNearest", "RoundDown"]),
+        ("core.text.numeric", "core.text.numeric.decimal", ["HalfEven", "HalfUp"]),
+    ] {
+        let descriptor = TypeDescriptor {
+            source_declaration: None,
+            name: "RoundingMode".into(),
+            module_path: bundle.into(),
+            origin_module_path: Some(owner.into()),
+            generic_params: List::new(),
+            kind: TypeDescriptorKind::Variant {
+                cases: tags.into_iter().map(|name| VariantCase {
+                    name: name.into(),
+                    payload: None,
+                }).collect(),
+            },
+            size: None,
+            alignment: None,
+            methods: List::new(),
+            implements: List::new(),
+            decl_span: None,
+            is_public: true,
+            is_transparent_wrapper: false,
+            resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+        };
+        let key: Text = format!("{owner}.RoundingMode").into();
+        metadata.type_declaration_order.push(key.clone());
+        metadata.types.insert(key.clone(), descriptor.clone());
+        metadata.types.insert("RoundingMode".into(), descriptor);
+        metadata.declaration_type_bindings.entry(owner.into()).or_default()
+            .insert("RoundingMode".into(), Some(key));
+    }
+    let verify = |bytes: &[u8]| {
+        let index = CoreMetadataIndex::open_owned(Arc::from(bytes)).unwrap();
+        check_rounding_owners(&Arc::new(index));
+    };
+    verify(&encode_metadata_v2(&metadata).unwrap());
+    if let Some(path) = std::env::var_os("VERUM_TEST_LIBRARY_METADATA") {
+        verify(&std::fs::read(path).unwrap());
+    }
+}
+
 #[test]
 fn scoped_free_function_uses_the_declaring_file_not_the_archive_directory() {
     let declaration = Parser::new("public(in core.alpha) fn choose<T>(value: T) -> T { value }")

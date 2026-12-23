@@ -1536,25 +1536,64 @@ impl TypeChecker {
     ) -> Result<Option<(Text, TypeScheme)>> {
         let Some(verum_ast::PathSegment::Name(member)) = path.segments.last() else { return Ok(None); };
         let Some(owner) = self.qualified_member_type(path, span)? else { return Ok(None); };
+        self.static_member_for_owner(&owner, &member.name, span)
+    }
+
+    fn static_member_for_owner(
+        &mut self, owner: &Text, member: &Text, span: Span,
+    ) -> Result<Option<(Text, TypeScheme)>> {
         // A lazy archive can cache the sum body under the qualified case.
         // Its value is never a static method signature. Constructor lookup
         // instantiates the declaring sum and its payload together.
-        if self.owner_declares_constructor(&owner, &member.name) {
+        if self.owner_declares_constructor(owner, member) {
             return Ok(None);
         }
-        let receiver = Type::Named { path: Self::text_to_path(&owner), args: List::new() };
+        let receiver = Type::Named { path: Self::text_to_path(owner), args: List::new() };
         self.load_source_receiver_methods(&receiver)?;
-        self.check_source_method_visibility(&receiver, member.name.as_str(), span)?;
-        let qualified: Text = format!("{owner}.{}", member.name).into();
-        let slot: Text = format!("$static${}", member.name).into();
-        let source_scheme = self.inherent_methods.read().get(&owner)
+        self.check_source_method_visibility(&receiver, member.as_str(), span)?;
+        let qualified: Text = format!("{owner}.{member}").into();
+        let slot: Text = format!("$static${member}").into();
+        let source_scheme = self.inherent_methods.read().get(owner)
             .and_then(|methods| methods.get(&slot)).cloned();
         let scheme = source_scheme.or_else(|| self.lookup_static_or_load_from_metadata(&qualified))
             .filter(|scheme| scheme.receiver_kind.is_none_or(|kind| kind == crate::core_metadata::ReceiverKind::None));
         Ok(scheme.map(|scheme| (qualified, scheme)))
     }
 
-    fn qualified_member_type(&mut self, path: &Path, span: Span) -> Result<Option<Text>> {
+    /// Resolve the value and the static namespace against a single selected
+    /// declaration. A failed constructor probe alone is not an error: a
+    /// static method, constant or exported module item can still be valid.
+    pub(super) fn selected_type_member_value(
+        &mut self, owner: &Text, member: &Text, span: Span,
+    ) -> Result<Option<InferResult>> {
+        if self.owner_declares_constructor(owner, member) {
+            return self.selected_constructor_value(owner, member, span).map(Some);
+        }
+        if let Some((_, scheme)) = self.static_member_for_owner(owner, member, span)? {
+            return self.instantiate_qualified_value(scheme, span).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Once other declaration-owned members have been ruled out, a known
+    /// sum cannot acquire cases from a homonym or a fresh type variable.
+    pub(super) fn reject_missing_sum_member(
+        &self, owner: &Text, member: &Text, span: Span,
+    ) -> Result<()> {
+        if let Some((_, Type::Variant(cases))) = self.unifier.declared_variant_template(owner)
+            && !cases.contains_key(member)
+        {
+            return Err(TypeError::UnknownVariantConstructor {
+                ty: owner.clone(),
+                variant: member.clone(),
+                available: cases.keys().map(Text::as_str).collect::<List<_>>().join(", ").into(),
+                span,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn qualified_member_type(&mut self, path: &Path, span: Span) -> Result<Option<Text>> {
         use verum_ast::ty::PathSegment;
         use verum_modules::{ModulePath, visibility::VisibilityChecker};
         let Some((PathSegment::Name(member), prefix)) = path.segments.split_last() else {

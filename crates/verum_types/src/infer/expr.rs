@@ -8887,13 +8887,13 @@ impl TypeChecker {
     fn resolve_qualified_value_path(&mut self, segments: &[&str], span: Span) -> Result<Option<Type>> {
         let path = Path::new(segments.iter().map(|part|
             verum_ast::PathSegment::Name(verum_ast::Ident::new(*part, span))).collect(), span);
-        if let Some(constructor) = self.declared_constructor_path(&path, span)? {
-            return Ok(Some(constructor.ty));
-        }
-        if let Some((_, scheme)) = self.qualified_static_method(&path, span)? {
-            return self.instantiate_value_scheme(&scheme, span).map(Some);
-        }
         let item_name = verum_common::Text::from(*segments.last().expect("nonempty qualified path"));
+        let selected = self.qualified_member_type(&path, span)?;
+        if let Some(owner) = &selected
+            && let Some(value) = self.selected_type_member_value(owner, &item_name, span)?
+        {
+            return Ok(Some(value.ty));
+        }
         // Value access and calls use the same declaration-owned metadata. An
         // exact descriptor hit must not lose its obligations through a textual
         // signature or a failed synthetic mount.
@@ -8949,6 +8949,9 @@ impl TypeChecker {
             && !self.module_publishes_fn(&owner, item_name.as_str())
             && !self.module_publishes_type(&owner, item_name.as_str())
         {
+            if let Some(owner) = &selected {
+                self.reject_missing_sum_member(owner, &item_name, span)?;
+            }
             if let Some(available_items) = archived_items {
                 return Err(TypeError::ImportItemNotFound {
                     declared_in: self.modules_declaring(&item_name),
@@ -9353,6 +9356,31 @@ impl TypeChecker {
             let type_name = ident.name.as_str();
             let field_name = field.name.as_str();
             let qualified_name = format!("{}.{}", type_name, field_name);
+
+            // A mounted sum with a nominal owner takes precedence even when
+            // this case occurs in just one OTHER declaration. The flat
+            // Type.Case slot cannot prove which homonym was selected.
+            if self.single_import_source(&ident.name).is_some()
+                && self.lookup_decl_param(type_name).is_none()
+                && !self.ctx.env.is_type_parameter_mirror(type_name)
+                && let Some(Type::Named { path, args }) = self.ctx.type_defs.get(&ident.name)
+                && args.is_empty()
+            {
+                let owner = self.path_to_string(path);
+                if owner.contains(".")
+                    && self.unifier.declared_variant_template(&owner).is_some_and(|(slots, _)| slots.is_empty())
+                {
+                    if let Some(value) = self.selected_type_member_value(&owner, &field.name, expr.span)? {
+                        if self.owner_declares_constructor(&owner, &field.name)
+                            && !matches!(value.ty, Type::Function { .. })
+                        {
+                            self.record_owned_value_origins(expr.span, Some(List::new()), true);
+                        }
+                        return Ok(value);
+                    }
+                    self.reject_missing_sum_member(&owner, &field.name, expr.span)?;
+                }
+            }
 
             // MOUNT-AUTHORITY-OUTRANKS-THE-FLAT-SLOT (T0755).
             //
