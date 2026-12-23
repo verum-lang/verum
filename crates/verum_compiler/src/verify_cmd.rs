@@ -1552,7 +1552,7 @@ impl<'s> VerifyCommand<'s> {
             let mut assignments: verum_common::Map<Text, verum_smt::CounterExampleValue> =
                 verum_common::Map::new();
             for (name, value) in outcome.counterexample.iter() {
-                if name.as_str().starts_with("__vc_") {
+                if name.as_str().starts_with(verum_verification::vcgen::GENERATED_SYMBOL_PREFIX) {
                     continue;
                 }
                 let as_str = value.as_str();

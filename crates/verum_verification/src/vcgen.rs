@@ -263,7 +263,9 @@ impl Variable {
     /// Get the SMT-LIB name for this variable
     pub fn smtlib_name(&self) -> Text {
         match &self.version {
-            Maybe::Some(v) => Text::from(format!("{}_{}", self.name, v)),
+            // A legal source identifier like x_5 is a different variable
+            // from version 5 of x, including under a quantifier.
+            Maybe::Some(v) => Text::from(format!("{GENERATED_SYMBOL_PREFIX}ssa!{v}!{}", self.name)),
             Maybe::None => self.name.clone(),
         }
     }
@@ -948,7 +950,11 @@ impl Formula {
         match self {
             Formula::True | Formula::False => {}
             Formula::Var(v) if !bound.contains(v) => {
-                vars.insert(v.clone());
+                // A bare proposition supplies its own Bool sort. Preserve
+                // explicit conflicting sorts so translation can reject them.
+                let mut atom = v.clone();
+                atom.ty.get_or_insert(VarType::Bool);
+                vars.insert(atom);
             }
             Formula::Var(_) => {}
             Formula::Not(inner) => inner.collect_free_vars(vars, bound),
@@ -1773,7 +1779,7 @@ pub struct VCGenerator {
     /// a false-`Proved` channel (T0657). `Cell` because translation
     /// helpers take `&self`.
     fresh_unknown: std::cell::Cell<u64>,
-    /// Fresh-name counter for havoc stand-ins (`i__it3`), so nested
+    /// Fresh-name counter for havoc stand-ins (`vc!iteration!3`), so nested
     /// loops over the same variable quantify distinct names.
     havoc_counter: std::cell::Cell<u64>,
     /// Current function being analyzed
@@ -1810,6 +1816,10 @@ pub struct VCGenerator {
     /// is structurally bounded by the range itself. (T0671)
     termination_required: bool,
 }
+
+/// Internal SMT symbols use a prefix outside the Verum identifier alphabet.
+/// Diagnostics can exclude them without hiding user variables like __vc_input.
+pub const GENERATED_SYMBOL_PREFIX: &str = "vc!";
 
 impl VCGenerator {
     /// Create a new VC generator
@@ -1873,7 +1883,7 @@ impl VCGenerator {
     fn fresh_unknown_term(&self) -> SmtExpr {
         let n = self.fresh_unknown.get();
         self.fresh_unknown.set(n + 1);
-        SmtExpr::Apply(Text::from(format!("__vc_unknown_{}", n)), List::new())
+        SmtExpr::Apply(Text::from(format!("{GENERATED_SYMBOL_PREFIX}unknown!{n}")), List::new())
     }
 
     /// Make termination obligations mandatory (the `@verify(thorough)`
@@ -2787,6 +2797,18 @@ impl VCGenerator {
         acc.unwrap_or(HavocDir::Chaos)
     }
 
+    /// `!` is a valid character inside SMT-LIB simple symbols but cannot
+    /// occur in a Verum identifier, a qualified path, or its SSA suffix.
+    /// No source input can be captured by the generated quantifier.
+    fn fresh_iteration_variable(&self, ty: Maybe<VarType>) -> Variable {
+        let n = self.havoc_counter.get();
+        self.havoc_counter.set(n + 1);
+        Variable {
+            ty,
+            ..Variable::new(format!("{GENERATED_SYMBOL_PREFIX}iteration!{n}"))
+        }
+    }
+
     /// Build the havoc plan for a loop body: every assigned
     /// variable gets a FRESH quantified stand-in, and variables the
     /// body drives monotonically contribute an entry-bound
@@ -2813,11 +2835,15 @@ impl VCGenerator {
         };
         let mut hyps: Vec<Formula> = Vec::new();
         for name in names {
-            let n = self.havoc_counter.get();
-            self.havoc_counter.set(n + 1);
-            let fresh = Variable::new(format!("{}__it{}", name.as_str(), n));
-            let old = Variable::new(name.as_str());
-            match Self::monotonic_direction(body, name.as_str()) {
+            // A fresh iteration value forgets the previous value, never
+            // the binding's sort. The quantifier and every substituted
+            // occurrence must agree, even when the entry value was false.
+            let old = Variable {
+                ty: self.symbol_table.get_variable_type(name.as_str()),
+                ..Variable::new(name)
+            };
+            let fresh = self.fresh_iteration_variable(old.ty.clone());
+            match Self::monotonic_direction(body, old.name.as_str()) {
                 HavocDir::Grow => hyps.push(Formula::ge(
                     SmtExpr::Var(fresh.clone()),
                     SmtExpr::Var(old.clone()),
@@ -3394,7 +3420,7 @@ impl VCGenerator {
                 }
                 for decreases_expr in decreases.iter().filter(|_| measure_vc_sound) {
                     let variant = self.translate_expr(decreases_expr);
-                    let snapshot = Variable::new(format!("__variant0_l{}", loop_id));
+                    let snapshot = Variable::new(format!("{GENERATED_SYMBOL_PREFIX}measure!{loop_id}"));
 
                     let non_neg = Formula::implies(
                         Formula::and(vec![invariant.clone(), cond_formula.clone()]),
@@ -3680,10 +3706,7 @@ impl VCGenerator {
                     let mut plan = self.havoc_plan(body);
                     // The loop binder is fresh state per iteration
                     // too; its bound comes from the range itself.
-                    let n = self.havoc_counter.get();
-                    self.havoc_counter.set(n + 1);
-                    let lv_fresh =
-                        Variable::new(format!("{}__it{}", loop_var.name.as_str(), n));
+                    let lv_fresh = self.fresh_iteration_variable(loop_var.ty.clone());
                     plan.bound.push(lv_fresh.clone());
                     plan.renames.push((loop_var.clone(), lv_fresh.clone()));
                     if is_range {
@@ -4067,7 +4090,7 @@ impl VCGenerator {
                     })
                     .unwrap_or(VarType::Int);
                 let base = SmtExpr::Var(Variable::typed(
-                    format!("__vc_arr_{}", n),
+                    format!("{GENERATED_SYMBOL_PREFIX}array!{n}"),
                     VarType::Array(Box::new(VarType::Int), Box::new(elem_ty)),
                 ));
                 match arr_expr {
@@ -4283,6 +4306,11 @@ impl VCGenerator {
     fn translate_type(&self, ty: &verum_ast::ty::Type) -> VarType {
         use verum_ast::ty::TypeKind;
         match &ty.kind {
+            // Primitive source spellings have dedicated AST nodes. Resolve
+            // them before the nominal path case, including inside references.
+            TypeKind::Bool => VarType::Bool,
+            TypeKind::Int => VarType::Int,
+            TypeKind::Float => VarType::Real,
             TypeKind::Path(path) => {
                 let name = path
                     .segments
@@ -4352,10 +4380,10 @@ impl VCGenerator {
                         None => Variable::new(first.name.as_str()),
                     }
                 } else {
-                    Variable::new("_loop_var")
+                    self.fresh_iteration_variable(Some(VarType::Int))
                 }
             }
-            _ => Variable::new("_loop_var"),
+            _ => self.fresh_iteration_variable(Some(VarType::Int)),
         }
     }
 

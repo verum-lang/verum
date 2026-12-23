@@ -78,7 +78,20 @@ fn test_variable_smtlib_name() {
     assert_eq!(var1.smtlib_name(), Text::from("x"));
 
     let var2 = Variable::versioned("x", 5);
-    assert_eq!(var2.smtlib_name(), Text::from("x_5"));
+    assert_eq!(var2.smtlib_name(), Text::from("vc!ssa!5!x"));
+    assert_ne!(var2.smtlib_name(), Variable::new("x_5").smtlib_name());
+}
+
+#[test]
+fn versioned_binder_cannot_capture_a_source_identifier() {
+    let ctx = verum_smt::context::Context::new();
+    let verifier = verum_verification::HoareZ3Verifier::new(&ctx);
+    let fresh = Variable::versioned("x", 5);
+    let source = Variable::typed("x_5", VarType::Int);
+    let equality = Formula::eq(SmtExpr::Var(fresh.clone()), SmtExpr::Var(source));
+    let vc = Formula::Forall([fresh].into_iter().collect(), Box::new(equality));
+    let result = verifier.verify_formula(&vc).unwrap();
+    assert!(!result.valid, "different variables must stay distinct");
 }
 
 #[test]
@@ -1242,4 +1255,72 @@ fn test_full_vc_pipeline_with_smt() {
         z3::SatResult::Unsat,
         "Full max() VC should be valid"
     );
+}
+#[test]
+fn quantified_iteration_values_are_not_counterexample_inputs() {
+    let ctx = verum_smt::context::Context::new();
+    let verifier = verum_verification::HoareZ3Verifier::new(&ctx);
+    let i = Variable::typed("i__it0", VarType::Int);
+    let body = Formula::gt(SmtExpr::Var(i.clone()), SmtExpr::int(0));
+    let vc = Formula::Forall(
+        [i].into_iter().collect(),
+        Box::new(Formula::Labeled(11, Box::new(body))),
+    );
+    let result = verifier.verify_labeled_formula(&vc).unwrap();
+    assert!(!result.valid);
+    assert!(result.counterexample.is_empty(), "{result:?}");
+    assert!(result.failed_labels.is_empty(), "{result:?}");
+}
+
+#[test]
+fn shadowed_labels_use_only_free_inputs_from_the_outer_model() {
+    let ctx = verum_smt::context::Context::new();
+    let verifier = verum_verification::HoareZ3Verifier::new(&ctx);
+    let flag = Variable::new("flag");
+    let atom = Formula::Var(flag.clone());
+    let local = Formula::Let(
+        flag,
+        Box::new(SmtExpr::BoolConst(true)),
+        Box::new(Formula::Labeled(21, Box::new(atom.clone()))),
+    );
+    let vc = Formula::and([local, Formula::Labeled(22, Box::new(atom))]);
+    let result = verifier.verify_labeled_formula(&vc).unwrap();
+    assert!(!result.valid);
+    assert_eq!(result.failed_labels.as_slice(), [22]);
+    assert_eq!(result.counterexample.len(), 1);
+    assert_eq!(
+        result
+            .counterexample
+            .get(&Text::from("flag"))
+            .unwrap()
+            .as_str(),
+        "false"
+    );
+}
+
+#[test]
+fn existential_boolean_and_let_initializer_keep_their_own_scopes() {
+    let ctx = verum_smt::context::Context::new();
+    let verifier = verum_verification::HoareZ3Verifier::new(&ctx);
+    let b = Variable::typed("local", VarType::Bool);
+    let exists = Formula::Exists([b.clone()].into_iter().collect(), Box::new(Formula::Var(b)));
+    assert!(verifier.verify_formula(&exists).unwrap().valid);
+    let x = Variable::typed("x", VarType::Int);
+    let inner = Variable::typed("inner", VarType::Int);
+    let rhs = SmtExpr::Let(
+        inner.clone(),
+        Box::new(SmtExpr::Var(x.clone())),
+        Box::new(SmtExpr::Var(inner)),
+    );
+    let local = Formula::Let(
+        x.clone(),
+        Box::new(rhs),
+        Box::new(Formula::eq(SmtExpr::Var(x), SmtExpr::int(0))),
+    );
+    let result = verifier
+        .verify_labeled_formula(&Formula::and([exists, local]))
+        .unwrap();
+    assert!(!result.valid);
+    assert_eq!(result.counterexample.len(), 1);
+    assert!(result.counterexample.contains_key(&Text::from("x")));
 }

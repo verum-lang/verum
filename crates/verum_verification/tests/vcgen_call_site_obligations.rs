@@ -123,6 +123,77 @@ fn guarded(a: Int, b: Int) -> Int {{ if b != 0 {{ divide(a, b) }} else {{ 0 }} }
     );
 }
 
+#[test]
+fn loop_havoc_keeps_explicit_and_inferred_boolean_sorts() {
+    for binding in ["quoted: Bool", "quoted"] {
+        let source = format!(
+            r#"{DIVIDE}
+            fn scan() {{
+                let mut {binding} = false;
+                for i in 0..2 {{
+                    if quoted && i > 0 {{
+                        let n = divide(10, i);
+                    }}
+                    quoted = true;
+                }}
+            }}
+            "#
+        );
+        let (_, invalid) = discharge_body_obligations(&source, "scan");
+        assert!(invalid.is_none(), "{binding}: {invalid:?}");
+
+        // At i = 1 the previous iteration set quoted. Substituting
+        // the initial false, or dropping the branch, would accept this.
+        let changed = source.replace("divide(10, i)", "divide(10, i - 1)");
+        let (_, invalid) = discharge_body_obligations(&changed, "scan");
+        assert!(invalid.is_some(), "missed second-iteration fault in {binding}");
+    }
+}
+
+#[test]
+fn fresh_iteration_names_cannot_capture_source_parameters() {
+    for param in ["i__it0", "other"] {
+        for body in [
+            "let mut i = 0; while i < 2 { CALL i += 1; }",
+            "for i in 0..2 { CALL }",
+        ] {
+            // The parameter cannot equal both 0 and 1. Capturing it under
+            // the induction variable would turn the guard into i != i.
+            let call = format!("if i != {param} {{ let n = divide(10, 0); }}");
+            let body = body.replace("CALL", &call);
+            let source = format!("{DIVIDE} fn run({param}: Int) {{ {body} }}");
+            let (_, invalid) = discharge_body_obligations(&source, "run");
+            assert!(invalid.is_some(), "captured input in {source}");
+
+            let safe = source.replace("divide(10, 0)", &format!("divide(10, i - {param})"));
+            let (_, invalid) = discharge_body_obligations(&safe, "run");
+            assert!(invalid.is_none(), "guarded difference in {safe}: {invalid:?}");
+        }
+    }
+}
+
+#[test]
+fn loop_havoc_keeps_integer_state_numeric() {
+    let source = format!(
+        r#"{DIVIDE}
+        fn count() {{
+            let mut i = 0;
+            while i < 2 {{
+                if i > 0 {{
+                    let n = divide(10, i);
+                }}
+                i += 1;
+            }}
+        }}
+        "#
+    );
+    let (_, invalid) = discharge_body_obligations(&source, "count");
+    assert!(invalid.is_none(), "{invalid:?}");
+    let changed = source.replace("divide(10, i)", "divide(10, i - 1)");
+    let (_, invalid) = discharge_body_obligations(&changed, "count");
+    assert!(invalid.is_some());
+}
+
 /// `let`-bound arguments flow through wp substitution: a binding
 /// that satisfies the precondition verifies…
 #[test]

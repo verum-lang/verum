@@ -289,8 +289,7 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
         solver.set_params(&params);
 
         // Collect free variables and declare them
-        let free_vars = self.collect_free_variables(formula);
-        let var_decls = self.declare_variables(&free_vars);
+        let var_decls = self.declare_free_variables(formula);
 
         // Translate formula to Z3
         let z3_formula = self.translate_formula(formula, &var_decls)?;
@@ -358,8 +357,7 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
         params.set_u32("timeout", self.timeout_ms);
         solver.set_params(&params);
 
-        let free_vars = self.collect_free_variables(formula);
-        let var_decls = self.declare_variables(&free_vars);
+        let var_decls = self.declare_free_variables(formula);
 
         let z3_formula = self.translate_formula(formula, &var_decls)?;
         solver.assert(z3_formula.not());
@@ -377,7 +375,7 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
                     counterexample = self.extract_counterexample(&model, &var_decls);
 
                     let mut labeled = Vec::new();
-                    collect_labeled_subformulas(formula, &mut labeled);
+                    collect_labeled_subformulas(formula, &mut List::new(), &mut labeled);
                     for (id, subformula) in labeled {
                         if let Ok(z3_sub) = self.translate_formula(subformula, &var_decls)
                             && let Some(value) = model.eval(&z3_sub, true).and_then(|v| v.as_bool())
@@ -429,104 +427,15 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
         func.apply(&[arr, idx])
     }
 
-    /// Collect all free variables from a formula
-    fn collect_free_variables(&self, formula: &Formula) -> Vec<(Text, VarSort)> {
-        let mut vars = Vec::new();
-        self.collect_vars_formula(formula, &mut vars);
-        vars
-    }
-
-    fn collect_vars_formula(&self, formula: &Formula, vars: &mut Vec<(Text, VarSort)>) {
-        match formula {
-            Formula::Var(v) => {
-                let name = v.smtlib_name();
-                if !vars.iter().any(|(n, _)| n == &name) {
-                    vars.push((name, VarSort::Bool));
-                }
-            }
-            Formula::Not(inner) => self.collect_vars_formula(inner, vars),
-            Formula::And(formulas) | Formula::Or(formulas) => {
-                for f in formulas.iter() {
-                    self.collect_vars_formula(f, vars);
-                }
-            }
-            Formula::Implies(ante, cons) | Formula::Iff(ante, cons) => {
-                self.collect_vars_formula(ante, vars);
-                self.collect_vars_formula(cons, vars);
-            }
-            Formula::Forall(_bound, inner) | Formula::Exists(_bound, inner) => {
-                // Don't collect bound variables
-                self.collect_vars_formula(inner, vars);
-            }
-            Formula::Eq(left, right)
-            | Formula::Ne(left, right)
-            | Formula::Lt(left, right)
-            | Formula::Le(left, right)
-            | Formula::Gt(left, right)
-            | Formula::Ge(left, right) => {
-                self.collect_vars_expr(left, vars);
-                self.collect_vars_expr(right, vars);
-            }
-            Formula::Predicate(_, args) => {
-                for arg in args.iter() {
-                    self.collect_vars_expr(arg, vars);
-                }
-            }
-            Formula::Let(_, bound_expr, body) => {
-                self.collect_vars_expr(bound_expr, vars);
-                self.collect_vars_formula(body, vars);
-            }
-            Formula::Labeled(_, inner) => self.collect_vars_formula(inner, vars),
-            Formula::True | Formula::False => {}
+    /// Use the same lexical scope as SMT-LIB export. Completing a model
+    /// for a bound name would manufacture a value for a missing witness.
+    fn declare_free_variables(&self, formula: &Formula) -> Map<Text, z3::ast::Dynamic> {
+        let mut decls = Map::new();
+        for variable in formula.free_variables() {
+            let name = variable.smtlib_name();
+            decls.insert(name.clone(), self.declare_variable(&name, &variable));
         }
-    }
-
-    fn collect_vars_expr(&self, expr: &SmtExpr, vars: &mut Vec<(Text, VarSort)>) {
-        match expr {
-            SmtExpr::Var(v) => {
-                let name = v.smtlib_name();
-                if !vars.iter().any(|(n, _)| n == &name) {
-                    // Infer sort from variable type if available
-                    let sort = match &v.ty {
-                        Some(ty) => self.var_type_to_sort(ty),
-                        None => VarSort::Int, // Default to Int
-                    };
-                    vars.push((name, sort));
-                }
-            }
-            SmtExpr::BinOp(_, left, right) => {
-                self.collect_vars_expr(left, vars);
-                self.collect_vars_expr(right, vars);
-            }
-            SmtExpr::UnOp(_, inner) => self.collect_vars_expr(inner, vars),
-            SmtExpr::Apply(_, args) => {
-                for arg in args.iter() {
-                    self.collect_vars_expr(arg, vars);
-                }
-            }
-            SmtExpr::Select(arr, idx) => {
-                self.collect_vars_expr(arr, vars);
-                self.collect_vars_expr(idx, vars);
-            }
-            SmtExpr::Store(arr, idx, val) => {
-                self.collect_vars_expr(arr, vars);
-                self.collect_vars_expr(idx, vars);
-                self.collect_vars_expr(val, vars);
-            }
-            SmtExpr::Ite(cond, then_e, else_e) => {
-                self.collect_vars_formula(cond, vars);
-                self.collect_vars_expr(then_e, vars);
-                self.collect_vars_expr(else_e, vars);
-            }
-            SmtExpr::Let(_, bound, body) => {
-                self.collect_vars_expr(bound, vars);
-                self.collect_vars_expr(body, vars);
-            }
-            SmtExpr::IntConst(_)
-            | SmtExpr::BoolConst(_)
-            | SmtExpr::RealConst(_)
-            | SmtExpr::BitVecConst(_, _) => {}
-        }
+        decls
     }
 
     fn var_type_to_sort(&self, ty: &crate::vcgen::VarType) -> VarSort {
@@ -544,26 +453,19 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
         }
     }
 
-    /// Declare Z3 variables for all free variables
-    fn declare_variables(&self, vars: &[(Text, VarSort)]) -> Map<Text, z3::ast::Dynamic> {
-        let mut decls = Map::new();
-
-        for (name, sort) in vars {
-            let z3_var: z3::ast::Dynamic = match sort {
-                VarSort::Int => z3::ast::Int::new_const(name.as_str()).into(),
-                VarSort::Bool => z3::ast::Bool::new_const(name.as_str()).into(),
-                VarSort::Real => z3::ast::Real::new_const(name.as_str()).into(),
-                VarSort::BitVec(w) => z3::ast::BV::new_const(name.as_str(), *w).into(),
-                VarSort::Array(idx_sort, elem_sort) => {
-                    let idx_z3 = self.sort_to_z3(idx_sort);
-                    let elem_z3 = self.sort_to_z3(elem_sort);
-                    z3::ast::Array::new_const(name.as_str(), &idx_z3, &elem_z3).into()
-                }
-            };
-            decls.insert(name.clone(), z3_var);
+    fn declare_variable(&self, name: &str, variable: &Variable) -> z3::ast::Dynamic {
+        let sort = variable.ty.as_ref().map_or(VarSort::Int, |ty| self.var_type_to_sort(ty));
+        match sort {
+            VarSort::Int => z3::ast::Int::new_const(name).into(),
+            VarSort::Bool => z3::ast::Bool::new_const(name).into(),
+            VarSort::Real => z3::ast::Real::new_const(name).into(),
+            VarSort::BitVec(w) => z3::ast::BV::new_const(name, w).into(),
+            VarSort::Array(idx_sort, elem_sort) => {
+                let idx_z3 = self.sort_to_z3(&idx_sort);
+                let elem_z3 = self.sort_to_z3(&elem_sort);
+                z3::ast::Array::new_const(name, &idx_z3, &elem_z3).into()
+            }
         }
-
-        decls
     }
 
     fn sort_to_z3(&self, sort: &VarSort) -> z3::Sort {
@@ -632,47 +534,23 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
                 let z3_right = self.translate_formula(right, vars)?;
                 Ok(z3_left.iff(&z3_right))
             }
-            Formula::Forall(bound_vars, inner) => {
-                // Create bound variables
+            Formula::Forall(bound_vars, inner) | Formula::Exists(bound_vars, inner) => {
                 let mut new_vars = vars.clone();
-                let mut bounds: Vec<z3::ast::Dynamic> = Vec::new();
-
+                let mut bounds = List::new();
                 for bv in bound_vars.iter() {
                     let name = bv.smtlib_name();
-                    let sort = match &bv.ty {
-                        Some(ty) => self.var_type_to_sort(ty),
-                        None => VarSort::Int,
-                    };
-                    let z3_var: z3::ast::Dynamic = match sort {
-                        VarSort::Int => z3::ast::Int::new_const(name.as_str()).into(),
-                        VarSort::Bool => z3::ast::Bool::new_const(name.as_str()).into(),
-                        VarSort::Real => z3::ast::Real::new_const(name.as_str()).into(),
-                        _ => z3::ast::Int::new_const(name.as_str()).into(),
-                    };
+                    let z3_var = self.declare_variable(&name, bv);
                     bounds.push(z3_var.clone());
                     new_vars.insert(name, z3_var);
                 }
-
                 let z3_inner = self.translate_formula(inner, &new_vars)?;
-                let bound_refs: Vec<&dyn z3::ast::Ast> =
+                let bound_refs: List<&dyn z3::ast::Ast> =
                     bounds.iter().map(|b| b as &dyn z3::ast::Ast).collect();
-                Ok(z3::ast::forall_const(&bound_refs, &[], &z3_inner))
-            }
-            Formula::Exists(bound_vars, inner) => {
-                let mut new_vars = vars.clone();
-                let mut bounds: Vec<z3::ast::Dynamic> = Vec::new();
-
-                for bv in bound_vars.iter() {
-                    let name = bv.smtlib_name();
-                    let z3_var: z3::ast::Dynamic = z3::ast::Int::new_const(name.as_str()).into();
-                    bounds.push(z3_var.clone());
-                    new_vars.insert(name, z3_var);
+                if matches!(formula, Formula::Forall(..)) {
+                    Ok(z3::ast::forall_const(&bound_refs, &[], &z3_inner))
+                } else {
+                    Ok(z3::ast::exists_const(&bound_refs, &[], &z3_inner))
                 }
-
-                let z3_inner = self.translate_formula(inner, &new_vars)?;
-                let bound_refs: Vec<&dyn z3::ast::Ast> =
-                    bounds.iter().map(|b| b as &dyn z3::ast::Ast).collect();
-                Ok(z3::ast::exists_const(&bound_refs, &[], &z3_inner))
             }
             Formula::Eq(left, right) => {
                 let z3_left = self.translate_expr(left, vars)?;
@@ -1042,25 +920,43 @@ pub struct LabeledVerificationResult {
     pub counterexample: Map<Text, Text>,
 }
 
-/// Collect every [`Formula::Labeled`] subformula, outermost-first.
-fn collect_labeled_subformulas<'f>(formula: &'f Formula, out: &mut Vec<(u64, &'f Formula)>) {
+/// Only evaluate labels whose variables are available in the outer model.
+/// A bound variable can even share a spelling with an unrelated free input.
+fn collect_labeled_subformulas<'f>(
+    formula: &'f Formula,
+    bound: &mut List<&'f Variable>,
+    out: &mut Vec<(u64, &'f Formula)>,
+) {
     match formula {
         Formula::Labeled(id, inner) => {
-            out.push((*id, inner));
-            collect_labeled_subformulas(inner, out);
+            if bound.is_empty() || {
+                let free = inner.free_variables();
+                !bound.iter().any(|v| free.contains(*v))
+            } {
+                out.push((*id, inner));
+            }
+            collect_labeled_subformulas(inner, bound, out);
         }
-        Formula::Not(inner) => collect_labeled_subformulas(inner, out),
+        Formula::Not(inner) => collect_labeled_subformulas(inner, bound, out),
         Formula::And(fs) | Formula::Or(fs) => {
             for f in fs.iter() {
-                collect_labeled_subformulas(f, out);
+                collect_labeled_subformulas(f, bound, out);
             }
         }
         Formula::Implies(a, b) | Formula::Iff(a, b) => {
-            collect_labeled_subformulas(a, out);
-            collect_labeled_subformulas(b, out);
+            collect_labeled_subformulas(a, bound, out);
+            collect_labeled_subformulas(b, bound, out);
         }
-        Formula::Forall(_, inner) | Formula::Exists(_, inner) | Formula::Let(_, _, inner) => {
-            collect_labeled_subformulas(inner, out);
+        Formula::Forall(vars, inner) | Formula::Exists(vars, inner) => {
+            let base = bound.len();
+            bound.extend(vars.iter());
+            collect_labeled_subformulas(inner, bound, out);
+            bound.truncate(base);
+        }
+        Formula::Let(var, _, inner) => {
+            bound.push(var);
+            collect_labeled_subformulas(inner, bound, out);
+            bound.pop();
         }
         Formula::True
         | Formula::False
