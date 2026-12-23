@@ -411,7 +411,7 @@ impl ArchiveSynchrony {
                 let mut calls = List::new();
                 let mut storage = List::new();
                 let prefix = record::checked_prefix(module, f, &body)?;
-                for instruction in body.iter().skip(prefix) {
+                for (index, instruction) in body.iter().enumerate().skip(prefix) {
                     if let Instruction::Call { func_id, args, .. } = instruction {
                         let target =
                             direct_target(module, &externals, *func_id, usize::from(args.count))?;
@@ -422,6 +422,21 @@ impl ArchiveSynchrony {
                         }
                         let target = direct_target(module, &externals, *func_id, 1)?;
                         calls.push((Text::from(target), 1));
+                    } else if let Instruction::Len { dst, arr, type_hint } = instruction {
+                        use verum_common::well_known_types::WellKnownType;
+                        if *type_hint != WellKnownType::List.len_type_hint()
+                            || dst.0 >= f.register_count || arr.0 >= f.register_count
+                            || !body.as_slice()[index + 1..].iter().all(|next| {
+                                matches!(next, Instruction::Mov { .. } | Instruction::Ret { .. })
+                            })
+                        {
+                            return None;
+                        }
+                        checked_list_input(module, f, &body.as_slice()[..index], *arr)?;
+                    } else if let Instruction::TensorExtended { sub_op, operands } = instruction {
+                        verum_vbc::intrinsics::registry::synchronous_tensor_storage(
+                            *sub_op, operands, f.register_count,
+                        ).then_some(())?;
                     } else if !local_instruction(module, instruction)
                         && !local_register_query(f.register_count, instruction)
                     {
@@ -534,6 +549,57 @@ impl ArchiveSynchrony {
                 }
             }
         }
+    }
+}
+
+/// A length hint alone is not storage evidence. Retrace a straight-line
+/// projection to an input, then check each field in declaration order.
+/// Never infer a list from the method name or reinterpret an erased pointer.
+fn checked_list_input(
+    module: &VbcModule,
+    function: &verum_vbc::FunctionDescriptor,
+    prefix: &[Instruction],
+    mut source: verum_vbc::Reg,
+) -> Option<()> {
+    use verum_vbc::source_declaration_integrity::validate_type_descriptor;
+    let mut fields = List::new();
+    for instruction in prefix.iter().rev() {
+        match instruction {
+            Instruction::GetF { dst, obj, field_idx } if *dst == source => {
+                fields.push(*field_idx);
+                source = *obj;
+            }
+            Instruction::Mov { dst, src } if *dst == source => source = *src,
+            _ => return None,
+        }
+        if source.0 >= function.register_count {
+            return None;
+        }
+    }
+    let mut ty = &function.params.get(usize::from(source.0))?.type_ref;
+    loop {
+        if let TypeRef::Reference { inner, .. } = ty {
+            ty = inner;
+        }
+        let Some(index) = fields.pop() else {
+            return matches!(ty, TypeRef::Instantiated { base, args }
+                if args.len() == 1 && module.is_list_declaration(*base)).then_some(());
+        };
+        let id = match ty {
+            TypeRef::Concrete(id) => *id,
+            TypeRef::Instantiated { base, .. } => *base,
+            _ => return None,
+        };
+        let record = module.get_type(id)?;
+        if record.id != id || record.kind != verum_vbc::types::TypeKind::Record {
+            return None;
+        }
+        validate_type_descriptor(record, &module.strings).ok()?;
+        let field = record.fields.get(index as usize)?;
+        if field.declaration_type.as_ref()? != &field.type_ref {
+            return None;
+        }
+        ty = &field.type_ref;
     }
 }
 

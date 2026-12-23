@@ -5,7 +5,7 @@
 //! eager and lazy consumers.
 use super::*;
 
-const LIST_SOURCE: &str = r#"
+pub(super) const LIST_SOURCE: &str = r#"
     module core.collections.list;
     public type List<T> is { ptr: &unsafe T, len: Int, cap: Int };
     implement<T> List<T> {

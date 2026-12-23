@@ -1612,6 +1612,48 @@ pub enum IntrinsicCallBound {
     Unknown,
 }
 
+/// The source checker and archive replay must agree on the exact operand
+/// layout. Both tiers copy integer lanes, retain/repack a storage view, or
+/// read a validated descriptor on the calling stack. These operations can
+/// fail and observe shared state. Neither tier invokes a device provider.
+fn synchronous_storage_inputs(op: TensorSubOpcode, mode: Option<u8>) -> Option<u8> {
+    match (op, mode) {
+        (TensorSubOpcode::TensorFromSliceUsize, None) => Some(1),
+        (TensorSubOpcode::ReshapeFromArgs, None) => Some(2),
+        (TensorSubOpcode::StorageGeometry, Some(field)) => {
+            Some(1 + u8::from(TensorGeometryField::from_byte(field)?.needs_axis()))
+        }
+        _ => None,
+    }
+}
+
+/// Check a decoded tensor operation before granting local non-suspension.
+/// This covers only the instruction, never retirement of live storage.
+pub fn synchronous_tensor_storage(sub_op: u8, operands: &[u8], register_count: u16) -> bool {
+    use crate::encoding::{decode_reg, reg_size};
+    use crate::instruction::Reg;
+
+    let Some(op) = TensorSubOpcode::from_byte(sub_op) else { return false; };
+    let in_frame = |reg: Reg| reg.0 <= Reg::MAX && reg.0 < register_count;
+    if op == TensorSubOpcode::StorageGeometry {
+        let Ok((dst, field, src, axis)) = crate::bytecode::decode_tensor_geometry_operands(operands)
+        else { return false; };
+        return synchronous_storage_inputs(op, Some(field as u8)) == Some(1 + u8::from(axis.is_some()))
+            && in_frame(dst) && in_frame(src) && axis.is_none_or(in_frame)
+            && operands.len() == reg_size(dst) + 1 + reg_size(src) + axis.map_or(0, reg_size);
+    }
+    let Some(inputs) = synchronous_storage_inputs(op, None) else { return false; };
+    let mut cursor = 0;
+    for _ in 0..=inputs {
+        let start = cursor;
+        let Ok(reg) = decode_reg(operands, &mut cursor) else { return false; };
+        if !in_frame(reg) || cursor - start != reg_size(reg) {
+            return false;
+        }
+    }
+    cursor == operands.len()
+}
+
 /// Operations that cannot introduce a new element loan. Moving a range
 /// may change the element in a particular slot within the same owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1965,6 +2007,16 @@ impl Intrinsic {
             return IntrinsicCallBound::Synchronous;
         }
         match self.strategy {
+            CodegenStrategy::TensorExtendedOpcode(op)
+                if self.return_count == 1 && synchronous_storage_inputs(op, None) == Some(self.param_count) =>
+            {
+                IntrinsicCallBound::Synchronous
+            }
+            CodegenStrategy::TensorExtendedOpcodeWithMode(op, mode)
+                if self.return_count == 1 && synchronous_storage_inputs(op, Some(mode)) == Some(self.param_count) =>
+            {
+                IntrinsicCallBound::Synchronous
+            }
             CodegenStrategy::CompileTimeConstant | CodegenStrategy::IntegerConstant(_)
             | CodegenStrategy::TargetHasAtomic | CodegenStrategy::TargetHasFeature
             | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity

@@ -318,3 +318,72 @@ fn slice_pointer_and_linux_syscalls_exclude_suspension_only_for_valid_arities() 
     bad_syscall.strategy = CodegenStrategy::OpcodeWithMode(Opcode::SyscallLinux, 7);
     assert_eq!(bad_syscall.call_bound(), IntrinsicCallBound::Unknown);
 }
+
+#[test]
+fn tensor_storage_contract_requires_the_audited_lowering_and_operand_layout() {
+    use verum_vbc::instruction::TensorSubOpcode;
+
+    for name in [
+        "TENSOR_FROM_SLICE_USIZE",
+        "TENSOR_RESHAPE",
+        "TENSOR_STORAGE_RANK",
+        "TENSOR_STORAGE_DTYPE",
+        "TENSOR_STORAGE_EXTENT",
+        "TENSOR_STORAGE_STRIDE",
+        "TENSOR_STORAGE_GENERATION",
+        "TENSOR_STORAGE_BYTES",
+        "TENSOR_STORAGE_OWNERS",
+    ] {
+        let mut op = lookup_intrinsic(name).expect(name).intrinsic.clone();
+        assert_eq!(op.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+        op.name = "renamed_storage_operation";
+        op.hints = &[];
+        assert_eq!(op.call_bound(), IntrinsicCallBound::Synchronous, "{name}");
+        op.param_count += 1;
+        assert_eq!(op.call_bound(), IntrinsicCallBound::Unknown, "{name}");
+        op.param_count -= 1;
+        op.return_count = 0;
+        assert_eq!(op.call_bound(), IntrinsicCallBound::Unknown, "{name}");
+        op.return_count = 1;
+        op.name = name;
+        op.strategy = CodegenStrategy::RuntimeCall;
+        assert_eq!(op.call_bound(), IntrinsicCallBound::Unknown, "{name}");
+    }
+
+    let mut op = lookup_intrinsic("TENSOR_STORAGE_RANK").unwrap().intrinsic.clone();
+    op.strategy = CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::StorageGeometry, u8::MAX);
+    assert_eq!(op.call_bound(), IntrinsicCallBound::Unknown);
+    op.strategy = CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::StorageGeometry);
+    assert_eq!(op.call_bound(), IntrinsicCallBound::Unknown);
+    op.strategy = CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::TransposeFromArgs);
+    assert_eq!(op.call_bound(), IntrinsicCallBound::Unknown);
+}
+
+#[test]
+fn tensor_storage_replay_checks_the_whole_operand_envelope() {
+    use verum_vbc::instruction::{TensorGeometryField as Field, TensorSubOpcode as Op};
+    use verum_vbc::intrinsics::registry::synchronous_tensor_storage as checked;
+
+    for (op, bytes) in [
+        (Op::TensorFromSliceUsize, &[1, 0][..]),
+        (Op::ReshapeFromArgs, &[2, 0, 1]),
+        (Op::StorageGeometry, &[1, Field::Rank as u8, 0]),
+        (Op::StorageGeometry, &[2, Field::Stride as u8, 0, 1]),
+    ] {
+        let code = op as u8;
+        assert!(checked(code, bytes, 3));
+        assert!(!checked(code, &bytes[..bytes.len() - 1], 3));
+        assert!(!checked(code, bytes, u16::from(bytes[0])));
+        let mut trailing = verum_common::List::from(bytes);
+        trailing.push(0);
+        assert!(!checked(code, &trailing, 3));
+    }
+    let geometry = Op::StorageGeometry as u8;
+    assert!(!checked(geometry, &[1, u8::MAX, 0], 3));
+    assert!(!checked(geometry, &[1, Field::Extent as u8, 0, 3], 3));
+    assert!(!checked(geometry, &[0x80, 1, Field::Rank as u8, 0], 3));
+    assert!(!checked(Op::TensorFromSliceUsize as u8, &[1, 0x80, 0], 3));
+    assert!(checked(Op::ReshapeFromArgs as u8, &[0x80, 128, 0, 1], 129));
+    assert!(!checked(Op::ReshapeFromArgs as u8, &[0x80, 128, 0, 1], 128));
+    assert!(!checked(Op::TransposeFromArgs as u8, &[1, 0], 3));
+}

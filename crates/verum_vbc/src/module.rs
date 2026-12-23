@@ -955,8 +955,6 @@ impl VbcModule {
     /// Archive import relocates the source List record, while a standalone
     /// module can use the canonical value-slot collection directly.
     fn accepts_program_arguments(&self, function: &FunctionDescriptor) -> bool {
-        use verum_common::well_known_types::WellKnownType;
-
         let [parameter] = function.params.as_slice() else {
             return function.params.is_empty();
         };
@@ -971,8 +969,16 @@ impl VbcModule {
         {
             return false;
         }
-        let Some(record) = self.get_type(*base) else {
-            return *base == TypeId::LIST;
+        self.is_list_declaration(*base)
+    }
+
+    /// Match the built-in List or the exact relocated core declaration.
+    /// When a descriptor exists its owner takes precedence over its number.
+    pub fn is_list_declaration(&self, base: TypeId) -> bool {
+        use verum_common::well_known_types::WellKnownType;
+
+        let Some(record) = self.get_type(base) else {
+            return base == TypeId::LIST;
         };
         let (Some(name), Some(owner)) = (
             self.get_string(record.name),
@@ -980,7 +986,8 @@ impl VbcModule {
         ) else {
             return false;
         };
-        record.kind == TypeKind::Record
+        record.id == base
+            && record.kind == TypeKind::Record
             && record.type_params.len() == 1
             && WellKnownType::from_declaration(name, owner) == Some(WellKnownType::List)
     }
