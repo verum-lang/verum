@@ -87,14 +87,16 @@ fn source_phase(source: &str, project_module: bool) -> Verdict {
     let mut session = fixture.session();
     let module = Parser::new(source).parse_module().expect("valid source");
     let mut pipeline = CompilationPipeline::new_check(&mut session);
-    let result = if project_module {
-        pipeline.analyze_module(&Text::from("fixture.main"), &module)
+    let error = if project_module {
+        pipeline
+            .analyze_module(&Text::from("fixture.main"), &module)
+            .err()
     } else {
-        pipeline.phase_type_check(&module)
+        pipeline.phase_type_check(&module).err()
     };
     let mut diagnostics: Text = pipeline.session.format_diagnostics().into();
     let mut errors = pipeline.session.error_count();
-    if let Err(error) = result {
+    if let Some(error) = error {
         errors = errors.max(1);
         diagnostics.push_str(&format!("\n{error:#}"));
     }
