@@ -313,14 +313,31 @@ fn closed_module_rejects_a_false_postcondition_before_a_valid_conclusion() {
 
 #[test]
 fn strict_order_disjunction_can_fail_at_equality_and_reaches_the_prover() {
+    // Keep the conclusion independently provable. A reflexive conclusion
+    // stops at the honesty gate before the prover checks the disjunction.
+    let partition = |condition: &str| {
+        check(&format!(
+            "theorem partition(x: Int, y: Int) requires y > 0 ensures {condition} : y >= 0 proof by auto;"
+        ))
+    };
+    let (ok, errors, warnings) = partition("y != 0");
+    assert!(ok && errors.is_empty() && warnings.is_empty(), "{errors:?} {warnings:?}");
     for condition in ["x < 0 || x > 0", "x < 0 || 0 < x", "x == 0 || x > 0"] {
-        let (ok, errors, warnings) = check(&format!(
-            "theorem partition(x: Int) ensures {condition} : x == x proof by auto;"
-        ));
+        let (ok, errors, warnings) = partition(condition);
         assert!(!ok);
         assert_eq!(errors, ["E0319"], "{condition}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
+}
+
+#[test]
+fn a_vacuous_conclusion_is_rejected_before_the_partition_proof() {
+    let (ok, errors, warnings) = check(
+        "theorem partition(x: Int) ensures x < 0 || x > 0 : x == x proof by auto;",
+    );
+    assert!(!ok);
+    assert_eq!(errors, ["E500"]);
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 /// Discharge each theorem without sibling assumptions, then submit the whole
