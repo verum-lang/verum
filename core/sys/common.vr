@@ -1093,6 +1093,7 @@ public fn try_lock_region(fd: FileDesc, kind: FcntlLockKind, start: Int, len: In
         // Windows takes the lock region as (offset in OVERLAPPED,
         // length split into low/high 32-bit halves). Direct kernel32
         // call — no emulation layer. Advisory semantics match POSIX.
+        mount core.sys.windows.kernel32.{LOCKFILE_FAIL_IMMEDIATELY, LOCKFILE_EXCLUSIVE_LOCK};
         let len_u64 = len as UInt64;
         let bytes_low = (len_u64 & 0xFFFFFFFF) as UInt32;
         let bytes_high = (len_u64 >> 32) as UInt32;
@@ -1117,12 +1118,10 @@ public fn try_lock_region(fd: FileDesc, kind: FcntlLockKind, start: Int, len: In
                 return Result.Ok(());
             }
             _ => {
-                let mut flags: UInt32 =
-                    super.windows.kernel32.LOCKFILE_FAIL_IMMEDIATELY;
+                let mut flags: UInt32 = LOCKFILE_FAIL_IMMEDIATELY;
                 match kind {
                     Exclusive => {
-                        flags = flags
-                            | super.windows.kernel32.LOCKFILE_EXCLUSIVE_LOCK;
+                        flags = flags | LOCKFILE_EXCLUSIVE_LOCK;
                     }
                     _ => {}   // Shared — omit LOCKFILE_EXCLUSIVE_LOCK
                 }
@@ -1199,7 +1198,7 @@ public fn file_size(fd: FileDesc) -> Result<Int, OSError> {
     @cfg(target_os = "windows")
     {
         // GetFileSizeEx returns the size as a 64-bit integer in one call.
-        let mut size_out: Int64 = 0 as Int64;
+        let mut size_out = super.windows.ntdll.LargeInteger(0);
         let ok = unsafe {
             super.windows.kernel32.GetFileSizeEx(
                 super.windows.ntdll.Handle(fd.0),
@@ -1210,7 +1209,7 @@ public fn file_size(fd: FileDesc) -> Result<Int, OSError> {
             let err = super.windows.kernel32.GetLastError() as Int;
             return Result.Err(OSError { code: err, message: "GetFileSizeEx failed" });
         }
-        return Result.Ok(size_out as Int);
+        return Result.Ok(size_out.0 as Int);
     }
 }
 
@@ -1232,12 +1231,14 @@ public fn truncate(fd: FileDesc, length: Int) -> Result<(), OSError> {
         // Windows has no direct ftruncate. The canonical pattern is
         // SetFilePointerEx(target) + SetEndOfFile. Both are direct
         // kernel32 calls, no emulation layer above.
+        mount core.sys.windows.kernel32.FILE_BEGIN;
+        let mut position = super.windows.ntdll.LargeInteger(0);
         let ok_seek = unsafe {
             super.windows.kernel32.SetFilePointerEx(
                 super.windows.ntdll.Handle(fd.0),
-                length as Int64,
-                0 as &unsafe Int64,
-                0 as UInt32, // FILE_BEGIN
+                super.windows.ntdll.LargeInteger(length as Int64),
+                &mut position,
+                FILE_BEGIN,
             )
         };
         if ok_seek == 0 {
@@ -1905,11 +1906,10 @@ public fn set_env(name: &[Byte], value: &[Byte]) -> Result<(), OSError> {
             name_buf.as_ptr() as &unsafe Byte,
             value_buf.as_ptr() as &unsafe Byte,
         );
-        if result {
-            return Result.Ok(());
-        } else {
-            return Result.Err(OSError.new(-1, "SetEnvironmentVariableA failed"));
+        if result == 0 {
+            return Result.Err(OSError.new(super.windows.kernel32.GetLastError() as Int, "SetEnvironmentVariableA failed"));
         }
+        return Result.Ok(());
     }
 }
 
@@ -1946,11 +1946,10 @@ public fn unset_env(name: &[Byte]) -> Result<(), OSError> {
             name_buf.as_ptr() as &unsafe Byte,
             0 as &unsafe Byte,
         );
-        if result {
-            return Result.Ok(());
-        } else {
-            return Result.Err(OSError.new(-1, "SetEnvironmentVariableA(null) failed"));
+        if result == 0 {
+            return Result.Err(OSError.new(super.windows.kernel32.GetLastError() as Int, "SetEnvironmentVariableA(null) failed"));
         }
+        return Result.Ok(());
     }
 }
 
