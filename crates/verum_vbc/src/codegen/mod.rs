@@ -8021,6 +8021,27 @@ impl VbcCodegen {
         let mut semantic_enrichment = false;
         if let Some(index) = self.type_index_of(ty.id) {
             let existing = &self.types[index];
+            // A scalar extension has no declaration of its own. Reconcile
+            // only verified, layout-free carriers before comparing source
+            // owners. Never attach the record AST to a primitive descriptor.
+            if existing.name == ty.name {
+                if eligible && self.impl_only_scalar_carrier(&ty)
+                    && self.canonical_runtime_record_id(existing) == Some(ty.id)
+                {
+                    self.types[index].merge_implementations(&ty);
+                    return;
+                }
+                if existing.kind == crate::types::TypeKind::Primitive
+                    && !self.ineligible_record_carriers.contains(&index)
+                    && self.impl_only_scalar_carrier(existing)
+                    && self.canonical_runtime_record_id(&ty) == Some(ty.id)
+                {
+                    ty.merge_implementations(existing);
+                    self.replace_type_slot(index, ty);
+                    self.ineligible_record_carriers.remove(&index);
+                    return;
+                }
+            }
             if existing.source_declaration.is_some() || ty.source_declaration.is_some() {
                 let incoming_owner = self.type_declaration_identity(&ty);
                 if incoming_owner.is_none()
@@ -8079,18 +8100,6 @@ impl VbcCodegen {
         }) {
             let incoming_record = self.canonical_runtime_record_id(&ty) == Some(ty.id);
             let existing_record = self.canonical_runtime_record_id(&self.types[index]) == Some(ty.id);
-            if existing_record && eligible && self.impl_only_scalar_carrier(&ty) {
-                self.types[index].merge_implementations(&ty);
-                return;
-            }
-            if incoming_record && !self.ineligible_record_carriers.contains(&index)
-                && self.impl_only_scalar_carrier(&self.types[index])
-            {
-                ty.merge_implementations(&self.types[index]);
-                self.replace_type_slot(index, ty);
-                self.ineligible_record_carriers.remove(&index);
-                return;
-            }
             if incoming_record != existing_record {
                 // Keep incompatible claims visible to strict finalization.
                 if !eligible && ty.kind == crate::types::TypeKind::Primitive {
@@ -13520,7 +13529,9 @@ impl VbcCodegen {
 
         match &ty.kind {
             TypeKind::Path(path) => {
-                if let Some(segment) = path.segments.first()
+                // A qualified receiver names its type in the final segment.
+                // The declaration and its parent ID retain the full owner.
+                if let Some(segment) = path.segments.last()
                     && let PathSegment::Name(ident) = segment
                 {
                     return Some(ident.name.to_string());
@@ -26447,7 +26458,21 @@ impl VbcCodegen {
                 continue;
             };
             if let Some(index) = self.type_index_of(crate::types::TypeId(local)) {
-                if self.types[index].source_declaration.is_some() && source.source_declaration.is_none() {
+                // Extension protocols were relocated above. An implementation-only
+                // scalar has no data layout to copy and must never become the
+                // record's source. Verify the untouched descriptor as well as
+                // the runtime declaration and its exact spelling.
+                let target = &self.types[index];
+                if source.kind == crate::types::TypeKind::Primitive
+                    && source.id == target.id
+                    && self.canonical_runtime_record_id(target) == Some(source.id)
+                    && let Some(name) = bootstrap_types::declared_name(module, source)
+                    && self.ctx.strings.get(target.name.0 as usize).map(String::as_str) == Some(name)
+                    && source.is_impl_only_scalar_carrier(name)
+                {
+                    continue;
+                }
+                if target.source_declaration.is_some() && source.source_declaration.is_none() {
                     let owner = bootstrap_types::identity(module, source).unwrap_or_default();
                     let _ = self.reject_source_declaration_conflict(&owner);
                     return;

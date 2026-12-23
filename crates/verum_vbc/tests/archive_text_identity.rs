@@ -23,8 +23,21 @@ fn source_claim_and_method_parent_share_the_runtime_record_identity() {
         let module = wire(&gen_.finalize_module_from_state().unwrap());
         let record = text(&module, Some(owner));
         assert_eq!(record.id == TypeId::TEXT, owner == OWNER);
-        method(&module, record.id, "Text.archive_marker");
+        method(&module, record.id, owner, "Text.archive_marker");
     }
+}
+
+#[test]
+fn bare_primitive_extension_does_not_claim_the_local_namesake() {
+    let owner = "foreign.text";
+    let ast = declaration_ast(owner, "implement Text { public fn scalar_marker(&self) -> Int { 13 } }");
+    let source = wire(&VbcCodegen::with_config(CodegenConfig::new(owner))
+        .compile_module(&ast)
+        .expect("compile distinct nominal and primitive receivers"));
+    let record = text(&source, Some(owner));
+    assert_ne!(record.id, TypeId::TEXT);
+    method(&source, record.id, owner, "Text.archive_marker");
+    method(&source, TypeId::TEXT, owner, "Text.scalar_marker");
 }
 
 fn wire(module: &VbcModule) -> VbcModule {
@@ -116,10 +129,13 @@ fn declaration_ast(owner: &str, protocol: &str) -> verum_ast::Module {
         ItemKind::Type(declaration) => declaration.name.name.as_str() == "Text",
         _ => false,
     });
-    let methods = Parser::new(
-        "implement Text { public fn archive_marker(&self) -> Int { 37 } \
-         public fn archive_empty(&self) -> Unit {} }",
-    )
+    // Bare Text is primitive syntax. Select foreign nominal twins by their
+    // declaration path, keeping the ordinary implementation on the real Text.
+    let target = if owner == OWNER { "Text".to_owned() } else { format!("{owner}.Text") };
+    let methods = Parser::new(&format!(
+        "implement {target} {{ public fn archive_marker(&self) -> Int {{ 37 }} \
+         public fn archive_empty(&self) -> Unit {{}} }}",
+    ))
     .parse_module()
     .expect("parse declared method controls");
     ast.items.extend(methods.items);
@@ -158,14 +174,16 @@ fn text<'a>(module: &'a VbcModule, owner: Maybe<&str>) -> &'a TypeDescriptor {
         .expect("exact declaring Text descriptor")
 }
 
-fn method<'a>(module: &'a VbcModule, parent: TypeId, suffix: &str) -> &'a FunctionDescriptor {
-    module
-        .functions
-        .iter()
-        .find(|function| {
-            function.parent_type == Some(parent) && module.get_string(function.name) == Some(suffix)
-        })
-        .expect("exact parent-owned method")
+fn method<'a>(
+    module: &'a VbcModule, parent: TypeId, owner: &str, member: &str,
+) -> &'a FunctionDescriptor {
+    let name = format!("{owner}.{member}");
+    let function = module.functions.iter()
+        .find(|function| module.get_string(function.name) == Some(name.as_str()))
+        .unwrap_or_else(|| panic!("missing owned method {name}"));
+    assert_eq!(function.parent_type, Some(parent), "{name}");
+    assert_eq!(function.source_receiver, Some(verum_vbc::types::TypeRef::Concrete(parent)), "{name}");
+    function
 }
 
 fn import_codegen(sources: &[&VbcModule]) -> VbcCodegen {
@@ -205,9 +223,9 @@ fn assert_canonical(module: &VbcModule) {
         TypeId::TEXT,
         "canonical Text must agree with the runtime carrier"
     );
-    let body = method(module, TypeId::TEXT, "Text.archive_marker");
+    let body = method(module, TypeId::TEXT, OWNER, "Text.archive_marker");
     assert!(body.has_source_body && body.bytecode_length > 0);
-    let empty = method(module, TypeId::TEXT, "Text.archive_empty");
+    let empty = method(module, TypeId::TEXT, OWNER, "Text.archive_empty");
     assert!(
         empty.has_source_body && empty.bytecode_length > 0,
         "a real empty method retains source-body authority"
@@ -259,7 +277,7 @@ fn paired(reverse: bool) {
         TypeId::TEXT,
         "same spelling does not establish the runtime declaration"
     );
-    assert!(method(&imported, foreign_id, "Text.archive_marker").has_source_body);
+    assert!(method(&imported, foreign_id, "foreign.text", "Text.archive_marker").has_source_body);
 }
 
 #[test]
@@ -288,7 +306,9 @@ fn bundle_name_without_declaring_owner_cannot_authorize_text_identity() {
         .iter_mut()
         .for_each(|ty| ty.origin_module = None);
     let imported = wire(&import(&[&source]));
-    assert_ne!(text(&imported, None).id, TypeId::TEXT);
+    // Missing origins inherit the named bundle for lexical lookup only.
+    // That fallback cannot claim the reserved identity of core.text.text.
+    assert_ne!(text(&imported, Some("core.text")).id, TypeId::TEXT);
 }
 
 #[test]
@@ -549,13 +569,13 @@ fn later_bootstrap_carrier_preserves_record_authority_and_resolved_drop_glue() {
         .functions
         .iter()
         .map(|function| {
-            let leaf = source
+            let qualified = source
                 .get_string(function.name)
                 .expect("source function name");
-            let qualified = format!("{OWNER}.{leaf}");
+            assert!(qualified.starts_with("core.text.text.Text."), "{qualified}");
             let info = codegen
                 .ctx_mut()
-                .lookup_function(&qualified)
+                .lookup_function(qualified)
                 .expect("declared source registry identity");
             (function.id.0, info.id)
         })

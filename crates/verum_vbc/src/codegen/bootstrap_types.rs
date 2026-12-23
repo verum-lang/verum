@@ -38,7 +38,7 @@ pub(super) fn declaration_priority(module: &VbcModule, ty: &TypeDescriptor) -> u
 // against that descriptor's own owner, exactly as archive type import does.
 // Otherwise preallocation can invent a nominal ID for a canonical carrier while
 // descriptor import installs the reserved ID, leaving every copied reference dangling.
-fn declared_name<'a>(module: &'a VbcModule, ty: &TypeDescriptor) -> Option<&'a str> {
+pub(super) fn declared_name<'a>(module: &'a VbcModule, ty: &TypeDescriptor) -> Option<&'a str> {
     let name = module.strings.get(ty.name)?;
     let owner = ty.origin_module
         .and_then(|id| module.strings.get(id))
