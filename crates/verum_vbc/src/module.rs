@@ -2198,6 +2198,49 @@ impl VbcModule {
         }))
     }
 
+    /// An unbound context selector uses its provider to select a vtable, but
+    /// the provider is not a parameter of a receiverless protocol member.
+    /// Keep this distinct from object calls with an explicit receiver witness.
+    pub fn context_method_candidates(
+        &self,
+        object: &crate::types::DynamicProtocolType,
+        selector: StringId,
+        argc: u8,
+    ) -> Result<Option<List<(TypeId, FunctionId)>>, Text> {
+        let [bound] = object.bounds.as_slice() else { return Ok(None); };
+        if !bound.args.is_empty() || !object.bindings.is_empty() { return Ok(None); }
+        let Some(protocol) = self.get_type(TypeId(bound.protocol.0)) else { return Ok(None); };
+        let Some(name) = self.get_string(selector) else { return Ok(None); };
+        let Some((_, member)) = name.strip_prefix("dyn:").and_then(|s| s.rsplit_once('.'))
+            else { return Ok(None); };
+        let mut slots = protocol.variants.iter().filter(|slot| self.get_string(slot.name) == Some(member));
+        let Some(slot) = slots.next() else { return Ok(None); };
+        if !slot.method_dispatch.is_some_and(|info|
+            info.receiver == verum_ast::method_dispatch::ReceiverKind::None)
+        {
+            return Ok(None);
+        }
+        if slots.next().is_some() || self.object_member_application(object, selector, None)
+            != Ok(TypeRef::Concrete(protocol.id))
+        {
+            return Err(format!("ambiguous or mismatched context declaration for {name}").into());
+        }
+        let mut selected = List::new();
+        let mut seen = verum_common::Set::new();
+        for owner in &self.types {
+            if owner.kind == TypeKind::Protocol || !seen.insert(owner.id)
+                || !owner.protocols.iter().any(|row| row.protocol == bound.protocol)
+            {
+                continue;
+            }
+            let body = self.static_protocol_method(owner.id, name, argc)
+                .map_err(Text::from)?
+                .ok_or_else(|| Text::from(format!("missing declared context method {name}")))?;
+            selected.push((owner.id, body));
+        }
+        Ok(Some(selected))
+    }
+
     /// Identify the protocol application advertised by an existential receiver.
     /// The object's hidden allocation selects a body only after this check.
     pub fn object_member_application(

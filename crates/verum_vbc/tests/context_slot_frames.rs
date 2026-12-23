@@ -4,6 +4,42 @@
 mod fixture;
 
 #[test]
+fn protocol_results_keep_their_value_type_for_borrowing_methods() {
+    let module = fixture::returned_wrapper();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [module, wire] {
+        let entry = image.find_function_by_name("main").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn static_context_dispatch_needs_the_declared_slot_and_exact_arity() {
+    let module = fixture::returned_wrapper();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let mut wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let selector = wire.strings.lookup("dyn:Sensor.sample").unwrap();
+    let protocol = wire.nominal_protocol_receiver(selector).unwrap().unwrap();
+    let choices = wire.context_method_candidates(&protocol, selector, 0).unwrap().unwrap();
+    assert_eq!(choices.len(), 1);
+    let (owner, target) = choices[0];
+    assert_eq!(wire.get_string(wire.get_type(owner).unwrap().name), Some("Source"));
+    assert_eq!(wire.get_function(target).unwrap().params.len(), 0);
+    assert!(wire.context_method_candidates(&protocol, selector, 1).is_err());
+    let other = wire.intern_string("dyn:Other.sample");
+    assert!(wire.context_method_candidates(&protocol, other, 0).is_err());
+    // The implementation body still exists under the same name. Erasing
+    // its vtable slot must never resolve to that body by a suffix search.
+    let index = wire.type_index_by_id(owner).unwrap();
+    let row = wire.types[index].protocols.iter_mut()
+        .find(|row| row.protocol == protocol.bounds[0].protocol).unwrap();
+    row.methods[0] = u32::MAX;
+    assert!(wire.context_method_candidates(&protocol, selector, 0).is_err());
+}
+
+#[test]
 fn slots_and_lexical_providers_share_inherited_context_frames() {
     let module = fixture::module();
     let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
@@ -23,6 +59,24 @@ fn slots_and_lexical_providers_share_inherited_context_frames() {
         let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(module.into()).unwrap();
         assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
     }
+}
+
+#[test]
+fn context_image_requires_the_checked_maybe_body() {
+    use verum_ast::source_signature::{PureWriteEvidence, pure_write_evidence};
+    let mut module = fixture::module();
+    verum_vbc::serialize::serialize_module(&module).unwrap();
+    let signature = module.functions.iter_mut()
+        .filter_map(|function| function.source_signature.as_mut())
+        .find(|signature| signature.name.as_str() == "is_some")
+        .expect("the context facade must retain the selected Maybe method");
+    assert_eq!(pure_write_evidence(signature), Some(PureWriteEvidence::Body));
+    signature.generic_where_clause.as_mut().unwrap().predicates.retain(|p| {
+        !matches!(p.kind, verum_ast::WherePredicateKind::CheckedPureWrites)
+    });
+    assert_eq!(pure_write_evidence(signature), None);
+    let error = verum_vbc::serialize::serialize_module(&module).unwrap_err();
+    assert!(error.to_string().contains("lacks checked pure write evidence"), "{error}");
 }
 
 #[test]

@@ -1945,6 +1945,16 @@ impl VbcCodegen {
                 type_args,
                 args,
             } => {
+                // Chained receivers need the result before the inner CallM is
+                // emitted. Use the same declaration as the dispatch itself.
+                if !awaited && let ExprKind::Path(path) = &receiver.kind
+                    && let Some(name) = path.as_ident()
+                    && self.ctx.is_required_context(name.as_str())
+                {
+                    let context = self.ctx.resolve_context_alias(name.as_str());
+                    let owner = self.declared_context_owner(&context).ok()?;
+                    return Some(self.context_protocol_result(&owner, method.as_str(), args.len()));
+                }
                 if let Some(owner) = self.lexical_factory_receiver(receiver)
                     && let Some((callable, owner)) = self.declared_static_receiver_method(owner, method.as_str(), args.len()).ok()?
                 {

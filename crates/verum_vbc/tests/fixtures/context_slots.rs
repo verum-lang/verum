@@ -1,5 +1,29 @@
+#[path = "../support/checked_stdlib.rs"]
+mod checked_stdlib;
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
+
+pub fn returned_wrapper() -> verum_vbc::VbcModule {
+    let source = r#"
+        type Reading is (Int);
+        implement Reading { fn raw(&self) -> Int { self.0 } }
+        context protocol Sensor { fn sample() -> Reading; }
+        type Source is ();
+        implement Sensor for Source { fn sample() -> Reading { Reading(24) } }
+        fn measure() -> Int using [Sensor] {
+            let value = Sensor.sample();
+            value.raw() + value.raw() + Sensor.sample().raw() + 1
+        }
+        fn main() -> Int {
+            provide Sensor = Source;
+            measure()
+        }
+    "#;
+    let ast = verum_fast_parser::Parser::new(source).parse_module().unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    module.resolve_protocol_dispatch();
+    module
+}
 
 #[test]
 fn context_limits_match_the_declared_abi() {
@@ -64,8 +88,16 @@ fn compile(program: &str, providers: &[(&str, &str)]) -> verum_vbc::VbcModule {
         .iter()
         .chain(&selection)
         .enumerate()
-        .map(|(index, (path, names))| selected_stdlib::source_unit(path, names, index))
+        .map(|(index, &(path, names))| match path {
+            // Only the Result carrier and its variants are part of the facade.
+            "base/result.vr" => selected_stdlib::nominal_declaration(path, names, index),
+            _ => selected_stdlib::source_unit(path, names, index),
+        })
         .collect();
+    // The structural pass below only checks the appended context client.
+    // Check pure suppliers such as Maybe.is_some in their declaring units
+    // before assembling either the lexical or the forked context image.
+    checked_stdlib::check_pure_declarations(&mut units);
     let first = units.last().unwrap().items.len();
     for (index, source) in [include_str!("context_slot_io.vr"), program].into_iter().enumerate() {
         let file = FileId::new((units.len() + index + 1) as u32);

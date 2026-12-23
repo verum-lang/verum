@@ -202,6 +202,13 @@ pub(super) struct CallableProducer {
     pub captured: super::callable_entries::Inputs,
 }
 
+/// Only a declaration installed by the VBC prepass spans instructions that
+/// redefine a register. A provider or a copied hint belongs to one value.
+enum OwnerHint {
+    Declaration(Text),
+    Value(Text),
+}
+
 /// Per-function lowering context.
 ///
 /// Manages register values, basic blocks, and statistics for a single
@@ -209,8 +216,7 @@ pub(super) struct CallableProducer {
 pub struct FunctionContext<'a, 'ctx> {
     /// The same configured machine that supplies this module's target layout.
     pub(crate) target_machine: Option<&'a verum_llvm::targets::TargetMachine>,
-    /// Sticky VBC-authored type hints (see set_sticky_type_hint).
-    sticky_type_hints: std::collections::HashMap<u16, String>,
+    sticky_type_hints: Map<u16, OwnerHint>,
     /// LLVM function being built.
     function: FunctionValue<'ctx>,
 
@@ -912,7 +918,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         let cbgr = CbgrLowering::new(context);
 
         Self {
-            sticky_type_hints: std::collections::HashMap::new(),
+            sticky_type_hints: Map::new(),
             target_machine: None,
             function,
             module,
@@ -1058,7 +1064,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         let cbgr = CbgrLowering::new(context);
 
         Self {
-            sticky_type_hints: std::collections::HashMap::new(),
+            sticky_type_hints: Map::new(),
             target_machine: None,
             function,
             module,
@@ -1562,11 +1568,17 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     }
 
     pub fn set_sticky_type_hint(&mut self, reg: u16, type_name: String) {
-        self.sticky_type_hints.insert(reg, type_name);
+        self.sticky_type_hints.insert(reg, OwnerHint::Declaration(type_name.into()));
+    }
+
+    pub(super) fn set_value_type_hint(&mut self, reg: u16, name: String) {
+        self.sticky_type_hints.insert(reg, OwnerHint::Value(name.into()));
     }
 
     pub fn sticky_type_hint(&self, reg: u16) -> Option<&str> {
-        self.sticky_type_hints.get(&reg).map(|s| s.as_str())
+        self.sticky_type_hints.get(&reg).map(|hint| match hint {
+            OwnerHint::Declaration(name) | OwnerHint::Value(name) => name.as_str(),
+        })
     }
 
     pub fn reg_types(&self) -> &RegisterTypeMap {
@@ -3559,6 +3571,9 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         // will re-add them after this call.
         // Clear unified type map (covers struct, inline_struct, custom_iter, generic_param, etc.)
         self.reg_types.clear(reg);
+        if matches!(self.sticky_type_hints.get(&reg), Some(OwnerHint::Value(_))) {
+            self.clear_sticky_type_hint(reg);
+        }
         self.array_storage.forget_value(verum_vbc::instruction::Reg(reg));
         // CLONE-AOT-ALIAS-1: allocation-size marks are re-set by the
         // allocation/propagation sites AFTER this call; a stale size on

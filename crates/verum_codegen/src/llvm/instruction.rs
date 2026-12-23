@@ -15426,20 +15426,29 @@ fn lower_call_method<'ctx>(
     } else {
         None
     };
+    let context_targets = nominal.as_ref()
+        .map(|object| vbc_mod.context_method_candidates(object, StringId(method_id), args.count))
+        .transpose().map_err(LlvmLoweringError::unsupported)?.flatten();
+    let context_dispatch = context_targets.is_some();
     let object_dispatch =
         if let Some(object) = receiver_type
             .and_then(|ty| vbc_mod.object_method_receiver(ty, StringId(method_id)))
             .or(nominal.as_ref())
         {
-            let candidates = vbc_mod
-                .object_method_candidates(
+            let candidates = if let Some(rows) = context_targets {
+                if protocol.is_some() || call_witness.is_some() {
+                    return Err(LlvmLoweringError::unsupported("unexpected instance witness on a context method"));
+                }
+                rows.into_iter().map(|(owner, body)| (owner, body, Vec::new())).collect()
+            } else {
+                vbc_mod.object_method_candidates(
                     object,
                     StringId(method_id),
                     args.count,
                     protocol,
                     call_witness.as_deref().unwrap_or_default(),
-                )
-                .map_err(LlvmLoweringError::unsupported)?;
+                ).map_err(LlvmLoweringError::unsupported)?
+            };
             let mut entries = Vec::new();
             for (owner, body, parameters) in candidates {
                 let target = vbc_mod
@@ -15453,7 +15462,7 @@ fn lower_call_method<'ctx>(
                 let native = ctx.resolve_declared_function(target)?;
                 let name = native.get_name().to_str()
                     .map_err(|_| LlvmLoweringError::internal("dynamic implementation has no name"))?;
-                if native.count_params() != u32::from(args.count) + 1 {
+                if native.count_params() != u32::from(args.count) + u32::from(!context_dispatch) {
                     return Err(LlvmLoweringError::unsupported(format!(
                         "dynamic implementation `{name}` has a different native parameter convention"
                     )));
@@ -15864,7 +15873,7 @@ fn lower_call_method<'ctx>(
                             .get_function(fname)
                             .map(|f| f.count_params() as usize);
                         let callable = pc.is_some_and(|pc| if object_dispatch.is_some() {
-                            pc == arg_vals.len()
+                            pc + usize::from(context_dispatch) == arg_vals.len()
                         } else { pc <= arg_vals.len() });
                         if !callable {
                             if std::env::var_os("VERUM_TRACE_DYN").is_some() {
@@ -15883,7 +15892,7 @@ fn lower_call_method<'ctx>(
                         case_blocks.push((bb, fname.clone()));
                     }
 
-                    if object_dispatch.is_some() {
+                    if object_dispatch.is_some() && !context_dispatch {
                         ctx.record_reference_site(super::native_call::ReferenceSiteKind::ObjectMethodArms {
                             receiver: receiver.0, count: dispatch_entries.len(),
                         });
@@ -16020,7 +16029,7 @@ fn lower_call_method<'ctx>(
                             use super::native_call::{ArgumentView, NativeArgument, ResultView};
                             let registers = std::iter::once(receiver.0)
                                 .chain((0..args.count).map(|i| args.start.0 + u16::from(i)));
-                            let arguments = registers.zip(arg_vals.iter()).zip(call_args.iter())
+                            let arguments = registers.zip(arg_vals.iter()).skip(usize::from(context_dispatch)).zip(call_args.iter())
                                 .map(|((reg, original), actual)| NativeArgument {
                                     view: ArgumentView::Register(reg).after_coercion(*original, *actual, ctx.target_machine),
                                     value: *actual,
@@ -37049,7 +37058,7 @@ fn lower_ctx_get<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, ctx_type: 
             // hint (priority 0) and `reg_types`, not from the obj-type map,
             // which the Channel special case a thousand lines earlier does use.
             ctx.set_obj_register_type(dst.0, name.clone());
-            ctx.set_sticky_type_hint(dst.0, name);
+            ctx.set_value_type_hint(dst.0, name);
         }
     }
 
@@ -41963,7 +41972,7 @@ fn propagate_value_type_facts<'ctx>(
     // the post-Mov binding register (task #22 leg 2: the tuple-elem
     // hint on reg3 never reached `&halves.0`'s Ref on reg5).
     match ctx.sticky_type_hint(src.0).map(|s| s.to_string()) {
-        Some(hint) => ctx.set_sticky_type_hint(dst.0, hint),
+        Some(hint) => ctx.set_value_type_hint(dst.0, hint),
         // Unhinted source OVERWRITES dst — a stale sticky (Priority-0
         // in receiver typing) on a reused register mis-dispatched
         // every later method call through it (dp AOT 53→9:
@@ -44461,7 +44470,7 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
         let want = want.to_string_lossy().into_owned();
         if want.is_empty() || want == "1" || fname.contains(&want) {
             eprintln!(
-                "[ref] {fname}: &r{} -> r{} has_slot={} has_alloca={} alloca_mode={} objty={:?} struct={} inline={} genptr={}",
+                "[ref] {fname}: &r{} -> r{} has_slot={} has_alloca={} alloca_mode={} objty={:?} struct={} inline={} genptr={} reference={} sticky={:?} variant={} maybe={:?} scalar_slot={}",
                 src.0,
                 dst.0,
                 has_slot,
@@ -44471,6 +44480,11 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
                 ctx.is_struct_register(src.0),
                 ctx.is_inline_struct_register(src.0),
                 ctx.is_generic_ptr_register(src.0),
+                ctx.is_ref_param_register(src.0),
+                ctx.sticky_type_hint(src.0),
+                ctx.is_variant_register(src.0),
+                ctx.get_maybe_inner_type(src.0),
+                ctx.addressed_scalar(src).is_some(),
             );
         }
     }

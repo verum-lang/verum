@@ -502,6 +502,11 @@ fn analyze_body_roots_with_sites<'a>(
                                 .ok()
                                 .flatten()
                                 .and_then(|object| {
+                                    if let Some(rows) = module.context_method_candidates(
+                                        &object, method, args.count,
+                                    ).ok()? {
+                                        return Some(rows.into_iter().map(|(id, body)| (id, body, Vec::new())).collect());
+                                    }
                                     module
                                         .object_method_candidates(
                                             &object, method, args.count, None, &[],

@@ -231,6 +231,41 @@ impl VbcCodegen {
         Ok(result)
     }
 
+    // A context protocol uses dynamic dispatch, but its result still belongs
+    // to the declared protocol. In particular a transparent scalar returned by
+    // value needs a real borrow before it can be used as an &self receiver.
+    pub(super) fn context_protocol_result(
+        &self,
+        owner: &str,
+        member: &str,
+        arity: usize,
+    ) -> Option<crate::types::TypeRef> {
+        let id = *self.type_name_to_id.get(owner)?;
+        let interface = self.type_by_id(id)?;
+        if interface.kind != crate::types::TypeKind::Protocol
+            || self.type_declaration_identity(interface)?.as_str() != owner
+        {
+            return None;
+        }
+        let mut members = interface.variants.iter().filter(|slot| {
+            self.ctx.strings.get(slot.name.0 as usize).is_some_and(|name| name == member)
+        });
+        let slot = members.next()?;
+        if members.next().is_some()
+            || slot.method_dispatch?.receiver != verum_ast::method_dispatch::ReceiverKind::None
+        {
+            return None;
+        }
+        match slot.payload.as_ref()? {
+            crate::types::TypeRef::Function { is_async: false, params, return_type, .. }
+                if params.len() == arity && !return_type.is_generic() =>
+            {
+                Some((**return_type).clone())
+            }
+            _ => None,
+        }
+    }
+
     fn emit_context_member(
         &mut self,
         name: &str,
@@ -276,10 +311,19 @@ impl VbcCodegen {
                 args,
             }
         } else {
+            let selector = match self.context_protocol_result(&owner, member, args.count as usize) {
+                Some(result) => {
+                    if let Some(span) = self.ctx.selected_call_result_span {
+                        self.ctx.declared_result_types.insert(span, Some(result));
+                    }
+                    owner.as_str()
+                }
+                None => name,
+            };
             Instruction::CallM {
                 dst,
                 receiver,
-                method_id: self.intern_string(&format!("dyn:{name}.{member}")),
+                method_id: self.intern_string(&format!("dyn:{selector}.{member}")),
                 args,
             }
         };

@@ -6,6 +6,20 @@ mod fixture;
 mod source_image;
 
 #[test]
+fn protocol_results_keep_their_value_type_for_borrowing_methods() {
+    let bytes = verum_vbc::serialize::serialize_module(&fixture::returned_wrapper()).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let measure = wire.get_function(wire.find_function_by_name("measure").unwrap()).unwrap();
+    let start = measure.bytecode_offset as usize;
+    let body = verum_vbc::bytecode::decode_instructions(
+        &wire.bytecode[start..start + measure.bytecode_length as usize],
+    ).unwrap();
+    assert_eq!(body.iter().filter(|op| matches!(op, verum_vbc::instruction::Instruction::Ref { .. })).count(), 3,
+        "expected a borrow of the scalar payload in {body:?}");
+    source_image::run_module(wire, |_| {});
+}
+
+#[test]
 fn leaving_either_provider_branch_restores_the_callers_binding() {
     let source = r#"
         context Counter { fn number() -> Int; }
