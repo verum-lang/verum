@@ -153,6 +153,46 @@ fn check_and_run_project_with_nested_results_from_the_embedded_library() {
 }
 
 #[test]
+fn unavailable_script_calls_show_the_selection_before_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("diagnostic.vr"),
+        "#!/usr/bin/env verum\n@stub_runtime(TEST_ONLY_NO_PROVIDER) fn display_code(id: Int) -> Int { panic(\"test only\") }\n\
+         println(\"до\");\n\tprintln(\"Ж漢👩‍💻\"); display_code(\n    1\n);\n",
+    )
+    .unwrap();
+    for args in [
+        &["diagnostic.vr"][..],
+        &["run", "--interp", "diagnostic.vr"],
+        &["check", "--script", "diagnostic.vr"],
+    ] {
+        let (out, err) = invoke(root, args, false);
+        assert!(out.is_empty(), "{args:?}: {out}");
+        assert_eq!(err.matches("error<E434>").count(), 1, "{err}");
+        for needle in [
+            "TEST_ONLY_NO_PROVIDER",
+            "diagnostic.vr:4:20",
+            "display_code(",
+            "alternative",
+        ] {
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+        let marker = err.as_str().lines().find(|line| line.contains('^')).unwrap();
+        assert_eq!(marker, format!("  │ {}{}", " ".repeat(22), "^".repeat(13)));
+    }
+    fs::write(
+        root.join("positive.vr"),
+        "#!/usr/bin/env verum\nmount core.math.internal.{disassemble_function, instruction_count};\n\
+         let disassemble_function = |n: Int| n;\nlet count = instruction_count();\n\
+         println(disassemble_function(42));\n",
+    ).unwrap();
+    invoke(root, &["check", "--script", "positive.vr"], true);
+    let (out, _) = invoke(root, &["positive.vr"], true);
+    assert_eq!(out.trim(), "42");
+}
+
+#[test]
 fn single_file_check_reports_only_the_requested_phase_and_each_failure_site() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

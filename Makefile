@@ -84,9 +84,12 @@ check-archive-panic-stubs: ## Gate: inspect a built stdlib archive (ARCHIVE=... 
 	VERUM_BIN="$(VERUM_BIN)" python3 "$(STDLIB_CHECKS)/check_archive_panic_stubs.py" \
 		$(if $(filter check-archive-size,$(MAKECMDGOALS)),--check-size) $(if $(ARCHIVE),"$(ARCHIVE)")
 
-.PHONY: report-archive-runtime-gaps
+.PHONY: report-archive-runtime-gaps check-archive-runtime-gaps
+check-archive-runtime-gaps: ## Reject explicit runtime-unavailable messages in any archive member
 report-archive-runtime-gaps: ## Locate explicit runtime-unavailable messages independently of compiler stubs
+report-archive-runtime-gaps check-archive-runtime-gaps:
 	VERUM_BIN="$(VERUM_BIN)" python3 "$(STDLIB_CHECKS)/check_archive_runtime_gaps.py" \
+		$(if $(filter check-archive-runtime-gaps,$@),--check) \
 		--source "$(STDLIB_CHECKS)/../../core" $(if $(ARCHIVE),"$(ARCHIVE)")
 
 check-barename-collisions: ## Gate (T0538): free-fn (name,arity) collisions across core/ — ratchet

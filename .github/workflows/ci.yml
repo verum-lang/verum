@@ -741,8 +741,23 @@ jobs:
           target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
           python3 -B scripts/ci/check_match_proofs.py --verum "$target/release/verum"
 
+      - name: Verify math bounds and reject unsafe mutations
+        timeout-minutes: 10
+        run: |
+          target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
+          python3 -B scripts/ci/check_math_obligations.py --verum "$target/release/verum"
+
       - name: Require complete stdlib archive availability
         run: python3 -B scripts/ci/summarize_stdlib_build.py "$RUNNER_TEMP/verum-release.log" --check --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the actual release archive for runtime gaps and panic stubs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts/ci/tests -p test_archive_inspection.py
+          target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
+          make check-archive-panic-stubs check-archive-runtime-gaps \
+            ARCHIVE="$target/precompiled-stdlib/runtime.vbca" VERUM_BIN="$target/release/verum"
 
       - name: Run admitted finite proofs through the release interpreter (T5317)
         timeout-minutes: 15
@@ -920,7 +935,7 @@ jobs:
       # Reuses the release CLI; includes an actual interpreter positive control.
       - name: Project run tier selection and embedded stdlib execution
         timeout-minutes: 5
-        run: cargo test --locked --release -p verum_cli --test run_manifest_tier --test embedded_stdlib_project --test explain_fields
+        run: cargo test --locked --release -p verum_cli --test run_manifest_tier --test embedded_stdlib_project --test explain_fields --test math_emission
 
       - name: Project module discovery and independent test entries
         timeout-minutes: 10

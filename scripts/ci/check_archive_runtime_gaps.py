@@ -6,6 +6,8 @@ successfully while its body explicitly reports an unavailable operation.
 Count distinct operation names in the archive. Members can share strings,
 and several source sites can use one operation. Optional source locations
 are navigation hints only, never evidence of reachability or scan coverage.
+Report other implementation notices separately. A fragment of a formatted
+error or a system error description alone does not establish a missing op.
 """
 
 from __future__ import annotations
@@ -22,9 +24,10 @@ from archive_inspection import MIB, MIN_MB, inspect_archive, parse_archive_argum
 # functions. Reject surrounding prose and do not infer gaps from comments.
 MARKER = "implemented"
 MESSAGE = re.compile(
-    r"([A-Z][A-Z0-9_]*|[\w.-]+(?: [\w.-]+)*\(\)) is not (?:yet )?implemented"
+    r"((?:[a-zA-Z_]\w*\.)*[A-Z][A-Z0-9_]*|[\w.-]+(?: [\w.-]+)*\(\)) is not (?:yet )?implemented"
     r"(?: in this runtime)?(?: [—-] [^\"\r\n]+)?"
 )
+NOTICE = re.compile(r"\bnot (?:yet )?implemented\b")
 SITE = re.compile(r'^\s*panic\s*\(\s*"([^"]+)"\s*\)\s*;?\s*$')
 
 
@@ -52,11 +55,14 @@ def main() -> int:
             raise ValueError("archive below the stdlib size floor")
         members = defaultdict(set)
         messages = {}
-        for owner, _, text in rows:
+        notices = []
+        for owner, sid, text in rows:
             match = MESSAGE.fullmatch(text)
             if match:
                 members[match[1]].add(owner)
                 messages[text] = match[1]
+            elif NOTICE.search(text):
+                notices.append((owner, sid, text))
         sites = source_sites(args.source, messages) if args.source and members else {}
     except (OSError, ValueError) as error:
         print(f"cannot verify runtime markers ({error})", file=sys.stderr)
@@ -74,6 +80,10 @@ def main() -> int:
         print(f"  {op} [{', '.join(sorted(members[op]))}]")
         if args.source:
             print("    " + ", ".join(sites.get(op, ["no matching source line"])))
+    if notices:
+        print(f"Other implementation notices for manual review ({len(notices)} strings)")
+        for owner, sid, text in sorted(notices):
+            print(f"  {owner!r} string {sid}  {text[:240]!r}")
     return int(args.check and count > 0)
 
 

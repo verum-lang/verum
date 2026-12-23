@@ -100,6 +100,31 @@ class ArchiveInspectionTests(unittest.TestCase):
         report = self.command("make", "-f", MAKEFILE, "report-archive-runtime-gaps")
         self.assertEqual(report.returncode, 0, report.stdout)
         self.assertIn("::warning::", report.stdout)
+        gate = self.command("make", "-f", MAKEFILE, "check-archive-runtime-gaps")
+        self.assertNotEqual(gate.returncode, 0, gate.stdout)
+        self.assertIn("distinct operations=2, archive members=2", gate.stdout)
+
+    def test_qualified_runtime_marker_is_not_hidden_by_member_name(self):
+        operation = "core.math.internal.MLIR_EMIT"
+        rows = [dict(module="other", id=7, text=operation + " is not implemented in this runtime")]
+        self.reply({**REPORT, "match_count": 1, "matches": rows}, marker=RUNTIME_MARKER)
+        result = self.command(sys.executable, RUNTIME, "--check")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(operation + " [other]", result.stdout)
+
+    def test_formatted_fragments_and_system_errors_remain_visible_for_review(self):
+        rows = [
+            dict(module="os", id=4, text="ENOSYS: Function not implemented"),
+            dict(module="lib", id=8, text="lib: write is not yet implemented (bytes="),
+            dict(module="lib", id=99, text="unimplemented"),
+        ]
+        self.reply({**REPORT, "match_count": len(rows), "matches": rows}, marker=RUNTIME_MARKER)
+        result = self.command(sys.executable, RUNTIME, "--check")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("distinct operations=0", result.stdout)
+        self.assertIn("manual review (2 strings)", result.stdout)
+        self.assertIn("'lib' string 8", result.stdout)
+        self.assertIn("ENOSYS", result.stdout)
 
     def test_runtime_markers_reject_partial_or_unrelated_scans(self):
         for bad in (dict(modules_scanned=1),
@@ -110,7 +135,13 @@ class ArchiveInspectionTests(unittest.TestCase):
             result = self.command(sys.executable, RUNTIME)
             self.assertEqual(result.returncode, 2, result.stdout)
             self.assertNotIn("distinct operations=0", result.stdout)
+            gate = self.command("make", "-f", MAKEFILE, "check-archive-runtime-gaps")
+            self.assertNotEqual(gate.returncode, 0, gate.stdout)
+            self.assertIn("cannot verify runtime markers", gate.stdout)
         self.reply(REPORT, marker=RUNTIME_MARKER)
+        gate = self.command("make", "-f", MAKEFILE, "check-archive-runtime-gaps")
+        self.assertEqual(gate.returncode, 0, gate.stdout)
+        self.assertIn("distinct operations=0, archive members=0", gate.stdout)
         clean = self.command(sys.executable, RUNTIME, "--check")
         self.assertEqual(clean.returncode, 0, clean.stdout)
         self.assertNotIn("::warning::", clean.stdout)
