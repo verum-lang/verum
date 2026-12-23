@@ -606,6 +606,98 @@ fn local_list_lengths_need_a_live_producer_on_every_edge() {
 }
 
 #[test]
+fn local_list_reads_survive_shared_views_but_not_release_or_rebinding() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{CbgrSubOpcode, Instruction as I, RegRange};
+    let module = VbcModule::new("list_view_join".into());
+    let body = [
+        I::LoadI { dst: Reg(0), value: 1 },
+        I::LoadI { dst: Reg(1), value: 0 },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewTypedArray.to_byte(),
+            operands: vec![2, 0, 136, 1],
+        },
+        I::NewList { dst: Reg(3), capacity_hint: 1 },
+        I::CloneTyped { src: Reg(1), dst: Reg(4), type_ref: TypeRef::Concrete(verum_vbc::TypeId::INT) },
+        I::ListPush { list: Reg(3), val: Reg(4) },
+        I::Mov { dst: Reg(5), src: Reg(3) },
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+            operands: vec![6, 5, 1, 0, 0, 1],
+        },
+        I::Call { dst: Reg(7), func_id: 42, args: RegRange::new(Reg(6), 1) },
+        I::JmpIf { cond: Reg(7), offset: 2 },
+        I::Nop,
+        I::GetE { dst: Reg(8), arr: Reg(5), idx: Reg(1) },
+        I::Len { dst: Reg(9), arr: Reg(5), type_hint: 0 },
+        I::Nop,
+        I::RetV,
+    ];
+    let inspect = |body: &[I]| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        let mut storage = ArrayStorage::for_body(body, &[]);
+        let (mut inputs, _) = flow.packed_projections(body, &ContainerInputs::new()).unwrap();
+        storage.classify_inputs(&flow, body, &[], &mut inputs, &[], |_, _| None).unwrap();
+        storage.discharge_proved_generic_accesses(&flow, body, &[], &inputs);
+        (inputs, storage.preflight_allocations(&flow, body).is_ok())
+    };
+    let (inputs, admitted) = inspect(&body);
+    assert!(admitted);
+    for pc in [11, 12] {
+        assert_eq!(inputs.get(&pc), Some(&(Reg(5), Some(ArrayResultFact::List))));
+    }
+    for (site, change) in [
+        (3, I::LoadUnit { dst: Reg(3) }),
+        (8, I::Call { dst: Reg(7), func_id: 42, args: RegRange::new(Reg(3), 1) }),
+        (10, I::Mov { dst: Reg(5), src: Reg(2) }),
+        (10, I::RefMut { dst: Reg(10), src: Reg(5) }),
+        (10, I::DropRef { src: Reg(3) }),
+        (11, I::SetE { arr: Reg(5), idx: Reg(1), value: Reg(0) }),
+        (12, I::Len { dst: Reg(9), arr: Reg(5), type_hint: 5 }),
+    ] {
+        let mut altered = body.clone();
+        altered[site] = change;
+        assert!(!inspect(&altered).1, "change at {site}: {:?}", altered[site]);
+    }
+    let mut escaped = body.clone();
+    escaped[7] = I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+        operands: vec![6, 5, 1, 0],
+    };
+    assert!(!inspect(&escaped).1, "a writable projection is not a shared view");
+    escaped[7] = I::RefMut { dst: Reg(6), src: Reg(1) };
+    assert!(!inspect(&escaped).1, "the index was exposed to a call");
+    // Capacity never proves initialization. Change only the index after
+    // the call so the slice's offset and extent remain valid.
+    let mut one = body.clone();
+    one[3] = I::NewList { dst: Reg(3), capacity_hint: 4 };
+    one[9] = I::JmpIf { cond: Reg(7), offset: 1 };
+    for value in [-1, 1, i64::MAX] {
+        one[10] = I::LoadI { dst: Reg(1), value };
+        assert!(!inspect(&one).1, "invalid index {value}");
+    }
+    let mut two = one.clone();
+    two[4] = I::ListPush { list: Reg(3), val: Reg(1) };
+    two[5] = I::ListPush { list: Reg(3), val: Reg(1) };
+    two[10] = I::LoadSmallI { dst: Reg(1), value: 1 };
+    assert!(inspect(&two).1, "element one was initialized on both paths");
+    two[10] = I::LoadI { dst: Reg(1), value: 2 };
+    assert!(!inspect(&two).1, "index equal to length");
+    let mut conditional = body.clone();
+    conditional[1] = I::LoadI { dst: Reg(1), value: 1 };
+    conditional[7] = I::LoadUnit { dst: Reg(6) };
+    conditional[10] = I::ListPush { list: Reg(5), val: Reg(1) };
+    assert!(!inspect(&conditional).1, "only one edge pushes a second value");
+    let mut joined = body.clone();
+    joined[10] = I::LoadI { dst: Reg(1), value: 1 };
+    assert!(!inspect(&joined).1, "conflicting indices at the join");
+    let mut loop_body = body;
+    loop_body[12] = I::DropRef { src: Reg(3) };
+    loop_body[13] = I::JmpIf { cond: Reg(7), offset: -2 };
+    assert!(!inspect(&loop_body).1, "backedge revokes the first tentative read");
+}
+
+#[test]
 fn shared_list_view_requires_the_selected_field_borrow_and_live_read() {
     use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
     use verum_vbc::{

@@ -691,6 +691,12 @@ impl ArrayStorage {
             inputs.extend(proven);
             self.list_uses = required;
             self.has_generic_access = false;
+        } else if self.has_generic_access && !self.straight_line && self.first_packed.is_some() {
+            // Keep the barrier until discharge_proved_generic_accesses
+            // checks every reachable operand, including any unproved store.
+            for (pc, read) in flow.local_list_reads(body)? {
+                inputs.entry(pc).or_insert(read);
+            }
         }
         Ok(())
     }

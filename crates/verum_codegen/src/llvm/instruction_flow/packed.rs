@@ -25,6 +25,61 @@ type Slots = Map<Reg, Origins>;
 struct FlowState {
     slots: Slots,
     exposed_places: Set<Reg>,
+    // Populated only by LocalListReads. A producer bit names the current
+    // allocation, not the register through which a push happened.
+    initialized: Map<u64, usize>,
+    indices: Map<Reg, usize>,
+}
+
+impl FlowState {
+    fn local_list_read(&self, op: &I) -> Maybe<Reg> {
+        let (arr, dst) = match *op {
+            I::GetE { arr, dst, idx } => {
+                // The backing allocation check uses capacity. A read also
+                // needs a witness that this slot has actually been written.
+                let origin = self.slots.get(&arr)?.exact;
+                if self.exposed_places.contains(&idx)
+                    || self.indices.get(&idx)? >= self.initialized.get(&origin)?
+                {
+                    return None;
+                }
+                (arr, dst)
+            }
+            I::Len { arr, dst, type_hint: 0 | 1 } => (arr, dst),
+            _ => return None,
+        };
+        let origin = self.slots.get(&arr)?.exact;
+        (origin != 0 && !self.slots.get(&dst).is_some_and(|o| o.possible & origin != 0))
+            .then_some(arr)
+    }
+
+    fn update_index(&mut self, op: &I, assignment: Assignment) {
+        if let I::DropRef { src } | I::DropTyped { src, .. } = op {
+            self.indices.remove(src);
+        }
+        let dst = match assignment {
+            Assignment::None => return,
+            Assignment::OverwriteRange(range) => {
+                for dst in range.iter() { self.indices.remove(&dst); }
+                return;
+            }
+            Assignment::OverwritePair(a, b) => {
+                self.indices.remove(&a);
+                self.indices.remove(&b);
+                return;
+            }
+            Assignment::Allocate(dst) | Assignment::Overwrite(dst) | Assignment::Move(dst, _) => dst,
+        };
+        self.indices.remove(&dst);
+        let value = match *op {
+            I::LoadI { value, .. } => value,
+            I::LoadSmallI { value, .. } => i64::from(value),
+            _ => return,
+        };
+        if self.indices.len() < 128 && let Ok(index) = usize::try_from(value) {
+            self.indices.insert(dst, index);
+        }
+    }
 }
 
 fn invalidate(slots: &mut Slots, released: u64) {
@@ -65,6 +120,17 @@ fn merge(previous: &mut Slots, incoming: &Slots) -> bool {
 
 fn merge_state(previous: &mut FlowState, incoming: &FlowState) -> bool {
     let mut changed = merge(&mut previous.slots, &incoming.slots);
+    // Only the common initialized prefix and identical index literals
+    // survive a join. A smaller bound must revisit even a known origin.
+    let before = (previous.initialized.len(), previous.indices.len());
+    previous.initialized.retain(|bit, count| {
+        let Some(&other) = incoming.initialized.get(bit) else { return false };
+        changed |= other < *count;
+        *count = (*count).min(other);
+        true
+    });
+    previous.indices.retain(|reg, index| incoming.indices.get(reg) == Some(&*index));
+    changed |= before != (previous.initialized.len(), previous.indices.len());
     for &reg in &incoming.exposed_places {
         if previous.exposed_places.insert(reg) {
             changed = true;
@@ -87,6 +153,7 @@ struct PackedTrace {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TraceKind {
     Local,
+    LocalListReads,
     Return,
     Call,
     Method,
@@ -102,6 +169,19 @@ impl InstructionFlow {
     ) -> Result<(ContainerInputs, Set<(usize, Reg)>)> {
         let trace = self.trace_packed(body, TraceKind::Local, Some(field_inputs), None)?;
         Ok((trace.inputs, trace.slots))
+    }
+
+    /// A fixed array of non-scalar values is backed by a List. Its owner
+    /// can survive passing an element view through a call. Track the actual
+    /// allocation separately so unrelated Lists never consume the bounded
+    /// producer bits used to validate packed projections.
+    pub(in crate::llvm) fn local_list_reads(&self, body: &[I]) -> Result<ContainerInputs> {
+        if !body.iter().any(|op| matches!(op, I::GetE { .. }))
+            || !body.iter().any(|op| matches!(op, I::NewList { .. }))
+        {
+            return Ok(ContainerInputs::new());
+        }
+        Ok(self.trace_packed(body, TraceKind::LocalListReads, None, None)?.inputs)
     }
 
     pub(in crate::llvm) fn returned_word(
@@ -142,9 +222,10 @@ impl InstructionFlow {
         field_inputs: Maybe<&ContainerInputs>,
         safe_borrows: Maybe<&Set<usize>>,
     ) -> Result<PackedTrace> {
-        let include_calls = kind != TraceKind::Local;
+        let list_reads = kind == TraceKind::LocalListReads;
+        let include_calls = !matches!(kind, TraceKind::Local | TraceKind::LocalListReads);
         let track_return = kind == TraceKind::Return;
-        let track_local_lists = kind == TraceKind::Local
+        let track_local_lists = list_reads || kind == TraceKind::Local
             && body.iter().any(|op| {
                 matches!(
                     op,
@@ -158,7 +239,7 @@ impl InstructionFlow {
         if body.len() > 4096 || body.is_empty() {
             return Ok(trace);
         }
-        if !include_calls
+        if kind == TraceKind::Local
             && (!body.iter().any(|op| {
                 matches!(op, I::CbgrExtended { sub_op, .. }
                     if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice))
@@ -267,7 +348,24 @@ impl InstructionFlow {
             if let Some((dst, fact)) = getf_field_fact {
                 local.record_selected_result(dst, fact);
             }
-            if kind == TraceKind::Method {
+            if list_reads {
+                // Only shared element views using the owner's layout may
+                // leave the function without publishing the List itself.
+                if let Some(source) = operands.projection {
+                    use verum_vbc::encoding::{ProjectionAccess, SliceProjectionLayout};
+                    let shared = matches!(op, I::CbgrExtended { operands, .. }
+                        if SliceProjectionLayout::decode(operands, &mut 0)
+                            .is_ok_and(|(_, view)| view.stride == 0 && view.access == ProjectionAccess::Shared));
+                    if !shared { operands.escapes.push(source); }
+                }
+                if let Some(base) = operands.packed_base { operands.escapes.push(base); }
+                if let I::SetE { arr, .. } = op { operands.escapes.push(*arr); }
+            }
+            if list_reads && let Assignment::Allocate(dst) = operands.assignment {
+                // Packed storage kills the previous occupant of the slot.
+                // Only NewList below can introduce a List producer.
+                operands.assignment = Assignment::Overwrite(dst);
+            } else if kind == TraceKind::Method {
                 // Spend the bounded origin bits only on method sites. Other
                 // allocations overwrite destinations and cannot justify a read.
                 if let I::CallM { dst, .. } = op {
@@ -329,6 +427,15 @@ impl InstructionFlow {
                         obligations.remove(&pc);
                         continue;
                     };
+                    if list_reads {
+                        // On a newly discovered predecessor, revoke the
+                        // previous read before rechecking its live prefix.
+                        inputs.remove(&pc);
+                        if let Some(arr) = flow_state.local_list_read(&body[pc]) {
+                            inputs.insert(pc, (arr, Some(ArrayResultFact::List)));
+                        }
+                        flow_state.update_index(&body[pc], op.assignment);
+                    }
                     let slots = &mut flow_state.slots;
                     if let Some((end, reg)) = exit && end == pc
                         && let Some(origin) = slots.get(&reg)
@@ -340,7 +447,7 @@ impl InstructionFlow {
                             trace.returned = Some((producer, shape, prior.or(receiver)));
                         }
                     }
-                    if let Some(source) = op.projection {
+                    if !list_reads && let Some(source) = op.projection {
                         obligations.remove(&pc);
                         if let Some(origin) = slots.get(&source) {
                             let selected = origin.exact.checked_ilog2().map(|site| shapes[site as usize]);
@@ -401,6 +508,12 @@ impl InstructionFlow {
                                     shapes[site as usize].0 == Some(ArrayResultFact::List)
                                 })
                         {
+                            if list_reads {
+                                // Native ListPush appends exactly one element
+                                // on its normal continuation. A self-alias in
+                                // val still retires the owner below.
+                                *flow_state.initialized.entry(slots[list].exact).or_default() += 1;
+                            }
                             slots.get(val).map_or(0, |origin| origin.possible)
                         } else {
                             op.escapes
@@ -483,6 +596,7 @@ impl InstructionFlow {
                         }
                         Assignment::Allocate(dst) => {
                             let bit = allocations[&pc];
+                            if list_reads { flow_state.initialized.remove(&bit); }
                             // A loop can execute this site again. Only the new
                             // handle is definitely the current live incarnation.
                             invalidate(slots, bit);
