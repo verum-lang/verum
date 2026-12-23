@@ -235,7 +235,7 @@ impl TypeChecker {
         self.with_operand_observations(requested, infer)
     }
 
-    fn requested_place_operands(&mut self, place: &Expr, args: &[Expr]) -> Map<usize, PlaceOperand> {
+    pub(super) fn requested_place_operands(&mut self, place: &Expr, args: &[Expr]) -> Map<usize, PlaceOperand> {
         let mut requested = Map::new();
         for arg in args {
             let arg = unparen(arg);

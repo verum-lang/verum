@@ -734,12 +734,6 @@ impl TypeChecker {
         type_name: verum_common::Text,
         publish_cases: bool,
     ) -> Result<()> {
-        use crate::context::TypeScheme;
-        use indexmap::IndexMap;
-        use verum_ast::decl::{TypeDeclBody, VariantData};
-        use verum_ast::ty::Path;
-        use verum_common::Text;
-
         self.affine_tracker.register_resource_discipline(
             self.declared_type_key(type_name.as_str()), type_decl.resource_discipline(),
         );
@@ -877,317 +871,29 @@ impl TypeChecker {
         };
         let (previous_premises, premises_result) = self.begin_nominal_declaration_premises(type_decl);
         let body_result: Result<()> = (|| {
-        arity_result?;
-        premises_result?;
-        // Defaults share the declaration's lexical parameter frame and owner.
-        // Imported signatures cannot postpone a missing name to the consumer.
-        self.prepare_type_declaration_parameters(type_decl)?;
-        match effective_body {
-            TypeDeclBody::Alias(aliased_type) => {
-                // Register the type alias in the type context
-                let resolved_type = self.declared_alias_target(type_decl, aliased_type)?;
+            arity_result?;
+            premises_result?;
+            // Defaults share the declaration's lexical parameter frame and owner.
+            // Imported signatures cannot postpone a missing name to the consumer.
+            self.prepare_type_declaration_parameters(type_decl)?;
 
-                // CRITICAL: Store the RESOLVED type in the alias table, but store a NAMED type
-                // reference in type_defs. This ensures that when `Reducer<Int, Int>` is looked up:
-                // 1. resolve_type_name("Reducer") returns Type::Named { path: "Reducer", args: [] }
-                // 2. ast_to_type adds the args to get Type::Named { path: "Reducer", args: [Int, Int] }
-                // 3. normalize_type looks up the alias, builds substitution, and applies it
-                self.declare_type_alias_target(type_name.clone(), resolved_type.clone());
-                // Also register in the unifier for transparent alias unification
-                self.unifier
-                    .register_type_alias(type_name.clone(), resolved_type.clone());
-
-                // Register type parameter names in the unifier for generic alias expansion.
-                // This enables IoResult<Text> -> Result<Text, StreamError> during unification.
-                self.register_source_alias_parameters(&type_name, &type_decl.generics);
-
-                // For type_defs, store a Named type reference (not the resolved type)
-                // This preserves the indirection needed for generic alias substitution
-                let named_type = Type::Named {
-                    path: Path::single(type_decl.name.clone()),
-                    args: List::new(),
-                };
-                // Module-aware: register both unqualified (back-compat) AND
-                // fully-qualified so signatures inside this module always
-                // resolve their own types first, regardless of load order.
-                self.define_type_in_current_module(type_name.clone(), named_type);
-
-                // CRITICAL FIX: Register type parameters for generic type aliases
-                // This enables proper substitution when the alias is instantiated with concrete types
-                // E.g., for `type Reducer<A, R> is fn(R, A) -> R;`, we need __type_params_Reducer
-                // so that `Reducer<Int, Bool>` correctly substitutes A=Int, R=Bool
-                {
-                    let arity = self
-                        .register_declared_type_arity(&type_name, &type_decl.generics)?;
-                    // Register kind for this type constructor (stdlib-agnostic)
-                    if arity > 0 {
-                        use crate::kind_inference::KindInference;
-                        let kind = if arity == 1 {
-                            crate::advanced_protocols::Kind::unary_constructor()
-                        } else if arity == 2 {
-                            crate::advanced_protocols::Kind::binary_constructor()
-                        } else {
-                            // N-ary: chain N arrows
-                            let mut k = crate::advanced_protocols::Kind::Type;
-                            for _ in 0..arity {
-                                k = crate::advanced_protocols::Kind::arrow(
-                                    crate::advanced_protocols::Kind::Type,
-                                    k,
-                                );
-                            }
-                            k
-                        };
-                        self.kind_inferer()
-                            .register_type_constructor(type_name.as_str(), kind);
-                    }
-                }
+            // An imported signature can demand more declarations while its
+            // parameter frame is live. Keep each body's temporaries in its own
+            // call frame. All forms publish via define_type_in_current_module
+            // so a local constructor supersedes an ambient namesake (T0591).
+            match effective_body {
+                TypeDeclBody::Alias(aliased_type) => self.register_alias_type_body(type_decl, &type_name, aliased_type),
+                TypeDeclBody::Variant(_) => self.register_variant_type_body(type_decl, &type_name, publish_cases),
+                TypeDeclBody::Record(_) => self.register_record_type_body(type_decl, &type_name),
+                TypeDeclBody::Tuple(types) => self.register_tuple_type_body(type_decl, &type_name, types),
+                TypeDeclBody::Newtype(inner_type) => self.register_newtype_body(type_decl, &type_name, inner_type),
+                TypeDeclBody::Protocol(_) => self.register_protocol_type_body(type_decl, &type_name),
+                TypeDeclBody::Unit => self.register_unit_type_body(type_decl, &type_name),
+                TypeDeclBody::Inductive(_) => self.register_inductive_type_body(type_decl, &type_name),
+                TypeDeclBody::Coinductive(protocol_body) => self.register_coinductive_type_body(type_decl, &type_name, protocol_body),
+                TypeDeclBody::SigmaTuple(types) => self.register_sigma_tuple_type_body(type_decl, &type_name, types),
+                TypeDeclBody::Quotient { base, .. } => self.register_quotient_type_body(type_decl, &type_name, base),
             }
-            TypeDeclBody::Variant(_) => self.register_variant_type_body(type_decl, &type_name, publish_cases)?,
-            TypeDeclBody::Record(_) => self.register_record_type_body(type_decl, &type_name)?,
-            // ── DECLARED-NAME REGISTRATION GOES THROUGH THE MODULE PATH ──
-            // Every arm that registers the declared type under its own
-            // name does so via `define_type_in_current_module`, never
-            // `ctx.define_type` directly — the `Variant` and `Record`
-            // arms above through the helpers they delegate to, the
-            // tuple / newtype / alias arms below in place. That helper is what evicts the
-            // same-named AMBIENT variant-constructor shadow (T0591) and
-            // what records the name in `current_module_declared_types` for
-            // the E430 horizon; a branch that writes the flat map directly
-            // leaves a foreign stdlib variant free to answer for the name.
-            //
-            // Measured: only the 0- and 1-element tuple branches routed
-            // correctly, so a local `type Pair is (Int, Int)` lost `Pair(3, 4)`
-            // to `CoreTerm.Pair { fst: Heap<CoreTerm>, snd: Heap<CoreTerm> }`
-            // from core/verify/kernel_soundness/ — `expected 'Heap<CoreTerm>',
-            // found 'Int'` on a file that declares the type three lines above
-            // the call. The collision needed the arities to MATCH, which is
-            // why it looked like a spec-ordering problem rather than a
-            // resolution one: `type Fst is (Int, Int)` was fine, because the
-            // stdlib's `Fst` carries one field.
-            TypeDeclBody::Tuple(types) => {
-                // Tuple type declaration: type Point is (Float, Float);
-                // Single-element tuples are newtypes: type UserId is (Int);
-                // Zero-element tuples are unit wrappers: type Signal is ();
-                let type_list: Result<List<Type>> =
-                    types.iter().map(|t| self.ast_to_type(t)).collect();
-                let resolved_types = type_list?;
-
-                if resolved_types.is_empty() {
-                    // Zero-element "tuple" is a unit wrapper: type Signal is ();
-                    // This creates a distinct named type that wraps Unit
-                    let newtype_ty = Type::Named {
-                        path: Path::single(type_decl.name.clone()),
-                        args: List::new(),
-                    };
-                    // T0591: route through the module-aware path so the
-                    // same-name ambient variant-ctor shadow is evicted (a
-                    // stdlib variant like `CacheTtl.Seconds` otherwise
-                    // captured `Seconds(1.5)` and forced its Int payload).
-                    self.define_type_in_current_module(type_name.clone(), newtype_ty.clone());
-
-                    // Store inner type as Unit for coercion checks
-                    self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), Type::Unit);
-
-                    // Register constructor that takes no arguments: Signal: fn() -> Signal
-                    // This allows both `Signal()` and `()` coercion via newtype rules
-                    self.register_declared_nominal_constructor(type_decl, Some(List::new()))?;
-                } else if resolved_types.len() == 1 {
-                    // Single-element "tuple" is a newtype with constructor
-                    // type UserId is (Int); should allow UserId(42)
-                    let inner_type = resolved_types.first().cloned().unwrap_or(Type::Unit);
-
-                    // Create a Named type for the newtype (not an alias)
-                    let newtype_ty = Type::Named {
-                        path: Path::single(type_decl.name.clone()),
-                        args: List::new(),
-                    };
-                    // T0591: route through the module-aware path so the
-                    // same-name ambient variant-ctor shadow is evicted (a
-                    // stdlib variant like `CacheTtl.Seconds` otherwise
-                    // captured `Seconds(1.5)` and forced its Int payload).
-                    self.define_type_in_current_module(type_name.clone(), newtype_ty.clone());
-
-                    // Store inner type for field access (.0)
-                    self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), inner_type.clone());
-
-                    // Register constructor function: UserId: fn(Int) -> UserId
-                    self.register_declared_nominal_constructor(type_decl, Some(vec![inner_type].into_iter().collect()))?;
-                } else {
-                    // Multi-element tuple: create Named type with constructor
-                    let named_tuple_ty = Type::Named {
-                        path: Path::single(type_decl.name.clone()),
-                        args: List::new(),
-                    };
-                    self.define_type_in_current_module(type_name.clone(), named_tuple_ty.clone());
-
-                    // Store tuple fields for field access (.0, .1, .2)
-                    self.define_declared_type_metadata("__tuple_fields_", type_name.as_str(), Type::Tuple(resolved_types.clone()));
-
-                    // Register constructor function: Color: fn(Int, Int, Int) -> Color
-                    self.register_declared_nominal_constructor(type_decl, Some(resolved_types))?;
-                }
-            }
-            TypeDeclBody::Newtype(inner_type) => {
-                // Newtype: type UserId is Int;
-                // Register as a distinct named type (not just an alias)
-                // This gives the newtype its own type identity
-                let inner_resolved = self.ast_to_type(inner_type)?;
-
-                // Create the newtype as a Named type
-                let newtype_ty = Type::Named {
-                    path: Path::single(type_decl.name.clone()),
-                    args: List::new(),
-                };
-                self.define_type_in_current_module(type_name.clone(), newtype_ty.clone());
-
-                // Store the inner type for field access (.0)
-                self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), inner_resolved.clone());
-
-                // Register a constructor function: UserId: fn(Int) -> UserId
-                // This allows UserId(42) syntax
-                self.register_declared_nominal_constructor(type_decl, Some(vec![inner_resolved].into_iter().collect()))?;
-            }
-            TypeDeclBody::Protocol(_) => self.register_protocol_type_body(type_decl, &type_name)?,
-            TypeDeclBody::Unit => {
-                // Unit type (e.g., `type Empty;` or `type Signal is ();`)
-                // Register as Named type wrapping Unit
-                let ty = Type::Named {
-                    path: Path::single(type_decl.name.clone()),
-                    args: List::new(),
-                };
-                self.define_type_in_current_module(type_name.clone(), ty.clone());
-
-                // Store inner type as Unit for newtype coercion checks
-                // This allows `let s: Signal = ();` without explicit wrapping
-                self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), Type::Unit);
-
-                self.register_declared_nominal_constructor(type_decl, None)?;
-            }
-
-            TypeDeclBody::Inductive(_) => {
-                // Dependent type features (v2.0+) - register as named type for now
-                let ty = Type::Named {
-                    path: Path::single(type_decl.name.clone()),
-                    args: List::new(),
-                };
-                self.define_type_in_current_module(type_name.clone(), ty);
-            }
-            TypeDeclBody::Coinductive(protocol_body) => {
-                // Coinductive type — register named type and validate that the
-                // protocol body declares at least one destructor (observation method).
-                let ty = Type::Named {
-                    path: Path::single(type_decl.name.clone()),
-                    args: List::new(),
-                };
-                self.define_type_in_current_module(type_name.clone(), ty);
-
-                // Verify that every protocol item that is a function has an explicit
-                // return type declared (destructors must be typed observations).
-                for item in &protocol_body.items {
-                    use verum_ast::decl::ProtocolItemKind;
-                    if let ProtocolItemKind::Function { decl, .. } = &item.kind {
-                        if decl.return_type.is_none() {
-                            tracing::warn!(
-                                "coinductive type `{}`: destructor `{}` has no declared return type; \
-                                 observations should have explicit return types",
-                                type_name,
-                                decl.name.name
-                            );
-                        }
-                    }
-                }
-            }
-            TypeDeclBody::SigmaTuple(types) => {
-                // Dependent pair / sigma type (e.g., `type Interval is lo: Int, hi: Int where hi >= lo;`)
-                // The each sigma-binding element parses as
-                // `TypeKind::Refined { base, predicate }` with
-                // `predicate.binding = Some(field_name)`.
-                let element_types: List<Type> = types
-                    .iter()
-                    .map(|t| self.ast_to_type(t))
-                    .collect::<Result<_>>()?;
-
-                let ty = Type::Named {
-                    path: Path::single(type_decl.name.clone()),
-                    args: List::new(),
-                };
-                self.define_type_in_current_module(type_name.clone(), ty.clone());
-
-                // Store element types for tuple-like access
-                let inner_key = format!("__tuple_elements_{}", type_name);
-                self.ctx
-                    .define_type(inner_key.clone(), Type::Tuple(element_types));
-
-                // Also register named fields as struct fields for field access (e.g., iv.lo, iv.hi)
-                // Extract field names from the refined nodes' predicate binder.
-                let mut fields = indexmap::IndexMap::new();
-                for sigma_ty in types {
-                    if let verum_ast::ty::TypeKind::Refined {
-                        ref base,
-                        ref predicate,
-                    } = sigma_ty.kind
-                    {
-                        if let verum_common::Maybe::Some(ref name) = predicate.binding {
-                            let field_type = self.ast_to_type(base)?;
-                            fields.insert(name.name.clone(), field_type);
-                        }
-                    }
-                }
-                if !fields.is_empty() {
-                    self.define_declared_type_metadata(
-                        "__struct_fields_",
-                        type_name.as_str(),
-                        Type::Record(fields),
-                    );
-                }
-            }
-            TypeDeclBody::Quotient { base, .. } => {
-                // Honour `[types].quotient = false` from Verum.toml:
-                // reject the quotient declaration with a hard error
-                // citing the manifest. The pre-fix behaviour was
-                // unconditional alias registration regardless of the
-                // flag — meaning a project that disabled quotient
-                // types in its manifest still elaborated them
-                // silently. Since the equivalence relation is not
-                // yet enforced at runtime (T1-T phase 2 is partial),
-                // permitting quotient declarations under `quotient =
-                // false` would also let users believe the relation
-                // is checked when it isn't — a soundness gap.
-                if !self.quotient_enabled {
-                    return Err(TypeError::Other(verum_common::Text::from(format!(
-                        "type `{}` declares a quotient body but \
-                             `[types].quotient` is disabled in Verum.toml — \
-                             enable it to use HIT-based modular equivalence \
-                             types, or rewrite as a plain type alias to \
-                             the carrier",
-                        type_name.as_str()
-                    ))));
-                }
-                // T1-T phase 2: register the quotient type as an alias
-                // over its underlying carrier. Values of the quotient
-                // type are represented at runtime by values of the
-                // carrier; the equivalence relation is a compile-time
-                // constraint that the elaborator lowers to HIT path
-                // constructors when full dependent-type codegen lands.
-                //
-
-                // Registering as both (a) the named carrier in the
-                // type context AND (b) an alias to the base type in
-                // the unifier makes the quotient type resolvable from
-                // both name lookups and nominal-unification paths.
-                let base_resolved = self.ast_to_type(base)?;
-                self.declare_type_alias_target(type_name.clone(), base_resolved.clone());
-                self.unifier
-                    .register_type_alias(type_name.clone(), base_resolved.clone());
-                let ty = Type::Named {
-                    path: Path::single(type_decl.name.clone()),
-                    args: List::new(),
-                };
-                self.define_type_in_current_module(type_name.clone(), ty);
-            }
-        }
-
-        Ok(())
         })();
 
         self.finish_nominal_declaration_premises(previous_premises);
@@ -1203,6 +909,346 @@ impl TypeChecker {
         // to ensure it happens on BOTH success and error paths. This enables retry after failed
         // registration attempts (e.g., when a dependency like List wasn't available initially).
 
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn register_alias_type_body(
+        &mut self,
+        type_decl: &TypeDecl,
+        type_name: &Text,
+        aliased_type: &verum_ast::Type,
+    ) -> Result<()> {
+        // Register the type alias in the type context
+        let resolved_type = self.declared_alias_target(type_decl, aliased_type)?;
+
+        // CRITICAL: Store the RESOLVED type in the alias table, but store a NAMED type
+        // reference in type_defs. This ensures that when `Reducer<Int, Int>` is looked up:
+        // 1. resolve_type_name("Reducer") returns Type::Named { path: "Reducer", args: [] }
+        // 2. ast_to_type adds the args to get Type::Named { path: "Reducer", args: [Int, Int] }
+        // 3. normalize_type looks up the alias, builds substitution, and applies it
+        self.declare_type_alias_target(type_name.clone(), resolved_type.clone());
+        // Also register in the unifier for transparent alias unification
+        self.unifier
+            .register_type_alias(type_name.clone(), resolved_type.clone());
+
+        // Register type parameter names in the unifier for generic alias expansion.
+        // This enables IoResult<Text> -> Result<Text, StreamError> during unification.
+        self.register_source_alias_parameters(type_name, &type_decl.generics);
+
+        // For type_defs, store a Named type reference (not the resolved type)
+        // This preserves the indirection needed for generic alias substitution
+        let named_type = Type::Named {
+            path: Path::single(type_decl.name.clone()),
+            args: List::new(),
+        };
+        // Module-aware: register both unqualified (back-compat) AND
+        // fully-qualified so signatures inside this module always
+        // resolve their own types first, regardless of load order.
+        self.define_type_in_current_module(type_name.clone(), named_type);
+
+        // CRITICAL FIX: Register type parameters for generic type aliases
+        // This enables proper substitution when the alias is instantiated with concrete types
+        // E.g., for `type Reducer<A, R> is fn(R, A) -> R;`, we need __type_params_Reducer
+        // so that `Reducer<Int, Bool>` correctly substitutes A=Int, R=Bool
+        {
+            let arity = self
+                .register_declared_type_arity(type_name, &type_decl.generics)?;
+            // Register kind for this type constructor (stdlib-agnostic)
+            if arity > 0 {
+                use crate::kind_inference::KindInference;
+                let kind = if arity == 1 {
+                    crate::advanced_protocols::Kind::unary_constructor()
+                } else if arity == 2 {
+                    crate::advanced_protocols::Kind::binary_constructor()
+                } else {
+                    // N-ary: chain N arrows
+                    let mut k = crate::advanced_protocols::Kind::Type;
+                    for _ in 0..arity {
+                        k = crate::advanced_protocols::Kind::arrow(
+                            crate::advanced_protocols::Kind::Type,
+                            k,
+                        );
+                    }
+                    k
+                };
+                self.kind_inferer()
+                    .register_type_constructor(type_name.as_str(), kind);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn register_tuple_type_body(
+        &mut self,
+        type_decl: &TypeDecl,
+        type_name: &Text,
+        types: &[verum_ast::Type],
+    ) -> Result<()> {
+        // Tuple type declaration: type Point is (Float, Float);
+        // Single-element tuples are newtypes: type UserId is (Int);
+        // Zero-element tuples are unit wrappers: type Signal is ();
+        let type_list: Result<List<Type>> =
+            types.iter().map(|t| self.ast_to_type(t)).collect();
+        let resolved_types = type_list?;
+
+        if resolved_types.is_empty() {
+            // Zero-element "tuple" is a unit wrapper: type Signal is ();
+            // This creates a distinct named type that wraps Unit
+            let newtype_ty = Type::Named {
+                path: Path::single(type_decl.name.clone()),
+                args: List::new(),
+            };
+            // T0591: route through the module-aware path so the
+            // same-name ambient variant-ctor shadow is evicted (a
+            // stdlib variant like `CacheTtl.Seconds` otherwise
+            // captured `Seconds(1.5)` and forced its Int payload).
+            self.define_type_in_current_module(type_name.clone(), newtype_ty.clone());
+
+            // Store inner type as Unit for coercion checks
+            self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), Type::Unit);
+
+            // Register constructor that takes no arguments: Signal: fn() -> Signal
+            // This allows both `Signal()` and `()` coercion via newtype rules
+            self.register_declared_nominal_constructor(type_decl, Some(List::new()))?;
+        } else if resolved_types.len() == 1 {
+            // Single-element "tuple" is a newtype with constructor
+            // type UserId is (Int); should allow UserId(42)
+            let inner_type = resolved_types.first().cloned().unwrap_or(Type::Unit);
+
+            // Create a Named type for the newtype (not an alias)
+            let newtype_ty = Type::Named {
+                path: Path::single(type_decl.name.clone()),
+                args: List::new(),
+            };
+            // T0591: route through the module-aware path so the
+            // same-name ambient variant-ctor shadow is evicted (a
+            // stdlib variant like `CacheTtl.Seconds` otherwise
+            // captured `Seconds(1.5)` and forced its Int payload).
+            self.define_type_in_current_module(type_name.clone(), newtype_ty.clone());
+
+            // Store inner type for field access (.0)
+            self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), inner_type.clone());
+
+            // Register constructor function: UserId: fn(Int) -> UserId
+            self.register_declared_nominal_constructor(type_decl, Some(vec![inner_type].into_iter().collect()))?;
+        } else {
+            // Multi-element tuple: create Named type with constructor
+            let named_tuple_ty = Type::Named {
+                path: Path::single(type_decl.name.clone()),
+                args: List::new(),
+            };
+            self.define_type_in_current_module(type_name.clone(), named_tuple_ty.clone());
+
+            // Store tuple fields for field access (.0, .1, .2)
+            self.define_declared_type_metadata("__tuple_fields_", type_name.as_str(), Type::Tuple(resolved_types.clone()));
+
+            // Register constructor function: Color: fn(Int, Int, Int) -> Color
+            self.register_declared_nominal_constructor(type_decl, Some(resolved_types))?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn register_newtype_body(
+        &mut self,
+        type_decl: &TypeDecl,
+        type_name: &Text,
+        inner_type: &verum_ast::Type,
+    ) -> Result<()> {
+        // Newtype: type UserId is Int;
+        // Register as a distinct named type (not just an alias)
+        // This gives the newtype its own type identity
+        let inner_resolved = self.ast_to_type(inner_type)?;
+
+        // Create the newtype as a Named type
+        let newtype_ty = Type::Named {
+            path: Path::single(type_decl.name.clone()),
+            args: List::new(),
+        };
+        self.define_type_in_current_module(type_name.clone(), newtype_ty.clone());
+
+        // Store the inner type for field access (.0)
+        self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), inner_resolved.clone());
+
+        // Register a constructor function: UserId: fn(Int) -> UserId
+        // This allows UserId(42) syntax
+        self.register_declared_nominal_constructor(type_decl, Some(vec![inner_resolved].into_iter().collect()))?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn register_unit_type_body(
+        &mut self,
+        type_decl: &TypeDecl,
+        type_name: &Text,
+    ) -> Result<()> {
+        // Unit type (e.g., `type Empty;` or `type Signal is ();`)
+        // Register as Named type wrapping Unit
+        let ty = Type::Named {
+            path: Path::single(type_decl.name.clone()),
+            args: List::new(),
+        };
+        self.define_type_in_current_module(type_name.clone(), ty.clone());
+
+        // Store inner type as Unit for newtype coercion checks
+        // This allows `let s: Signal = ();` without explicit wrapping
+        self.define_declared_type_metadata("__newtype_inner_", type_name.as_str(), Type::Unit);
+
+        self.register_declared_nominal_constructor(type_decl, None)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn register_inductive_type_body(
+        &mut self,
+        type_decl: &TypeDecl,
+        type_name: &Text,
+    ) -> Result<()> {
+        // Dependent type features (v2.0+) - register as named type for now
+        let ty = Type::Named {
+            path: Path::single(type_decl.name.clone()),
+            args: List::new(),
+        };
+        self.define_type_in_current_module(type_name.clone(), ty);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn register_coinductive_type_body(
+        &mut self,
+        type_decl: &TypeDecl,
+        type_name: &Text,
+        protocol_body: &verum_ast::decl::ProtocolBody,
+    ) -> Result<()> {
+        // Coinductive type — register named type and validate that the
+        // protocol body declares at least one destructor (observation method).
+        let ty = Type::Named {
+            path: Path::single(type_decl.name.clone()),
+            args: List::new(),
+        };
+        self.define_type_in_current_module(type_name.clone(), ty);
+
+        // Verify that every protocol item that is a function has an explicit
+        // return type declared (destructors must be typed observations).
+        for item in &protocol_body.items {
+            use verum_ast::decl::ProtocolItemKind;
+            if let ProtocolItemKind::Function { decl, .. } = &item.kind {
+                if decl.return_type.is_none() {
+                    tracing::warn!(
+                        "coinductive type `{}`: destructor `{}` has no declared return type; \
+                         observations should have explicit return types",
+                        type_name,
+                        decl.name.name
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn register_sigma_tuple_type_body(
+        &mut self,
+        type_decl: &TypeDecl,
+        type_name: &Text,
+        types: &[verum_ast::Type],
+    ) -> Result<()> {
+        // Dependent pair / sigma type (e.g., `type Interval is lo: Int, hi: Int where hi >= lo;`)
+        // The each sigma-binding element parses as
+        // `TypeKind::Refined { base, predicate }` with
+        // `predicate.binding = Some(field_name)`.
+        let element_types: List<Type> = types
+            .iter()
+            .map(|t| self.ast_to_type(t))
+            .collect::<Result<_>>()?;
+
+        let ty = Type::Named {
+            path: Path::single(type_decl.name.clone()),
+            args: List::new(),
+        };
+        self.define_type_in_current_module(type_name.clone(), ty.clone());
+
+        // Store element types for tuple-like access
+        let inner_key = format!("__tuple_elements_{}", type_name);
+        self.ctx
+            .define_type(inner_key.clone(), Type::Tuple(element_types));
+
+        // Also register named fields as struct fields for field access (e.g., iv.lo, iv.hi)
+        // Extract field names from the refined nodes' predicate binder.
+        let mut fields = indexmap::IndexMap::new();
+        for sigma_ty in types {
+            if let verum_ast::ty::TypeKind::Refined {
+                ref base,
+                ref predicate,
+            } = sigma_ty.kind
+            {
+                if let verum_common::Maybe::Some(ref name) = predicate.binding {
+                    let field_type = self.ast_to_type(base)?;
+                    fields.insert(name.name.clone(), field_type);
+                }
+            }
+        }
+        if !fields.is_empty() {
+            self.define_declared_type_metadata(
+                "__struct_fields_",
+                type_name.as_str(),
+                Type::Record(fields),
+            );
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn register_quotient_type_body(
+        &mut self,
+        type_decl: &TypeDecl,
+        type_name: &Text,
+        base: &verum_ast::Type,
+    ) -> Result<()> {
+        // Honour `[types].quotient = false` from Verum.toml:
+        // reject the quotient declaration with a hard error
+        // citing the manifest. The pre-fix behaviour was
+        // unconditional alias registration regardless of the
+        // flag — meaning a project that disabled quotient
+        // types in its manifest still elaborated them
+        // silently. Since the equivalence relation is not
+        // yet enforced at runtime (T1-T phase 2 is partial),
+        // permitting quotient declarations under `quotient =
+        // false` would also let users believe the relation
+        // is checked when it isn't — a soundness gap.
+        if !self.quotient_enabled {
+            return Err(TypeError::Other(verum_common::Text::from(format!(
+                "type `{}` declares a quotient body but \
+                     `[types].quotient` is disabled in Verum.toml — \
+                     enable it to use HIT-based modular equivalence \
+                     types, or rewrite as a plain type alias to \
+                     the carrier",
+                type_name.as_str()
+            ))));
+        }
+        // T1-T phase 2: register the quotient type as an alias
+        // over its underlying carrier. Values of the quotient
+        // type are represented at runtime by values of the
+        // carrier; the equivalence relation is a compile-time
+        // constraint that the elaborator lowers to HIT path
+        // constructors when full dependent-type codegen lands.
+        //
+
+        // Registering as both (a) the named carrier in the
+        // type context AND (b) an alias to the base type in
+        // the unifier makes the quotient type resolvable from
+        // both name lookups and nominal-unification paths.
+        let base_resolved = self.ast_to_type(base)?;
+        self.declare_type_alias_target(type_name.clone(), base_resolved.clone());
+        self.unifier
+            .register_type_alias(type_name.clone(), base_resolved.clone());
+        let ty = Type::Named {
+            path: Path::single(type_decl.name.clone()),
+            args: List::new(),
+        };
+        self.define_type_in_current_module(type_name.clone(), ty);
         Ok(())
     }
 

@@ -10058,6 +10058,398 @@ impl TypeChecker {
         }
     }
 
+    fn check_typed_let_initializer(
+        &mut self,
+        ty_ast: &verum_ast::Type,
+        val: &Expr,
+    ) -> Result<(Type, Maybe<Heap<TypeScheme>>)> {
+        #[cfg(debug_assertions)]
+        {
+            // #[cfg(debug_assertions)]
+            // eprintln!("[DEBUG] Let: calling ast_to_type");
+            use std::io::Write;
+            let _ = std::io::stderr().flush();
+        }
+        let expected = self.declared_type(ty_ast)?;
+        #[cfg(debug_assertions)]
+        {
+            // #[cfg(debug_assertions)]
+            // eprintln!("[DEBUG] Let: ast_to_type returned, calling check_expr");
+            use std::io::Write;
+            let _ = std::io::stderr().flush();
+        }
+        // Use check_expr to propagate expected type into the expression
+        let value_result = self.check_expr(val, &expected)?;
+        let value_ty = value_result.ty;
+        self.check_binding_compatibility(&value_ty, &expected, val.span)?;
+
+        // =====================================================================
+        // REFINEMENT CHECK: Verify value satisfies refinement predicate
+        // Spec: L1-core/dependent/003_sigma_fail — sigma constraint violations
+        // =====================================================================
+        // When the expected type is a refinement type (e.g., Natural = Int{>= 0}),
+        // check that the value expression satisfies the predicate.
+        // This catches violations like `let x: Natural = -5` at compile time.
+        {
+            let check_ty = self.normalize_type(&expected);
+            if let Type::Refined {
+                ref base,
+                ref predicate,
+            } = check_ty
+            {
+                let refinement_type = crate::refinement::RefinementType {
+                    base_type: (**base).clone(),
+                    predicate: predicate.clone(),
+                    span: val.span,
+                };
+                match self.check_refinement_with_evidence(val, &refinement_type) {
+                    Ok(crate::refinement::VerificationResult::Valid) => {
+                        // Predicate satisfied — continue
+                    }
+                    Ok(crate::refinement::VerificationResult::Invalid {
+                        ..
+                    }) => {
+                        // Only report error if syntactic evaluator confirms
+                        if let verum_common::Maybe::Some(
+                            crate::refinement::VerificationResult::Invalid {
+                                ..
+                            },
+                        ) = self.refinement.syntactic_check_only(val, predicate)
+                        {
+                            let pred_text = format!("{}", predicate);
+                            return Err(TypeError::RefinementFailed {
+                                predicate: verum_common::Text::from(pred_text),
+                                span: val.span,
+                            });
+                        }
+                    }
+                    // Unknown or Err — gradual verification
+                    _ => {}
+                }
+            }
+        }
+
+        Ok((expected, value_result.qualified_constructor))
+    }
+
+    // An initializer can contain another block of statements. Keep the scheme,
+    // origin and pattern work off the stack until its expression has returned.
+    #[inline(never)]
+    fn finish_let_binding(
+        &mut self,
+        pattern: &Pattern,
+        val: &Expr,
+        stmt_span: Span,
+        annotated: bool,
+        actual_ty: Type,
+        qualified_constructor: Maybe<Heap<TypeScheme>>,
+    ) -> Result<()> {
+        // CRITICAL: Apply unifier to resolve type variables before generalizing
+        // Without this, type variables like τ39 (unified with Handle) would be
+        // quantified over, causing instantiate() to create new fresh variables
+        // that lose the unification information.
+        let resolved_ty = self.unifier.try_apply(&actual_ty, val.span)?;
+        if matches!(pattern.kind, verum_ast::PatternKind::Wildcard) {
+            self.check_discarded_linear_result(&resolved_ty, val.span)?;
+        }
+        if let ExprKind::Path(path) = &val.kind && let Some(ident) = path.as_ident()
+            && !self.is_reference_type(&resolved_ty)
+        {
+            self.check_borrowed_move(&ident.name, &resolved_ty, val.span)?;
+        }
+
+        // =====================================================================
+        // E320: Check stack allocation size
+        // Spec: L0-critical/memory-safety/buffer_overflow/no_stack_overflow.vr
+        // =====================================================================
+        // Prevent stack overflow by rejecting allocations that exceed safe limit.
+        // Large allocations should use Heap<T> instead.
+        self.check_stack_allocation_size(&resolved_ty, stmt_span)?;
+
+        // =========================================================================
+        // HOF TYPE INFERENCE FIX: Keep closures with unresolved type vars monomorphic
+        // =========================================================================
+        // For higher-order functions to work without explicit type annotations,
+        // closures with unresolved type variables should NOT be generalized.
+        // If we generalize, instantiate() creates NEW type variables at call sites,
+        // and the original type variables in the type registry never get resolved.
+        //
+
+        // Example: let apply = |f, x| f(x);
+        // - Closure has type fn(T1, T2) -> T3 with fresh TypeVars
+        // - If we generalize: ∀T1,T2,T3. fn(T1,T2) -> T3
+        // - At apply(double, 21): instantiate creates fn(T100,T101) -> T102
+        // - Unification updates T100,T101,T102 but NOT T1,T2,T3
+        // - Type registry entry (keyed by closure span) still has T1,T2,T3
+        //
+
+        // By keeping the closure monomorphic, the SAME type variables (T1,T2,T3)
+        // are used at both definition and call sites, so unification works.
+        // =========================================================================
+        let is_closure_with_unresolved_vars =
+            matches!(&val.kind, ExprKind::Closure { .. })
+                && !resolved_ty.free_vars().is_empty();
+
+        // CRITICAL FIX: Mutable bindings with unresolved type vars must stay
+        // monomorphic. Otherwise `let mut m = Map.new()` creates a polymorphic
+        // type forall K V. Map<K,V>, and each usage gets fresh type vars.
+        // Then `m.insert("a", 1)` unifies fresh vars but `m.get("a")` creates
+        // new fresh vars that are NOT unified — returns `_` instead of `Int`.
+        // Same principle as the closure fix: same type vars at all use sites.
+        let is_mutable_binding = matches!(
+            &pattern.kind,
+            verum_ast::PatternKind::Ident { mutable: true, .. }
+        );
+        let is_mutable_with_unresolved_vars =
+            is_mutable_binding && !resolved_ty.free_vars().is_empty();
+
+        // VALUE RESTRICTION (T0701/T0585, the ML discipline the
+        // closure and mut carve-outs above approximated): a
+        // NON-VALUE RHS (call, method chain, match, …) whose
+        // type still carries free inference vars binds
+        // MONOMORPHIC.  Generalizing a computation's fresh
+        // vars disconnects them from every later use — each
+        // use instantiates NEW vars, so `let max = xs.min();
+        // assert_eq(max, Maybe.Some(1))` never constrains the
+        // let-time var and the end-of-fn ambiguity judge
+        // reports a phantom E404 (`None(Unit) | Some(_)`,
+        // measured ×9 on base/iterator).  Syntactic VALUES
+        // (bare paths referencing polymorphic functions)
+        // keep let-polymorphism — `let f = identity;` still
+        // generalizes; closures were already forced mono.
+        let is_nonvalue_with_unresolved_vars = !matches!(
+            &val.kind,
+            ExprKind::Path(_) | ExprKind::Closure { .. }
+        ) && !resolved_ty.free_vars().is_empty();
+
+        // An immutable alias keeps the exact declared callable as well
+        // as quantified values. Generalizing only its type loses
+        // body authority, levels and obligations.
+        let aliased_scheme = if !is_mutable_binding
+            && (!annotated || matches!(&resolved_ty, Type::Function { .. }))
+        {
+            let source = super::write_places::unparen(val);
+            let direct = matches!(pattern.kind, verum_ast::PatternKind::Ident {
+                mutable: false, by_ref: false, subpattern: None, ..
+            });
+            // A field can be an arbitrary callable. Only the selected
+            // data declaration can identify it as a constructor.
+            let selected = match (&source.kind, qualified_constructor) {
+                (ExprKind::Field { .. } | ExprKind::Path(_), Some(scheme)) => Some(*scheme),
+                (ExprKind::Path(path), None) => {
+                    let name = self.path_to_string(path);
+                    self.callee_scheme_with_mount_authority(name.as_str())
+                        .filter(|scheme| path.as_ident().is_some() || !scheme.is_constructor_callable())
+                }
+                _ => None,
+            };
+            selected.and_then(|scheme| {
+                let constructor = scheme.is_constructor_callable();
+                if constructor && !direct {
+                    None
+                } else if annotated {
+                    self.monomorphic_source_alias(&scheme, &resolved_ty, source.span)
+                } else {
+                    (constructor || scheme.callable_source.is_some() || scheme.returned_value.is_some()
+                        || !scheme.vars.is_empty() || !scheme.universe_parameters().is_empty())
+                        .then_some(scheme)
+                }
+            })
+        } else { None };
+
+        // AMBIGUITY-E404-1 (T0585): an un-annotated binding whose
+        // value type still carries free inference vars HERE is an
+        // ambiguity CANDIDATE — judged at the end of the enclosing
+        // function, where flow inference has had every chance to
+        // constrain the vars (`let m = Map.new(); m.insert(1,2)`
+        // must stay legal). Ident patterns only: `_` binds
+        // nothing, and destructuring shapes get their ambiguity
+        // from the scrutinee's own expression errors.
+        if !resolved_ty.free_vars().is_empty()
+            && aliased_scheme.is_none()
+            && let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind
+        {
+            self.pending_ambiguity.push((
+                name.name.clone(),
+                stmt_span,
+                resolved_ty.clone(),
+            ));
+        }
+
+        let mut scheme = if let Some(scheme) = aliased_scheme {
+            if !annotated {
+                self.retain_polymorphic_alias_receiver_results(&scheme, val.span);
+            }
+            scheme
+        } else if is_closure_with_unresolved_vars
+            || is_mutable_with_unresolved_vars
+            || is_nonvalue_with_unresolved_vars
+        {
+            // Keep monomorphic so unification at call sites updates the
+            // same type variables that are in the type registry
+            TypeScheme::mono(resolved_ty)
+        } else {
+            // Normal let-polymorphism for non-closures or fully resolved closures
+            self.ctx.env.generalize(resolved_ty)
+        };
+
+        // Resolve the initializer before introducing its pattern. Even
+        // a same-named outer binding denotes a different owner.
+        scheme.local_closure_site = if matches!(pattern.kind, verum_ast::PatternKind::Ident {
+            mutable: false, by_ref: false, subpattern: None, ..
+        }) && matches!(scheme.ty, Type::Function { .. }) && scheme.vars.is_empty() {
+            let mut source = val;
+            while let ExprKind::Paren(inner) = &source.kind { source = inner; }
+            match &source.kind {
+                ExprKind::Closure { .. } if !source.span.is_empty() => Some(source.span),
+                ExprKind::Path(path) => path.as_ident()
+                    .and_then(|name| self.ctx.env.lookup(name.name.as_str()))
+                    .and_then(|binding| binding.local_closure_site),
+                _ => None,
+            }
+        } else { None };
+        scheme.returns_shared_capture = !is_mutable_binding
+            && matches!(scheme.ty, Type::Function { .. })
+            && self.is_stored_shared_reference_callable(val);
+        scheme.lending_callable_fields = self.lending_callable_fields(val);
+        if !is_mutable_binding {
+            scheme.independent_callable_fields = self.independent_callable_fields(val);
+            if let Some(body) = self.closed_closure_returned_value(val) {
+                scheme.returned_value = Some(Shared::new(body));
+            }
+            if matches!(scheme.ty, Type::Function { .. }) {
+                scheme.payload_only_callback_inputs = self.callback_payload_inputs(val, &scheme.ty);
+                scheme.readonly_callback_captures = self.callable_has_readonly_captures(val);
+            }
+        }
+        // Resolve an alias while its initializer's lexical bindings
+        // are still visible (the new pattern may shadow one).
+        let mut literal_loans = List::new();
+        let origin = if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
+            if let Some(mutable) = self.reference_mode(&scheme.ty, val.span)? {
+                self.bind_reference_result(val, &name.name, !mutable)?
+            } else if !is_mutable_binding
+                && let Some(element) = self.writable_raw_element(&scheme.ty, val.span)
+            {
+                self.raw_store_destinations(val, &element)
+                    .map(|targets| crate::context::ReferenceOrigin::RawAddress(targets.into_boxed_slice()))
+            } else {
+                self.bind_aggregate_result(val, &scheme.ty, &mut literal_loans)?
+            }
+        } else { None };
+        let moved = self.destructured_let_origins(pattern, val, &scheme.ty)?;
+        // A direct transfer can precede the call that determines
+        // the input type. Resolve the source before installing a
+        // new lexical binding, including one with the same name.
+        let transfer = match (&pattern.kind, &scheme.ty) {
+            (verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. }, Type::Var(var)) =>
+                super::write_places::lexical_place_root(val)
+                    .and_then(|root| self.affine_tracker.inferred_origin(root))
+                    .map(|(owner, end)| (&name.name, *var, owner, end)),
+            _ => None,
+        };
+        // Record a small raw EqTerm alias only when this checker
+        // has actually encountered propositional equality types
+        // (`Type::Eq`). Non-HoTT modules pay a single branch check,
+        // and storing raw bounded terms avoids O(2^n) expansion
+        // across long `let` chains.
+        let let_eq_binding = if self.seen_eq_type.get()
+            && let verum_ast::PatternKind::Ident {
+                name,
+                mutable: false,
+                by_ref: false,
+                subpattern: None,
+            } = &pattern.kind
+        {
+            let term = crate::expr_to_eqterm::expr_to_eq_term_bounded(val, 64);
+            if !crate::expr_to_eqterm::is_opaque_eq_term(&term)
+                && !crate::expr_to_eqterm::eq_term_mentions_var(&term, &name.name)
+            {
+                Some((name.name.clone(), term))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let constant = self.constant_family_body(val, &scheme.ty);
+        self.bind_pattern_from_value(pattern, scheme.clone(), val)?;
+        if let Some(carrier) = constant
+            && let verum_ast::PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind
+            && let Some(place) = self.ctx.env.record_source(&name.name, false)
+        {
+            self.source_type_registration.constant_families.insert(place.binding, carrier);
+        }
+        if let Some((eq_name, eq_term)) = let_eq_binding {
+            self.ctx.env.insert_eq_term_binding(eq_name, eq_term);
+        }
+        if let Some((name, var, owner, end)) = transfer
+            && self.borrow_tracker.current_closure_id() == Some(owner)
+            && self.affine_tracker.get_binding_resource_kind(name).is_none()
+        {
+            self.affine_tracker.bind_inferred_input(name, var, pattern.span, owner, end);
+        }
+        for (name, origin) in moved {
+            self.ctx.env.set_reference_origin(&name, origin);
+        }
+        self.record_split_slice_bindings(pattern, val, &scheme.ty);
+        if let (Some(origin), verum_ast::PatternKind::Ident { name, .. }) = (origin, &pattern.kind) {
+            self.ctx.env.set_stored_origin(&name.name, origin, literal_loans);
+        }
+
+        // MLS Phase 2b-Followup propagation (#292):
+        // when binding `let x = expr;`, compute the
+        // expression's classification and seed the
+        // sidecar so `x`'s classification reflects its
+        // source. Only fires for Ident patterns at the
+        // top level — destructuring patterns are
+        // #292-Patterns scope (each sub-binding tracks
+        // independently).
+        //
+
+        // The lattice's `Public` identity means
+        // unclassified expressions don't pollute the
+        // sparse map: `let y = 42;` doesn't create a
+        // sidecar entry, only `let secret = secret_arg;`
+        // does.
+        if let verum_ast::pattern::PatternKind::Ident { name, .. } = &pattern.kind {
+            let level = self.expr_classification(val);
+            if level != verum_common::mls::MlsLevel::Public {
+                self.classification_map.insert(name.name.clone(), level);
+            }
+        }
+
+        // =====================================================================
+        // NLL: Link reference holders to their borrows
+        // Spec: L0-critical/reference_system/access_rules/ref_scope_valid
+        // =====================================================================
+        // If the value is a reference expression and we just created a borrow,
+        // link the bound variable to that borrow for NLL tracking.
+        // This enables `*ref_val` to release the borrow of the referenced variable.
+        if let verum_ast::pattern::PatternKind::Ident { name, mutable, .. } =
+            &pattern.kind
+        {
+            // Check if we have a pending borrow to link
+            if self.borrow_tracker.has_last_borrow() {
+                self.borrow_tracker
+                    .link_holder_to_last_borrow(name.name.as_str());
+            }
+            // Track mutable bindings for static bounds check bypass
+            if *mutable {
+                self.mutable_bindings.insert(name.name.to_string());
+            }
+        }
+
+        // =====================================================================
+        // DEFINITE ASSIGNMENT: Mark as fully initialized when value is provided
+        // Spec: L0-critical/memory-safety/uninitialized
+        // =====================================================================
+        if let verum_ast::pattern::PatternKind::Ident { name, .. } = &pattern.kind {
+            self.init_tracker.register_initialized(name.name.as_str());
+        }
+        Ok(())
+    }
+
     /// Inner implementation of check_stmt
     fn check_stmt_inner(&mut self, stmt: &Stmt) -> Result<bool> {
         match &stmt.kind {
@@ -10147,73 +10539,7 @@ impl TypeChecker {
                         let _ = std::io::stderr().flush();
                     }
                     let (actual_ty, qualified_constructor) = if let Some(ty_ast) = ty {
-                        #[cfg(debug_assertions)]
-                        {
-                            // #[cfg(debug_assertions)]
-                            // eprintln!("[DEBUG] Let: calling ast_to_type");
-                            use std::io::Write;
-                            let _ = std::io::stderr().flush();
-                        }
-                        let expected = self.declared_type(ty_ast)?;
-                        #[cfg(debug_assertions)]
-                        {
-                            // #[cfg(debug_assertions)]
-                            // eprintln!("[DEBUG] Let: ast_to_type returned, calling check_expr");
-                            use std::io::Write;
-                            let _ = std::io::stderr().flush();
-                        }
-                        // Use check_expr to propagate expected type into the expression
-                        let value_result = self.check_expr(val, &expected)?;
-                        let value_ty = value_result.ty;
-                        self.check_binding_compatibility(&value_ty, &expected, val.span)?;
-
-                        // =====================================================================
-                        // REFINEMENT CHECK: Verify value satisfies refinement predicate
-                        // Spec: L1-core/dependent/003_sigma_fail — sigma constraint violations
-                        // =====================================================================
-                        // When the expected type is a refinement type (e.g., Natural = Int{>= 0}),
-                        // check that the value expression satisfies the predicate.
-                        // This catches violations like `let x: Natural = -5` at compile time.
-                        {
-                            let check_ty = self.normalize_type(&expected);
-                            if let Type::Refined {
-                                ref base,
-                                ref predicate,
-                            } = check_ty
-                            {
-                                let refinement_type = crate::refinement::RefinementType {
-                                    base_type: (**base).clone(),
-                                    predicate: predicate.clone(),
-                                    span: val.span,
-                                };
-                                match self.check_refinement_with_evidence(val, &refinement_type) {
-                                    Ok(crate::refinement::VerificationResult::Valid) => {
-                                        // Predicate satisfied — continue
-                                    }
-                                    Ok(crate::refinement::VerificationResult::Invalid {
-                                        ..
-                                    }) => {
-                                        // Only report error if syntactic evaluator confirms
-                                        if let verum_common::Maybe::Some(
-                                            crate::refinement::VerificationResult::Invalid {
-                                                ..
-                                            },
-                                        ) = self.refinement.syntactic_check_only(val, predicate)
-                                        {
-                                            let pred_text = format!("{}", predicate);
-                                            return Err(TypeError::RefinementFailed {
-                                                predicate: verum_common::Text::from(pred_text),
-                                                span: val.span,
-                                            });
-                                        }
-                                    }
-                                    // Unknown or Err — gradual verification
-                                    _ => {}
-                                }
-                            }
-                        }
-
-                        (expected, value_result.qualified_constructor)
+                        self.check_typed_let_initializer(ty_ast, val)?
                     } else {
                         // No type annotation - synthesize the type
                         #[cfg(debug_assertions)]
@@ -10227,309 +10553,14 @@ impl TypeChecker {
                         (value_result.ty.into_storage_type(), value_result.qualified_constructor)
                     };
 
-                    // CRITICAL: Apply unifier to resolve type variables before generalizing
-                    // Without this, type variables like τ39 (unified with Handle) would be
-                    // quantified over, causing instantiate() to create new fresh variables
-                    // that lose the unification information.
-                    let resolved_ty = self.unifier.try_apply(&actual_ty, val.span)?;
-                    if matches!(pattern.kind, verum_ast::PatternKind::Wildcard) {
-                        self.check_discarded_linear_result(&resolved_ty, val.span)?;
-                    }
-                    if let ExprKind::Path(path) = &val.kind && let Some(ident) = path.as_ident()
-                        && !self.is_reference_type(&resolved_ty)
-                    {
-                        self.check_borrowed_move(&ident.name, &resolved_ty, val.span)?;
-                    }
-
-                    // =====================================================================
-                    // E320: Check stack allocation size
-                    // Spec: L0-critical/memory-safety/buffer_overflow/no_stack_overflow.vr
-                    // =====================================================================
-                    // Prevent stack overflow by rejecting allocations that exceed safe limit.
-                    // Large allocations should use Heap<T> instead.
-                    self.check_stack_allocation_size(&resolved_ty, stmt.span)?;
-
-                    // =========================================================================
-                    // HOF TYPE INFERENCE FIX: Keep closures with unresolved type vars monomorphic
-                    // =========================================================================
-                    // For higher-order functions to work without explicit type annotations,
-                    // closures with unresolved type variables should NOT be generalized.
-                    // If we generalize, instantiate() creates NEW type variables at call sites,
-                    // and the original type variables in the type registry never get resolved.
-                    //
-
-                    // Example: let apply = |f, x| f(x);
-                    // - Closure has type fn(T1, T2) -> T3 with fresh TypeVars
-                    // - If we generalize: ∀T1,T2,T3. fn(T1,T2) -> T3
-                    // - At apply(double, 21): instantiate creates fn(T100,T101) -> T102
-                    // - Unification updates T100,T101,T102 but NOT T1,T2,T3
-                    // - Type registry entry (keyed by closure span) still has T1,T2,T3
-                    //
-
-                    // By keeping the closure monomorphic, the SAME type variables (T1,T2,T3)
-                    // are used at both definition and call sites, so unification works.
-                    // =========================================================================
-                    let is_closure_with_unresolved_vars =
-                        matches!(&val.kind, ExprKind::Closure { .. })
-                            && !resolved_ty.free_vars().is_empty();
-
-                    // CRITICAL FIX: Mutable bindings with unresolved type vars must stay
-                    // monomorphic. Otherwise `let mut m = Map.new()` creates a polymorphic
-                    // type forall K V. Map<K,V>, and each usage gets fresh type vars.
-                    // Then `m.insert("a", 1)` unifies fresh vars but `m.get("a")` creates
-                    // new fresh vars that are NOT unified — returns `_` instead of `Int`.
-                    // Same principle as the closure fix: same type vars at all use sites.
-                    let is_mutable_binding = matches!(
-                        &pattern.kind,
-                        verum_ast::PatternKind::Ident { mutable: true, .. }
-                    );
-                    let is_mutable_with_unresolved_vars =
-                        is_mutable_binding && !resolved_ty.free_vars().is_empty();
-
-                    // VALUE RESTRICTION (T0701/T0585, the ML discipline the
-                    // closure and mut carve-outs above approximated): a
-                    // NON-VALUE RHS (call, method chain, match, …) whose
-                    // type still carries free inference vars binds
-                    // MONOMORPHIC.  Generalizing a computation's fresh
-                    // vars disconnects them from every later use — each
-                    // use instantiates NEW vars, so `let max = xs.min();
-                    // assert_eq(max, Maybe.Some(1))` never constrains the
-                    // let-time var and the end-of-fn ambiguity judge
-                    // reports a phantom E404 (`None(Unit) | Some(_)`,
-                    // measured ×9 on base/iterator).  Syntactic VALUES
-                    // (bare paths referencing polymorphic functions)
-                    // keep let-polymorphism — `let f = identity;` still
-                    // generalizes; closures were already forced mono.
-                    let is_nonvalue_with_unresolved_vars = !matches!(
-                        &val.kind,
-                        ExprKind::Path(_) | ExprKind::Closure { .. }
-                    ) && !resolved_ty.free_vars().is_empty();
-
-                    // An immutable alias keeps the exact declared callable as well
-                    // as quantified values. Generalizing only its type loses
-                    // body authority, levels and obligations.
-                    let aliased_scheme = if !is_mutable_binding
-                        && (ty.is_none() || matches!(&resolved_ty, Type::Function { .. }))
-                    {
-                        let source = super::write_places::unparen(val);
-                        let direct = matches!(pattern.kind, verum_ast::PatternKind::Ident {
-                            mutable: false, by_ref: false, subpattern: None, ..
-                        });
-                        // A field can be an arbitrary callable. Only the selected
-                        // data declaration can identify it as a constructor.
-                        let selected = match (&source.kind, qualified_constructor) {
-                            (ExprKind::Field { .. } | ExprKind::Path(_), Some(scheme)) => Some(*scheme),
-                            (ExprKind::Path(path), None) => {
-                                let name = self.path_to_string(path);
-                                self.callee_scheme_with_mount_authority(name.as_str())
-                                    .filter(|scheme| path.as_ident().is_some() || !scheme.is_constructor_callable())
-                            }
-                            _ => None,
-                        };
-                        selected.and_then(|scheme| {
-                            let constructor = scheme.is_constructor_callable();
-                            if constructor && !direct {
-                                None
-                            } else if ty.is_some() {
-                                self.monomorphic_source_alias(&scheme, &resolved_ty, source.span)
-                            } else {
-                                (constructor || scheme.callable_source.is_some() || scheme.returned_value.is_some()
-                                    || !scheme.vars.is_empty() || !scheme.universe_parameters().is_empty())
-                                    .then_some(scheme)
-                            }
-                        })
-                    } else { None };
-
-                    // AMBIGUITY-E404-1 (T0585): an un-annotated binding whose
-                    // value type still carries free inference vars HERE is an
-                    // ambiguity CANDIDATE — judged at the end of the enclosing
-                    // function, where flow inference has had every chance to
-                    // constrain the vars (`let m = Map.new(); m.insert(1,2)`
-                    // must stay legal). Ident patterns only: `_` binds
-                    // nothing, and destructuring shapes get their ambiguity
-                    // from the scrutinee's own expression errors.
-                    if !resolved_ty.free_vars().is_empty()
-                        && aliased_scheme.is_none()
-                        && let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind
-                    {
-                        self.pending_ambiguity.push((
-                            name.name.clone(),
-                            stmt.span,
-                            resolved_ty.clone(),
-                        ));
-                    }
-
-                    let mut scheme = if let Some(scheme) = aliased_scheme {
-                        if ty.is_none() {
-                            self.retain_polymorphic_alias_receiver_results(&scheme, val.span);
-                        }
-                        scheme
-                    } else if is_closure_with_unresolved_vars
-                        || is_mutable_with_unresolved_vars
-                        || is_nonvalue_with_unresolved_vars
-                    {
-                        // Keep monomorphic so unification at call sites updates the
-                        // same type variables that are in the type registry
-                        TypeScheme::mono(resolved_ty)
-                    } else {
-                        // Normal let-polymorphism for non-closures or fully resolved closures
-                        self.ctx.env.generalize(resolved_ty)
-                    };
-
-                    // Resolve the initializer before introducing its pattern. Even
-                    // a same-named outer binding denotes a different owner.
-                    scheme.local_closure_site = if matches!(pattern.kind, verum_ast::PatternKind::Ident {
-                        mutable: false, by_ref: false, subpattern: None, ..
-                    }) && matches!(scheme.ty, Type::Function { .. }) && scheme.vars.is_empty() {
-                        let mut source = val;
-                        while let ExprKind::Paren(inner) = &source.kind { source = inner; }
-                        match &source.kind {
-                            ExprKind::Closure { .. } if !source.span.is_empty() => Some(source.span),
-                            ExprKind::Path(path) => path.as_ident()
-                                .and_then(|name| self.ctx.env.lookup(name.name.as_str()))
-                                .and_then(|binding| binding.local_closure_site),
-                            _ => None,
-                        }
-                    } else { None };
-                    scheme.returns_shared_capture = !is_mutable_binding
-                        && matches!(scheme.ty, Type::Function { .. })
-                        && self.is_stored_shared_reference_callable(val);
-                    scheme.lending_callable_fields = self.lending_callable_fields(val);
-                    if !is_mutable_binding {
-                        scheme.independent_callable_fields = self.independent_callable_fields(val);
-                        if let Some(body) = self.closed_closure_returned_value(val) {
-                            scheme.returned_value = Some(Shared::new(body));
-                        }
-                        if matches!(scheme.ty, Type::Function { .. }) {
-                            scheme.payload_only_callback_inputs = self.callback_payload_inputs(val, &scheme.ty);
-                            scheme.readonly_callback_captures = self.callable_has_readonly_captures(val);
-                        }
-                    }
-                    // Resolve an alias while its initializer's lexical bindings
-                    // are still visible (the new pattern may shadow one).
-                    let mut literal_loans = List::new();
-                    let origin = if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
-                        if let Some(mutable) = self.reference_mode(&scheme.ty, val.span)? {
-                            self.bind_reference_result(val, &name.name, !mutable)?
-                        } else if !is_mutable_binding
-                            && let Some(element) = self.writable_raw_element(&scheme.ty, val.span)
-                        {
-                            self.raw_store_destinations(val, &element)
-                                .map(|targets| crate::context::ReferenceOrigin::RawAddress(targets.into_boxed_slice()))
-                        } else {
-                            self.bind_aggregate_result(val, &scheme.ty, &mut literal_loans)?
-                        }
-                    } else { None };
-                    let moved = self.destructured_let_origins(pattern, val, &scheme.ty)?;
-                    // A direct transfer can precede the call that determines
-                    // the input type. Resolve the source before installing a
-                    // new lexical binding, including one with the same name.
-                    let transfer = match (&pattern.kind, &scheme.ty) {
-                        (verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. }, Type::Var(var)) =>
-                            super::write_places::lexical_place_root(val)
-                                .and_then(|root| self.affine_tracker.inferred_origin(root))
-                                .map(|(owner, end)| (&name.name, *var, owner, end)),
-                        _ => None,
-                    };
-                    // Record a small raw EqTerm alias only when this checker
-                    // has actually encountered propositional equality types
-                    // (`Type::Eq`). Non-HoTT modules pay a single branch check,
-                    // and storing raw bounded terms avoids O(2^n) expansion
-                    // across long `let` chains.
-                    let let_eq_binding = if self.seen_eq_type.get()
-                        && let verum_ast::PatternKind::Ident {
-                            name,
-                            mutable: false,
-                            by_ref: false,
-                            subpattern: None,
-                        } = &pattern.kind
-                    {
-                        let term = crate::expr_to_eqterm::expr_to_eq_term_bounded(val, 64);
-                        if !crate::expr_to_eqterm::is_opaque_eq_term(&term)
-                            && !crate::expr_to_eqterm::eq_term_mentions_var(&term, &name.name)
-                        {
-                            Some((name.name.clone(), term))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let constant = self.constant_family_body(val, &scheme.ty);
-                    self.bind_pattern_from_value(pattern, scheme.clone(), val)?;
-                    if let Some(carrier) = constant
-                        && let verum_ast::PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind
-                        && let Some(place) = self.ctx.env.record_source(&name.name, false)
-                    {
-                        self.source_type_registration.constant_families.insert(place.binding, carrier);
-                    }
-                    if let Some((eq_name, eq_term)) = let_eq_binding {
-                        self.ctx.env.insert_eq_term_binding(eq_name, eq_term);
-                    }
-                    if let Some((name, var, owner, end)) = transfer
-                        && self.borrow_tracker.current_closure_id() == Some(owner)
-                        && self.affine_tracker.get_binding_resource_kind(name).is_none()
-                    {
-                        self.affine_tracker.bind_inferred_input(name, var, pattern.span, owner, end);
-                    }
-                    for (name, origin) in moved {
-                        self.ctx.env.set_reference_origin(&name, origin);
-                    }
-                    self.record_split_slice_bindings(pattern, val, &scheme.ty);
-                    if let (Some(origin), verum_ast::PatternKind::Ident { name, .. }) = (origin, &pattern.kind) {
-                        self.ctx.env.set_stored_origin(&name.name, origin, literal_loans);
-                    }
-
-                    // MLS Phase 2b-Followup propagation (#292):
-                    // when binding `let x = expr;`, compute the
-                    // expression's classification and seed the
-                    // sidecar so `x`'s classification reflects its
-                    // source. Only fires for Ident patterns at the
-                    // top level — destructuring patterns are
-                    // #292-Patterns scope (each sub-binding tracks
-                    // independently).
-                    //
-
-                    // The lattice's `Public` identity means
-                    // unclassified expressions don't pollute the
-                    // sparse map: `let y = 42;` doesn't create a
-                    // sidecar entry, only `let secret = secret_arg;`
-                    // does.
-                    if let verum_ast::pattern::PatternKind::Ident { name, .. } = &pattern.kind {
-                        let level = self.expr_classification(val);
-                        if level != verum_common::mls::MlsLevel::Public {
-                            self.classification_map.insert(name.name.clone(), level);
-                        }
-                    }
-
-                    // =====================================================================
-                    // NLL: Link reference holders to their borrows
-                    // Spec: L0-critical/reference_system/access_rules/ref_scope_valid
-                    // =====================================================================
-                    // If the value is a reference expression and we just created a borrow,
-                    // link the bound variable to that borrow for NLL tracking.
-                    // This enables `*ref_val` to release the borrow of the referenced variable.
-                    if let verum_ast::pattern::PatternKind::Ident { name, mutable, .. } =
-                        &pattern.kind
-                    {
-                        // Check if we have a pending borrow to link
-                        if self.borrow_tracker.has_last_borrow() {
-                            self.borrow_tracker
-                                .link_holder_to_last_borrow(name.name.as_str());
-                        }
-                        // Track mutable bindings for static bounds check bypass
-                        if *mutable {
-                            self.mutable_bindings.insert(name.name.to_string());
-                        }
-                    }
-
-                    // =====================================================================
-                    // DEFINITE ASSIGNMENT: Mark as fully initialized when value is provided
-                    // Spec: L0-critical/memory-safety/uninitialized
-                    // =====================================================================
-                    if let verum_ast::pattern::PatternKind::Ident { name, .. } = &pattern.kind {
-                        self.init_tracker.register_initialized(name.name.as_str());
-                    }
+                    self.finish_let_binding(
+                        pattern,
+                        val,
+                        stmt.span,
+                        ty.is_some(),
+                        actual_ty,
+                        qualified_constructor,
+                    )?;
                 } else {
                     // Let binding without value - need type annotation
                     // =====================================================================

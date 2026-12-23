@@ -6,6 +6,8 @@
 //! - Block and statement-level inference (`infer_block`, `check_block`)
 //! - Iterative inference for deeply-nested expressions (`synth_expr_iterative`)
 
+mod nested_calls;
+
 #[derive(Clone, Copy)]
 enum MethodProjection<'a> {
     Implementation(&'a Type, &'a verum_ast::Path),
@@ -2485,7 +2487,7 @@ impl TypeChecker {
     fn synth_and_check(&mut self, expr: &Expr, expected: &Type) -> Result<InferResult> {
         let mut operand = expr;
         while let ExprKind::Paren(inner) = &operand.kind { operand = inner; }
-        let mut result = if matches!(operand.kind, ExprKind::Path(_) | ExprKind::Field { .. })
+        let result = if matches!(operand.kind, ExprKind::Path(_) | ExprKind::Field { .. })
             && matches!(expected, Type::Function { .. })
         {
             let previous = self.source_type_registration.expected_callable.replace((operand.span, expected.clone()));
@@ -2500,6 +2502,15 @@ impl TypeChecker {
         } else {
             self.synth_expr(expr)?
         };
+        self.check_inferred_result(expr, expected, result)
+    }
+
+    fn check_inferred_result(
+        &mut self,
+        expr: &Expr,
+        expected: &Type,
+        mut result: InferResult,
+    ) -> Result<InferResult> {
         // Checking a constructor against a callable annotation can succeed
         // by subtyping its property requirement after direct unification
         // failed. Keep the selected declaration through either path. Only
@@ -7368,6 +7379,11 @@ impl TypeChecker {
     }
 
     fn infer_expr_call(&mut self, expr: &Expr) -> Result<InferResult> {
+        let (preparation, stub) = self.prepare_selected_call(expr)?;
+        self.apply_selected_call(expr, preparation, stub)
+    }
+
+    fn prepare_selected_call(&mut self, expr: &Expr) -> Result<(CallPreparation, Option<Heap<TypeError>>)> {
         // Callee resolution owns temporary instantiations; release its frame
         // before recursively checking arguments. The selected signature and
         // its obligations travel together into application checking.
@@ -7379,10 +7395,28 @@ impl TypeChecker {
         let prepared = self.prepare_expr_call(expr);
         let stub = std::mem::replace(&mut self.source_type_registration.direct_stub, outer_stub);
         self.source_type_registration.direct_callee = previous;
-        let result = match prepared? {
+        Ok((prepared?, stub))
+    }
+
+    fn apply_selected_call(
+        &mut self,
+        expr: &Expr,
+        preparation: CallPreparation,
+        stub: Option<Heap<TypeError>>,
+    ) -> Result<InferResult> {
+        let result = match preparation {
             CallPreparation::Inferred(result) => Ok(result),
             CallPreparation::Apply(prepared) => self.apply_expr_call(expr, prepared),
         }?;
+        self.finish_selected_call(expr, result, stub)
+    }
+
+    fn finish_selected_call(
+        &mut self,
+        expr: &Expr,
+        result: InferResult,
+        stub: Option<Heap<TypeError>>,
+    ) -> Result<InferResult> {
         self.check_selected_call_contract(expr.span)?;
         if let Some(error) = stub {
             return Err(*error);
@@ -8248,7 +8282,7 @@ impl TypeChecker {
         })
     }
 
-    fn apply_function_call(&mut self, expr: &Expr, mut prepared: PreparedCall) -> Result<InferResult> {
+    fn prepare_function_application(&mut self, expr: &Expr, prepared: &mut PreparedCall) -> Result<()> {
         let ExprKind::Call { args, .. } = &expr.kind else {
             unreachable!()
         };
@@ -8259,7 +8293,14 @@ impl TypeChecker {
         else {
             unreachable!()
         };
-        self.validate_function_call(expr, params, contexts)?;
+        self.validate_function_call(expr, params, contexts)
+    }
+
+    fn apply_function_call(&mut self, expr: &Expr, mut prepared: PreparedCall) -> Result<InferResult> {
+        let ExprKind::Call { args, .. } = &expr.kind else {
+            unreachable!()
+        };
+        self.prepare_function_application(expr, &mut prepared)?;
         let once = match args.as_slice() {
             [callback] if matches!(callback.kind, ExprKind::Closure { move_: true, async_: false, .. })
                 && self.type_registry.callable_declaration(expr.span).is_some_and(|(_, declaration)| {
@@ -8340,7 +8381,7 @@ impl TypeChecker {
                 }
                 let check_ty =
                     checker.specialize_call_parameter(param_ty, i, args, &dep_param_names)?;
-                checker.check_expr(arg, &check_ty)?;
+                checker.check_call_argument(arg, &check_ty)?;
                 if constructs {
                     checker.transfer_constructor_handle(arg, &check_ty)?;
                 }

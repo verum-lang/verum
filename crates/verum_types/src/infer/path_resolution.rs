@@ -167,6 +167,17 @@ impl TypeChecker {
             return self.resolve_declaring_source_type_with_parameter_key(name, span);
         }
 
+        self.resolve_consumer_type_name(name, span)
+    }
+
+    // Loading a source signature can recursively enter other owners. Its
+    // lookup must never allocate the consumer's fallback resolution state.
+    #[inline(never)]
+    fn resolve_consumer_type_name(
+        &mut self,
+        name: &str,
+        span: Span,
+    ) -> Result<(Type, Option<Text>)> {
         // Check for import ambiguity first
         // Name resolution across modules: qualified paths, import disambiguation, re-exports, path resolution in imports — Import Ambiguity
         if let Some(sources) = self.imported_names.get(&verum_common::Text::from(name)) {
@@ -482,6 +493,17 @@ impl TypeChecker {
                 }
             }
         }
+
+        self.resolve_multi_segment_type(path, span)
+    }
+
+    #[inline(never)]
+    fn resolve_multi_segment_type(
+        &mut self,
+        path: &Path,
+        span: Span,
+    ) -> Result<(Type, Option<Text>)> {
+        use verum_ast::ty::PathSegment;
 
         // CRITICAL: Handle associated type projections like Self.Item
         // These are paths starting with Self followed by an associated type name

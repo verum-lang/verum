@@ -38,6 +38,33 @@ fn check(source: &str) -> List<Text> {
 }
 
 #[test]
+fn nested_let_initializers_keep_the_inner_type_error() {
+    for annotation in ["", ": Int"] {
+        let source = format!(
+            "fn choose(flag: Bool, input: Int) -> Int {{
+                let outer{annotation} = if flag {{
+                    let middle = if flag {{
+                        let inner: Int = input;
+                        inner
+                    }} else {{ 0 }};
+                    middle
+                }} else {{ 1 }};
+                outer
+            }}"
+        );
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{annotation}: {errors:?}");
+        let errors = check(&source.replace("inner: Int = input", "inner: Int = flag"));
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("Int") && error.contains("Bool")),
+            "missing inner mismatch for {annotation:?}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn nested_calls_are_checked_on_an_ordinary_worker_stack() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
@@ -52,15 +79,20 @@ fn nested_calls_are_checked_on_an_ordinary_worker_stack() {
                 let errors = check(&source);
                 assert!(errors.is_empty(), "depth {depth}: {errors:?}");
                 let invalid = source.replace("42", "true");
+                let errors = check(&invalid);
                 assert!(
-                    !check(&invalid).is_empty(),
-                    "depth {depth}: wrong argument accepted"
+                    errors
+                        .iter()
+                        .any(|error| error.contains("Int") && error.contains("Bool")),
+                    "depth {depth}: missing argument type error: {errors:?}"
                 );
             }
             for depth in [64, 96] {
                 let source = format!(
                     "fn identity(value: Int) -> Int {{ value }} \
-                     fn nested() -> Int {{ {}42{} }}",
+                     fn nested() -> Int {{ {}42{} }} \
+                     fn after() -> Int {{ identity(identity(identity(42))) }} \
+                     fn wrong() -> Int {{ identity(identity(identity(true))) }}",
                     "identity(".repeat(depth),
                     ")".repeat(depth),
                 );
@@ -69,7 +101,20 @@ fn nested_calls_are_checked_on_an_ordinary_worker_stack() {
                     errors.iter().any(|error| error.contains("depth")),
                     "depth {depth}: missing resource-limit diagnostic: {errors:?}"
                 );
-                assert!(check("fn after() -> Int { 42 }").is_empty());
+                assert!(
+                    errors
+                        .iter()
+                        .any(|error| error.contains("Int") && error.contains("Bool")),
+                    "depth {depth}: subsequent declaration lost its own diagnostic: {errors:?}"
+                );
+                assert_eq!(
+                    errors
+                        .iter()
+                        .filter(|error| error.contains("depth"))
+                        .count(),
+                    1,
+                    "depth {depth}: later declarations inherited an exhausted checker: {errors:?}"
+                );
             }
         })
         .unwrap()

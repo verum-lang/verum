@@ -6,6 +6,8 @@
 //! - Inline module and cross-file import resolution
 //! - GAT (Generic Associated Type) inference and constraint generation
 
+mod function_scope;
+
 #[allow(unused_imports)]
 use crate::const_eval::ConstEvaluator;
 #[allow(unused_imports)]
@@ -5358,8 +5360,6 @@ impl TypeChecker {
         impl_blocks: List<&verum_ast::decl::ImplDecl>,
         required_protocol: Option<&Text>,
     ) -> Result<()> {
-        use verum_ast::decl::{FunctionParamKind, ImplItemKind, Visibility as AstVisibility};
-
         if crate::ctor_trace_enabled() {
             eprintln!(
                 "[ctor-trace] import_impl_blocks: type={type_name:?} src={:?} blocks={}",
@@ -5400,603 +5400,626 @@ impl TypeChecker {
                 }
                 continue;
             }
-            // Value scopes do not own type definitions. Lazy imports can run
-            // inside a generic body, so preserve every name they temporarily bind.
-            let implicit = self.implicit_impl_receiver_parameters(impl_decl)?;
-            let impl_type_bindings: List<_> = impl_decl.generics.iter().filter_map(|param| {
-                use verum_ast::ty::GenericParamKind;
-                match &param.kind {
-                    GenericParamKind::Type { name, .. }
-                    | GenericParamKind::Meta { name, .. }
-                    | GenericParamKind::Const { name, .. } => Some(name.name.clone()),
-                    _ => None,
-                }
-            }).chain(implicit.iter().cloned()).chain(std::iter::once(Text::from("Self")))
-                .map(|name| { let prior = self.ctx.type_defs.get(&name).cloned(); (name, prior) })
-                .collect();
-            // CRITICAL FIX: Set up type parameter scope from the implement block.
-            // This ensures that type parameters like `T` in `implement<T> List<T>`
-            // are properly bound as fresh type variables when resolving method types.
-            //
-
-            // Without this, `ast_to_type_lenient` would create Type::Named for `T`
-            // instead of Type::Var, and generalize() wouldn't capture them properly.
-            self.ctx.enter_scope();
-
-            // Collect type variables and their names for later quantification
-            let mut impl_type_vars: List<TypeVar> = List::new();
-            let mut owner_frame = indexmap::IndexMap::new();
-
-            let bindings = (|| -> Result<()> {
-            // Register type parameters from the implement block
-            for generic_param in &impl_decl.generics {
-                use verum_ast::ty::GenericParamKind;
-                match &generic_param.kind {
-                    GenericParamKind::Type { name, .. } => {
-                        let type_var = TypeVar::fresh();
-                        let name_text: verum_common::Text = name.name.clone();
-                        owner_frame.insert(name_text.clone(), Type::Var(type_var));
-                        self.ctx.define_type(name_text.clone(), Type::Var(type_var));
-                        impl_type_vars.push(type_var);
-                    }
-                    GenericParamKind::Meta { name, .. } | GenericParamKind::Const { name, .. } => {
-                        let value = self.source_value_parameter(generic_param)?;
-                        owner_frame.insert(name.name.clone(), value.clone());
-                        self.ctx.define_type(name.name.clone(), value);
-                    }
-                    _ => {}
-                }
-            }
-
-            for name in implicit {
-                let variable = TypeVar::fresh();
-                owner_frame.insert(name.clone(), Type::Var(variable));
-                self.ctx.define_type(name, Type::Var(variable));
-                impl_type_vars.push(variable);
-            }
-                Ok(())
-            })();
-            if let Err(error) = bindings {
-                for (name, prior) in impl_type_bindings.into_iter().rev() {
-                    if let Some(ty) = prior { self.ctx.define_type(name, ty); }
-                    else { self.ctx.remove_type(&name); }
-                }
-                self.ctx.exit_scope();
-                return Err(error);
-            }
-
-            // CRITICAL FIX: Set current_self_type so Self return types can be resolved.
-            // Methods like `fn inspect<F>(self, f: F) -> Self` need Self to resolve to
-            // the implementing type (e.g., Maybe<T>) during method registration.
-            // Without this, Self becomes Type::Named("Self") which breaks method calls.
-            let old_self_type = self.current_self_type.clone();
-            let for_type = match &impl_decl.kind {
-                verum_ast::decl::ImplKind::Inherent(for_type) => Some(for_type),
-                verum_ast::decl::ImplKind::Protocol { for_type, .. } => Some(for_type),
-            };
-            // Method keys must carry the same resolved nominal owner as the
-            // imported receiver. The source spelling alone collides with a
-            // sibling's API and cannot serve an exact-owner static lookup.
-            let mut method_owner = Text::from(type_name);
-            if let Some(for_type) = for_type {
-                // Use ast_to_type_lenient since type params are now in scope
-                let self_type = self.ast_to_type_lenient(for_type);
-                match &self_type {
-                    Type::Named { path, .. } => method_owner = self.path_to_string(path),
-                    Type::Generic { name, .. } => method_owner = name.clone(),
-                    _ => {}
-                }
-                self.set_current_self_type(Maybe::Some(self_type.clone()));
-                // CRITICAL FIX: Also register "Self" in type context so that
-                // ast_to_type_lenient can resolve Self in method signatures.
-                // Without this, return types like "-> Self" stay as Type::Named("Self")
-                // instead of being resolved to the concrete implementing type.
-                self.ctx
-                    .define_type(verum_common::Text::from("Self"), self_type);
-            }
-
-            // Collect static method registrations to apply after exiting scope.
-            // We need to process them while in scope (to resolve type params),
-            // but register them outside the scope (so they persist).
-            let mut declared_methods: List<(Text, TypeScheme)> = List::new();
-            let mut static_method_registrations = List::new();
-
-            // Collect associated constant registrations to apply after exiting scope.
-            let mut const_registrations: Vec<(String, TypeScheme)> = Vec::new();
-
-            for item in &impl_decl.items {
-                // Keep declaration policy with the scheme. Importing a type
-                // does not make its private associated values public.
-                if let ImplItemKind::Const { name, ty, .. } = &item.kind {
-                    // Build the constant type
-                    let const_type = match self.ast_to_type(ty) {
-                        Ok(ty) => ty,
-                        Err(error) => {
-                            registration_error.get_or_insert(error);
-                            continue;
-                        }
-                    };
-                    let qualified_name = format!("{}.{}", method_owner, name.name);
-                    let mut const_scheme = if impl_type_vars.is_empty() {
-                        TypeScheme::mono(const_type)
-                    } else {
-                        TypeScheme::poly(impl_type_vars.clone(), const_type)
-                    };
-                    const_scheme.value_declaration = Some(verum_common::Shared::new(crate::context::ValueDeclaration {
-                        name: name.name.clone(), owner: self.current_module_path.clone(),
-                        visibility: item.visibility.clone(), constructor: None,
-                    }));
-
-                    // Collect for registration after scope exit
-                    const_registrations.push((qualified_name.clone(), const_scheme));
-
-                    tracing::debug!(
-                        "Prepared associated constant {} from cross-file implement block",
-                        qualified_name
-                    );
-                }
-
-                if let ImplItemKind::Function(func) = &item.kind {
-                    // Import all methods from cross-file impl blocks.
-                    // The type was already exported via `mount`, so its API is accessible.
-                    // Previously this only imported `public` methods for inherent impls,
-                    // but Verum impl items default to Private when no visibility is specified,
-                    // which would silently hide the entire type API.
-
-                    // Check if this is a static method (no self parameter)
-                    let is_static = func
-                        .params
-                        .first()
-                        // One authority for "is there a receiver" — this copy
-                        // happened to list all ten variants while its two
-                        // siblings in `decls.rs` listed six, and only the
-                        // siblings were on the path user code takes.
-                        .is_none_or(|p| !p.is_self());
-
-                    // Track self-by-value methods for affine type consumption
-                    if !is_static {
-                        let takes_by_value = func
-                            .params
-                            .first()
-                            .map(|p| {
-                                matches!(
-                                    p.kind,
-                                    FunctionParamKind::SelfValue
-                                        | FunctionParamKind::SelfValueMut
-                                        | FunctionParamKind::SelfOwn
-                                        | FunctionParamKind::SelfOwnMut
-                                )
-                            })
-                            .unwrap_or(false);
-                        if takes_by_value {
-                            self.self_by_value_methods.insert((
-                                method_owner.clone(),
-                                verum_common::Text::from(func.name.name.as_str()),
-                            ));
-                        }
-                    }
-
-                    self.ctx.enter_scope();
-                    let method_type_bindings: List<_> = func.generics.iter().filter_map(|generic| {
-                        if let verum_ast::ty::GenericParamKind::Type { name, .. } = &generic.kind {
-                            Some((name.name.clone(), self.ctx.type_defs.get(&name.name).cloned()))
-                        } else { None }
-                    }).collect();
-                    if is_static {
-                        // A method owns its generic scope. Preserve the impl's
-                        // variables even when a method reuses their spelling.
-                        let mut ordered_vars = impl_type_vars.clone();
-                        let mut method_bounds = List::new();
-                        for generic in &func.generics {
-                            if let verum_ast::ty::GenericParamKind::Type { name, bounds, .. } =
-                                &generic.kind
-                            {
-                                let fresh = TypeVar::fresh();
-                                self.ctx.define_type(name.name.clone(), Type::Var(fresh));
-                                ordered_vars.push(fresh);
-                                method_bounds.push((fresh, bounds));
-                            }
-                        }
-                        let mut method_type_bounds = Map::new();
-                        for (fresh, bounds) in method_bounds {
-                            let extracted = self.extract_type_bounds_from_ast(bounds);
-                            if !extracted.is_empty() {
-                                method_type_bounds.insert(fresh, extracted);
-                            }
-                        }
-
-                        // Build function type for static method
-                        // Note: We use ast_to_type (not _lenient) since type params are now in scope
-                        let param_types: List<Type> = func
-                            .params
-                            .iter()
-                            .filter_map(|p| match &p.kind {
-                                FunctionParamKind::Regular { ty, .. } => Some(ty),
-                                _ => None,
-                            })
-                            .map(|ty| {
-                                self.ast_to_type(ty)
-                                    .unwrap_or_else(|_| self.ast_to_type_lenient(ty))
-                            })
-                            .collect();
-
-                        let return_type = func
-                            .return_type
-                            .as_ref()
-                            .map(|t| {
-                                self.ast_to_type(t)
-                                    .unwrap_or_else(|_| self.ast_to_type_lenient(t))
-                            })
-                            .unwrap_or(Type::Unit);
-
-                        // Throws → generator → async wrap via the
-                        // unified helper so an `async fn* foo() -> Y`
-                        // imported from a cross-file impl block lands
-                        // as `Future<Generator<Y, Unit>>` (not raw
-                        // `Y`). Pre-fix this was a bare
-                        // `Type::function(_, return_type)` that silently
-                        // dropped all three wraps — manifested at
-                        // `for await line in cmd.stream_lines()` call
-                        // sites with "got Result<Text, …>" instead of
-                        // the expected `Future<Generator<Result<…>,
-                        // Unit>>` (SHELL-5a follow-up — closes the
-                        // gap left after fixing
-                        // `extract_function_type_from_module`).
-                        let final_return_type = self.wrap_return_type_for_sig_full(
-                            return_type,
-                            &func.throws_clause,
-                            func.is_async,
-                            func.is_generator,
-                        );
-                        let func_ty = Type::function_with_requirement(param_types, final_return_type, self.source_callable_requirement(func));
-
-                        // Prepare registration for after scope exit
-                        // Quantify both the impl and method variables in declaration order.
-                        let qualified_name = format!("{}.{}", method_owner, func.name.name);
-                        let mut method_scheme =
-                            self.ctx.generalize_with_vars(func_ty, &ordered_vars);
-                        method_scheme.receiver_kind =
-                            Some(crate::core_metadata::ReceiverKind::from_declaration(func));
-                        method_scheme.impl_var_count = impl_type_vars.len();
-                        method_scheme.impl_self_type = self.current_self_type.clone();
-                        self.record_callable_declaration(&mut method_scheme, func);
-                        if !method_type_bounds.is_empty() {
-                            method_scheme = method_scheme.with_type_bounds(method_type_bounds);
-                        }
-                        if verum_ast::source_signature::needs_pure_callable_results(func) {
-                            method_scheme.callable_results = self.signature_callable_results(func, &method_scheme)?;
-                        }
-                        method_scheme.static_result_forwarder = verum_ast::source_signature::needs_checked_consumed_results(func);
-                        method_scheme.protocol_implementation = Some(impl_decl.span);
-                        // Collect for later registration (after scope exit)
-                        if crate::ctor_trace_enabled() {
-                            eprintln!(
-                                "[ctor-trace] import_impl_blocks: static reg {:?}",
-                                qualified_name
-                            );
-                        }
-                        declared_methods.push((func.name.name.clone(), method_scheme));
-
-                        tracing::debug!(
-                            "Prepared static method {} from cross-file implement block",
-                            qualified_name
-                        );
-                    } else {
-                        // Register method-level generic type parameters FIRST
-                        // This ensures type bounds like `F: fn(T) -> U` can be properly resolved
-                        let mut method_type_var_bounds: Map<TypeVar, List<Type>> = Map::new();
-
-                        // #[cfg(debug_assertions)]
-                        // eprintln!("[DEBUG import_impl_blocks] Processing method '{}' with {} generics",
-                        // func.name.name, func.generics.len());
-
-                        // CRITICAL FIX: Register ALL method type params FIRST, before extracting bounds
-                        // This ensures that bounds like `F: fn(T) -> U` can resolve U even if U is
-                        // declared after the param that references it
-                        let mut method_type_params: Vec<(
-                            verum_ast::Ident,
-                            TypeVar,
-                            &List<verum_ast::ty::TypeBound>,
-                        )> = Vec::new();
-                        for generic_param in &func.generics {
-                            use verum_ast::ty::GenericParamKind;
-                            if let GenericParamKind::Type { name, bounds, .. } = &generic_param.kind
-                            {
-                                let fresh_var = TypeVar::fresh();
-                                let type_var = Type::Var(fresh_var);
-                                let name_text: Text = name.name.clone();
-                                self.ctx.define_type(name_text.clone(), type_var);
-                                method_type_params.push((name.clone(), fresh_var, bounds));
-
-                                // #[cfg(debug_assertions)]
-                                // eprintln!("[DEBUG import_impl_blocks] Registered type param '{}' -> {:?} with {} bounds",
-                                // name.name, fresh_var, bounds.len());
-                            }
-                        }
-
-                        // NOW extract bounds, after all type params are registered
-                        for (name, fresh_var, bounds) in &method_type_params {
-                            if !bounds.is_empty() {
-                                let extracted_bounds = self.extract_type_bounds_from_ast(bounds);
-                                // #[cfg(debug_assertions)]
-                                // eprintln!("[DEBUG import_impl_blocks] Extracted {} bounds for '{}': {:?}",
-                                // extracted_bounds.len(), name.name,
-                                // extracted_bounds.iter().map(|t| t.to_text()).collect::<Vec<_>>());
-                                if !extracted_bounds.is_empty() {
-                                    method_type_var_bounds.insert(*fresh_var, extracted_bounds);
-                                }
-                            }
-                        }
-
-                        // Register instance method in inherent_methods map
-                        let param_types: List<Type> = func
-                            .params
-                            .iter()
-                            .filter(|p| !p.is_self()) // Exclude self parameter
-                            .filter_map(|p| match &p.kind {
-                                FunctionParamKind::Regular { ty, .. } => Some(ty),
-                                _ => None,
-                            })
-                            .map(|ty| self.ast_to_type_lenient(ty))
-                            .collect();
-
-                        let return_type = func
-                            .return_type
-                            .as_ref()
-                            .map(|t| self.ast_to_type_lenient(t))
-                            .unwrap_or(Type::Unit);
-
-                        // Throws → generator → async wrap via the
-                        // unified helper. See sibling static-method
-                        // branch above for the SHELL-5a rationale.
-                        let final_return_type = self.wrap_return_type_for_sig_full(
-                            return_type,
-                            &func.throws_clause,
-                            func.is_async,
-                            func.is_generator,
-                        );
-                        let method_ty = Type::function_with_requirement(param_types, final_return_type, self.source_callable_requirement(func));
-
-                        // A method may shadow an impl parameter's spelling.
-                        // Quantify their identities, rather than looking up the
-                        // same name twice after the method has shadowed it.
-                        let mut ordered_vars = impl_type_vars.clone();
-                        ordered_vars.extend(method_type_params.iter().map(|(_, var, _)| *var));
-                        let mut method_scheme =
-                            self.ctx.generalize_with_vars(method_ty, &ordered_vars);
-
-                        // CRITICAL: Track how many type vars come from the implement block.
-                        // This prevents method-level type vars (like F in modify<F>)
-                        // from being incorrectly bound to receiver type args during
-                        // method call resolution.
-                        method_scheme.receiver_kind =
-                            Some(crate::core_metadata::ReceiverKind::from_declaration(func));
-                        method_scheme.impl_var_count = impl_type_vars.len();
-                        method_scheme.impl_self_type = self.current_self_type.clone();
-                        self.record_callable_declaration(&mut method_scheme, func);
-                        if crate::env_flag_set!("VERUM_TRACE_METHOD_LOOKUP") { eprintln!("[implvc-set] site=modules.rs:4465 count={}", impl_type_vars.len()); }
-
-                        // CRITICAL: Add type bounds for closure type inference
-                        if !method_type_var_bounds.is_empty() {
-                            method_scheme = method_scheme.with_type_bounds(method_type_var_bounds);
-                        }
-                        let owner_param_names: List<Text> = impl_decl
-                            .generics
-                            .iter()
-                            .filter_map(|p| match &p.kind {
-                                verum_ast::ty::GenericParamKind::Type { name, .. } => {
-                                    Some(name.name.clone())
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        if let Ok(borrowed_reqs) = self.signature_borrowed_callback_results_with_owner(
-                            func,
-                            &method_scheme,
-                            &owner_param_names,
-                        ) && !borrowed_reqs.is_empty()
-                        {
-                            method_scheme.callable_results = borrowed_reqs;
-                        }
-
-                        declared_methods.push((func.name.name.clone(), method_scheme));
-
-                        tracing::debug!(
-                            "Imported instance method {}.{} from cross-file implement block",
-                            type_name,
-                            func.name.name
-                        );
-                    }
-                    for (name, prior) in method_type_bindings.into_iter().rev() {
-                        if let Some(ty) = prior { self.ctx.define_type(name, ty); }
-                        else { self.ctx.remove_type(&name); }
-                    }
-                    self.ctx.exit_scope();
-                }
-            }
-
-            // ═══════════════════════════════════════════════════════════════
-            // CRITICAL FIX: Register protocol implementation for imported impls.
-            // Previously, only methods were registered during import, but NOT the
-            // protocol implementation itself. This meant implements_protocol() would
-            // return false for imported impls like `implement Hasher for DefaultHasher`.
-            // ═══════════════════════════════════════════════════════════════
-            if let (verum_ast::decl::ImplKind::Protocol {
-                protocol_args: ast_protocol_args,
-                for_type,
-                ..
-            }, Some(protocol)) = (&impl_decl.kind, &resolved_protocol)
-            {
-                // Build method types for the ProtocolImpl
-                let mut methods: verum_common::Map<verum_common::Text, Type> =
-                    verum_common::Map::new();
-
-                let protocol_name_for_debug = self.path_to_string(protocol).to_string();
-                // #[cfg(debug_assertions)]
-                // eprintln!("[DEBUG import_impl_blocks] Building methods for {} for {}, impl_decl.items.len()={}",
-                // protocol_name_for_debug, type_name, impl_decl.items.len());
-
-                for item in &impl_decl.items {
-                    if let ImplItemKind::Function(func) = &item.kind {
-                        let method_name: verum_common::Text = func.name.name.clone();
-                        // Build method type (excluding self)
-                        let param_types: verum_common::List<Type> = func
-                            .params
-                            .iter()
-                            .filter(|p| !p.is_self())
-                            .filter_map(|p| match &p.kind {
-                                FunctionParamKind::Regular { ty, .. } => Some(ty),
-                                _ => None,
-                            })
-                            .map(|ty| self.ast_to_type_lenient(ty))
-                            .collect();
-
-                        let return_type = func
-                            .return_type
-                            .as_ref()
-                            .map(|t| self.ast_to_type_lenient(t))
-                            .unwrap_or(Type::Unit);
-
-                        // Throws → generator → async wrap via the
-                        // unified helper so cross-module protocol-impl
-                        // methods (`async fn* foo() -> Y`) land as
-                        // `Future<Generator<Y, Unit>>` rather than the
-                        // bare body type. Same SHELL-5a rationale.
-                        let final_return_type = self.wrap_return_type_for_sig_full(
-                            return_type,
-                            &func.throws_clause,
-                            func.is_async,
-                            func.is_generator,
-                        );
-
-                        // #[cfg(debug_assertions)]
-                        // eprintln!("[DEBUG import_impl_blocks] Added method '{}' with return_type={}", method_name, return_type.to_text());
-                        methods.insert(method_name, Type::function_with_requirement(param_types, final_return_type, self.source_callable_requirement(func)));
-                    }
-                }
-
-                self.push_decl_param_frame(owner_frame.clone());
-                let publication = self.in_impl_proof_scope(|checker| {
-                    let (where_clauses, type_param_fn_bounds) =
-                        checker.enter_source_impl_conditions(impl_decl, &owner_frame)?;
-                    let identity = checker.path_to_string(protocol);
-                    let associated_types = checker.elaborate_impl_associated_assignments(
-                        &identity, impl_decl, &owner_frame,
-                    )?;
-                    let for_type_resolved = checker.checked_impl_receiver(for_type)?;
-
-                    let resolved_protocol_args = checker.protocol_application_arguments(
-                        protocol, ast_protocol_args, Some(&for_type_resolved),
-                    )?;
-                    // Attach obligations to the declaration that owns their binders.
-                    // The dispatch cache may already select another implementation of
-                    // this name, with an entirely different parameter scope.
-                    let mut defaults = List::new();
-                    {
-                        let protocols = checker.protocol_checker.read();
-                        let declaration = protocols.get_protocol(&identity);
-                        for (name, scheme) in &mut declared_methods {
-                            Self::attach_implementation_requirements(scheme, &where_clauses, &type_param_fn_bounds);
-                            if let Some(method) = declaration.and_then(|protocol| protocol.methods.get(name)) {
-                                checker.attach_protocol_method_requirements(
-                                    scheme, method, &resolved_protocol_args, &for_type_resolved, impl_decl.span,
-                                )?;
-                            }
-                        }
-                    }
-                    if let Some(declaration) = checker.protocol_checker.read().get_protocol(&identity) {
-                        let impl_variables: List<TypeVar> = owner_frame.values()
-                            .filter_map(|ty| if let Type::Var(variable) = ty { Some(*variable) } else { None })
-                            .collect();
-                        for (name, method) in &declaration.methods {
-                            if method.has_default && !methods.contains_key(name) {
-                                let mut scheme = checker.inherited_protocol_method_scheme(method, &resolved_protocol_args, &for_type_resolved, &impl_variables)?;
-                                Self::attach_implementation_requirements(
-                                    &mut scheme, &where_clauses, &type_param_fn_bounds,
-                                );
-                                methods.insert(name.clone(), scheme.ty.clone());
-                                defaults.push((name.clone(), scheme, method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result)));
-                            }
-                        }
-                    }
-
-                    // Copy is the source authority for duplicating this storage.
-                    // A client may mount the declaration without checking the owner's body.
-                    if Self::resource_protocol_role(&identity) == Some(verum_common::well_known_types::WellKnownProtocol::Copy) {
-                        checker.check_resource_protocol_declaration(
-                            &identity, &for_type_resolved, &where_clauses, &type_param_fn_bounds, impl_decl.span,
-                        )?;
-                    }
-
-                    // Create and register the ProtocolImpl
-                    let protocol_impl = crate::protocol::ProtocolImpl {
-                        parameters: owner_frame.values().map(crate::context::GenericBinder::declared)
-                            .collect::<std::result::Result<List<_>, _>>()
-                            .map_err(|message| TypeError::UniverseBinding { message, span: impl_decl.span })?,
-                        protocol: protocol.clone(),
-                        protocol_args: resolved_protocol_args,
-                        for_type: for_type_resolved,
-                        where_clauses,
-                        methods,
-                        associated_types,
-                        associated_consts: verum_common::Map::new(),
-                        specialization,
-                        impl_crate: verum_common::Maybe::None,
-                        span: impl_decl.span,
-                        type_param_fn_bounds,
-                    };
-
-                    checker.protocol_checker.write().register_source_impl(
-                        &checker.current_module_path, impl_decl, protocol_impl,
-                    )?;
-                    for (name, scheme) in declared_methods {
-                        if scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::None) {
-                            static_method_registrations.push((method_owner.clone(), name, scheme));
-                        } else {
-                            checker.register_inherent_method_guarded(method_owner.clone(), name, scheme, true);
-                        }
-                    }
-                    for (name, scheme, checks_consumed_result) in defaults {
-                        checker.register_inherited_method(&method_owner, &name, scheme, checks_consumed_result);
-                    }
-                    Ok(())
-                });
-                self.pop_decl_param_frame();
-                if let Err(error) = publication {
-                    registration_error.get_or_insert(error);
-                }
-            }
-
-            // Restore old self type before exiting scope
-            self.set_current_self_type(old_self_type);
-
-            for (name, prior) in impl_type_bindings.into_iter().rev() {
-                if let Some(ty) = prior { self.ctx.define_type(name, ty); }
-                else { self.ctx.remove_type(&name); }
-            }
-
-            // Exit the scope we entered for this impl block's type parameters
-            self.ctx.exit_scope();
-
-            for (owner, name, scheme) in static_method_registrations {
-                self.register_static_method(&owner, &name, scheme, true);
-            }
-
-            // Register associated constants in the outer scope
-            for (qualified_name, const_scheme) in const_registrations {
-                self.ctx.env.insert_value(qualified_name.as_str(), const_scheme);
-
-                tracing::debug!(
-                    "Registered associated constant {} in outer scope",
-                    qualified_name
-                );
-            }
+            self.register_imported_protocol_impl(
+                type_name,
+                impl_decl,
+                resolved_protocol,
+                specialization,
+                &mut registration_error,
+            )?;
         }
 
         match registration_error {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    // An inherent method may load another module while resolving its bounds.
+    // Reserve the protocol binder and associated-item state only on this path.
+    #[inline(never)]
+    fn register_imported_protocol_impl(
+        &mut self,
+        type_name: &str,
+        impl_decl: &verum_ast::decl::ImplDecl,
+        resolved_protocol: Option<verum_ast::Path>,
+        specialization: Option<crate::advanced_protocols::SpecializationInfo>,
+        registration_error: &mut Option<TypeError>,
+    ) -> Result<()> {
+        use verum_ast::decl::{FunctionParamKind, ImplItemKind};
+
+        // Value scopes do not own type definitions. Lazy imports can run
+        // inside a generic body, so preserve every name they temporarily bind.
+        let implicit = self.implicit_impl_receiver_parameters(impl_decl)?;
+        let impl_type_bindings: List<_> = impl_decl.generics.iter().filter_map(|param| {
+            use verum_ast::ty::GenericParamKind;
+            match &param.kind {
+                GenericParamKind::Type { name, .. }
+                | GenericParamKind::Meta { name, .. }
+                | GenericParamKind::Const { name, .. } => Some(name.name.clone()),
+                _ => None,
+            }
+        }).chain(implicit.iter().cloned()).chain(std::iter::once(Text::from("Self")))
+            .map(|name| { let prior = self.ctx.type_defs.get(&name).cloned(); (name, prior) })
+            .collect();
+        // CRITICAL FIX: Set up type parameter scope from the implement block.
+        // This ensures that type parameters like `T` in `implement<T> List<T>`
+        // are properly bound as fresh type variables when resolving method types.
+        //
+
+        // Without this, `ast_to_type_lenient` would create Type::Named for `T`
+        // instead of Type::Var, and generalize() wouldn't capture them properly.
+        self.ctx.enter_scope();
+
+        // Collect type variables and their names for later quantification
+        let mut impl_type_vars: List<TypeVar> = List::new();
+        let mut owner_frame = indexmap::IndexMap::new();
+
+        let bindings = (|| -> Result<()> {
+        // Register type parameters from the implement block
+        for generic_param in &impl_decl.generics {
+            use verum_ast::ty::GenericParamKind;
+            match &generic_param.kind {
+                GenericParamKind::Type { name, .. } => {
+                    let type_var = TypeVar::fresh();
+                    let name_text: verum_common::Text = name.name.clone();
+                    owner_frame.insert(name_text.clone(), Type::Var(type_var));
+                    self.ctx.define_type(name_text.clone(), Type::Var(type_var));
+                    impl_type_vars.push(type_var);
+                }
+                GenericParamKind::Meta { name, .. } | GenericParamKind::Const { name, .. } => {
+                    let value = self.source_value_parameter(generic_param)?;
+                    owner_frame.insert(name.name.clone(), value.clone());
+                    self.ctx.define_type(name.name.clone(), value);
+                }
+                _ => {}
+            }
+        }
+
+        for name in implicit {
+            let variable = TypeVar::fresh();
+            owner_frame.insert(name.clone(), Type::Var(variable));
+            self.ctx.define_type(name, Type::Var(variable));
+            impl_type_vars.push(variable);
+        }
+            Ok(())
+        })();
+        if let Err(error) = bindings {
+            for (name, prior) in impl_type_bindings.into_iter().rev() {
+                if let Some(ty) = prior { self.ctx.define_type(name, ty); }
+                else { self.ctx.remove_type(&name); }
+            }
+            self.ctx.exit_scope();
+            return Err(error);
+        }
+
+        // CRITICAL FIX: Set current_self_type so Self return types can be resolved.
+        // Methods like `fn inspect<F>(self, f: F) -> Self` need Self to resolve to
+        // the implementing type (e.g., Maybe<T>) during method registration.
+        // Without this, Self becomes Type::Named("Self") which breaks method calls.
+        let old_self_type = self.current_self_type.clone();
+        let for_type = match &impl_decl.kind {
+            verum_ast::decl::ImplKind::Inherent(for_type) => Some(for_type),
+            verum_ast::decl::ImplKind::Protocol { for_type, .. } => Some(for_type),
+        };
+        // Method keys must carry the same resolved nominal owner as the
+        // imported receiver. The source spelling alone collides with a
+        // sibling's API and cannot serve an exact-owner static lookup.
+        let mut method_owner = Text::from(type_name);
+        if let Some(for_type) = for_type {
+            // Use ast_to_type_lenient since type params are now in scope
+            let self_type = self.ast_to_type_lenient(for_type);
+            match &self_type {
+                Type::Named { path, .. } => method_owner = self.path_to_string(path),
+                Type::Generic { name, .. } => method_owner = name.clone(),
+                _ => {}
+            }
+            self.set_current_self_type(Maybe::Some(self_type.clone()));
+            // CRITICAL FIX: Also register "Self" in type context so that
+            // ast_to_type_lenient can resolve Self in method signatures.
+            // Without this, return types like "-> Self" stay as Type::Named("Self")
+            // instead of being resolved to the concrete implementing type.
+            self.ctx
+                .define_type(verum_common::Text::from("Self"), self_type);
+        }
+
+        // Collect static method registrations to apply after exiting scope.
+        // We need to process them while in scope (to resolve type params),
+        // but register them outside the scope (so they persist).
+        let mut declared_methods: List<(Text, TypeScheme)> = List::new();
+        let mut static_method_registrations = List::new();
+
+        // Collect associated constant registrations to apply after exiting scope.
+        let mut const_registrations: Vec<(String, TypeScheme)> = Vec::new();
+
+        for item in &impl_decl.items {
+            // Keep declaration policy with the scheme. Importing a type
+            // does not make its private associated values public.
+            if let ImplItemKind::Const { name, ty, .. } = &item.kind {
+                // Build the constant type
+                let const_type = match self.ast_to_type(ty) {
+                    Ok(ty) => ty,
+                    Err(error) => {
+                        registration_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+                let qualified_name = format!("{}.{}", method_owner, name.name);
+                let mut const_scheme = if impl_type_vars.is_empty() {
+                    TypeScheme::mono(const_type)
+                } else {
+                    TypeScheme::poly(impl_type_vars.clone(), const_type)
+                };
+                const_scheme.value_declaration = Some(verum_common::Shared::new(crate::context::ValueDeclaration {
+                    name: name.name.clone(), owner: self.current_module_path.clone(),
+                    visibility: item.visibility.clone(), constructor: None,
+                }));
+
+                // Collect for registration after scope exit
+                const_registrations.push((qualified_name.clone(), const_scheme));
+
+                tracing::debug!(
+                    "Prepared associated constant {} from cross-file implement block",
+                    qualified_name
+                );
+            }
+
+            if let ImplItemKind::Function(func) = &item.kind {
+                // Import all methods from cross-file impl blocks.
+                // The type was already exported via `mount`, so its API is accessible.
+                // Previously this only imported `public` methods for inherent impls,
+                // but Verum impl items default to Private when no visibility is specified,
+                // which would silently hide the entire type API.
+
+                // Check if this is a static method (no self parameter)
+                let is_static = func
+                    .params
+                    .first()
+                    // One authority for "is there a receiver" — this copy
+                    // happened to list all ten variants while its two
+                    // siblings in `decls.rs` listed six, and only the
+                    // siblings were on the path user code takes.
+                    .is_none_or(|p| !p.is_self());
+
+                // Track self-by-value methods for affine type consumption
+                if !is_static {
+                    let takes_by_value = func
+                        .params
+                        .first()
+                        .map(|p| {
+                            matches!(
+                                p.kind,
+                                FunctionParamKind::SelfValue
+                                    | FunctionParamKind::SelfValueMut
+                                    | FunctionParamKind::SelfOwn
+                                    | FunctionParamKind::SelfOwnMut
+                            )
+                        })
+                        .unwrap_or(false);
+                    if takes_by_value {
+                        self.self_by_value_methods.insert((
+                            method_owner.clone(),
+                            verum_common::Text::from(func.name.name.as_str()),
+                        ));
+                    }
+                }
+
+                self.ctx.enter_scope();
+                let method_type_bindings: List<_> = func.generics.iter().filter_map(|generic| {
+                    if let verum_ast::ty::GenericParamKind::Type { name, .. } = &generic.kind {
+                        Some((name.name.clone(), self.ctx.type_defs.get(&name.name).cloned()))
+                    } else { None }
+                }).collect();
+                if is_static {
+                    // A method owns its generic scope. Preserve the impl's
+                    // variables even when a method reuses their spelling.
+                    let mut ordered_vars = impl_type_vars.clone();
+                    let mut method_bounds = List::new();
+                    for generic in &func.generics {
+                        if let verum_ast::ty::GenericParamKind::Type { name, bounds, .. } =
+                            &generic.kind
+                        {
+                            let fresh = TypeVar::fresh();
+                            self.ctx.define_type(name.name.clone(), Type::Var(fresh));
+                            ordered_vars.push(fresh);
+                            method_bounds.push((fresh, bounds));
+                        }
+                    }
+                    let mut method_type_bounds = Map::new();
+                    for (fresh, bounds) in method_bounds {
+                        let extracted = self.extract_type_bounds_from_ast(bounds);
+                        if !extracted.is_empty() {
+                            method_type_bounds.insert(fresh, extracted);
+                        }
+                    }
+
+                    // Build function type for static method
+                    // Note: We use ast_to_type (not _lenient) since type params are now in scope
+                    let param_types: List<Type> = func
+                        .params
+                        .iter()
+                        .filter_map(|p| match &p.kind {
+                            FunctionParamKind::Regular { ty, .. } => Some(ty),
+                            _ => None,
+                        })
+                        .map(|ty| {
+                            self.ast_to_type(ty)
+                                .unwrap_or_else(|_| self.ast_to_type_lenient(ty))
+                        })
+                        .collect();
+
+                    let return_type = func
+                        .return_type
+                        .as_ref()
+                        .map(|t| {
+                            self.ast_to_type(t)
+                                .unwrap_or_else(|_| self.ast_to_type_lenient(t))
+                        })
+                        .unwrap_or(Type::Unit);
+
+                    // Throws → generator → async wrap via the
+                    // unified helper so an `async fn* foo() -> Y`
+                    // imported from a cross-file impl block lands
+                    // as `Future<Generator<Y, Unit>>` (not raw
+                    // `Y`). Pre-fix this was a bare
+                    // `Type::function(_, return_type)` that silently
+                    // dropped all three wraps — manifested at
+                    // `for await line in cmd.stream_lines()` call
+                    // sites with "got Result<Text, …>" instead of
+                    // the expected `Future<Generator<Result<…>,
+                    // Unit>>` (SHELL-5a follow-up — closes the
+                    // gap left after fixing
+                    // `extract_function_type_from_module`).
+                    let final_return_type = self.wrap_return_type_for_sig_full(
+                        return_type,
+                        &func.throws_clause,
+                        func.is_async,
+                        func.is_generator,
+                    );
+                    let func_ty = Type::function_with_requirement(param_types, final_return_type, self.source_callable_requirement(func));
+
+                    // Prepare registration for after scope exit
+                    // Quantify both the impl and method variables in declaration order.
+                    let qualified_name = format!("{}.{}", method_owner, func.name.name);
+                    let mut method_scheme =
+                        self.ctx.generalize_with_vars(func_ty, &ordered_vars);
+                    method_scheme.receiver_kind =
+                        Some(crate::core_metadata::ReceiverKind::from_declaration(func));
+                    method_scheme.impl_var_count = impl_type_vars.len();
+                    method_scheme.impl_self_type = self.current_self_type.clone();
+                    self.record_callable_declaration(&mut method_scheme, func);
+                    if !method_type_bounds.is_empty() {
+                        method_scheme = method_scheme.with_type_bounds(method_type_bounds);
+                    }
+                    if verum_ast::source_signature::needs_pure_callable_results(func) {
+                        method_scheme.callable_results = self.signature_callable_results(func, &method_scheme)?;
+                    }
+                    method_scheme.static_result_forwarder = verum_ast::source_signature::needs_checked_consumed_results(func);
+                    method_scheme.protocol_implementation = Some(impl_decl.span);
+                    // Collect for later registration (after scope exit)
+                    if crate::ctor_trace_enabled() {
+                        eprintln!(
+                            "[ctor-trace] import_impl_blocks: static reg {:?}",
+                            qualified_name
+                        );
+                    }
+                    declared_methods.push((func.name.name.clone(), method_scheme));
+
+                    tracing::debug!(
+                        "Prepared static method {} from cross-file implement block",
+                        qualified_name
+                    );
+                } else {
+                    // Register method-level generic type parameters FIRST
+                    // This ensures type bounds like `F: fn(T) -> U` can be properly resolved
+                    let mut method_type_var_bounds: Map<TypeVar, List<Type>> = Map::new();
+
+                    // #[cfg(debug_assertions)]
+                    // eprintln!("[DEBUG import_impl_blocks] Processing method '{}' with {} generics",
+                    // func.name.name, func.generics.len());
+
+                    // CRITICAL FIX: Register ALL method type params FIRST, before extracting bounds
+                    // This ensures that bounds like `F: fn(T) -> U` can resolve U even if U is
+                    // declared after the param that references it
+                    let mut method_type_params: Vec<(
+                        verum_ast::Ident,
+                        TypeVar,
+                        &List<verum_ast::ty::TypeBound>,
+                    )> = Vec::new();
+                    for generic_param in &func.generics {
+                        use verum_ast::ty::GenericParamKind;
+                        if let GenericParamKind::Type { name, bounds, .. } = &generic_param.kind
+                        {
+                            let fresh_var = TypeVar::fresh();
+                            let type_var = Type::Var(fresh_var);
+                            let name_text: Text = name.name.clone();
+                            self.ctx.define_type(name_text.clone(), type_var);
+                            method_type_params.push((name.clone(), fresh_var, bounds));
+
+                            // #[cfg(debug_assertions)]
+                            // eprintln!("[DEBUG import_impl_blocks] Registered type param '{}' -> {:?} with {} bounds",
+                            // name.name, fresh_var, bounds.len());
+                        }
+                    }
+
+                    // NOW extract bounds, after all type params are registered
+                    for (name, fresh_var, bounds) in &method_type_params {
+                        if !bounds.is_empty() {
+                            let extracted_bounds = self.extract_type_bounds_from_ast(bounds);
+                            // #[cfg(debug_assertions)]
+                            // eprintln!("[DEBUG import_impl_blocks] Extracted {} bounds for '{}': {:?}",
+                            // extracted_bounds.len(), name.name,
+                            // extracted_bounds.iter().map(|t| t.to_text()).collect::<Vec<_>>());
+                            if !extracted_bounds.is_empty() {
+                                method_type_var_bounds.insert(*fresh_var, extracted_bounds);
+                            }
+                        }
+                    }
+
+                    // Register instance method in inherent_methods map
+                    let param_types: List<Type> = func
+                        .params
+                        .iter()
+                        .filter(|p| !p.is_self()) // Exclude self parameter
+                        .filter_map(|p| match &p.kind {
+                            FunctionParamKind::Regular { ty, .. } => Some(ty),
+                            _ => None,
+                        })
+                        .map(|ty| self.ast_to_type_lenient(ty))
+                        .collect();
+
+                    let return_type = func
+                        .return_type
+                        .as_ref()
+                        .map(|t| self.ast_to_type_lenient(t))
+                        .unwrap_or(Type::Unit);
+
+                    // Throws → generator → async wrap via the
+                    // unified helper. See sibling static-method
+                    // branch above for the SHELL-5a rationale.
+                    let final_return_type = self.wrap_return_type_for_sig_full(
+                        return_type,
+                        &func.throws_clause,
+                        func.is_async,
+                        func.is_generator,
+                    );
+                    let method_ty = Type::function_with_requirement(param_types, final_return_type, self.source_callable_requirement(func));
+
+                    // A method may shadow an impl parameter's spelling.
+                    // Quantify their identities, rather than looking up the
+                    // same name twice after the method has shadowed it.
+                    let mut ordered_vars = impl_type_vars.clone();
+                    ordered_vars.extend(method_type_params.iter().map(|(_, var, _)| *var));
+                    let mut method_scheme =
+                        self.ctx.generalize_with_vars(method_ty, &ordered_vars);
+
+                    // CRITICAL: Track how many type vars come from the implement block.
+                    // This prevents method-level type vars (like F in modify<F>)
+                    // from being incorrectly bound to receiver type args during
+                    // method call resolution.
+                    method_scheme.receiver_kind =
+                        Some(crate::core_metadata::ReceiverKind::from_declaration(func));
+                    method_scheme.impl_var_count = impl_type_vars.len();
+                    method_scheme.impl_self_type = self.current_self_type.clone();
+                    self.record_callable_declaration(&mut method_scheme, func);
+                    if crate::env_flag_set!("VERUM_TRACE_METHOD_LOOKUP") { eprintln!("[implvc-set] site=modules.rs:4465 count={}", impl_type_vars.len()); }
+
+                    // CRITICAL: Add type bounds for closure type inference
+                    if !method_type_var_bounds.is_empty() {
+                        method_scheme = method_scheme.with_type_bounds(method_type_var_bounds);
+                    }
+                    let owner_param_names: List<Text> = impl_decl
+                        .generics
+                        .iter()
+                        .filter_map(|p| match &p.kind {
+                            verum_ast::ty::GenericParamKind::Type { name, .. } => {
+                                Some(name.name.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if let Ok(borrowed_reqs) = self.signature_borrowed_callback_results_with_owner(
+                        func,
+                        &method_scheme,
+                        &owner_param_names,
+                    ) && !borrowed_reqs.is_empty()
+                    {
+                        method_scheme.callable_results = borrowed_reqs;
+                    }
+
+                    declared_methods.push((func.name.name.clone(), method_scheme));
+
+                    tracing::debug!(
+                        "Imported instance method {}.{} from cross-file implement block",
+                        type_name,
+                        func.name.name
+                    );
+                }
+                for (name, prior) in method_type_bindings.into_iter().rev() {
+                    if let Some(ty) = prior { self.ctx.define_type(name, ty); }
+                    else { self.ctx.remove_type(&name); }
+                }
+                self.ctx.exit_scope();
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════
+        // CRITICAL FIX: Register protocol implementation for imported impls.
+        // Previously, only methods were registered during import, but NOT the
+        // protocol implementation itself. This meant implements_protocol() would
+        // return false for imported impls like `implement Hasher for DefaultHasher`.
+        // ═══════════════════════════════════════════════════════════════
+        if let (verum_ast::decl::ImplKind::Protocol {
+            protocol_args: ast_protocol_args,
+            for_type,
+            ..
+        }, Some(protocol)) = (&impl_decl.kind, &resolved_protocol)
+        {
+            // Build method types for the ProtocolImpl
+            let mut methods: verum_common::Map<verum_common::Text, Type> =
+                verum_common::Map::new();
+
+            let protocol_name_for_debug = self.path_to_string(protocol).to_string();
+            // #[cfg(debug_assertions)]
+            // eprintln!("[DEBUG import_impl_blocks] Building methods for {} for {}, impl_decl.items.len()={}",
+            // protocol_name_for_debug, type_name, impl_decl.items.len());
+
+            for item in &impl_decl.items {
+                if let ImplItemKind::Function(func) = &item.kind {
+                    let method_name: verum_common::Text = func.name.name.clone();
+                    // Build method type (excluding self)
+                    let param_types: verum_common::List<Type> = func
+                        .params
+                        .iter()
+                        .filter(|p| !p.is_self())
+                        .filter_map(|p| match &p.kind {
+                            FunctionParamKind::Regular { ty, .. } => Some(ty),
+                            _ => None,
+                        })
+                        .map(|ty| self.ast_to_type_lenient(ty))
+                        .collect();
+
+                    let return_type = func
+                        .return_type
+                        .as_ref()
+                        .map(|t| self.ast_to_type_lenient(t))
+                        .unwrap_or(Type::Unit);
+
+                    // Throws → generator → async wrap via the
+                    // unified helper so cross-module protocol-impl
+                    // methods (`async fn* foo() -> Y`) land as
+                    // `Future<Generator<Y, Unit>>` rather than the
+                    // bare body type. Same SHELL-5a rationale.
+                    let final_return_type = self.wrap_return_type_for_sig_full(
+                        return_type,
+                        &func.throws_clause,
+                        func.is_async,
+                        func.is_generator,
+                    );
+
+                    // #[cfg(debug_assertions)]
+                    // eprintln!("[DEBUG import_impl_blocks] Added method '{}' with return_type={}", method_name, return_type.to_text());
+                    methods.insert(method_name, Type::function_with_requirement(param_types, final_return_type, self.source_callable_requirement(func)));
+                }
+            }
+
+            self.push_decl_param_frame(owner_frame.clone());
+            let publication = self.in_impl_proof_scope(|checker| {
+                let (where_clauses, type_param_fn_bounds) =
+                    checker.enter_source_impl_conditions(impl_decl, &owner_frame)?;
+                let identity = checker.path_to_string(protocol);
+                let associated_types = checker.elaborate_impl_associated_assignments(
+                    &identity, impl_decl, &owner_frame,
+                )?;
+                let for_type_resolved = checker.checked_impl_receiver(for_type)?;
+
+                let resolved_protocol_args = checker.protocol_application_arguments(
+                    protocol, ast_protocol_args, Some(&for_type_resolved),
+                )?;
+                // Attach obligations to the declaration that owns their binders.
+                // The dispatch cache may already select another implementation of
+                // this name, with an entirely different parameter scope.
+                let mut defaults = List::new();
+                {
+                    let protocols = checker.protocol_checker.read();
+                    let declaration = protocols.get_protocol(&identity);
+                    for (name, scheme) in &mut declared_methods {
+                        Self::attach_implementation_requirements(scheme, &where_clauses, &type_param_fn_bounds);
+                        if let Some(method) = declaration.and_then(|protocol| protocol.methods.get(name)) {
+                            checker.attach_protocol_method_requirements(
+                                scheme, method, &resolved_protocol_args, &for_type_resolved, impl_decl.span,
+                            )?;
+                        }
+                    }
+                }
+                if let Some(declaration) = checker.protocol_checker.read().get_protocol(&identity) {
+                    let impl_variables: List<TypeVar> = owner_frame.values()
+                        .filter_map(|ty| if let Type::Var(variable) = ty { Some(*variable) } else { None })
+                        .collect();
+                    for (name, method) in &declaration.methods {
+                        if method.has_default && !methods.contains_key(name) {
+                            let mut scheme = checker.inherited_protocol_method_scheme(method, &resolved_protocol_args, &for_type_resolved, &impl_variables)?;
+                            Self::attach_implementation_requirements(
+                                &mut scheme, &where_clauses, &type_param_fn_bounds,
+                            );
+                            methods.insert(name.clone(), scheme.ty.clone());
+                            defaults.push((name.clone(), scheme, method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result)));
+                        }
+                    }
+                }
+
+                // Copy is the source authority for duplicating this storage.
+                // A client may mount the declaration without checking the owner's body.
+                if Self::resource_protocol_role(&identity) == Some(verum_common::well_known_types::WellKnownProtocol::Copy) {
+                    checker.check_resource_protocol_declaration(
+                        &identity, &for_type_resolved, &where_clauses, &type_param_fn_bounds, impl_decl.span,
+                    )?;
+                }
+
+                // Create and register the ProtocolImpl
+                let protocol_impl = crate::protocol::ProtocolImpl {
+                    parameters: owner_frame.values().map(crate::context::GenericBinder::declared)
+                        .collect::<std::result::Result<List<_>, _>>()
+                        .map_err(|message| TypeError::UniverseBinding { message, span: impl_decl.span })?,
+                    protocol: protocol.clone(),
+                    protocol_args: resolved_protocol_args,
+                    for_type: for_type_resolved,
+                    where_clauses,
+                    methods,
+                    associated_types,
+                    associated_consts: verum_common::Map::new(),
+                    specialization,
+                    impl_crate: verum_common::Maybe::None,
+                    span: impl_decl.span,
+                    type_param_fn_bounds,
+                };
+
+                checker.protocol_checker.write().register_source_impl(
+                    &checker.current_module_path, impl_decl, protocol_impl,
+                )?;
+                for (name, scheme) in declared_methods {
+                    if scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::None) {
+                        static_method_registrations.push((method_owner.clone(), name, scheme));
+                    } else {
+                        checker.register_inherent_method_guarded(method_owner.clone(), name, scheme, true);
+                    }
+                }
+                for (name, scheme, checks_consumed_result) in defaults {
+                    checker.register_inherited_method(&method_owner, &name, scheme, checks_consumed_result);
+                }
+                Ok(())
+            });
+            self.pop_decl_param_frame();
+            if let Err(error) = publication {
+                registration_error.get_or_insert(error);
+            }
+        }
+
+        // Restore old self type before exiting scope
+        self.set_current_self_type(old_self_type);
+
+        for (name, prior) in impl_type_bindings.into_iter().rev() {
+            if let Some(ty) = prior { self.ctx.define_type(name, ty); }
+            else { self.ctx.remove_type(&name); }
+        }
+
+        // Exit the scope we entered for this impl block's type parameters
+        self.ctx.exit_scope();
+
+        for (owner, name, scheme) in static_method_registrations {
+            self.register_static_method(&owner, &name, scheme, true);
+        }
+
+        // Register associated constants in the outer scope
+        for (qualified_name, const_scheme) in const_registrations {
+            self.ctx.env.insert_value(qualified_name.as_str(), const_scheme);
+
+            tracing::debug!(
+                "Registered associated constant {} in outer scope",
+                qualified_name
+            );
+        }
+        Ok(())
     }
 
     /// Find a protocol declaration in a module's AST by name.
@@ -10519,630 +10542,9 @@ impl TypeChecker {
         let proto_static_mark = self.pending_protocol_static_calls.len();
         let overload_mark = self.pending_method_overloads.len();
 
-        // Process generic parameters (type parameters and meta parameters)
-        // Meta system: unified compile-time computation via "meta fn", "meta" parameters, @derive macros, tagged literals, all under single "meta" concept — Meta parameters for compile-time computation
-        for generic_param in &func.generics {
-            use verum_ast::ty::GenericParamKind;
-            match &generic_param.kind {
-                GenericParamKind::Type { name, bounds, .. } => {
-                    let name_text: Text = name.name.clone();
-                    // REUSE the variable the first pass gave this parameter.
-                    //
-                    // This loop used to mint a second fresh one and redefine
-                    // the name with it, so `T` meant one variable in the
-                    // SIGNATURE — the parameter types, the declared return
-                    // type, and the published scheme, all built above — and a
-                    // different variable everywhere in the BODY, which is
-                    // resolved after this point. Two variables cannot
-                    // contradict each other, which is why
-                    // `fn f<T>(t: T) -> Int { t }` type-checked: the body's
-                    // `t` was the body's T, free to become Int, while the
-                    // declared return stayed the signature's T, untouched.
-                    //
-                    // Minting is kept only for a parameter the first pass did
-                    // not see (it handles `GenericParamKind::Type`; anything
-                    // reaching here under another shape still needs a var).
-                    let tvar = match func_type_param_by_name.get(&name_text) {
-                        Some(existing) => *existing,
-                        None => TypeVar::fresh(),
-                    };
-                    let type_var = Type::Var(tvar);
-                    // Add to value environment (for type checking expressions)
-                    self.ctx.env.insert_type_parameter_mirror(
-                        name.name.clone(),
-                        TypeScheme::mono(type_var.clone()),
-                    );
-                    // ALSO add to type environment (for type name resolution)
-                    // This allows T to be used in type positions like: fn foo<T>(x: T) -> T
-                    self.ctx.define_type(name_text.clone(), type_var);
-
-                    // Register bounds from generic parameter declaration
-                    // Example: fn foo<T: Clone>(x: T) -> T { ... }
-                    if !bounds.is_empty() {
-                        let protocol_bounds =
-                            self.convert_type_bounds_for_receiver(bounds, Some(&Type::Var(tvar)))?;
-
-                        // CRITICAL: Register bounds in type_var_bounds for auto-deref
-                        self.register_type_var_bounds(tvar, protocol_bounds.clone());
-
-                        let type_param = crate::context::TypeParam::new(name_text, name.span)
-                            .with_bounds(protocol_bounds);
-                        self.ctx.env.add_type_param(type_param);
-                    }
-                }
-                GenericParamKind::Meta {
-                    name,
-                    ty,
-                    refinement,
-                } => {
-                    let meta_ty = func_value_parameters_by_name.get(&name.name).cloned()
-                        .ok_or_else(|| TypeError::UniverseBinding {
-                            message: "function body lost its declared value binder".into(), span: name.span,
-                        })?;
-
-                    // Add to environment
-                    self.ctx
-                        .env
-                        .insert_meta_parameter(name.name.clone(), TypeScheme::mono(meta_ty));
-                }
-                GenericParamKind::Const { name, ty } => {
-                    // Deprecated const generics - convert to meta
-                    // Meta system: unified compile-time computation via "meta fn", "meta" parameters, @derive macros, tagged literals, all under single "meta" concept — Migration from const generics
-                    self.emit_diagnostic(
-                        DiagnosticBuilder::warning()
-                            .message(format!(
-                                "const generics are deprecated: `{}`\n  \
-                                 help: use meta parameters instead\n  \
-                                 example: `{}: meta <type>`",
-                                name.name, name.name
-                            ))
-                            // The declaration's own span; without it the
-                            // diagnostic renders positionless.
-                            .span(span_to_line_col(func.span))
-                            .build(),
-                    );
-                    let meta_ty = func_value_parameters_by_name.get(&name.name).cloned()
-                        .ok_or_else(|| TypeError::UniverseBinding {
-                            message: "function body lost its declared value binder".into(), span: name.span,
-                        })?;
-                    self.ctx
-                        .env
-                        .insert_meta_parameter(name.name.clone(), TypeScheme::mono(meta_ty));
-                }
-                GenericParamKind::Lifetime { name } => {
-                    // Lifetime parameters for borrow checking
-                    // Reference validation: ensuring mutable references are exclusive, immutable references allow sharing, no aliasing violations — Lifetime annotations
-                    // For now, track lifetime names for future implementation
-                    self.emit_diagnostic(
-                        DiagnosticBuilder::warning()
-                            .message(format!(
-                                "lifetime parameter `{}` - lifetimes are implicit in Verum\n  \
-                                 note: explicit lifetime bounds will be supported in future versions\n  \
-                                 help: remove this parameter for now",
-                                name.name
-                            ))
-                            // The declaration's own span; without it the
-                            // diagnostic renders positionless.
-                            .span(span_to_line_col(func.span))
-                            .build()
-                    );
-                }
-                GenericParamKind::HigherKinded {
-                    name,
-                    arity,
-                    bounds,
-                } => {
-                    // Higher-kinded type parameters: F<_>: Functor, F<_, _>, etc.
-                    // Higher-kinded types (HKTs): type constructors as first-class entities, kind inference (Type -> Type), HKT instantiation — Higher-kinded types
-                    //
-
-                    // HKT parameters represent type constructors, not concrete types.
-                    // F<_> has kind * -> *, F<_, _> has kind * -> * -> *, etc.
-                    //
-
-                    // Example:
-                    //  fn map<F<_>: Functor>(x: F<Int>) -> F<Text>
-                    //  Here F is a type constructor like List, Maybe, etc.
-                    use crate::advanced_protocols::Kind;
-
-                    let name_text: Text = name.name.clone();
-
-                    // Build the kind based on arity: * -> * -> ... -> *
-                    let kind = match *arity {
-                        0 => Kind::type_kind(),          // Degenerate case
-                        1 => Kind::unary_constructor(),  // * -> *
-                        2 => Kind::binary_constructor(), // * -> * -> *
-                        n => {
-                            // For higher arities, build the kind recursively
-                            let mut k = Kind::Type;
-                            for _ in 0..n {
-                                k = Kind::Arrow(Box::new(Kind::Type), Box::new(k));
-                            }
-                            k
-                        }
-                    };
-
-                    // Create a type constructor with the appropriate kind
-                    let type_constructor = Type::type_constructor(name_text.clone(), *arity, kind);
-
-                    self.ctx.env.insert_type_parameter_mirror(
-                        name.name.clone(),
-                        TypeScheme::mono(type_constructor.clone()),
-                    );
-                    self.ctx.define_type(name_text.clone(), type_constructor);
-
-                    // Register bounds if present (e.g., F<_>: Functor)
-                    if !bounds.is_empty() {
-                        let protocol_bounds =
-                            self.convert_type_bounds_to_protocol_bounds(bounds)?;
-                        let type_param = crate::context::TypeParam::new(name_text, name.span)
-                            .with_bounds(protocol_bounds);
-                        self.ctx.env.add_type_param(type_param);
-                    }
-                }
-                GenericParamKind::Context { name } => {
-                    // Context parameters for context polymorphism
-                    // Type system improvements: refinement evidence tracking, flow-sensitive propagation, prototype mode — Section 17.2
-                    //
-
-                    // Context parameters allow higher-order functions to propagate contexts
-                    // from their callbacks. Example:
-                    //  fn map<T, U, using C>(iter: I, f: fn(T) -> U using C) -> MapIter<T, U> using C
-                    //
-
-                    // The context variable C is unified with the actual contexts of the callback
-                    // and propagated to the outer function's context requirements.
-
-                    let name_text: Text = name.name.clone();
-
-                    // Create a fresh type variable for the context parameter
-                    // This will be unified with actual context lists when the function is called
-                    let tvar = TypeVar::fresh();
-                    let context_var = Type::Var(tvar);
-
-                    // Register in the environment so it can be referenced in function signature
-                    self.ctx
-                        .env
-                        .insert(name.name.clone(), TypeScheme::mono(context_var.clone()));
-
-                    // Also register as a type so it can be used in `using C` clauses
-                    self.ctx.define_type(name_text, context_var);
-                }
-                GenericParamKind::Level { .. } => {
-                    // Level binders live in the dedicated lexical universe scope;
-                    // they are neither ordinary values nor ordinary types.
-                }
-                GenericParamKind::KindAnnotated {
-                    name,
-                    kind: kind_ann,
-                    bounds,
-                } => {
-                    // Kind-annotated HKT parameter: F: Type -> Type
-                    // Behaves like HigherKinded: create a typed type constructor with the
-                    // annotated kind, register it in the environment and kind_inferer.
-                    use crate::advanced_protocols::Kind as AdvKind;
-                    let name_text: Text = name.name.clone();
-
-                    // Convert AST kind annotation to kind_inference::Kind
-                    let ki_kind = Self::ast_kind_to_infer_kind(kind_ann);
-
-                    // Derive arity from the kind annotation for Type::type_constructor
-                    let arity = kind_ann.arity();
-
-                    // Build advanced_protocols::Kind from arity (compatible representation)
-                    let adv_kind = match arity {
-                        0 => AdvKind::type_kind(),
-                        1 => AdvKind::unary_constructor(),
-                        2 => AdvKind::binary_constructor(),
-                        n => {
-                            let mut k = AdvKind::Type;
-                            for _ in 0..n {
-                                k = AdvKind::Arrow(Box::new(AdvKind::Type), Box::new(k));
-                            }
-                            k
-                        }
-                    };
-
-                    let type_constructor =
-                        Type::type_constructor(name_text.clone(), arity, adv_kind);
-
-                    self.ctx.env.insert_type_parameter_mirror(
-                        name.name.clone(),
-                        TypeScheme::mono(type_constructor.clone()),
-                    );
-                    self.ctx.define_type(name_text.clone(), type_constructor);
-
-                    // Register in kind_inferer with the explicitly declared kind
-                    self.kind_inferer
-                        .register_type_constructor(name_text.clone(), ki_kind);
-
-                    // Register protocol bounds if present
-                    if !bounds.is_empty() {
-                        let protocol_bounds =
-                            self.convert_type_bounds_to_protocol_bounds(bounds)?;
-                        let type_param = crate::context::TypeParam::new(name_text, name.span)
-                            .with_bounds(protocol_bounds);
-                        self.ctx.env.add_type_param(type_param);
-                    }
-                }
-            }
-        }
-
-        // Process where clause constraints: where type T: Clone
-        // Generic bounds tracking: type parameters carry protocol constraints (e.g., T: Ord) that are checked at instantiation sites
-        if let Some(ref where_clause) = func.generic_where_clause {
-            for predicate in &where_clause.predicates {
-                use verum_ast::ty::WherePredicateKind;
-                match &predicate.kind {
-                    WherePredicateKind::Type { ty, bounds } => {
-                        // Extract type parameter name from the type
-                        if let verum_ast::ty::TypeKind::Path(path) = &ty.kind
-                            && let Some(ident) = path.as_ident()
-                        {
-                            let param_name: Text = ident.name.clone();
-
-                            // A `where` clause is processed AFTER the
-                            // body's rigid scope is installed, so a
-                            // parameter written `fn f<T>(…) where T: P`
-                            // entered that scope looking unbounded. Correct
-                            // the flag here, or every `where`-bounded
-                            // combinator in `core/` is rejected for using
-                            // what its bound promised.
-                            if !bounds.is_empty()
-                                && let Some(tvar) = func_type_param_by_name.get(&param_name)
-                            {
-                                self.unifier.mark_rigid_bounded(*tvar);
-                            }
-
-                            let subject = self.ast_to_type(ty)?;
-                            let protocol_bounds =
-                                self.convert_type_bounds_for_receiver(bounds, Some(&subject))?;
-
-                            // CRITICAL FIX: Register bounds in type_var_bounds map for auto-deref
-                            // This enables *r to work when r: Ref<T>
-                            // Spec: L0-critical/reference_system/reference_tiers/tier_conversion.vr
-                            if !protocol_bounds.is_empty() {
-                                // Find the TypeVar associated with this type parameter
-                                if let Maybe::Some(type_val) = self.ctx.lookup_type(&param_name) {
-                                    if let Type::Var(tvar) = type_val {
-                                        self.register_type_var_bounds(
-                                            *tvar,
-                                            protocol_bounds.clone(),
-                                        );
-                                    }
-                                }
-                            }
-
-                            // Add or update type parameter with bounds
-                            let type_param =
-                                crate::context::TypeParam::new(param_name.clone(), predicate.span)
-                                    .with_bounds(protocol_bounds);
-                            self.ctx.env.add_type_param(type_param);
-                        }
-                    }
-                    _ => {
-                        // Other where predicate kinds (Meta, Value, Ensures) handled elsewhere
-                    }
-                }
-            }
-        }
-
-        // ============================================================
-        // Track Function Parameters for Return Lifetime Validation
-        // Return reference validation: ensuring returned references do not outlive their referents via escape analysis — Return lifetime validation
-        // ============================================================
-        // Clear and populate current_function_params with parameter names.
-        // This is used to distinguish local variables from parameters when
-        // checking return values for dangling references.
-        self.current_function_params.clear();
-
-        // Bind parameters and register their types
-        for (i, param) in func.params.iter().enumerate() {
-            match &param.kind {
-                FunctionParamKind::Regular { pattern, ty, .. } => {
-                    let param_ty = if term_owner.is_some() { param_types[i].clone() } else { self.declared_type(ty)? };
-
-                    // A parameter pattern is matched against whatever the
-                    // caller passes, so it must ALWAYS match. Measured
-                    // 2026-09-03, before this check existed:
-                    //
-                    //     type Event is Keypress(Int) | Click(Int);
-                    //     fn handle(Event.Keypress(code): Event) -> Int { code }
-                    //     handle(Event.Click(999))
-                    //
-                    //   `verum check`  -> clean
-                    //   interpreted    -> prints `Variant(27149)`
-                    //
-                    // i.e. a function declared to return `Int` returned a raw
-                    // variant handle. Not a panic and not the payload — a
-                    // wrong value of the wrong type, silently. The control
-                    // (an irrefutable tuple pattern in the same position)
-                    // was accepted then and is accepted now.
-                    //
-                    // `VERUM_NO_PARAM_PATTERN_CHECK=1` switches this off, so
-                    // the radius is an A/B inside one binary.
-                    if std::env::var_os("VERUM_NO_PARAM_PATTERN_CHECK").is_none()
-                        && let Some(what) = refutable_pattern_kind(pattern)
-                    {
-                        self.push_diagnostic_for(TypeError::OtherWithCodeSpanned {
-                            code: verum_common::Text::from("E429"),
-                            msg: verum_common::Text::from(format!(
-                                "{} cannot be a parameter pattern — a parameter is \
-                                 matched against whatever the caller passes, so it \
-                                 must always match\n  \
-                                 help: bind the parameter to a name and `match` on it \
-                                 in the body",
-                                what
-                            )),
-                            span: param.span,
-                        });
-                    }
-                    if crate::env_flag_set!("VERUM_TRACE_CAPS") {
-                        // T0918: what the binding ACTUALLY holds.
-                        // Structural, not Display — Display was one of
-                        // the two channels under suspicion, and printing
-                        // through a suspect channel measures nothing.
-                        //
-                        // It answered both questions at once and refuted
-                        // both hypotheses: the binding carries
-                        // `CapabilityRestricted { base: Named{Store},
-                        // capabilities: {ReadOnly} }`, and Display prints
-                        // it faithfully. The misleading `found 'Store'`
-                        // comes from inside the unifier's own deliberate
-                        // peel.
-                        eprintln!("[caps] param bound as: {:?}", param_ty);
-                    }
-
-                    // Track parameter name for return lifetime validation
-                    if let verum_ast::pattern::PatternKind::Ident { name, .. } = &pattern.kind {
-                        self.current_function_params
-                            .insert(verum_common::Text::from(name.name.as_str()));
-                    }
-
-                    // Register parameter type in type registry
-                    // Extract parameter name for registration
-                    if let verum_ast::pattern::PatternKind::Ident { name, .. } = &pattern.kind {
-                        self.type_registry.register_var(
-                            param.span,
-                            name.name.clone(),
-                            param_ty.clone(),
-                        );
-                    }
-
-                    self.bind_parameter_pattern(pattern, &param_ty)?;
-                    if scoped_inputs.contains(&i) {
-                        self.bind_scoped_parameter(pattern, param.span)?;
-                    }
-                    if let Some(owner) = &term_owner
-                        && let verum_ast::PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind {
-                        self.bind_body_term(&name.name, owner, i, param_ty);
-                    }
-                }
-                FunctionParamKind::SelfValue
-                | FunctionParamKind::SelfValueMut
-                | FunctionParamKind::SelfRef
-                | FunctionParamKind::SelfRefMut
-                | FunctionParamKind::SelfRefChecked
-                | FunctionParamKind::SelfRefCheckedMut
-                | FunctionParamKind::SelfRefUnsafe
-                | FunctionParamKind::SelfRefUnsafeMut
-                | FunctionParamKind::SelfOwn
-                | FunctionParamKind::SelfOwnMut => {
-                    // Track self as a parameter for return lifetime validation
-                    self.current_function_params
-                        .insert(verum_common::Text::from("self"));
-
-                    // Bind self parameter using current_self_type
-                    if let Maybe::Some(ref self_ty) = self.current_self_type {
-                        let param_ty = Self::declared_receiver_reference(&param.kind, self_ty)
-                            .unwrap_or_else(|| self_ty.clone());
-
-                        // Register self in the environment
-                        self.ctx
-                            .env
-                            .insert("self", TypeScheme::mono(param_ty.clone()));
-                        if let Some(owner) = &term_owner
-                            && matches!(param.kind, FunctionParamKind::SelfValue | FunctionParamKind::SelfRef | FunctionParamKind::SelfRefChecked) {
-                            self.bind_body_term(&"self".into(), owner, i, self_ty.clone());
-                        }
-                        self.ctx.env.set_binding_loan_region("self", self.borrow_tracker.scope_depth());
-                        if self.is_exclusive_owned_component(&param_ty)
-                            || self.type_contains_affine(&param_ty)
-                        {
-                            self.affine_tracker.bind_container("self", param_ty.clone(), param.span);
-                        }
-                        self.bind_parameter_origin("self", &param_ty, param.span)?;
-                        if scoped_inputs.contains(&i) {
-                            self.bind_scoped_name(&"self".into(), param.span)?;
-                        }
-                        if matches!(param.kind, FunctionParamKind::SelfValueMut | FunctionParamKind::SelfOwnMut) {
-                            self.ctx.env.mark_mutable_place("self");
-                        }
-
-                        // Register in type registry
-                        self.type_registry
-                            .register_var(param.span, "self".into(), param_ty);
-                    } else {
-                        return Err(TypeError::Other(
-                            "self parameter requires method context (implement block)".into(),
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Bind context names to their types in the environment
-        // This allows functions using contexts to access them by name
-        // e.g., `fn greet() using Logger { Logger.log("hi"); }`
-        if let Some(ref req) = context_requirement {
-            for context_ref in req.iter() {
-                let context_name = &context_ref.name;
-                // NAME-COLLISION GUARD (mirrors the one in
-                // infer_method_call_inner_impl): if the user defined
-                // `type X` or `implement X { ... }` with the same
-                // spelling as the context, do NOT shadow the user's
-                // type binding in env with the synthetic context
-                // Record. Otherwise `let b = X.method(...)` resolves
-                // against the context's method signatures instead of
-                // the user's impl, producing bogus downstream types.
-                // Guard: skip the synthetic context binding only if a USER
-                // type (not the context's own placeholder) claims the same
-                // name. If `context_name` appears in `context_declarations`
-                // it is the context itself — never a user type shadow. This
-                // prevents the placeholder `Named { path: Logger }` that
-                // `register_stdlib_context_full` leaves in `type_defs` from
-                // being mistaken for a user-declared `type Logger`.
-                let is_registered_context = self.context_declarations.contains_key(context_name);
-                let user_type_shadows_context = if is_registered_context {
-                    false
-                } else {
-                    let has_inherent = self
-                        .inherent_methods
-                        .read()
-                        .get(context_name)
-                        .map(|m| !m.is_empty())
-                        .unwrap_or(false);
-                    let has_type_params = matches!(
-                        self.ctx
-                            .lookup_type(format!("__type_params_{}", context_name).as_str()),
-                        Option::Some(_)
-                    );
-                    let has_type = matches!(
-                        self.ctx.lookup_type(context_name.as_str()),
-                        Option::Some(Type::Named { .. })
-                            | Option::Some(Type::Record(_))
-                            | Option::Some(Type::Variant(_))
-                            | Option::Some(Type::Placeholder { .. })
-                    );
-                    has_inherent || has_type_params || has_type
-                };
-                if user_type_shadows_context {
-                    continue;
-                }
-                if let Maybe::Some(context_type) =
-                    self.context_resolver.get_context_type(context_name)
-                {
-                    // ============================================================================
-                    // CRITICAL FIX: Apply type arguments for parameterized contexts
-                    // ============================================================================
-                    // For generic contexts like `Cache<User>`, we need to:
-                    // 1. Get the generic context type with Record { get: fn(Text) -> Maybe<T>, ... }
-                    // 2. Substitute type arguments (User for T) in all method types
-                    // 3. Bind the specialized type to the variable/alias
-                    //
-
-                    // Context provision: "provide ContextName = implementation" installs a provider in lexical scope via task-local storage (theta) — Parameterized Contexts
-                    // ============================================================================
-                    let specialized_type = if !context_ref.type_args.is_empty() {
-                        // Build substitution from context type params to concrete args
-                        // Get type params from the context definition
-                        let type_params_key = format!("__context_type_params_{}", context_name);
-                        let type_params: List<verum_common::Text> =
-                            match self.ctx.lookup_type(type_params_key.as_str()) {
-                                Option::Some(Type::Record(params_map)) => {
-                                    params_map.keys().cloned().collect()
-                                }
-                                _ => {
-                                    // Fall back to generic params from declaration
-                                    // For single-param contexts like Cache<T>, use "T"
-                                    if context_ref.type_args.len() == 1 {
-                                        List::from(vec![verum_common::Text::from("T")])
-                                    } else {
-                                        List::new()
-                                    }
-                                }
-                            };
-
-                        // Build substitution map: T -> User, K -> KeyType, etc.
-                        let mut subst_map = indexmap::IndexMap::new();
-                        for (param_name, arg_name) in
-                            type_params.iter().zip(context_ref.type_args.iter())
-                        {
-                            // Resolve the type argument name to an actual type
-                            let arg_ty = self
-                                .ctx
-                                .lookup_type(arg_name.as_str())
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    // If not found, create a Named type for the argument
-                                    Type::Named {
-                                        path: verum_ast::ty::Path::from_ident(
-                                            verum_ast::ty::Ident::new(
-                                                arg_name.as_str(),
-                                                Span::default(),
-                                            ),
-                                        ),
-                                        args: List::new(),
-                                    }
-                                });
-                            subst_map.insert(param_name.clone(), arg_ty);
-                        }
-
-                        // Apply substitution to the context type
-                        self.substitute_type_params(context_type, &subst_map)
-                    } else {
-                        context_type.clone()
-                    };
-
-                    // Add the context to the environment as a variable
-                    self.ctx.env.insert(
-                        context_name.as_str(),
-                        TypeScheme::mono(specialized_type.clone()),
-                    );
-
-                    // ============================================================================
-                    // CRITICAL FIX: Also bind alias as variable if present
-                    // ============================================================================
-                    // For aliased contexts (`Database as source`) or named contexts (`db: Database`),
-                    // the alias should be bound as a variable so it can be used in the function body.
-                    //
-
-                    // Example: `fn migrate() using [Database as source, Database as target] { ... }`
-                    //  - `source` and `target` should be bound to the Database context type
-                    //
-
-                    // Example: `fn handle() using [db: Database, log: Logger] { ... }`
-                    //  - `db` and `log` should be bound to Database and Logger respectively
-                    //
-
-                    // Context declaration: "context Name { ... }" with method signatures, contexts are NOT types (separate namespace) — 1.2 - Aliased Contexts
-                    // Context declaration: "context Name { ... }" with method signatures, contexts are NOT types (separate namespace) — 1 - Named Contexts
-                    // ============================================================================
-                    if let Maybe::Some(ref alias) = context_ref.alias {
-                        self.ctx
-                            .env
-                            .insert(alias.as_str(), TypeScheme::mono(specialized_type.clone()));
-                    }
-                }
-            }
-
-        }
-
-        // ============================================================
-        // Set up current function contexts (ContextChecker integration)
-        // Context type system integration: context requirements tracked in function types, checked at call sites — Type System Integration
-        // ============================================================
-        // Build a ContextSet from the function's context requirements and
-        // set it as the current function's available contexts. This enables
-        // context satisfaction validation in function calls.
-        self.current_source_contexts = func.contexts.iter().cloned().collect();
-        if let Some(ref req) = context_requirement {
-            let mut context_set = ContextSet::new();
-            for context_ref in req.iter() {
-                context_set.add(if context_ref.is_negative {
-                    ContextRequirement::negative(context_ref.name.clone(), func.span)
-                } else {
-                    ContextRequirement::new(context_ref.name.clone(), func.span)
-                });
-            }
-            // Also set up the context checker's required contexts
-            self.context_checker.set_required(context_set.clone());
-            self.current_function_contexts = Maybe::Some(context_set);
-        } else {
-            // No context requirements - clear the context checker's required contexts
-            self.context_checker.set_required(ContextSet::new());
-            self.current_function_contexts = Maybe::None;
-        };
+        self.bind_function_generics(func, &func_type_param_by_name, &func_value_parameters_by_name)?;
+        self.bind_function_parameters(func, scoped_inputs, term_owner.as_ref(), &param_types)?;
+        self.bind_function_contexts(func, context_requirement.as_ref())?;
 
         // Set function context for ? operator checking
         // Save previous context (for nested functions)
@@ -11547,474 +10949,13 @@ impl TypeChecker {
         // job is to receive and destroy — the one thing a linear type
         // could not have.
         self.report_unmet_linear_obligations(func.span);
-
-
-        // AMBIGUITY-E404-1 (T0585): judge this function's ambiguity
-        // candidates now that the WHOLE body has constrained what it
-        // can. An un-annotated `let` whose normalized type still
-        // carries free inference variables is genuinely ambiguous —
-        // no later code exists to determine it. E404 per binding;
-        // the diagnostic (error severity) fails the check without
-        // aborting it, so every ambiguous binding in the function is
-        // reported (STMT-RECOVERY-1 discipline).
-        let judged: Vec<_> = self.pending_ambiguity.drain(ambiguity_mark..).collect();
-        for (bind_name, bind_span, bind_ty) in judged {
-            // The candidate was recorded at LET time — every binding the
-            // rest of the body established lives in the unifier, so
-            // apply BEFORE judging (pre-fix `Maybe.Some(5)` reported
-            // `Maybe<_>`: the payload var WAS bound to Int two
-            // statements later, the judge just never looked).
-            let resolved = self.normalize_type(&self.unifier.apply(&bind_ty));
-            let free = resolved.free_vars();
-            if free.is_empty() {
-                continue;
-            }
-            // GENERIC-PARAM EXEMPTION (T0148 protocols leg): the
-            // enclosing fn's OWN type params are determined BY THE
-            // CALLER — rank-1 polymorphism. `three_way_max<T: Ord>`'s
-            // `let ab = if a.ge(&b) { a } else { b }` types as T; the
-            // judge saw T's var as free and E404'd a perfectly
-            // determined binding. A candidate whose free vars all
-            // belong to the fn's declared params is not ambiguous.
-            // The comparison must run through the UNIFIER. `resolved` is
-            // already `apply`d, so its free vars are representatives,
-            // while `func_type_param_vars` holds the vars minted when the
-            // signature was read. Union-find is free to pick either side
-            // as the representative, so raw `p == v` equality answers
-            // "is this the declared param" only when the coin landed one
-            // way. Measured: `fn f<T>(x: T) -> Int { let y = x; 1 }` and
-            // even `let y: T = x;` — an EXPLICIT annotation — were
-            // reported "not fully determined by this function" (T0708
-            // acceptance; the same E404 read as a protocol-signature
-            // defect for days).
-            if crate::env_flag_set!("VERUM_TRACE_AMBIG") {
-                eprintln!(
-                    "[ambig] bind={} resolved={} free={:?} fn_params={:?}",
-                    bind_name,
-                    resolved,
-                    free.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>(),
-                    func_type_param_vars
-                        .iter()
-                        .map(|v| format!("{v:?}"))
-                        .collect::<Vec<_>>()
-                );
-            }
-            // The declared-param vars must be read from the ENVIRONMENT at
-            // judge time, not from the list minted while the signature was
-            // read. Measured: for `fn f<T>(x: T) -> Int { let y = x; 1 }`
-            // the trace printed
-            //     free=["TypeVar(24186)"]  fn_params=["TypeVar(24185)"]
-            // — adjacent ids, i.e. the body-check re-bound `T` to a FRESH
-            // var, so comparing against the captured list (or its unifier
-            // images) can never match and every generic-typed binding whose
-            // type is not pinned by the return type was reported ambiguous.
-            // `self.ctx.lookup_type(name)` is what the body actually used.
-            let mut param_reprs: List<Type> = func_type_param_vars
-                .iter()
-                .map(|p| self.unifier.apply(&Type::Var(*p)))
-                .collect();
-            for generic_param in &func.generics {
-                if let verum_ast::ty::GenericParamKind::Type { name, .. } = &generic_param.kind
-                {
-                    let bound = self.ctx.lookup_type(name.name.as_str()).cloned();
-                    if let Some(bound) = bound {
-                        param_reprs.push(self.unifier.apply(&bound));
-                    }
-                }
-            }
-            // T0741 PROBE: `VERUM_TRACE_AMBIG_FREE=1` prints what this decision
-            // sees. Seven candidate causes have been falsified by measurement;
-            // this distinguishes the last two — either the declared-parameter
-            // list is EMPTY here for an impl method (so the seeding path is not
-            // reached), or the decision consults something else entirely.
-            if crate::env_flag_set!("VERUM_TRACE_AMBIG_FREE") {
-                eprintln!(
-                    "[ambig-free] free={} func_type_param_vars={} param_reprs={}",
-                    free.len(),
-                    func_type_param_vars.len(),
-                    param_reprs.len()
-                );
-            }
-            if free.iter().all(|v| {
-                let v_repr = self.unifier.apply(&Type::Var(*v));
-                self.unifier.is_rigid(*v)
-                    || func_type_param_vars.iter().any(|p| p == v)
-                    || param_reprs.iter().any(|r| r == &v_repr)
-                    // T0741: a var that a TYPE NAME is bound to is a declared
-                    // parameter, not an unsolved inference variable.
-                    //
-                    // `func_type_param_vars` is filled from `func.generics`,
-                    // and a method of `implement<T> W<T>` declares no generics
-                    // of its own — the block does. Measured with the probes
-                    // above: `generics=0`, list empty, and the identical body
-                    // written as a generic function has `generics=1` and checks
-                    // clean. Consulting the binding instead of the declaration
-                    // covers both spellings without threading a carrier through
-                    // the passes (two attempts at that carrier were inert).
-                    || self
-                        .ctx
-                        .type_defs
-                        .values()
-                        .any(|bound| matches!(bound, Type::Var(tv) if tv == v))
-            }) {
-                continue;
-            }
-            // SHAPE criterion v2 (T0585/T0701 calibration against BOTH
-            // ground truths — the ambiguous_types spec AND the
-            // conformance corpus):
-            //
-            //  E404 (shape undetermined):
-            //   * bare var / var-headed application;
-            //   * container positions whose free var IS the point of
-            //     the value — array/slice element (`[]` → `[_; 0]`),
-            //     function param/return (`|x| x` → `fn(_) -> _`),
-            //     tuple element;
-            //   * a nominal application whose EVERY argument is free
-            //     (`Maybe<_>`, `List<_>`, `Item<_>` — nothing about
-            //     the instantiation was ever determined).
-            //
-            //  Defaulted (compiles):
-            //   * a nominal application with AT LEAST ONE bound
-            //     argument, and a mixed variant body with a bound
-            //     payload slot — `try_fold`'s `Ok(Int) | Err(_)`
-            //     leaves only the never-constructed Err payload free;
-            //     that slot defaults (Never-style) instead of failing
-            //     the whole binding.
-            fn arg_free(ty: &Type) -> bool {
-                !ty.free_vars().is_empty()
-            }
-            fn shape_undetermined(ty: &Type) -> bool {
-                match ty {
-                    Type::Var(_) => true,
-                    Type::TypeApp { constructor, .. } => {
-                        matches!(constructor.as_ref(), Type::Var(_))
-                    }
-                    Type::Reference { inner, .. }
-                    | Type::CheckedReference { inner, .. }
-                    | Type::UnsafeReference { inner, .. }
-                    | Type::Ownership { inner, .. } => shape_undetermined(inner),
-                    Type::Tuple(parts) => parts.iter().any(shape_undetermined),
-                    Type::Array { element, .. } | Type::Slice { element } => {
-                        arg_free(element)
-                    }
-                    Type::Function {
-                        params,
-                        return_type,
-                        ..
-                    } => params.iter().any(arg_free) || arg_free(return_type),
-                    Type::Generic { args, .. } | Type::Named { args, .. }
-                        if !args.is_empty() =>
-                    {
-                        args.iter().all(arg_free)
-                    }
-                    Type::Variant(slots) => {
-                        // Mixed body with any BOUND payload defaults the
-                        // free slots; all-free (unit-only counts as
-                        // structure, not as a binding fact when every
-                        // payload-carrying slot is free) → undetermined.
-                        //
-                        // Slots are judged by THIS criterion recursively,
-                        // not by the blunt any-free-var test: `Maybe.Some(
-                        // Result.Ok(text))` judges `Some(Ok(Text) | Err(_))
-                        // | None(Unit)` — the Some slot carries a free var
-                        // (the never-constructed inner Err payload), but
-                        // its own shape is a MIXED variant with a bound
-                        // slot, exactly the try_fold shape this judge
-                        // documents as defaultable.  The flat `arg_free`
-                        // read E404'd it (VCS move_patterns.vr, 19-spec
-                        // 'Typecheck unexpectedly failed' cluster).
-                        let payload_slots: Vec<&Type> = slots
-                            .iter()
-                            .map(|(_, p)| p)
-                            .filter(|p| !matches!(p, Type::Unit))
-                            .collect();
-                        !payload_slots.is_empty()
-                            && payload_slots.iter().all(|p| shape_undetermined(p))
-                    }
-                    _ => false,
-                }
-            }
-            if !shape_undetermined(&resolved) {
-                continue;
-            }
-            let e = TypeError::OtherWithCodeSpanned {
-                code: Text::from("E404"),
-                msg: Text::from(format!(
-                    "Ambiguous type for `{}`: the inferred type `{}` is not fully \
-                     determined by this function — add a type annotation \
-                     (e.g. `let {}: <Type> = …;`)",
-                    bind_name,
-                    resolved,
-                    bind_name,
-                )),
-                span: bind_span,
-            };
-            self.push_diagnostic_for(e);
-        }
-
-        // PROTO-STATIC-EXISTENTIAL discharge (T0585): every protocol-
-        // receiver static call this function made either resolved its
-        // implementor var α — verify the impl and stamp the direct
-        // call target — or left it free, in which case the binding-
-        // level E404 judge above has already reported the ambiguity
-        // (the un-annotated `let` shapes are exactly the judged ones;
-        // reporting again here would double-count the same defect).
-        let proto_discharged: Vec<_> = self
-            .pending_protocol_static_calls
-            .drain(proto_static_mark..)
-            .collect();
-        for (call_span, proto_name, method_name, alpha) in proto_discharged {
-            let resolved = self.normalize_type(&self.unifier.apply(&Type::Var(alpha)));
-            if crate::ctor_trace_enabled() {
-                eprintln!(
-                    "[ctor-trace] proto-static discharge {}.{} resolved={} span={:?}",
-                    proto_name, method_name, resolved, call_span
-                );
-            }
-            if !resolved.free_vars().is_empty() {
-                continue;
-            }
-            let impl_head: Option<Text> = match &resolved {
-                Type::Named { path, .. } => {
-                    Some(Text::from(path.last_segment_name()))
-                }
-                Type::Generic { name, .. } => Some(name.clone()),
-                // Primitive implementors (`let d: Int = Default.default()`)
-                // arrive as dedicated Type variants, not Named — measured
-                // on the first landing: `resolved=Int` fell through this
-                // match, no stamp was written, and the runtime cascade
-                // executed the protocol's bodyless requirement stub.
-                other => other.primitive_name().map(Text::from),
-            };
-            let Some(head) = impl_head else { continue };
-            let proto_path = verum_ast::ty::Path::single(verum_ast::Ident::new(
-                proto_name.as_str(),
-                call_span,
-            ));
-            let has_impl = matches!(
-                self.protocol_checker.read().find_impl(&resolved, &proto_path),
-                Maybe::Some(_)
-            );
-            if crate::ctor_trace_enabled() {
-                eprintln!(
-                    "[ctor-trace] proto-static impl-check {} : {} -> has_impl={} stamp={}.{}",
-                    head, proto_name, has_impl, head, method_name
-                );
-            }
-            if has_impl {
-                self.resolved_call_targets.insert(
-                    call_span,
-                    verum_ast::expr::ResolvedCallTarget::StaticCall {
-                        source_method: None,
-                        qualified_name: Text::from(format!("{}.{}", head, method_name)),
-                        // The syntactic receiver is the PROTOCOL name —
-                        // a type-level prefix, not a runtime value.
-                        type_prefix_receiver: true,
-                        resolver_pinned: true,
-                    },
-                );
-            } else {
-                let e = TypeError::ProtocolNotImplemented {
-                    ty: head,
-                    protocol: proto_name,
-                    method: method_name,
-                    span: call_span,
-                };
-                self.push_diagnostic_for(e);
-            }
-        }
-
-        // PARAMETERIZED-PROTOCOL OVERLOAD discharge (T0585 ERROR-14):
-        // by now the body has bound (or failed to bind) each deferred
-        // overload's return var.  Resolved → the unique candidate whose
-        // return matches gets its codegen key stamped; zero matches is a
-        // real type error; several matches — or a still-free var (the
-        // binding judge above already reported that shape) — stay
-        // unstamped, and the multi-match case reports its own E404.
-        let overload_discharged: Vec<_> = self
-            .pending_method_overloads
-            .drain(overload_mark..)
-            .collect();
-        for (call_span, head, method_name, alpha, cands) in overload_discharged {
-            let resolved_ret =
-                self.normalize_type(&self.unifier.apply(&Type::Var(alpha)));
-            if crate::ctor_trace_enabled() {
-                eprintln!(
-                    "[ctor-trace] overload-discharge {}.{} resolved_ret={} cands={}",
-                    head,
-                    method_name,
-                    resolved_ret,
-                    cands.len(),
-                );
-            }
-            if !resolved_ret.free_vars().is_empty() {
-                continue;
-            }
-            let matching: Vec<&(usize, Type, Option<crate::context::InstantiatedScheme>)> = cands
-                .iter()
-                .filter(|(_, r, _)| {
-                    let r_applied = self.unifier.apply(r);
-                    self.types_compatible(&resolved_ret, &r_applied)
-                        || self.types_compatible(&r_applied, &resolved_ret)
-                })
-                .collect();
-            match matching.len() {
-                1 => {
-                    let (ord, _, instance) = matching[0];
-                    if let Some(instance) = instance {
-                        self.type_registry.register_call_target(call_span, instance.ty.clone());
-                        self.retain_value_instance_obligations(instance, call_span)?;
-                    }
-                    let qualified = if *ord == 1 {
-                        format!("{}.{}", head, method_name)
-                    } else {
-                        format!("{}.{}#impl{}", head, method_name, ord)
-                    };
-                    self.resolved_call_targets.insert(
-                        call_span,
-                        verum_ast::expr::ResolvedCallTarget::StaticCall {
-                            source_method: None,
-                            qualified_name: Text::from(qualified),
-                            type_prefix_receiver: false,
-                            resolver_pinned: true,
-                        },
-                    );
-                }
-                0 => {
-                    let e = TypeError::OtherWithCodeSpanned {
-                        code: Text::from("E400"),
-                        msg: Text::from(format!(
-                            "no implementation of `{}` on `{}` returns `{}` — the \
-                             available protocol implementations return: {}",
-                            method_name,
-                            head,
-                            resolved_ret,
-                            cands
-                                .iter()
-                                .map(|(_, r, _)| format!("`{}`", r))
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        )),
-                        span: call_span,
-                    };
-                    self.push_diagnostic_for(e);
-                }
-                _ => {
-                    let e = TypeError::OtherWithCodeSpanned {
-                        code: Text::from("E404"),
-                        msg: Text::from(format!(
-                            "Ambiguous method `{}` for `{}`: {} protocol \
-                             implementations match the expected return `{}` — \
-                             disambiguate with a more specific annotation",
-                            method_name,
-                            head,
-                            matching.len(),
-                            resolved_ret,
-                        )),
-                        span: call_span,
-                    };
-                    self.push_diagnostic_for(e);
-                }
-            }
-        }
-
-        // QTT enforcement: if any parameter was annotated with a
-        // non-Omega quantity (via meta-parameter or explicit
-        // `Quantity` annotation in the type system), validate
-        // that the function body's usage matches the declared
-        // quantity. This is a post-inference pass because the
-        // body must be fully type-checked before we can walk it
-        // for usage counts.
-        //
-
-        // For now, this fires only when the function has explicit
-        // `meta` parameters (which carry Quantity::Zero semantics)
-        // or when future extensions add `linear`/`affine` keywords.
-        // In the common case (all params Omega), the check is a
-        // no-op and exits immediately.
-        // Quantitative Type Theory (QTT)
-        // V2 enforcement. Walks the function's parameters + meta-
-        // generics, extracts each binding's declared `Quantity` from
-        // its `@quantity(...)` attribute (V1 surface from Task C5),
-        // walks the body, and validates observed usage against
-        // declared quantities per `qtt_usage::check_usage`.
-        //
-
-        // Quantity sources:
-        //  • Meta-parameter generics (`@meta` etc.) → `Quantity::Zero`
-        //  (erased at runtime by definition).
-        //  • Regular parameters → read `@quantity(...)` attribute
-        //  via `QuantityAttr::from_attribute`. Default is
-        //  `Quantity::Omega` (unrestricted) — every
-        //  existing function compiles unchanged.
-        //
-
-        // Body coverage: walks BOTH block.stmts AND block.expr so
-        // mid-block uses contribute to the count, not just the tail.
-        {
-            // Register meta generics as Zero-quantity (erased).
-            let mut qtt_decls = std::collections::HashMap::new();
-            for g in &func.generics {
-                if let verum_ast::ty::GenericParamKind::Meta { name, .. } = &g.kind {
-                    qtt_decls.insert(name.name.clone(), crate::ty::Quantity::Zero);
-                }
-            }
-            // Register regular params, extracting @quantity(...) when
-            // present. Default Omega when absent.
-            for p in &func.params {
-                if let verum_ast::decl::FunctionParamKind::Regular { pattern, .. } = &p.kind {
-                    if let verum_ast::pattern::PatternKind::Ident { name, .. } = &pattern.kind {
-                        let quantity = extract_quantity_from_attrs(&p.attributes);
-                        qtt_decls.insert(name.name.clone(), quantity);
-                    }
-                }
-            }
-            // Run QTT validation only when there's something to check —
-            // either a meta-generic (Zero) or an explicit @quantity
-            // attribute. Pure-Omega parameter sets are no-ops.
-            let needs_check = qtt_decls
-                .values()
-                .any(|q| !matches!(q, crate::ty::Quantity::Omega));
-            if needs_check {
-                if let verum_common::Maybe::Some(body) = &func.body {
-                    if let verum_ast::decl::FunctionBody::Block(block) = body {
-                        // V2: walk statements + tail expression to get
-                        // full body usage.
-                        let tracked: std::collections::HashSet<verum_common::Text> =
-                            qtt_decls.keys().cloned().collect();
-                        let mut usage = crate::qtt_usage::UsageMap::new();
-                        for stmt in block.stmts.iter() {
-                            // Walk every Stmt::Expr node + Let initialiser
-                            // for usage of tracked bindings.
-                            walk_stmt_for_qtt_usage(&tracked, stmt, &mut usage);
-                        }
-                        if let verum_common::Maybe::Some(tail) = &block.expr {
-                            let tail_usage = crate::qtt_walker::walk_expr(&tracked, tail);
-                            usage = usage.merge_sequential(tail_usage);
-                        }
-                        if let Err(violation) = crate::qtt_usage::check_usage(&qtt_decls, &usage) {
-                            // V2: surface violations as warnings so
-                            // existing test corpus that hasn't migrated
-                            // doesn't break. Future minor bump can
-                            // promote to a hard error once all in-tree
-                            // code is annotated. The diagnostic is
-                            // structurally available; downstream
-                            // tooling (LSP / `verum verify` reports)
-                            // can already key off the `tracing` event.
-                            tracing::warn!(
-                                "QTT violation in function '{}': {}",
-                                func.name.name.as_str(),
-                                violation
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // Resolve value-instance obligations while this declaration's local
-        // type scope and rigid binders are still available.
-        self.discharge_value_obligations()?;
+        self.discharge_function_obligations(
+            func,
+            &func_type_param_vars,
+            ambiguity_mark,
+            proto_static_mark,
+            overload_mark,
+        )?;
         self.ctx.exit_scope();
 
         // One carrier for the final signature wrap (throws handled at
