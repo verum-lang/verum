@@ -9165,6 +9165,10 @@ impl TypeChecker {
             return self.resolve_multi_segment_path(&path, expr.span);
         }
 
+        if let Some(ty) = self.applied_static_value(obj, field, expr.span)? {
+            return Ok(InferResult::new(ty));
+        }
+
         // An associated value belongs to the declared type, not to its
         // expression-level constructor function. Use the same owner key as
         // annotations and impl registration; lexical values still shadow it.

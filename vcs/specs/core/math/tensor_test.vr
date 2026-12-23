@@ -340,7 +340,8 @@ fn test_device_gpu_multiple() {
 
 @test
 fn test_tensor_handle_type_exists() {
-    let make_indices: fn(&[USize], &[USize]) -> DynTensor<USize> = DynTensor<USize>.from_indices;
+    // The storage operations do not yet carry a synchronous call bound.
+    let make_indices: async fn(&[USize], &[USize]) -> DynTensor<USize> = DynTensor<USize>.from_indices;
     let indices: DynTensor<USize> = make_indices(&[1], &[1]);
     let handle: &TensorHandle = tensor_handle(&indices);
     let _: DynTensor<USize> = tensor_from_handle<USize>(*handle);
@@ -348,7 +349,8 @@ fn test_tensor_handle_type_exists() {
 
 @test
 fn test_tensor_handle_allocate_type() {
-    let allocate: fn(&[USize]) -> DynTensor<Float> using [ComputeDevice] = DynTensor<Float>.zeros;
+    // A provider selected by the caller has no synchronous guarantee.
+    let allocate: async fn(&[USize]) -> DynTensor<Float> using [ComputeDevice] = DynTensor<Float>.zeros;
     provide ComputeDevice = CPUDevice;
     let allocated: DynTensor<Float> = allocate(&[2, 3]);
     let handle: &TensorHandle = tensor_handle(&allocated);

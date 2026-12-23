@@ -3,6 +3,57 @@ use verum_common::Text;
 use verum_types::TypeChecker;
 
 #[test]
+fn applied_static_archive_qualifier_cannot_lend_a_temporary_to_the_result() {
+    let api = r#"module archive.equalities;
+        public type affine Window<T> is { data: &mut [T], origin: Int };
+        implement<T> Window<T> {
+            public fn borrow(data: &mut [T], @noescape dims: &[Int],
+                             @noescape steps: &[Int], origin: Int) -> Self {
+                Window { data, origin }
+            }
+        }
+    "#;
+    let imports = "mount archive.equalities.Window; type Row is Window<Int>;";
+    for interface in [false, true] {
+        let bytes = verum_vbc::serialize::serialize_module(&produce(api, interface)).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let metadata = publish(&wire).unwrap();
+        for eager in [false, true] {
+            for owner in ["Window<Int>", "Row", "Window"] {
+                // The first case has no temporary arguments at all.
+                for arguments in ["dims, steps", "&[1], &[-1]"] {
+                    let source = format!(
+                        "{imports} fn probe(data:&mut [Int], dims:&[Int], steps:&[Int]) {{
+                            let w = {owner}.borrow(data, {arguments}, 0);
+                            let _ = w;
+                        }}"
+                    );
+                    let failures = consumer_errors_in("client.scoped", &metadata, &source, eager);
+                    assert!(
+                        failures.is_empty(),
+                        "interface={interface}, eager={eager}: {source}: {failures:?}"
+                    );
+                }
+                // The first operand still supplies a real exclusive loan.
+                let data = "let mut data:[Int;1] = [7];";
+                let call = format!("{owner}.borrow(&mut data[..], &[1], &[1], 0)");
+                let escape = format!("{imports} fn bad() -> Window<Int> {{ {data} {call} }}");
+                let conflict = format!(
+                    "{imports} fn bad() {{ {data} let w = {call}; data[0] = 8; let _ = w; }}"
+                );
+                for (code, source) in [("E312", escape), ("E310", conflict)] {
+                    let failures = consumer_errors_in("client.scoped", &metadata, &source, eager);
+                    assert!(
+                        failures.iter().any(|error| error.starts_with(code)),
+                        "interface={interface}, eager={eager}: {source}: {failures:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scoped_returned_record_keeps_its_input_field_after_publication() {
     let api = r#"module archive.equalities;
         public type Holder is { public source: &Int, public number: Int };

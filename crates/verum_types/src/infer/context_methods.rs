@@ -44,11 +44,19 @@ impl TypeChecker {
         let owner_path = ModulePath::from_str(owner);
         let mut explicit = verum_common::Set::<Text>::new();
         let mut glob = verum_common::Set::<Text>::new();
-        let Some(module) = module else {
+        // Standalone declaration preparation can run before a registry
+        // entry exists. Its headers and bodies must agree on the owner of
+        // a lexical context, including one declared after the implementation.
+        let ast = module.as_ref().map(|info| &info.ast).or_else(|| {
+            self.source_type_registration.local_declarations.iter().rev()
+                .find(|(path, _)| path == owner)
+                .map(|(_, source)| &**source)
+        });
+        let Some(ast) = ast else {
             drop(registry);
             return Ok(self.metadata_context_identity(name));
         };
-        for item in &module.ast.items {
+        for item in &ast.items {
             if !self.cfg_evaluator.should_include_item(item) { continue; }
             match &item.kind {
                 ItemKind::Context(declaration) if declaration.name.name == *name => {
@@ -84,7 +92,7 @@ impl TypeChecker {
         if selected.len() > 1 {
             let mut candidates: List<_> = selected.into_iter().collect();
             candidates.sort();
-            return Err(TypeError::AmbiguousName { name: name.clone(), sources: candidates.join(", ").into(), span: module.ast.span });
+            return Err(TypeError::AmbiguousName { name: name.clone(), sources: candidates.join(", ").into(), span: ast.span });
         }
         Ok(selected.into_iter().next())
     }

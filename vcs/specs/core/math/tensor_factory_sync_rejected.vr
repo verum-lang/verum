@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: stdlib, tensor, function-values
+// @expected-error: excludes {Async}
+// @expected-error-count: 1
+mount core.math.gpu.ComputeDevice;
+mount core.math.tensor.DynTensor;
+
+fn invalid() {
+    let allocate: fn(&[USize]) -> DynTensor<Float> using [ComputeDevice] = DynTensor<Float>.zeros;
+}

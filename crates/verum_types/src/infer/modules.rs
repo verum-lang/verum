@@ -23545,6 +23545,68 @@ impl TypeChecker {
         self.consume_affine_call_args(args, params)
     }
 
+    /// A type application and a name for the same application must select the
+    /// same implementation, whether or not the member is called immediately.
+    fn applied_static_receiver(
+        &mut self,
+        receiver: &Expr,
+        skip_static_lookup: bool,
+        span: Span,
+    ) -> Result<Option<Type>> {
+        Ok(match &receiver.kind {
+            ExprKind::TypeExpr(ty) => Some(self.ast_to_type(ty)?),
+            ExprKind::Path(path) if !skip_static_lookup => path.as_ident()
+                .filter(|name| !self.ctx.env.is_locally_bound(name.name.as_str()))
+                .and_then(|name| self.resolve_type_name(name.name.as_str(), span).ok())
+                .and_then(|declared| {
+                    let expanded = self.unifier.normalize_aliases(&declared);
+                    (expanded != declared).then_some(expanded)
+                }),
+            _ => None,
+        })
+    }
+
+    fn applied_static_declaration(&mut self, owner: &Text, member: &str) -> Option<TypeScheme> {
+        let slot: Text = format!("$static${member}").into();
+        let declared = self.inherent_methods.read().get(owner)
+            .and_then(|methods| methods.get(&slot)).cloned();
+        declared.or_else(|| self.lookup_static_or_load_from_metadata(&format!("{owner}.{member}")))
+    }
+
+    /// Bind the implementation head before the expected callable type can
+    /// infer its own, unrelated substitution for the owner's parameters.
+    pub(super) fn applied_static_value(
+        &mut self,
+        receiver: &Expr,
+        member: &Ident,
+        span: Span,
+    ) -> Result<Option<Type>> {
+        let Some(ty) = self.applied_static_receiver(receiver, false, span)? else {
+            return Ok(None);
+        };
+        let owner = self.get_exact_type_name(&ty).unwrap_or_else(|| self.type_to_name(&ty));
+        let Some(scheme) = self.applied_static_declaration(&owner, &member.name) else {
+            return Ok(None);
+        };
+        if scheme.is_constructor_callable() || !matches!(scheme.ty, Type::Function { .. })
+            || scheme.receiver_kind.is_some_and(|kind| kind.meta().has_self)
+        {
+            return Ok(None);
+        }
+        let mut value = self.instantiate_value_instance(&scheme, span)?;
+        if let Some(pattern) = &value.impl_self_type {
+            self.unifier.unify(pattern, &ty, span)?;
+        } else if let Type::Function { return_type, .. } = &value.ty
+            && Self::same_type_head(return_type, &ty)
+        {
+            // Older metadata may retain the owner only in the return type.
+            self.unifier.unify(return_type, &ty, span)?;
+        }
+        value.ty = self.instantiate_method_for_receiver(&self.unifier.apply(&value.ty), &ty);
+        self.check_named_callable_contract(&scheme, span, &mut value, None)?;
+        Ok(Some(value.ty))
+    }
+
     fn try_resolve_pre_receiver_method(
         &mut self,
         receiver: &Expr,
@@ -23595,28 +23657,13 @@ impl TypeChecker {
             return Ok(Some(r));
         }
 
-        // An alias denotes the same applied type as explicit type syntax.
-        // Route both through one static-method instantiation path, retaining
-        // the declared owner and arguments. A local value still owns its name.
-        let explicit_receiver = match &receiver.kind {
-            ExprKind::TypeExpr(ty) => Some(self.ast_to_type(ty)?),
-            ExprKind::Path(path) if !skip_static_lookup => path.as_ident()
-                .filter(|name| !self.ctx.env.is_locally_bound(name.name.as_str()))
-                .and_then(|name| self.resolve_type_name(name.name.as_str(), span).ok())
-                .and_then(|declared| {
-                    let expanded = self.unifier.normalize_aliases(&declared);
-                    (expanded != declared).then_some(expanded)
-                }),
-            _ => None,
-        };
-        if let Some(receiver_ty) = explicit_receiver {
+        if let Some(receiver_ty) = self.applied_static_receiver(receiver, skip_static_lookup, span)? {
             let method_name = method.name.as_str();
 
             // Extract base type name for method lookup
             let type_name = self
                 .get_exact_type_name(&receiver_ty)
-                .unwrap_or_else(|| self.type_to_name(&receiver_ty))
-                .to_string();
+                .unwrap_or_else(|| self.type_to_name(&receiver_ty));
 
             // Try to look up the method via protocol_checker.
             // Use lookup_all_protocol_methods to handle multiple parameterized protocol impls
@@ -23626,13 +23673,9 @@ impl TypeChecker {
                 .protocol_checker
                 .read()
                 .lookup_all_protocol_methods(&receiver_ty, &method_name_text);
-            let qualified_name = format!("{}.{}", type_name, method_name);
             // A signature-only protocol candidate has no selected method body or
             // imported input obligations. Use the declaring scheme when one exists.
-            let slot: Text = format!("$static${method_name}").into();
-            let declared = self.inherent_methods.read().get(&Text::from(type_name.as_str()))
-                .and_then(|methods| methods.get(&slot)).cloned();
-            let declared = declared.or_else(|| self.lookup_static_or_load_from_metadata(&qualified_name));
+            let declared = self.applied_static_declaration(&type_name, method_name);
             let checked_static = declared.as_ref().is_some_and(|scheme| {
                 scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::None)
                     && scheme.impl_self_type.is_some()
@@ -23809,16 +23852,17 @@ impl TypeChecker {
                         self.register_declared_static_target(
                             span, self.unifier.apply(&instance.ty), &scheme,
                         );
-                        {
-                            if crate::ctor_trace_enabled() {
-                                eprintln!(
-                                    "[ctor-trace] pre-recv TYPEEXPR-ARM@{} {} -> {}",
-                                    line!(),
-                                    method.name, resolved_return
-                                );
-                            }
-                            return Ok(Some(InferResult::new(resolved_return)));
+                        if crate::ctor_trace_enabled() {
+                            eprintln!(
+                                "[ctor-trace] pre-recv TYPEEXPR-ARM@{} {} -> {}",
+                                line!(),
+                                method.name, resolved_return
+                            );
                         }
+                        // Preserve the same convention as a path-qualified call.
+                        // A known static declaration has no self to borrow from
+                        // the type expression, even with a bodyless archive header.
+                        return Ok(Some(InferResult::method(resolved_return, instance.receiver_kind)));
                     }
                 }
             }
@@ -23840,7 +23884,7 @@ impl TypeChecker {
             // inductive constructors, find the one whose name matches
             // the method, type-check the call against its `args`,
             // and return the constructor's `return_type`.
-            let type_name_text = verum_common::Text::from(type_name.as_str());
+            let type_name_text = type_name;
             let method_name_for_ctor = verum_common::Text::from(method_name);
             if let verum_common::Maybe::Some(constructors) =
                 self.ctx.get_constructors(&type_name_text)
