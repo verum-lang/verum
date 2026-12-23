@@ -263,7 +263,7 @@ implement InotifyBackend {
         // IN_CLOEXEC = 0x80000
         const IN_CLOEXEC: Int = 0x80000;
         let fd = unsafe { syscall_raw(SYS_INOTIFY_INIT1, IN_CLOEXEC, 0, 0, 0, 0, 0) };
-        if fd < 0 { return Result.Err("inotify_init1 failed".into()); }
+        if fd < 0 { return Result.Err("inotify_init1 failed"); }
         Result.Ok(InotifyBackend { fd: fd as Int32, watches: [] })
     }
 
@@ -300,12 +300,12 @@ implement InotifyBackend {
         // Use the same pollfd layout and interrupted-wait budget on both
         // Linux targets. Do not wrap a long timeout into an infinite wait.
         if timeout_ms > 2147483647 {
-            return Result.Err("inotify timeout exceeds Int32 milliseconds".into());
+            return Result.Err("inotify timeout exceeds Int32 milliseconds");
         }
         if timeout_ms >= 0 {
             match poll_readable(self.fd as Int, timeout_ms as Int32) {
                 Result.Ok(ready) => { if !ready { return Result.Ok([]); } },
-                Result.Err(_) => return Result.Err("inotify poll failed".into()),
+                Result.Err(_) => return Result.Err("inotify poll failed"),
             }
         }
         let mut buf: List<Byte> = List.with_capacity(4096);
@@ -313,7 +313,7 @@ implement InotifyBackend {
         while i < 4096 { buf.push(0); i = i + 1; }
         let n = match sys_read(FileDesc.from_raw(self.fd), buf.as_mut_slice()) {
             Result.Ok(v)  => v,
-            Result.Err(_) => return Result.Err("inotify read failed".into()),
+            Result.Err(_) => return Result.Err("inotify read failed"),
         };
         if n == 0 { return Result.Ok([]); }
         // Parse inotify_event records out of `buf[0..n]`.
@@ -322,16 +322,16 @@ implement InotifyBackend {
         let mut p: Int = 0;
         while p < n {
             if n - p < 16 {
-                return Result.Err("truncated inotify event header".into());
+                return Result.Err("truncated inotify event header");
             }
             let wd: Int32 = read_i32_le(&buf, p);
             let mask: UInt32 = read_u32_le(&buf, p + 4) as UInt32;
             let len = read_u32_le(&buf, p + 12);
             if len > n - p - 16 {
-                return Result.Err("truncated inotify event name".into());
+                return Result.Err("truncated inotify event name");
             }
             // Find the path for this watch descriptor
-            let mut path: Text = "".into();
+            let mut path: Text = "";
             for (w, ppath) in self.watches.iter() {
                 if *w == wd { path = ppath.clone(); break; }
             }
