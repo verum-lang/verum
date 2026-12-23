@@ -931,18 +931,12 @@ enum Commands {
         file: Option<Text>,
         #[clap(long, short = 'm', default_value = "proof")]
         mode: Text,
- /// Enable the verification profiler: per-function timings, bottleneck
- /// diagnostics, cache stats, ranked recommendations. Results are
- /// printed to stdout unless `--export` is given.
+        /// Report analysis, proof preparation and verification times.
+        /// Use --export to also save the report as JSON.
         #[clap(long)]
         profile: bool,
- /// Enable per-obligation profiling: breaks down each function's
- /// verification time into its individual proof obligations
- /// (preconditions, postconditions, refinement checks, loop
- /// invariants, …) and surfaces the slowest obligations
- /// across the whole run. Implies `--profile`. Output joins the
- /// standard profile report under a "Per-obligation breakdown"
- /// section. See `docs/verification/performance.md §5`.
+        /// Show timed contract clauses and body checks, including failed attempts.
+        /// Implies --profile. Use --export to include these rows in the JSON report.
         #[clap(long)]
         profile_obligation: bool,
  /// Emit verification diagnostics in Language Server Protocol
@@ -3940,17 +3934,24 @@ fn run_command(cli: Cli) -> Result<()> {
                 },
             };
 
+            let profile_cfg = commands::verify::ProfileConfig {
+                enabled: profile,
+                budget: budget_duration,
+                export_path: export,
+                distributed_cache: distributed_cache.map(|t| t.to_string()),
+                distributed_cache_trust: None,
+                profile_name: verify_profile.map(|t| t.to_string()),
+                profile_obligation,
+                closure_cache_enabled: closure_cache,
+                closure_cache_root,
+            };
             if let Some(file_path) = file {
- // Single-file mode uses the non-project path; the profile /
- // budget / export hooks live in the project executor below.
-                if profile || budget_duration.is_some() || export.is_some() {
+                if profile_cfg.budget.is_some() {
                     eprintln!(
-                        "{} --profile / --budget / --export are supported \
-                         only when verifying a whole project (omit FILE).",
+                        "{} --budget is supported only when verifying a whole project (omit FILE).",
                         "warning:".yellow().bold()
                     );
                 }
-                let _ = distributed_cache;
                 commands::file::verify(
                     file_path.as_str(),
                     mode.as_str(),
@@ -3958,19 +3959,9 @@ fn run_command(cli: Cli) -> Result<()> {
                     timeout,
                     solver.as_str(),
                     function.as_ref().map(|s| s.as_str()),
+                    &profile_cfg,
                 )
             } else {
-                let profile_cfg = commands::verify::ProfileConfig {
-                    enabled: profile,
-                    budget: budget_duration,
-                    export_path: export,
-                    distributed_cache: distributed_cache.map(|t| t.to_string()),
-                    distributed_cache_trust: None,
-                    profile_name: verify_profile.map(|t| t.to_string()),
-                    profile_obligation,
-                    closure_cache_enabled: closure_cache,
-                    closure_cache_root,
-                };
  // Verify project
                 commands::verify::execute(
                     profile_cfg,

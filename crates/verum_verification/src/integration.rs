@@ -351,6 +351,16 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
         &self,
         formula: &Formula,
     ) -> Result<LabeledVerificationResult, WPError> {
+        self.verify_labeled_formula_observed(formula, None)
+    }
+
+    /// As `verify_labeled_formula`, observing just the SAT query, including
+    /// unknown results. Translation failures never trigger the observer.
+    pub fn verify_labeled_formula_observed(
+        &self,
+        formula: &Formula,
+        on_check: Option<&dyn Fn(std::time::Duration)>,
+    ) -> Result<LabeledVerificationResult, WPError> {
         let solver = self.context.solver();
 
         let mut params = z3::Params::new();
@@ -362,7 +372,12 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
         let z3_formula = self.translate_formula(formula, &var_decls)?;
         solver.assert(z3_formula.not());
 
-        match solver.check() {
+        let started = on_check.map(|_| std::time::Instant::now());
+        let result = solver.check();
+        if let Some((start, observe)) = started.zip(on_check) {
+            observe(start.elapsed());
+        }
+        match result {
             z3::SatResult::Unsat => Ok(LabeledVerificationResult {
                 valid: true,
                 failed_labels: Vec::new(),

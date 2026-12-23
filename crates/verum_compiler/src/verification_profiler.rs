@@ -299,32 +299,17 @@ impl VerificationProfiler {
         func_name: &str,
         location: FileLocation,
         elapsed: Duration,
+        query_count: usize,
         result: &Result<ProofResult, VerificationError>,
     ) {
-        // Extract info from result
-        let (logic, query_count, cached) = match result {
-            Ok(proof) => {
-                // Infer SMT logic from the proof's complexity and category
-                let logic = infer_smt_logic(&proof.cost);
-                // Extract actual query count from VerificationCost
-                let query_count = proof.cost.num_checks as usize;
-                (logic, query_count, proof.cached)
-            }
-            Err(VerificationError::Timeout { cost, .. }) => {
-                let logic = infer_smt_logic(cost);
-                let query_count = cost.num_checks as usize;
-                (logic, query_count, false)
-            }
-            Err(_) => (SmtLogic::ALL, 0, false),
+        // A rejected obligation can have executed several solver checks.
+        // Only the caller observes these directly. No cache lookup is
+        // implied by recording a function result.
+        let logic = match result {
+            Ok(proof) => infer_smt_logic(&proof.cost),
+            Err(VerificationError::Timeout { cost, .. }) => infer_smt_logic(cost),
+            Err(_) => SmtLogic::ALL,
         };
-
-        // Update cache stats
-        if cached {
-            self.cache_stats.hits += 1;
-        } else {
-            self.cache_stats.misses += 1;
-        }
-        self.cache_stats.entry_count += 1;
 
         // Analyze bottleneck from result
         let bottleneck = self.analyze_bottleneck(result, &logic, elapsed);

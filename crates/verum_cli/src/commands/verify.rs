@@ -174,6 +174,20 @@ pub struct ProfileConfig {
     pub closure_cache_root: Option<PathBuf>,
 }
 
+impl ProfileConfig {
+    /// Both entry points collect the same observations. Project policy
+    /// (budgets, profiles from manifests and caches) remains project-scoped.
+    pub(super) fn observation_options(&self) -> CompilerOptions {
+        CompilerOptions {
+            profile_verification: self.enabled,
+            profile_obligation: self.profile_obligation,
+            export_verification_json: self.export_path.is_some(),
+            verification_json_path: self.export_path.clone(),
+            ..Default::default()
+        }
+    }
+}
+
 /// Compute the list of `.vr` source files changed since the given
 /// git ref. Used by `--diff HEAD~N` / `--diff origin/main` to limit
 /// verification scope in CI.
@@ -563,13 +577,7 @@ fn verify_file_proof(
         smt_solver: backend.into(),
         show_verification_costs: show_cost,
         output_format: OutputFormat::Human,
-        // Profiler / budget / export wiring — `--profile`, `--budget`, `--export`
-        // arrive here from the CLI and are consumed by VerifyCommand internally.
-        profile_verification: profile.enabled,
-        profile_obligation: profile.profile_obligation,
         verification_budget_secs: profile.budget.map(|d| d.as_secs().max(1)),
-        export_verification_json: profile.export_path.is_some(),
-        verification_json_path: profile.export_path.clone(),
         distributed_cache_url: profile.distributed_cache.clone(),
         distributed_cache_trust: profile.distributed_cache_trust.clone(),
         // Closure-hash incremental verification cache (#79 / #88).
@@ -580,7 +588,7 @@ fn verify_file_proof(
         closure_cache_enabled: profile.closure_cache_enabled
             || profile.closure_cache_root.is_some(),
         closure_cache_root: profile.closure_cache_root.clone(),
-        ..Default::default()
+        ..profile.observation_options()
     };
 
     let mut session = Session::new(options);

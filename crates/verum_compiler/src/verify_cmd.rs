@@ -20,7 +20,6 @@
 use anyhow::{Context as AnyhowContext, Result};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
 use std::io::Write;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -71,6 +70,9 @@ pub struct VerifyCommand<'s> {
     cache: VerificationCache,
     budget_tracker: BudgetTracker,
     profiler: Option<VerificationProfiler>,
+    // Only SAT calls made directly for requires / ensures.
+    contract_queries: std::cell::Cell<(usize, Duration)>,
+    body_queries: std::cell::Cell<(usize, Duration)>,
     /// Scratch-pad for per-obligation timings accumulated during a
     /// single `verify_function` call. Drained by `verify_module`
     /// after each call into `VerificationReport::
@@ -78,7 +80,7 @@ pub struct VerifyCommand<'s> {
     /// `verify_preconditions` / `verify_postconditions` (which take
     /// `&self`) can push into it without threading an extra `&mut`
     /// argument through every helper.
-    obligation_scratch: std::cell::RefCell<Vec<(Text, Duration)>>,
+    obligation_scratch: std::cell::RefCell<List<(Text, Duration)>>,
 }
 
 /// The SMT sort a declared type carries, and `Int` for everything else.
@@ -262,7 +264,9 @@ impl<'s> VerifyCommand<'s> {
             cache,
             budget_tracker: BudgetTracker::new(budget, slow_threshold),
             profiler,
-            obligation_scratch: std::cell::RefCell::new(Vec::new()),
+            contract_queries: std::cell::Cell::default(),
+            body_queries: std::cell::Cell::default(),
+            obligation_scratch: std::cell::RefCell::new(List::new()),
         }
     }
 
@@ -287,18 +291,28 @@ impl<'s> VerifyCommand<'s> {
         VerificationCache::with_config(CacheConfig::default().with_distributed_cache(dc_config))
     }
 
-    /// Record a discharged obligation's elapsed time. Called by the
-    /// per-obligation verifiers; drained by `verify_module` into
-    /// the report after each function's verification completes.
-    fn record_obligation(&self, label: &str, elapsed: Duration) {
-        self.obligation_scratch
-            .borrow_mut()
-            .push((Text::from(label.to_string()), elapsed));
+    fn measure_contract_query<T>(&self, query: impl FnOnce() -> T) -> T {
+        if self.profiler.is_none() {
+            return query();
+        }
+        let start = Instant::now();
+        let result = query();
+        let (count, elapsed) = self.contract_queries.get();
+        self.contract_queries.set((count + 1, elapsed + start.elapsed()));
+        result
+    }
+
+    fn time_obligation(&self, label: impl FnOnce() -> Text) -> Maybe<ObligationTimer<'_>> {
+        self.session.options().profile_obligation.then(|| ObligationTimer {
+            scratch: &self.obligation_scratch,
+            label: label(),
+            start: Instant::now(),
+        })
     }
 
     /// Drain the scratch-pad and return the collected timings for
     /// the just-completed `verify_function` call.
-    fn drain_obligation_timings(&self) -> Vec<(Text, Duration)> {
+    fn drain_obligation_timings(&self) -> List<(Text, Duration)> {
         std::mem::take(&mut *self.obligation_scratch.borrow_mut())
     }
 
@@ -321,6 +335,10 @@ impl<'s> VerifyCommand<'s> {
             self.session.options().smt_timeout_secs
         );
 
+        self.contract_queries.set((0, Duration::ZERO));
+        self.body_queries.set((0, Duration::ZERO));
+        let phase_offset = self.profiler.as_ref().map(|_| self.session.get_phase_timings().len());
+        let started = Instant::now();
         // Load and parse source
         let input = self.session.options().input.clone();
         let file_id = self
@@ -340,10 +358,37 @@ impl<'s> VerifyCommand<'s> {
         let module = self
             .session
             .get_module(file_id)
-            .map(|m| (*m).clone())
             .ok_or_else(|| anyhow::anyhow!("Module not found after parsing"))?;
 
-        self.verify_module(&module, function_name)
+        let mut report = self.verify_module(&module, function_name)?;
+        let finished = Instant::now();
+        report.elapsed = Some(finished.duration_since(started));
+        if let Some(offset) = phase_offset {
+            let (contract_queries, contract_time) = self.contract_queries.get();
+            let (body_queries, body_time) = self.body_queries.get();
+            let phases = self.session.get_phase_timings().into_iter().skip(offset)
+                .map(|(name, duration)| TimingRow::new(name.into(), duration))
+                .collect();
+            let obligations = if self.session.options().profile_obligation {
+                self.collect_per_obligation_rows(&report).into_iter()
+                    .map(|(name, duration)| TimingRow::new(name, duration))
+                    .collect()
+            } else {
+                List::new()
+            };
+            report.timings = Some(VerificationTimings {
+                analysis_secs: report.start_time.duration_since(started).as_secs_f64(),
+                analysis_phases: phases,
+                preparation_secs: report.preparation.as_secs_f64(),
+                verification_secs: (finished.duration_since(report.start_time) - report.preparation).as_secs_f64(),
+                contract_queries,
+                contract_solver_secs: contract_time.as_secs_f64(),
+                body_queries,
+                body_solver_secs: body_time.as_secs_f64(),
+                obligations,
+            });
+        }
+        Ok(report)
     }
 
     pub fn run(mut self, function_name: Option<&str>) -> Result<()> {
@@ -370,12 +415,22 @@ impl<'s> VerifyCommand<'s> {
             self.display_suggestions(&report);
         }
 
+        if let Some(t) = &report.timings {
+            println!("Analysis     {:>12.3} ms", t.analysis_secs * 1000.0);
+            for phase in &t.analysis_phases {
+                println!("  {:<30} {:>12.3} ms", phase.name, phase.secs * 1000.0);
+            }
+            println!("Proof setup  {:>12.3} ms", t.preparation_secs * 1000.0);
+            println!("Verification {:>12.3} ms", t.verification_secs * 1000.0);
+            println!("  SAT checks for requires/ensures ({} calls) {:.3} ms",
+                t.contract_queries, t.contract_solver_secs * 1000.0);
+            println!("  SAT checks for function bodies ({} calls) {:.3} ms",
+                t.body_queries, t.body_solver_secs * 1000.0);
+            println!("Total        {:>12.3} ms", report.total_time().as_secs_f64() * 1000.0);
+        }
+
         // Display profiler report if enabled
         if let Some(ref profiler) = self.profiler {
-            // Update profiler with cache stats
-            let _cache_stats = self.cache.stats();
-            // Note: We'd need to make profiler mutable here, but that requires
-            // refactoring. For now, the profiler tracks its own stats.
             profiler.print_report();
         }
 
@@ -492,18 +547,23 @@ impl<'s> VerifyCommand<'s> {
         // and therefore holds every module the check actually loaded.
         // Measured — the cache reported ONE module for a project whose
         // mount had just resolved.
-        let sibling_modules: Vec<Module> = {
+        // Snapshot handles in registry order. Reflection and variant discovery
+        // read the same declarations without holding the lock or copying ASTs.
+        let sibling_modules: List<_> = {
             let registry = self.session.module_registry();
             let reg = registry.read();
             reg.all_modules()
-                .map(|(_id, info)| info.ast.clone())
+                .map(|(_, info)| verum_common::Shared::clone(info))
                 .collect()
         };
         for other in &sibling_modules {
-            reflection_env.absorb_types_from(other);
+            reflection_env.absorb_types_from(&other.ast);
         }
 
-        let variant_facts = crate::phases::proof_verification::ProofVariants::collect(module, &sibling_modules);
+        let variant_facts = crate::phases::proof_verification::ProofVariants::collect(
+            module,
+            sibling_modules.iter().map(|info| &info.ast),
+        );
         let variant_registry = &variant_facts.types;
 
         let sort_of_declared = |ty: &verum_ast::ty::Type| -> Text {
@@ -617,6 +677,7 @@ impl<'s> VerifyCommand<'s> {
         let functions = module.items.iter().filter(|item|
             matches!(&item.kind, ItemKind::Function(f) if filter.is_none_or(|name| name == f.name.as_str()))
         );
+        report.preparation = report.start_time.elapsed();
         for item in functions.chain(ordered) {
             if let ItemKind::Function(func) = &item.kind {
                 debug!("Verifying function: {}", func.name);
@@ -629,6 +690,7 @@ impl<'s> VerifyCommand<'s> {
                 }
 
                 // Verify the function
+                let query_offset = self.contract_queries.get().0 + self.body_queries.get().0;
                 let start_time = Instant::now();
                 let result = self.verify_function(
                     func,
@@ -642,6 +704,7 @@ impl<'s> VerifyCommand<'s> {
                     variant_registry,
                     &mut module_properties,
                 );
+                let obligation_timings = self.drain_obligation_timings();
                 let Some(result) = result.transpose() else {
                     report.add_result(func.name.name.clone(), VerificationResult::NoObligations);
                     continue;
@@ -654,13 +717,8 @@ impl<'s> VerifyCommand<'s> {
                 // (function had no requires/ensures instrumented)
                 // is a no-op — the report's fallback view keeps
                 // working.
-                let obligation_timings = self.drain_obligation_timings();
                 if !obligation_timings.is_empty() {
-                    let mut timings_list: List<(Text, Duration)> = List::new();
-                    for t in obligation_timings {
-                        timings_list.push(t);
-                    }
-                    report.add_obligation_timings(func.name.as_str().to_text(), timings_list);
+                    report.add_obligation_timings(func.name.as_str().to_text(), obligation_timings);
                 }
 
                 let (result, verdict) = match result {
@@ -680,9 +738,9 @@ impl<'s> VerifyCommand<'s> {
                     None
                 };
 
-                if let Some(ref mut profiler) = self.profiler {
-                    // Safe to use location here since it was extracted before the mutable borrow
-                    profiler.record_result(func.name.as_str(), location.unwrap(), elapsed, &result);
+                if let (Some(profiler), Some(location)) = (&mut self.profiler, location) {
+                    let queries = self.contract_queries.get().0 + self.body_queries.get().0 - query_offset;
+                    profiler.record_result(func.name.as_str(), location, elapsed, queries, &result);
                 }
 
                 self.budget_tracker.add_time(elapsed, func.name.as_str().to_text());
@@ -1310,10 +1368,8 @@ impl<'s> VerifyCommand<'s> {
 
         // Step 1: Verify preconditions are satisfiable (not contradictory)
         if !effective_requires.is_empty() {
-            let pre_start = Instant::now();
-            let pre_result = self.verify_preconditions(&ctx, &mut translator, &effective_requires);
-            self.record_obligation("precondition", pre_start.elapsed());
-            pre_result?;
+            let _timer = self.time_obligation(|| "precondition".into());
+            self.verify_preconditions(&ctx, &mut translator, &effective_requires)?;
             debug!("Preconditions verified for {}", func.name);
         }
 
@@ -1460,11 +1516,8 @@ impl<'s> VerifyCommand<'s> {
         // query per VC; a Sat model is re-evaluated per label so the
         // failure names the exact obligation, not just "the body".
         if has_body_obligations {
-            let step3_start = Instant::now();
-            let step3 =
-                self.verify_body_obligations(&body_vcgen, &body_vcs, func, timeout, start);
-            self.record_obligation("body obligations", step3_start.elapsed());
-            step3?;
+            let _timer = self.time_obligation(|| "body obligations".into());
+            self.verify_body_obligations(&body_vcgen, &body_vcs, func, timeout, start)?;
             debug!("Body obligations verified for {}", func.name);
         }
 
@@ -1500,6 +1553,12 @@ impl<'s> VerifyCommand<'s> {
         let verifier = verum_verification::HoareZ3Verifier::new(&body_ctx)
             .with_timeout(timeout.as_millis().min(u32::MAX as u128) as u32);
 
+        let record = |duration: Duration| {
+            let (count, elapsed) = self.body_queries.get();
+            self.body_queries.set((count + 1, elapsed + duration));
+        };
+        let observer = self.profiler.is_some().then_some(&record as &dyn Fn(Duration));
+
         for vc in body_vcs.iter() {
             // Trivial formulas were already skipped at generation;
             // simplify() here catches the loop-family VCs that are
@@ -1509,7 +1568,7 @@ impl<'s> VerifyCommand<'s> {
                 continue;
             }
 
-            let outcome = match verifier.verify_labeled_formula(&formula) {
+            let outcome = match verifier.verify_labeled_formula_observed(&formula, observer) {
                 Ok(o) => o,
                 Err(verum_verification::WPError::Unknown { reason, .. }) => {
                     return Err(VerifyError::Stopped(
@@ -1902,7 +1961,7 @@ impl<'s> VerifyCommand<'s> {
         }
         let solver = ctx.solver();
         Self::assert_requirements(&solver, translator, requires)?;
-        let result = solver.check();
+        let result = self.measure_contract_query(|| solver.check());
         let reason = if matches!(result, z3::SatResult::Unknown) {
             solver.get_reason_unknown()
         } else {
@@ -2321,7 +2380,7 @@ impl<'s> VerifyCommand<'s> {
         // For each postcondition, try to find a counterexample
         // (i.e., check if NOT(postcondition) is satisfiable)
         for (ens_idx, ens) in ensures.iter().enumerate() {
-            let ens_start = Instant::now();
+            let _timer = self.time_obligation(|| format!("ensures[{ens_idx}]").into());
             match translator.translate_expr(ens) {
                 Ok(z3_expr) => {
                     if let Some(bool_expr) = z3_expr.as_bool() {
@@ -2341,7 +2400,7 @@ impl<'s> VerifyCommand<'s> {
                         // Assert negation of postcondition
                         solver.assert(&bool_expr.not());
 
-                        match solver.check() {
+                        match self.measure_contract_query(|| solver.check()) {
                             z3::SatResult::Sat => {
                                 // Found counterexample — postcondition can
                                 // be violated. Extract a structured
@@ -2404,11 +2463,6 @@ impl<'s> VerifyCommand<'s> {
                     ));
                 }
             }
-            // Per-ensures timing — each clause lands as its own
-            // obligation row in the `--profile-obligation`
-            // breakdown. Label is `ensures[i]` so multi-clause
-            // functions surface which specific clause dominates.
-            self.record_obligation(&format!("ensures[{}]", ens_idx), ens_start.elapsed());
         }
 
         Ok(())
@@ -2450,7 +2504,7 @@ impl<'s> VerifyCommand<'s> {
         if cvc5.assert_formula_from_expr(&neg).is_err() {
             return Cvc5Outcome::Unknown;
         }
-        match cvc5.check_sat() {
+        match self.measure_contract_query(|| cvc5.check_sat()) {
             Ok(SatResult::Unsat) => Cvc5Outcome::Valid,
             Ok(SatResult::Sat) => Cvc5Outcome::Invalid,
             Err(verum_smt::cvc5_backend::Cvc5Error::Timeout(_)) => Cvc5Outcome::Timeout,
@@ -2469,19 +2523,19 @@ impl<'s> VerifyCommand<'s> {
                     println!("  {}: no obligations", name.as_str().dimmed());
                 }
                 VerificationResult::Theorem { evidence, elapsed } => {
-                    println!("  {}: {} ({:.2}s)", name.as_str().bold(), evidence.status(), elapsed.as_secs_f64());
+                    println!("  {}: {} ({:.3}ms)", name.as_str().bold(), evidence.status(), elapsed.as_secs_f64() * 1000.0);
                 }
                 VerificationResult::Proved { elapsed } => {
                     println!(
-                        "  {} {}: Proved in {:.2}s",
+                        "  {} {}: Proved in {:.3}ms",
                         "✓".green().bold(),
                         name.as_str().bold(),
-                        elapsed.as_secs_f64()
+                        elapsed.as_secs_f64() * 1000.0
                     );
                 }
                 VerificationResult::OpenObligation { status, diagnostic, elapsed } => {
-                    println!("  {} {}: {} in {:.2}s", "✗".red().bold(), name.as_str().bold(),
-                        status.label(), elapsed.as_secs_f64());
+                    println!("  {} {}: {} in {:.3}ms", "✗".red().bold(), name.as_str().bold(),
+                        status.label(), elapsed.as_secs_f64() * 1000.0);
                     println!("      {}", diagnostic.as_str().yellow());
                 }
                 VerificationResult::Failed {
@@ -2489,10 +2543,10 @@ impl<'s> VerifyCommand<'s> {
                     elapsed,
                 } => {
                     println!(
-                        "  {} {}: Failed in {:.2}s",
+                        "  {} {}: Failed in {:.3}ms",
                         "✗".red().bold(),
                         name.as_str().bold(),
-                        elapsed.as_secs_f64()
+                        elapsed.as_secs_f64() * 1000.0
                     );
                     if let Some(ce) = counterexample {
                         // The formatted counterexample is a multi-line
@@ -2830,11 +2884,21 @@ impl<'s> VerifyCommand<'s> {
         let json_str = serde_json::to_string_pretty(&json_report)
             .context("Failed to serialize verification report")?;
 
-        let mut file = File::create(&json_path)
+        let input = self.session.options().input.canonicalize()?;
+        if json_path.canonicalize().is_ok_and(|path| path == input) {
+            anyhow::bail!("Choose an --export path different from the source file");
+        }
+        // Publish only a complete report. A previous report may share an
+        // inode with another file, so never truncate the destination in place.
+        let parent = json_path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)
             .with_context(|| format!("Failed to create {}", json_path.display()))?;
 
         file.write_all(json_str.as_bytes())
             .with_context(|| format!("Failed to write to {}", json_path.display()))?;
+        file.persist(&json_path)
+            .with_context(|| format!("Failed to publish {}", json_path.display()))?;
 
         println!("Exported verification report to: {}", json_path.display());
 
@@ -2920,25 +2984,60 @@ impl VerificationResult {
     }
 }
 
+// Record failures and timeouts too. An early return must not erase the slow clause.
+struct ObligationTimer<'a> {
+    scratch: &'a std::cell::RefCell<List<(Text, Duration)>>,
+    label: Text,
+    start: Instant,
+}
+
+impl Drop for ObligationTimer<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.start.elapsed();
+        self.scratch.borrow_mut().push((std::mem::take(&mut self.label), elapsed));
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimingRow {
+    pub name: Text,
+    pub secs: f64,
+}
+
+impl TimingRow {
+    fn new(name: Text, duration: Duration) -> Self {
+        Self { name, secs: duration.as_secs_f64() }
+    }
+}
+
+/// Analysis, preparation and verification partition the command through
+/// completion of the report. Nested measurements are never added to this total.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationTimings {
+    pub analysis_secs: f64,
+    /// Recorded parts of analysis, scoped to this invocation.
+    pub analysis_phases: List<TimingRow>,
+    pub preparation_secs: f64,
+    pub verification_secs: f64,
+    /// Direct SAT calls for requires and ensures only. Body VC discharge
+    /// and tactic execution are part of verification_secs.
+    pub contract_queries: usize,
+    pub contract_solver_secs: f64,
+    /// SAT checks on body VCs, excluding translation, model and blame work.
+    pub body_queries: usize,
+    pub body_solver_secs: f64,
+    pub obligations: List<TimingRow>,
+}
+
 /// Complete verification report
 #[derive(Debug, Clone)]
 pub struct VerificationReport {
     results: List<(Text, VerificationResult)>,
     start_time: Instant,
-    /// Optional per-obligation timings keyed by function name.
-    ///
-    /// Populated when the verifier has obligation-level
-    /// instrumentation available (currently: none of the
-    /// in-tree verify paths — this is the slot a future
-    /// instrumentation patch writes into). Empty map means
-    /// "only function-granular timing is available" — the
-    /// `--profile-obligation` renderer falls back to
-    /// aggregate-per-function rows in that case.
-    ///
-    /// The key is the function name (matching `results`'s
-    /// first tuple element); the value is
-    /// `[(obligation_label, elapsed), …]` in order of
-    /// discharge.
+    elapsed: Maybe<Duration>,
+    preparation: Duration,
+    timings: Maybe<VerificationTimings>,
+    /// Attempted obligations in execution order, grouped by function.
     obligation_timings: List<(Text, List<(Text, Duration)>)>,
 }
 
@@ -2946,6 +3045,9 @@ impl VerificationReport {
     /// Create a new empty verification report
     pub fn new() -> Self {
         Self {
+            elapsed: None,
+            preparation: Duration::ZERO,
+            timings: None,
             obligation_timings: List::new(),
             results: List::new(),
             start_time: Instant::now(),
@@ -3060,9 +3162,9 @@ impl VerificationReport {
         self.num_failed() > 0
     }
 
-    /// Total time since report creation
+    /// Completed runs include analysis and exclude formatting / file I/O.
     pub fn total_time(&self) -> Duration {
-        self.start_time.elapsed()
+        self.elapsed.unwrap_or_else(|| self.start_time.elapsed())
     }
 
     /// Convert to JSON representation
@@ -3119,6 +3221,7 @@ impl VerificationReport {
             timeout: self.num_timeout(),
             skipped: self.num_skipped(),
             total_time_secs: self.total_time().as_secs_f64(),
+            timings: self.timings.clone(),
             results,
         }
     }
@@ -3298,6 +3401,8 @@ pub struct VerificationReportJson {
     pub timeout: usize,
     pub skipped: usize,
     pub total_time_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Maybe<VerificationTimings>,
     pub results: List<FunctionResultJson>,
 }
 

@@ -838,6 +838,9 @@ impl<'s> CompilationPipeline<'s> {
         crate::archive_ctx_loader::loadcost::record("tc_pass5_bodies", t_bodies.elapsed());
         let elapsed = start.elapsed();
         crate::archive_ctx_loader::loadcost::report("phase_type_check", elapsed);
+        if self.session.options().profile_verification {
+            self.session.record_phase_metrics("Entry type checking", elapsed, 0);
+        }
         let metrics = checker.metrics();
 
         info!(

@@ -2177,6 +2177,7 @@ pub fn verify(
     timeout: u64,
     solver: &str,
     function: Option<&str>,
+    profile: &super::verify::ProfileConfig,
 ) -> Result<(), CliError> {
     ui::step(&format!("Verifying {}", file));
 
@@ -2209,7 +2210,7 @@ pub fn verify(
         show_verification_costs: show_costs,
         output_format: OutputFormat::Human,
         language_features,
-        ..Default::default()
+        ..profile.observation_options()
     };
 
     let mut session = Session::new(options);
