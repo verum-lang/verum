@@ -73,6 +73,36 @@ fn local_values_are_neither_assumptions_nor_equations_about_free_parameters() {
 }
 
 #[test]
+fn elementary_order_laws_need_the_actual_bounds_and_branches() {
+    use verum_compiler::phases::proof_verification::ProofFailureKind;
+
+    let source = include_str!("../../../core/math/elementary.vr");
+    let module = FastParser::new().parse_module_str(source, FileId::new(0)).unwrap();
+    for (name, original, changed) in [
+        ("abs_non_negative", "-radius <= x", "radius <= x"),
+        ("abs_zero", "(x == 0)", "(x == 1)"),
+        ("clamp_identity_at_bounds", "x <= hi", "x < hi"),
+        ("min_leq_both", "a < b", "a > b"),
+        ("max_geq_both", "a > b", "a < b"),
+    ] {
+        let theorem = module.items.iter().find_map(|item| match &item.kind {
+            ItemKind::Theorem(t) if t.name.as_str() == name => Some(t),
+            _ => None,
+        }).expect("elementary order law");
+        let statement = &source[theorem.span.start as usize..theorem.span.end as usize];
+        let positive = verify_under(statement, ProofVerificationPolicy::strict());
+        assert!(matches!(positive, ProofVerificationResult::Verified(_)), "{name}: {positive:?}");
+        let mutation = statement.replacen(original, changed, 1);
+        assert_ne!(statement, mutation);
+        let negative = verify_under(&mutation, ProofVerificationPolicy::strict());
+        assert!(
+            matches!(negative, ProofVerificationResult::Failed { kind: ProofFailureKind::Counterexample, .. }),
+            "{name}: {negative:?}"
+        );
+    }
+}
+
+#[test]
 fn matching_contracts_cannot_discharge_a_different_proposition() {
     let result = verify(
         r#"

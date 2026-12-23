@@ -1,0 +1,37 @@
+// @test: differential
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+// @tags: math, elementary, bounds, floating-point
+
+mount core.math.elementary.{min, max, clamp, abs};
+mount core.math.constants.{INFINITY, NEG_INFINITY, NAN};
+mount core.math.ieee754.is_nan;
+
+fn check_bounds(a: Float, b: Float, c: Float) {
+    assert((c <= min(a, b)) == (c <= a && c <= b));
+    assert((max(a, b) <= c) == (a <= c && b <= c));
+    let lo = min(a, b);
+    let hi = max(a, b);
+    let y = clamp(c, lo, hi);
+    assert(lo <= y && y <= hi);
+    assert((y == c) == (lo <= c && c <= hi));
+    assert((abs(c) == 0.0) == (c == 0.0));
+}
+
+fn main() {
+    check_bounds(-3.25, 7.75, -5.0);
+    check_bounds(7.75, -3.25, 8.0);
+    check_bounds(7.75, -3.25, -3.25);
+    check_bounds(-3.25, 7.75, 7.75);
+    check_bounds(2.5, 2.5, 2.5);
+    check_bounds(NEG_INFINITY, INFINITY, -0.0);
+    check_bounds(-1.0, 1.0, INFINITY);
+    assert(abs(NEG_INFINITY) == INFINITY);
+    assert(is_nan(min(NAN, 0.0)) && is_nan(min(0.0, NAN)));
+    assert(is_nan(max(NAN, 0.0)) && is_nan(max(0.0, NAN)));
+    assert(is_nan(abs(NAN)));
+    assert(is_nan(clamp(NAN, -1.0, 1.0)));
+    assert(is_nan(clamp(0.0, NAN, 1.0)));
+    assert(is_nan(clamp(0.0, -1.0, NAN)));
+}

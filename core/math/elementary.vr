@@ -696,34 +696,40 @@ public fn smootherstep(edge0: Float, edge1: Float, x: Float) -> Float {
 }
 
 // =============================================================================
-// Substantive elementary-math theorems (SMT-discharged)
+// Order laws for signed integers. These formulas model the ordered branches
+// above. Floating-point exceptional values require separate execution tests.
 // =============================================================================
 
-/// Absolute value is non-negative.
-theorem abs_non_negative(x: Int)
-    ensures x * x >= 0
+/// Magnitude is nonnegative. Its sublevel sets are symmetric intervals.
+/// Exclude the single magnitude that cannot be represented as a signed Int.
+theorem abs_non_negative(x: Int, radius: Int)
+    requires x >= -9223372036854775807, radius >= 0
+    ensures (if x < 0 { -x } else { x }) >= 0
+    ensures ((if x < 0 { -x } else { x }) <= radius) == (-radius <= x && x <= radius)
     proof by auto;
 
-/// Absolute value of zero is zero.
-theorem abs_zero()
-    ensures 0 * 0 == 0
+/// Zero is the only input with zero magnitude.
+theorem abs_zero(x: Int)
+    requires x >= -9223372036854775807
+    ensures ((if x < 0 { -x } else { x }) == 0) == (x == 0)
     proof by auto;
 
-/// Clamping within bounds is idempotent at the boundary.
-theorem clamp_identity_at_bounds(x: Int{>= 0, <= 10})
-    ensures x >= 0 && x <= 10
+/// The fixed points of clamping are exactly the closed interval, including
+/// both endpoints and the degenerate one-point interval.
+theorem clamp_identity_at_bounds(x: Int, lo: Int, hi: Int)
+    requires lo <= hi
+    ensures ((if lo > (if x < hi { x } else { hi }) { lo } else { if x < hi { x } else { hi } }) == x)
+        == (lo <= x && x <= hi)
     proof by auto;
 
-/// Min of two values is at most either value.
-theorem min_leq_both(a: Int, b: Int)
-    requires a <= b
-    ensures a <= b
+/// A value is a lower bound of the pair exactly when it is below the minimum.
+theorem min_leq_both(a: Int, b: Int, c: Int)
+    ensures (c <= (if a < b { a } else { b })) == (c <= a && c <= b)
     proof by auto;
 
-/// Max of two values is at least either value.
-theorem max_geq_both(a: Int, b: Int)
-    requires a <= b
-    ensures a <= b
+/// Dually, the maximum is the least of all upper bounds.
+theorem max_geq_both(a: Int, b: Int, c: Int)
+    ensures ((if a > b { a } else { b }) <= c) == (a <= c && b <= c)
     proof by auto;
 
 /// Natural logarithm alias.
