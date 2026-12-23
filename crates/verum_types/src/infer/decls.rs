@@ -5524,7 +5524,9 @@ impl TypeChecker {
                                         func.is_generator,
                                     );
 
-                                    let method_ty = Type::function_with_requirement(param_types, final_return_type, checker.source_callable_requirement(func));
+                                    // Resolve the method's contexts in its declaration scope,
+                                    // including when replaying an imported implementation.
+                                    let method_ty = checker.declared_function_signature(param_types, final_return_type, func)?;
                                     let type_name_text =
                                         verum_common::Text::from(type_name_str.as_str());
                                     let method_name_text =

@@ -1559,16 +1559,25 @@ impl<'s> CompilationPipeline<'s> {
         owner: &str,
         metadata: Option<&super::StdlibMetadataState>,
     ) -> Vec<verum_diagnostics::Diagnostic> {
-        Self::context_diagnostics(session, module, owner, metadata, ContextWarnings::Trace)
+        Self::context_diagnostics(session, module, owner, metadata, None, ContextWarnings::Trace)
     }
 
     pub(super) fn check_context_for_owner(&self, module: &Module, owner: &str) {
+        self.emit_context_diagnostics(module, owner, ContextWarnings::Session);
+    }
+
+    fn emit_context_diagnostics(&self, module: &Module, owner: &str, output: ContextWarnings) {
+        // Headerless files also have a canonical identity after type checking.
+        // Project registration can run this phase earlier, without targets.
+        let checked = self.checked_project_entry.as_ref()
+            .filter(|(file, _)| *file == module.file_id);
         for diagnostic in Self::context_diagnostics(
             self.session,
             module,
-            owner,
+            checked.map_or(owner, |(_, name)| name.as_str()),
             Some(&self.stdlib_metadata),
-            ContextWarnings::Session,
+            checked.and(self.type_registry.as_ref()),
+            output,
         ) {
             self.session.emit_diagnostic(diagnostic);
         }
@@ -1579,6 +1588,7 @@ impl<'s> CompilationPipeline<'s> {
         module: &Module,
         owner: &str,
         metadata: Option<&super::StdlibMetadataState>,
+        targets: Option<&verum_types::TypeRegistry>,
         output: ContextWarnings,
     ) -> Vec<verum_diagnostics::Diagnostic> {
         use crate::phases::context_validation::ContextValidationPhase;
@@ -1617,7 +1627,7 @@ impl<'s> CompilationPipeline<'s> {
                             Some(verum_ast::TypeDeclBody::Protocol(p)) if p.is_context))
             },
         );
-        match phase.validate_module_public(module) {
+        match phase.validate_module(module, targets) {
             Ok(warnings) => {
                 let elapsed = t0.elapsed();
                 if !warnings.is_empty() && policy != "allow" {
@@ -1674,9 +1684,7 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     pub(super) fn validate_context_for_owner(&self, module: &Module, owner: &str) {
-        for diag in Self::validate_context_local(self.session, module, owner, Some(&self.stdlib_metadata)) {
-            self.session.emit_diagnostic(diag);
-        }
+        self.emit_context_diagnostics(module, owner, ContextWarnings::Trace);
     }
 
     /// Phase 4d: Send/Sync compile-time enforcement

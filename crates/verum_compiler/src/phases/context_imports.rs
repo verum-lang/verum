@@ -247,7 +247,6 @@ impl ContextValidationPhase {
         }
         let current = ModulePath::from_str(owner);
         let visible = bindings(module, &current, &required, registry, &archive);
-        self.imported.extend(visible.keys().cloned());
         if visible.is_empty() {
             return self;
         }
@@ -480,6 +479,7 @@ impl ContextValidationPhase {
                 }
             }
         }
+        self.context_bindings.extend(visible);
         self
     }
 }

@@ -18220,9 +18220,9 @@ impl TypeChecker {
                                         final_return_type
                                     );
                                 }
-                                self.record_checked_inherent_target(
+                                self.finalize_inherent_target(
                                     span, &method_ty, &combined_subst, &final_return_type, &recv_ty, &source_scheme,
-                                );
+                                )?;
                                 // Source-selected instance methods also retain their exact declaration
                                 // on computed receivers. Codegen supplies the receiver as argument zero.
                                 let is_static_path = matches!(
@@ -22077,27 +22077,31 @@ impl TypeChecker {
         self.enforce_call_protocol_bounds(&protocol_bounds, span)?;
         self.enforce_call_type_bounds(&type_bounds, span)?;
         let output = self.resolve_call_output(return_type, &protocol_bounds, &where_clauses, &substitution, span)?;
-        self.record_checked_inherent_target(span, &method_ty, &substitution, &output, recv_ty, scheme);
+        self.finalize_inherent_target(span, &method_ty, &substitution, &output, recv_ty, scheme)?;
         if scheme.declared_inherent && let Some(owner) = self.get_type_name(recv_ty) {
             self.record_resolved_static_call(span, format!("{owner}.{}", method.name), scheme);
         }
         Ok(Some(InferResult::method(self.unifier.apply(&output), receiver_kind)))
     }
 
-    /// Downstream loan and calling-convention checks consume the signature of
-    /// the selected call, with its receiver, explicit arguments and associated
-    /// result already resolved by the corresponding method check.
-    fn record_checked_inherent_target(
+    /// Check the selected method after overload resolution on both the early
+    /// and fallback paths. Only a satisfied signature can become call evidence
+    /// for downstream loan and calling-convention checks.
+    fn finalize_inherent_target(
         &mut self, span: Span, signature: &Type, substitution: &crate::ty::Substitution,
         output: &Type, receiver: &Type, scheme: &TypeScheme,
-    ) {
+    ) -> Result<()> {
         let mut signature = self.unifier.apply(&signature.apply_subst(substitution));
-        if let Type::Function { return_type, .. } = &mut signature {
+        if let Type::Function { return_type, contexts, .. } = &mut signature {
+            if let Some(contexts) = contexts {
+                self.check_callable_contexts(contexts, span)?;
+            }
             **return_type = self.unifier.apply(output);
         }
         self.type_registry.register_declared_method_target(
             span, signature, self.unifier.apply(receiver), scheme,
         );
+        Ok(())
     }
 
     /// Handle method calls on built-in non-nominal types that are not covered by the

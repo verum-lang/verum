@@ -165,31 +165,50 @@ fn qualified_public_reexport_forwards_the_defining_context() {
 
 #[test]
 fn redis_cache_adapter_uses_the_public_client_reexport() {
-    let providers = [
-        ("core.redis", include_str!("../../../core/redis/mod.vr")),
-        (
-            "core.redis.client",
-            include_str!("../../../core/redis/client.vr"),
-        ),
-        (
-            "core.context.standard",
-            include_str!("../../../core/context/standard.vr"),
-        ),
-        (
-            "core.collections.slice",
-            include_str!("../../../core/collections/slice.vr"),
-        ),
-    ];
-    let source = include_str!("../../../core/cache/adapters/redis.vr");
-    let found = mounted_unused(&providers, source);
+    let check = |client: &str, source: &str| {
+        mounted_unused(
+            &[
+                ("core.redis", include_str!("../../../core/redis/mod.vr")),
+                ("core.redis.client", client),
+                (
+                    "core.context.standard",
+                    include_str!("../../../core/context/standard.vr"),
+                ),
+                (
+                    "core.collections.slice",
+                    include_str!("../../../core/collections/slice.vr"),
+                ),
+            ],
+            source,
+        )
+    };
+    let client = include_str!("../../../core/redis/client.vr");
+    let adapter = include_str!("../../../core/cache/adapters/redis.vr");
+    let found = check(client, adapter);
     assert!(found.is_empty(), "{found:?}");
-    let changed = source.replace(
-        "core.redis.connect_url(url)",
-        "other.redis.connect_url(url)",
-    );
-    let found = mounted_unused(&providers, &changed);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].contains("Logger") && found[0].ends_with("function 'connect_url'"));
+
+    // The real factory needs no Logger. Keep the public facade fixed and
+    // vary the defining client to distinguish forwarding from a name match.
+    let probe = "
+        mount core.redis.RedisClient;
+        mount core.context.standard.Logger;
+        async fn probe(url: &Text) using [Logger] {
+            let _ = core.redis.connect_url(url).await;
+        }";
+    let logging_client = r#"
+        module core.redis.client;
+        mount core.context.standard.Logger;
+        public type RedisClient is ();
+        public async fn connect_url(url: &Text) using [Logger] {
+            Logger.info("Connecting");
+        }"#;
+    let found = check(logging_client, probe);
+    assert!(found.is_empty(), "{found:?}");
+    let wrong_owner = probe.replace("core.redis.connect_url", "other.redis.connect_url");
+    for found in [check(client, probe), check(logging_client, &wrong_owner)] {
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("Context 'Logger'") && found[0].ends_with("function 'probe'"));
+    }
 }
 
 #[test]
@@ -321,24 +340,85 @@ fn named_function_import_never_rebinds_a_qualified_requirement_by_leaf() {
     );
 }
 
-#[test]
-fn project_check_resolves_mounts_after_registration_and_keeps_partial_diagnostics()
--> anyhow::Result<()> {
+type FrozenMetadata = verum_common::Maybe<std::sync::Arc<verum_types::core_metadata::CoreMetadata>>;
+
+fn frozen_metadata() -> anyhow::Result<FrozenMetadata> {
     use std::{fs, path::PathBuf, sync::Arc};
-    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
 
     // Check mode registers stdlib declarations from the metadata sidecar.
     // With automatic precompilation disabled the binary may embed no prelude.
-    let frozen = if let Some(archive) = std::env::var_os("VERUM_TEST_FROZEN_STDLIB") {
+    if let Some(archive) = std::env::var_os("VERUM_TEST_FROZEN_STDLIB") {
         let archive = PathBuf::from(archive);
         anyhow::ensure!(archive.is_file(), "missing archive {}", archive.display());
         let bytes = fs::read(archive.with_extension("core_metadata"))?;
         let metadata = verum_compiler::embedded_stdlib_metadata::decode_metadata(&bytes)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
-        Some(Arc::new(metadata))
+        Ok(Some(Arc::new(metadata)))
     } else {
-        None
-    };
+        Ok(None)
+    }
+}
+
+fn check_forwarding(header: &str, frozen: &FrozenMetadata) -> anyhow::Result<()> {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session, VerifyMode};
+
+    let project = tempfile::tempdir()?;
+    let input = project.path().join("selected_methods.vr");
+    let body = r#"
+        context Gate { fn ping(); }
+        context Other { fn ping(); }
+        type Ticket<T> is { value: T };
+        implement<T> Ticket<T> {
+            fn fetch(&self) -> Int using [Gate] { Gate.ping(); 1 }
+        }
+        type Local is { value: Int };
+        implement Local { fn fetch(&self) -> Int { self.value } }
+        fn forward<T>(r: &Ticket<T>) -> Int using [Gate, Other] { r.fetch() }
+        fn no_forward(r: &Local) -> Int using [Gate] { r.fetch() }
+        "#;
+    std::fs::write(&input, format!("{header}\n{body}"))?;
+    let mut session = Session::new(CompilerOptions {
+        input,
+        verify_mode: VerifyMode::Runtime,
+        check_only: true,
+        ..Default::default()
+    });
+    {
+        let mut pipeline = CompilationPipeline::new_check(&mut session);
+        if let Some(metadata) = frozen {
+            pipeline.set_stdlib_metadata(std::sync::Arc::clone(metadata));
+        }
+        pipeline.run_check_only()?;
+    }
+    let output = session.format_diagnostics();
+    assert_eq!(
+        output.matches("never used in function").count(),
+        2,
+        "{output}"
+    );
+    for (context, caller) in [("Other", "forward"), ("Gate", "no_forward")] {
+        let expected = format!(
+            "Context '{context}' declared in 'using' clause but never used in function '{caller}'"
+        );
+        assert!(output.contains(&expected), "{output}");
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_borrowed_receiver_consumes_only_the_selected_requirement() -> anyhow::Result<()> {
+    let frozen = frozen_metadata()?;
+    check_forwarding("module selected_methods;", &frozen)?;
+    check_forwarding("", &frozen)
+}
+
+#[test]
+fn project_check_resolves_mounts_after_registration_and_keeps_partial_diagnostics()
+-> anyhow::Result<()> {
+    use std::{fs, sync::Arc};
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+
+    let frozen = frozen_metadata()?;
     for partial in [false, true] {
         let project = tempfile::tempdir()?;
         let src = project.path().join("src");

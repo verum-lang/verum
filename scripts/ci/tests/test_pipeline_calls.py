@@ -39,13 +39,15 @@ class PipelineCalls(unittest.TestCase):
             ("phase_interpret_with_args", "self.phase_context_validation("),
             ("validate_module", "self.phase_context_validation("),
             ("phase_context_validation", "self.validate_context_for_owner("),
-            ("validate_context_for_owner", "Self::validate_context_local("),
-            ("check_context_for_owner", "Self::context_diagnostics("),
+            ("validate_context_for_owner", "self.emit_context_diagnostics("),
+            ("check_context_for_owner", "self.emit_context_diagnostics("),
+            ("emit_context_diagnostics", "Self::context_diagnostics("),
             ("validate_context_local", "Self::context_diagnostics("),
-            ("context_diagnostics", "phase.validate_module_public("),
+            ("context_diagnostics", "phase.validate_module("),
+            ("context_diagnostics", "module, targets"),
             ("check_context_for_owner", "ContextWarnings::Session"),
-            ("check_context_for_owner", "self.session.emit_diagnostic("),
-            ("validate_context_for_owner", "self.session.emit_diagnostic("),
+            ("validate_context_for_owner", "ContextWarnings::Trace"),
+            ("emit_context_diagnostics", "self.session.emit_diagnostic("),
         ]:
             with self.subTest(owner=owner, edge=edge):
                 self.assertTrue(verdict_gaps(self.mutate(owner, edge, "skipped(")))

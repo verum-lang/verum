@@ -77,6 +77,10 @@ def verdict_gaps(methods: dict[str, str]) -> list[str]:
         ("check_parsed_module", "check_context_for_owner"),
         ("phase_context_validation", "validate_context_for_owner"),
         ("check_project", "check_context_for_owner"),
+        ("check_context_for_owner", "emit_context_diagnostics"),
+        ("validate_context_for_owner", "emit_context_diagnostics"),
+        ("emit_context_diagnostics", "context_diagnostics"),
+        ("validate_context_local", "context_diagnostics"),
         ("phase_interpret", "phase_context_validation"),
         ("phase_interpret_with_args", "phase_context_validation"),
         ("validate_module", "phase_context_validation"),
@@ -86,13 +90,17 @@ def verdict_gaps(methods: dict[str, str]) -> list[str]:
         elif "context_diagnostics" not in reachable(methods, adapter):
             gaps.append(f"{adapter} does not reach context_diagnostics")
 
-    for adapter in ("check_context_for_owner", "validate_context_for_owner"):
-        if not re.search(r"\bself\s*\.\s*session\s*\.\s*emit_diagnostic\s*\(",
-                         methods.get(adapter, "")):
-            gaps.append(f"{adapter} does not emit context diagnostics to the session")
-    if not re.search(r"\bContextWarnings\s*::\s*Session\b", methods.get("check_context_for_owner", "")):
-        gaps.append("check_context_for_owner does not route context warnings to the session")
-    if not re.search(r"\.\s*validate_module_public\s*\(", methods.get("context_diagnostics", "")):
+    # Both adapters must deliver the common validator's output. A stdlib-only
+    # call or logging the result without emitting it is insufficient.
+    for adapter, route in (("check_context_for_owner", "Session"),
+                           ("validate_context_for_owner", "Trace")):
+        if not re.search(rf"\bContextWarnings\s*::\s*{route}\b", methods.get(adapter, "")):
+            gaps.append(f"{adapter} does not select the {route} context warning route")
+    emitter = methods.get("emit_context_diagnostics", "")
+    if not re.search(r"\bself\s*\.\s*session\s*\.\s*emit_diagnostic\s*\(\s*diagnostic\s*\)", emitter):
+        gaps.append("context diagnostics do not reach the session")
+    if not re.search(r"\bphase\s*\.\s*validate_module\s*\(\s*module\s*,\s*targets\s*,?\s*\)",
+                     methods.get("context_diagnostics", "")):
         gaps.append("context_diagnostics does not invoke the context validator")
     return gaps
 

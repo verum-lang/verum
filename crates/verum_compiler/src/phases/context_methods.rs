@@ -23,11 +23,13 @@ type Methods<'a> = Map<Text, Maybe<Member<'a>>>;
 pub(super) struct Index<'a> {
     types: Map<Text, &'a TypeDecl>,
     methods: Map<Text, Methods<'a>>,
+    checked: Maybe<(&'a verum_types::TypeRegistry, &'a Map<Text, Text>)>,
 }
 
 impl Index<'_> {
     pub(super) fn is_empty(&self) -> bool {
-        self.methods.is_empty()
+        self.checked.is_none()
+            && self.methods.is_empty()
             && !self
                 .types
                 .values()
@@ -133,8 +135,14 @@ fn covers_owner(block: &ImplDecl, decl: &TypeDecl) -> bool {
     }
 }
 
-pub(super) fn index(module: &Module) -> Index<'_> {
-    selected(module, |_| true)
+pub(super) fn index<'a>(
+    module: &'a Module,
+    targets: Maybe<&'a verum_types::TypeRegistry>,
+    bindings: &'a Map<Text, Text>,
+) -> Index<'a> {
+    let mut index = selected(module, |_| true);
+    index.checked = targets.map(|registry| (registry, bindings));
+    index
 }
 
 fn selected(module: &Module, include: impl Fn(&TypeDecl) -> bool) -> Index<'_> {
@@ -187,7 +195,7 @@ fn selected(module: &Module, include: impl Fn(&TypeDecl) -> bool) -> Index<'_> {
                 });
         }
     }
-    Index { types, methods }
+    Index { types, methods, checked: None }
 }
 
 fn has_self(func: &FunctionDecl) -> bool {
@@ -792,6 +800,23 @@ impl IterativeCallbacks for Calls<'_> {
             type_args,
         } = &expr.kind
         {
+            // A checked call identifies its exact method, including on
+            // borrowed generic receivers and implementations from the SDK.
+            // Translate the requirement back through the caller's bindings.
+            // Never match by a method spelling or a context's last segment.
+            if let Some((targets, bindings)) = self.methods.checked
+                && let Some(verum_types::Type::Function { contexts: Some(required), .. }) =
+                    targets.lookup_call_target(expr.span)
+            {
+                for name in positive_contexts(self.caller) {
+                    if let Some(key) = bindings.get(name)
+                        && required.iter().any(|ctx| !ctx.is_negative && &ctx.name == key)
+                    {
+                        self.candidates.push((None, None, name));
+                    }
+                }
+                return VisitControl::Descend;
+            }
             if !self.mounted.is_empty()
                 && type_args.is_empty()
                 && expr.resolved_call_target.is_none()

@@ -149,7 +149,7 @@ fn context_name(item: &Item, exported: bool) -> Option<&Text> {
 pub struct ContextValidationPhase {
     /// Whether to allow undefined contexts (for partial compilation)
     allow_undefined: bool,
-    imported: Set<Text>,
+    context_bindings: verum_common::Map<Text, Text>,
     forwarded: verum_common::Map<Text, Set<Text>>,
     mounted_methods: methods::Mounted,
 }
@@ -159,7 +159,7 @@ impl ContextValidationPhase {
     pub fn new() -> Self {
         Self {
             allow_undefined: false,
-            imported: Set::new(),
+            context_bindings: verum_common::Map::new(),
             forwarded: verum_common::Map::new(),
             mounted_methods: methods::Mounted::new(),
         }
@@ -169,7 +169,7 @@ impl ContextValidationPhase {
     pub fn with_undefined_allowed() -> Self {
         Self {
             allow_undefined: true,
-            imported: Set::new(),
+            context_bindings: verum_common::Map::new(),
             forwarded: verum_common::Map::new(),
             mounted_methods: methods::Mounted::new(),
         }
@@ -229,10 +229,14 @@ impl ContextValidationPhase {
         &self,
         module: &Module,
     ) -> Result<List<Diagnostic>, List<Diagnostic>> {
-        self.validate_module(module)
+        self.validate_module(module, None)
     }
 
-    fn validate_module(&self, module: &Module) -> Result<List<Diagnostic>, List<Diagnostic>> {
+    pub(crate) fn validate_module(
+        &self,
+        module: &Module,
+        targets: Option<&verum_types::TypeRegistry>,
+    ) -> Result<List<Diagnostic>, List<Diagnostic>> {
         let mut warnings = List::new();
         let mut errors = List::new();
 
@@ -240,7 +244,7 @@ impl ContextValidationPhase {
         let context_registry = self.build_context_group_registry(module);
 
         // Build context declaration registry for type checking
-        let mut context_decls = self.imported.clone();
+        let mut context_decls: Set<_> = self.context_bindings.keys().cloned().collect();
         context_decls.extend(module.items.iter().filter_map(|item| {
             context_name(item, false).cloned()
         }));
@@ -250,7 +254,7 @@ impl ContextValidationPhase {
         // from a function that excludes context X is a compile-time error.
         let function_contexts =
             std::sync::Arc::new(self.build_function_contexts_map(module, &context_registry));
-        let methods = methods::index(module);
+        let methods = methods::index(module, targets, &self.context_bindings);
 
         // VERUM_TRACE_CTXVALID=1 — the phase's own account of itself.
         // Written because every layer below it looked correct while the
@@ -1065,7 +1069,7 @@ impl CompilationPhase for ContextValidationPhase {
 
         // Validate each module
         for module in modules {
-            match self.validate_module(module) {
+            match self.validate_module(module, None) {
                 Ok(warnings) => {
                     all_warnings.extend(warnings);
                     contexts_validated += 1;
