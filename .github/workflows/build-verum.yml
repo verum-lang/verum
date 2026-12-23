@@ -159,9 +159,9 @@ jobs:
           rm -rf stage
           ls -lh
 
-      # Inspect the payload from the actual archive, not a stale build path.
-      # This is the transport dependency gate, not full clean-OS certification.
-      - name: Check packaged host transport dependencies
+      # Inspect and run the release payload on its own host. The build
+      # runner cannot certify execution on the oldest supported OS.
+      - name: Check packaged host transport dependencies and scripting
         shell: bash
         run: |
           set -euo pipefail
@@ -170,6 +170,7 @@ jobs:
           [[ "${RUNNER_OS}" == "Windows" ]] && ASSET="dist/${NAME}.zip"
           python3 scripts/ci/check_host_tls_dependencies.py \
             --asset "${ASSET}" --report "${ASSET}.host-dependencies.json"
+          python3 -B scripts/ci/check_packaged_script.py "${ASSET}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

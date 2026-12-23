@@ -45,17 +45,21 @@ def forbidden_transports(evidence: dict) -> list[str]:
 
 
 @contextmanager
-def packaged_binary(asset: Path):
+def packaged_binary(asset: Path, *, runnable: bool = False):
     """Read only the unique root executable; never extract archive paths."""
     with tempfile.TemporaryDirectory(prefix='verum-host-deps-') as directory:
-        destination = Path(directory) / 'verum'
+        destination = Path(directory) / ('verum.exe' if asset.suffix == '.zip' else 'verum')
         if asset.name.endswith('.tar.gz'):
             with tarfile.open(asset, 'r:gz') as archive:
                 members = [m for m in archive.getmembers() if m.name in {'verum', './verum'}]
                 if len(members) != 1 or not members[0].isfile():
                     raise InspectionError('asset must contain one regular root verum executable')
+                if runnable and not members[0].mode & 0o100:
+                    raise InspectionError('packaged verum lacks owner execute permission')
                 with archive.extractfile(members[0]) as source, destination.open('wb') as target:
                     shutil.copyfileobj(source, target)
+                if runnable:
+                    destination.chmod(0o700)
         elif asset.suffix == '.zip':
             with zipfile.ZipFile(asset) as archive:
                 members = [m for m in archive.infolist() if m.filename in {'verum.exe', './verum.exe'}]
