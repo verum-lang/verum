@@ -476,7 +476,7 @@ implement IntegerValue {
     }
 }
 
-// Mirrors verum_vbc::value::nanbox. Positive quiet NaNs overlap the tag
+// Matches the VBC NaN-boxed value layout. Positive quiet NaNs overlap the tag
 // space. Among negative quiet NaNs only high addresses and the boxed NaN
 // header are reserved. A high address stores address bit 47 in the sign.
 private const VALUE_BOOL: U64 = 0x7ffa000000000000_u64;

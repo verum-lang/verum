@@ -1,5 +1,5 @@
-// @test: run-interpreter-panic
-// @tier: 0
+// @test: run-panic
+// @tier: all
 // @level: L2
 // @expected-panic: tensor axis out of bounds
 // @tags: math, tensor, axis, bounds
