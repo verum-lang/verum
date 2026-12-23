@@ -1,0 +1,19 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 73
+// @tags: math, tensor, autodiff, checkpoint
+
+module autodiff_optimal_checkpoint;
+mount core.math.autodiff.optimal_checkpoint;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, full};
+
+fn main() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let layers: List<fn(&DynTensor<Float>) -> DynTensor<Float>> = List.new();
+    let x = full<Float>(&[1], 2.0);
+    let empty: DynTensor<Float> = optimal_checkpoint(layers.as_slice(), &x);
+    assert(empty.item() == 2.0 && x.item() == 2.0);
+    73
+}

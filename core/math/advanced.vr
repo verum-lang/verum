@@ -56,7 +56,7 @@ mount super.tensor.{
     zeros, ones, full, matmul, add, mul, mul_scalar, div_scalar, softmax, require_same_shape,
     dtype_of, shape_element_count, stride_magnitude, require_view_span,
 };
-mount super.autodiff.{GradientTape, GradientScope, stop_gradient};
+mount super.autodiff.{GradientTape, GradientScope, checkpoint_side, stop_gradient};
 mount super.gpu.{
     ComputeDevice, GPUBackend, GPUKernel, LaunchConfig, Dim3,
     GpuStream, GpuEvent, CudaGraph,
@@ -604,8 +604,7 @@ public fn checkpoint<T: RealField, S: CheckpointSegment<T>>(
 public fn optimal_checkpoint<T: RealField, S: CheckpointSegment<T>>(
     layers: List<S>, input: DynTensor<T>,
 ) -> GradientCheckpoint<T, S> {
-    let count = layers.len();
-    let interval: Int = if count == 0 { 1 } else { (count as Float).sqrt().ceil() as Int };
+    let interval: Int = checkpoint_side(layers.len() as USize) as Int;
     record_segments(layers, List.of(input), interval)
 }
 

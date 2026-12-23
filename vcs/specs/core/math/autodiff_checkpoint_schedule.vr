@@ -6,7 +6,7 @@
 
 module autodiff_checkpoint_schedule;
 
-mount core.math.autodiff.compute_checkpoint_schedule;
+mount core.math.autodiff.{DiffMode, compute_checkpoint_schedule};
 
 fn probe_limits() -> Int {
     let empty = compute_checkpoint_schedule(0, 0);
@@ -30,7 +30,37 @@ fn probe_spacing() -> Int {
     73
 }
 
+fn is_forward(input_dim: USize, output_dim: USize) -> Bool {
+    match DiffMode.auto(input_dim, output_dim) {
+        DiffMode.ForwardMode => true,
+        DiffMode.ReverseMode => false,
+        _ => panic("automatic mode must choose a direction"),
+    }
+}
+
+fn probe_dimensions() {
+    assert(!is_forward(0, 0));
+    assert(is_forward(0, 1));
+    assert(!is_forward(1, 0));
+    let large: USize = 9_007_199_254_740_992;
+    assert(is_forward(large, large + 1));
+    assert(!is_forward(large + 1, large));
+    assert(!is_forward(large, large));
+}
+
+fn probe_large_schedules() {
+    let top = USize.MAX;
+    let sparse = compute_checkpoint_schedule(top, 1);
+    assert(sparse.len() == 2 && sparse[0] == 0 && sparse[1] == top / 2 + 1);
+    let full = compute_checkpoint_schedule(5, top);
+    assert(full.len() == 2 && full[0] == 0 && full[1] == 3);
+    let below = compute_checkpoint_schedule(5, 2);
+    assert(below.len() == 3 && below[1] == 2 && below[2] == 4);
+}
+
 fn main() -> Int {
+    probe_dimensions();
+    probe_large_schedules();
     assert(probe_limits() == 73);
     probe_spacing()
 }

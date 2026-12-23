@@ -56,8 +56,8 @@ implement DiffMode {
 
     // Select optimal mode based on input/output dimensions
     public fn auto(input_dim: USize, output_dim: USize) -> Self {
-        let ratio = output_dim as Float / input_dim as Float;
-        if ratio > 1.0 {
+        // Exact for adjacent large dimensions and for an empty input.
+        if output_dim > input_dim {
             DiffMode.ForwardMode
         } else {
             DiffMode.ReverseMode
@@ -778,11 +778,8 @@ public fn recompute<T: Differentiable>(x: T) -> T {
     @vbc(GRAD_RECOMPUTE, x)
 }
 
-// Automatic checkpointing for sequential layers
-//
-
-// Applies checkpointing every `checkpoint_every` layers,
-// achieving sublinear memory usage.
+// Evaluate the sequential layers. This forward path does not retain
+// replay boundaries. The segment API in core.math.advanced does.
 @differentiable
 public fn checkpointed_sequential<T: RealField>(
     layers: &[fn(&DynTensor<T>) -> DynTensor<T>],
@@ -800,24 +797,34 @@ public fn checkpointed_sequential<T: RealField>(
     current
 }
 
-// Optimal checkpointing for O(√n) memory
-//
+// Both operands are positive. Subtract before dividing so rounding up
+// cannot overflow, even for a single block spanning USize.MAX layers.
+fn checkpoint_span(n: USize, blocks: USize) -> USize {
+    (n - 1) / blocks + 1
+}
 
-// Uses binomial checkpointing strategy to achieve
-// √n memory with 2x compute overhead.
+// Least positive side whose square covers n. Compare by division so
+// neither the square nor the midpoint overflows.
+public(in core.math) fn checkpoint_side(n: USize) -> USize {
+    let mut low: USize = 1;
+    let mut high: USize = n;
+    while low < high {
+        let mid: USize = low + (high - low) / 2;
+        if (n - 1) / mid < mid { high = mid; }
+        else { low = mid + 1; }
+    }
+    low
+}
+
+// Partition nonempty inputs into at most ceil(sqrt(n)) groups.
 public fn optimal_checkpoint<T: RealField>(
     layers: &[fn(&DynTensor<T>) -> DynTensor<T>],
     x: &DynTensor<T>,
 ) -> DynTensor<T> {
     let n = layers.len() as USize;
-    let num_checkpoints = ((n as Float).sqrt().ceil()) as USize;
-    let segment_size = (n + num_checkpoints - 1) / num_checkpoints;
-
-    checkpointed_sequential(layers, x, segment_size)
+    if n == 0 { return x.clone(); }
+    checkpointed_sequential(layers, x, checkpoint_span(n, checkpoint_side(n)))
 }
-
-// Compute optimal checkpoint schedule
-//
 
 // The initial layer is always available. The budget limits additional
 // checkpoints, with square-root spacing when enough slots are available.
@@ -825,18 +832,14 @@ public fn compute_checkpoint_schedule(n: USize, memory_budget: USize) -> List<US
     let mut positions: List<USize> = List.new();
     if n == 0 { return positions; }
 
-    // Find the least spacing whose square covers n without overflowing USize.
-    let mut low: USize = 1;
-    let mut high: USize = n;
-    while low < high {
-        let mid: USize = low + (high - low) / 2;
-        if 1 + (n - 1) / mid <= mid { high = mid; }
-        else { low = mid + 1; }
-    }
-    let stride: USize = if memory_budget >= low {
-        low
+    // A budget below ceil(sqrt(n)) has budget² < n. In that branch
+    // budget + 1 fits, and a sparse schedule needs no square-root search.
+    let stride: USize = if memory_budget == 0 {
+        n
+    } else if memory_budget <= (n - 1) / memory_budget {
+        checkpoint_span(n, memory_budget + 1)
     } else {
-        1 + (n - 1) / (memory_budget + 1)
+        checkpoint_side(n)
     };
     let mut position: USize = 0;
     loop {
