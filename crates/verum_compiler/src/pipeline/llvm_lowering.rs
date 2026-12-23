@@ -98,6 +98,11 @@ impl<'s> CompilationPipeline<'s> {
         lowering
             .lower_module(vbc_module)
             .map_err(|e| anyhow::anyhow!("VBC → LLVM lowering failed: {}", e))?;
+        // These direct JIT and AOT entry points bypass the optimization pipeline.
+        // Admit the same call ABIs and structural IR before handing off the module.
+        lowering
+            .verify()
+            .map_err(|e| anyhow::anyhow!("VBC → LLVM verification failed: {}", e))?;
 
         let stats = lowering.stats().clone();
         let llvm_module = lowering.into_module();

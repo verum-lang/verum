@@ -178,3 +178,22 @@ fn abi_checks_do_not_replace_structural_verification() {
     ctx.append_basic_block(f, "unterminated");
     reject(&mut native, &["broken", "terminator"]);
 }
+
+#[test]
+fn lowering_preserves_invalid_iterator_ir_for_early_diagnosis() {
+    let ctx = Context::create();
+    let mut native = lowering(&ctx);
+    let name = "user.MapIntoIter.next";
+    let f = native
+        .module()
+        .add_function(name, ctx.void_type().fn_type(&[], false), None);
+    ctx.append_basic_block(f, "unterminated");
+    let ast = verum_fast_parser::Parser::new("fn main() {}")
+        .parse_module()
+        .unwrap();
+    let wire = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    native.lower_module(&wire).unwrap();
+    reject(&mut native, &[name, "terminator"]);
+}

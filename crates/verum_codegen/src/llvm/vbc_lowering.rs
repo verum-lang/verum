@@ -1707,16 +1707,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             );
         }
 
-        // Phase 3.5: Remove known-invalid functions by name pattern.
-        self.remove_known_invalid_functions();
-
-        if let Some(f) = self.module.get_function("parallel_map") {
-            tracing::debug!(
-                "[POST-KNOWN-INVALID] parallel_map blocks={}",
-                f.count_basic_blocks()
-            );
-        }
-
+        // Validate the actual module in prepare_for_optimization. Type and
+        // method names cannot establish invalid IR or authorize a body rewrite.
         // Phase 3.55: Remove self-recursive functions from broken @cfg dispatch
         self.remove_self_recursive_functions();
 
@@ -5270,115 +5262,6 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         }
 
         Ok(())
-    }
-
-    /// Remove LLVM functions that fail per-function verification.
-    ///
-    /// When compiling stdlib modules leniently, some functions may produce
-    /// invalid LLVM IR (block structure issues, type mismatches from complex
-    /// control flow). This pass verifies each function individually and removes
-    /// invalid ones so the module verification passes.
-    /// Remove known-problematic compiled stdlib functions that produce
-    /// invalid LLVM IR (e.g. Entry API methods with CBGR ref + SetF).
-    /// Uses name-based skip list since per-function f.verify() crashes LLVM.
-    fn remove_known_invalid_functions(&mut self) {
-        // Functions that produce invalid IR due to CBGR ref struct + SetF/GetF
-        // interactions. These are Entry API methods that dereference &mut Slot
-        // through a CBGR ref and try to set fields on it.
-        const SKIP_PATTERNS: &[&str] = &[
-            "OccupiedEntry.",
-            "VacantEntry.",
-            "MapDrain.",
-            "MapIntoIter.",
-            "SetDrain.",
-            "SetIntoIter.",
-        ];
-
-        let mut removed = Vec::new();
-        let mut func = self.module.get_first_function();
-        while let Some(f) = func {
-            let next = f.get_next_function();
-            if f.count_basic_blocks() > 0 {
-                let name = f.get_name().to_string_lossy().to_string();
-                if SKIP_PATTERNS.iter().any(|p| name.contains(p)) {
-                    removed.push(name.clone());
-                    // AOT-LIST-BASELINE-ICE (#52) root: `f.delete()`
-                    // (LLVMDeleteFunction → User::dropAllReferences)
-                    // while OTHER stdlib bodies still hold call USES of
-                    // `f` is undefined behaviour — a layout-sensitive
-                    // out-of-bounds read confirmed under Guard Malloc.
-                    // It fired for months as the "flaky parallel
-                    // codegen SIGSEGV" (#21 class: never reproduced
-                    // under lldb because the layout shifted).
-                    //
-
-                    // The sound replacement per the loud-failure
-                    // doctrine: KEEP the function (uses stay valid,
-                    // the verifier stays green, the linker resolves)
-                    // and swap its invalid body for a diagnosable
-                    // `verum_panic + unreachable`.
-                    let linkage = f.get_linkage();
-                    f.delete_body();
-                    f.set_linkage(linkage);
-                    let entry = self.context.append_basic_block(f, "invalid_body_stub");
-                    let builder = self.context.create_builder();
-                    builder.position_at_end(entry);
-                    let ptr_ty = self.context.ptr_type(AddressSpace::default());
-                    let void_ty = self.context.void_type();
-                    let i64_ty = self.context.i64_type();
-                    let i32_ty = self.context.i32_type();
-                    // verum_panic's canonical ABI is 4-param `void(ptr msg,
-                    // i64 len, ptr file, i32 line)` (defined in emit_panic_ir).
-                    // A 1-param `void(ptr)` declaration/call was a same-name
-                    // impostor (task #22) that mismatched every real call site
-                    // — the AOT panic-crash class. Declare and call the
-                    // canonical 4-param shape.
-                    let panic_fn = self.module.get_function("verum_panic").unwrap_or_else(|| {
-                        self.module.add_function(
-                            "verum_panic",
-                            void_ty.fn_type(
-                                &[
-                                    ptr_ty.into(),
-                                    i64_ty.into(),
-                                    ptr_ty.into(),
-                                    i32_ty.into(),
-                                ],
-                                false,
-                            ),
-                            None,
-                        )
-                    });
-                    let panic_text = format!(
-                        "stdlib fn `{}` had invalid IR and was stubbed at AOT \
-                         (Entry-API CBGR class) — task #52 / defect-class §23",
-                        name
-                    );
-                    if let Ok(msg) =
-                        builder.build_global_string_ptr(&panic_text, "invalid_body_msg")
-                    {
-                        let _ = builder.build_call(
-                            panic_fn,
-                            &[
-                                msg.as_pointer_value().into(),
-                                i64_ty.const_int(panic_text.len() as u64, false).into(),
-                                ptr_ty.const_null().into(),
-                                i32_ty.const_int(0, false).into(),
-                            ],
-                            "",
-                        );
-                    }
-                    let _ = builder.build_unreachable();
-                }
-            }
-            func = next;
-        }
-        if !removed.is_empty() {
-            tracing::info!(
-                "Removed {} known-invalid stdlib functions: {:?}",
-                removed.len(),
-                removed
-            );
-        }
     }
 
     /// Declare POSIX/libc functions used by compiled stdlib modules.
