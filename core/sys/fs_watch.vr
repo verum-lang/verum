@@ -223,7 +223,7 @@ implement Drop for KqueueBackend {
 mount core.sys.linux.syscall.{syscall_raw, close as sys_close, read as sys_read};
 
 @cfg(target_os = "linux")
-mount core.sys.common.{FileDesc};
+mount core.sys.common.{poll_readable};
 
 // inotify event flags
 @cfg(target_os = "linux") public const IN_CREATE:    UInt32 = 0x00000100;
@@ -253,7 +253,8 @@ public const SYS_INOTIFY_RM_WATCH: Int = 28;
 @cfg(target_os = "linux")
 public type InotifyBackend is {
     fd:       Int32,
-    watches:  List<(FileDesc, Text)>,  // (wd, path)
+    // A watch id is local to the inotify instance. Only fd owns a file.
+    watches:  List<(Int32, Text)>,
 }
 
 @cfg(target_os = "linux")
@@ -272,7 +273,7 @@ implement InotifyBackend {
             syscall_raw(
                 SYS_INOTIFY_ADD_WATCH,
                 self.fd as Int,
-                &path_c[0] as Int,
+                path_c.as_ptr() as Int,
                 IN_ALL_EVENTS as Int,
                 0, 0, 0,
             )
@@ -296,28 +297,21 @@ implement InotifyBackend {
     }
 
     public fn wait(&mut self, timeout_ms: Int) -> Result<List<FsEvent>, Text> {
-        // Pre-poll the inotify fd so blocking-read does not stall past the
-        // requested timeout. Poll fd entry layout is { fd: i32, events: i16,
-        // revents: i16 } — 8 bytes packed.
+        // Use the same pollfd layout and interrupted-wait budget on both
+        // Linux targets. Do not wrap a long timeout into an infinite wait.
+        if timeout_ms > 2147483647 {
+            return Result.Err("inotify timeout exceeds Int32 milliseconds".into());
+        }
         if timeout_ms >= 0 {
-            // POLLIN = 0x0001
-            let mut pfd: [Int32; 2] = [self.fd, 0x00010000 as Int32];
-            let r = unsafe {
-                core.sys.linux.syscall.syscall_raw(
-                    core.sys.linux.syscall.SYS_POLL,
-                    &pfd[0] as Int,    // pollfd*
-                    1,                  // nfds
-                    timeout_ms,
-                    0, 0, 0,
-                )
-            };
-            if r == 0 { return Result.Ok([]); }       // timeout
-            if r < 0  { return Result.Err("poll failed".into()); }
+            match poll_readable(self.fd as Int, timeout_ms as Int32) {
+                Result.Ok(ready) => { if !ready { return Result.Ok([]); } },
+                Result.Err(_) => return Result.Err("inotify poll failed".into()),
+            }
         }
         let mut buf: List<Byte> = List.with_capacity(4096);
         let mut i = 0;
         while i < 4096 { buf.push(0); i = i + 1; }
-        let n = match sys_read(FileDesc.from_raw(self.fd), &mut buf) {
+        let n = match sys_read(FileDesc.from_raw(self.fd), buf.as_mut_slice()) {
             Result.Ok(v)  => v,
             Result.Err(_) => return Result.Err("inotify read failed".into()),
         };
@@ -327,9 +321,15 @@ implement InotifyBackend {
         let mut events: List<FsEvent> = [];
         let mut p: Int = 0;
         while p < n {
+            if n - p < 16 {
+                return Result.Err("truncated inotify event header".into());
+            }
             let wd: Int32 = read_i32_le(&buf, p);
             let mask: UInt32 = read_u32_le(&buf, p + 4) as UInt32;
-            let len: UInt32 = read_u32_le(&buf, p + 12) as UInt32;
+            let len = read_u32_le(&buf, p + 12);
+            if len > n - p - 16 {
+                return Result.Err("truncated inotify event name".into());
+            }
             // Find the path for this watch descriptor
             let mut path: Text = "".into();
             for (w, ppath) in self.watches.iter() {
@@ -343,7 +343,7 @@ implement InotifyBackend {
                        else if (mask & IN_ATTRIB) != 0 { FsEventKind.AttribChanged }
                        else { FsEventKind.Modified };
             events.push(FsEvent { path, kind });
-            p = p + 16 + len as Int;
+            p = p + 16 + len;
         }
         Result.Ok(events)
     }

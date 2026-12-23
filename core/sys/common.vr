@@ -1846,7 +1846,7 @@ public fn get_env(name: &[Byte]) -> Maybe<Text> {
                 i = i + 1;
             }
 
-            Maybe.None
+            return Maybe.None;
         }
     }
 }
