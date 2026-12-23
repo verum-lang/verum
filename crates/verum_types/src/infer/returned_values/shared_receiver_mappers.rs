@@ -18,10 +18,10 @@ use verum_ast::source_signature::{
     checked_shared_receiver_mappers,
 };
 use verum_ast::{
-    Expr, ExprKind, FunctionBody, FunctionDecl, FunctionParamKind, ItemKind, Pattern, PatternKind,
+    Expr, ExprKind, FunctionBody, FunctionDecl, FunctionParamKind, Pattern, PatternKind,
     Span, Stmt, StmtKind, UnOp,
 };
-use verum_common::{List, Map, Set, Shared, Text};
+use verum_common::{List, Map, Set, Text};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalRole {
@@ -1358,8 +1358,8 @@ impl TypeChecker {
         &mut self,
         span: Span,
     ) -> Option<List<SharedReceiverMapper>> {
-        let (owner, selected) = self.type_registry.callable_declaration(span)?.clone();
-        if let Some(mappers) = checked_shared_receiver_mappers(&selected) {
+        let (_, selected) = self.type_registry.callable_declaration(span)?;
+        if let Some(mappers) = checked_shared_receiver_mappers(selected) {
             return Some(List::from(mappers));
         }
         if let Some(cached) = self.type_registry.checked_shared_receiver_mappers(selected.span) {
@@ -1367,58 +1367,23 @@ impl TypeChecker {
         }
         if selected.body.is_none()
             || self.source_type_registration.checking_callable_evidence
-            || !can_publish_shared_receiver_mappers(&selected)
+            // Discharging queued prerequisites temporarily clears the flag.
+            || self.source_type_registration.evidence_declarations.is_some()
+            || !can_publish_shared_receiver_mappers(selected)
+            // prove_shared_receiver_mappers needs a function or a rigid fn bound.
+            // Explicit reference formals stay references even for &fn. Inspect
+            // declarations only: argument adaptations do not decide this.
+            || selected.params.iter().skip(1).all(|param| {
+                matches!(&param.kind, FunctionParamKind::Regular { ty, .. }
+                    if matches!(ty.kind, verum_ast::ty::TypeKind::Reference { .. }))
+            })
         {
             return None;
         }
-        // On-demand verification for same-file forward declarations or mounted
-        // source modules whose method bodies have not been checked in this
-        // `TypeChecker` yet.
-        let source_module = if let Some(registered) = self.callable_source_module(&owner) {
-            Some(registered.module().clone())
-        } else {
-            self.source_type_registration
-                .local_declarations
-                .iter()
-                .rev()
-                .find(|(path, _)| path == &owner)
-                .map(|(_, ast)| (**ast).clone())
-                .or_else(|| {
-                    self.source_type_registration
-                        .prepared_source
-                        .as_ref()
-                        .filter(|(path, _)| path == &owner)
-                        .map(|(_, ast)| (**ast).clone())
-                })
-        }?;
-        let target_impl = source_module.items.iter().find(|item| {
-            let ItemKind::Impl(impl_decl) = &item.kind else {
-                return false;
-            };
-            impl_decl.items.iter().any(|impl_item| {
-                matches!(
-                    &impl_item.kind,
-                    verum_ast::decl::ImplItemKind::Function(func)
-                        if func.span == selected.span && func.name.name == selected.name.name
-                )
-            })
-        })?;
-        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
-        let mut checker = self.prepare_callable_evidence(&owner, &source_module, &graph)?;
-        let checked_ok = checker.check_item(target_impl).is_ok()
-            && checker.take_deferred_errors().is_empty()
-            && checker.diagnostic_sources().is_empty()
-            && checker.diagnostics().iter().all(|d| !d.is_error());
-        let found = if checked_ok {
-            checker
-                .type_registry
-                .shared_receiver_mappers(selected.span)
-                .map(List::from)
-        } else {
-            None
-        };
-        self.type_registry
-            .set_shared_receiver_mappers(selected.span, found.clone());
+        let method = selected.span;
+        let checker = self.selected_mapper_checker(span)?;
+        let found = checker.type_registry.shared_receiver_mappers(method).map(List::from);
+        self.type_registry.set_shared_receiver_mappers(method, found.clone());
         found
     }
 

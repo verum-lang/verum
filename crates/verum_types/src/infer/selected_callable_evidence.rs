@@ -622,8 +622,12 @@ impl TypeChecker {
                     if protocol.span != source.span { return false; }
                     checker.check_selected_protocol_default(&protocol, source.parameters, &declaration)
                 } else if method.is_some() {
-                    let Some(item) = selected.inherent_method_item() else { return false; };
-                    checker.check_item(&item).map(|_| List::new())
+                    // The selected body already belongs to a prepared owner.
+                    // Check it in place, without cloning a synthetic impl and
+                    // re-entering the entire item inference pipeline.
+                    let ItemKind::Impl(block) = &item.kind else { return false; };
+                    checker.check_selected_impl_member(block, selected.declaration())
+                        .map(|_| List::new())
                 } else {
                     // Protocol conformance includes every member and associated type.
                     if let ItemKind::Impl(implementation) = &item.kind {
@@ -2363,6 +2367,25 @@ impl TypeChecker {
         if selected.member.is_some() || !matches!(&item.kind, ItemKind::Function(_)) { return false; }
         let Some(mut checker) = self.prepare_callable_evidence(owner, module, graph) else { return false };
         checker.check_item(item).is_ok() && checker.evidence_has_no_diagnostics()
+    }
+
+    /// Resolve the exact visible source member before checking its mapper
+    /// contract. Opening every sibling body here nests unrelated inference
+    /// under the caller's active method-call frame (T3285).
+    pub(in crate::infer) fn selected_mapper_checker(&self, call: Span) -> Option<Box<TypeChecker>> {
+        let (owner, declaration) = self.type_registry.callable_declaration(call)?;
+        let selected = self.selected_callable_source(call, owner, declaration)?;
+        let module = selected.source.module();
+        let ItemKind::Impl(block) = &module.items.get(selected.item)?.kind else {
+            return None;
+        };
+        if block.is_unsafe || module.items.len().saturating_add(block.items.len()) > MAX_SOURCE_CALL_STEPS {
+            return None;
+        }
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let mut checker = self.prepare_callable_evidence(owner, module, &graph)?;
+        checker.check_selected_impl_member(block, selected.declaration()).ok()?;
+        checker.evidence_has_no_diagnostics().then_some(checker)
     }
 
     /// Check a selected method in its declaring module. Its body can

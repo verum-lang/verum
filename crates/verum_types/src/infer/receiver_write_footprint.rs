@@ -550,12 +550,14 @@ impl TypeChecker {
         &mut self,
         span: Span,
     ) -> Option<ReceiverLoanWrites> {
-        // Synchrony and consuming-result worklists check the enclosing body
-        // under its ordinary ownership rules. The nested receiver checker
-        // follows receiver calls on its own worklist.
-        if self.source_type_registration.checking_callable_evidence
-            && self.source_type_registration.nested_callable_calls.is_none()
-            && self.source_type_registration.consume_discovery.is_none()
+        // The synchrony worklist owns its nested calls. Opening another
+        // module checker here would re-enter declaration preparation from
+        // inside an already nested body. Without an independent receiver
+        // proof the ordinary call rule must retain all possible writes.
+        // Consuming-result discovery has its own receiver worklist.
+        if self.source_type_registration.nested_callable_calls.is_some()
+            || (self.source_type_registration.checking_callable_evidence
+                && self.source_type_registration.consume_discovery.is_none())
         {
             return None;
         }

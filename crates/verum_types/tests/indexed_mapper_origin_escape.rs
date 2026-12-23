@@ -140,6 +140,10 @@ fn check_with_modules(client_source: &str, providers: &[(&str, &str)]) -> List<T
 }
 
 fn check_client(body: &str) -> List<Text> {
+    check_client_with_provider(body, MESH_PROVIDER)
+}
+
+fn check_client_with_provider(body: &str, provider: &str) -> List<Text> {
     let source = format!(
         r#"
         module mesh_client;
@@ -152,7 +156,7 @@ fn check_client(body: &str) -> List<Text> {
         &source,
         &[
             ("core.collections.list", LIST_DEF),
-            ("mesh.distributed", MESH_PROVIDER),
+            ("mesh.distributed", provider),
         ],
     )
 }
@@ -369,6 +373,49 @@ fn accepts_stored_longer_lived_external_references_and_rejects_local_stored_ones
             "{collector} (captured local) must still reject; got: {reject_captured_local:#?}"
         );
     }
+}
+
+const RETURN_STORED: &str = r#"
+    fn keep_external(ext: &Int) -> &Int {
+        let mesh = ActorMesh {
+            tag: 1,
+            handles: [ActorHandle { rank: 0, state: ActorState { value: 7, external: ext } }],
+        };
+        let refs = mesh.map_comprehension(read_external);
+        refs[0]
+    }
+"#;
+
+#[test]
+fn mapper_evidence_checks_only_the_selected_member() {
+    let provider = MESH_PROVIDER.replace(
+        "implement<A> ActorMesh<A> {",
+        "implement<A> ActorMesh<A> { public fn unrelated(&self) -> Int { false }",
+    );
+    // Full module checking must still diagnose the unselected sibling.
+    let errors = check_with_modules(&provider, &[("core.collections.list", LIST_DEF)]);
+    assert!(errors.iter().any(|e| e.contains("Int") && e.contains("Bool")), "{errors:#?}");
+
+    let errors = check_client_with_provider(RETURN_STORED, &provider);
+    assert!(errors.is_empty(), "selected generic mapper: {errors:#?}");
+    let escape = RETURN_STORED.replace("read_external", "borrow_value");
+    let errors = check_client_with_provider(&escape, &provider);
+    assert!(is_lifetime_rejection(&errors), "{errors:#?}");
+}
+
+#[test]
+fn recursive_mapper_cannot_supply_its_own_loan_evidence() {
+    let provider = MESH_PROVIDER.replace(
+        "out.push(&self.tag);",
+        "if self.tag == 0 { return self.map_leaking_self(f); } out.push(&self.tag);",
+    );
+    assert_ne!(provider, MESH_PROVIDER);
+    let escape = RETURN_STORED.replace("map_comprehension", "map_leaking_self");
+    let live = escape.replace("-> &Int", "-> Int").replace("refs[0]", "*refs[0]");
+    let errors = check_client_with_provider(&live, &provider);
+    assert!(errors.is_empty(), "a live read must still type-check: {errors:#?}");
+    let errors = check_client_with_provider(&escape, &provider);
+    assert!(is_lifetime_rejection(&errors), "{errors:#?}");
 }
 
 #[test]
