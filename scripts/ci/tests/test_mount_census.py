@@ -66,6 +66,56 @@ class SourceMounts(unittest.TestCase):
         ''')
         self.assertEqual(census.unresolved(), {"core-tests/plan_test.vr": ["core.plan.Missing"]})
 
+    def test_context_protocol_exports_its_name_but_not_its_methods(self):
+        (self.core / "device.vr").write_text("""
+            public context protocol ComputeDevice {
+                fn device_type() -> DeviceId;
+            }
+            public context type Logger is protocol {};
+            public context Clock {}
+            public async context Sender {}
+            public context async Receiver {}
+            // public context protocol Commented {}
+        """)
+        self.assertEqual(
+            census.module_names("core.device"),
+            {"ComputeDevice", "Logger", "Clock", "Sender", "Receiver"},
+        )
+
+    def test_extern_abi_and_ffi_annotations_preserve_source_names_and_visibility(self):
+        (self.core / "api.vr").write_text("public mount core.host.*;\n")
+        (self.core / "host.vr").write_text('''
+            @ffi("kernel32.dll")
+            extern "system" {
+                public fn GetCurrentProcessId() -> UInt32;
+                @ffi_name("ForeignName") public fn local_name() -> UInt32;
+                fn private_helper();
+                @ffi_name("Scoped") public(in core.host) fn scoped_helper();
+            }
+            extern
+                "C"
+            { public fn first(); public fn second(); }
+            extern { public fn default_abi(); }
+            public module nested {
+                extern "C" {
+                    public fn hidden();
+                }
+            }
+            public let prose: Text = """
+                extern "C" { public fn in_prose(); }
+            """;
+        ''')
+        (self.tests / "host_test.vr").write_text("""
+            mount core.host.GetCurrentProcessId;
+            mount core.api.{GetCurrentProcessId, local_name, first, second, default_abi,
+                            ForeignName, private_helper, scoped_helper, hidden, in_prose, Missing};
+        """)
+        self.assertEqual(census.unresolved(), {"core-tests/host_test.vr": [
+            "core.api.ForeignName", "core.api.private_helper",
+            "core.api.scoped_helper", "core.api.hidden",
+            "core.api.in_prose", "core.api.Missing",
+        ]})
+
 
 if __name__ == "__main__":
     unittest.main()

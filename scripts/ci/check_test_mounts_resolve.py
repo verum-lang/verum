@@ -53,10 +53,10 @@ MOUNT_ONE = re.compile(r"^\s*mount\s+([a-z_][\w.]*)\.([A-Za-z_]\w*)\s*;", re.M)
 VIS = r"(?:(?:pub|public)(?:\s*\([^()]*\))?\s+)?"
 ATTRS = r"(?:@[A-Za-z_]\w*(?:\([^()]*\))?\s+)*"
 DECL = re.compile(
-    r"^\s*" + ATTRS + VIS
+    r"^\s*" + ATTRS + r"(?P<visibility>" + VIS + r")"
     + r"(?:(?:pure|async|cofix|unsafe|meta(?:\s*\([^()]*\))?)\s+)*"
-    + r"(?:context\s+type|context|type|fn\s*\*?|let|const|module)\s+"
-    + r"(?:affine\s+|linear\s+)?([A-Za-z_]\w*)",
+    + r"(?:context(?:\s+(?:type|protocol|async))?|type|fn\s*\*?|let|const|module)\s+"
+    + r"(?:affine\s+|linear\s+)?(?P<name>[A-Za-z_]\w*)",
     re.M,
 )
 # A sum type's VARIANTS are declared by the type, not by a `type`/`fn` line.
@@ -102,11 +102,39 @@ def source_text(text: str) -> str:
         gap = text[end:offset]
         if gap:
             code.append(gap if gap.isspace() else re.sub(r"[^\n]", " ", gap))
-        # Quoted braces and the opening delimiter of a DSL literal are
-        # a single token. Neither starts a declaration scope.
-        code.append(word if len(word) == 1 or word.isidentifier() else " " * len(word))
+        # The lexer emits the opening quote of an ordinary string as a
+        # one-character token. Mask it too, including an optional extern ABI.
+        keep = word.isidentifier() or (len(word) == 1 and word != '"')
+        code.append(word if keep else " " * len(word))
         end = offset + len(word)
     return "".join(code)
+
+
+def declaration_header(text: str) -> str:
+    """Keep module declarations and direct members of top-level extern blocks."""
+    top = []
+    start = depth = 0
+    external = False
+    # Scan the literal-free source by delimiters, not lines. An ABI may
+    # precede the opening brace on its own line, and several foreign
+    # functions may share a line. Nested modules remain opaque.
+    for m in re.finditer(r"\bextern\s*\{|[{};]", text):
+        if m[0] == ";":
+            if depth == 1 and external:
+                top.append(text[start:m.end()])
+                start = m.end()
+        elif m[0] == "}":
+            depth -= 1
+            if depth == 0:
+                start = m.end()
+        else:
+            if depth == 0:
+                top.append(text[start:m.end()])
+                external = m[0] != "{"
+                start = m.end()
+            depth += 1
+    top.append(text[start:])
+    return "\n".join(top)
 
 
 _cache: dict[str, set[str]] = {}
@@ -143,21 +171,10 @@ def local_names(path: str, via_glob: bool) -> tuple[set[str], set[str]]:
     names: set[str] = set()
     for f in files:
         t = source_text(f.read_text(encoding="utf-8"))
-        # Never borrow a leaf or a wildcard from a nested submodule.
-        # Keep the opening line of each block, e.g. a function declaration.
-        level = 0
-        top = []
-        extern_block = False
-        for line in t.splitlines(keepends=True):
-            if level == 0:
-                extern_block = bool(re.match(r"\s*(?:public\s+)?extern\s*\{", line))
-            if level == 0 or (extern_block and level == 1):
-                top.append(line)
-            level += line.count("{") - line.count("}")
-        header = "".join(top)
+        header = declaration_header(t)
         for m in DECL.finditer(header):
-            if not via_glob or m[0].lstrip().startswith(("public ", "pub ")):
-                names.add(m[1])
+            if not via_glob or m["visibility"].strip() in {"public", "pub"}:
+                names.add(m["name"])
         names.update(alias or item for item, alias in REEXPORT_PATH.findall(header))
         for prefix in REEXPORT_GLOB.findall(header):
             if prefix.startswith("."):
@@ -228,7 +245,8 @@ def controls() -> bool:
         "core.intrinsics": {"min_align"},
         "core.io": {"IoErrorKind"},
         "core.sys": {"IdtEntry"},
-        "core.sys.windows.kernel32": {"WAIT_TIMEOUT"},
+        "core.sys.windows.kernel32": {"WAIT_TIMEOUT", "GetCurrentProcessId"},
+        "core.math.gpu": {"ComputeDevice"},
         "core.base.log": {"Logger"},
         "core.mem.segment": {"unlink_heap_segment"},
     }
