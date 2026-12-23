@@ -311,6 +311,12 @@ jobs:
       # lowered when lowering is deliberately SCOPED TO REACHABLE ones
       # (T0682) — it failed exactly when dead code was correctly
       # dropped, i.e. it asked for the 14.4 GB RSS leak back.
+      # Cold builds also compile the stdlib producer and bake the archive.
+      # Give compilation its own budget and expose the failing phase.
+      - name: Build codegen and integration test executables
+        timeout-minutes: 45
+        run: cargo test --locked --tests -p verum_codegen -p verum_integration_tests --no-run
+
       - name: Run tests/ for verum_codegen + integration
         timeout-minutes: 20
         run: cargo test --locked --tests -p verum_codegen -p verum_integration_tests
