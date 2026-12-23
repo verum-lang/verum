@@ -5591,7 +5591,9 @@ impl ProtocolChecker {
     /// Register a protocol.
     ///
     /// Returns `Err(ProtocolError::CyclicInheritance)` if the new protocol
-    /// introduces a cycle in the superprotocol hierarchy.
+    /// introduces a cycle in the superprotocol hierarchy, or
+    /// `Err(ProtocolError::HierarchyLimitExceeded)` if the traversal runs out
+    /// of work budget. Both errors restore the previous binding.
     pub fn register_protocol(&mut self, protocol: Protocol) -> Result<(), ProtocolError> {
         self.register_protocol_with_receipt(protocol).map(|_| ())
     }
@@ -7846,6 +7848,8 @@ impl ProtocolChecker {
     /// Uses a bounded explicit iterative DFS stack (`Enter`/`Leave` frames, no
     /// native Rust recursion) keyed by canonical `make_protocol_key` so
     /// qualified and re-exported superprotocol cycles are caught reliably.
+    /// Each distinct name (including the root) costs one step. Only a back
+    /// edge proves a cycle. Exceeding the budget leaves the result unknown.
     pub fn check_hierarchy_cycles(&self, protocol: &Text) -> Result<(), ProtocolError> {
         const MAX_STEPS: usize = 2048;
         enum Frame {
@@ -7880,9 +7884,10 @@ impl ProtocolChecker {
                     }
                     steps += 1;
                     if steps > MAX_STEPS {
-                        return Err(ProtocolError::CyclicInheritance {
-                            protocol: current,
-                            cycle: active_order,
+                        return Err(ProtocolError::HierarchyLimitExceeded {
+                            protocol: protocol.clone(),
+                            next: current,
+                            limit: MAX_STEPS,
                         });
                     }
                     active.insert(current.clone());
@@ -14490,6 +14495,15 @@ pub enum ProtocolError {
         "Cyclic protocol inheritance detected: protocol {protocol} is part of a cycle involving {cycle:?}"
     )]
     CyclicInheritance { protocol: Text, cycle: List<Text> },
+
+    #[error(
+        "Protocol hierarchy traversal for `{protocol}` exceeded the limit of {limit} distinct protocol names at `{next}`"
+    )]
+    HierarchyLimitExceeded {
+        protocol: Text,
+        next: Text,
+        limit: usize,
+    },
 }
 
 /// Discriminator for `ProtocolError` — the zero-sized projection.
@@ -14499,7 +14513,7 @@ pub enum ProtocolError {
 /// (`NotImplemented`, `BoundNotSatisfied`, `Violations(…)`).  The
 /// classifier flags partition the surface into the operationally-
 /// useful bands: bound-failure, resolution-failure, conflict,
-/// detailed-violation-bundle, and cycle.
+/// detailed-violation-bundle, cycle, and resource limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProtocolErrorKind {
     NotImplemented,
@@ -14512,6 +14526,7 @@ pub enum ProtocolErrorKind {
     AssociatedTypeNotSpecified,
     Violations,
     CyclicInheritance,
+    HierarchyLimitExceeded,
 }
 
 /// Static fact-pack for a `ProtocolErrorKind`.
@@ -14532,6 +14547,8 @@ pub struct ProtocolErrorKindMeta {
     pub is_detailed_bundle: bool,
     /// Inheritance-graph property failed (cycle detected).
     pub is_graph_property: bool,
+    /// A work limit prevented the checker from reaching a verdict.
+    pub is_resource_limit: bool,
 }
 
 impl ProtocolErrorKind {
@@ -14547,6 +14564,7 @@ impl ProtocolErrorKind {
         ProtocolErrorKind::AssociatedTypeNotSpecified,
         ProtocolErrorKind::Violations,
         ProtocolErrorKind::CyclicInheritance,
+        ProtocolErrorKind::HierarchyLimitExceeded,
     ];
 
     /// Static fact-pack.
@@ -14559,6 +14577,7 @@ impl ProtocolErrorKind {
                 is_conflict: false,
                 is_detailed_bundle: false,
                 is_graph_property: false,
+                is_resource_limit: false,
             },
             ProtocolErrorKind::MethodNotFound => ProtocolErrorKindMeta {
                 name: "method_not_found",
@@ -14567,6 +14586,7 @@ impl ProtocolErrorKind {
                 is_conflict: false,
                 is_detailed_bundle: false,
                 is_graph_property: false,
+                is_resource_limit: false,
             },
             ProtocolErrorKind::BoundNotSatisfied => ProtocolErrorKindMeta {
                 name: "bound_not_satisfied",
@@ -14575,6 +14595,7 @@ impl ProtocolErrorKind {
                 is_conflict: false,
                 is_detailed_bundle: false,
                 is_graph_property: false,
+                is_resource_limit: false,
             },
             ProtocolErrorKind::NegativeBoundViolated => ProtocolErrorKindMeta {
                 name: "negative_bound_violated",
@@ -14583,6 +14604,7 @@ impl ProtocolErrorKind {
                 is_conflict: false,
                 is_detailed_bundle: false,
                 is_graph_property: false,
+                is_resource_limit: false,
             },
             ProtocolErrorKind::AssociatedTypeNotDefined => ProtocolErrorKindMeta {
                 name: "associated_type_not_defined",
@@ -14591,6 +14613,7 @@ impl ProtocolErrorKind {
                 is_conflict: false,
                 is_detailed_bundle: false,
                 is_graph_property: false,
+                is_resource_limit: false,
             },
             ProtocolErrorKind::ConflictingImpls => ProtocolErrorKindMeta {
                 name: "conflicting_impls",
@@ -14599,6 +14622,7 @@ impl ProtocolErrorKind {
                 is_conflict: true,
                 is_detailed_bundle: false,
                 is_graph_property: false,
+                is_resource_limit: false,
             },
             ProtocolErrorKind::ProtocolNotFound => ProtocolErrorKindMeta {
                 name: "protocol_not_found",
@@ -14607,6 +14631,7 @@ impl ProtocolErrorKind {
                 is_conflict: false,
                 is_detailed_bundle: false,
                 is_graph_property: false,
+                is_resource_limit: false,
             },
             ProtocolErrorKind::AssociatedTypeNotSpecified => ProtocolErrorKindMeta {
                 name: "associated_type_not_specified",
@@ -14615,6 +14640,7 @@ impl ProtocolErrorKind {
                 is_conflict: false,
                 is_detailed_bundle: false,
                 is_graph_property: false,
+                is_resource_limit: false,
             },
             ProtocolErrorKind::Violations => ProtocolErrorKindMeta {
                 name: "violations",
@@ -14623,6 +14649,7 @@ impl ProtocolErrorKind {
                 is_conflict: false,
                 is_detailed_bundle: true,
                 is_graph_property: false,
+                is_resource_limit: false,
             },
             ProtocolErrorKind::CyclicInheritance => ProtocolErrorKindMeta {
                 name: "cyclic_inheritance",
@@ -14631,6 +14658,16 @@ impl ProtocolErrorKind {
                 is_conflict: false,
                 is_detailed_bundle: false,
                 is_graph_property: true,
+                is_resource_limit: false,
+            },
+            ProtocolErrorKind::HierarchyLimitExceeded => ProtocolErrorKindMeta {
+                name: "hierarchy_limit_exceeded",
+                is_resolution_failure: false,
+                is_bound_failure: false,
+                is_conflict: false,
+                is_detailed_bundle: false,
+                is_graph_property: false,
+                is_resource_limit: true,
             },
         }
     }
@@ -14662,6 +14699,7 @@ impl ProtocolError {
             }
             ProtocolError::Violations(_) => ProtocolErrorKind::Violations,
             ProtocolError::CyclicInheritance { .. } => ProtocolErrorKind::CyclicInheritance,
+            ProtocolError::HierarchyLimitExceeded { .. } => ProtocolErrorKind::HierarchyLimitExceeded,
         }
     }
 }
@@ -16031,15 +16069,14 @@ mod tests {
     }
 
     /// Drift-pin: `ProtocolErrorKind` discriminator projection.
-    /// Five classifier flags partition 10 variants — pins the
-    /// resolution / bound / conflict / detailed-bundle / graph
-    /// classification axes used by the diagnostic surface.
+    /// Six classifier flags partition 11 variants, distinguishing
+    /// proven graph failures from incomplete checks.
     #[test]
     fn meta_pin_protocol_error_kind_round_trip_and_partitions() {
         // 1. Variant count.
         assert_eq!(
             ProtocolErrorKind::ALL.len(),
-            10,
+            11,
             "ProtocolErrorKind variant count drift",
         );
 
@@ -16114,23 +16151,16 @@ mod tests {
             .collect();
         assert_eq!(graph, vec![ProtocolErrorKind::CyclicInheritance]);
 
-        // 8. Each variant flips at most one of the five
-        //    classifier flags — they're pairwise disjoint by
-        //    design.  Pinned so a new variant flipping two flags
-        //    would surface here.
+        // 8. Each variant belongs to exactly one diagnostic category.
         for k in ProtocolErrorKind::ALL {
             let m = k.meta();
             let count = (m.is_resolution_failure as u32)
                 + (m.is_bound_failure as u32)
                 + (m.is_conflict as u32)
                 + (m.is_detailed_bundle as u32)
-                + (m.is_graph_property as u32);
-            assert!(
-                count <= 1,
-                "{:?}: flips {} classifier flags (must be ≤1)",
-                k,
-                count
-            );
+                + (m.is_graph_property as u32)
+                + (m.is_resource_limit as u32);
+            assert_eq!(count, 1, "{k:?} must have one diagnostic category");
         }
     }
 
