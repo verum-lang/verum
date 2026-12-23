@@ -66,16 +66,9 @@ fn unresolved_method_witness_does_not_lower_a_dead_tensor_read() {
         .instructions
         .as_mut()
         .unwrap();
-    // Reproduce the sidecar pair emitted for data.len() by the archive.
     // A minimal source image does not include the collections implementation.
     body.insert(
         0,
-        Instruction::SetCallWitness {
-            type_args: vec![TypeRef::Generic(TypeParamId(0))],
-        },
-    );
-    body.insert(
-        1,
         Instruction::CallM {
             dst: Reg(3),
             receiver: Reg(0),
@@ -83,9 +76,24 @@ fn unresolved_method_witness_does_not_lower_a_dead_tensor_read() {
             args: RegRange::new(Reg(1), 0),
         },
     );
-    let ir = lower(&generic).unwrap();
-    assert!(ir.contains("verum_panic") && ir.contains("unreachable"), "{ir}");
-    assert!(!ir.contains("verum_tensor_from_sequence"), "{ir}");
+    for prefix in [
+        Instruction::SetCallWitness {
+            type_args: vec![TypeRef::Generic(TypeParamId(0))],
+        },
+        Instruction::BindMethodReceiver {
+            type_ref: TypeRef::Generic(TypeParamId(0)),
+        },
+        Instruction::BindProtocolReceiver {
+            receiver: TypeRef::Concrete(verum_vbc::types::TypeId::INT),
+            application: TypeRef::Generic(TypeParamId(0)),
+        },
+    ] {
+        let mut candidate = generic.clone();
+        candidate.get_function_mut(id).unwrap().instructions.as_mut().unwrap().insert(0, prefix);
+        let ir = lower(&candidate).unwrap();
+        assert!(ir.contains("verum_panic") && ir.contains("unreachable"), "{ir}");
+        assert!(!ir.contains("verum_tensor_from_sequence"), "{ir}");
+    }
 }
 
 #[test]

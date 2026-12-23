@@ -97,6 +97,58 @@ fn native_open_qualified_witness_does_not_seed_bare_dispatch() {
 }
 
 #[test]
+fn native_open_binding_never_dispatches_but_alternative_entries_do() {
+    use verum_vbc::types::TypeParamId;
+
+    let mut module = fixture();
+    let tick = module.functions[0].instructions.as_ref().unwrap()[0].clone();
+    let open = TypeRef::Generic(TypeParamId(0));
+    let concrete = TypeRef::Concrete(RECORD);
+    let binding = Instruction::BindMethodReceiver {
+        type_ref: concrete.clone(),
+    };
+    let check = |m: &mut VbcModule, code: List<Instruction>, keep| {
+        m.functions[0].instructions = Some(code.into());
+        assert_callm_closure(m);
+        let result = reachability::analyze_native_bodies(m, &[0], None).unwrap();
+        for id in [1, 3] {
+            assert_eq!(result.reachable_ids.contains(&id), keep, "body {id}");
+        }
+    };
+
+    for bind in [
+        Instruction::BindMethodReceiver { type_ref: open.clone() },
+        Instruction::BindProtocolReceiver {
+            receiver: open.clone(),
+            application: concrete.clone(),
+        },
+        Instruction::BindProtocolReceiver {
+            receiver: concrete.clone(),
+            application: open.clone(),
+        },
+    ] {
+        check(&mut module, List::from_iter([bind.clone(), tick.clone()]), false);
+        check(&mut module, List::from_iter([
+            Instruction::TryBegin { handler_offset: 2 }, bind.clone(), tick.clone(),
+        ]), true);
+        check(&mut module, List::from_iter([bind, tick.clone(), call(1)]), true);
+    }
+    let witness = Instruction::SetCallWitness {
+        type_args: List::from_iter([open]).into(),
+    };
+    // A jump to the binding bypasses the generic argument. A jump to
+    // the argument does not, and a jump to the call bypasses both.
+    for (offset, keep) in [(1, false), (2, true), (3, true)] {
+        check(&mut module, List::from_iter([
+            Instruction::JmpIf { cond: Reg(0), offset },
+            witness.clone(),
+            binding.clone(),
+            tick.clone(),
+        ]), keep);
+    }
+}
+
+#[test]
 fn native_callm_alternative_entries_preserve_dispatch() {
     use verum_vbc::types::TypeParamId;
     let mut module = fixture();
@@ -974,4 +1026,44 @@ fn concrete_loadt_static_callm_narrows_to_exact_owner_and_fails_closed() {
         ambig_res.reachable_ids.contains(&second_make.0),
         "ambiguous .First.make suffix must fail closed to conservative closure"
     );
+}
+
+#[test]
+fn trace_distinguishes_deferred_selector_and_concrete_edge_without_affecting_roots() {
+    const CHILD: &str = "VERUM_TEST_NATIVE_REACH_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut module = fixture();
+        // A second reachable name would be incorrectly attributed to the
+        // last body visited if the pending selector did not carry its site.
+        module.functions[0].instructions.as_mut().unwrap().push(call(2));
+        let result = reachability::analyze_native_bodies(&module, &[0], None).unwrap();
+        for id in 0..6 {
+            assert_eq!(result.reachable_ids.contains(&id), id < 4);
+        }
+        return;
+    }
+
+    let run = |target: &str| {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "trace_distinguishes_deferred_selector_and_concrete_edge_without_affecting_roots",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("VERUM_TRACE_REACH_TO", target)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "child failed: {child:?}");
+        verum_common::Text::from(std::str::from_utf8(&child.stderr).unwrap())
+    };
+    let live = run("method_dependency");
+    let mut lines = live.as_str().lines().filter(|line| line.starts_with("[reach-to]"));
+    assert_eq!(lines.next(), Some(r#"[reach-to] root entry/thread-static #0 "main""#));
+    assert_eq!(lines.next(), Some(r#"[reach-to] #0 "main" pc=0 CallM by-name "tick"/0 prefix=none -> #1 "foreign.Gadget.tick""#));
+    assert_eq!(lines.next(), Some(r#"[reach-to] #1 "foreign.Gadget.tick" pc=0 direct local -> #3 "method_dependency""#));
+    assert!(lines.next().is_none());
+    let dead = run("dead_function");
+    assert!(dead.as_str().contains(r#"[reach-to] #5 "dead_function" not retained"#));
+    assert!(!dead.as_str().contains(" -> "));
 }

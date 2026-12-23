@@ -30,7 +30,12 @@
 //! `codegen/mod.rs`, `Instruction::Call | TailCall | …` — keep the
 //! two in sync).
 
+mod trace;
+use trace::{Site, Trace};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+// Defer the initiating site together with its by-name selector.
+type PendingMethod = (String, u8, Option<Site>);
 
 use crate::instruction::{Instruction, SystemSubOpcode};
 use crate::module::{Constant, VbcModule};
@@ -141,8 +146,34 @@ pub fn analyze_native_bodies(
     )
 }
 
-// A CallM immediately following a SetCallWitness starts a new basic block
-// exactly when a branch, switch arm or handler can enter it independently.
+/// Native dispatch consumes staged arguments and the receiver together.
+/// Match lower_call_method's early refusal only if an open part is guaranteed
+/// on every path to the call. The argument witness may be bypassed at a
+/// receiver binding even if CallM itself has no independent predecessor.
+/// `before` is the body prefix excluding CallM. `is_entry` checks branch
+/// or handler targets by function-relative instruction index.
+pub fn native_open_method_witness(
+    before: &[Instruction],
+    mut is_entry: impl FnMut(usize) -> bool,
+) -> bool {
+    use crate::types::unresolved_method_witness;
+    let Some((prefix, earlier)) = before.split_last() else { return false };
+    let (receiver, protocol) = match prefix {
+        Instruction::SetCallWitness { type_args } => {
+            return unresolved_method_witness(None, None, type_args).is_some()
+                && !is_entry(before.len());
+        }
+        Instruction::BindMethodReceiver { type_ref } => (type_ref, None),
+        Instruction::BindProtocolReceiver { receiver, application } => (receiver, Some(application)),
+        _ => return false,
+    };
+    let open = unresolved_method_witness(Some(receiver), protocol, &[]).is_some()
+        || matches!(earlier.last(), Some(Instruction::SetCallWitness { type_args })
+            if unresolved_method_witness(None, None, type_args).is_some()
+                && !is_entry(earlier.len()));
+    open && !is_entry(before.len())
+}
+
 // Use instruction-index displacements, as in LLVM InstructionFlow::build.
 fn native_call_entries(body: &[Instruction]) -> verum_common::List<bool> {
     let mut entries = verum_common::List::from(vec![false; body.len()]);
@@ -271,27 +302,37 @@ fn analyze_body_roots_with_sites<'a>(
 
     let push = |id: u32, out: &mut Reachability, queue: &mut VecDeque<u32>| {
         if already_seen.is_some_and(|seen| seen.contains(&id)) {
-            return;
+            return false;
         }
         if out.reachable_ids.insert(id) {
             queue.push_back(id);
+            true
+        } else {
+            false
+        }
+    };
+
+    let mut trace = Trace::requested(mode);
+    let mut root = |id, edge| {
+        if push(id, &mut out, &mut queue) && let Some(trace) = &mut trace {
+            trace.add(id, None, edge);
         }
     };
 
     for id in extra_roots {
-        push(*id, &mut out, &mut queue);
+        root(*id, "entry/thread-static");
     }
     if include_implicit_roots {
         for (fid, _prio) in module.global_ctors.iter().chain(module.global_dtors.iter()) {
-            push(fid.0, &mut out, &mut queue);
+            root(fid.0, "global ctor/dtor");
         }
         for c in &module.constants {
             if let Constant::Function(fid) = c {
-                push(fid.0, &mut out, &mut queue);
+                root(fid.0, "function reference");
             }
         }
         for fid in module.mount_alias_roots() {
-            push(fid.0, &mut out, &mut queue);
+            root(fid.0, "mount alias");
         }
     }
 
@@ -332,13 +373,19 @@ fn analyze_body_roots_with_sites<'a>(
     let mut scanned_drops = HashSet::new();
     let mut virtual_slots = verum_common::Set::new();
     let mut called_arities: HashSet<(String, u8)> = HashSet::new();
-    let mut pending_methods: VecDeque<(String, u8)> = VecDeque::new();
-    let mut visit_body = |instrs: &[Instruction], function_base: u32, bytecode_offset: usize,
+    let mut pending_methods: VecDeque<PendingMethod> = VecDeque::new();
+    let mut visit_body = |owner: u32, trace: &mut Option<Trace>, instrs: &[Instruction], function_base: u32, bytecode_offset: usize,
                           out: &mut Reachability, queue: &mut VecDeque<u32>,
                           called_arities: &mut HashSet<(String, u8)>,
-                          pending_methods: &mut VecDeque<(String, u8)>| -> VbcResult<()> {
+                          pending_methods: &mut VecDeque<PendingMethod>| -> VbcResult<()> {
         let mut entries = None;
         for (index, instr) in instrs.iter().enumerate() {
+            let tracing = trace.is_some();
+            let mut retain = |id, out: &mut Reachability, queue: &mut VecDeque<u32>, edge| {
+                if push(id, out, queue) && let Some(trace) = trace.as_mut() {
+                    trace.add(id, Some(Site::at(owner, index, instrs)), edge);
+                }
+            };
             if let Some(ty) = crate::drop_plan::destruction_operand(instr)
                 && !scanned_drops.contains(ty)
             {
@@ -346,7 +393,7 @@ fn analyze_body_roots_with_sites<'a>(
                 if let Ok(plan) = crate::drop_plan::build(module, ty) {
                     plan.visit_glue(|function, args| {
                         if let Some(target) = crate::drop_plan::native_glue(module, function, args) {
-                            push(target.0, out, queue);
+                            retain(target.0, out, queue, "drop glue");
                         }
                     });
                 }
@@ -363,7 +410,7 @@ fn analyze_body_roots_with_sites<'a>(
                         // Pre-specialization callers still need the exact generic source body.
                         let selected = concrete.unwrap_or(*target);
                         out.structural_context_targets.entry((*ctx_type, ordinal)).or_default().insert(selected.0);
-                        push(selected.0, out, queue);
+                        retain(selected.0, out, queue, "context");
                     }
                 }
                 Instruction::CallClosureTyped { type_ref, .. } => {
@@ -372,7 +419,7 @@ fn analyze_body_roots_with_sites<'a>(
                     {
                         for family in sites.formations() {
                             if let Some(id) = family.activation(module, type_ref) {
-                                push(id.0, out, queue);
+                                retain(id.0, out, queue, "ranked closure");
                             }
                         }
                     }
@@ -391,15 +438,15 @@ fn analyze_body_roots_with_sites<'a>(
                     // An imported function can still carry entry-local
                     // operands before specialization rewrites its calls.
                     if let Some(id) = module.resolve_band_id(*func_id) {
-                        push(id.0, out, queue);
+                        retain(id.0, out, queue, "direct band");
                     } else if crate::stub_ranges::is_stub_id(*func_id)
                         || crate::stub_ranges::is_xmod_name_reference(*func_id)
                     {
                         if let Some(id) = resolve(*func_id) {
-                            push(id, out, queue);
+                            retain(id, out, queue, "direct external");
                         }
                     } else if let Some(id) = func_id.checked_add(function_base).and_then(resolve) {
-                        push(id, out, queue);
+                        retain(id, out, queue, "direct local");
                     }
                 }
                 Instruction::New { type_id, .. } | Instruction::NewG { type_id, .. } => {
@@ -410,7 +457,7 @@ fn analyze_body_roots_with_sites<'a>(
                     if out.reachable_type_ids.insert(*type_id)
                         && let Some(drop) = type_by_id.get(type_id).and_then(|td| td.drop_fn)
                     {
-                        push(drop, out, queue);
+                        retain(drop, out, queue, "constructed drop");
                     }
                 }
                 Instruction::CallV { vtable_slot, .. } => {
@@ -425,30 +472,31 @@ fn analyze_body_roots_with_sites<'a>(
                                 .and_then(|table| table.methods.get(method))
                                 .and_then(|&id| resolve(id))
                             {
-                                push(id, out, queue);
+                                retain(id, out, queue, "virtual slot");
                             }
                         }
                     }
                 }
                 Instruction::BinaryG { protocol_id, .. } if *protocol_id > 0 => {
                     if let Some(id) = resolve(*protocol_id) {
-                        push(id, out, queue);
+                        retain(id, out, queue, "binary protocol");
                     }
                 }
                 Instruction::CallM { method_id, args, .. } => {
                     let method = crate::types::StringId(*method_id);
-                    // Mirror lower_call_method's rejection before selector lookup.
-                    // Restrict this to an adjacent argument witness and a fully
-                    // qualified non-dynamic selector. No call or runtime check
-                    // is removed. Concrete copies are traversed separately.
+                    // Preserve the conservative policy for standalone argument
+                    // witnesses on dynamic or bare names. A bound open receiver
+                    // is refused before even looking up the method selector.
                     if mode == DiscoveryMode::Native
-                        && let Some(Instruction::SetCallWitness { type_args }) =
-                            index.checked_sub(1).and_then(|i| instrs.get(i))
-                        && crate::types::unresolved_method_witness(None, None, type_args).is_some()
-                        && module.strings.get(method).is_some_and(|name| {
+                        && (matches!(instrs[..index].last(), Some(
+                            Instruction::BindMethodReceiver { .. }
+                            | Instruction::BindProtocolReceiver { .. }
+                        )) || module.strings.get(method).is_some_and(|name| {
                             name.contains('.') && !name.starts_with("dyn:")
+                        }))
+                        && native_open_method_witness(&instrs[..index], |pc| {
+                            entries.get_or_insert_with(|| native_call_entries(instrs))[pc]
                         })
-                        && !entries.get_or_insert_with(|| native_call_entries(instrs))[index]
                     {
                         continue;
                     }
@@ -459,7 +507,7 @@ fn analyze_body_roots_with_sites<'a>(
                         mode == DiscoveryMode::PreMonoDeferConcrete,
                     ) {
                         for id in targets {
-                            push(id.0, out, queue);
+                            retain(id.0, out, queue, "CallM declared");
                         }
                         continue;
                     }
@@ -474,7 +522,7 @@ fn analyze_body_roots_with_sites<'a>(
                         if (bare == "collect" || bare == "from_iter")
                             && called_arities.insert(("next".to_string(), 0))
                         {
-                            pending_methods.push_back(("next".to_string(), 0));
+                            pending_methods.push_back(("next".to_string(), 0, tracing.then(|| Site::at(owner, index, instrs))));
                         }
                         // T5635 / M3B: When an unwitnessed `dyn:Proto.method` names a
                         // unique, declared `TypeKind::Protocol`, native lowering
@@ -528,10 +576,10 @@ fn analyze_body_roots_with_sites<'a>(
                         };
                         if let Some(ids) = narrowed_dyn_targets {
                             for id in ids {
-                                push(id, out, queue);
+                                retain(id, out, queue, "CallM protocol");
                             }
                         } else if called_arities.insert((bare.to_string(), args.count)) {
-                            pending_methods.push_back((bare.to_string(), args.count));
+                            pending_methods.push_back((bare.to_string(), args.count, tracing.then(|| Site::at(owner, index, instrs))));
                         }
                     }
                 }
@@ -552,7 +600,7 @@ fn analyze_body_roots_with_sites<'a>(
                             operands[cursor + 3],
                         ]);
                         if let Some(rid) = resolve(fn_id) {
-                            push(rid, out, queue);
+                            retain(rid, out, queue, "callback");
                         }
                     }
                 }
@@ -563,14 +611,14 @@ fn analyze_body_roots_with_sites<'a>(
     };
 
     for body in bodies {
-        visit_body(body, 0, 0, &mut out, &mut queue, &mut called_arities, &mut pending_methods)?;
+        visit_body(0, &mut trace, body, 0, 0, &mut out, &mut queue, &mut called_arities, &mut pending_methods)?;
     }
 
-    let mut visit = |id: u32,
+    let mut visit = |id: u32, trace: &mut Option<Trace>,
                      out: &mut Reachability,
                      queue: &mut VecDeque<u32>,
                      called_arities: &mut HashSet<(String, u8)>,
-                     pending_methods: &mut VecDeque<(String, u8)>| -> VbcResult<()> {
+                     pending_methods: &mut VecDeque<PendingMethod>| -> VbcResult<()> {
         let Some(&pos) = by_id.get(&id) else { return Ok(()) };
         let f = &module.functions[pos];
         if let Some(name) = module.strings.get(f.name) {
@@ -597,11 +645,11 @@ fn analyze_body_roots_with_sites<'a>(
             }
             decoded.as_slice()
         };
-        visit_body(instrs, f.func_id_base, f.bytecode_offset as usize, out, queue, called_arities, pending_methods)
+        visit_body(id, trace, instrs, f.func_id_base, f.bytecode_offset as usize, out, queue, called_arities, pending_methods)
     };
 
     while let Some(id) = queue.pop_front() {
-        visit(id, &mut out, &mut queue, &mut called_arities, &mut pending_methods)?;
+        visit(id, &mut trace, &mut out, &mut queue, &mut called_arities, &mut pending_methods)?;
     }
 
     // Pass 2: by-name candidate closure for CallM dispatch. Any
@@ -705,7 +753,7 @@ fn analyze_body_roots_with_sites<'a>(
     // buckets on every iteration, and retains every candidate matching Strategy 1/2
     // (`pc == ac || pc == ac + 1`), default-parameter functions, or Strategy 3 exact
     // dotless free functions.
-    while let Some((bare, ac)) = pending_methods.pop_front() {
+    while let Some((bare, ac, site)) = pending_methods.pop_front() {
         if let Some(ids) = by_bare_name.get(bare.as_str()) {
             let ac_usize = ac as usize;
             for &id in ids {
@@ -722,16 +770,21 @@ fn analyze_body_roots_with_sites<'a>(
                     || pc == ac_usize + 1
                     || exact_free
                     || f.params.iter().any(|p| p.default.is_some());
-                if matches_arity && out.reachable_ids.insert(id) {
-                    queue.push_back(id);
+                if matches_arity && push(id, &mut out, &mut queue)
+                    && let Some(trace) = trace.as_mut()
+                {
+                    trace.add(id, site, "CallM by-name");
                 }
             }
         }
         while let Some(id) = queue.pop_front() {
-            visit(id, &mut out, &mut queue, &mut called_arities, &mut pending_methods)?;
+            visit(id, &mut trace, &mut out, &mut queue, &mut called_arities, &mut pending_methods)?;
         }
     }
 
+    if let Some(trace) = trace {
+        trace.emit(module);
+    }
     Ok(out)
 }
 

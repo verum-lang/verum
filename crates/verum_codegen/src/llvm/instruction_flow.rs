@@ -1236,14 +1236,13 @@ impl InstructionFlow {
             // type witness unconditionally emit an executable runtime refusal and
             // `unreachable`, so their fallthrough instructions cannot run.
             match instruction {
-                // lower_call_method consumes this witness and refuses it before
-                // dispatch. Only cut normal fallthrough when every path into
-                // the call passes through the adjacent sidecar. A branch or
-                // handler may still reach the following instructions directly.
+                // Use the same staged receiver/argument check as body
+                // discovery. A branch to the successor is still traversed.
                 Instruction::CallM { .. }
-                    if !starts[pc]
-                        && let Some(Instruction::SetCallWitness { type_args }) = instructions[..pc].last()
-                        && verum_vbc::types::unresolved_method_witness(None, None, type_args).is_some() =>
+                    if verum_vbc::reachability::native_open_method_witness(
+                        &instructions[..pc],
+                        |target| starts[target],
+                    ) =>
                 {
                     continue;
                 }
