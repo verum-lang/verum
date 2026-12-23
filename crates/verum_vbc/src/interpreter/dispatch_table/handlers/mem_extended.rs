@@ -17,6 +17,31 @@ use crate::instruction::Opcode;
 use crate::types::TypeId;
 use crate::value::Value;
 
+/// The untyped eight-byte operations also serve pointers into VM records.
+/// Known machine cells and exposed Value fields keep their declared layout.
+/// For legacy unclassified addresses preserve the old boxed-slot convention,
+/// excluding floating encodings. Boxed NaNs of either sign are tagged in
+/// registers, but their bit patterns also include ordinary words such as -1.
+/// Typed integer loads and DerefValue never need this fallback.
+fn raw_word_is_slot(state: &InterpreterState, ptr: *mut u8, bits: u64) -> bool {
+    if state.static_scalars.at_address(ptr).is_some() {
+        return false;
+    }
+    let candidate = Value::from_bits(bits);
+    if candidate.is_tagged() && !candidate.is_nan_float() {
+        return true;
+    }
+    state.heap.is_exposed_value_field(ptr as usize)
+}
+
+fn raw_load_word(state: &InterpreterState, ptr: *mut u8, bits: u64) -> Value {
+    if raw_word_is_slot(state, ptr, bits) {
+        Value::from_bits(bits)
+    } else {
+        Value::from_i64(bits as i64)
+    }
+}
+
 /// Native scalar and pointer storage uses its machine representation; a value
 /// with no separate native representation carries its complete boxed word.
 fn raw_store_word(value: Value) -> i64 {
@@ -1053,52 +1078,13 @@ fn mem_extended_body(
             // at the use site — zero-extension is the invariant-preserving
             // default for unsigned raw I/O, which is the vastly common case.
             //
-            // Width 8 is NOT the same question as widths 1/2/4, and
-            // treating it as one was A177/T1479. Verum stores every
-            // struct field as an 8-byte `Value` slot whatever the
-            // field's declared type (`compute_field_offset`), so
-            // `&self.value as *const Int` addresses the low byte of a
-            // NaN box. The sub-word reads land on the box's PAYLOAD
-            // bytes, which is why `AtomicU8`/`U16`/`U32` read a field
-            // correctly; an 8-byte read takes the payload AND the tag
-            // header, and handing those bits to `from_i64` answered
-            // `0x7FF9…002A` = 9221401712017801258 where the field held
-            // 42 — silently, since a large number looks like an answer.
-            //
-            // The WRITE side already decided this: `0x11` at width 8
-            // stores `val_value.bits()` — the full box — "so … writes
-            // survive round-trip through the raw-pointer storage". A
-            // round trip needs both halves, and only the write had one.
-            //
-            // So at width 8 the eight bytes are read as bits and asked
-            // whether they ARE a `Value`: `is_tagged()` is true exactly
-            // for the canonical quiet-NaN window `0x7FF8…`–`0x7FFF…`
-            // that every boxed Int, Bool, pointer and small string
-            // occupies, and false for a genuine C `int64_t`, which
-            // keeps the historical `from_i64` reading. A C value inside
-            // that window would be misread, but the window is the top
-            // 0.024 % of the positive range — and a `double` read
-            // through this opcode was already nonsense at width 8, so
-            // nothing that worked before stops working.
-            //
-            // Widths 1/2/4 are untouched: their whole purpose is to
-            // reach past the tag to the payload bytes.
             if size == 8 {
                 // SAFETY: same contract as the sized reads below —
                 // `ptr` is non-null and the caller guarantees eight
                 // readable bytes. `read_unaligned` handles alignment.
                 let raw = unsafe { std::ptr::read_unaligned(ptr as *const u64) };
-                if state.static_scalars.at_address(ptr).is_some() {
-                    state.set_reg(dst, Value::from_i64(raw as i64));
-                    return Ok(DispatchResult::Continue);
-                }
-                let boxed = Value::from_bits(raw);
-                let out = if boxed.is_tagged() {
-                    boxed
-                } else {
-                    Value::from_i64(raw as i64)
-                };
-                state.set_reg(dst, out);
+                let word = raw_load_word(state, ptr, raw);
+                state.set_reg(dst, word);
                 return Ok(DispatchResult::Continue);
             }
             let value = unsafe {
@@ -1610,44 +1596,12 @@ fn mem_extended_body(
                 state.set_reg(dst, v);
                 return Ok(DispatchResult::Continue);
             }
-            // EIGHT BYTES ARE ASKED WHETHER THEY ARE A `Value` (T1474).
-            //
-            // `ptr_read(&p.a)` on `type Pair is { a: Int, b: Int }`
-            // answered 9221401712017801257, which is 0x7ff9000000000029 —
-            // the NaN box around 41, handed back as an integer. The slot a
-            // field pointer names holds a boxed `Value`; an FFI cell holds
-            // a machine integer; and the eight bytes alone cannot say which
-            // without being asked.
-            //
-            // THE RULE IS NOT NEW AND THE DISCRIMINATOR IS NOT INVENTED
-            // HERE: the sibling read at sub-op 0x10 in this same file
-            // already does exactly this, and its comment states why —
-            // `is_tagged()` is true precisely for the canonical quiet-NaN
-            // window 0x7FF8…–0x7FFF… that every boxed Int, Bool, pointer
-            // and small string occupies, and false for a genuine C
-            // `int64_t`, which keeps the historical `from_i64` reading.
-            // This handler was the copy that had never been told, which is
-            // the failure mode the note beside it names outright: paired
-            // implementations are an oracle, so when one copy of a pattern
-            // is right, the question is why the others differ.
-            //
-            // Widths 1/2/4 are untouched: their whole purpose is to reach
-            // past the tag to the payload bytes.
             if size == 8 {
                 // SAFETY: null-checked above; the caller guarantees eight
                 // readable bytes. `read_unaligned` handles alignment.
                 let raw = unsafe { std::ptr::read_unaligned(ptr as *const u64) };
-                if state.static_scalars.at_address(ptr).is_some() {
-                    state.set_reg(dst, Value::from_i64(raw as i64));
-                    return Ok(DispatchResult::Continue);
-                }
-                let boxed = Value::from_bits(raw);
-                let out = if boxed.is_tagged() {
-                    boxed
-                } else {
-                    Value::from_i64(raw as i64)
-                };
-                state.set_reg(dst, out);
+                let word = raw_load_word(state, ptr, raw);
+                state.set_reg(dst, word);
                 return Ok(DispatchResult::Continue);
             }
             let value = unsafe {
@@ -1766,28 +1720,12 @@ fn mem_extended_body(
             {
                 return super::cbgr::bridge_flat_store(state, ptr, room, v, "ptr_write");
             }
-            // A SLOT THAT HOLDS A BOX TAKES A BOX BACK (T1474).
-            //
-            // The read side one arm up now answers a boxed `Value` when the
-            // eight bytes are tagged. A write that laid down the machine
-            // payload into that same slot would break the round trip the
-            // other way: `ptr_write(&mut p.a, 7)` stored a bare 7 where a
-            // boxed Int was owed, and the next ordinary read of `p.a`
-            // rendered those bits as a denormal float.
-            //
-            // The target decides, not the value: read what the slot holds
-            // now and match it. A record field or List element holds a box
-            // and gets `bits()`; an FFI cell (`*mut Int`, a bridge
-            // allocation, a `static mut`) holds a machine integer, is not
-            // tagged, and keeps the payload form below unchanged — which is
-            // what every existing caller of this opcode depends on.
+            // Preserve the encoding that the corresponding load will observe.
             if size == 8 {
-                // SAFETY: null-checked above; eight readable bytes by the
-                // same contract the write below relies on.
-                let existing = Value::from_bits(unsafe {
-                    std::ptr::read_unaligned(ptr as *const u64)
-                });
-                if existing.is_tagged() {
+                // SAFETY: this form of ptr_write targets a live initialized
+                // eight-byte cell. The address may be unaligned.
+                let existing = unsafe { std::ptr::read_unaligned(ptr.cast::<u64>()) };
+                if raw_word_is_slot(state, ptr, existing) {
                     // SAFETY: as above, and the slot is writable — this is
                     // the store the machine-payload path would have made.
                     unsafe { std::ptr::write_unaligned(ptr as *mut u64, v.bits()) };

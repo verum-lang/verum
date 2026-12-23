@@ -131,6 +131,33 @@ fn width8_read_of_a_plain_c_int64_is_unchanged() {
     }
 }
 
+#[test]
+fn floating_tag_ranges_in_machine_words_do_not_turn_into_vm_nan_values() {
+    // Test both signs, both ends of the payload and ordinary negative words.
+    for raw in [i64::MAX, i64::MAX - 7, -(1_i64 << 48), -1234, -2, -1] {
+        for load in [MemSubOpcode::DerefRaw, MemSubOpcode::PtrRead] {
+            let mut word = raw;
+            let addr = std::ptr::addr_of_mut!(word) as i64;
+            let actual = run(&[
+                Instruction::LoadI { dst: Reg(0), value: addr },
+                mem_extended(load, &[Reg(1), Reg(0)], 8),
+                Instruction::Ret { value: Reg(1) },
+            ]);
+            assert_eq!(actual, raw, "{load:?} {raw}");
+        }
+        let mut word = raw;
+        let addr = std::ptr::addr_of_mut!(word) as i64;
+        let written = run(&[
+            Instruction::LoadI { dst: Reg(0), value: addr },
+            Instruction::LoadI { dst: Reg(1), value: 73 },
+            mem_extended(MemSubOpcode::PtrWrite, &[Reg(0), Reg(1)], 8),
+            mem_extended(MemSubOpcode::PtrRead, &[Reg(2), Reg(0)], 8),
+            Instruction::Ret { value: Reg(2) },
+        ]);
+        assert_eq!((written, word), (73, 73), "initial word {raw}");
+    }
+}
+
 /// The two-sided property. The write already stored the full box; the
 /// read must be its inverse, and the bytes left behind must still be
 /// what the write chose — a "fix" that relocated the address would pass
