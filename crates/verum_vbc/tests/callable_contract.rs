@@ -104,6 +104,123 @@ fn locally_quantified_callables_keep_the_declared_binders_and_variance() {
 }
 
 #[test]
+fn a_complete_activation_is_evidence_for_one_binding_but_cannot_erase_the_family() {
+    use verum_vbc::types::TypeParamId;
+    let module = verum_vbc::module::VbcModule::new("bindings".into());
+    let bound = TypeRef::Generic(TypeParamId(0));
+    let family = TypeRef::Rank2Function {
+        is_async: false,
+        type_param_count: 1,
+        params: vec![bound.clone()],
+        return_type: Box::new(bound),
+        contexts: Default::default(),
+    };
+    assert!(module.validate_callable_binding(&family, &family).is_ok());
+    assert!(module.callable_invocation_arguments(&family, &family).is_err());
+    for ty in [TypeId::INT, TypeId::BOOL] {
+        let witness = TypeRef::Concrete(ty);
+        let instance = function(true, witness.clone(), witness.clone());
+        for (a, b) in [(&family, &instance), (&instance, &family)] {
+            assert!(validate_callable_contract(a, b).is_err());
+            assert!(module.validate_callable_contract(a, b).is_err());
+        }
+        assert!(module.validate_callable_binding(&family, &instance).is_ok());
+        assert!(module.validate_callable_binding(&instance, &family).is_err());
+        assert_eq!(
+            module.callable_invocation_arguments(&family, &instance).unwrap().as_slice(),
+            &[witness],
+        );
+        assert!(module.callable_invocation_arguments(&instance, &instance).unwrap().is_empty());
+    }
+    let conflict = function(false, TypeRef::Concrete(TypeId::INT), TypeRef::Concrete(TypeId::BOOL));
+    assert!(module.validate_callable_binding(&family, &conflict).is_err());
+    assert!(module.callable_invocation_arguments(&family, &conflict).is_err());
+}
+
+#[test]
+fn a_nested_local_parameter_cannot_escape_to_an_outer_activation() {
+    use verum_vbc::types::TypeParamId;
+    let module = verum_vbc::module::VbcModule::new("scopes".into());
+    let var = |slot| TypeRef::Generic(TypeParamId(slot));
+    let rank = |count, input, output| TypeRef::Rank2Function {
+        is_async: false,
+        type_param_count: count,
+        params: vec![input],
+        return_type: Box::new(output),
+        contexts: Default::default(),
+    };
+    let int = TypeRef::Concrete(TypeId::INT);
+    // The only occurrence of the outer type parameter is under the inner binder.
+    let family = rank(1, rank(1, var(0), var(1)), int.clone());
+    let good = function(false, rank(1, var(0), int.clone()), int.clone());
+    assert_eq!(
+        module.callable_invocation_arguments(&family, &good).unwrap().as_slice(),
+        std::slice::from_ref(&int),
+    );
+    let escaped = function(false, rank(1, var(0), var(0)), int.clone());
+    let missing = rank(2, rank(1, var(0), var(1)), int.clone());
+    let free = rank(1, rank(1, var(0), var(2)), int);
+    for (producer, call) in [(&family, &escaped), (&missing, &good), (&free, &good)] {
+        assert!(module.validate_callable_binding(producer, call).is_err());
+        assert!(module.callable_invocation_arguments(producer, call).is_err());
+    }
+}
+
+#[test]
+fn specialization_tracks_variance_under_nested_ranked_parameters() {
+    use verum_vbc::types::TypeParamId;
+    let module = verum_vbc::module::VbcModule::new("variance".into());
+    let bound = |index| TypeRef::Generic(TypeParamId(index));
+    let family = |is_async, parameter, result| TypeRef::Rank2Function {
+        is_async,
+        type_param_count: 1,
+        params: vec![parameter],
+        return_type: Box::new(result),
+        contexts: Default::default(),
+    };
+    let int = TypeRef::Concrete(TypeId::INT);
+    // One binding of outer X must serve in both the callback argument and
+    // the callback result, under two independent inner Y binders.
+    let producer = |accepts_async, returns_async| family(
+        false,
+        family(accepts_async, bound(0), bound(1)),
+        family(returns_async, bound(0), bound(1)),
+    );
+    let call = |arg_async, result_async| function(
+        false,
+        family(arg_async, bound(0), int.clone()),
+        family(result_async, bound(0), int.clone()),
+    );
+    let provided = producer(true, false);
+    assert_eq!(
+        module.callable_invocation_arguments(&provided, &call(false, true)).unwrap().as_slice(),
+        std::slice::from_ref(&int),
+    );
+    assert!(module.callable_invocation_arguments(&producer(false, false), &call(true, false)).is_err());
+    assert!(module.callable_invocation_arguments(&producer(true, true), &call(true, false)).is_err());
+    let inconsistent = function(
+        false,
+        family(false, bound(0), int.clone()),
+        family(true, bound(0), TypeRef::Concrete(TypeId::BOOL)),
+    );
+    assert!(module.callable_invocation_arguments(&provided, &inconsistent).is_err());
+}
+
+#[test]
+fn malformed_local_binders_do_not_hide_in_invariant_components() {
+    let malformed = TypeRef::Rank2Function {
+        is_async: false,
+        type_param_count: 0,
+        params: vec![],
+        return_type: Box::new(TypeRef::Concrete(TypeId::UNIT)),
+        contexts: Default::default(),
+    };
+    let contract = function(false, TypeRef::Tuple(vec![malformed]), TypeRef::Concrete(TypeId::UNIT));
+    let reason = validate_callable_contract(&contract, &contract).unwrap_err();
+    assert!(reason.contains("parameter 1: rank-2 function has no local type parameters"));
+}
+
+#[test]
 fn nominal_context_and_reference_components_remain_invariant() {
     use verum_vbc::types::{CbgrTier, ContextRef, Mutability};
     let reference = |inner| TypeRef::Reference {

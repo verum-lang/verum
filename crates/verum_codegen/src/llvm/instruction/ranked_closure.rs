@@ -84,7 +84,7 @@ pub(super) fn compatible(
                 family.activation(module, expected).is_some()
             } else {
                 module
-                    .validate_callable_contract(&family.signature, expected)
+                    .validate_callable_binding(&family.signature, expected)
                     .is_ok()
             };
             admitted.then_some(token(index))

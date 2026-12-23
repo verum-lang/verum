@@ -10,17 +10,23 @@ use std::collections::HashMap;
 /// Match declarations after the caller has validated actual generic binder IDs.
 /// Pattern and actual generics belong to separate scopes; actuals remain intact.
 pub(crate) fn match_declared_types(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitution) -> bool {
-    match_types(pattern, actual, bindings, false)
+    match_declared_types_in_scope(pattern, actual, bindings, 0)
+}
+
+/// Continue matching below a caller-owned telescope of paired binders.
+/// A local variable is rigid. An outer slot can only receive a witness
+/// that is independent of the intervening binders.
+pub(crate) fn match_declared_types_in_scope(
+    pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitution, binders: u32,
+) -> bool {
+    let mut state = MatchBindings { slots: bindings, deferred: None };
+    match_types_scoped(pattern, actual, &mut state, false, binders, 0)
 }
 
 /// Native monomorphization may bind only concrete actual declarations.
 pub(crate) fn unify(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitution) -> bool {
-    match_types(pattern, actual, bindings, true)
-}
-
-fn match_types(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitution, concrete_only: bool) -> bool {
     let mut state = MatchBindings { slots: bindings, deferred: None };
-    match_types_scoped(pattern, actual, &mut state, concrete_only, 0, 0)
+    match_types_scoped(pattern, actual, &mut state, true, 0, 0)
 }
 
 struct MatchBindings<'a> {

@@ -1418,7 +1418,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     pub(super) fn require_callable_copy(&self, register: Reg, expected: &verum_vbc::TypeRef) -> Result<()> {
         let signature = self.callable_signature(register)?;
         let module = self.vbc_module.or_internal("native callable contract requires a VBC module")?;
-        module.validate_callable_contract(&signature, expected)
+        module.validate_callable_binding(&signature, expected)
             .map_err(|reason| LlvmLoweringError::unsupported(format!(
                 "native callable copy producer does not match the declared signature in {} at VBC instruction {} (r{}): {reason}",
                 self.function_name(), self.current_vbc_instr_idx(), register.0)))?;

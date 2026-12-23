@@ -75,6 +75,8 @@ fn check_term(
                 return Err((part, "unbound type parameter")),
             TypeRef::AssociatedProjection { .. } => return Err((part, "unresolved associated type")),
             TypeRef::RecordFieldProjection { .. } => return Err((part, "unresolved record field type")),
+            TypeRef::Rank2Function { type_param_count: 0, .. } =>
+                return Err((part, "rank-2 function has no local type parameters")),
             TypeRef::Rank2Function { type_param_count, .. } if parameters != Parameters::Monomorphic =>
                 binders + u32::from(*type_param_count),
             TypeRef::Rank2Function { .. } => return Err((part, "expected a monomorphic type")),

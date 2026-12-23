@@ -2618,7 +2618,7 @@ fn check_typed_closure_call<'a>(
     let module = ctx.vbc_module().or_internal("typed closure call requires a VBC module")?;
     module.validate_callable_contract(contract, contract).map_err(LlvmLoweringError::unsupported)?;
     if let Some(producer) = ctx.callable_producer(closure) {
-        module.validate_callable_contract(&ctx.producer_signature(&producer)?, contract)
+        module.callable_invocation_arguments(&ctx.producer_signature(&producer)?, contract)
             .map_err(LlvmLoweringError::unsupported)?;
     } else {
         validate_stored_callback(ctx, carrier, contract, args)?;
@@ -2668,6 +2668,9 @@ fn compatible_stored_targets(ctx: &FunctionContext<'_, '_>, expected: &TypeRef,
     let module = ctx.vbc_module().or_internal("typed callback requires VBC declarations")?;
     let mut targets = verum_common::List::new();
     for declaration in &module.functions {
+        // A ranked target is issued under its formation token below, never
+        // under the ordinary declaration ID for one possible activation.
+        if declaration.invocation_type_params != 0 { continue; }
         if !matches!(expected, TypeRef::Function {params, ..} if declaration.callable_parameter_count() == Some(params.len())) { continue; }
         let captures = usize::from(declaration.closure_capture_count.unwrap_or(0));
         let Ok(producer) = module.resolve_callable_producer(declaration.id, captures, &[]) else { continue };

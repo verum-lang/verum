@@ -66,7 +66,7 @@ pub use graph::{
 pub use merger::{FunctionMapping, MergeError, MergeStats, ModuleMerger};
 #[cfg(feature = "codegen")]
 pub(crate) use method_calls::infer_operand_bindings;
-pub(crate) use method_calls::{match_declared_types, unify as unify_declared_types};
+pub(crate) use method_calls::{match_declared_types, match_declared_types_in_scope, unify as unify_declared_types};
 pub use optimizer::{OptimizationStats, SpecializationOptimizer};
 pub use phase::{
     MonoPhaseConfig, MonoPhaseError, MonoPhaseResult, MonomorphizationPhase, monomorphize,

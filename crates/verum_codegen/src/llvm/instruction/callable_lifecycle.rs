@@ -140,7 +140,7 @@ pub(super) fn release<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, src: Reg,
                 if let (DropPlan::Callable { signature }, Some(nested)) = (&plan, nested) {
                     let receipt = ctx.callable_entries.or_internal("captured producer inventory is absent")?
                         .borrow().producer(nested);
-                    module.validate_callable_contract(&ctx.producer_signature(&receipt)?, signature)
+                    module.validate_callable_binding(&ctx.producer_signature(&receipt)?, signature)
                         .map_err(LlvmLoweringError::unsupported)?;
                     if receipt.owned_captures.is_some() {
                         pending.push(Work::Release(value, receipt));

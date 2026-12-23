@@ -133,6 +133,11 @@ impl Heap {
         };
         let producer = module.resolve_callable_producer(function, captures, witnesses)
             .map_err(|message| invalid(&message))?;
+        if needs_owner {
+            module.validate_callable_binding(&producer.signature, expected)
+                .map_err(|message| invalid(&message))?;
+            return Ok((owner, List::new()));
+        }
         let invocation = module.callable_invocation_arguments(&producer.signature, expected)
             .map_err(|message| invalid(&message))?;
         Ok((owner, invocation))

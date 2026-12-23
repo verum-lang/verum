@@ -32,20 +32,20 @@ impl VbcModule {
     }
 }
 
-/// Check a producer against the callable contract it is stored under. Async
-/// annotations permit an async computation; a synchronous producer satisfies
-/// that allowance too. Parameter contracts are contravariant, results covariant,
-/// and every non-callable component retains its exact declaration identity.
-/// This is call compatibility, not type equality or permission to own captures.
+/// Compare declarations without instantiating their local quantifiers. A
+/// synchronous producer satisfies an async allowance. Parameter contracts are
+/// contravariant, results covariant, and non-callable components invariant.
+/// A single matching activation cannot establish a declaration's rank.
 pub fn validate_callable_contract(provided: &TypeRef, expected: &TypeRef) -> Result<(), Text> {
-    if matches!(provided, TypeRef::Rank2Function { .. }) && matches!(expected, TypeRef::Function { .. }) {
-        ranked_invocation(provided, expected)?;
-        return Ok(());
-    }
     // The shared bounded traversal rejects unresolved witnesses and limits
     // structural depth before leaf equality or this explicit work list runs.
     crate::mono::check_callable_signature(provided)?;
     crate::mono::check_callable_signature(expected)?;
+    if matches!((expected, provided),
+        (TypeRef::Function { .. }, TypeRef::Rank2Function { .. })
+        | (TypeRef::Rank2Function { .. }, TypeRef::Function { .. })) {
+        return Err("callable ownership producer does not match the parameter signature (different callable ranks)".into());
+    }
     if !matches!((expected, provided),
         (TypeRef::Function { .. }, TypeRef::Function { .. })
         | (TypeRef::Rank2Function { .. }, TypeRef::Rank2Function { .. })) {
@@ -110,16 +110,23 @@ pub(crate) fn callable_instance_bindings(
     // A producer can be more synchronous than its consumer. Discover variables
     // at corresponding type positions first, then apply the ordinary directional
     // callable contract to the complete specialization, including nested callbacks.
-    let mut corresponding = List::from_iter([(pattern, expected)]);
-    while let Some((formal, actual)) = corresponding.pop() {
-        match (formal, actual) {
-            (TypeRef::Function { params: fp, return_type: fr, .. },
-             TypeRef::Function { params: ap, return_type: ar, .. }) if fp.len() == ap.len() => {
-                corresponding.extend(fp.iter().zip(ap));
-                corresponding.push((fr, ar));
-            }
-            _ if crate::mono::match_declared_types(formal, actual, &mut inferred) => (),
-            _ => return Err(mismatch()),
+    fn parts(ty: &TypeRef) -> Option<(u32, &[TypeRef], &TypeRef)> {
+        match ty {
+            TypeRef::Function { params, return_type, .. } => Some((0, params, return_type)),
+            TypeRef::Rank2Function { type_param_count, params, return_type, .. } =>
+                Some((u32::from(*type_param_count), params, return_type)),
+            _ => None,
+        }
+    }
+    let mut corresponding = List::from_iter([(pattern, expected, 0u32)]);
+    while let Some((formal, actual, scope)) = corresponding.pop() {
+        if let (Some((fk, fp, fr)), Some((ak, ap, ar))) = (parts(formal), parts(actual)) {
+            if fk != ak || fp.len() != ap.len() { return Err(mismatch()); }
+            let inner = scope.checked_add(fk).ok_or_else(mismatch)?;
+            corresponding.extend(fp.iter().zip(ap).map(|(f, a)| (f, a, inner)));
+            corresponding.push((fr, ar, inner));
+        } else if !crate::mono::match_declared_types_in_scope(formal, actual, &mut inferred, scope) {
+            return Err(mismatch());
         }
     }
     let instance = inferred.apply(pattern).map_err(|_| mismatch())?;
@@ -169,15 +176,34 @@ pub fn validate_body(function: &FunctionDescriptor) -> Result<(), Text> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallableUse {
+    Declaration,
+    Binding,
+    Invocation,
+}
+
 impl VbcModule {
-    /// Resolve plain aliases in both closed signatures using this declaration table.
+    /// Compare the declared contracts after resolving transparent aliases.
     pub fn validate_callable_contract(&self, provided: &TypeRef, expected: &TypeRef) -> Result<(), Text> {
-        self.callable_invocation_arguments(provided, expected).map(|_| ())
+        self.resolve_callable_use(provided, expected, CallableUse::Declaration).map(|_| ())
     }
 
-    /// Resolve alias-owned parameters before specializing an authenticated
-    /// family. Storage and invocation both consult the same declaration table.
+    /// Check a producer being bound to a typed slot, copied or retired. A
+    /// concrete slot can select one complete instance of a live family. Its
+    /// producer retains the original declaration for subsequent activations.
+    pub fn validate_callable_binding(&self, provided: &TypeRef, expected: &TypeRef) -> Result<(), Text> {
+        self.resolve_callable_use(provided, expected, CallableUse::Binding).map(|_| ())
+    }
+
+    /// Only a concrete call signature can select an activation. Ordinary
+    /// functions require no additional type arguments.
     pub fn callable_invocation_arguments(&self, provided: &TypeRef, expected: &TypeRef)
+        -> Result<List<TypeRef>, Text> {
+        self.resolve_callable_use(provided, expected, CallableUse::Invocation)
+    }
+
+    fn resolve_callable_use(&self, provided: &TypeRef, expected: &TypeRef, usage: CallableUse)
         -> Result<List<TypeRef>, Text> {
         let normalize = |ty: &TypeRef| -> Result<TypeRef, Text> {
             crate::mono::check_callable_signature(ty)?;
@@ -188,7 +214,12 @@ impl VbcModule {
         };
         let provided = normalize(provided)?;
         let expected = normalize(expected)?;
-        if matches!(provided, TypeRef::Rank2Function { .. }) && matches!(expected, TypeRef::Function { .. }) {
+        if usage == CallableUse::Invocation && !matches!(expected, TypeRef::Function { .. }) {
+            return Err("callable invocation requires a concrete function signature".into());
+        }
+        if usage != CallableUse::Declaration && matches!(provided, TypeRef::Rank2Function { .. })
+            && matches!(expected, TypeRef::Function { .. })
+        {
             return ranked_invocation(&provided, &expected);
         }
         validate_callable_contract(&provided, &expected)?;
