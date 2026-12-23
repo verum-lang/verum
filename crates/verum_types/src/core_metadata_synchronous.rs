@@ -597,10 +597,63 @@ fn checked_list_input(
         validate_type_descriptor(record, &module.strings).ok()?;
         let field = record.fields.get(index as usize)?;
         if field.declaration_type.as_ref()? != &field.type_ref {
-            return None;
+            if !fields.is_empty() {
+                return None;
+            }
+            return checked_word_list(module, record, index as usize);
         }
         ty = &field.type_ref;
     }
+}
+
+/// Len reads only the List header. A pointer-width integer in a field
+/// retains its primitive identity in the signature but shares the pointer
+/// carrier in the layout. Replay the producer's normalization from the
+/// exact source slot. This is never permission to read or copy an element.
+fn checked_word_list(
+    module: &VbcModule,
+    record: &verum_vbc::TypeDescriptor,
+    index: usize,
+) -> Option<()> {
+    use verum_ast::{TypeDeclBody, TypeKind, ty::GenericArg};
+    use verum_common::well_known_types::{WellKnownType, type_names::is_pointer_width_integer_type};
+    use verum_vbc::TypeId;
+
+    let field = record.fields.get(index)?;
+    let TypeRef::Instantiated { base, args } = &field.type_ref else {
+        return None;
+    };
+    if !module.is_list_declaration(*base)
+        || !matches!(args.as_slice(), [TypeRef::Concrete(TypeId::PTR)])
+    {
+        return None;
+    }
+    let TypeRef::Instantiated { base: owner, args } = field.declaration_type.as_ref()? else {
+        return None;
+    };
+    let TypeDeclBody::Record(fields) = &record.source_declaration.as_ref()?.body else {
+        return None;
+    };
+    let TypeKind::Generic { base: constructor, args: source } = &fields.get(index)?.ty.kind else {
+        return None;
+    };
+    let TypeKind::Path(constructor) = &constructor.kind else {
+        return None;
+    };
+    if !WellKnownType::List.matches(constructor.as_ident()?.name.as_str()) {
+        return None;
+    }
+    let [GenericArg::Type(element)] = source.as_slice() else {
+        return None;
+    };
+    let TypeKind::Path(path) = &element.kind else {
+        return None;
+    };
+    let name = path.as_ident()?.name.as_str();
+    (base == owner
+        && is_pointer_width_integer_type(name)
+        && args.as_slice() == [TypeRef::Concrete(TypeId::PTR.declared_scalar_identity(name))])
+    .then_some(())
 }
 
 /// Both tiers read the two registers locally. A pointer null test never

@@ -1225,3 +1225,77 @@ fn scope_presence_proves_only_the_actual_null_test_and_checked_slot_read() {
         }
     }
 }
+
+#[test]
+fn tensor_leases_need_both_runtime_plans_and_the_published_owner() {
+    use verum_types::core_metadata::ArchiveSynchrony;
+    use verum_vbc::{Instruction, bytecode::decode_instructions};
+
+    let source = r#"
+        module core.math.tensor;
+        @opaque
+        type TensorStorage is {};
+        fn retain(input: TensorStorage) -> TensorStorage {
+            let copy = input;
+            copy
+        }
+    "#;
+    let owner = "core.math.tensor";
+    let module = super::VbcCodegen::with_config(super::CodegenConfig::new(owner))
+        .compile_module(&super::parse(source))
+        .unwrap();
+    let id = module
+        .find_function_by_name("core.math.tensor.retain")
+        .unwrap();
+    let f = module.get_function(id).unwrap();
+    let span = f.source_signature.as_ref().unwrap().span;
+    let site = (owner.into(), span.file_id.raw(), span.start, span.end);
+    let start = f.bytecode_offset as usize;
+    let ops =
+        decode_instructions(&module.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Instruction::CloneTyped { .. }))
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Instruction::DropTyped { .. }))
+    );
+    let slot = module
+        .types
+        .iter()
+        .position(|d| module.get_string(d.name) == Some("TensorStorage"))
+        .unwrap();
+    let mut metadata = super::publish_in(owner, &module).unwrap();
+    for case in ["valid", "drop", "clone", "foreign", "stale"] {
+        let mut altered = module.clone();
+        match case {
+            "drop" => altered.types[slot].drop_fn = Some(id.0),
+            "clone" => altered.types[slot].clone_fn = Some(id.0),
+            "foreign" => {
+                let foreign = altered.intern_string("other.tensor");
+                altered.types[slot].origin_module = Some(foreign);
+            }
+            "stale" => {
+                metadata
+                    .types
+                    .get_mut(&"core.math.tensor.TensorStorage".into())
+                    .unwrap()
+                    .source_declaration
+                    .as_mut()
+                    .unwrap()
+                    .span
+                    .start += 1;
+            }
+            _ => {}
+        }
+        let mut graph = ArchiveSynchrony::default();
+        graph.observe(&altered);
+        graph.publish(&mut metadata);
+        assert_eq!(
+            metadata.synchronous_bodies.contains_key(&site),
+            case == "valid",
+            "{case}"
+        );
+    }
+}

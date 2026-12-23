@@ -134,13 +134,23 @@ fn record(module: &VbcModule, id: TypeId) -> Option<Owner> {
     })
 }
 
-/// A transparent scalar is erased to its payload in both execution tiers.
-/// An alias edge alone says nothing about its destination or the owner's
-/// final-release obligations. Require both selected plans on either use.
-fn scalar(module: &VbcModule, ty: &TypeRef, id: TypeId) -> Option<Owner> {
+/// Check both selected plans on either use. A transparent scalar is
+/// erased to its payload. An opaque tensor handle retains or releases a
+/// runtime lease directly in both tiers, with no user lifecycle calls.
+fn direct_storage(module: &VbcModule, ty: &TypeRef, id: TypeId) -> Option<Owner> {
     let d = module.get_type(id)?;
     if !d.is_transparent_wrapper {
-        return None;
+        if id.is_builtin() || drop_plan::builtin_drop_plan(id).is_some() || !d.fields.is_empty() {
+            return None;
+        }
+        validate_type_descriptor(d, &module.strings).ok()?;
+        let copy = copy_plan::build(module, ty).ok()?;
+        if !matches!(copy.nodes.as_slice(), [CopyNode::TensorStorage])
+            || !matches!(drop_plan::build(module, ty).ok()?, DropPlan::TensorStorage)
+        {
+            return None;
+        }
+        return record(module, id);
     }
     let TypeRef::Concrete(payload) = transparent_value_type(d, &module.strings).ok()?? else {
         return None;
@@ -249,7 +259,7 @@ pub(super) fn collect(
             type_ref: ty @ TypeRef::Concrete(id),
             ..
         } => {
-            owners.push(scalar(module, ty, *id)?);
+            owners.push(direct_storage(module, ty, *id)?);
             Some(())
         }
         Instruction::DropTyped { type_ref, .. } => sum(module, type_ref, owners),
