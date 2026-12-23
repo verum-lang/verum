@@ -1,0 +1,44 @@
+// @test: differential
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, diagnostics
+
+mount core.math.internal.{TensorDebugInfo, cbgr_generation, tensor_debug_info, tensor_id};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DType, Device, DynTensor, full};
+
+fn matrix_snapshot() -> TensorDebugInfo {
+    provide ComputeDevice = CPUDevice;
+    let original = full<Float>(&[2, 3], 2.0);
+    let first = tensor_id(&original);
+    let snapshot = tensor_debug_info(&original);
+    assert(first != 0 && first == snapshot.id && first == tensor_id(&original));
+    assert(snapshot.generation == cbgr_generation(&original));
+    let mut changed = original;
+    assert(tensor_id(&changed) == first);
+    changed.set(&[1, 2], 8.0);
+    assert(tensor_id(&changed) != first && tensor_id(&original) == first);
+    assert(original.get(&[1, 2]) == 2.0 && changed.get(&[1, 2]) == 8.0);
+    let independent = full<Float>(&[2, 3], 2.0);
+    assert(tensor_id(&independent) != first);
+    snapshot
+}
+
+fn main() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let info = matrix_snapshot();
+    assert(info.dtype is DType.F64 && info.device is Device.CPU);
+    assert(info.shape.len() == 2 && info.shape[0] == 2 && info.shape[1] == 3);
+    assert(info.strides.len() == 2 && info.strides[0] == 3 && info.strides[1] == 1);
+    assert(info.storage_size == 48 && info.ref_count > 0 && info.is_contiguous);
+    let scalar = DynTensor<Float>.full(&[], 3.0);
+    let single = tensor_debug_info(&scalar);
+    assert(single.id != info.id && single.storage_size == 8);
+    assert(single.shape.len() == 0 && single.strides.len() == 0 && single.is_contiguous);
+    let empty = full<Float32>(&[2, 0, 3], 1.0f32);
+    let vacant = tensor_debug_info(&empty);
+    assert(vacant.id != 0 && vacant.dtype is DType.F32);
+    assert(vacant.shape[1] == 0 && vacant.storage_size == 0 && vacant.ref_count == 0);
+    0
+}

@@ -46,7 +46,7 @@ use super::tensor_ir::TensorIR;
 use super::vbc_lowering::{PanicStrategy, declare_posix_functions_on, sweep_module_orphan_blocks_on};
 
 /// Bump whenever the cached runtime artifact layout or export contract changes.
-const RUNTIME_ARCHIVE_FORMAT_VERSION: u32 = 7;
+const RUNTIME_ARCHIVE_FORMAT_VERSION: u32 = 8;
 
 /// Paths to a validated set of pre-compiled modular runtime artifacts.
 #[derive(Debug, Clone)]

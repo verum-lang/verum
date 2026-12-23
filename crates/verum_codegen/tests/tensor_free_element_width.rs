@@ -71,7 +71,7 @@ extern "C" fn mock_verum_panic(_msg: *const u8, _len: u64, _file: *const u8, _li
     panic!("unexpected verum_panic in tensor_free_element_width test");
 }
 
-const TENSOR_HEADER_SIZE: u64 = 152;
+const TENSOR_HEADER_SIZE: u64 = 160;
 const OFF_DATA: usize = 144;
 
 const ALL_DTYPES: [DType; 15] = [
@@ -191,6 +191,9 @@ fn t5723_tensor_alloc_and_free_match_exact_byte_extent_across_all_dtypes() {
             "verum_tensor_free",
             "verum_tensor_pack_complex128",
             "verum_tensor_unpack_complex128",
+            "verum_tensor_storage_generation",
+            "verum_tensor_storage_bytes",
+            "verum_tensor_storage_owners",
         ],
     );
 
@@ -219,7 +222,7 @@ fn t5723_tensor_alloc_and_free_match_exact_byte_extent_across_all_dtypes() {
     }
 
     // SAFETY: exact C ABI emitted by TensorIR for verum_tensor_new,
-    // verum_tensor_from_data, verum_tensor_free, and complex pack/unpack.
+    // verum_tensor_from_data, verum_tensor_free, storage queries and complex pack/unpack.
     unsafe {
         let tensor_new = engine
             .get_function::<unsafe extern "C" fn(i64, i64, i64) -> i64>("verum_tensor_new")
@@ -230,6 +233,11 @@ fn t5723_tensor_alloc_and_free_match_exact_byte_extent_across_all_dtypes() {
         let tensor_free = engine
             .get_function::<unsafe extern "C" fn(i64)>("verum_tensor_free")
             .unwrap();
+        type Query = unsafe extern "C" fn(i64, i64) -> i64;
+        let generation = engine.get_function::<Query>("verum_tensor_storage_generation").unwrap();
+        let bytes = engine.get_function::<Query>("verum_tensor_storage_bytes").unwrap();
+        let owners = engine.get_function::<Query>("verum_tensor_storage_owners").unwrap();
+        let mut issued = Set::new();
 
         // 1. Every one of the 15 DType variants: verify exact header + data byte balance.
         for dtype in ALL_DTYPES {
@@ -243,6 +251,11 @@ fn t5723_tensor_alloc_and_free_match_exact_byte_extent_across_all_dtypes() {
                     dtype as i64,
                 );
                 assert_ne!(handle, 0, "{dtype:?} {shape:?}: allocation failed");
+                let identity = generation.call(handle, 0);
+                assert!(identity > 0 && issued.insert(identity));
+                assert_eq!(bytes.call(handle, 0), expected_data as i64);
+                assert_eq!(owners.call(handle, 0), 1);
+                assert_eq!(generation.call(handle, 0), identity);
                 tensor_free.call(handle);
                 with_tracker(|t| {
                     assert!(t.mismatches.is_empty(), "{dtype:?} {shape:?}: {:?}", t.mismatches);
@@ -364,6 +377,9 @@ fn t5723_tensor_alloc_and_free_match_exact_byte_extent_across_all_dtypes() {
             let shape = [0i64, 4];
             let handle = tensor_new.call(2, shape.as_ptr() as i64, DType::Complex128 as i64);
             assert_ne!(handle, 0);
+            assert!(issued.insert(generation.call(handle, 0)));
+            assert_eq!(bytes.call(handle, 0), 0);
+            assert_eq!(owners.call(handle, 0), 0);
             tensor_free.call(handle);
             with_tracker(|t| {
                 assert!(t.mismatches.is_empty(), "empty tensor: {:?}", t.mismatches);

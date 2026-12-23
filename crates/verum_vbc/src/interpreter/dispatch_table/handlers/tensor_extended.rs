@@ -507,6 +507,18 @@ fn tensor_extended_body(
             let value = match (field, axis) {
                 (TensorGeometryField::Rank, None) => rank as i64,
                 (TensorGeometryField::Dtype, None) => handle.dtype as i64,
+                (TensorGeometryField::Generation, None) => i64::from(handle.generation),
+                (TensorGeometryField::StorageBytes | TensorGeometryField::StorageOwners, None) => {
+                    // SAFETY: the live tensor owns its payload until the end of this query.
+                    handle.data.map_or(0, |data| {
+                        let allocation = unsafe { data.as_ref() };
+                        if field == TensorGeometryField::StorageBytes {
+                            allocation.capacity() as i64
+                        } else {
+                            i64::from(allocation.refcount())
+                        }
+                    })
+                }
                 (TensorGeometryField::Extent, Some(i)) if i < rank => handle.shape[i] as i64,
                 (TensorGeometryField::Stride, Some(i)) if i < rank => handle.strides[i] as i64,
                 _ => return Err(InterpreterError::InvalidOperand { message: "tensor geometry axis out of bounds".into() }),

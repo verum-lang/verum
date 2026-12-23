@@ -439,7 +439,7 @@ pub const MAX_DIMS: usize = 8;
 
 /// Tensor handle containing metadata and pointer to data.
 ///
-/// This structure is designed to fit in 128 bytes for cache efficiency.
+/// The generation fits in the first eight bytes beside the scalar and layout tags.
 #[repr(C)]
 pub struct TensorHandle {
     /// Element data type.
@@ -448,8 +448,8 @@ pub struct TensorHandle {
     pub ndim: u8,
     /// Tensor flags.
     pub flags: TensorFlags,
-    /// Reserved for alignment.
-    _reserved: u16,
+    /// Issued when a kernel publishes this handle. A typed copy retains it.
+    pub(crate) generation: u32,
     /// Total number of elements.
     pub numel: usize,
     /// Shape (dimensions).
@@ -477,7 +477,7 @@ impl TensorHandle {
             dtype: DType::F32,
             ndim: 0,
             flags: TensorFlags::CONTIGUOUS | TensorFlags::OWNS_DATA,
-            _reserved: 0,
+            generation: 0,
             numel: 0,
             shape: [0; MAX_DIMS],
             strides: [0isize; MAX_DIMS],
@@ -1394,7 +1394,7 @@ impl TensorHandle {
             // ("clone doesn't own") left every clone's +1 unpaired:
             // TensorData never freed once a handle had been cloned.
             flags: self.flags | TensorFlags::OWNS_DATA,
-            _reserved: 0,
+            generation: self.generation,
             numel: self.numel,
             shape: self.shape,
             strides: self.strides,

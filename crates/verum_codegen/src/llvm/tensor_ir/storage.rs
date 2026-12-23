@@ -26,6 +26,24 @@ pub(super) fn word_slot<'ctx>(
 
 
 impl<'ctx> TensorIR<'ctx> {
+    /// Keep validation and diagnostics on the same atomic count as retain/release.
+    fn storage_owners(
+        &self,
+        builder: &Builder<'ctx>,
+        pointer: PointerValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        use verum_llvm::values::BasicValue;
+        let count = self.load_header_i32(builder, pointer, OFF_REFCOUNT, "owners")?;
+        count
+            .as_instruction_value()
+            .or_internal("tensor owner counter read")?
+            .set_atomic_ordering(verum_llvm::AtomicOrdering::Monotonic)
+            .map_err(|_| {
+                super::super::error::LlvmLoweringError::internal("tensor owner counter ordering")
+            })?;
+        Ok(count)
+    }
+
     pub(super) fn emit_tensor_storage_check(&self, module: &Module<'ctx>) -> Result<()> {
         let ctx = self.context;
         let word = ctx.i64_type();
@@ -70,15 +88,7 @@ impl<'ctx> TensorIR<'ctx> {
             .or_llvm_err()?;
         builder.position_at_end(inspect);
         let pointer = self.handle_to_ptr(&builder, handle, "tensor_header")?;
-        let count = self.load_header_i32(&builder, pointer, OFF_REFCOUNT, "owners")?;
-        use verum_llvm::values::BasicValue;
-        count
-            .as_instruction_value()
-            .or_internal("tensor owner counter read")?
-            .set_atomic_ordering(verum_llvm::AtomicOrdering::Monotonic)
-            .map_err(|_| {
-                super::super::error::LlvmLoweringError::internal("tensor owner counter ordering")
-            })?;
+        let count = self.storage_owners(&builder, pointer)?;
         let mut valid = builder
             .build_int_compare(
                 IntPredicate::NE,
@@ -633,17 +643,20 @@ pub(in crate::llvm) fn geometry_function(field: TensorGeometryField) -> &'static
         TensorGeometryField::Dtype => "verum_tensor_storage_dtype",
         TensorGeometryField::Extent => "verum_tensor_storage_extent",
         TensorGeometryField::Stride => "verum_tensor_storage_stride",
+        TensorGeometryField::Generation => "verum_tensor_storage_generation",
+        TensorGeometryField::StorageBytes => "verum_tensor_storage_bytes",
+        TensorGeometryField::StorageOwners => "verum_tensor_storage_owners",
     }
 }
 
 impl<'ctx> TensorIR<'ctx> {
     pub(super) fn emit_tensor_geometry(&self, module: &Module<'ctx>) -> Result<()> {
-        use TensorGeometryField::{Dtype, Extent, Rank, Stride};
+        use TensorGeometryField::{Dtype, Extent, Generation, Rank, StorageBytes, StorageOwners, Stride};
         let ctx = self.context;
         let word = ctx.i64_type();
         let signature = word.fn_type(&[word.into(), word.into()], false);
         let validator = module.get_function("verum_tensor_storage_live").or_internal("tensor storage receipt")?;
-        for field in [Rank, Dtype, Extent, Stride] {
+        for field in [Rank, Dtype, Extent, Stride, Generation, StorageBytes, StorageOwners] {
             let Some(function) = self.get_or_declare_new(module, geometry_function(field), signature) else { continue };
             let builder = ctx.create_builder();
             let entry = ctx.append_basic_block(function, "entry");
@@ -667,6 +680,23 @@ impl<'ctx> TensorIR<'ctx> {
                 Dtype => {
                     let dtype = self.load_header_i8(&builder, pointer, OFF_DTYPE, "dtype_byte")?;
                     builder.build_int_z_extend(dtype, word, "dtype").or_llvm_err()?
+                }
+                Generation => self.load_header_i64(&builder, pointer, OFF_GENERATION, "generation")?,
+                StorageBytes => {
+                    let dtype = self.load_header_i8(&builder, pointer, OFF_DTYPE, "dtype_byte")?;
+                    let dtype = builder.build_int_z_extend(dtype, word, "dtype").or_llvm_err()?;
+                    let width = self.native_tensor_element_bytes(&builder, dtype)?;
+                    let elements = self.load_header_i64(&builder, pointer, OFF_NUMEL, "elements")?;
+                    // The allocator checked this product before publishing the header.
+                    builder.build_int_mul(elements, width, "payload_bytes").or_llvm_err()?
+                }
+                StorageOwners => {
+                    let data = self.load_header_ptr(&builder, pointer, OFF_DATA, "payload")?;
+                    let present = builder.build_is_not_null(data, "has_payload").or_llvm_err()?;
+                    let owners = self.storage_owners(&builder, pointer)?;
+                    let count = builder.build_int_z_extend(owners, word, "payload_owners").or_llvm_err()?;
+                    builder.build_select(present, count, word.const_zero(), "allocated_owners")
+                        .or_llvm_err()?.into_int_value()
                 }
                 Extent | Stride => {
                     let in_bounds = builder.build_int_compare(IntPredicate::ULT, axis, rank, "axis_in_header").or_llvm_err()?;

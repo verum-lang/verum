@@ -209,9 +209,17 @@ fn geometry_operands_require_a_known_field_and_its_exact_arity() {
         decode_tensor_geometry_operands(&[1, 2, 2, 3]).unwrap(),
         (Reg(1), Field::Extent, Reg(2), Some(Reg(3)))
     );
+    for (code, field) in [(4, Field::Generation), (5, Field::StorageBytes), (6, Field::StorageOwners)] {
+        assert_eq!(
+            decode_tensor_geometry_operands(&[1, code, 2]).unwrap(),
+            (Reg(1), field, Reg(2), None)
+        );
+        assert!(decode_tensor_geometry_operands(&[1, code, 2, 0]).is_err());
+    }
     for malformed in [
         &[1, 0, 2, 3][..],
         &[1, 3, 2],
+        &[1, 7, 2],
         &[1, 9, 2],
         &[1, 0],
         &[1, 3, 2, 0x80],

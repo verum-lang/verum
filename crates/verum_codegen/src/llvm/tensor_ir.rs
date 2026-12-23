@@ -1,25 +1,20 @@
-//! Tensor runtime as LLVM IR — replaces verum_tensor.c (3,709 LOC, ~225 functions).
-//!
-//! Uses LLVM intrinsics for math (llvm.sqrt.f64, llvm.exp.f64, etc.) instead of
-//! software approximations, giving native hardware performance.
-//!
-//! Strategy:
-//!  - Core ~30 tensor functions: full LLVM IR bodies
-//!  - Math intrinsics: direct LLVM intrinsic calls
-//!  - Remaining ~195 functions: extern declarations (linked from C if needed)
+//! Native tensor kernels emitted directly as LLVM IR.
+//! The common constructor allocates and tags every descriptor before use.
+//! External declarations alone do not establish support for a kernel.
 //!
 //! Tensor Handle System:
 //!  A tensor handle (i64) is a pointer to a heap-allocated header:
 //!  ```text
-//!  VerumTensor { // sizeof = 152 bytes (matching C layout)
+//!  VerumTensor { // sizeof = 160 bytes
 //!  refcount: u32, // offset 0
 //!  dtype: u8, // offset 4
 //!  ndim: u8, // offset 5
-//!  _pad: u16, // offset 6
+//!  storage_marker: [u8; 2], // offset 6
 //!  shape: [i64; 8], // offset 8
 //!  strides: [i64; 8], // offset 72
 //!  numel: i64, // offset 136
 //!  data: *f64, // offset 144
+//!  generation: u64, // offset 152
 //!  }
 //!  ```
 
@@ -42,14 +37,15 @@ pub(super) use reduction::TensorResultOp;
 pub(super) use storage::geometry_function;
 
 // ============================================================================
-// Tensor header layout constants (must match VerumTensor in verum_tensor.c)
+// Tensor header layout constants shared by all native tensor kernels
 // ============================================================================
 
 /// Offset of `refcount` (u32) in VerumTensor.
 const OFF_REFCOUNT: u64 = 0;
 /// The two reserved bytes distinguish the tensor producer from source records.
 const OFF_STORAGE_MARKER: u64 = 6;
-const STORAGE_MARKER: [u8; 2] = [0xD6, 0x71];
+// The second byte identifies the incarnation-bearing header layout.
+const STORAGE_MARKER: [u8; 2] = [0xD6, 0x72];
 /// Offset of `dtype` (u8) in VerumTensor.
 const OFF_DTYPE: u64 = 4;
 /// Offset of `ndim` (u8) in VerumTensor.
@@ -62,8 +58,10 @@ const OFF_STRIDES: u64 = 72;
 const OFF_NUMEL: u64 = 136;
 /// Offset of `data` (*f64) in VerumTensor.
 const OFF_DATA: u64 = 144;
+/// Non-reusable generation assigned to the published result.
+const OFF_GENERATION: u64 = 152;
 /// Total size of VerumTensor header.
-const TENSOR_HEADER_SIZE: u64 = 152;
+const TENSOR_HEADER_SIZE: u64 = OFF_GENERATION + 8;
 /// Maximum number of dimensions.
 const TENSOR_MAX_DIMS: u64 = 8;
 
@@ -904,6 +902,13 @@ impl<'ctx> TensorIR<'ctx> {
             func.get_nth_param(2).or_internal("missing param")?,
             "p2_i64",
         )?;
+        // Reserve before allocating. The shared CBGR issuer refuses exhaustion
+        // without wrapping and does not leave a partially allocated tensor.
+        let issuer = self.get_or_declare(
+            module, "verum_cbgr_new_generation", i64_type.fn_type(&[], false),
+        );
+        let generation = builder.build_call(issuer, &[], "tensor_generation").or_llvm_err()?
+            .basic_value_or("tensor generation")?.into_int_value();
         // Allocate header
         let alloc_fn = self.get_or_declare(
             module,
@@ -938,6 +943,7 @@ impl<'ctx> TensorIR<'ctx> {
         builder
             .build_memset(header_ptr, 1, i8_type.const_zero(), header_size)
             .or_llvm_err()?;
+        self.store_header_i64(&builder, header_ptr, OFF_GENERATION, generation, "generation")?;
         // Store refcount = 1
         self.store_header_i32(
             &builder,

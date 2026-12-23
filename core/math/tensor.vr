@@ -235,7 +235,7 @@ public type TensorHandle is {
 };
 
 // A scalar has one element. A zero-length axis makes the tensor empty.
-fn shape_element_count(shape: &[USize]) -> USize {
+public(in core.math) fn shape_element_count(shape: &[USize]) -> USize {
     for axis in 0..shape.len() {
         if shape[axis] == 0 { return 0; }
     }
@@ -396,6 +396,24 @@ public type RuntimeShapedTensor<T> is DynTensor<T>;
 implement<T> DynTensor<T> {
     public(in core.math) fn borrowed_handle(&self) -> &TensorHandle {
         &self.data
+    }
+
+    // Query the opaque kernel receipt directly. Copying a TensorHandle here
+    // would itself retain the allocation and change the owner observation.
+    public(in core.math) fn storage_generation(&self) -> U32 {
+        @vbc(TENSOR_STORAGE_GENERATION, self.data.storage)
+    }
+
+    public(in core.math) fn storage_bytes(&self) -> USize {
+        @vbc(TENSOR_STORAGE_BYTES, self.data.storage)
+    }
+
+    public(in core.math) fn storage_owners(&self) -> USize {
+        @vbc(TENSOR_STORAGE_OWNERS, self.data.storage)
+    }
+
+    public(in core.math) fn snapshot_strides(&self) -> List<ISize> {
+        self.data.strides.clone()
     }
 
     // The generic element type is erased in TensorHandle. Check the allocation
@@ -756,7 +774,7 @@ public type TensorView<T: RealField> is {
 };
 
 // Negating ISize.MIN directly would overflow before the unsigned conversion.
-fn stride_magnitude(step: ISize) -> USize {
+public(in core.math) fn stride_magnitude(step: ISize) -> USize {
     if step < 0 { ((-(step + 1)) as USize) + 1 } else { step as USize }
 }
 
@@ -764,7 +782,7 @@ fn stride_magnitude(step: ISize) -> USize {
 // the axis box. Consume the available distance in each direction. Dividing
 // before multiplying bounds every product, sum and difference, even when
 // the stride is the minimum signed value.
-fn require_view_span(capacity: USize, shape: &[USize], strides: &[ISize], offset: USize) {
+public(in core.math) fn require_view_span(capacity: USize, shape: &[USize], strides: &[ISize], offset: USize) {
     assert(shape.len() == strides.len(), "tensor view stride rank mismatch");
     assert(shape.len() <= 8, "tensor view rank exceeds eight axes");
     let count = shape_element_count(shape);
@@ -3309,7 +3327,7 @@ public(in core.math) fn normalize_axis(axis: ISize, rank: USize) -> USize {
 }
 
 // Get dtype for type T
-fn dtype_of<T: RealField>() -> DType {
+public(in core.math) fn dtype_of<T: RealField>() -> DType {
     if T.id == Float.id { return DType.F64; }
     if T.id == Float32.id { return DType.F32; }
     panic("unsupported real tensor element type")

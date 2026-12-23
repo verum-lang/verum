@@ -15026,6 +15026,12 @@ pub enum TensorGeometryField {
     Extent = 2,
     /// Signed stride of an existing axis, in elements.
     Stride = 3,
+    /// Non-reusable incarnation issued for this kernel result.
+    Generation = 4,
+    /// Allocated payload bytes, excluding the descriptor.
+    StorageBytes = 5,
+    /// Owners of the payload allocation at the instant of the read.
+    StorageOwners = 6,
 }
 
 impl TensorGeometryField {
@@ -15033,7 +15039,9 @@ impl TensorGeometryField {
     pub fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             0 => Some(Self::Rank), 1 => Some(Self::Dtype),
-            2 => Some(Self::Extent), 3 => Some(Self::Stride), _ => None,
+            2 => Some(Self::Extent), 3 => Some(Self::Stride),
+            4 => Some(Self::Generation), 5 => Some(Self::StorageBytes),
+            6 => Some(Self::StorageOwners), _ => None,
         }
     }
 

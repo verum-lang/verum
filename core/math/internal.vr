@@ -227,9 +227,10 @@ public fn ptr_alignment(ptr: USize) -> USize {
 // CBGR Internals
 // =============================================================================
 
-//Get raw generation counter from tensor
+/// Generation issued for this kernel result. The tensor descriptor keeps
+/// this number independently of the lifetime of a particular borrow.
 public fn cbgr_generation<T>(t: &DynTensor<T>) -> U32 {
-    @vbc(CBGR_GET_GENERATION, t)
+    t.storage_generation()
 }
 
 // Manually advance generation (DANGEROUS)
@@ -286,11 +287,10 @@ public type TapeOp is
     | BatchNorm { running_mean: TensorId, running_var: TensorId }
     | Custom { name: Text, saved_tensors: List<TensorId> };
 
-//Get tensor ID for gradient tracking
-@stub_runtime(TENSOR_GET_ID)
+/// Opaque identity scoped to this runtime. An ordinary value copy preserves it.
+/// A new kernel result has its own generation, even when sharing data.
 public fn tensor_id<T>(t: &DynTensor<T>) -> TensorId {
-    let _ = t;
-    panic("TENSOR_GET_ID is not implemented in this runtime")
+    t.storage_generation() as U64
 }
 
 //Get accumulated gradient for a tensor
@@ -391,26 +391,37 @@ public fn reset_instruction_count() {
     @vbc(DEBUG_RESET_INSTRUCTION_COUNT);
 }
 
-//Dump tensor storage info
-@stub_runtime(TENSOR_DEBUG_INFO)
+/// Take an owned snapshot without retaining tensor data. The byte count is
+/// physical capacity and can exceed the logical size for views or widened
+/// native lanes. The owner count is a transient observation. An empty tensor
+/// with no allocated payload reports zero bytes and zero payload owners.
 public fn tensor_debug_info<T>(t: &DynTensor<T>) -> TensorDebugInfo {
-    let _ = t;
-    panic("TENSOR_DEBUG_INFO is not implemented in this runtime")
+    let generation = cbgr_generation(t);
+    let ref_count = t.storage_owners();
+    TensorDebugInfo {
+        id: generation as U64,
+        dtype: t.dtype(),
+        shape: t.shape().to_list(),
+        strides: t.snapshot_strides(),
+        device: t.device(),
+        storage_size: t.storage_bytes(),
+        is_contiguous: t.is_contiguous(),
+        generation,
+        ref_count,
+    }
 }
 
-//Debug information for a tensor
+/// Owned metadata. No addresses or reference capabilities escape the borrow.
 public type TensorDebugInfo is {
-    id: U64,
-    dtype: DType,
-    shape: List<USize>,
-    strides: List<ISize>,
-    device: Device,
-    storage_ptr: U64,
-    storage_size: USize,
-    is_contiguous: Bool,
-    generation: U32,
-    epoch_caps: U16,
-    ref_count: USize,
+    public id: TensorId,
+    public dtype: DType,
+    public shape: List<USize>,
+    public strides: List<ISize>,
+    public device: Device,
+    public storage_size: USize,
+    public is_contiguous: Bool,
+    public generation: U32,
+    public ref_count: USize,
 };
 
 // =============================================================================

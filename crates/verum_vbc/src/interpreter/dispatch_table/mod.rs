@@ -1082,8 +1082,13 @@ const _: () = assert!(
 /// alone, each stranding its `TensorData` for the process lifetime).
 pub(crate) fn alloc_tensor_value(
     state: &mut InterpreterState,
-    handle: super::tensor::TensorHandle,
+    mut handle: super::tensor::TensorHandle,
 ) -> InterpreterResult<Value> {
+    // Issue per kernel result, including a new view on shared storage.
+    // CopyTyped retains the original incarnation via TensorHandle::try_retain.
+    handle.generation = state.try_next_cbgr_generation().ok_or_else(|| InterpreterError::Panic {
+        message: "CBGR generation space exhausted".into(),
+    })?;
     let obj = state.heap.alloc_tensor(handle)?;
     state.record_allocation();
     Ok(Value::from_ptr(obj.as_ptr() as *mut u8))
