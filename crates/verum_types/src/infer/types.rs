@@ -6404,8 +6404,17 @@ fn substitute_refinement_binder(
             );
         }
 
-        // Lossless exactly when the proven range fits the representable window.
-        lo >= -EXACT && hi <= EXACT
+        // Beyond the consecutive integer window a single known integer can
+        // still be exact. Count significant bits after removing powers of two.
+        // Floating round trips would incorrectly accept a saturating cast.
+        if lo > hi {
+            return false;
+        }
+        if lo >= -EXACT && hi <= EXACT {
+            return true;
+        }
+        let bits = lo.unsigned_abs();
+        lo == hi && u128::BITS - bits.leading_zeros() - bits.trailing_zeros() <= f64::MANTISSA_DIGITS
     }
 
     /// Narrow `[lo, hi]` using literal comparisons over `var` found in a
@@ -6746,14 +6755,10 @@ fn substitute_refinement_binder(
                 }
                 self.emit_diagnostic(
                     DiagnosticBuilder::warning()
-                        .message(format!(
-                            "implicit cast from `{}` to `{}` may lose precision\n  \
-                             help: use `.to_f64()` explicitly if this is intentional\n  \
-                             note: integers larger than 2^53 cannot be represented exactly in IEEE 754 doubles",
-                            from_ty, to_ty
-                        ))
-                        // `check_cast` has the cast's span; a builder without it
-                        // renders positionless.
+                        .code("W0508")
+                        .message(format!("cast from `{from_ty}` to `{to_ty}` may lose precision"))
+                        .add_note("Float represents every integer from -2^53 through 2^53 exactly. Outside this range adjacent integers may round to the same value.")
+                        .help("Keep the calculation in integers when exactness matters, or check the input range before converting to Float.")
                         .span(span_to_line_col(span))
                         .build()
                 );

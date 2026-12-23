@@ -5,7 +5,7 @@ use verum_diagnostics::Severity;
 use verum_fast_parser::Parser;
 use verum_types::infer::TypeChecker;
 
-fn warnings(source: &str) -> List<Text> {
+fn diagnostics(source: &str) -> List<verum_diagnostics::Diagnostic> {
     let module = Parser::new(source).parse_module().expect("source parses");
     let mut checker = TypeChecker::new();
     checker.register_primitives();
@@ -32,11 +32,52 @@ fn warnings(source: &str) -> List<Text> {
         .filter(|d| d.severity() == Severity::Error)
         .collect();
     assert!(errors.is_empty(), "{errors:?}");
-    diagnostics
+    diagnostics.clone()
+}
+
+fn warnings(source: &str) -> List<Text> {
+    diagnostics(source)
         .iter()
         .filter(|d| d.severity() == Severity::Warning)
         .map(|d| Text::from(d.message()))
         .collect()
+}
+
+#[test]
+fn uncertain_integer_cast_has_structured_range_guidance() {
+    for ty in ["USize", "Int", "UInt64"] {
+        let source = format!("fn measure(n: {ty}) -> Float {{ n as Float }}");
+        let diagnostics = diagnostics(&source);
+        let mut cast = diagnostics.iter().filter(|d| d.code() == Some("W0508"));
+        let warning = cast.next().unwrap_or_else(|| panic!("{source}: {diagnostics:?}"));
+        assert!(cast.next().is_none());
+        assert_eq!(warning.severity(), Severity::Warning);
+        assert!(warning.primary_span().is_some());
+        assert!(warning.message().contains("may lose precision"));
+        assert!(!warning.message().contains("implicit"));
+        assert!(!warning.message().contains("to_f64"));
+        assert!(warning.helps().iter().any(|h| h.message.contains("integers")));
+        assert!(warning.notes().iter().any(|n| n.message.contains("2^53")));
+    }
+}
+
+#[test]
+fn integer_constants_above_the_consecutive_window_need_exact_significands() {
+    for (value, expected) in [
+        ("9007199254740992", false),
+        ("9007199254740993", true),
+        ("9007199254740994", false),
+        ("18014398509481986", true),
+        ("18014398509481988", false),
+        ("9223372036854775807", true),
+    ] {
+        let source = format!("fn measure() -> Float {{ {value} as Float }}");
+        assert_eq!(
+            diagnostics(&source).iter().any(|d| d.code() == Some("W0508")),
+            expected,
+            "{source}"
+        );
+    }
 }
 
 #[test]
