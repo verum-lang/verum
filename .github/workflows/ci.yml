@@ -680,11 +680,29 @@ jobs:
           shared-key: vcs-runner
 
       - name: Build Verum CLI with the standard library
+        id: compile_cli
+        env:
+          VERUM_BAKE_REPORT_ALL: "1"
         shell: bash
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/verum-release.log"
           CARGO_TERM_COLOR=never cargo build -p verum_cli --release --locked 2>&1 | tee "$log"
+
+      - name: Report failed stdlib compilation
+        if: failure() && steps.compile_cli.outcome == 'failure'
+        shell: bash
+        run: |
+          python3 -B scripts/ci/report_stdlib_failure.py "$RUNNER_TEMP/verum-release.log" \
+            --output "$RUNNER_TEMP/stdlib-failure.json" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Save failed stdlib diagnostics
+        if: failure() && steps.compile_cli.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stdlib-failure
+          path: ${{ runner.temp }}/stdlib-failure.json
+          if-no-files-found: warn
 
       - name: Measure source diagnostics independently of archive availability
         id: stdlib_sources

@@ -113,8 +113,10 @@ jobs:
           cargo test --locked -p verum_common --test memory_ceiling_aborts --target "$target"
 
       - name: Build verum
+        id: compile_cli
         shell: bash
         env:
+          VERUM_BAKE_REPORT_ALL: "1"
           OPENSSL_NO_VENDOR: "0"
           OPENSSL_STATIC: "1"
           LIBGIT2_NO_VENDOR: "0"
@@ -123,7 +125,25 @@ jobs:
           set -euo pipefail
           log="$RUNNER_TEMP/verum-release.log"
           CARGO_TERM_COLOR=never cargo build --release --locked -p verum_cli --target ${{ matrix.triple }} 2>&1 | tee "$log"
-          python3 -B scripts/ci/summarize_stdlib_build.py "$log" --check --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Report failed stdlib compilation
+        if: failure() && steps.compile_cli.outcome == 'failure'
+        shell: bash
+        run: |
+          python3 -B scripts/ci/report_stdlib_failure.py "$RUNNER_TEMP/verum-release.log" \
+            --output "$RUNNER_TEMP/stdlib-failure.json" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Save failed stdlib diagnostics
+        if: failure() && steps.compile_cli.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stdlib-failure-${{ matrix.triple }}
+          path: ${{ runner.temp }}/stdlib-failure.json
+          if-no-files-found: warn
+
+      - name: Require complete stdlib archive availability
+        shell: bash
+        run: python3 -B scripts/ci/summarize_stdlib_build.py "$RUNNER_TEMP/verum-release.log" --check --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke test
         shell: bash
