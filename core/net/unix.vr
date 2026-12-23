@@ -2,7 +2,7 @@
 // net/unix.vr — AF_UNIX / Unix-domain sockets
 // =============================================================================
 // Layer: 5 (Network)
-// Dependencies: core, io, net/addr, sys/{linux,darwin}
+// Dependencies: core, io, net/addr, sys/{linux,darwin,windows}
 // =============================================================================
 //
 
@@ -27,8 +27,9 @@
 // - Linux: full support including abstract namespace (`\0`-prefixed path),
 //  SO_PEERCRED for peer UID/GID/PID.
 // - macOS: filesystem paths only; LOCAL_PEERCRED for peer cred.
-// - Windows: AF_UNIX supported since Windows 10 1803. Minimal support;
-//  gated behind `@cfg(feature = "windows_unix_sockets")`.
+// - Windows: filesystem paths on the Winsock AF_UNIX stream provider.
+//   Socket creation returns an OS error if the provider is unavailable.
+//   Peer credentials and descriptor passing are not available.
 //
 
 // =============================================================================
@@ -50,12 +51,39 @@ mount core.async.async_iterator.{AsyncIterator};
 mount core.async.cancellation.{CancellationToken, CancellationError};
 mount core.net.readiness.AsyncIoReady;
 mount core.sys.common.{FileDesc, OSError};
+mount core.sys.error.OSErrorKind;
+
+@cfg(target_os = "linux")
+mount core.sys.linux.errno.{EINPROGRESS as CONNECT_PENDING, ENAMETOOLONG, EADDRINUSE};
+@cfg(target_os = "macos")
+mount core.sys.darwin.errno.{EINPROGRESS as CONNECT_PENDING, ENAMETOOLONG, EADDRINUSE};
+@cfg(target_os = "windows")
+mount core.sys.windows.winerror.WSAEWOULDBLOCK as CONNECT_PENDING;
+
+@cfg(target_os = "windows")
+mount core.sys.windows.winsock2.{
+    winsock_socket as socket,
+    winsock_connect as connect,
+    winsock_bind as bind,
+    winsock_listen as listen,
+    winsock_accept4 as accept4,
+    winsock_send as send,
+    winsock_recv as recv,
+    winsock_shutdown as shutdown,
+    winsock_close as close,
+    set_nonblocking, getsockopt_error,
+    AF_UNIX, SOCK_STREAM, SOCK_CLOEXEC, SOCK_NONBLOCK, MSG_DONTWAIT,
+};
+
+// Winsock send/recv do not take a POSIX SIGPIPE suppression flag.
+@cfg(target_os = "windows")
+const MSG_NOSIGNAL: Int = 0;
 
 @cfg(target_os = "linux")
 mount core.sys.linux.syscall.{
     socket, connect, bind, listen, accept, accept4,
     send, recv, shutdown, close,
-    set_nonblocking, set_reuseaddr,
+    set_nonblocking, set_reuseaddr, getsockopt_error,
     syscall_raw, SYS_SENDMSG, SYS_RECVMSG,
     AF_UNIX, SOCK_STREAM, SOCK_CLOEXEC, SOCK_NONBLOCK,
     MSG_NOSIGNAL, MSG_DONTWAIT, SOL_SOCKET, SO_PEERCRED,
@@ -75,6 +103,7 @@ mount core.sys.darwin.libsystem.{
     safe_recv as sys_recv,
     safe_shutdown as sys_shutdown,
     safe_close as sys_close,
+    safe_getsockopt_error as getsockopt_error,
     safe_set_nonblocking, safe_set_reuseaddr, safe_set_nosigpipe,
     AF_UNIX, SOCK_STREAM,
     MSG_DONTWAIT, SOL_SOCKET, stream_message_darwin,
@@ -95,53 +124,24 @@ public type UnixError is
     | PeerClosed;
 
 implement UnixError {
-    /// Map a POSIX errno into the closest typed `UnixError`
-    /// variant. POSIX-stable codes match identically on
-    /// Linux and Darwin; codes that diverge between
-    /// platforms (ECONNRESET, ENOTCONN, ENAMETOOLONG) are
-    /// gated by @cfg matches that ship the per-platform
-    /// integer values. Unknown errnos fall through to
-    /// `UnixError.IoFailure(<formatted>)` so the caller still sees the
-    /// raw code in the message.
+    /// Interpret the native error in its target's code domain. Preserve
+    /// the original number when the socket API has no matching variant.
     public fn from_os_error(e: OSError) -> UnixError {
-        // POSIX-stable mappings — same integer values on
-        // Linux and Darwin.
-        match e.code {
-            1 => return UnixError.PermissionDenied,             // EPERM
-            2 => return UnixError.NotFound(f"{e}"),             // ENOENT
-            13 => return UnixError.PermissionDenied,            // EACCES
-            17 => return UnixError.PathInUse(f"{e}"),           // EEXIST
-            32 => return UnixError.PeerClosed,                  // EPIPE — write to closed peer
-            _ => {}
-        }
-
-        // Platform-specific mappings — codes that drift.
-        @cfg(target_os = "linux")
+        @cfg(any(target_os = "linux", target_os = "macos"))
         {
-            match e.code {
-                36  => return UnixError.PathTooLong {           // ENAMETOOLONG
-                    limit: SUN_PATH_MAX,
-                    actual: 0,
-                },
-                104 => return UnixError.PeerClosed,             // ECONNRESET
-                107 => return UnixError.PeerClosed,             // ENOTCONN
-                _ => {}
+            if e.code == EADDRINUSE { return UnixError.PathInUse(f"{e}"); }
+            if e.code == ENAMETOOLONG {
+                return UnixError.PathTooLong { limit: SUN_PATH_MAX, actual: 0 };
             }
         }
-        @cfg(target_os = "macos")
-        {
-            match e.code {
-                63 => return UnixError.PathTooLong {            // ENAMETOOLONG
-                    limit: SUN_PATH_MAX,
-                    actual: 0,
-                },
-                54 => return UnixError.PeerClosed,              // ECONNRESET
-                57 => return UnixError.PeerClosed,              // ENOTCONN
-                _ => {}
-            }
+        match e.kind() {
+            OSErrorKind.PermissionDenied => UnixError.PermissionDenied,
+            OSErrorKind.NotFound => UnixError.NotFound(f"{e}"),
+            OSErrorKind.AlreadyExists => UnixError.PathInUse(f"{e}"),
+            OSErrorKind.ConnectionReset | OSErrorKind.NotConnected | OSErrorKind.BrokenPipe =>
+                UnixError.PeerClosed,
+            _ => UnixError.IoFailure(f"{e}"),
         }
-
-        UnixError.IoFailure(f"{e}")
     }
 
     /// Preserve the error kind and available detail for I/O consumers.
@@ -307,7 +307,19 @@ fn serialize_unix_addr(path: &Text, addr: &mut [Byte; 110]) -> Result<Int, UnixE
         i = i + 1;
     }
     if !abstract_name { addr[2 + count] = 0; }
-    Result.Ok(len)
+    // WinSock SOCKADDR_UN is a little-endian u16 family followed by
+    // 108 UTF-8 bytes including the terminator. Pass the complete object.
+    @cfg(target_os = "windows")
+    {
+        let mut pad = len;
+        while pad < 110 {
+            addr[pad] = 0;
+            pad += 1;
+        }
+        return Result.Ok(110);
+    }
+    @cfg(not(target_os = "windows"))
+    return Result.Ok(len);
 }
 
 // =============================================================================
@@ -361,20 +373,18 @@ implement UnixStream {
         @cfg(target_os = "macos")
         let r = sys_connect(fd, ptr, len);
 
-        // AF_UNIX connect is usually synchronous on the kernel side, but
-        // on Linux EINPROGRESS is still possible under very high server
-        // load — handle it by waiting for write-readiness.
+        // A writable socket can also signal a failed connect. Keep the
+        // descriptor owned across suspension and check the actual SO_ERROR.
+        let stream = UnixStream { fd, peer_path: Maybe.Some(path.clone()) };
         match r {
-            Result.Ok(()) => Result.Ok(UnixStream { fd: fd, peer_path: Maybe.Some(path.clone()) }),
-            Result.Err(e) if e.code == 115 /* EINPROGRESS */ => {
-                AsyncIoReady.writable(fd).await;
-                Result.Ok(UnixStream { fd: fd, peer_path: Maybe.Some(path.clone()) })
+            Result.Ok(()) => {},
+            Result.Err(e) if e.code == CONNECT_PENDING => {
+                AsyncIoReady.writable(stream.fd).await;
+                check_connect_result(getsockopt_error(stream.fd))?;
             }
-            Result.Err(e) => {
-                close_fd(fd);
-                Result.Err(UnixError.from_os_error(e))
-            }
+            Result.Err(e) => return Result.Err(UnixError.from_os_error(e)),
         }
+        Result.Ok(stream)
     }
 
     /// Peer path (from connect/accept) if known.
@@ -814,6 +824,14 @@ implement<'a> AsyncIterator for UnixIncoming<'a> {
 // =============================================================================
 // Internal helpers
 // =============================================================================
+
+fn check_connect_result(status: Result<Int, OSError>) -> Result<(), UnixError> {
+    match status {
+        Result.Ok(0) => Result.Ok(()),
+        Result.Ok(code) => Result.Err(UnixError.from_os_error(OSError.from_code(code))),
+        Result.Err(error) => Result.Err(UnixError.from_os_error(error)),
+    }
+}
 
 fn create_unix_socket(nonblocking: Bool) -> Result<FileDesc, UnixError> {
     @cfg(any(target_os = "linux", target_os = "windows"))

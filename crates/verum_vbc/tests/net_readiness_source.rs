@@ -254,3 +254,192 @@ fn shared_readiness_does_not_become_a_public_or_cog_wide_api() {
         );
     }
 }
+
+// Run the target-selected pure parts of the transport. No host WinSock or
+// foreign DLL is needed to reject a bad path or a failed completion.
+#[allow(dead_code)]
+#[path = "support/checked_stdlib.rs"]
+mod checked_stdlib;
+#[allow(dead_code)]
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
+
+fn windows_unix_image(triple: &str) -> VbcModule {
+    use verum_ast::{FileId, cfg::TargetConfig};
+    use verum_fast_parser::FastParser;
+
+    let specs = [
+        ("base/mod.vr", "Maybe Result Text"),
+        ("base/maybe.vr", "Maybe mount:Result"),
+        ("base/result.vr", "Result mount:Maybe"),
+        ("intrinsics/runtime/text.vr", "text_as_bytes"),
+        ("text/text.vr", "Text Text.as_bytes mount:text_as_bytes"),
+        ("sys/windows/winerror.vr", "*const"),
+        ("sys/windows/winsock2.vr", "AF_UNIX MSG_DONTWAIT"),
+        (
+            "sys/error.vr",
+            "native_error_kind native_error_message OSErrorKind",
+        ),
+        (
+            "sys/common.vr",
+            "OSError OSError.from_code OSError.kind mount:OSErrorKind mount:native_error_kind mount:native_error_message",
+        ),
+        (
+            "net/unix.vr",
+            "UnixError UnixError.from_os_error serialize_unix_addr SUN_PATH_MAX check_connect_result MSG_NOSIGNAL mount:OSErrorKind mount:OSError mount:CONNECT_PENDING mount:AF_UNIX mount:MSG_DONTWAIT",
+        ),
+    ];
+    let target = TargetConfig::for_target(triple);
+    let mut units: List<_> = specs
+        .iter()
+        .enumerate()
+        .map(|(index, (file, names))| {
+            let mut unit = selected_stdlib::source_unit(file, names, index);
+            if *file == "sys/windows/winsock2.vr" {
+                // These address and flag constants have no imports.
+                unit.items.retain(|i| !matches!(i.kind, ItemKind::Mount(_)));
+            }
+            if *file == "net/unix.vr" {
+                let probe = FastParser::new()
+                    .parse_module_str(WINDOWS_UNIX_PROBE, FileId::new(200))
+                    .unwrap();
+                unit.items.extend(probe.items);
+            }
+            unit
+        })
+        .collect();
+    checked_stdlib::check_pure_declarations_for_target(&mut units, target.clone());
+    let refs: List<_> = units.iter().collect();
+    let mut generator =
+        VbcCodegen::with_config(CodegenConfig::new("").with_target(target).with_validation());
+    generator.initialize();
+    generator.collect_unit_declarations(&refs).unwrap();
+    generator.resolve_pending_imports();
+    generator
+        .compile_unit_items(&refs, ItemFailurePolicy::Strict)
+        .unwrap();
+    let mut image = generator.finalize_module().unwrap();
+    image.resolve_protocol_dispatch();
+    image
+}
+
+const WINDOWS_UNIX_PROBE: &str = r#"
+    fn probe_windows_unix() -> Int {
+        let mut bytes: [Byte; 110] = [255_u8; 110];
+        let path = "C:\\é";
+        match serialize_unix_addr(&path, &mut bytes) {
+            Result.Ok(110) => {},
+            _ => return 1,
+        }
+        if bytes[0] != 1 || bytes[1] != 0 || bytes[2] != 67 || bytes[3] != 58 ||
+           bytes[4] != 92 || bytes[5] != 195 || bytes[6] != 169 { return 2; }
+        let mut i = 7;
+        while i < 110 {
+            if bytes[i] != 0 { return 3; }
+            i += 1;
+        }
+        let invalid = "a\0b";
+        match serialize_unix_addr(&invalid, &mut bytes) {
+            Result.Err(UnixError.InvalidPath(_)) => {},
+            _ => return 4,
+        }
+        let long = "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456é";
+        match serialize_unix_addr(&long, &mut bytes) {
+            Result.Err(UnixError.PathTooLong { limit, actual }) if limit == 108 && actual == 109 => {},
+            _ => return 5,
+        }
+        if CONNECT_PENDING != 10035 || MSG_NOSIGNAL != 0 || MSG_DONTWAIT != 0 { return 6; }
+        match check_connect_result(Result.Ok(0)) {
+            Result.Ok(()) => {},
+            _ => return 7,
+        }
+        // SO_ERROR reports WSAECONNRESET despite a successful getsockopt.
+        match check_connect_result(Result.Ok(10054)) {
+            Result.Err(UnixError.PeerClosed) => {},
+            _ => return 8,
+        }
+        // The query itself failed with WSAEACCES.
+        match check_connect_result(Result.Err(OSError.from_code(10013))) {
+            Result.Err(UnixError.PermissionDenied) => {},
+            _ => return 9,
+        }
+        73
+    }
+"#;
+
+#[test]
+fn windows_unix_address_and_pending_connect_use_the_selected_abi() {
+    for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        let direct = windows_unix_image(target);
+        let bytes = verum_vbc::serialize::serialize_module(&direct).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        for (stage, image) in [("direct", direct), ("wire", wire)] {
+            let probe = image
+                .find_function_by_name("core.net.unix.probe_windows_unix")
+                .unwrap();
+            let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+            vm.run_global_ctors().unwrap();
+            let actual = vm.execute_function(probe).unwrap();
+            assert_eq!(actual.try_as_i64(), Some(73), "{stage}: {target}");
+        }
+    }
+}
+
+#[test]
+fn windows_unix_mounts_preserve_even_same_signature_operations() {
+    use verum_ast::{
+        cfg::{CfgEvaluator, TargetConfig},
+        decl::MountTreeKind,
+    };
+    let module = parse(include_str!("../../../core/net/unix.vr"));
+    let expected = [
+        ("socket", "winsock_socket"),
+        ("connect", "winsock_connect"),
+        ("bind", "winsock_bind"),
+        ("listen", "winsock_listen"),
+        ("accept4", "winsock_accept4"),
+        ("send", "winsock_send"),
+        ("recv", "winsock_recv"),
+        ("shutdown", "winsock_shutdown"),
+        ("close", "winsock_close"),
+        ("set_nonblocking", "set_nonblocking"),
+        ("getsockopt_error", "getsockopt_error"),
+        ("AF_UNIX", "AF_UNIX"),
+        ("MSG_DONTWAIT", "MSG_DONTWAIT"),
+        ("SOCK_STREAM", "SOCK_STREAM"),
+        ("SOCK_NONBLOCK", "SOCK_NONBLOCK"),
+        ("SOCK_CLOEXEC", "SOCK_CLOEXEC"),
+    ];
+    for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        let selected =
+            CfgEvaluator::with_config(TargetConfig::for_target(target)).filter_items(&module.items);
+        let mut actual = verum_common::Set::new();
+        for item in &selected {
+            let ItemKind::Mount(import) = &item.kind else {
+                continue;
+            };
+            let MountTreeKind::Nested { prefix, trees } = &import.tree.kind else {
+                continue;
+            };
+            for entry in trees {
+                let MountTreeKind::Path(path) = &entry.kind else {
+                    continue;
+                };
+                let name = path.last_segment_name();
+                let local = entry.alias.as_ref().map_or(name, |alias| alias.as_str());
+                if let Some(&(_, provider)) =
+                    expected.iter().find(|&&(binding, _)| binding == local)
+                {
+                    assert_eq!(
+                        prefix.to_string(),
+                        "core::sys::windows::winsock2",
+                        "{target}: {local}"
+                    );
+                    assert_eq!(name, provider, "{target}: {local}");
+                    assert!(actual.insert(local), "duplicate binding {local}");
+                }
+            }
+        }
+        assert_eq!(actual.len(), expected.len(), "{target}: {actual:?}");
+    }
+}

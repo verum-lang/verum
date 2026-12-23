@@ -951,14 +951,24 @@ jobs:
 
       # Host-only baking cannot detect drift in the other OS branches.
       # Check the actual declarations, including architecture-specific syscalls.
-      - name: Check common OS services, filesystem watchers and interrupt types across targets
+      - name: Check OS service declarations and their consumers across targets
         timeout-minutes: 5
         run: |
           for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu \
                         aarch64-apple-darwin x86_64-apple-darwin \
                         aarch64-pc-windows-msvc x86_64-pc-windows-msvc; do
-            ./target/release/verum stdlib check --target "$target" --threads 1 \
-              core.sys.common core.sys.fs_watch core.sys.interrupt
+            case "$target" in
+              *-windows-*) platform=(core.sys.windows core.sys.windows.kernel32 core.sys.windows.winsock2
+                core.database.sqlite.native.l0_vfs.win32_vfs) ;;
+              *) platform=(core.database.sqlite.native.l0_vfs.posix_vfs) ;;
+            esac
+            ./target/release/verum stdlib check --target "$target" --threads 1 --stdlib-path core \
+              core.sys.common core.sys.fs_watch core.sys.interrupt core.sys.init \
+              core.io.file core.io.fs core.net.unix "${platform[@]}" \
+              core.database.sqlite.native.l0_vfs core.database.sqlite.native.l0_vfs.file_vfs \
+              core.database.sqlite.native.l0_vfs.registry core.database.sqlite.native.l0_vfs.locking \
+              core.database.sqlite.native.l1_pager.pager core.database.sqlite.native.l1_pager.wal_writer \
+              core.database.sqlite.native.l1_pager.vfs_injection
           done
 
       - name: Audit CLI proof authority

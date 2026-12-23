@@ -94,10 +94,15 @@ pub(super) fn check_pure_declarations_for_target(
                             }
                             return false;
                         }
+                        // OSError.kind returns the separately re-exported type.
+                        // Its implementation calls the grouped error helpers.
                         owner == "core.sys.error"
                             || (owner == "core.sys.common"
-                                && matches!(&m.tree.kind,
-                    MountTreeKind::Nested { prefix, .. } if prefix.last_segment_name() == "error"))
+                                && match &m.tree.kind {
+                                    MountTreeKind::Path(path) => path.last_segment_name() == "OSErrorKind",
+                                    MountTreeKind::Nested { prefix, .. } => prefix.last_segment_name() == "error",
+                                    _ => false,
+                                })
                     }
                     _ => false,
                 }

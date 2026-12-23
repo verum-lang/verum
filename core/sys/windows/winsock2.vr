@@ -48,6 +48,8 @@ mount core.intrinsics.spin_hint;
 // =============================================================================
 
 /// Address families
+// WinSock ADDRESS_FAMILY (ws2def.h). SOCKADDR_UN adds a 108-byte path.
+public const AF_UNIX: Int = 1;
 public const AF_INET: Int = 2;
 public const AF_INET6: Int = 23;    // Windows AF_INET6
 
