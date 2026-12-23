@@ -1673,6 +1673,8 @@ pub enum OpcodeType {
     ByteArray32,
     /// Timestamp counter and auxiliary value returned as `(UInt64, UInt32)`.
     RdtscpPair,
+    /// One snapshot of the three reference tiers.
+    ReferenceCounts,
     /// Concrete scalar matching this exact type ID.
     Scalar(crate::types::TypeId),
     /// Mutable Tier 0 reference to a `Text` value.
@@ -1713,6 +1715,7 @@ impl OpcodeType {
         use crate::types::{CbgrTier, Mutability, TypeId, TypeRef};
         match (self, result) {
             (Self::RdtscpPair, Some(actual)) => *actual == crate::target::rdtscp_result(),
+            (Self::ReferenceCounts, Some(actual)) => *actual == crate::instruction::reference_counts_type(),
             (Self::ByteArray32, Some(TypeRef::Array { element, length: 32 })) =>
                 **element == TypeRef::Concrete(TypeId::BYTE),
             (Self::Scalar(TypeId::TEXT), Some(TypeRef::Concrete(id))) =>
@@ -1747,6 +1750,7 @@ impl OpcodeType {
     fn name(self) -> &'static str {
         match self {
             Self::RdtscpPair => "(UInt64, UInt32)",
+            Self::ReferenceCounts => "(UInt64, UInt64, UInt64)",
             Self::ByteArray32 => "[Byte; 32]",
             Self::Scalar(id) => id.well_known_name().expect("fixed scalar has a source name"),
             Self::MutableText => "&mut Text",
@@ -1836,6 +1840,8 @@ impl Intrinsic {
             CodegenStrategy::SystemRegisters(SysSubOpcode::ArgumentBytes) => Some((&[INT], ByteSlice)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::EnvironmentBytes) => Some((&[], ByteList)),
             CodegenStrategy::Rdtscp => Some((&[], OpcodeType::RdtscpPair)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::CbgrGetStats) =>
+                Some((&[], OpcodeType::ReferenceCounts)),
             CodegenStrategy::LinuxSignal(_) => Some((&[INT], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::CharGeneralCategory) => Some((&[Scalar(TypeId::CHAR)], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned) =>
@@ -2183,9 +2189,11 @@ impl Intrinsic {
             // Both tiers read OS entropy on the calling thread. The draw
             // observes external state and can block or fail.
             | CodegenStrategy::InlineSequence(InlineSequenceId::RandomU64)
-            // Both tiers read the calling thread's identifier without
-            // entering a scheduler or invoking a callback.
-            | CodegenStrategy::InlineSequence(InlineSequenceId::SysGettid)
+            // These observations neither suspend nor invoke a callback.
+            // They still read state, so they cannot be treated as pure.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::SysGetpid | InlineSequenceId::SysGettid | InlineSequenceId::CbgrGetStats,
+            )
             // Tape recording and reverse replay run to completion on the
             // caller's stack. They may allocate, change tape state or fail.
             | CodegenStrategy::DirectOpcode(Opcode::GradBegin | Opcode::GradEnd)
@@ -13762,12 +13770,12 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     Intrinsic {
         name: "CBGR_GET_STATS",
         category: IntrinsicCategory::Cbgr,
-        hints: &[IntrinsicHint::Pure],
+        hints: &[IntrinsicHint::SideEffect, IntrinsicHint::Alloc],
         param_count: 0,
-        return_count: 1, // stats structure
+        return_count: 1,
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::CbgrGetStats),
         mlir_op: Some("verum.cbgr_get_stats"),
-        doc: "Get CBGR runtime statistics",
+        doc: "Snapshot managed, checked and unsafe reference instruction counts as a tuple of three U64 values",
     },
     Intrinsic {
         name: "cbgr_alloc",

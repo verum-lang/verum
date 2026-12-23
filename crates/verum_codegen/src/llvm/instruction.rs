@@ -24688,6 +24688,10 @@ fn lower_cbgr_extended<'ctx>(
     sub_op: u8,
     operands: &[u8],
 ) -> Result<()> {
+    use verum_vbc::instruction::CbgrSubOpcode;
+    let op = CbgrSubOpcode::from_byte(sub_op).ok_or_else(|| {
+        LlvmLoweringError::unsupported(format!("unknown CBGR sub-opcode {sub_op:#04x}"))
+    })?;
     if let Some([dst, src]) = place_alias(sub_op, operands)? {
         lower_value_identity(ctx, dst, src)?;
         ctx.record_reference_site(super::native_call::ReferenceSiteKind::PassthroughOutput {
@@ -26269,7 +26273,7 @@ fn lower_cbgr_extended<'ctx>(
         }
 
         // ====================================================================
-        // CBGR Management (0x50-0x55)
+        // CBGR Management
         // ====================================================================
         0x50 => {
             // NewGeneration — allocate new generation counter
@@ -26343,13 +26347,18 @@ fn lower_cbgr_extended<'ctx>(
             // BypassBegin | BypassEnd — no-op in AOT (validation not enforced)
             Ok(())
         }
-        0x55 => {
-            // GetStats — return 0 (no stats in AOT)
-            if operands.len() < 1 {
-                return Ok(());
+        _ if op == CbgrSubOpcode::GetStats => {
+            let dst = verum_vbc::encoding::decode_cbgr_stats_destination(operands, &mut 0)
+                .map_err(|err| LlvmLoweringError::unsupported(err.to_string()))?;
+            if ctx.body_register_count.is_none_or(|count| dst.0 >= count) {
+                return Err(LlvmLoweringError::unsupported("invalid CBGR statistics destination"));
             }
-            let dst = op_reg(operands, 0);
-            ctx.set_register(dst, ctx.types().i64_type().const_zero().into());
+            // Take all three samples before allocating the ordinary VBC tuple.
+            let values = ctx.execution_counters.read_references(ctx)?;
+            let tuple = RuntimeLowering::new(ctx.llvm_context())
+                .lower_pack(ctx.builder(), ctx.get_module(), &values)?;
+            ctx.set_register(dst.0, tuple.into());
+            ctx.set_tuple_element_types(dst.0, vec![TypeRef::Concrete(TypeId::U64); 3]);
             Ok(())
         }
         0x56 => {
@@ -32692,7 +32701,7 @@ fn lower_sys_extended<'ctx>(
             if cursor != operands.len() {
                 return Err(LlvmLoweringError::unsupported("trailing instruction counter operands"));
             }
-            let counter = ctx.execution_counter.ok_or_else(|| {
+            let counter = ctx.execution_counters.instructions.ok_or_else(|| {
                 LlvmLoweringError::internal("missing native instruction counter instrumentation")
             })?;
             if op == SysSubOpcode::DebugInstructionCount {

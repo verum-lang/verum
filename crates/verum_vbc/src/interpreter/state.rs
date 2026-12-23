@@ -2767,22 +2767,18 @@ pub struct ExecutionStats {
 
 /// CBGR (Capability-Based Generational References) statistics.
 ///
-/// Tracks reference usage across the three tiers:
-/// - Tier 0: Full CBGR validation (~15ns overhead)
-/// - Tier 1: Compiler-proven safe (0ns overhead)
-/// - Tier 2: Unsafe/manual safety (0ns overhead)
-///
-/// Also provides adaptive validation capabilities that can adjust
-/// validation frequency based on observed violation rates.
+/// GetStats observes executed reference instructions on this interpreter
+/// since its last reset. Each counter advances modulo 2^64 independently
+/// of optional profiling. A reborrow can reuse a reference and still count.
 #[derive(Debug, Clone)]
 pub struct CbgrStats {
-    /// Tier 0 references created (full validation).
+    /// Tier 0 instructions (Ref, RefMut, RefLocal and RefObj).
     pub tier0_refs: u64,
 
-    /// Tier 1 references created (compiler-checked, zero overhead).
+    /// Tier 1 instructions (immutable and mutable RefChecked).
     pub tier1_refs: u64,
 
-    /// Tier 2 references created (unsafe, zero overhead).
+    /// Tier 2 instructions (immutable and mutable RefUnsafe).
     pub tier2_refs: u64,
 
     /// Total CBGR validation checks performed.
@@ -2823,9 +2819,13 @@ impl Default for CbgrStats {
 }
 
 impl CbgrStats {
+    fn reference_total(&self) -> u128 {
+        u128::from(self.tier0_refs) + u128::from(self.tier1_refs) + u128::from(self.tier2_refs)
+    }
+
     /// Returns the promotion rate (Tier 1 refs / total refs).
     pub fn promotion_rate(&self) -> f64 {
-        let total = self.tier0_refs + self.tier1_refs + self.tier2_refs;
+        let total = self.reference_total();
         if total == 0 {
             0.0
         } else {
@@ -2835,7 +2835,7 @@ impl CbgrStats {
 
     /// Returns the tier distribution as percentages.
     pub fn tier_distribution(&self) -> (f64, f64, f64) {
-        let total = self.tier0_refs + self.tier1_refs + self.tier2_refs;
+        let total = self.reference_total();
         if total == 0 {
             (0.0, 0.0, 0.0)
         } else {

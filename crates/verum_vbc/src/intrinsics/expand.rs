@@ -130,6 +130,13 @@ pub(crate) fn rdtscp_instruction(dst: Reg) -> Instruction {
     }
 }
 
+pub(crate) fn reference_counts_instruction(dst: Reg) -> Instruction {
+    Instruction::CbgrExtended {
+        sub_op: crate::instruction::CbgrSubOpcode::GetStats.to_byte(),
+        operands: extended_operands(dst, &[]),
+    }
+}
+
 /// Encode system-call registers identically in inline and first-class calls.
 pub(crate) fn system_register_instruction(
     op: crate::instruction::SysSubOpcode, dst: Reg, args: &[Reg],
@@ -224,6 +231,10 @@ pub fn expand_intrinsic_wrapper(intr: &Intrinsic) -> Option<WrapperBody> {
                 sub_op: *sub as u8,
                 operands: extended_operands(dest, &args),
             });
+            true
+        }
+        CodegenStrategy::InlineSequence(InlineSequenceId::CbgrGetStats) => {
+            e.emit(reference_counts_instruction(dest));
             true
         }
         CodegenStrategy::InlineSequence(seq) => {

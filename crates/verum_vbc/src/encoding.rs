@@ -495,6 +495,11 @@ pub fn decode_disassembly(data: &[u8], cursor: &mut usize) -> VbcResult<[Reg; 2]
     Ok(registers)
 }
 
+/// The snapshot is a single tuple value written to one destination.
+pub fn decode_cbgr_stats_destination(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
+    decode_single_destination(data, offset, "CBGR_GET_STATS")
+}
+
 /// Both instruction counter operations write exactly one destination register.
 pub fn decode_instruction_counter_destination(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
     decode_single_destination(data, offset, "instruction counter")

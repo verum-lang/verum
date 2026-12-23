@@ -21,13 +21,15 @@ fn lock_operations_are_synchronous_but_not_pure() {
 }
 
 #[test]
-fn reading_the_current_thread_id_has_a_synchronous_call_bound() {
-    let mut intrinsic = lookup_intrinsic("sys_gettid").unwrap().intrinsic.clone();
-    assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous);
-    intrinsic.name = "same_thread_query";
-    assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous);
-    intrinsic.strategy = CodegenStrategy::RuntimeCall;
-    assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Unknown);
+fn process_thread_and_reference_queries_have_a_synchronous_call_bound() {
+    for name in ["sys_getpid", "sys_gettid", "CBGR_GET_STATS"] {
+        let mut intrinsic = lookup_intrinsic(name).unwrap().intrinsic.clone();
+        assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous);
+        intrinsic.name = "same_observation";
+        assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous);
+        intrinsic.strategy = CodegenStrategy::RuntimeCall;
+        assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Unknown);
+    }
 }
 
 #[test]

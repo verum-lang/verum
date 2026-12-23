@@ -8673,11 +8673,7 @@ pub enum CbgrSubOpcode {
     /// Format: `(no operands)`
     BypassEnd = 0x54,
 
-    /// Get CBGR statistics.
-    ///
-    /// Returns statistics about CBGR operations.
-    /// Format: `dst:reg`
-    GetStats = 0x55,
+    // 0x55 is retired. Its packed integer is not a reference to a snapshot.
 
     /// Revoke an allocation: invalidate every outstanding reference
     /// (generation bump) AND deallocate, as one step — the .vr-doc'd
@@ -8709,6 +8705,10 @@ pub enum CbgrSubOpcode {
     /// Carrier of `cbgr_validate_ref(user_ptr, expected) -> Int`.
     /// Format: `dst:reg, ptr:reg, expected:reg`
     ValidateRef = 0x59,
+
+    /// Snapshot executed reference instructions as (managed, checked, unsafe).
+    /// Format: `dst:reg`. Each field is a wrapping U64 counter.
+    GetStats = 0x5A,
 
     // ========================================================================
     // CBGR Allocator (0x60-0x6F) — added 2026-05-02 per sub-opcode
@@ -8867,6 +8867,12 @@ pub struct CbgrOpMeta {
     pub is_validation: bool,
 }
 
+/// ABI shared by the intrinsic registry and the bytecode result type.
+pub fn reference_counts_type() -> TypeRef {
+    let counter = TypeRef::Concrete(crate::types::TypeId::U64);
+    TypeRef::Tuple(vec![counter; 3])
+}
+
 impl CbgrSubOpcode {
     /// Creates a CBGR sub-opcode from a byte value.
     pub fn from_byte(byte: u8) -> Option<Self> {
@@ -8921,11 +8927,11 @@ impl CbgrSubOpcode {
             0x52 => Some(Self::GetEpochCaps),
             0x53 => Some(Self::BypassBegin),
             0x54 => Some(Self::BypassEnd),
-            0x55 => Some(Self::GetStats),
             0x56 => Some(Self::Revoke),
             0x57 => Some(Self::RegisterRoot),
             0x58 => Some(Self::RefRelease),
             0x59 => Some(Self::ValidateRef),
+            0x5A => Some(Self::GetStats),
 
             // Allocator (0x60-0x6F) — added 2026-05-02 per refactor plan
             0x60 => Some(Self::Alloc),
@@ -14599,6 +14605,12 @@ impl Instruction {
                 }
                 if cursor != operands.len() { return None; }
                 (destination, ty)
+            }
+            Self::CbgrExtended { sub_op, operands }
+                if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::GetStats) =>
+            {
+                let dst = crate::encoding::decode_cbgr_stats_destination(operands, &mut 0).ok()?;
+                return Some((dst, reference_counts_type()));
             }
             Self::CbgrExtended { sub_op, operands }
                 if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::SliceLen) =>

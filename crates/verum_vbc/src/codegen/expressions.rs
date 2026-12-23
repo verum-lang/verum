@@ -35964,28 +35964,16 @@ impl VbcCodegen {
         pattern: &verum_ast::Pattern,
         negated: bool,
     ) -> CodegenResult<Option<Reg>> {
-        // Evaluate scrutinee
-        let start = self.ctx.instructions.len();
-        let scrutinee_reg = self
-            .compile_expr(scrutinee)?
-            .or_internal("is pattern scrutinee has no value")?;
-        let declaration = self.declared_expression_result(
-            scrutinee, Some(scrutinee_reg), start, self.ctx.instructions.len(),
+        // As in match, use the selected producer's return declaration. The
+        // syntactic receiver of a context call can be a protocol, not the sum.
+        let (scrutinee_reg, declaration) = self.compile_pattern_subject(scrutinee)?;
+        let previous = self.enter_scrutinee_type_for_bind(
+            scrutinee, declaration.as_ref(), std::iter::once(pattern),
         );
-
-        // Set scrutinee type for variant collision resolution in compile_pattern_test.
-        // The `is` expression doesn't go through compile_match, so match_scrutinee_type
-        // isn't set. We infer it here from the scrutinee expression.
-        let prev_scrutinee_type = self.ctx.match_scrutinee_type.take();
-        let scrutinee_type = self.extract_expr_type_name(scrutinee);
-        self.ctx.match_scrutinee_type = scrutinee_type;
-
-        // Compile pattern test
         let result = self.ctx.alloc_temp();
-        self.compile_pattern_test(pattern, scrutinee_reg, result)?;
-
-        // Restore previous scrutinee type
-        self.ctx.match_scrutinee_type = prev_scrutinee_type;
+        let tested = self.compile_pattern_test(pattern, scrutinee_reg, result);
+        self.exit_scrutinee_type_for_bind(previous);
+        tested?;
 
         // Negate if needed
         if negated {
@@ -42494,7 +42482,7 @@ impl VbcCodegen {
                 self.ctx.emit(Instruction::LoadUnit { dst: dest });
             }
             InlineSequenceId::CbgrGetStats => {
-                self.emit_intrinsic_library_call("verum_cbgr_get_stats", args, dest)?;
+                self.ctx.emit(crate::intrinsics::expand::reference_counts_instruction(dest));
             }
 
             // =================================================================
@@ -45189,11 +45177,6 @@ impl VbcCodegen {
                 sub_op: CbgrSubOpcode::GetEpochCaps as u8,
                 operands: encode_operands(dest, args),
             }),
-            "verum_cbgr_get_stats" => self.ctx.emit(Instruction::CbgrExtended {
-                sub_op: CbgrSubOpcode::GetStats as u8,
-                operands: encode_operands(dest, args),
-            }),
-
             // Float Classification → MathExtended (0x29)
             // is_nan: NaN is the only value that doesn't equal itself
             "verum_is_nan" | "verum_is_nan_f64" => self.ctx.emit(Instruction::MathExtended {

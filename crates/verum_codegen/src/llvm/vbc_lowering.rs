@@ -799,7 +799,7 @@ pub struct VbcToLlvmLowering<'ctx> {
     /// declaration pass, avoiding O(F²) HashMap cloning across functions.
     functions_arc: Option<std::sync::Arc<HashMap<u32, FunctionValue<'ctx>>>>,
     disassembly: std::cell::OnceCell<super::disassembly::Table<'ctx>>,
-    execution_counter: Option<super::instruction_counter::Counter<'ctx>>,
+    execution_counters: super::instruction_counter::ExecutionCounters<'ctx>,
     signal_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     readiness_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     x25519_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
@@ -1054,7 +1054,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             functions: HashMap::new(),
             functions_arc: None,
             disassembly: Default::default(),
-            execution_counter: None,
+            execution_counters: Default::default(),
             signal_runtime: Default::default(),
             readiness_runtime: Default::default(),
             x25519_runtime: Default::default(),
@@ -1376,7 +1376,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         };
 
         // Phase 1: Forward declare reachable functions (or all functions in library / whole-module builds)
-        self.execution_counter = super::instruction_counter::Counter::install(
+        self.execution_counters = super::instruction_counter::ExecutionCounters::install(
             self.context,
             &self.module,
             vbc_module,
@@ -2513,9 +2513,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // - nosync: no synchronized memory access (enables reordering)
         // - nounwind: never throws (already set globally, but explicit for pure)
         // - willreturn: always terminates (enables dead call elimination)
-        // Instrumented bodies write the thread's counter even when their
+        // Instrumented bodies write the thread's counters even when their
         // source is pure. readnone would allow deleting a counted call.
-        if hints.is_pure && self.execution_counter.is_none() {
+        if hints.is_pure && self.execution_counters.is_empty() {
             // memory(none) — the function does not access any memory
             // This is the LLVM 16+ replacement for readnone
             let readnone_id = Attribute::get_named_enum_kind_id("readnone");
@@ -2971,7 +2971,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             func_name,
         );
         ctx.disassembly = Some(&self.disassembly);
-        ctx.execution_counter = self.execution_counter;
+        ctx.execution_counters = self.execution_counters;
         ctx.signal_runtime = Some(&self.signal_runtime);
         ctx.readiness_runtime = Some(&self.readiness_runtime);
         ctx.body_register_count = Some(vbc_func.descriptor.register_count);
@@ -4901,9 +4901,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             // Branches, cleanup and TryBegin bypass the ordinary instruction
             // lowerer. Count once here after dead-block filtering, before any
             // implementation can call another VBC function or transfer control.
-            if let Some(counter) = ctx.execution_counter {
-                counter.tick(&ctx)?;
-            }
+            ctx.execution_counters.tick(&ctx, instr)?;
             ctx.scalar_input = scalar_inputs.get(&instr_idx).copied();
             let integer_inputs = integer_word_inputs.get(&instr_idx).copied().unwrap_or_default();
             ctx.integer_word_inputs = integer_inputs.words;

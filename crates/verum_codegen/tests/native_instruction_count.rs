@@ -10,13 +10,18 @@ use verum_llvm::{context::Context, values::AnyValue};
 use verum_vbc::{
     Instruction as I, VbcModule, bytecode,
     deserialize::deserialize_module_validated,
-    instruction::{Reg, RegRange, SysSubOpcode as Sys},
+    instruction::{BinaryIntOp, CbgrSubOpcode, Reg, RegRange, SysSubOpcode as Sys},
     module::{FunctionDescriptor, FunctionId},
     serialize::serialize_module,
     types::{TypeId, TypeRef},
 };
 
 const CELL: &str = "__verum_vbc_instruction_count";
+const REFS: [&str; 3] = [
+    "__verum_vbc_tier0_refs",
+    "__verum_vbc_tier1_refs",
+    "__verum_vbc_tier2_refs",
+];
 
 fn query(op: Sys) -> I {
     I::SysExtended {
@@ -123,6 +128,7 @@ fn native_counter_is_scoped_to_executable_instructions_in_both_representations()
                 backend.lower_module(module).unwrap();
                 let llvm = backend.module();
                 llvm.verify().unwrap();
+                assert!(REFS.iter().all(|name| llvm.get_global(name).is_none()));
                 if !observed {
                     assert!(llvm.get_global(CELL).is_none(), "{target}");
                     continue;
@@ -256,4 +262,228 @@ fn native_counter_resets_and_includes_nested_control_flow_and_the_read() {
     // Reset consumes the preceding Nop and itself. Then Call, Jmp, LoadI, Ret,
     // DebugInstructionCount. The final return happens after the observation.
     assert_eq!(result.status.code(), Some(5), "{result:?}");
+}
+
+fn reference_program(observed: bool) -> VbcModule {
+    let mut module = VbcModule::new("native-borrows".into());
+    let query = I::CbgrExtended {
+        sub_op: CbgrSubOpcode::GetStats as u8,
+        operands: vec![0],
+    };
+    let mut body = vec![
+        I::LoadI {
+            dst: Reg(0),
+            value: 73,
+        },
+        I::Pack {
+            dst: Reg(2),
+            src_start: Reg(0),
+            count: 1,
+        },
+        I::Ref {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        I::RefMut {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        I::RefLocal {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        I::RefObj {
+            dst: Reg(1),
+            src: Reg(2),
+        },
+        I::RefChecked {
+            dst: Reg(1),
+            src: Reg(0),
+            mutable: false,
+        },
+        I::RefChecked {
+            dst: Reg(1),
+            src: Reg(0),
+            mutable: true,
+        },
+        I::RefUnsafe {
+            dst: Reg(1),
+            src: Reg(0),
+            mutable: false,
+        },
+        I::RefUnsafe {
+            dst: Reg(1),
+            src: Reg(0),
+            mutable: true,
+        },
+        I::RefUnsafe {
+            dst: Reg(1),
+            src: Reg(0),
+            mutable: false,
+        },
+        I::Jmp { offset: 2 },
+        I::Ref {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+    ];
+    if observed {
+        body.extend([
+            I::Call {
+                dst: Reg(3),
+                func_id: 1,
+                args: RegRange::new(Reg(0), 0),
+            },
+            I::Unpack {
+                dst_start: Reg(0),
+                tuple: Reg(3),
+                count: 3,
+            },
+            // Base five gives a distinct process status for each permutation.
+            I::LoadI {
+                dst: Reg(3),
+                value: 5,
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Mul,
+                dst: Reg(0),
+                a: Reg(0),
+                b: Reg(3),
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Add,
+                dst: Reg(0),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Mul,
+                dst: Reg(0),
+                a: Reg(0),
+                b: Reg(3),
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Add,
+                dst: Reg(0),
+                a: Reg(0),
+                b: Reg(2),
+            },
+        ]);
+    } else {
+        // Both a dead block and an unselected library function mention GetStats.
+        body.extend([I::Jmp { offset: 2 }, query.clone()]);
+    }
+    body.push(I::Ret { value: Reg(0) });
+    append(&mut module, "main", &body);
+    module.functions[0].register_count = 4;
+    append(
+        &mut module,
+        "reference_counts",
+        &[query, I::Ret { value: Reg(0) }],
+    );
+    module.functions[1].return_type = TypeRef::Tuple(vec![TypeRef::Concrete(TypeId::U64); 3]);
+    module
+}
+
+#[test]
+fn native_borrow_accounting_is_independent_and_requires_a_reachable_snapshot() {
+    for observed in [false, true] {
+        let direct = reference_program(observed);
+        let archived = wire(&direct);
+        for module in [&direct, &archived] {
+            for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+                let context = Context::create();
+                let mut backend = VbcToLlvmLowering::new(
+                    &context,
+                    LoweringConfig::debug("borrows")
+                        .with_debug_info(false)
+                        .with_target(target),
+                );
+                backend.lower_module(module).unwrap();
+                let llvm = backend.module();
+                llvm.verify().unwrap();
+                assert!(llvm.get_global(CELL).is_none());
+                let main = llvm
+                    .get_function("verum_main")
+                    .unwrap()
+                    .print_to_string()
+                    .to_string();
+                for (name, expected) in REFS.into_iter().zip([4, 2, 3]) {
+                    if !observed {
+                        assert!(
+                            llvm.get_global(name).is_none() && !main.contains(name),
+                            "{main}"
+                        );
+                        continue;
+                    }
+                    let counter = llvm.get_global(name).expect("reachable reference count");
+                    assert!(counter.is_thread_local());
+                    let stores = main
+                        .lines()
+                        .filter(|line| line.contains("store i64") && line.contains(name));
+                    assert_eq!(stores.count(), expected, "{main}");
+                    let child = llvm
+                        .get_function("reference_counts")
+                        .unwrap()
+                        .print_to_string()
+                        .to_string();
+                    assert!(
+                        child
+                            .lines()
+                            .any(|line| line.contains("load i64") && line.contains(name)),
+                        "{child}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn native_reference_counts_reject_legacy_or_malformed_operations() {
+    let context = Context::create();
+    let mut stale = reference_program(true);
+    stale.header.version_minor = verum_vbc::format::CBGR_STATS_VERSION - 1;
+    let mut backend = VbcToLlvmLowering::new(&context, LoweringConfig::new("old"));
+    assert!(backend.lower_module(&stale).is_err());
+    for (sub_op, operands) in [
+        (0x55, vec![0]),
+        (0xff, vec![0]),
+        (0x5a, vec![]),
+        (0x5a, vec![0x80]),
+        (0x5a, vec![0x80, 0]),
+        (0x5a, vec![0, 1]),
+        (0x5a, vec![3]),
+    ] {
+        let mut malformed = reference_program(true);
+        malformed.functions[1].instructions.as_mut().unwrap()[0] =
+            I::CbgrExtended { sub_op, operands };
+        let mut backend = VbcToLlvmLowering::new(&context, LoweringConfig::new("bad"));
+        assert!(backend.lower_module(&malformed).is_err(), "{sub_op:#04x}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_borrow_snapshot_crosses_the_call_boundary_in_tier_order() {
+    let result = source_image::execute_module(wire(&reference_program(true)), |_| {});
+    assert_eq!(
+        result.status.code(),
+        Some((4 * 5 + 2) * 5 + 3),
+        "{result:?}"
+    );
+    source_image::run(
+        r#"
+        fn reference_counts() -> (U64, U64, U64) { @vbc(CBGR_GET_STATS) }
+        fn main() -> Int {
+            let (before, checked_before, manual_before) = reference_counts();
+            let n = 73;
+            let value: &checked Int = &checked n;
+            let (after, checked_after, manual_after) = reference_counts();
+            if after == before && checked_after == checked_before + 1 && manual_after == manual_before {
+                *value
+            } else { 0 }
+        }
+    "#,
+    );
 }

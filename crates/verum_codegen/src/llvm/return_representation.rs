@@ -1494,6 +1494,19 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     }
                 }
                 I::CbgrExtended { sub_op, operands }
+                    if *sub_op == verum_vbc::instruction::CbgrSubOpcode::GetStats.to_byte() =>
+                {
+                    let Ok(dst) = verum_vbc::encoding::decode_cbgr_stats_destination(operands, &mut 0) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if dst.0 >= fd.register_count {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    // A fresh Pack of three words has no borrowed cells and
+                    // retains no caller-owned inputs.
+                    write = Some((dst, R::Value));
+                }
+                I::CbgrExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::CbgrSubOpcode::SliceLen.to_byte() =>
                 {
                     let Ok([dst, slice]) = super::instruction::exact_operand_registers(operands) else {

@@ -1490,6 +1490,25 @@ impl<'a> Validator<'a> {
                     Err(error) => self.errors.push(error),
                 }
             }
+            Instruction::CbgrExtended { sub_op: 0x55, .. } => {
+                self.errors.push(VbcError::InvalidInstructionEncoding {
+                    offset: instr_start,
+                    reason: "retired CBGR statistics word cannot represent a snapshot, rebuild the module".into(),
+                });
+            }
+            Instruction::CbgrExtended { sub_op, operands }
+                if *sub_op == crate::instruction::CbgrSubOpcode::GetStats.to_byte() =>
+            {
+                if self.module.header.version_minor < crate::format::CBGR_STATS_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "CBGR_GET_STATS requires VBC 2.154".into(),
+                    });
+                }
+                match crate::encoding::decode_cbgr_stats_destination(operands, &mut 0) {
+                    Ok(register) => self.check_reg(register, max_reg, &func_name),
+                    Err(error) => self.errors.push(error),
+                }
+            }
             Instruction::CbgrExtended { sub_op, operands }
                 if *sub_op == crate::instruction::CbgrSubOpcode::RefListElement.to_byte() =>
             {

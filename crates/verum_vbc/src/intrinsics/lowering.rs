@@ -3072,7 +3072,7 @@ impl IntrinsicLowering {
                 self.emit(MlirOp {
                     name: "verum.cbgr.get_stats".to_string(),
                     attrs: vec![],
-                    result_types: vec![MlirType::Ptr], // Returns stats struct pointer
+                    result_types: vec![MlirType::Struct(vec![MlirType::I64; 3])],
                     operands: vec![],
                     region: None,
                 })

@@ -217,6 +217,24 @@ fn pattern_payloads(callback: &str, call: &str, argument: &str) {
 }
 
 #[test]
+fn context_call_pattern_uses_the_returned_sum_even_without_a_binding() {
+    run(r#"
+        module callback_scope;
+        type Sample is Cold | Warm;
+        context protocol Sensor { fn sample() -> Sample; }
+        type Source is ();
+        implement Sensor for Source { fn sample() -> Sample { Sample.Warm } }
+        fn measure() -> Int using [Sensor] {
+            let reading: Sample = Sensor.sample();
+            if Sensor.sample() is Sample.Cold { return 1; }
+            if !(Sensor.sample() is Sample.Warm) { return 2; }
+            match reading { Sample.Cold => 3, Sample.Warm => 43 }
+        }
+        fn probe() -> Int { provide Sensor = Source; measure() }
+    "#, 43);
+}
+
+#[test]
 fn a_payload_cannot_borrow_a_different_nominal_variants_declaration() {
     let source = r#"
         module callback_scope;

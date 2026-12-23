@@ -247,7 +247,10 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.151 adds checked empty-face graph formation and projection under CubicalExtended.
 /// VBC 2.152 adds resettable instruction observations under SysExtended.
 /// VBC 2.153 adds checked module disassembly and borrowed CPU tensor addresses.
-pub const VERSION_MINOR: u16 = 153;
+/// VBC 2.154 gives reference counters a dedicated three-word snapshot operation.
+pub const VERSION_MINOR: u16 = 154;
+/// First wire version with the typed CBGR_GET_STATS operand contract.
+pub const CBGR_STATS_VERSION: u16 = 154;
 /// First version supporting borrowed tensor address queries.
 pub const TENSOR_ADDRESS_VERSION: u16 = 153;
 /// First version supporting DEBUG_DISASSEMBLE.

@@ -552,32 +552,35 @@ public fn with_tier2<T, F: fn() -> T>(f: F) -> T {
     f()
 }
 
-// Get current CBGR tier distribution statistics
-public fn cbgr_stats() -> CBGRStats {
+fn reference_counts() -> (U64, U64, U64) {
     @vbc(CBGR_GET_STATS)
 }
 
-// CBGR tier distribution statistics
+/// Snapshot executed VBC reference instructions in this interpreter or native
+/// thread. Each tier counts creations of references, including mutable ones.
+/// Counts wrap independently at 2^64. A snapshot does not reset the counters.
+public fn cbgr_stats() -> CBGRStats {
+    let (managed, proven, manual) = reference_counts();
+    CBGRStats { managed, proven, manual }
+}
+
 public type CBGRStats is {
-    tier0_checks: U64,      // Managed (full CBGR checks)
-    tier1_checks: U64,      // Checked (compiler-proven)
-    tier2_accesses: U64,    // Unsafe (manual proof)
-    total_overhead_ns: U64, // Total time spent in CBGR checks
+    managed: U64,
+    proven: U64,
+    manual: U64,
 };
 
 implement CBGRStats {
-    // Get tier distribution as (tier0%, tier1%, tier2%)
+    /// Fractions in tier order. An empty sample has three zero fractions.
     public fn tier_distribution(&self) -> (Float, Float, Float) {
-        let total = self.tier0_checks + self.tier1_checks + self.tier2_accesses;
-        if total == 0 {
+        let t0 = self.managed as Float;
+        let t1 = self.proven as Float;
+        let t2 = self.manual as Float;
+        let total = t0 + t1 + t2;
+        if total == 0.0 {
             return (0.0, 0.0, 0.0);
         }
-        let t = total as Float;
-        (
-            self.tier0_checks as Float / t,
-            self.tier1_checks as Float / t,
-            self.tier2_accesses as Float / t,
-        )
+        (t0 / total, t1 / total, t2 / total)
     }
 }
 

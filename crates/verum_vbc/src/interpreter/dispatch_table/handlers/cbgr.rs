@@ -73,6 +73,10 @@ pub(in super::super) fn handle_ref_create(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let src = read_reg(state)?;
+    // A reborrow still executes a Ref, even when it reuses a data pointer.
+    // These counters are observable via GetStats without instruction profiling.
+    let refs = &mut state.stats.cbgr_stats.tier0_refs;
+    *refs = refs.wrapping_add(1);
 
     // Check if this RefCreate follows a CBGR data deref. If so, the Deref already
     // read the stored Value and we need to create a pointer reference back to the
@@ -99,9 +103,6 @@ pub(in super::super) fn handle_ref_create(
     // dereference semantics for all value types including structs.
     let abs_index = state.registers.physical_slot(state.reg_base() + u32::from(src.0));
     let generation = state.registers.get_generation(abs_index);
-    if state.config.count_instructions {
-        state.stats.cbgr_stats.tier0_refs += 1;
-    }
     state.set_reg(dst, encode_cbgr_ref(abs_index, generation));
     Ok(DispatchResult::Continue)
 }
@@ -120,6 +121,9 @@ pub(in super::super) fn handle_ref_mut(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let src = read_reg(state)?;
+    // RefMut, RefLocal and RefObj all arrive here, including pass-throughs.
+    let refs = &mut state.stats.cbgr_stats.tier0_refs;
+    *refs = refs.wrapping_add(1);
 
     // Handle CBGR deref-source pattern: `&mut *value` creates a pointer-based
     // mutable reference back to the original heap data location.
@@ -157,9 +161,6 @@ pub(in super::super) fn handle_ref_mut(
     // full struct assignment through mutable references.
     let abs_index = state.registers.physical_slot(state.reg_base() + u32::from(src.0));
     let generation = state.registers.get_generation(abs_index);
-    if state.config.count_instructions {
-        state.stats.cbgr_stats.tier0_refs += 1;
-    }
     state.set_reg(dst, encode_cbgr_ref_mut(abs_index, generation));
     Ok(DispatchResult::Continue)
 }
@@ -1404,19 +1405,19 @@ pub(in super::super) fn validate_ref_bool(state: &InterpreterState, value: Value
 pub(in super::super) fn handle_ref_checked<const MUTABLE: bool>(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    if state.config.count_instructions {
-        state.stats.cbgr_stats.tier1_refs += 1;
-    }
-    unchecked_generation_borrow::<MUTABLE>(state)
+    let outcome = unchecked_generation_borrow::<MUTABLE>(state)?;
+    let refs = &mut state.stats.cbgr_stats.tier1_refs;
+    *refs = refs.wrapping_add(1);
+    Ok(outcome)
 }
 
 pub(in super::super) fn handle_ref_unsafe<const MUTABLE: bool>(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    if state.config.count_instructions {
-        state.stats.cbgr_stats.tier2_refs += 1;
-    }
-    unchecked_generation_borrow::<MUTABLE>(state)
+    let outcome = unchecked_generation_borrow::<MUTABLE>(state)?;
+    let refs = &mut state.stats.cbgr_stats.tier2_refs;
+    *refs = refs.wrapping_add(1);
+    Ok(outcome)
 }
 
 fn unchecked_generation_borrow<const MUTABLE: bool>(
@@ -4368,17 +4369,33 @@ fn cbgr_extended_body(
             Ok(DispatchResult::Continue)
         }
 
+        None if sub_op_byte == 0x55 => Err(InterpreterError::InvalidBytecode {
+            pc: state.pc() as usize,
+            message: "retired CBGR statistics word cannot represent a snapshot, rebuild the module".into(),
+        }),
         Some(CbgrSubOpcode::GetStats) => {
-            // Get CBGR statistics as packed i64
-            // Format: dst:reg
-            // Packing: [allocations:u16 | cbgr_alloc_count:u16 | epoch:u16 | validation_count:u16]
-            let dst = read_reg(state)?;
-            let allocations = (state.stats.allocations as u16) as i64;
-            let cbgr_allocs = (state.cbgr_allocations.len() as u16) as i64;
-            let epoch = (state.heap.current_epoch()) as i64;
-            let validation = (state.cbgr_validation_count as u16) as i64;
-            let packed = (allocations << 48) | (cbgr_allocs << 32) | (epoch << 16) | validation;
-            state.set_reg(dst, Value::from_i64(packed));
+            let pc = state.pc() as usize;
+            if state.module.header.version_minor < crate::format::CBGR_STATS_VERSION {
+                return Err(InterpreterError::InvalidBytecode {
+                    pc,
+                    message: "CBGR_GET_STATS requires VBC 2.154".into(),
+                });
+            }
+            let dst = read_operand(state, crate::encoding::decode_cbgr_stats_destination)?;
+            if state.call_stack.current().is_none_or(|frame| dst.0 >= frame.reg_count) {
+                return Err(InterpreterError::InvalidOperand {
+                    message: format!("CBGR_GET_STATS register r{} is outside the current frame", dst.0),
+                });
+            }
+            // VBC carries U64 in the same integer slots as I64. Keep all bits,
+            // including the sign bit and values outside the inline range.
+            let stats = &state.stats.cbgr_stats;
+            let snapshot = state.alloc_tuple(&[
+                Value::from_i64(stats.tier0_refs as i64),
+                Value::from_i64(stats.tier1_refs as i64),
+                Value::from_i64(stats.tier2_refs as i64),
+            ])?;
+            state.set_reg(dst, snapshot);
             Ok(DispatchResult::Continue)
         }
 
