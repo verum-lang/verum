@@ -502,6 +502,9 @@ pub struct CodegenContext {
         Map<verum_ast::Span, verum_common::Maybe<verum_common::Text>>,
     /// Semantic result declarations captured while branch-local bindings exist.
     pub(super) declared_result_types: Map<verum_ast::Span, Option<TypeRef>>,
+    /// Constructor arguments proved in the producing scope. Only a branch
+    /// join can complete them. They never authorize a copy on their own.
+    pub(super) partial_variant_results: Map<verum_ast::Span, super::formal_parameters::ReturnEvidence>,
     /// Storage-only base carriers for refined expression results (never generic evidence).
     pub(super) refined_storage_results: Map<verum_ast::Span, TypeRef>,
     /// A selected nullary constructor can acquire its generic arguments from a
@@ -1020,6 +1023,7 @@ pub struct ClosureCompilationContext {
         Map<verum_ast::Span, verum_common::Maybe<verum_common::Text>>,
     /// Semantic result declarations captured while branch-local bindings exist.
     pub(super) declared_result_types: Map<verum_ast::Span, Option<TypeRef>>,
+    pub(super) partial_variant_results: Map<verum_ast::Span, super::formal_parameters::ReturnEvidence>,
     pub(super) refined_storage_results: Map<verum_ast::Span, TypeRef>,
     pub(super) nullary_result_variants: Map<verum_ast::Span, (crate::types::TypeId, u32)>,
     /// Compiled closure identities belong to the enclosing declaration scope.
@@ -1792,6 +1796,7 @@ impl CodegenContext {
             variable_type_names: HashMap::new(),
             compiled_block_result_types: Map::new(),
             declared_result_types: Map::new(),
+            partial_variant_results: Map::new(),
             refined_storage_results: Map::new(),
             nullary_result_variants: Map::new(),
             selected_call_result_span: None,
@@ -2991,6 +2996,7 @@ impl CodegenContext {
         self.variable_type_names.clear();
         self.compiled_block_result_types.clear();
         self.declared_result_types.clear();
+        self.partial_variant_results.clear();
         self.refined_storage_results.clear();
         self.nullary_result_variants.clear();
         self.compiled_closures.clear();
@@ -4981,6 +4987,7 @@ impl CodegenContext {
             variable_type_names: self.variable_type_names.clone(),
             compiled_block_result_types: self.compiled_block_result_types.clone(),
             declared_result_types: self.declared_result_types.clone(),
+            partial_variant_results: self.partial_variant_results.clone(),
             refined_storage_results: self.refined_storage_results.clone(),
             nullary_result_variants: self.nullary_result_variants.clone(),
             compiled_closures: self.compiled_closures.clone(),
@@ -5030,6 +5037,7 @@ impl CodegenContext {
         self.variable_type_names = saved.variable_type_names;
         self.compiled_block_result_types = saved.compiled_block_result_types;
         self.declared_result_types = saved.declared_result_types;
+        self.partial_variant_results = saved.partial_variant_results;
         self.refined_storage_results = saved.refined_storage_results;
         self.nullary_result_variants = saved.nullary_result_variants;
         self.compiled_closures = saved.compiled_closures;
@@ -5242,6 +5250,7 @@ impl CodegenContext {
         self.generic_type_params.clear();
         self.compiled_block_result_types.clear();
         self.declared_result_types.clear();
+        self.partial_variant_results.clear();
         self.refined_storage_results.clear();
         self.nullary_result_variants.clear();
         self.selected_call_result_span = None;

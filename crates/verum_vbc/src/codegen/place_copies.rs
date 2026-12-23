@@ -556,8 +556,8 @@ impl VbcCodegen {
         None
     }
 
-    /// An emitted empty variant can leave type arguments open. Collect it and
-    /// the declarations of its tuple siblings from their original scopes.
+    /// A variant can leave type arguments open even when it has a payload.
+    /// Collect only facts retained while the actual constructors were in scope.
     pub(super) fn branch_result_evidence(&self, branch: &Expr) -> Maybe<super::formal_parameters::ReturnEvidence> {
         use super::formal_parameters::ReturnEvidence;
         use verum_common::List;
@@ -592,6 +592,11 @@ impl VbcCodegen {
                 continue;
             }
             match &value.kind {
+                ExprKind::Call { type_args, .. } | ExprKind::MethodCall { type_args, .. }
+                    if type_args.is_empty() =>
+                {
+                    values.push(self.ctx.partial_variant_results.get(&value.span)?.clone());
+                }
                 ExprKind::Block(block) | ExprKind::Unsafe(block) =>
                     pending.push(Work::Visit(block.expr.as_deref()?, depth)),
                 ExprKind::Tuple(elements) if elements.len() <= remaining => {

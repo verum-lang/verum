@@ -21570,6 +21570,7 @@ impl VbcCodegen {
         // more than once with different substitutions. Span caches and an
         // enclosing initializer's expected type cannot select its result.
         let result_types = std::mem::take(&mut self.ctx.declared_result_types);
+        let partial_variants = std::mem::take(&mut self.ctx.partial_variant_results);
         let refined_storage = std::mem::take(&mut self.ctx.refined_storage_results);
         let nullary_variants = std::mem::take(&mut self.ctx.nullary_result_variants);
         let block_types = std::mem::take(&mut self.ctx.compiled_block_result_types);
@@ -21631,6 +21632,7 @@ impl VbcCodegen {
         self.ctx.compiled_block_result_types = block_types;
         self.ctx.nullary_result_variants = nullary_variants;
         self.ctx.refined_storage_results = refined_storage;
+        self.ctx.partial_variant_results = partial_variants;
         self.ctx.declared_result_types = result_types;
         result.map(|_| ())
     }

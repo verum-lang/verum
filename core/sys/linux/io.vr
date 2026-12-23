@@ -602,6 +602,19 @@ implement IoUringDriver {
         }
     }
 
+    fn prep_nop(&mut self, user_data: UInt64) -> Result<(), LinuxIoDriverError> {
+        let sqe = self.get_sqe()?;
+        // A recycled slot may still contain the previous operation's flags.
+        unsafe {
+            (*sqe).opcode = IORING_OP_NOP;
+            (*sqe).flags = 0;
+            (*sqe).op_flags = 0;
+            (*sqe).user_data = user_data;
+        }
+        self.submit_sqe();
+        Result.Ok(())
+    }
+
     fn prep_read_raw(&mut self, fd: Int, addr: UInt64, len: UInt32, offset: Int64, user_data: UInt64) -> Result<(), LinuxIoDriverError> {
         let sqe = self.get_sqe()?;
         unsafe {
@@ -1513,27 +1526,7 @@ implement IoUringDriver {
             CompletionOp.Cancel { user_data: target_data } => {
                 self.prep_cancel(*target_data, user_data)
             }
-            CompletionOp.Nop => {
-                // Submit a NOP
-                let ok = match self.get_sqe() {
-                    Result.Ok(sqe) => {
-                        unsafe {
-                            (*sqe).opcode = IORING_OP_NOP;
-                            (*sqe).flags = 0;
-                            (*sqe).user_data = user_data;
-                        }
-                        Result.Ok(())
-                    }
-                    Result.Err(e) => Result.Err(e),
-                };
-                match ok {
-                    Result.Ok(()) => {
-                        self.submit_sqe();
-                        Result.Ok(())
-                    }
-                    Result.Err(e) => Result.Err(e),
-                }
-            }
+            CompletionOp.Nop => self.prep_nop(user_data),
             CompletionOp.ReadV { fd, iovecs } => {
                 self.prep_readv(fd.as_raw() as Int, *iovecs, user_data)
             }

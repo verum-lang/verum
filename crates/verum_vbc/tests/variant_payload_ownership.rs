@@ -373,6 +373,55 @@ fn an_inferred_conditional_sum_retains_its_borrowed_affine_payload() {
 }
 
 #[test]
+fn partial_variant_witnesses_obey_lexical_scope_and_source_identity() {
+    let source = r#"
+        type Choice<T, E> is Found(T) | Failed(E);
+        type Different<T, E> is Found(T) | Failed(E);
+        type Envelope<T> is One(T);
+        type Fault is { code: Int };
+        type Valid is Choice<Int, Fault>;
+        type Fixed is Choice<Int, Bool>;
+        fn choose(flag: Bool) -> Envelope<Choice<Int, Fault>> {
+            let e = true;
+            let selected = if flag {
+                let n = 31;
+                Choice.Found(n)
+            } else {
+                let e = Fault { code: 42 };
+                Choice.Failed(e)
+            };
+            Envelope.One(selected)
+        }
+        fn code(flag: Bool) -> Int {
+            match choose(flag) {
+                Envelope.One(item) => match item {
+                    Choice.Found(n) => n,
+                    Choice.Failed(err) => err.code,
+                },
+            }
+        }
+        fn probe() -> Int { code(true) + code(false) }
+    "#;
+    for first in ["Choice.Found(n)", "Choice<Int, Fault>.Found(n)", "Valid.Found(n)"] {
+        run(&source.replacen("Choice.Found(n)", first, 1));
+    }
+    for replacement in [
+        "Different.Found(n)",
+        "Choice.Failed(n)",
+        "Choice.Failed(Fault { code: n })",
+        "Choice<Int, Bool>.Found(n)",
+        "Fixed.Found(n)",
+    ] {
+        let invalid = source.replacen("Choice.Found(n)", replacement, 1);
+        for unit in [false, true] {
+            let error = compile(&invalid, unit)
+                .expect_err("a destination cannot complete conflicting branch evidence");
+            assert!(error.to_string().contains("retained source declaration"), "{replacement}: {error}");
+        }
+    }
+}
+
+#[test]
 fn a_nullary_variant_of_another_sum_cannot_supply_ownership_evidence() {
     let source = r#"
         type Signal<T> is Empty | Sample(T);

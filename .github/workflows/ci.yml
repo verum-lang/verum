@@ -502,6 +502,7 @@ jobs:
           cargo test --locked -p verum_vbc --features codegen \
             --test cubical_interval --test source_type_declarations \
             --test unavailable_source_operations --test archive_structural_contexts \
+            --test nested_variant_payload_types --test variant_payload_ownership \
             --test generic_method_witness_forwarding
 
       - name: Map cursor remaining lengths

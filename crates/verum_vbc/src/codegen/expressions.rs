@@ -651,9 +651,52 @@ impl VbcCodegen {
         if *dst != result { return; }
         let expected = (self.ctx.expected_value_span == Some(span))
             .then_some(self.ctx.expected_value_type.as_ref()).flatten();
-        let declaration = self.selected_variant_declaration(
+        use super::formal_parameters::ReturnEvidence;
+        let evidence = self.selected_variant_application(
             crate::types::TypeId(*type_id), *tag, operands, expected);
+        let declaration = match evidence {
+            Some(ReturnEvidence::Exact(ty)) => Some(ty),
+            Some(partial @ ReturnEvidence::Constructor { .. })
+                if expected.is_none() && span.start < span.end =>
+            {
+                // Save the selected owner's payload while arm and block locals
+                // still denote their original bindings. Other variants can
+                // constrain only slots this constructor leaves open.
+                self.ctx.partial_variant_results.insert(span, partial);
+                None
+            }
+            _ => None,
+        };
         self.ctx.declared_result_types.insert(span, declaration);
+    }
+
+    /// The emitted sum identifies the storage owner. An explicit application
+    /// or an alias can also constrain slots absent from this variant's payload.
+    /// Resolve the qualifier here, before exiting the producer's scope.
+    fn retain_variant_qualifier(&mut self, expr: &Expr) {
+        use super::formal_parameters::ReturnEvidence;
+        use crate::types::TypeRef;
+        let ExprKind::MethodCall { receiver, .. } = &expr.kind else { return };
+        let Some(partial @ ReturnEvidence::Constructor { owner, .. }) =
+            self.ctx.partial_variant_results.get(&expr.span)
+        else { return };
+        let written = match &Self::normalized_place(receiver).kind {
+            ExprKind::TypeExpr(ty) => self.explicit_type_witness(ty, None),
+            _ => {
+                let named = match Self::named_place_binding(receiver) {
+                    Some(name) => self.nominal_type_id(name),
+                    None => self.try_flatten_module_path_resolved(receiver)
+                        .and_then(|parts| self.nominal_type_id(&parts.join("."))),
+                };
+                if named == Some(*owner) { return; }
+                named.map(TypeRef::Concrete)
+            }
+        };
+        let declaration = written.and_then(|ty| self.expand_declared_alias(ty))
+            .and_then(|ty| partial.clone().join(ReturnEvidence::Exact(ty)))
+            .and_then(ReturnEvidence::complete);
+        self.ctx.partial_variant_results.remove(&expr.span);
+        self.ctx.declared_result_types.insert(expr.span, declaration);
     }
 
     /// Record the storage-only base carrier for a call returning a concrete
@@ -1448,6 +1491,9 @@ impl VbcCodegen {
         self.ctx.selected_call_result_span = matches!(
             expr.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. },
         ).then_some(expr.span);
+        if let Some(span) = self.ctx.selected_call_result_span {
+            self.ctx.partial_variant_results.remove(&span);
+        }
         // Only the selected value producer receives a contextual declaration.
         // Parentheses preserve it. Control-flow edges forward it explicitly.
         let outer_expected = if self.ctx.expected_value_type.is_some()
@@ -1467,6 +1513,9 @@ impl VbcCodegen {
             Some((self.ctx.expected_value_type.replace(declared), self.ctx.expected_value_span.replace(expr.span)))
         } else { None };
         let result = self.compile_expr_in_result_scope(expr, demand);
+        if result.is_ok() && !self.ctx.partial_variant_results.is_empty() {
+            self.retain_variant_qualifier(expr);
+        }
         if let Some((previous, span)) = return_expectation {
             self.ctx.expected_value_type = previous;
             self.ctx.expected_value_span = span;

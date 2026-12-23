@@ -65,6 +65,39 @@ fn run_checked(source: &str, result_type: Option<&str>, check: impl Fn(&Interpre
 }
 
 #[test]
+fn complementary_result_payloads_survive_a_second_match() {
+    let source = r#"
+        type Fault is Closed | Failed(Int);
+        fn get(ok: Bool) -> Result<Int, Fault> {
+            if ok { Result.Ok(31) } else { Result.Err(Fault.Failed(42)) }
+        }
+        fn queue(ok: Bool) -> Result<(), Fault> {
+            let pending = match get(ok) { ARMS };
+            match pending {
+                Result.Ok(()) => Result.Ok(()),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        fn code(ok: Bool) -> Int {
+            match queue(ok) {
+                Result.Ok(()) => 31,
+                Result.Err(e) => match e { Fault.Failed(n) => n, Fault.Closed => -1 },
+            }
+        }
+        fn probe() -> Int { code(true) * 100 + code(false) }
+    "#;
+    let failed = "Result.Err(e) => Result.Err(e),";
+    for success in [
+        "Result.Ok(_) => Result.Ok(()),",
+        "Result.Ok(n) => { assert_eq(n, 31); Result.Ok(()) },",
+    ] {
+        for arms in [format!("{success} {failed}"), format!("{failed} {success}")] {
+            assert_eq!(run(&source.replace("ARMS", &arms), None), 3142, "{arms}");
+        }
+    }
+}
+
+#[test]
 fn aliased_sum_uses_the_targets_tags_and_substituted_payloads() {
     let source = r#"
 type Failure is { padding: Int, value: Int };
