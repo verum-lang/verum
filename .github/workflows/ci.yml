@@ -165,14 +165,9 @@ jobs:
   # matrix already covers OS spread.
   # ---------------------------------------------------------------------------
   # ---------------------------------------------------------------------------
-  # Job 1c (T0486, fold of T0394): the three feature-gated verum_vbc
-  # guardrail targets. `required-features = ["codegen"]` keeps them out
-  # of every default invocation, and their rot was invisible — measured
-  # on first arming: one target had stopped COMPILING (v2.12 field
-  # E0063) and a ratchet had drifted 280 -> 0 in the improved direction
-  # with nothing to pin the gain. They compile the real stdlib under
-  # the codegen feature (~85 min measured locally), so they get their
-  # own job and timeout rather than the 45-min pure tier.
+  # Job 1c (T0486, T1349, T1359): discover every verum_vbc test through
+  # Cargo, including targets gated inside Rust files as well as Cargo.toml.
+  # The default-feature job cannot exercise codegen and FFI together.
   # ---------------------------------------------------------------------------
   vbc-guardrails:
     name: verum_vbc feature-gated guardrails (codegen)
@@ -188,45 +183,21 @@ jobs:
       - name: Fetch prebuilt LLVM
         uses: ./.github/actions/fetch-llvm
 
-      - name: Cache cargo registry + target
+      - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: vbc-guardrails
-          cache-on-failure: true
+          shared-key: vbc-guardrails-registry
+          cache-targets: false
 
-      # EVERY test target with the feature, not a hand-listed set (T1349).
-      #
-      # The list used to name four targets, and a file gated on
-      # `#![cfg(feature = "codegen")]` that nobody added to it ran in NO
-      # job at all: `integration-vbc` invokes `--tests` with DEFAULT
-      # features, and `codegen` is not default, so such a file compiles
-      # to an EMPTY test binary there. Measured 2026-09-09: six
-      # `verum_vbc/tests/` files are gated on the feature, ONE was named
-      # here, and the other FIVE — impl_assoc_types_carry_tests,
-      # ml_serving_intrinsic_route, own_decl_layout_evict_pin,
-      # protocol_signature_reference_carry, t1172_stage5_bare_name_capture
-      # — executed nowhere. Four of them had been dark for months.
-      #
-      # A hand-maintained roster rots because nothing fails when the tree
-      # gains a file and the list does not; `--tests` covers a new gated
-      # file the moment it lands. Measured before widening: the full
-      # sweep is green on this tree — 49 test-result lines, 49 ok, 0
-      # failed, 2642 tests passed — so this costs coverage nothing and
-      # buys five suites.
-      #
-      # `ffi` JOINS `codegen` HERE (T1359). `ffi/mod.rs` gates
-      # `pub mod runtime` — the whole libffi marshalling path — on that
-      # feature, `ffi` is not in the default set, and NO job's feature
-      # list named it. The module reaches a CI compiler only
-      # transitively, because `verum_compiler` declares
-      # `verum_vbc = { features = ["codegen", "ffi"] }` and feature
-      # unification switches it on inside that build graph: compiled
-      # there, gated nowhere. The same shape as the five orphaned files
-      # above, one level down — a feature instead of a target.
+      # Hundreds of linked test programs overflow runner storage if built
+      # together. Keep their shared dependencies for the inline pass below.
       - name: Every gated test target
         timeout-minutes: 120
-        run: >
-          cargo test --locked -p verum_vbc --features codegen,ffi --tests
+        run: |
+          python3 -B scripts/ci/tests/test_vbc_guardrails.py
+          target=$(mktemp -d "$RUNNER_TEMP/vbc.XXXXXXXX")
+          echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV"
+          CARGO_TARGET_DIR="$target" python3 -B scripts/ci/run_vbc_guardrails.py
 
       # The workspace unit-test job runs with DEFAULT features, and
       # `codegen` is not one of them (verum_vbc/Cargo.toml) — so every
