@@ -1086,7 +1086,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
         let safe_ptr = builder
             .build_int_to_ptr(safe_addr, ptr_type, &format!("{}_safe_ptr", tag))
             .or_llvm_err()?;
-        let element = env.elem_load(builder, view.elem, safe_ptr, tag)?;
+        let element = env.elem_load(builder, view.format, safe_ptr, tag)?;
 
         // Increment index.
         let one = i64_type.const_int(1, false);

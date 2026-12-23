@@ -1,6 +1,6 @@
 //! T1706: signed element meaning through actual source and decoded-wire LLVM JIT.
 //! Bounded fixture allocations only; no CLI, AOT or allocator-lifecycle claim.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_common::{Heap, List, Set, Text};
 use verum_fast_parser::Parser;
@@ -17,23 +17,32 @@ use verum_vbc::{
     serialize::serialize_module,
 };
 
+// T5942: the exception handler stack belongs to the runtime, outside the
+// 4 KiB object budget. Pin the ExecutionContext ABI from platform_ir::EC_SIZE.
+const EXECUTION_CONTEXT_BYTES: u64 = 248_400;
+const ALLOCATORS: &[&str] = &["verum_alloc", "verum_os_alloc"];
+
 thread_local! {
-    static ALLOCATIONS: RefCell<List<Heap<[u64]>>> = RefCell::new(List::new());
+    static INITIALIZING_CONTEXT: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: RefCell<List<(u64, Heap<[u64]>)>> = RefCell::new(List::new());
     static DEALLOCATIONS: RefCell<List<(usize, u64)>> = RefCell::new(List::new());
 }
 extern "C" fn allocate(size: u64) -> *mut u64 {
-    assert!(size <= 4096, "bounded signed-array fixture allocation");
+    if INITIALIZING_CONTEXT.replace(false) {
+        assert_eq!(size, EXECUTION_CONTEXT_BYTES, "unexpected context extent");
+    } else {
+        assert!(size <= 4096, "signed-array fixture requested {size} bytes");
+    }
     ALLOCATIONS.with(|allocations| {
         let mut bytes = List::from_elem(0u64, size.max(8).div_ceil(8) as usize).into_boxed_slice();
         let pointer = bytes.as_mut_ptr();
-        allocations.borrow_mut().push(bytes);
+        allocations.borrow_mut().push((size, bytes));
         pointer
     })
 }
 
-// Keep fixture memory alive until the JIT is gone. These fixed-capacity controls
-// do not accept any release as allocator-lifecycle coverage; observing
-// one makes the route fail without passing a host allocation to native free.
+// Keep memory alive until the JIT is gone. Every release must be matched to
+// the exact owner in its test without passing host storage to native free.
 extern "C" fn record_deallocation(pointer: *mut u8, size: u64) {
     DEALLOCATIONS.with(|calls| calls.borrow_mut().push((pointer as usize, size)));
 }
@@ -70,18 +79,13 @@ fn reachable_ir(module: &Module, root: &str) -> Text {
             text.push('\n');
         }
     }
-    text.push_str(
-        "declare ptr @verum_cbgr_allocate(i64)\ndeclare ptr @verum_checked_malloc(i64)\ndeclare ptr @verum_os_alloc(i64)\ndeclare void @verum_dealloc(ptr, i64)\n",
-    );
+    for name in ALLOCATORS {
+        text.push_str(&format!("declare ptr @{name}(i64)\n"));
+    }
+    text.push_str("declare void @verum_dealloc(ptr, i64)\n");
     let mut pending: List<Text> = [Text::from(root)].into_iter().collect();
-    let mut seen: Set<Text> = [
-        Text::from("verum_cbgr_allocate"),
-        Text::from("verum_checked_malloc"),
-        Text::from("verum_os_alloc"),
-        Text::from("verum_dealloc"),
-    ]
-    .into_iter()
-    .collect();
+    let mut seen: Set<Text> = ALLOCATORS.iter().copied().map(Text::from).collect();
+    seen.insert(Text::from("verum_dealloc"));
     while let Some(name) = pending.pop() {
         if !seen.insert(name.clone()) {
             continue;
@@ -181,16 +185,15 @@ fn native_with_ir(
                 ))
                 .expect("reachable IR");
             executable.verify().expect("valid IR");
+            // Declared before the engine so it outlives the JIT, but never
+            // accepted as storage for a List header or its contents.
+            let _execution_context;
             let engine = executable
                 .create_jit_execution_engine(OptimizationLevel::None)
                 .expect("JIT");
-            // The actual aligned CBGR allocator adds its header and alignment
-            // inside this bounded OS backing allocation. Its ABI is ptr(i64).
-            for name in [
-                "verum_cbgr_allocate",
-                "verum_checked_malloc",
-                "verum_os_alloc",
-            ] {
+            // Catch byte requests before verum_alloc rounds to OS pages or
+            // refills an arena. The aligned CBGR body still builds its header.
+            for name in ALLOCATORS {
                 engine.add_global_mapping(
                     &executable.get_function(name).unwrap(),
                     allocate as *const () as usize,
@@ -200,6 +203,36 @@ fn native_with_ir(
                 &executable.get_function("verum_dealloc").unwrap(),
                 record_deallocation as *const () as usize,
             );
+            // Prime the real TLS initializer in isolation. Only this call may
+            // consume the single context allocation. Neither a large ordinary
+            // array nor a second context during probe can use this allowance.
+            if let Some(init) = executable.get_function("get_or_create_context") {
+                let ir = init.print_to_string();
+                let request = format!("@verum_alloc(i64 {EXECUTION_CONTEXT_BYTES})");
+                assert!(
+                    ir.to_str().unwrap().contains(&request),
+                    "context ABI changed"
+                );
+                // SAFETY: get_or_create_context has the native ptr() ABI and
+                // the backing allocation lives until after the JIT is dropped.
+                let pointer = unsafe {
+                    let initialize = engine
+                        .get_function::<unsafe extern "C" fn() -> *mut u64>("get_or_create_context")
+                        .expect("native runtime context initializer");
+                    INITIALIZING_CONTEXT.set(true);
+                    initialize.call()
+                };
+                assert!(
+                    !INITIALIZING_CONTEXT.replace(false),
+                    "expected context allocation"
+                );
+                _execution_context = ALLOCATIONS.with(|allocations| {
+                    let mut allocations = allocations.borrow_mut();
+                    assert_eq!(allocations.len(), 1);
+                    assert_eq!(allocations[0].1.as_ptr(), pointer.cast_const());
+                    allocations.pop().unwrap()
+                });
+            }
             check(&engine);
         }));
         let deallocations = DEALLOCATIONS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
@@ -406,6 +439,36 @@ const PACKED_BYTE: &str =
     "let mut values: [Int8; 3] = [0_i8; 3]; values[0] = -128; values[1] = -1; values[2] = 1;";
 
 #[test]
+fn packed_float32_slice_preserves_the_lane_after_a_second_projection() {
+    let module = source(
+        r#"
+        fn update(xs: &mut [Float32]) -> Int {
+            let first = xs[0];
+            let mut tail = &mut xs[1..3];
+            tail[0] = -2.25;
+            if first == 3.25 && tail[0] == -2.25 && tail[1] == 9.75 { 1 } else { 0 }
+        }
+        fn probe() -> Int {
+            let mut data: [Float32; 5] = [7.5, 3.25, 4.5, 9.75, 1.25];
+            let result = update(&mut data[1..4]);
+            if data[0] == 7.5 && data[1] == 3.25 && data[2] == -2.25 &&
+               data[3] == 9.75 && data[4] == 1.25 { result } else { -1 }
+        }
+        "#,
+    );
+    native(&module, |engine| {
+        // SAFETY: probe takes no arguments and returns a Verum Int.
+        let value = unsafe {
+            engine
+                .get_function::<unsafe extern "C" fn() -> i64>("probe")
+                .expect("native probe")
+                .call()
+        };
+        assert_eq!(value, 1);
+    });
+}
+
+#[test]
 fn native_slice_method_on_returned_array_uses_the_selected_storage() {
     for producer in [
         "let bytes:[Byte;3]=[6_u8,37_u8,99_u8]; bytes",
@@ -483,7 +546,16 @@ fn native_packed_unsigned_alias_list_return() {
     );
 }
 
+enum ListProducer {
+    Direct,
+    CapturelessClosure,
+}
+
 fn list_payload(text: &str, expected: &[i64]) {
+    check_list_payload(text, expected, ListProducer::Direct);
+}
+
+fn check_list_payload(text: &str, expected: &[i64], producer: ListProducer) {
     let module = source(text);
     native(&module, |engine| {
         // SAFETY: the actual source declares a zero-argument List-returning
@@ -496,11 +568,35 @@ fn list_payload(text: &str, expected: &[i64]) {
         };
         ALLOCATIONS.with(|allocations| {
             let allocations = allocations.borrow();
+            let allocations = if matches!(producer, ListProducer::CapturelessClosure) {
+                // The owned, captureless closure is created before its body
+                // allocates the List. A five-word formation receipt precedes
+                // the callable pair and its owner count. Require precisely one
+                // release of the original base with the full issued extent.
+                const CLOSURE_BYTES: u64 = 5 * verum_common::layout::POINTER_SIZE
+                    + verum_codegen::llvm::runtime::RuntimeLowering::CLOSURE_SIZE
+                    + verum_common::layout::VALUE_SLOT_SIZE;
+                let ((size, owner), live) =
+                    allocations.split_first().expect("owned closure allocation");
+                assert_eq!(*size, CLOSURE_BYTES);
+                DEALLOCATIONS.with(|calls| {
+                    let mut calls = calls.borrow_mut();
+                    assert_eq!(
+                        calls.as_slice(),
+                        &[(owner.as_ptr() as usize, CLOSURE_BYTES)]
+                    );
+                    calls.clear();
+                });
+                live
+            } else {
+                allocations.as_slice()
+            };
             let header = allocations
                 .iter()
-                .find(|allocation| allocation.as_ptr() == pointer)
+                .find(|(_, allocation)| allocation.as_ptr() == pointer)
                 .expect("List header must be an owned allocation");
-            assert!(header.len() * 8 >= verum_common::layout::LIST_OBJECT_SIZE as usize);
+            assert!(header.0 >= verum_common::layout::LIST_OBJECT_SIZE);
+            let header = &header.1;
             assert_eq!(
                 header[0] as u32,
                 verum_vbc::types::TypeId::LIST.0,
@@ -512,10 +608,10 @@ fn list_payload(text: &str, expected: &[i64]) {
             let byte_length = length.checked_mul(8).expect("bounded List payload extent");
             let storage = allocations
                 .iter()
-                .find_map(|allocation| {
+                .find_map(|(size, allocation)| {
                     let offset = (data as usize).checked_sub(allocation.as_ptr() as usize)?;
                     let end = offset.checked_add(byte_length)?;
-                    if offset % 8 != 0 || end > allocation.len() * 8 {
+                    if offset % 8 != 0 || end > *size as usize {
                         return None;
                     }
                     Some(&allocation[offset / 8..end / 8])
@@ -731,7 +827,8 @@ fn native_sext_strictly_refuses_truncated_trailing_and_unsupported_width_operand
         }
     }
     assert_eq!(completed, 16);
-    println!("{COMPLETED}");
+    // Single-threaded libtest prefixes the first line with the test name.
+    println!("\n{COMPLETED}");
 }
 
 // T1710 shares the exact parsed return forms with the interpreter controls.
@@ -769,11 +866,14 @@ native_cleanup_case!(
     &[-32768, -1, 1]
 );
 native_cleanup_case!(native_return_cleanup_branch, BRANCH_TAIL, &[-32768, -1, 1]);
-native_cleanup_case!(
-    native_return_cleanup_list_closure,
-    LIST_CLOSURE,
-    &[-32768, -1, 1]
-);
+#[test]
+fn native_return_cleanup_list_closure() {
+    check_list_payload(
+        return_cleanup_fixtures::LIST_CLOSURE,
+        &[-32768, -1, 1],
+        ListProducer::CapturelessClosure,
+    );
+}
 #[test]
 fn native_indirect_array_result_refuses_unproved_storage() {
     assert_unknown_array_storage(return_cleanup_fixtures::ARRAY_CLOSURE, "GetE");

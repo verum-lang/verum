@@ -2972,7 +2972,12 @@ fn selected_integer_overwrite_cannot_reauthorize_a_container() {
     use crate::llvm::{LlvmLoweringError, array_storage::SelectedContainer};
     use verum_vbc::{
         array_storage::ArrayResultFact,
-        instruction::{BinaryIntOp, BitwiseOp, RegRange},
+        instruction::{BinaryIntOp, BitwiseOp, RegRange, UnaryIntOp},
+    };
+    let neg = |dst, src| I::UnaryI {
+        op: UnaryIntOp::Neg,
+        dst: Reg(dst),
+        src: Reg(src),
     };
     let mov = |dst, src| I::Mov {
         dst: Reg(dst),
@@ -3013,6 +3018,9 @@ fn selected_integer_overwrite_cannot_reauthorize_a_container() {
         (mul(3, 0, 2), I::Nop, 2),
         (mul(2, 0, 0), I::Nop, 2),
         (mul(2, 0, 0), mov(3, 2), 3),
+        (neg(3, 2), I::Nop, 2),
+        (neg(2, 0), I::Nop, 2),
+        (neg(2, 0), mov(3, 2), 3),
     ] {
         let check = inspect(op, next, arr, 0);
         assert!(check.inputs.is_none());
@@ -3026,6 +3034,8 @@ fn selected_integer_overwrite_cannot_reauthorize_a_container() {
     for (op, next, arr, index) in [
         (mul(2, 0, 0), I::Nop, 1, 2),
         (mul(2, 0, 0), mov(2, 1), 2, 0),
+        (neg(2, 0), I::Nop, 1, 2),
+        (neg(2, 0), mov(2, 1), 2, 0),
         (
             I::Bitwise {
                 op: BitwiseOp::Not,

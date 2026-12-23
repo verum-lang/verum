@@ -3,10 +3,12 @@
 //!
 //! Canonical cell: 24 bytes `{data@0, len@8, elem@16}`; `data`/`len`
 //! offsets are back-compatible with the legacy 16-byte fat ref; `elem`
-//! is SELF-NORMALISING over the domain {1, 2, 4, 8} (anything else —
-//! legacy heap garbage at offset 16, a zeroed cell — degrades to the
+//! is the lane format {1, 2, 4, 8, 0x84}. The VBC packed Float32
+//! marker 0x84 occupies four bytes and widens to an f64 register.
+//! Float64 already uses the native word representation. Other values —
+//! legacy heap garbage at offset 16, a zeroed cell — degrade to the
 //! historic Value-wide stride 8, so a not-yet-migrated producer can
-//! never regress a consumer below legacy behaviour).
+//! never regress a consumer below legacy behaviour.
 //!
 //! Runtime container classification (`view`) discriminates the three
 //! shapes every slice-typed register can hold:
@@ -56,6 +58,7 @@ pub const CELL_SIZE: u64 = 24;
 pub const CELL_DATA_OFF: u64 = 0;
 pub const CELL_LEN_OFF: u64 = 8;
 pub const CELL_ELEM_OFF: u64 = 16;
+pub(super) const PACKED_F32: u64 = 0x84;
 
 /// Stamped-Pack layout (legacy byte views).
 pub const PACK_DATA_OFF: u64 = 24;
@@ -75,6 +78,8 @@ pub struct ContainerView<'ctx> {
     pub data: IntValue<'ctx>,
     pub len: IntValue<'ctx>,
     pub elem: IntValue<'ctx>,
+    /// Preserve this field on projections. Only `elem` is a byte stride.
+    pub format: IntValue<'ctx>,
     pub is_owned_list: IntValue<'ctx>,
 }
 
@@ -106,8 +111,8 @@ impl<'ctx> CellEnv<'ctx> {
         Ok((is_cell, word0))
     }
 
-    /// Self-normalising elem load from a cell base pointer (@16).
-    pub fn elem_width(
+    /// Self-normalising lane format from a cell base pointer (@16).
+    pub fn elem_format(
         &self,
         builder: &Builder<'ctx>,
         base_ptr: PointerValue<'ctx>,
@@ -133,7 +138,42 @@ impl<'ctx> CellEnv<'ctx> {
         self.normalise_elem(builder, raw, tag)
     }
 
-    /// Domain-normalise a stride value: {1,2,4,8} pass, else 8.
+    /// Return the physical byte stride of a normalized format.
+    pub fn width(&self, builder: &Builder<'ctx>, format: IntValue<'ctx>) -> Result<IntValue<'ctx>> {
+        let word = self.llvm.i64_type();
+        builder
+            .build_and(format, word.const_int(0x7f, false), "slice_stride")
+            .or_llvm_err()
+    }
+
+    /// Translate the VBC format to the native tagged-reference ABI.
+    pub fn reference_format(
+        &self,
+        builder: &Builder<'ctx>,
+        format: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        let word = self.llvm.i64_type();
+        let single = super::element_reference::scalar_format(verum_vbc::module::CType::F32, 4);
+        let is_single = builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                format,
+                word.const_int(PACKED_F32, false),
+                "slice_f32",
+            )
+            .or_llvm_err()?;
+        Ok(builder
+            .build_select(
+                is_single,
+                word.const_int(single, false),
+                format,
+                "slice_reference_format",
+            )
+            .or_llvm_err()?
+            .into_int_value())
+    }
+
+    /// Admit only well-defined cell formats, falling back to a word for legacy cells.
     pub fn normalise_elem(
         &self,
         builder: &Builder<'ctx>,
@@ -149,7 +189,7 @@ impl<'ctx> CellEnv<'ctx> {
                 &format!("{}_e1", tag),
             )
             .or_llvm_err()?;
-        for w in [2u64, 4, 8] {
+        for w in [2u64, 4, 8, PACKED_F32] {
             let c = builder
                 .build_int_compare(
                     IntPredicate::EQ,
@@ -195,7 +235,7 @@ impl<'ctx> CellEnv<'ctx> {
         Ok((addr, eptr))
     }
 
-    /// Width-switched element LOAD (1/2/4 zext, 8 direct) → i64 phi.
+    /// Format-switched LOAD (1/2/4 zext, 8 direct, Float32 widened) → i64 phi.
     pub fn elem_load(
         &self,
         builder: &Builder<'ctx>,
@@ -213,6 +253,7 @@ impl<'ctx> CellEnv<'ctx> {
         let w1 = self.llvm.append_basic_block(func, &format!("{}_lw1", tag));
         let w2 = self.llvm.append_basic_block(func, &format!("{}_lw2", tag));
         let w4 = self.llvm.append_basic_block(func, &format!("{}_lw4", tag));
+        let f32 = self.llvm.append_basic_block(func, &format!("{}_lf32", tag));
         let w8 = self.llvm.append_basic_block(func, &format!("{}_lw8", tag));
         let merge = self.llvm.append_basic_block(func, &format!("{}_lmerge", tag));
         builder
@@ -223,6 +264,7 @@ impl<'ctx> CellEnv<'ctx> {
                     (i64_ty.const_int(1, false), w1),
                     (i64_ty.const_int(2, false), w2),
                     (i64_ty.const_int(4, false), w4),
+                    (i64_ty.const_int(PACKED_F32, false), f32),
                 ],
             )
             .or_llvm_err()?;
@@ -240,6 +282,20 @@ impl<'ctx> CellEnv<'ctx> {
             builder.build_unconditional_branch(merge).or_llvm_err()?;
             loads.push((z, builder.get_insert_block().unwrap()));
         }
+        builder.position_at_end(f32);
+        let number = builder
+            .build_load(self.llvm.f32_type(), eptr, "slice_single")
+            .or_llvm_err()?
+            .into_float_value();
+        let wide = builder
+            .build_float_ext(number, self.llvm.f64_type(), "slice_promoted")
+            .or_llvm_err()?;
+        let bits = builder
+            .build_bit_cast(wide, i64_ty, "slice_float_bits")
+            .or_llvm_err()?
+            .into_int_value();
+        builder.build_unconditional_branch(merge).or_llvm_err()?;
+        loads.push((bits, f32));
         builder.position_at_end(w8);
         let v8 = builder
             .build_load(i64_ty, eptr, &format!("{}_lv8", tag))
@@ -257,7 +313,7 @@ impl<'ctx> CellEnv<'ctx> {
         Ok(phi.as_basic_value().into_int_value())
     }
 
-    /// Width-switched element STORE (1/2/4 trunc, 8 direct).
+    /// Format-switched STORE (1/2/4 trunc, 8 direct, Float32 rounded).
     pub fn elem_store(
         &self,
         builder: &Builder<'ctx>,
@@ -276,6 +332,7 @@ impl<'ctx> CellEnv<'ctx> {
         let w1 = self.llvm.append_basic_block(func, &format!("{}_sw1", tag));
         let w2 = self.llvm.append_basic_block(func, &format!("{}_sw2", tag));
         let w4 = self.llvm.append_basic_block(func, &format!("{}_sw4", tag));
+        let f32 = self.llvm.append_basic_block(func, &format!("{}_sf32", tag));
         let w8 = self.llvm.append_basic_block(func, &format!("{}_sw8", tag));
         let merge = self.llvm.append_basic_block(func, &format!("{}_smerge", tag));
         builder
@@ -286,6 +343,7 @@ impl<'ctx> CellEnv<'ctx> {
                     (i64_ty.const_int(1, false), w1),
                     (i64_ty.const_int(2, false), w2),
                     (i64_ty.const_int(4, false), w4),
+                    (i64_ty.const_int(PACKED_F32, false), f32),
                 ],
             )
             .or_llvm_err()?;
@@ -298,6 +356,16 @@ impl<'ctx> CellEnv<'ctx> {
             builder.build_store(eptr, t).or_llvm_err()?;
             builder.build_unconditional_branch(merge).or_llvm_err()?;
         }
+        builder.position_at_end(f32);
+        let number = builder
+            .build_bit_cast(val_i64, self.llvm.f64_type(), "slice_float")
+            .or_llvm_err()?
+            .into_float_value();
+        let narrow = builder
+            .build_float_trunc(number, self.llvm.f32_type(), "slice_single")
+            .or_llvm_err()?;
+        builder.build_store(eptr, narrow).or_llvm_err()?;
+        builder.build_unconditional_branch(merge).or_llvm_err()?;
         builder.position_at_end(w8);
         builder.build_store(eptr, val_i64).or_llvm_err()?;
         builder.build_unconditional_branch(merge).or_llvm_err()?;
@@ -358,7 +426,7 @@ impl<'ctx> CellEnv<'ctx> {
             .build_load(i64_ty, cell_len_slot, &format!("{}_cv_cell_len", tag))
             .or_llvm_err()?
             .into_int_value();
-        let cell_elem = self.elem_width(builder, base_ptr, &format!("{}_cv", tag))?;
+        let cell_elem = self.elem_format(builder, base_ptr, &format!("{}_cv", tag))?;
         builder.build_unconditional_branch(bb_done).or_llvm_err()?;
 
         builder.position_at_end(bb_obj);
@@ -478,10 +546,12 @@ impl<'ctx> CellEnv<'ctx> {
         let list_phi = builder.build_phi(self.llvm.bool_type(), "owned_list").or_llvm_err()?;
         let other = self.llvm.bool_type().const_zero();
         list_phi.add_incoming(&[(&other, bb_cell), (&other, bb_pack), (&is_owned_list, bb_list)]);
+        let format = elem_phi.as_basic_value().into_int_value();
         Ok(ContainerView {
             data: data_phi.as_basic_value().into_int_value(),
             len: len_phi.as_basic_value().into_int_value(),
-            elem: elem_phi.as_basic_value().into_int_value(),
+            elem: self.width(builder, format)?,
+            format,
             is_owned_list: list_phi.as_basic_value().into_int_value(),
         })
     }

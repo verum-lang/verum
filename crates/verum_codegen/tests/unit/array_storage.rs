@@ -520,7 +520,7 @@ fn tuple_formation_exposes_all_sources_and_overwrites_the_destination() {
 #[test]
 fn local_list_lengths_need_a_live_producer_on_every_edge() {
     use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
-    use verum_vbc::instruction::{MemSubOpcode, RegRange};
+    use verum_vbc::instruction::{MemSubOpcode, RegRange, UnaryIntOp};
     let module = VbcModule::new("list_lengths".into());
     let analyze = |body: &[Instruction]| {
         let flow = InstructionFlow::build(&module, body).unwrap();
@@ -545,7 +545,26 @@ fn local_list_lengths_need_a_live_producer_on_every_edge() {
         let inputs = analyze(&body).expect("live List after branch");
         assert_eq!(inputs.get(&4), Some(&(Reg(2), Some(ArrayResultFact::List))));
     }
+    // A signed stride literal prepares a fresh List by negating the lane
+    // before pushing it. Only an unrelated operand may preserve the List.
+    let negate = |dst, src| Instruction::UnaryI {
+        op: UnaryIntOp::Neg, dst: Reg(dst), src: Reg(src),
+    };
+    let signed = [
+        Instruction::NewList { dst: Reg(2), capacity_hint: 1 },
+        Instruction::LoadI { dst: Reg(1), value: 3 },
+        negate(1, 1),
+        Instruction::ListPush { list: Reg(2), val: Reg(1) },
+        Instruction::Len { dst: Reg(3), arr: Reg(2), type_hint: 0 },
+        Instruction::RetV,
+    ];
+    assert_eq!(
+        analyze(&signed).unwrap().get(&4),
+        Some(&(Reg(2), Some(ArrayResultFact::List))),
+    );
     for invalid in [
+        negate(2, 4),
+        negate(4, 2),
         Instruction::LoadUnit { dst: Reg(2) },
         Instruction::Mov { dst: Reg(2), src: Reg(7) },
         Instruction::RefMut { dst: Reg(4), src: Reg(2) },

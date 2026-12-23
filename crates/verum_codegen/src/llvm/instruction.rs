@@ -24393,11 +24393,20 @@ fn emit_container_view<'ctx>(
     base_ptr: PointerValue<'ctx>,
     tag: &str,
 ) -> Result<(IntValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>)> {
+    let v = container_layout(ctx, base_ptr, tag)?;
+    Ok((v.data, v.len, v.elem))
+}
+
+fn container_layout<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    base_ptr: PointerValue<'ctx>,
+    tag: &str,
+) -> Result<super::slice_cell::ContainerView<'ctx>> {
     let env = super::slice_cell::CellEnv {
         llvm: ctx.llvm_context(),
-        heap_floor: super::target_triple::heap_floor(&ctx.get_module()),
+        heap_floor: super::target_triple::heap_floor(ctx.get_module()),
     };
-    let v = env.view(
+    env.view(
         ctx.builder(),
         base_ptr,
         TypeId::TUPLE.0 as u64,
@@ -24405,8 +24414,7 @@ fn emit_container_view<'ctx>(
         super::runtime::LIST_LEN_OFFSET,
         super::runtime::LIST_PTR_OFFSET,
         tag,
-    )?;
-    Ok((v.data, v.len, v.elem))
+    )
 }
 
 
@@ -24414,8 +24422,7 @@ fn emit_container_view<'ctx>(
 /// form — a 24-byte heap cell `{data_ptr: i64, len: i64, elem: i64}`.
 /// `data`@0 and `len`@8 keep the legacy 16-byte offsets, so every
 /// existing base/len reader is layout-compatible; `elem`@16 carries the
-/// element stride (mirror of the interpreter's `FatRef.reserved`:
-/// 1/2/4 for raw zero-extended widths, 8 for Value-wide slots).
+/// element format. Packed Float32 uses 0x84 with a four-byte stride.
 fn emit_slice_fatref_alloc<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     data: IntValue<'ctx>,
@@ -24442,20 +24449,6 @@ fn emit_slice_fatref_alloc<'ctx>(
     };
     ctx.builder().build_store(elem_ptr, elem).or_llvm_err()?;
     Ok(fat)
-}
-
-/// #48 — self-normalising elem read (thin wrapper over
-/// `slice_cell::CellEnv::elem_width`); a not-yet-migrated producer's
-/// garbage at offset 16 degrades to the legacy Value stride 8.
-fn emit_slice_elem_load<'ctx>(
-    ctx: &mut FunctionContext<'_, 'ctx>,
-    fatref_ptr: PointerValue<'ctx>,
-) -> Result<IntValue<'ctx>> {
-    let env = super::slice_cell::CellEnv {
-        llvm: ctx.llvm_context(),
-        heap_floor: super::target_triple::heap_floor(&ctx.get_module()),
-    };
-    env.elem_width(ctx.builder(), fatref_ptr, "sl")
 }
 
 /// What kind of reference into someone else's storage does this function
@@ -24686,7 +24679,6 @@ fn lower_cbgr_extended<'ctx>(
             let container = ctx.reference_value_view(list_reg.0, container)?;
             let list_ptr = as_ptr(ctx, container, "rle_list_ptr")?;
             let index = as_i64(ctx, ctx.get_register(index_reg.0)?, "rle_idx")?;
-            let i64_type = ctx.types().i64_type();
             let ptr_type = ctx.types().ptr_type();
 
             // RLE-CLASSIFY-1 (T1192) — ask the ONE classifier which container
@@ -24711,20 +24703,25 @@ fn lower_cbgr_extended<'ctx>(
             // list} with the right data offset AND the right stride for each,
             // and its list arm reproduces the old behaviour exactly, so a genuine
             // `&list[i]` keeps the answer it had.
-            let (rle_data, rle_len, rle_elem) = emit_container_view(ctx, list_ptr, "rle")?;
+            let rle = container_layout(ctx, list_ptr, "rle")?;
+            let env = super::slice_cell::CellEnv {
+                llvm: ctx.llvm_context(),
+                heap_floor: super::target_triple::heap_floor(ctx.get_module()),
+            };
             let rle_off = ctx
                 .builder()
-                .build_int_mul(index, rle_elem, "rle_off")
+                .build_int_mul(index, rle.elem, "rle_off")
                 .or_llvm_err()?;
             let rle_addr = ctx
                 .builder()
-                .build_int_add(rle_data, rle_off, "rle_addr")
+                .build_int_add(rle.data, rle_off, "rle_addr")
                 .or_llvm_err()?;
             let mutable = access == verum_vbc::encoding::ElementProjectionAccess::Mutable;
             let callback_slot = ctx.indexed_callback_slots.get(&dst).copied();
             let cell = if mutable || callback_slot.is_some() {
-                let in_bounds = ctx.builder().build_int_compare(IntPredicate::ULT, index, rle_len, "element_in_bounds").or_llvm_err()?;
-                let representable = super::element_reference::address_fits(ctx, rle_addr, rle_elem)?;
+                let in_bounds = ctx.builder().build_int_compare(IntPredicate::ULT, index, rle.len, "element_in_bounds").or_llvm_err()?;
+                let format = env.reference_format(ctx.builder(), rle.format)?;
+                let representable = super::element_reference::address_fits(ctx, rle_addr, format)?;
                 let valid = ctx.builder().build_and(in_bounds, representable, "valid_element_place").or_llvm_err()?;
                 let yes = ctx.llvm_context().append_basic_block(ctx.function(), "element_place");
                 let no = ctx.llvm_context().append_basic_block(ctx.function(), "invalid_element_place");
@@ -24734,7 +24731,7 @@ fn lower_cbgr_extended<'ctx>(
                 emit_runtime_abort(ctx, message, "element_projection")?;
                 ctx.builder().build_unreachable().or_llvm_err()?;
                 ctx.builder().position_at_end(yes);
-                let reference = super::element_reference::encode(ctx, rle_addr, rle_elem)?;
+                let reference = super::element_reference::encode(ctx, rle_addr, format)?;
                 if mutable {
                     ctx.set_register(dst, reference.into());
                     ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst));
@@ -24747,74 +24744,10 @@ fn lower_cbgr_extended<'ctx>(
                 .build_int_to_ptr(rle_addr, ptr_type, "rle_elem_ptr")
                 .or_llvm_err()?;
             
-            // Width-switched load, the mirror of SliceGet (0x06): raw widths
-            // ZERO-extend, 8 is Value-wide. A plain `load i64` here read eight
-            // bytes out of a one-byte element for every byte-backed slice.
-            //
-            // The arm still hands back the LOADED value rather than the slot
-            // pointer, and still marks the register an interior list ref — both
-            // are the contract DEREF-INTERIOR-1 depends on and neither changes.
-            let current_fn = ctx.function();
-            let llvm_cx = ctx.llvm_context();
-            let rw1 = llvm_cx.append_basic_block(current_fn, "rle_w1");
-            let rw2 = llvm_cx.append_basic_block(current_fn, "rle_w2");
-            let rw4 = llvm_cx.append_basic_block(current_fn, "rle_w4");
-            let rw8 = llvm_cx.append_basic_block(current_fn, "rle_w8");
-            let rle_merge = llvm_cx.append_basic_block(current_fn, "rle_merge");
-            ctx.builder()
-                .build_switch(
-                    rle_elem,
-                    rw8,
-                    &[
-                        (i64_type.const_int(1, false), rw1),
-                        (i64_type.const_int(2, false), rw2),
-                        (i64_type.const_int(4, false), rw4),
-                    ],
-                )
-                .or_llvm_err()?;
-            let mut rle_loads: Vec<(BasicValueEnum, _)> = Vec::new();
-            for (bb, bits, tag) in [(rw1, 8u32, "rle_v1"), (rw2, 16, "rle_v2"), (rw4, 32, "rle_v4")] {
-                ctx.builder().position_at_end(bb);
-                let ity = llvm_cx.custom_width_int_type(bits);
-                let v = ctx
-                    .builder()
-                    .build_load(ity, elem_ptr, tag)
-                    .or_llvm_err()?
-                    .into_int_value();
-                let z = ctx
-                    .builder()
-                    .build_int_z_extend(v, i64_type, "rle_zx")
-                    .or_llvm_err()?;
-                ctx.builder()
-                    .build_unconditional_branch(rle_merge)
-                    .or_llvm_err()?;
-                rle_loads.push((
-                    z.into(),
-                    ctx.builder()
-                        .get_insert_block()
-                        .or_internal("RefListElement: no insert block")?,
-                ));
-            }
-            ctx.builder().position_at_end(rw8);
-            let rle_v8 = ctx
-                .builder()
-                .build_load(i64_type, elem_ptr, "rle_v8")
-                .or_llvm_err()?;
-            ctx.builder()
-                .build_unconditional_branch(rle_merge)
-                .or_llvm_err()?;
-            rle_loads.push((
-                rle_v8,
-                ctx.builder()
-                    .get_insert_block()
-                    .or_internal("RefListElement: no insert block")?,
-            ));
-            ctx.builder().position_at_end(rle_merge);
-            let rle_phi = ctx.builder().build_phi(i64_type, "rle_elem").or_llvm_err()?;
-            for (val, bb) in &rle_loads {
-                rle_phi.add_incoming(&[(&(*val), *bb)]);
-            }
-            ctx.set_register(dst, rle_phi.as_basic_value());
+            // Shared references carry the loaded lane. Callback slots keep
+            // the typed address for the same storage.
+            let loaded = env.elem_load(ctx.builder(), rle.format, elem_ptr, "rle")?;
+            ctx.set_register(dst, loaded.into());
             if let Some((slot, address)) = cell {
                 ctx.builder().build_store(slot, address).or_llvm_err()?;
             }
@@ -25250,7 +25183,8 @@ fn lower_cbgr_extended<'ctx>(
             // selected producer supplies their stride, including across calls.
             // A storage-neutral fixed array must never probe its own bytes as
             // an object header. Existing explicit raw views retain their stride.
-            let static_elem = match ctx.array_storage_fact(source) {
+            let storage = ctx.array_storage_fact(source);
+            let static_elem = match storage {
                 Some(ArrayResultFact::Packed { width, count, .. }) => {
                     check_packed_slice_bounds(ctx, start_i, len_i, count)?;
                     width as u16
@@ -25280,8 +25214,15 @@ fn lower_cbgr_extended<'ctx>(
                     .builder()
                     .build_int_add(base_int, off, "rs_sbase")
                     .or_llvm_err()?;
+                // Width alone cannot distinguish a UInt32 from a Float32.
+                // Only the selected allocation can prove a floating lane.
+                let format = match storage {
+                    Some(ArrayResultFact::Packed { width: 4, float: true, .. }) =>
+                        i64_ty.const_int(super::slice_cell::PACKED_F32, false),
+                    _ => elem_c,
+                };
                 let fat_ref =
-                    emit_slice_fatref_alloc(ctx, new_base, len_i, elem_c, "fat_ref_static")?;
+                    emit_slice_fatref_alloc(ctx, new_base, len_i, format, "fat_ref_static")?;
                 if layout.stride == static_elem && layout.access == verum_vbc::encoding::ProjectionAccess::Shared {
                     ctx.array_storage.observe_byte_view(Reg(dst), source, bounds.0, bounds.1, static_elem);
                 }
@@ -25603,7 +25544,7 @@ fn lower_cbgr_extended<'ctx>(
                 llvm: ctx.llvm_context(),
                 heap_floor: heap_floor_val,
             };
-            let rs_cell_elem = cell_env.elem_width(ctx.builder(), src_ptr_v, "rs_cell")?;
+            let rs_cell_elem = cell_env.elem_format(ctx.builder(), src_ptr_v, "rs_cell")?;
             ctx.builder()
                 .build_unconditional_branch(merge_bb)
                 .or_llvm_err()?;
@@ -25643,9 +25584,10 @@ fn lower_cbgr_extended<'ctx>(
                 (&rs_cell_elem, cell_end),
             ]);
             let data_v = data_phi.as_basic_value().into_int_value();
-            let elem_v = elem_phi.as_basic_value().into_int_value();
+            let format = elem_phi.as_basic_value().into_int_value();
+            let elem_v = cell_env.width(ctx.builder(), format)?;
 
-            // new_base = data + start*elem ; canonical 24-byte cell.
+            // Project using the physical width and retain the lane format.
             let off = ctx
                 .builder()
                 .build_int_mul(start_i, elem_v, "rs_off")
@@ -25654,7 +25596,7 @@ fn lower_cbgr_extended<'ctx>(
                 .builder()
                 .build_int_add(data_v, off, "rs_newbase")
                 .or_llvm_err()?;
-            let fat_ref = emit_slice_fatref_alloc(ctx, new_base, len_i, elem_v, "fat_ref")?;
+            let fat_ref = emit_slice_fatref_alloc(ctx, new_base, len_i, format, "fat_ref")?;
             ctx.set_register(dst, fat_ref.into());
             // #48 SLICE-MARK-AT-PRODUCER-1: the producer declares its
             // type. Without this, `&xs[..]` had NO compile-time slice
@@ -25875,12 +25817,12 @@ fn lower_cbgr_extended<'ctx>(
             // backend when the index came in as a pointer (real plaintext
             // server hit this on the bind path's iter advance).
             let index = as_i64(ctx, index_raw, "slice_index")?;
-            // AOT-SLICE-ELEMSIZE-CARRY-1 (#48): honour the carried
-            // element stride — the exact mirror of the interpreter's
-            // `fat_ref_read_element` (raw widths ZERO-extend; 8 =
-            // Value-wide). Pre-fix the stride was hardcoded to 8, so
-            // byte-backed slices read 8x past their extent.
-            let elem_w = emit_slice_elem_load(ctx, fat_ref_ptr)?;
+            let env = super::slice_cell::CellEnv {
+                llvm: ctx.llvm_context(),
+                heap_floor: super::target_triple::heap_floor(ctx.get_module()),
+            };
+            let format = env.elem_format(ctx.builder(), fat_ref_ptr, "sg")?;
+            let elem_w = env.width(ctx.builder(), format)?;
             let byte_off = ctx
                 .builder()
                 .build_int_mul(index, elem_w, "sg_off")
@@ -25899,61 +25841,8 @@ fn lower_cbgr_extended<'ctx>(
                 .builder()
                 .build_int_to_ptr(addr, ptr_ty, "sg_eptr")
                 .or_llvm_err()?;
-            let current_fn = ctx.function();
-            let llvm_cx = ctx.llvm_context();
-            let w1 = llvm_cx.append_basic_block(current_fn, "sg_w1");
-            let w2 = llvm_cx.append_basic_block(current_fn, "sg_w2");
-            let w4 = llvm_cx.append_basic_block(current_fn, "sg_w4");
-            let w8 = llvm_cx.append_basic_block(current_fn, "sg_w8");
-            let sg_merge = llvm_cx.append_basic_block(current_fn, "sg_merge");
-            ctx.builder()
-                .build_switch(
-                    elem_w,
-                    w8,
-                    &[
-                        (i64_ty.const_int(1, false), w1),
-                        (i64_ty.const_int(2, false), w2),
-                        (i64_ty.const_int(4, false), w4),
-                    ],
-                )
-                .or_llvm_err()?;
-            let mut loads: Vec<(BasicValueEnum, _)> = Vec::new();
-            for (bb, bits, tag) in [
-                (w1, 8u32, "sg_v1"),
-                (w2, 16, "sg_v2"),
-                (w4, 32, "sg_v4"),
-            ] {
-                ctx.builder().position_at_end(bb);
-                let ity = llvm_cx.custom_width_int_type(bits);
-                let v = ctx
-                    .builder()
-                    .build_load(ity, eptr, tag)
-                    .or_llvm_err()?
-                    .into_int_value();
-                let z = ctx
-                    .builder()
-                    .build_int_z_extend(v, i64_ty, "sg_zx")
-                    .or_llvm_err()?;
-                ctx.builder()
-                    .build_unconditional_branch(sg_merge)
-                    .or_llvm_err()?;
-                loads.push((z.into(), ctx.builder().get_insert_block().unwrap()));
-            }
-            ctx.builder().position_at_end(w8);
-            let v8 = ctx
-                .builder()
-                .build_load(i64_ty, eptr, "sg_v8")
-                .or_llvm_err()?;
-            ctx.builder()
-                .build_unconditional_branch(sg_merge)
-                .or_llvm_err()?;
-            loads.push((v8, ctx.builder().get_insert_block().unwrap()));
-            ctx.builder().position_at_end(sg_merge);
-            let phi = ctx.builder().build_phi(i64_ty, "sg_elem").or_llvm_err()?;
-            for (val, bb) in &loads {
-                phi.add_incoming(&[(&(*val), *bb)]);
-            }
-            ctx.set_register(dst, phi.as_basic_value());
+            let word = env.elem_load(ctx.builder(), format, eptr, "sg")?;
+            ctx.set_register(dst, word.into());
             Ok(())
         }
         0x08 => {
@@ -25981,15 +25870,14 @@ fn lower_cbgr_extended<'ctx>(
             // crash), or an unstamped List (as_slice identity). ONE
             // classifier yields (data, len, elem); the sub-view is
             // ALWAYS emitted as a canonical cell.
-            let (sub_data, _sub_len, sub_elem) =
-                emit_container_view(ctx, src_ptr, "sub")?;
+            let sub = container_layout(ctx, src_ptr, "sub")?;
             let offset = ctx
                 .builder()
-                .build_int_mul(start, sub_elem, "sub_off")
+                .build_int_mul(start, sub.elem, "sub_off")
                 .or_llvm_err()?;
             let new_base = ctx
                 .builder()
-                .build_int_add(sub_data, offset, "sub_base")
+                .build_int_add(sub.data, offset, "sub_base")
                 .or_llvm_err()?;
             // Compute new len = end - start
             let new_len = ctx
@@ -26005,7 +25893,7 @@ fn lower_cbgr_extended<'ctx>(
                     module.add_function("verum_cbgr_allocate", fn_ty, None)
                 });
             let fat_ref =
-                emit_slice_fatref_alloc(ctx, new_base, new_len, sub_elem, "sub_fat")?;
+                emit_slice_fatref_alloc(ctx, new_base, new_len, sub.format, "sub_fat")?;
             ctx.set_register(dst, fat_ref.into());
             // #48 SLICE-MARK-AT-PRODUCER-1 (subslice leg).
             ctx.mark_slice_register(dst);
@@ -26031,27 +25919,26 @@ fn lower_cbgr_extended<'ctx>(
             // #48 phase-1.6: classify the source {cell|pack|list} — ONE
             // authority (mirror of SliceSubslice above); both halves are
             // emitted as canonical cells carrying the source stride.
-            let (base_int, total_len, split_elem) =
-                emit_container_view(ctx, src_ptr, "split")?;
+            let split = container_layout(ctx, src_ptr, "split")?;
 
             // First half: [base, mid)
-            let fr1 = emit_slice_fatref_alloc(ctx, base_int, mid_val, split_elem, "split1")?;
+            let fr1 = emit_slice_fatref_alloc(ctx, split.data, mid_val, split.format, "split1")?;
             ctx.set_register(dst1, fr1.into());
 
             // Second half: [base + mid*elem, total_len - mid)
             let offset = ctx
                 .builder()
-                .build_int_mul(mid_val, split_elem, "mid_off")
+                .build_int_mul(mid_val, split.elem, "mid_off")
                 .or_llvm_err()?;
             let new_base = ctx
                 .builder()
-                .build_int_add(base_int, offset, "split2_base")
+                .build_int_add(split.data, offset, "split2_base")
                 .or_llvm_err()?;
             let new_len = ctx
                 .builder()
-                .build_int_sub(total_len, mid_val, "split2_len")
+                .build_int_sub(split.len, mid_val, "split2_len")
                 .or_llvm_err()?;
-            let fr2 = emit_slice_fatref_alloc(ctx, new_base, new_len, split_elem, "split2")?;
+            let fr2 = emit_slice_fatref_alloc(ctx, new_base, new_len, split.format, "split2")?;
             ctx.set_register(dst2, fr2.into());
             // #48 SLICE-MARK-AT-PRODUCER-1 (split_at legs — both halves).
             ctx.mark_slice_register(dst1);
@@ -37805,10 +37692,10 @@ fn indexed_storage_access<'ctx>(
         .build_int_to_ptr(address, ctx.types().ptr_type(), &format!("{tag}_eptr"))
         .or_llvm_err()?;
     let slice_result = if let Some(value) = write {
-        env.elem_store(builder, view.elem, pointer, value, tag)?;
+        env.elem_store(builder, view.format, pointer, value, tag)?;
         None
     } else {
-        Some(env.elem_load(builder, view.elem, pointer, tag)?)
+        Some(env.elem_load(builder, view.format, pointer, tag)?)
     };
     let slice_end = builder
         .get_insert_block()

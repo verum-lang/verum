@@ -730,19 +730,24 @@ impl InstructionFlow {
                         // successful path non-linear in emission order. Integer
                         // arithmetic on unrelated registers cannot alter the
                         // selected result, but always kills its destination.
-                        I::BinaryI { dst, a, b, .. } | I::Bitwise { dst, a, b, .. } => {
+                        I::BinaryI { dst, a, .. } | I::Bitwise { dst, a, .. }
+                        | I::UnaryI { dst, src: a, .. } => {
                             use verum_vbc::instruction::BitwiseOp;
                             // A contradictory use cannot fall back to a generic
                             // List probe when a different producer is certified.
-                            let rhs = !matches!(op, I::Bitwise { op: BitwiseOp::Not, .. });
-                            for reg in [*a, *b].into_iter().take(if rhs { 2 } else { 1 }) {
+                            let rhs = match op {
+                                I::Bitwise { op: BitwiseOp::Not, .. } => None,
+                                I::BinaryI { b, .. } | I::Bitwise { b, .. } => Some(b),
+                                _ => None, // UnaryI has no right operand.
+                            };
+                            for &reg in std::iter::once(a).chain(rhs) {
                                 if matches!(state.get(&reg), Some(SelectedContainer::Array(_)
                                     | SelectedContainer::FreshPacked(_)))
                                 {
                                     conflict.get_or_insert((pc, reg, "array result used as an integer"));
                                 }
                             }
-                            if !scalar(state.get(a)) || (rhs && !scalar(state.get(b))) {
+                            if !scalar(state.get(a)) || rhs.is_some_and(|b| !scalar(state.get(b))) {
                                 state.clear();
                             } else if matches!(state.remove(dst), Some(SelectedContainer::Array(_)
                                 | SelectedContainer::FreshPacked(_) | SelectedContainer::ReplacedByInteger))

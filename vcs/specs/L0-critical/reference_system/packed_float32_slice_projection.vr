@@ -1,0 +1,23 @@
+// @test: differential
+// @tier: all
+// @level: L0
+// @expected-exit: 0
+// @tags: slices, float32, packed, projection
+
+fn update(values: &mut [Float32]) {
+    assert(values.len() == 3, "length");
+    assert(values[0] == 3.25 && values[2] == 9.75, "packed read");
+    values[1] = -2.25;
+    assert(values[1] == -2.25, "packed write");
+    let mut later = &mut values[1..3];
+    assert(later[0] == -2.25, "subslice read");
+    later[1] = 6.125;
+}
+
+fn main() {
+    let mut values: [Float32; 5] = [7.5, 3.25, 4.5, 9.75, 1.25];
+    update(&mut values[1..4]);
+    assert(values[0] == 7.5 && values[4] == 1.25, "adjacent lanes");
+    assert(values[1] == 3.25 && values[2] == -2.25, "changed middle lane");
+    assert(values[3] == 6.125, "subslice");
+}

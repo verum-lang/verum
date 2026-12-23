@@ -46,7 +46,7 @@ impl TagLayout {
 pub(super) fn address_fits<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>,
     address: IntValue<'ctx>,
-    width: IntValue<'ctx>,
+    format: IntValue<'ctx>,
 ) -> Result<IntValue<'ctx>> {
     let layout = TagLayout::for_target(ctx.get_module());
     let word = ctx.types().i64_type();
@@ -67,11 +67,22 @@ pub(super) fn address_fits<'ctx>(
             "address_fits_element_reference",
         )
         .or_llvm_err()?;
+    // The old reference decoder understands only raw integer widths. A
+    // Float32 cell may be read directly, but its scalar tag must never
+    // cross an edge where it would be decoded as an untagged address.
+    let fits = if supports_scalar_formats(ctx.vbc_module()) {
+        fits
+    } else {
+        let supported = legacy_tag(ctx.builder(), format)?;
+        ctx.builder()
+            .build_and(fits, supported, "legacy_address_fits")
+            .or_llvm_err()?
+    };
     let full = ctx
         .builder()
         .build_int_compare(
             IntPredicate::EQ,
-            width,
+            format,
             word.const_int(8, false),
             "whole_slot",
         )
@@ -84,13 +95,13 @@ pub(super) fn address_fits<'ctx>(
 pub(super) fn encode<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>,
     address: IntValue<'ctx>,
-    width: IntValue<'ctx>,
+    format: IntValue<'ctx>,
 ) -> Result<IntValue<'ctx>> {
     let layout = TagLayout::for_target(ctx.get_module());
     let word = ctx.types().i64_type();
     let builder = ctx.builder();
     let tag = builder
-        .build_or(width, word.const_int(layout.base, false), "element_tag")
+        .build_or(format, word.const_int(layout.base, false), "element_tag")
         .or_llvm_err()?;
     let high = builder
         .build_left_shift(tag, word.const_int(layout.shift, false), "element_header")
@@ -101,7 +112,7 @@ pub(super) fn encode<'ctx>(
     let full = builder
         .build_int_compare(
             IntPredicate::EQ,
-            width,
+            format,
             word.const_int(8, false),
             "word_element",
         )
@@ -138,6 +149,26 @@ fn supports_scalar_formats(vbc: Option<&verum_vbc::module::VbcModule>) -> bool {
     vbc.is_some_and(|module| {
         module.header.version_minor >= verum_vbc::format::RAW_SCALAR_PLACE_VERSION
     })
+}
+
+fn legacy_tag<'ctx>(builder: &Builder<'ctx>, format: IntValue<'ctx>) -> Result<IntValue<'ctx>> {
+    let word = format.get_type();
+    let is_width = |bytes| {
+        builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                format,
+                word.const_int(bytes, false),
+                "narrow_element",
+            )
+            .or_llvm_err()
+    };
+    let small = builder
+        .build_or(is_width(1)?, is_width(2)?, "small_element")
+        .or_llvm_err()?;
+    builder
+        .build_or(small, is_width(4)?, "packed_element")
+        .or_llvm_err()
 }
 
 fn decode_at<'ctx>(
@@ -185,22 +216,7 @@ fn decode_at<'ctx>(
             .build_and(tagged, nonzero, "typed_reference")
             .or_llvm_err()?
     } else {
-        let is_width = |bytes| {
-            builder
-                .build_int_compare(
-                    IntPredicate::EQ,
-                    width,
-                    word.const_int(bytes, false),
-                    "narrow_element",
-                )
-                .or_llvm_err()
-        };
-        let small = builder
-            .build_or(is_width(1)?, is_width(2)?, "small_element")
-            .or_llvm_err()?;
-        builder
-            .build_or(small, is_width(4)?, "packed_element")
-            .or_llvm_err()?
+        legacy_tag(builder, width)?
     };
     let address = builder
         .build_and(
