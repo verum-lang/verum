@@ -229,6 +229,8 @@ tokenizers = { version = "0.22.2", default-features = false, features = ["onig"]
 
 # Unicode support
 unicode-normalization = "0.1"
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2.2"
 
 # Logging (alternative to tracing)
 log = "0.4"

@@ -261,7 +261,7 @@ impl Emitter {
                 .iter()
                 .chain(diagnostic.secondary_labels())
                 .map(|l| JsonSpan {
-                    location: SourceLocation::from(&l.span),
+                    location: JsonLocation::from(&l.span),
                     label: l.message.clone(),
                     is_primary: l.is_primary,
                 })
@@ -287,7 +287,7 @@ impl Emitter {
                 .map(|fix| JsonSuggestedFix {
                     message: fix.message.clone(),
                     span: JsonSpan {
-                        location: SourceLocation::from(&fix.span),
+                        location: JsonLocation::from(&fix.span),
                         label: fix.message.clone(),
                         is_primary: true,
                     },
@@ -543,10 +543,30 @@ struct JsonSuggestedFix {
     is_machine_applicable: bool,
 }
 
+/// One-based source coordinates with an exclusive end. Preserve the existing
+/// single-line length field, including its zero value for multiline spans.
+#[derive(Debug, Serialize, Deserialize)]
+struct JsonLocation {
+    #[serde(flatten)]
+    start: SourceLocation,
+    end_line: usize,
+    end_column: usize,
+}
+
+impl From<&crate::Span> for JsonLocation {
+    fn from(span: &crate::Span) -> Self {
+        Self {
+            start: SourceLocation::from(span),
+            end_line: span.end_line(),
+            end_column: span.end_column,
+        }
+    }
+}
+
 /// JSON representation of a span
 #[derive(Debug, Serialize, Deserialize)]
 struct JsonSpan {
-    location: SourceLocation,
+    location: JsonLocation,
     label: Text,
     is_primary: bool,
 }

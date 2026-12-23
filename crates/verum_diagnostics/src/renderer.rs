@@ -14,6 +14,8 @@ use std::fs;
 use std::io::{self, Write};
 use verum_common::{List, Map, Maybe, Text};
 
+mod columns;
+
 /// Configuration for rendering diagnostics
 #[derive(Debug, Clone)]
 pub struct RenderConfig {
@@ -411,98 +413,70 @@ impl Renderer {
                 }
 
                 let raw_line = &lines[line_idx];
-                // Honour `config.max_line_width`: truncate source
-                // lines longer than the limit with an ellipsis. `0`
-                // disables truncation. Char-count slicing (not byte
-                // slicing) so the truncation never lands inside a
-                // UTF-8 codepoint. Before this wire-up the field was
-                // inert — long lines rendered to the full width
-                // regardless of caller config.
-                let line_content_owned: Text;
-                let line_content: &str = if self.config.max_line_width > 0
-                    && raw_line.chars().count() > self.config.max_line_width
-                {
-                    let truncated: String = raw_line
-                        .chars()
-                        .take(self.config.max_line_width.saturating_sub(1))
-                        .collect();
-                    line_content_owned = Text::from(format!("{truncated}…"));
-                    &line_content_owned
-                } else {
-                    raw_line.as_str()
-                };
-
-                // Find labels for this line
-                let line_labels: List<_> = labels
-                    .iter()
-                    .filter(|l| l.span.line == line_num)
-                    .copied()
-                    .collect();
-
-                // Render line with gutter
-                self.render_gutter(output, gutter_width, Some(line_num), GutterStyle::Line);
-                output.push_str(line_content);
-                output.push('\n');
-
-                // Render underlines and labels
-                if !line_labels.is_empty() {
-                    self.render_underlines(output, gutter_width, line_content, &line_labels);
+                let mut shown: Option<columns::Window> = None;
+                for label in labels.iter().filter(|label| {
+                    let span = &label.span;
+                    span.line <= line_num
+                        && (line_num < span.end_line()
+                            || (line_num == span.end_line()
+                                && (span.line == line_num || span.end_column > 1)))
+                }) {
+                    let mark = columns::marker(raw_line, line_num, &label.span);
+                    // Labels far apart on one line may need separate excerpts.
+                    let window = match shown.take() {
+                        Some(window)
+                            if window.visible.start <= mark.start
+                                && mark.end <= window.visible.end =>
+                        {
+                            window
+                        }
+                        _ => self.render_source_line(
+                            output,
+                            gutter_width,
+                            line_num,
+                            raw_line,
+                            mark.clone(),
+                        ),
+                    };
+                    self.render_gutter(output, gutter_width, None, GutterStyle::Annotation);
+                    output.push_str(&" ".repeat(window.position(mark.start)));
+                    let end = min(mark.end, window.visible.end);
+                    let length = max(1, end.saturating_sub(mark.start));
+                    let (glyph, color) = if label.is_primary {
+                        ("^", Color::Red)
+                    } else {
+                        ("-", Color::Blue)
+                    };
+                    output.push_str(&self.colorize(&glyph.repeat(length), color));
+                    if line_num == label.span.line && !label.message.is_empty() {
+                        output.push_str(&format!(" {}", label.message));
+                    }
+                    output.push('\n');
+                    shown = Some(window);
+                }
+                if shown.is_none() {
+                    self.render_source_line(output, gutter_width, line_num, raw_line, 0..0);
                 }
             }
         }
 
-        // Render empty gutter line
         self.render_gutter(output, gutter_width, None, GutterStyle::Empty);
         output.push('\n');
     }
 
-    /// Render underlines for labels on a line
-    fn render_underlines(
+    fn render_source_line(
         &self,
         output: &mut Text,
         gutter_width: usize,
-        line_content: &str,
-        labels: &[&SpanLabel],
-    ) {
-        for label in labels {
-            // Render gutter
-            self.render_gutter(output, gutter_width, None, GutterStyle::Annotation);
-
-            // Add spacing to column position
-            for (i, ch) in line_content.chars().enumerate() {
-                if i + 1 >= label.span.column {
-                    break;
-                }
-                if ch == '\t' {
-                    output.push('\t');
-                } else {
-                    output.push(' ');
-                }
-            }
-
-            // Render underline
-            let length = max(1, label.span.length());
-            let underline = if label.is_primary {
-                "^".repeat(length)
-            } else {
-                "-".repeat(length)
-            };
-
-            let color = if label.is_primary {
-                Color::Red
-            } else {
-                Color::Blue
-            };
-
-            output.push_str(&self.colorize(&underline, color));
-
-            // Add label message if present
-            if !label.message.is_empty() {
-                output.push_str(&format!(" {}", label.message));
-            }
-
-            output.push('\n');
-        }
+        line_num: usize,
+        raw_line: &str,
+        mark: std::ops::Range<usize>,
+    ) -> columns::Window {
+        let window = columns::Window::new(raw_line, self.config.max_line_width, mark);
+        self.render_gutter(output, gutter_width, Some(line_num), GutterStyle::Line);
+        output.push_str(&window.text);
+        output.push('\n');
+        window
     }
 
     /// Render the gutter (line numbers and decorations).

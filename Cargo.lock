@@ -4513,6 +4513,8 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "unicode-segmentation",
+ "unicode-width",
  "verum_ast",
  "verum_common",
  "verum_error",
