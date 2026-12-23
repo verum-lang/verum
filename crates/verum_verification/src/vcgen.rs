@@ -54,6 +54,8 @@ use verum_ast::stmt::{Stmt, StmtKind};
 use verum_ast::ty::PathSegment;
 use verum_common::{List, Map, Maybe, Text};
 
+mod substitution;
+
 /// Helper to extract string from PathSegment
 fn path_segment_to_str(seg: &PathSegment) -> &str {
     match seg {
@@ -422,60 +424,9 @@ impl SmtExpr {
         SmtExpr::UnOp(SmtUnOp::Neg, Box::new(expr))
     }
 
-    /// Substitute a variable with an expression
+    /// Replace free uses, renaming binders that would capture the replacement.
     pub fn substitute(&self, var: &Variable, replacement: &SmtExpr) -> SmtExpr {
-        match self {
-            SmtExpr::Var(v) if v == var => replacement.clone(),
-            SmtExpr::Var(_)
-            | SmtExpr::IntConst(_)
-            | SmtExpr::BoolConst(_)
-            | SmtExpr::RealConst(_)
-            | SmtExpr::BitVecConst(_, _) => self.clone(),
-            SmtExpr::BinOp(op, left, right) => SmtExpr::BinOp(
-                *op,
-                Box::new(left.substitute(var, replacement)),
-                Box::new(right.substitute(var, replacement)),
-            ),
-            SmtExpr::UnOp(op, expr) => {
-                SmtExpr::UnOp(*op, Box::new(expr.substitute(var, replacement)))
-            }
-            SmtExpr::Apply(name, args) => SmtExpr::Apply(
-                name.clone(),
-                args.iter()
-                    .map(|a| a.substitute(var, replacement))
-                    .collect::<List<_>>(),
-            ),
-            SmtExpr::Select(arr, idx) => SmtExpr::Select(
-                Box::new(arr.substitute(var, replacement)),
-                Box::new(idx.substitute(var, replacement)),
-            ),
-            SmtExpr::Store(arr, idx, val) => SmtExpr::Store(
-                Box::new(arr.substitute(var, replacement)),
-                Box::new(idx.substitute(var, replacement)),
-                Box::new(val.substitute(var, replacement)),
-            ),
-            SmtExpr::Ite(cond, then_e, else_e) => SmtExpr::Ite(
-                Box::new(cond.substitute(var, replacement)),
-                Box::new(then_e.substitute(var, replacement)),
-                Box::new(else_e.substitute(var, replacement)),
-            ),
-            SmtExpr::Let(bound_var, bound_expr, body) => {
-                if bound_var == var {
-                    // Variable is shadowed, don't substitute in body
-                    SmtExpr::Let(
-                        bound_var.clone(),
-                        Box::new(bound_expr.substitute(var, replacement)),
-                        body.clone(),
-                    )
-                } else {
-                    SmtExpr::Let(
-                        bound_var.clone(),
-                        Box::new(bound_expr.substitute(var, replacement)),
-                        Box::new(body.substitute(var, replacement)),
-                    )
-                }
-            }
-        }
+        substitution::term(self, var, replacement)
     }
 
     /// Collect free variables
@@ -821,118 +772,9 @@ impl Formula {
         Formula::Ge(Box::new(left), Box::new(right))
     }
 
-    /// Substitute a variable in the formula with an expression
-    ///
-    /// Implements Q[x/e] from the weakest precondition calculus.
+    /// Replace free uses, renaming binders that would capture the replacement.
     pub fn substitute(&self, var: &Variable, replacement: &SmtExpr) -> Formula {
-        match self {
-            Formula::True | Formula::False => self.clone(),
-            Formula::Var(v) if v == var => {
-                // Convert expression to formula (must be boolean)
-                match replacement {
-                    SmtExpr::BoolConst(b) => {
-                        if *b {
-                            Formula::True
-                        } else {
-                            Formula::False
-                        }
-                    }
-                    SmtExpr::Var(v) => Formula::Var(v.clone()),
-                    _ => Formula::Predicate(Text::from("bool"), vec![replacement.clone()].into()),
-                }
-            }
-            Formula::Var(_) => self.clone(),
-            Formula::Not(inner) => Formula::Not(Box::new(inner.substitute(var, replacement))),
-            Formula::And(formulas) => Formula::And(
-                formulas
-                    .iter()
-                    .map(|f| f.substitute(var, replacement))
-                    .collect::<List<_>>(),
-            ),
-            Formula::Or(formulas) => Formula::Or(
-                formulas
-                    .iter()
-                    .map(|f| f.substitute(var, replacement))
-                    .collect::<List<_>>(),
-            ),
-            Formula::Implies(ante, cons) => Formula::Implies(
-                Box::new(ante.substitute(var, replacement)),
-                Box::new(cons.substitute(var, replacement)),
-            ),
-            Formula::Iff(left, right) => Formula::Iff(
-                Box::new(left.substitute(var, replacement)),
-                Box::new(right.substitute(var, replacement)),
-            ),
-            Formula::Forall(bound_vars, inner) => {
-                if bound_vars.iter().any(|v| v == var) {
-                    // Variable is bound, don't substitute
-                    self.clone()
-                } else {
-                    Formula::Forall(
-                        bound_vars.clone(),
-                        Box::new(inner.substitute(var, replacement)),
-                    )
-                }
-            }
-            Formula::Exists(bound_vars, inner) => {
-                if bound_vars.iter().any(|v| v == var) {
-                    self.clone()
-                } else {
-                    Formula::Exists(
-                        bound_vars.clone(),
-                        Box::new(inner.substitute(var, replacement)),
-                    )
-                }
-            }
-            Formula::Eq(left, right) => Formula::Eq(
-                Box::new(left.substitute(var, replacement)),
-                Box::new(right.substitute(var, replacement)),
-            ),
-            Formula::Ne(left, right) => Formula::Ne(
-                Box::new(left.substitute(var, replacement)),
-                Box::new(right.substitute(var, replacement)),
-            ),
-            Formula::Lt(left, right) => Formula::Lt(
-                Box::new(left.substitute(var, replacement)),
-                Box::new(right.substitute(var, replacement)),
-            ),
-            Formula::Le(left, right) => Formula::Le(
-                Box::new(left.substitute(var, replacement)),
-                Box::new(right.substitute(var, replacement)),
-            ),
-            Formula::Gt(left, right) => Formula::Gt(
-                Box::new(left.substitute(var, replacement)),
-                Box::new(right.substitute(var, replacement)),
-            ),
-            Formula::Ge(left, right) => Formula::Ge(
-                Box::new(left.substitute(var, replacement)),
-                Box::new(right.substitute(var, replacement)),
-            ),
-            Formula::Predicate(name, args) => Formula::Predicate(
-                name.clone(),
-                args.iter()
-                    .map(|a| a.substitute(var, replacement))
-                    .collect::<List<_>>(),
-            ),
-            Formula::Let(bound_var, bound_expr, body) => {
-                if bound_var == var {
-                    Formula::Let(
-                        bound_var.clone(),
-                        Box::new(bound_expr.substitute(var, replacement)),
-                        body.clone(),
-                    )
-                } else {
-                    Formula::Let(
-                        bound_var.clone(),
-                        Box::new(bound_expr.substitute(var, replacement)),
-                        Box::new(body.substitute(var, replacement)),
-                    )
-                }
-            }
-            Formula::Labeled(id, inner) => {
-                Formula::Labeled(*id, Box::new(inner.substitute(var, replacement)))
-            }
-        }
+        substitution::formula(self, var, replacement)
     }
 
     /// Collect free variables in the formula
