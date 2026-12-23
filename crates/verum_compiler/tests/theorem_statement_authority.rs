@@ -103,6 +103,30 @@ fn elementary_order_laws_need_the_actual_bounds_and_branches() {
 }
 
 #[test]
+fn one_generated_token_needs_room_for_an_actual_step() {
+    use verum_compiler::phases::proof_verification::ProofFailureKind;
+
+    let source = include_str!("../../../core/math/agent.vr");
+    let module = FastParser::new().parse_module_str(source, FileId::new(0)).unwrap();
+    let theorem = module.items.iter().find_map(|item| match &item.kind {
+        ItemKind::Theorem(t) if t.name.as_str() == "generation_step_bound" => Some(t),
+        _ => None,
+    }).expect("generation bound");
+    let statement = &source[theorem.span.start as usize..theorem.span.end as usize];
+    let verdict = verify_under(statement, ProofVerificationPolicy::strict());
+    assert!(matches!(verdict, ProofVerificationResult::Verified(_)), "{verdict:?}");
+    for (original, changed) in [("step < limit", "step <= limit"), ("emitted + 1", "emitted + 2")] {
+        let mutation = statement.replacen(original, changed, 1);
+        assert_ne!(mutation, statement);
+        let verdict = verify_under(&mutation, ProofVerificationPolicy::strict());
+        assert!(
+            matches!(verdict, ProofVerificationResult::Failed { kind: ProofFailureKind::Counterexample, .. }),
+            "{verdict:?}"
+        );
+    }
+}
+
+#[test]
 fn matching_contracts_cannot_discharge_a_different_proposition() {
     let result = verify(
         r#"

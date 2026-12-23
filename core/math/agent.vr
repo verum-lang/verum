@@ -1850,7 +1850,7 @@ where
                 }
             };
             let count = calls.len() as USize;
-            if count > self.max_tool_calls - used {
+            if !tool_batch_fits(used, count, self.max_tool_calls) {
                 return Result.Err(Error.new("function call budget exceeded"));
             }
             if let ToolChoice.Specific(required) = &self.tool_choice {
@@ -2027,16 +2027,20 @@ implement PartialEq for AgentParseError {
 
 implement Eq for AgentParseError {}
 
-// =============================================================================
-// Substantive agent theorems (SMT-discharged)
-// =============================================================================
+/// Decide the whole batch before executing any tool. Accepted batches
+/// make progress and cannot wrap the counter. An exact fit is allowed.
+fn tool_batch_fits(used: USize, count: USize, limit: USize) -> Bool
+    ensures result implies (used < used + count && used + count <= limit)
+    ensures (count > 0 && count <= limit && used <= limit - count) implies result
+{
+    used < limit && count > 0 && count <= limit - used
+}
 
-/// Token count is non-negative.
-theorem token_count_non_neg(n: Int{>= 0})
-    ensures n >= 0
-    proof by auto;
-
-/// Tool result is deterministic for the same input.
-theorem tool_deterministic(x: Int)
-    ensures x == x
+/// One generation step appends at most one token. This arithmetic lemma
+/// bounds a successful append given the prefix bound at the loop head.
+theorem generation_step_bound(emitted: Int, step: Int, limit: Int)
+    requires emitted >= 0
+    requires emitted <= step
+    requires step < limit
+    ensures emitted + 1 <= limit
     proof by auto;

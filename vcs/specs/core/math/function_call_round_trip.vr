@@ -111,6 +111,9 @@ fn probe_two_typed_calls() -> Int {
 
 fn probe_function_errors() -> Int {
     unsafe { called = 0; }
+    let empty = service(0, ToolChoice.Required);
+    assert(empty.generate_with_tools([ChatMessage.user("calculate")]) is Result.Err(_));
+    assert(unsafe { called } == 0, "zero budget executed a tool");
     let bounded = service(1, ToolChoice.Auto);
     assert(bounded.generate_with_tools([ChatMessage.user("calculate")]) is Result.Err(_));
     let choice = service(2, ToolChoice.Specific("offset"));
