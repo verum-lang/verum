@@ -428,12 +428,13 @@ impl<'a> BytecodeSpecializer<'a> {
         }
         let entries = super::resource_branches::entry_points(&mut instrs);
         super::resource_branches::fold(self.module, &entries, &mut instrs);
-        super::method_calls::resolve_type_methods(
+        super::method_calls::resolve_typed_operations(
             self.module,
             func,
             self.substitution,
             &entries,
             &mut instrs,
+            &mut self.stats,
         )?;
         // **L2 (task #44): ToString → Display expansion.**  With T
         // substituted concrete, a `f"{x}"` in the generic body should
@@ -659,39 +660,6 @@ impl<'a> BytecodeSpecializer<'a> {
                         }
                     };
                     self.stats.arith_g_specialized += 1;
-                }
-            }
-            I::CmpG {
-                eq: true,
-                dst,
-                a,
-                b,
-                protocol_id: _,
-            } => {
-                use crate::instruction::CompareOp;
-                let operand_type = self.infer_operand_type_from_context();
-                match &operand_type {
-                    Some(TypeRef::Concrete(id))
-                        if id.is_integer() || id.0 == TypeId::INT.0 || id.0 == TypeId::BOOL.0 =>
-                    {
-                        *instr = I::CmpI {
-                            op: CompareOp::Eq,
-                            dst: *dst,
-                            a: *a,
-                            b: *b,
-                        };
-                        self.stats.cmp_g_specialized += 1;
-                    }
-                    Some(TypeRef::Concrete(id)) if id.is_float() => {
-                        *instr = I::CmpF {
-                            op: CompareOp::Eq,
-                            dst: *dst,
-                            a: *a,
-                            b: *b,
-                        };
-                        self.stats.cmp_g_specialized += 1;
-                    }
-                    _ => {}
                 }
             }
             I::BindProtocolReceiver { receiver, application } => {

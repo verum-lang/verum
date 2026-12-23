@@ -1,8 +1,8 @@
-//! Resolve generic type-method calls from carried receiver and argument facts.
+//! Resolve generic operations from carried receiver and operand facts.
 //! No name search: the module's protocol dispatch map owns callee identity.
 
 use super::{TypeSubstitution, discovery};
-use crate::instruction::{Instruction as I, RegRange};
+use crate::instruction::{CompareOp, Instruction as I, RegRange};
 use crate::module::{FunctionDescriptor, FunctionId, VbcModule};
 use crate::types::{StringId, TypeId, TypeRef};
 use std::collections::HashMap;
@@ -449,12 +449,13 @@ fn static_call(
 /// Straight-line facts are sufficient for `C.construct(self)` in a generic
 /// protocol default. Unknown operations/control flow invalidate facts rather
 /// than making a guessed callee permanent. This pass runs after substitution.
-pub(super) fn resolve_type_methods(
+pub(super) fn resolve_typed_operations(
     module: &VbcModule,
     function: &FunctionDescriptor,
     substitution: &TypeSubstitution,
     entries: &[bool],
     instructions: &mut [I],
+    stats: &mut super::SpecializerStats,
 ) -> Result<(), super::SpecializationError> {
     let mut values: HashMap<u16, TypeRef> = function
         .params
@@ -473,6 +474,23 @@ pub(super) fn resolve_type_methods(
             tokens.clear();
             pending = None;
             pending_index = None;
+        }
+        // A numeric type argument does not describe every operand of a
+        // generic body. Preserve structural equality and explicit dispatch
+        // unless both operands have the same proven primitive type here.
+        if let I::CmpG { eq: true, dst, a, b, protocol_id: 0 } = *instruction
+            && let (Some(TypeRef::Concrete(left)), Some(TypeRef::Concrete(right))) =
+                (values.get(&a.0), values.get(&b.0))
+            && left == right
+            && (left.is_numeric() || *left == TypeId::BOOL)
+        {
+            let op = CompareOp::Eq;
+            *instruction = if left.is_float() {
+                I::CmpF { op, dst, a, b }
+            } else {
+                I::CmpI { op, dst, a, b }
+            };
+            stats.cmp_g_specialized += 1;
         }
         match instruction {
             I::Nop => {}
