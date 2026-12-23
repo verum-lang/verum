@@ -1,0 +1,21 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E310
+// @expected-error-count: 1
+// @tags: math, tensor, host-buffer, borrow
+
+mount core.math.advanced.tensor_with_buffer;
+
+fn main() {
+    let mut items: List<Float> = List.new();
+    items.push(2.0);
+    items.push(3.5);
+    items.push(4.5);
+    items.push(5.5);
+    {
+        let result = tensor_with_buffer<Float>(items.as_mut_slice(), &[2, 2], &[1, 2]);
+        items.push(4.0);
+        assert(result.get(&[0, 0]) == 2.0);
+    }
+}

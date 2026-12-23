@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @expected-error-count: 1
+// @tags: math, tensor, host-buffer, borrow
+
+mount core.math.advanced.{HostTensorView, tensor_with_buffer};
+
+fn escape() -> HostTensorView<Float> {
+    let mut data: [Float; 6] = [1.0,2.0,3.0,4.0,5.0,6.0];
+    let matrix = tensor_with_buffer<Float>(&mut data[1..4], &[3], &[1]);
+    matrix.write(&[1], 9.0)
+}
+fn main() { let stale = escape(); }

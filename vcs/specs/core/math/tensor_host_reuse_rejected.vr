@@ -1,0 +1,17 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E310
+// @expected-error-count: 1
+// @tags: math, tensor, host-buffer, borrow
+
+mount core.math.advanced.tensor_with_buffer;
+
+fn main() {
+    let mut values: [Float; 8] = [-1.0, 2.0, 3.0, 99.0, 4.0, 5.0, 99.0, -2.0];
+    {
+        let matrix = tensor_with_buffer<Float>(&mut values[1..7], &[2, 2], &[3, 1]);
+        let changed = matrix.write(&[1, 0], 8.0);
+        assert(matrix.get(&[1, 0]) == 8.0);
+    }
+}

@@ -49,10 +49,12 @@
 )
 module core.math.advanced;
 
+mount core.base.memory.{drop, replace};
 mount core.intrinsics.memory.list_storage_stride;
 mount super.tensor.{
     DynTensor, Tensor, DType, Device, Layout, TensorHandle,
     zeros, ones, full, matmul, add, mul, mul_scalar, div_scalar, softmax, require_same_shape,
+    dtype_of, shape_element_count, stride_magnitude, require_view_span,
 };
 mount super.autodiff.{GradientTape, GradientScope, stop_gradient};
 mount super.gpu.{
@@ -207,32 +209,106 @@ public type TensorOp is protocol {
 // Manual Memory Management
 // =============================================================================
 
-// Create a tensor view over an existing buffer
-//
-
-// # Safety
-// - Buffer must have at least `product(shape) * dtype.size_bytes()` bytes
-// - Buffer must remain valid for the tensor's lifetime
-// - Strides must be valid for the given shape
-//
-
-// # Example
-// ```verum
-// let workspace = allocate(1024 * 1024 * 4); // 4MB buffer
-// let tensor = tensor_with_buffer<Float32>(
-//  workspace.slice(0, 4096 * 4),
-//  &[64, 64],
-//  &[64, 1], // Row-major strides
-// );
-// ```
-@stub_runtime(TENSOR_FROM_BUFFER)
-public fn tensor_with_buffer<T: RealField>(
+/// Exclusive, typed host storage. A move transfers the loan. The buffer is
+/// never resized, reinterpreted or copied, including for nonzero subslices.
+/// Shape and strides are copied so that their source can be reused.
+public type affine HostTensorView<T: RealField + Copy> is {
     buffer: &mut [T],
-    shape: &[USize],
-    strides: &[ISize],
-) -> DynTensor<T> {
-    let _ = (buffer, shape, strides);
-    panic("TENSOR_FROM_BUFFER is not implemented in this runtime")
+    shape: List<USize>,
+    strides: List<ISize>,
+    origin: USize,
+};
+
+/// Borrow a writable tensor from a typed slice, starting at element zero.
+/// Strides count elements. For a reversed axis, use
+/// HostTensorView.at_offset with the index of the first logical element.
+/// Each active axis must span disjoint blocks. Dense, transposed and padded
+/// layouts qualify. Interleaving blocks and broadcast writes are rejected.
+public fn tensor_with_buffer<T: RealField + Copy>(
+    buffer: &mut [T],
+    @noescape shape: &[USize],
+    @noescape strides: &[ISize],
+) -> HostTensorView<T> {
+    HostTensorView<T>.at_offset(buffer, shape, strides, 0)
+}
+
+// A writable axis must separate all coordinates of smaller-stride axes.
+// This covers dense, permuted, padded and reversed layouts. Reject tied
+// strides and interleaving spans even if some coordinates fall in gaps.
+// The span check bounds every product and their sum by the slice length.
+fn require_host_axes(@noescape shape: &[USize], @noescape strides: &[ISize]) {
+    if shape_element_count(shape) == 0 { return; }
+    for axis in 0..shape.len() {
+        if shape[axis] > 1 {
+            let step = stride_magnitude(strides[axis]);
+            let mut span: USize = 0;
+            for other in 0..shape.len() {
+                if other != axis && shape[other] > 1 {
+                    let distance = stride_magnitude(strides[other]);
+                    if distance <= step { span += (shape[other] - 1) * distance; }
+                }
+            }
+            assert(step > span, "writable tensor axes must have disjoint spans");
+        }
+    }
+}
+
+implement<T: RealField + Copy> HostTensorView<T> {
+    /// Borrow starting at origin in buffer coordinates. Rank zero addresses
+    /// one element. A zero-length axis permits an origin one past the end.
+    public fn at_offset(
+        buffer: &mut [T],
+        @noescape shape: &[USize],
+        @noescape strides: &[ISize],
+        origin: USize,
+    ) -> Self {
+        let _ = dtype_of<T>();
+        require_view_span(buffer.len() as USize, shape, strides, origin);
+        require_host_axes(shape, strides);
+        let mut dimensions: List<USize> = List.with_capacity(shape.len());
+        let mut steps: List<ISize> = List.with_capacity(strides.len());
+        for axis in 0..shape.len() {
+            dimensions.push(shape[axis]);
+            steps.push(strides[axis]);
+        }
+        HostTensorView { buffer, shape: dimensions, strides: steps, origin }
+    }
+
+    public fn rank(&self) -> USize { self.shape.len() as USize }
+
+    public fn shape(&self) -> &[USize] { self.shape.as_slice() }
+
+    public fn strides(&self) -> &[ISize] { self.strides.as_slice() }
+
+    public fn numel(&self) -> USize { shape_element_count(self.shape.as_slice()) }
+
+    public fn dtype(&self) -> DType { dtype_of<T>() }
+
+    fn position(&self, @noescape indices: &[USize]) -> USize {
+        assert(indices.len() == self.shape.len(), "host tensor index rank mismatch");
+        let mut offset = self.origin;
+        for axis in 0..indices.len() {
+            let index = indices[axis];
+            assert(index < self.shape[axis], "host tensor index out of bounds");
+            let step = self.strides[axis];
+            let delta = index * stride_magnitude(step);
+            if step < 0 { offset -= delta; } else { offset += delta; }
+        }
+        offset
+    }
+
+    public fn get(&self, @noescape indices: &[USize]) -> T {
+        let index = self.position(indices);
+        self.buffer[index]
+    }
+
+    /// Write through the loan and return it for the next access.
+    public fn write(self, @noescape indices: &[USize], value: T) -> Self {
+        let index = self.position(indices);
+        let place: &mut T = &mut self.buffer[index];
+        drop(replace<T>(place, value));
+        self
+    }
 }
 
 /// A bump allocator over a region of a caller-owned, host-addressable byte list.

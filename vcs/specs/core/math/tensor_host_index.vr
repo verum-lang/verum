@@ -1,0 +1,12 @@
+// @test: run-panic
+// @tier: all
+// @level: L2
+// @expected-panic: host tensor index out of bounds
+// @tags: math, tensor, host-buffer, borrow
+
+mount core.math.advanced.tensor_with_buffer;
+
+fn main() {
+    let mut data: [Float; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let invalid = tensor_with_buffer<Float>(&mut data[..], &[2, 3], &[3, 1]).get(&[2, 0]);
+}

@@ -1,0 +1,79 @@
+// @test: differential
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, host-buffer, borrow
+
+mount core.math.advanced.{HostTensorView, tensor_with_buffer};
+mount core.math.tensor.DType;
+
+fn check_padded() {
+    let mut values: [Float; 8] = [-1.0, 2.0, 3.0, 99.0, 4.0, 5.0, 99.0, -2.0];
+    {
+        let matrix = tensor_with_buffer<Float>(&mut values[1..7], &[2, 2], &[3, 1]);
+        assert(matrix.rank() == 2 && matrix.numel() == 4);
+        assert(matrix.shape()[1] == 2 && matrix.strides()[0] == 3);
+        assert(matrix.dtype() is DType.F64);
+        assert(matrix.get(&[0, 0]) == 2.0);
+        let changed = matrix.write(&[1, 0], 31.25);
+        assert(changed.get(&[1, 0]) == 31.25);
+        assert(changed.get(&[1, 1]) == 5.0);
+    }
+    assert(values[0] == -1.0 && values[7] == -2.0);
+    assert(values[1] == 2.0 && values[2] == 3.0);
+    assert(values[3] == 99.0 && values[6] == 99.0);
+    assert(values[4] == 31.25 && values[5] == 5.0);
+}
+
+fn check_reverse() {
+    let mut values: [Float32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
+    {
+        let bits = HostTensorView<Float32>.at_offset(&mut values[..], &[2, 2], &[-3, 1], 3);
+        assert(bits.dtype() is DType.F32);
+        assert(bits.get(&[0, 0]) == 4.0 && bits.get(&[1, 1]) == 2.0);
+        let first = bits.write(&[1, 1], 27.5);
+        let second = first.write(&[0, 0], 6.125);
+        assert(second.get(&[1, 1]) == 27.5 && second.get(&[0, 0]) == 6.125);
+    }
+    assert(values[1] == 27.5 && values[3] == 6.125);
+    assert(values[0] == 1.0 && values[2] == 3.0 && values[4] == 5.0);
+}
+
+fn check_empty_and_scalar() {
+    let mut values: [Float; 1] = [1.0];
+    let empty: [USize; 0] = [];
+    let steps: [ISize; 0] = [];
+    {
+        let scalar = tensor_with_buffer<Float>(&mut values[..], &empty[..], &steps[..]);
+        assert(scalar.numel() == 1 && scalar.rank() == 0);
+        let changed = scalar.write(&empty[..], 3.0);
+        assert(changed.get(&empty[..]) == 3.0);
+    }
+    assert(values[0] == 3.0);
+    {
+        let zero = HostTensorView<Float>.at_offset(&mut values[..], &[2, 0], &[0, 0], 1);
+        assert(zero.numel() == 0);
+    }
+}
+
+fn check_list() {
+    let mut items: List<Float> = List.new();
+    items.push(2.0);
+    items.push(3.5);
+    items.push(4.5);
+    items.push(5.5);
+    {
+        let result = tensor_with_buffer<Float>(items.as_mut_slice(), &[2, 2], &[1, 2]);
+        assert(result.get(&[1, 0]) == 3.5);
+        let changed = result.write(&[0, 1], 7.5);
+        assert(changed.get(&[0, 1]) == 7.5);
+    }
+    assert(items[2] == 7.5);
+}
+
+fn main() {
+    check_padded();
+    check_reverse();
+    check_empty_and_scalar();
+    check_list();
+}
