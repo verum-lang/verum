@@ -113,9 +113,7 @@ ITEM = re.compile(
 
 # Track unresolved names, so a change of identity at a constant count also
 # fails. The former write_stderr call now goes through core.io.stdio.eprint.
-KNOWN: set[tuple[str, str, str]] = {
-    ("windows", "mod", "GetCommandLineA"),  # core/sys/init.vr, T0824
-}
+KNOWN: set[tuple[str, str, str]] = set()
 
 
 def shown_path(path: Path) -> str:

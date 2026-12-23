@@ -69,8 +69,12 @@ public fn pager_open_with_vfs(
     match vfs {
         ViMemory => pager_open_memory_with_size(page_size),
         ViPosixFile(path, flags) => {
-            let cfg = pager_config_default();
-            pager_open_file_with_config(&path, page_size, flags, cfg)
+            @cfg(any(target_os = "linux", target_os = "macos"))
+            {
+                let cfg = pager_config_default();
+                return pager_open_file_with_config(&path, page_size, flags, cfg);
+            }
+            Result.Err(PagerError.new(PagerErrorKind.IoFailure, "POSIX VFS unavailable on this target"))
         }
         ViDstWrapped(_seed, _total_ops) => {
             // The DST wrapper exposes a different API surface

@@ -343,7 +343,7 @@ public fn open_admin() -> Result<Database, SqliteApiDbError> {
 }
 
 /// Open a file-backed database with the given capability mode.
-/// Routes through L6 `open_file` → L1 `pager_open_file` → L0 PosixVfs.
+/// Routes through L6 `open_file` → L1 `pager_open_file` → L0 FileVfs.
 /// The path is interpreted by the platform's filesystem; the caller
 /// is responsible for any URI parsing (the `file:` URI handler is a
 /// separate `core.database.sqlite.native.uri` task).

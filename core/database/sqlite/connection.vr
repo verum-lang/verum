@@ -8,7 +8,7 @@
 
 // `SqliteConnection` is the user-facing handle for the Spindle SQLite
 // adapter. It wraps loom's L7 `Database` (synchronous, in-memory or
-// file-backed via PosixVfs once that lands) and surfaces the unified
+// file-backed via the target FileVfs) and surfaces the unified
 // `core.database.common.error.DbError` shape so user code is portable.
 //
 
@@ -222,7 +222,7 @@ implement SqliteConnection {
 
     // -------------------------------------------------------------------------
     // File-backed open — routes through L7 open_path → L6 open_file →
-    // L1 pager_open_file → L0 PosixVfs.
+    // L1 pager_open_file → L0 FileVfs.
     // -------------------------------------------------------------------------
 
     public fn open_path_with(path: &Text, cap: SqliteCapability) -> Result<SqliteConnection, DbError> {

@@ -16,8 +16,8 @@
 
 //  * `VfsProtocol` — the trait any backend must satisfy
 //  * `MemDbVfs` — pure in-memory (`:memory:` databases + DST)
-//  * `PosixVfs` — pending; blocked on locking / durability gaps
-//  * `Win32Vfs` — pending
+//  * `PosixVfs` — Linux and macOS
+//  * `Win32Vfs` — synchronous Windows file handles
 //
 
 // See `vfs_protocol.vr` for the contract and `memdb_vfs.vr` for the
@@ -34,7 +34,11 @@ module core.database.sqlite.native.l0_vfs;
 public module vfs_protocol;
 public module memdb_vfs;
 public module locking;
+public module file_vfs;
+@cfg(any(target_os = "linux", target_os = "macos"))
 public module posix_vfs;
+@cfg(target_os = "windows")
+public module win32_vfs;
 public module clock;
 public module registry;
 public module mock_vfs;
@@ -82,8 +86,10 @@ public mount .locking.PENDING_BYTE;
 public mount .locking.RESERVED_BYTE;
 public mount .locking.SHARED_FIRST;
 public mount .locking.SHARED_SIZE;
-public mount .posix_vfs.PosixVfs;
-public mount .posix_vfs.PosixFile;
+@cfg(any(target_os = "linux", target_os = "macos"))
+public mount .posix_vfs.{PosixVfs, PosixFile};
+@cfg(target_os = "windows")
+public mount .win32_vfs.{Win32Vfs, Win32File};
 public mount .clock.Clock;
 public mount .clock.SystemClock;
 public mount .clock.MockClock;

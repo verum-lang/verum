@@ -50,8 +50,6 @@
 //  * WAL / rollback journal — Phase 1 step 3
 //  * Checkpointer — Phase 1 step 3
 //  * Supervisor integration — Phase 1 step 4
-//  * PosixVfs-backed Pager — blocked on stdlib Windows-parity sweep
-//  and the two language issues logged as #6 / #7.
 //
 
 // =============================================================================

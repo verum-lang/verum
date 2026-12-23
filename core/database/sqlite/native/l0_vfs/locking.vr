@@ -134,8 +134,16 @@ fn choose_shared_byte(fd: FileDesc) -> Int {
 // Error helpers
 // -----------------------------------------------------------------------------
 
+fn is_lock_conflict(e: &OSError) -> Bool {
+    @cfg(target_os = "windows")
+    {
+        if e.code == core.sys.windows.winerror.ERROR_LOCK_VIOLATION as Int { return true; }
+    }
+    e.would_block()
+}
+
 fn to_vfs_error(e: OSError) -> VfsError {
-    if e.would_block() {
+    if is_lock_conflict(&e) {
         VfsError { kind: LockConflict, message: e.message.clone() }
     } else {
         VfsError { kind: IoFailure, message: e.message.clone() }
@@ -368,7 +376,7 @@ public fn check_reserved(manager: &SqliteLockManager) -> Result<Bool, VfsError> 
             Result.Ok(false)
         }
         Result.Err(e) => {
-            if e.would_block() {
+            if is_lock_conflict(&e) {
                 Result.Ok(true)
             } else {
                 Result.Err(to_vfs_error(e))

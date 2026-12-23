@@ -168,6 +168,7 @@ public mount .kernel32.{
     SetLastError,
 
     // Console I/O
+    GetCommandLineA,
     GetStdHandle,
 
     // File I/O

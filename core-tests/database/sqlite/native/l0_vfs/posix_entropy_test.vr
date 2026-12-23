@@ -1,5 +1,6 @@
 module core.database.sqlite.native.l0_vfs.tests.posix_entropy;
 
+@cfg(any(target_os = "linux", target_os = "macos"))
 mount core.database.sqlite.native.l0_vfs.posix_vfs.PosixVfs;
 mount core.database.sqlite.native.l0_vfs.vfs_protocol.VfsProtocol;
 

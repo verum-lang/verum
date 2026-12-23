@@ -47,7 +47,7 @@ module core.database.sqlite.native.l1_pager.wal_writer;
 
 mount collections.{List, Map};
 mount base.{Result, Ok, Err, Text, Maybe};
-mount core.database.sqlite.native.l0_vfs.posix_vfs.PosixFile;
+mount core.database.sqlite.native.l0_vfs.file_vfs.DatabaseFile;
 mount core.database.sqlite.native.l0_vfs.memdb_vfs.MemDbFile;
 mount core.database.sqlite.native.l0_vfs.vfs_protocol.{
     VfsError, VfsErrorKind, SqliteFile, SyncFlags, sync_default, sync_full,
@@ -87,7 +87,7 @@ mount core.database.sqlite.native.l1_pager.wal_index.{
 /// variant rather than a `dyn` parameter — same dispatch pattern as
 /// `PagerBackend`.
 public type WalBackend is
-      WbFile(PosixFile)
+      WbFile(DatabaseFile)
     | WbMem(MemDbFile);
 
 // -----------------------------------------------------------------------------

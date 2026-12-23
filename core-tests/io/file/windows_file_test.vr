@@ -1,0 +1,73 @@
+// Run on a Windows host. create_new protects any pre-existing file.
+mount core.io.file.{File, OpenOptions};
+mount core.io.fs.{remove_file, temp_dir};
+mount core.io.protocols.{IoErrorKind, Read, Seek, SeekFrom, Write};
+@cfg(target_os = "windows")
+mount core.sys.windows.kernel32.GetCurrentProcessId;
+
+@cfg(target_os = "windows")
+fn check_file_contents(path: &Text, mut file: File) {
+    assert(file.write_all(&[0_u8, 255_u8, 65_u8, 66_u8]).is_ok());
+    assert(file.sync_all().is_ok());
+    assert(file.size().ok().expect("initial file size") == 4);
+    match File.create_new(path) {
+        Result.Err(e) => assert(e.kind() is IoErrorKind.AlreadyExists),
+        Result.Ok(_) => panic("create_new replaced an existing file"),
+    }
+    let mut other = file.try_clone().ok().expect("duplicate handle");
+    // Exercise the high DWORD without extending the file.
+    let far = 8_589_934_593;
+    assert(other.seek(SeekFrom.Start(far)).ok().expect("wide offset") == far);
+    assert(file.seek(SeekFrom.Current(0)).ok().expect("duplicate cursor") == far);
+    assert(other.seek(SeekFrom.Start(1)).ok().expect("seek") == 1);
+    assert(file.set_len(2).is_ok());
+    assert(other.seek(SeekFrom.Current(0)).ok().expect("shared position") == 1);
+    assert(file.size().ok().expect("truncated size") == 2);
+    match file.set_len(-1) {
+        Result.Err(e) => assert(e.kind() is IoErrorKind.InvalidInput),
+        Result.Ok(_) => panic("accepted a negative length"),
+    }
+    assert(other.seek(SeekFrom.End(-1)).ok().expect("relative seek") == 1);
+    assert(other.write_all(&[127_u8]).is_ok());
+}
+
+@cfg(target_os = "windows")
+@test
+fn windows_file_roundtrip() {
+    let mut location = temp_dir();
+    let process = GetCurrentProcessId();
+    location.push_str(&f"verum-file-測試-🧪-{process}.tmp");
+    let path = location.to_text();
+    let file = File.create_new(&path).ok().expect("create exclusive file");
+    check_file_contents(&path, file);
+    match File.open(&f"{path}\0suffix") {
+        Result.Err(e) => assert(e.kind() is IoErrorKind.InvalidInput),
+        Result.Ok(_) => panic("opened the prefix of an invalid path"),
+    }
+    {
+        let mut options = OpenOptions.new();
+        let _ = options.read(true);
+        let _ = options.append(true);
+        let mut append = options.open(&path).ok().expect("append without truncation");
+        assert(append.seek(SeekFrom.Start(0)).ok().expect("rewind") == 0);
+        assert(append.write_all(&[255_u8]).is_ok());
+    }
+    {
+        let mut reader = File.open(&path).ok().expect("open for reading");
+        let mut bytes: [Byte; 5] = [99_u8; 5];
+        assert(reader.read(&mut bytes[..]).ok().expect("short read") == 3);
+        assert(bytes[0] == 0 && bytes[1] == 127 && bytes[2] == 255);
+        assert(bytes[3] == 99 && bytes[4] == 99);
+        assert(reader.read(&mut bytes[..]).ok().expect("EOF") == 0);
+    }
+    assert(remove_file(&location.as_path()).is_ok());
+    match File.open(&path) {
+        Result.Err(e) => assert(e.kind() is IoErrorKind.NotFound),
+        Result.Ok(_) => panic("opened a deleted file"),
+    }
+}
+
+fn main() {
+    @cfg(target_os = "windows")
+    { windows_file_roundtrip(); }
+}

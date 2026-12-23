@@ -559,7 +559,7 @@ module windows_entry {
     // External user main function (Windows uses command line string).
     // C return is `int` — process exit codes are 32-bit on Win32.
     extern {
-        fn verum_main(cmdline: &Byte) -> Int32;
+        fn verum_main(cmdline: *const Byte) -> Int32;
     }
 
     /// Windows entry point.

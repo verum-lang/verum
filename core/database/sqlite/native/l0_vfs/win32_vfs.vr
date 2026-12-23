@@ -1,0 +1,11 @@
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+@cfg(target_os = "windows")
+module core.database.sqlite.native.l0_vfs.win32_vfs;
+
+public mount core.database.sqlite.native.l0_vfs.file_vfs.{
+    FileVfs as Win32Vfs, DatabaseFile as Win32File,
+};

@@ -1216,6 +1216,7 @@ public fn file_size(fd: FileDesc) -> Result<Int, OSError> {
 /// Truncate `fd` to exactly `length` bytes — extends with zero-filled
 /// pages if length > current size, drops the tail otherwise.
 public fn truncate(fd: FileDesc, length: Int) -> Result<(), OSError> {
+    @cfg(not(target_os = "windows"))
     if length < 0 {
         return Result.Err(OSError.new(22, "truncate: length must be non-negative"));
     }
@@ -1228,33 +1229,7 @@ public fn truncate(fd: FileDesc, length: Int) -> Result<(), OSError> {
 
     @cfg(target_os = "windows")
     {
-        // Windows has no direct ftruncate. The canonical pattern is
-        // SetFilePointerEx(target) + SetEndOfFile. Both are direct
-        // kernel32 calls, no emulation layer above.
-        mount core.sys.windows.kernel32.FILE_BEGIN;
-        let mut position = super.windows.ntdll.LargeInteger(0);
-        let ok_seek = unsafe {
-            super.windows.kernel32.SetFilePointerEx(
-                super.windows.ntdll.Handle(fd.0),
-                super.windows.ntdll.LargeInteger(length as Int64),
-                &mut position,
-                FILE_BEGIN,
-            )
-        };
-        if ok_seek == 0 {
-            let err = super.windows.kernel32.GetLastError() as Int;
-            return Result.Err(OSError { code: err, message: "SetFilePointerEx failed" });
-        }
-        let ok_eof = unsafe {
-            super.windows.kernel32.SetEndOfFile(
-                super.windows.ntdll.Handle(fd.0),
-            )
-        };
-        if ok_eof == 0 {
-            let err = super.windows.kernel32.GetLastError() as Int;
-            return Result.Err(OSError { code: err, message: "SetEndOfFile failed" });
-        }
-        return Result.Ok(());
+        return super.windows.kernel32.windows_set_file_length(fd, length);
     }
 }
 

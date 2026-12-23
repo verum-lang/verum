@@ -125,11 +125,13 @@ mount sys.windows.kernel32.{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
 };
 @cfg(target_os = "windows")
-mount sys.windows.winerror.{ERROR_INVALID_NAME, ERROR_INVALID_DATA, ERROR_FILE_NOT_FOUND};
+mount sys.windows.winerror.{ERROR_INVALID_NAME, ERROR_FILE_NOT_FOUND};
+@cfg(target_os = "windows")
+mount io.file.file_os_error as windows_path_error;
 @cfg(target_os = "windows")
 mount sys.windows.time.{FILETIME_UNITS_PER_SEC, WINDOWS_EPOCH_OFFSET};
 @cfg(target_os = "windows")
-mount sys.common.{FileDesc, OSError, OSErrorKind};
+mount sys.common.{FileDesc, OSError};
 
 // =============================================================================
 // File type mode bits (Unix)
@@ -762,23 +764,6 @@ fn windows_metadata_raw(@noescape info: &WindowsFileInformation, symlink: Bool) 
         is_file: if !directory && !symlink { 1 } else { 0 },
         is_symlink: if symlink { 1 } else { 0 },
     })
-}
-
-@cfg(target_os = "windows")
-fn windows_path_error(error: OSError) -> StreamError {
-    // Win32 GetLastError codes do not belong to the POSIX errno table.
-    let kind = match error.kind() {
-        OSErrorKind.NotFound => IoErrorKind.NotFound,
-        OSErrorKind.AlreadyExists => IoErrorKind.AlreadyExists,
-        OSErrorKind.PermissionDenied => IoErrorKind.PermissionDenied,
-        OSErrorKind.InvalidInput => IoErrorKind.InvalidInput,
-        OSErrorKind.NotSupported => IoErrorKind.Unsupported,
-        OSErrorKind.TimedOut => IoErrorKind.TimedOut,
-        _ if error.code == ERROR_INVALID_NAME as Int => IoErrorKind.InvalidInput,
-        _ if error.code == ERROR_INVALID_DATA as Int => IoErrorKind.InvalidData,
-        _ => IoErrorKind.Other,
-    };
-    StreamError.with_message(kind, error.to_string())
 }
 
 @cfg(target_os = "windows")

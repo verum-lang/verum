@@ -117,8 +117,14 @@ fn malformed_target_geometry_is_not_replaced_with_host_defaults() {
 
 #[test]
 fn windows_file_constants_have_a_single_active_source() {
+    for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        check_windows_file_bindings(target);
+    }
+}
+
+fn check_windows_file_bindings(target: &str) {
     use verum_ast::{PathSegment, cfg::CfgEvaluator, decl::MountTreeKind, pretty::format_type};
-    let cfg = CfgEvaluator::with_config(TargetConfig::for_target("x86_64-pc-windows-msvc"));
+    let cfg = CfgEvaluator::with_config(TargetConfig::for_target(target));
     let parse = |source: &str| Parser::new(source).parse_module().unwrap();
     let file = parse(include_str!("../../../core/io/file.vr"));
     let windows = parse(include_str!("../../../core/sys/windows/mod.vr"));
@@ -162,12 +168,14 @@ fn windows_file_constants_have_a_single_active_source() {
                 }
                 assert_eq!(mount.visibility.is_public(), public, "{name}");
                 assert_eq!(path.last_segment_name(), symbol, "{name}");
-                assert_eq!(prefix.segments.len(), 4, "{name}");
-                for (part, expected) in prefix
-                    .segments
-                    .iter()
-                    .zip(["core", "sys", "windows", owner])
-                {
+                let windows = ["core", "sys", "windows", owner];
+                let expected: &[&str] = if owner == "common" {
+                    &["core", "sys", "common"]
+                } else {
+                    &windows
+                };
+                assert_eq!(prefix.segments.len(), expected.len(), "{target} {name}");
+                for (part, expected) in prefix.segments.iter().zip(expected.iter().copied()) {
                     assert!(
                         matches!(part, PathSegment::Name(n) if n.as_str() == expected),
                         "{name}: {prefix}"
@@ -184,6 +192,28 @@ fn windows_file_constants_have_a_single_active_source() {
     ] {
         assert_eq!(declarations(&file, name, "Int"), 1, "{name}");
         assert_eq!(imports(&file, name, "kernel32", name, false), 0, "{name}");
+    }
+    // Read and write have compatible slice coercions in one direction.
+    // Checking only that the Windows source type-checks misses a swapped binding.
+    for (alias, owner, source) in [
+        ("windows_open_file", "kernel32", "windows_open_file"),
+        ("sys_close", "kernel32", "windows_close_file"),
+        ("sys_read", "kernel32", "read_descriptor"),
+        ("sys_write", "kernel32", "write_descriptor"),
+        ("sys_dup", "kernel32", "windows_duplicate_file"),
+        ("sys_lseek", "kernel32", "windows_seek_file"),
+        ("sys_fsync", "common", "full_fsync"),
+        ("sys_ftruncate", "common", "truncate"),
+        ("windows_file_size", "common", "file_size"),
+    ] {
+        assert_eq!(imports(&file, alias, owner, source, false), 1, "{target} {alias}");
+    }
+    for (alias, symbol) in [
+        ("SysStat", "Stat"),
+        ("sys_fstat", "fstat"),
+        ("sys_stat_zeroed", "stat_zeroed"),
+    ] {
+        assert_eq!(imports(&file, alias, "kernel32", symbol, false), 0, "{target} {alias}");
     }
     for (alias, name) in [
         ("SEEK_SET", "FILE_BEGIN"),

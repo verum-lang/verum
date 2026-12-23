@@ -99,13 +99,27 @@ mount core.sys.darwin.libsystem.{
 
 @cfg(target_os = "windows")
 mount core.sys.windows.kernel32.{
-    safe_close as sys_close,
-    Stat as SysStat,
+    windows_open_file,
+    windows_close_file as sys_close,
+    read_descriptor as sys_read,
+    write_descriptor as sys_write,
+    windows_seek_file as sys_lseek,
+    windows_duplicate_file as sys_dup,
+    OPEN_EXISTING, OPEN_ALWAYS, CREATE_ALWAYS, CREATE_NEW, TRUNCATE_EXISTING,
     // SetFilePointerEx takes a UInt32 move method. Keep the native type.
     FILE_BEGIN as SEEK_SET,
     FILE_CURRENT as SEEK_CUR,
     FILE_END as SEEK_END,
 };
+@cfg(target_os = "windows")
+mount core.sys.windows.ntdll.{GENERIC_READ, GENERIC_WRITE, FILE_GENERIC_WRITE, FILE_WRITE_DATA};
+@cfg(target_os = "windows")
+mount core.sys.windows.winerror.{ERROR_INVALID_PARAMETER, ERROR_INVALID_NAME, ERROR_INVALID_DATA};
+@cfg(target_os = "windows")
+mount core.sys.common.OSErrorKind;
+@cfg(target_os = "windows")
+mount core.sys.common.{file_size as windows_file_size, full_fsync as sys_fsync, truncate as sys_ftruncate};
+mount core.sys.common.OSError;
 
 // =============================================================================
 // Open flags
@@ -211,10 +225,11 @@ implement OpenOptions {
     public fn open(&self, path: &Text) -> IoResult<File> {
         let mut flags = 0;
 
-        // Determine access mode
-        if self.read && self.write {
+        // Append requests write access even when write(true) was omitted.
+        let writing = self.write || self.append;
+        if self.read && writing {
             flags = flags | O_RDWR;
-        } else if self.write {
+        } else if writing {
             flags = flags | O_WRONLY;
         } else {
             flags = flags | O_RDONLY;
@@ -241,6 +256,60 @@ implement OpenOptions {
 // =============================================================================
 // File
 // =============================================================================
+
+@cfg(target_os = "windows")
+public(in core.io) fn file_os_error(error: OSError) -> StreamError {
+    // Win32 GetLastError codes do not belong to the POSIX errno table.
+    let kind = match error.kind() {
+        OSErrorKind.NotFound => IoErrorKind.NotFound,
+        OSErrorKind.AlreadyExists => IoErrorKind.AlreadyExists,
+        OSErrorKind.PermissionDenied => IoErrorKind.PermissionDenied,
+        OSErrorKind.InvalidInput => IoErrorKind.InvalidInput,
+        OSErrorKind.NotSupported => IoErrorKind.Unsupported,
+        OSErrorKind.TimedOut => IoErrorKind.TimedOut,
+        OSErrorKind.BrokenPipe => IoErrorKind.BrokenPipe,
+        OSErrorKind.Interrupted => IoErrorKind.Interrupted,
+        OSErrorKind.WouldBlock => IoErrorKind.WouldBlock,
+        OSErrorKind.EndOfFile => IoErrorKind.UnexpectedEof,
+        _ if error.code == ERROR_INVALID_NAME as Int => IoErrorKind.InvalidInput,
+        _ if error.code == ERROR_INVALID_DATA as Int => IoErrorKind.InvalidData,
+        _ => IoErrorKind.Other,
+    };
+    StreamError.with_message(kind, error.to_string())
+}
+
+@cfg(not(target_os = "windows"))
+fn file_os_error(error: OSError) -> StreamError {
+    StreamError.from_raw_os_error(error.code)
+}
+
+@cfg(not(target_os = "windows"))
+fn open_file_descriptor(path: &Text, flags: Int) -> Result<FileDesc, OSError> {
+    sys_open(path.as_bytes(), flags, DEFAULT_FILE_MODE)
+}
+
+@cfg(target_os = "windows")
+fn open_file_descriptor(path: &Text, flags: Int) -> Result<FileDesc, OSError> {
+    let writable = (flags & (O_WRONLY | O_RDWR)) != 0;
+    let append = (flags & O_APPEND) != 0;
+    let create = (flags & O_CREAT) != 0;
+    let exclusive = (flags & O_EXCL) != 0;
+    let truncate = (flags & O_TRUNC) != 0;
+    if (!writable && (create || truncate || append)) || (append && truncate && !exclusive) {
+        return Result.Err(OSError.from_code(ERROR_INVALID_PARAMETER as Int));
+    }
+    // FILE_APPEND_DATA without FILE_WRITE_DATA lets the kernel serialize
+    // appends even when a different owner moves the shared file pointer.
+    let mut access = if (flags & O_WRONLY) != 0 { 0_u32 } else { GENERIC_READ };
+    if append { access = access | (FILE_GENERIC_WRITE & !FILE_WRITE_DATA); }
+    else if writable { access = access | GENERIC_WRITE; }
+    let disposition = if exclusive { CREATE_NEW }
+        else if create && truncate { CREATE_ALWAYS }
+        else if create { OPEN_ALWAYS }
+        else if truncate { TRUNCATE_EXISTING }
+        else { OPEN_EXISTING };
+    windows_open_file(path, access, disposition)
+}
 
 /// Owns an operating-system descriptor. `try_clone` duplicates it for a second owner.
 public type affine File is {
@@ -270,16 +339,22 @@ implement File {
 
     // Internal: open with flags.
     fn open_with_flags(path: &Text, flags: Int) -> IoResult<File> {
-        let bytes = path.as_bytes();
-        let mode = DEFAULT_FILE_MODE;
-
-        match sys_open(bytes, flags, mode) {
+        match open_file_descriptor(path, flags) {
             Result.Ok(fd) => Result.Ok(File { fd: fd.as_raw() }),
-            Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+            Result.Err(e) => Result.Err(file_os_error(e)),
         }
     }
 
-    // Get file size.
+    // GetFileSizeEx takes a handle, without a POSIX stat buffer.
+    @cfg(target_os = "windows")
+    public fn size(&self) -> IoResult<Int> {
+        match windows_file_size(FileDesc.from_raw(self.fd)) {
+            Result.Ok(length) => Result.Ok(length),
+            Result.Err(e) => Result.Err(file_os_error(e)),
+        }
+    }
+
+    @cfg(not(target_os = "windows"))
     public fn size(&self) -> IoResult<Int> {
         let fd = FileDesc.from_raw(self.fd);
         // `sys_stat_zeroed()`, NOT `unsafe { @zeroed() }`: the latter is
@@ -315,7 +390,7 @@ implement File {
         let mut stat_buf: SysStat = sys_stat_zeroed();
         match sys_fstat(fd, &mut stat_buf) {
             Result.Ok(()) => Result.Ok(stat_buf.st_size as Int),
-            Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+            Result.Err(e) => Result.Err(file_os_error(e)),
         }
     }
 
@@ -324,7 +399,7 @@ implement File {
         let fd = FileDesc.from_raw(self.fd);
         match sys_fsync(fd) {
             Result.Ok(()) => Result.Ok(()),
-            Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+            Result.Err(e) => Result.Err(file_os_error(e)),
         }
     }
 
@@ -339,7 +414,7 @@ implement File {
         let fd = FileDesc.from_raw(self.fd);
         match sys_ftruncate(fd, size) {
             Result.Ok(()) => Result.Ok(()),
-            Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+            Result.Err(e) => Result.Err(file_os_error(e)),
         }
     }
 
@@ -367,7 +442,7 @@ fn file_read_staged(fd: FileDesc, @noescape buf: &mut [Byte], count: Int) -> IoR
             while index < n { buf[index] = packed[index]; index = index + 1; }
             Result.Ok(n)
         },
-        Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+        Result.Err(e) => Result.Err(file_os_error(e)),
     }
 }
 
@@ -382,7 +457,7 @@ fn file_write_staged(fd: FileDesc, @noescape buf: &[Byte], count: Int) -> IoResu
             if n < 0 || n > count { return Result.Err(StreamError.Other("invalid file write count")); }
             Result.Ok(n)
         },
-        Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+        Result.Err(e) => Result.Err(file_os_error(e)),
     }
 }
 
@@ -407,7 +482,7 @@ implement Write for File {
         let fd = FileDesc.from_raw(self.fd);
         match sys_fsync(fd) {
             Result.Ok(()) => Result.Ok(()),
-            Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+            Result.Err(e) => Result.Err(file_os_error(e)),
         }
     }
 }
@@ -423,7 +498,7 @@ implement Seek for File {
         let fd = FileDesc.from_raw(self.fd);
         match sys_lseek(fd, offset, whence) {
             Result.Ok(pos) => Result.Ok(pos),
-            Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+            Result.Err(e) => Result.Err(file_os_error(e)),
         }
     }
 }
@@ -487,7 +562,7 @@ implement File {
         let fd = FileDesc.from_raw(self.fd);
         match sys_dup(fd) {
             Result.Ok(new_fd) => Result.Ok(File { fd: new_fd.as_raw() }),
-            Result.Err(e) => Result.Err(StreamError.from_raw_os_error(e.code)),
+            Result.Err(e) => Result.Err(file_os_error(e)),
         }
     }
 }
