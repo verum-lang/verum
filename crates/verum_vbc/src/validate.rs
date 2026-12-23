@@ -1040,6 +1040,26 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::TensorExtended { sub_op, operands }
+                if *sub_op == crate::instruction::TensorSubOpcode::StorageGeometry as u8 =>
+            {
+                match crate::bytecode::decode_tensor_geometry_operands(operands) {
+                    Ok((dst, field, owner, axis)) => {
+                        if field.borrows_address()
+                            && self.module.header.version_minor < crate::format::TENSOR_ADDRESS_VERSION
+                        {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start,
+                                reason: "tensor addresses require VBC 2.153".into(),
+                            });
+                        }
+                        for reg in [dst, owner].into_iter().chain(axis) {
+                            self.check_reg(reg, max_reg, &func_name);
+                        }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::TensorExtended { sub_op, operands }
                 if *sub_op == crate::instruction::TensorSubOpcode::ReduceFromArgs as u8 =>
             {
                 match crate::encoding::decode_tensor_reduction_operands(operands, &mut 0) {
@@ -1381,6 +1401,21 @@ impl<'a> Validator<'a> {
             Instruction::SysExtended { sub_op, operands } => {
                 use crate::instruction::SysSubOpcode;
                 let Some(operation) = SysSubOpcode::from_byte(*sub_op) else { return };
+                if operation == SysSubOpcode::DebugDisassemble {
+                    if self.module.header.version_minor < crate::format::DISASSEMBLY_VERSION {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start, reason: "DEBUG_DISASSEMBLE requires VBC 2.153".into(),
+                        });
+                    }
+                    match crate::encoding::decode_disassembly(operands, &mut 0) {
+                        Ok([dst, source]) => {
+                            self.check_reg(dst, max_reg, &func_name);
+                            self.check_reg(source, max_reg, &func_name);
+                        }
+                        Err(error) => self.errors.push(error),
+                    }
+                    return;
+                }
                 if matches!(operation, SysSubOpcode::DebugInstructionCount | SysSubOpcode::DebugResetInstructionCount) {
                     if self.module.header.version_minor < crate::format::INSTRUCTION_COUNTER_VERSION {
                         self.errors.push(VbcError::InvalidInstructionEncoding {

@@ -493,6 +493,13 @@ fn tensor_extended_body(
             let field = TensorGeometryField::from_byte(read_u8(state)?).ok_or_else(|| InterpreterError::InvalidOperand {
                 message: "unknown tensor geometry field".into(),
             })?;
+            if field.borrows_address()
+                && state.module.header.version_minor < crate::format::TENSOR_ADDRESS_VERSION
+            {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "tensor addresses require VBC 2.153".into(),
+                });
+            }
             let src = read_reg(state)?;
             let axis = if field.needs_axis() {
                 let reg = read_reg(state)?;
@@ -508,6 +515,12 @@ fn tensor_extended_body(
                 (TensorGeometryField::Rank, None) => rank as i64,
                 (TensorGeometryField::Dtype, None) => handle.dtype as i64,
                 (TensorGeometryField::Generation, None) => i64::from(handle.generation),
+                (TensorGeometryField::DataAddress | TensorGeometryField::DataAddressMut, None) => {
+                    // SAFETY: tensor_owner validated the live source above. The
+                    // heap and the source register are unchanged until this call returns.
+                    unsafe { handle.host_origin(field == TensorGeometryField::DataAddressMut) }
+                        .map_err(|msg| InterpreterError::InvalidOperand { message: msg.into() })? as i64
+                }
                 (TensorGeometryField::StorageBytes | TensorGeometryField::StorageOwners, None) => {
                     // SAFETY: the live tensor owns its payload until the end of this query.
                     handle.data.map_or(0, |data| {

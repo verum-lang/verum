@@ -1715,6 +1715,8 @@ impl OpcodeType {
             (Self::RdtscpPair, Some(actual)) => *actual == crate::target::rdtscp_result(),
             (Self::ByteArray32, Some(TypeRef::Array { element, length: 32 })) =>
                 **element == TypeRef::Concrete(TypeId::BYTE),
+            (Self::Scalar(TypeId::TEXT), Some(TypeRef::Concrete(id))) =>
+                *id == TypeId::TEXT || carrier(*id) == Some(verum_common::well_known_types::WellKnownType::Text),
             (Self::Scalar(id), Some(TypeRef::Concrete(actual))) => *actual == id,
             (Self::MutableText, Some(TypeRef::Reference {
                 inner, mutability: Mutability::Mutable, tier: CbgrTier::Tier0,
@@ -1816,6 +1818,8 @@ impl Intrinsic {
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopeInference) => Some((&[], INT)),
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopePop) => Some((&[INT], Scalar(TypeId::UNIT))),
             CodegenStrategy::IntegerConstant(_) => Some((&[], INT)),
+            CodegenStrategy::SystemRegisters(SysSubOpcode::DebugDisassemble) =>
+                Some((&[Scalar(TypeId::U32)], Scalar(TypeId::TEXT))),
             CodegenStrategy::SystemRegisters(SysSubOpcode::DebugInstructionCount) => Some((&[], Scalar(TypeId::U64))),
             CodegenStrategy::SystemRegisters(SysSubOpcode::DebugResetInstructionCount) => Some((&[], UNIT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotClear
@@ -1882,6 +1886,11 @@ impl Intrinsic {
     pub fn opcode_declaration_error(
         &self, module: &crate::module::VbcModule, declaration: &crate::module::FunctionDescriptor,
     ) -> Option<verum_common::Text> {
+        if matches!(self.strategy, CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::DebugDisassemble))
+            && module.header.version_minor < crate::format::DISASSEMBLY_VERSION
+        {
+            return Some("DEBUG_DISASSEMBLE requires VBC 2.153".into());
+        }
         if matches!(self.strategy, CodegenStrategy::Rdtscp)
             && module.header.version_minor < crate::format::RDTSCP_VERSION
         {
@@ -2133,6 +2142,7 @@ impl Intrinsic {
             | CodegenStrategy::SystemRegisters(
                 crate::instruction::SysSubOpcode::EnvironmentBytes
                 | crate::instruction::SysSubOpcode::DebugInstructionCount
+                | crate::instruction::SysSubOpcode::DebugDisassemble
                 | crate::instruction::SysSubOpcode::DebugResetInstructionCount
                 | crate::instruction::SysSubOpcode::ContextSlotGet
                 | crate::instruction::SysSubOpcode::ContextSlotSet
@@ -7251,6 +7261,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     runtime_hygiene("meta_call_site_hygiene", 0, "Runtime hygiene of a macro invocation site"),
     runtime_hygiene("meta_definition_site_hygiene", 1, "Runtime hygiene of a macro definition site"),
     runtime_hygiene("meta_mixed_site_hygiene", 2, "Runtime hygiene of a mixed macro site"),
+    Intrinsic {
+        name: "DEBUG_DISASSEMBLE",
+        category: IntrinsicCategory::Tier,
+        hints: &[IntrinsicHint::SideEffect],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::SystemRegisters(crate::instruction::SysSubOpcode::DebugDisassemble),
+        mlir_op: None,
+        doc: "Return the linked VBC function body listing for a checked module slot",
+    },
     Intrinsic {
         name: "DEBUG_INSTRUCTION_COUNT",
         category: IntrinsicCategory::Tier,
@@ -12583,6 +12603,26 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::StorageGeometry, TensorGeometryField::StorageOwners as u8),
         mlir_op: Some("verum.tensor_storage_owners"),
         doc: "Observe the tensor payload owner count, zero when there is no payload",
+    },
+    Intrinsic {
+        name: "TENSOR_DATA_PTR_CONST",
+        category: IntrinsicCategory::Tensor,
+        hints: &[IntrinsicHint::Unsafe, IntrinsicHint::MemoryEffect],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::StorageGeometry, TensorGeometryField::DataAddress as u8),
+        mlir_op: None,
+        doc: "Borrow the first CPU element address, zero for an empty tensor",
+    },
+    Intrinsic {
+        name: "TENSOR_DATA_PTR",
+        category: IntrinsicCategory::Tensor,
+        hints: &[IntrinsicHint::Unsafe, IntrinsicHint::MemoryEffect],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::TensorExtendedOpcodeWithMode(TensorSubOpcode::StorageGeometry, TensorGeometryField::DataAddressMut as u8),
+        mlir_op: None,
+        doc: "Borrow the first CPU element address for exclusive access, zero for an empty tensor",
     },
     Intrinsic {
         name: "TENSOR_INDEX_VALUE",

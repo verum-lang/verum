@@ -36,7 +36,10 @@ impl TypeChecker {
         let ([Scalar(input)], Scalar(output)) = operation.opcode_signature()? else {
             return None;
         };
-        let (source, result) = (representation(*input)?, representation(output)?);
+        // A fixed-width operand may return a managed Text. Keep it out of
+        // numeric representation discovery and bitcast witnesses.
+        let source = representation(*input)?;
+        let result = if output == TypeId::TEXT { Type::Text } else { representation(output)? };
         Some((1, *input, source, result))
     }
 
@@ -64,7 +67,14 @@ impl TypeChecker {
             self.concrete_scalar(&self.unifier.normalize_aliases(&self.unifier.apply(ty)))
         };
         let operands: verum_common::List<_> = params.iter().map(scalar).collect();
-        let output = result.and_then(scalar);
+        let output = result.and_then(|ty| {
+            let ty = self.unifier.normalize_aliases(&self.unifier.apply(ty));
+            if matches!(ty, Type::Text) {
+                Some(TypeRef::Concrete(TypeId::TEXT))
+            } else {
+                self.concrete_scalar(&ty)
+            }
+        });
         if let Some(reason) = info.intrinsic.opcode_signature_error(
             operands.iter().map(Option::as_ref),
             output.as_ref(),
@@ -249,7 +259,12 @@ impl TypeChecker {
             Type::Named { path, .. } => path.as_ident()?.name.as_str(),
             _ => ty.primitive_name()?,
         };
-        let id = TypeId::from_well_known_scalar_name(name)?;
+        // register_primitives keeps short builtins such as U32 nominally
+        // spelled U32. Only fold their spelling *after* proving the builtin
+        // identity. Preserve dedicated IDs (notably Int and USize).
+        let id = TypeId::from_well_known_scalar_name(name).or_else(|| {
+            TypeId::from_well_known_scalar_name(Type::canonical_primitive(name))
+        })?;
         (id != TypeId::PTR).then_some(TypeRef::Concrete(id))
     }
 

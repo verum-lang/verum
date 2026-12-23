@@ -32684,6 +32684,7 @@ fn lower_sys_extended<'ctx>(
 ) -> Result<()> {
     let sub_opcode = SysSubOpcode::from_byte(sub_op);
     match sub_opcode {
+        Some(SysSubOpcode::DebugDisassemble) => super::disassembly::lower(ctx, operands),
         Some(op @ (SysSubOpcode::DebugInstructionCount | SysSubOpcode::DebugResetInstructionCount)) => {
             let mut cursor = 0;
             let dst = verum_vbc::encoding::decode_instruction_counter_destination(operands, &mut cursor)
@@ -40147,6 +40148,12 @@ fn lower_tensor_extended<'ctx>(
         Some(TensorSubOpcode::StorageGeometry) => {
             let (dst, field, source, axis) = verum_vbc::bytecode::decode_tensor_geometry_operands(operands)
                 .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
+            if field.borrows_address()
+                && ctx.vbc_module().or_internal("tensor address requires a VBC module")?
+                    .header.version_minor < verum_vbc::format::TENSOR_ADDRESS_VERSION
+            {
+                return Err(LlvmLoweringError::unsupported("tensor addresses require VBC 2.153"));
+            }
             let source = as_i64(ctx, ctx.get_register(source.0)?, "tensor_storage")?;
             let axis = match axis {
                 Some(reg) => as_i64(ctx, ctx.get_register(reg.0)?, "tensor_axis")?,

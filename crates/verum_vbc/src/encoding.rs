@@ -473,6 +473,28 @@ pub fn decode_rdtscp(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
     decode_single_destination(data, offset, "RDTSCP")
 }
 
+/// Exact SysExtended envelope: Text destination and UInt32 function ID register.
+pub fn decode_disassembly(data: &[u8], cursor: &mut usize) -> VbcResult<[Reg; 2]> {
+    let mut registers = [Reg(0); 2];
+    for reg in &mut registers {
+        let start = *cursor;
+        *reg = decode_reg(data, cursor)?;
+        if reg.0 > Reg::MAX || *cursor - start != reg_size(*reg) {
+            return Err(VbcError::InvalidInstructionEncoding {
+                offset: start,
+                reason: "invalid DEBUG_DISASSEMBLE register".into(),
+            });
+        }
+    }
+    if *cursor != data.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: *cursor,
+            reason: "trailing DEBUG_DISASSEMBLE operands".into(),
+        });
+    }
+    Ok(registers)
+}
+
 /// Both instruction counter operations write exactly one destination register.
 pub fn decode_instruction_counter_destination(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
     decode_single_destination(data, offset, "instruction counter")

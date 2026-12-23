@@ -646,17 +646,19 @@ pub(in crate::llvm) fn geometry_function(field: TensorGeometryField) -> &'static
         TensorGeometryField::Generation => "verum_tensor_storage_generation",
         TensorGeometryField::StorageBytes => "verum_tensor_storage_bytes",
         TensorGeometryField::StorageOwners => "verum_tensor_storage_owners",
+        TensorGeometryField::DataAddress => "verum_tensor_data_address",
+        TensorGeometryField::DataAddressMut => "verum_tensor_data_address_mut",
     }
 }
 
 impl<'ctx> TensorIR<'ctx> {
     pub(super) fn emit_tensor_geometry(&self, module: &Module<'ctx>) -> Result<()> {
-        use TensorGeometryField::{Dtype, Extent, Generation, Rank, StorageBytes, StorageOwners, Stride};
+        use TensorGeometryField::{DataAddress, DataAddressMut, Dtype, Extent, Generation, Rank, StorageBytes, StorageOwners, Stride};
         let ctx = self.context;
         let word = ctx.i64_type();
         let signature = word.fn_type(&[word.into(), word.into()], false);
         let validator = module.get_function("verum_tensor_storage_live").or_internal("tensor storage receipt")?;
-        for field in [Rank, Dtype, Extent, Stride, Generation, StorageBytes, StorageOwners] {
+        for field in [Rank, Dtype, Extent, Stride, Generation, StorageBytes, StorageOwners, DataAddress, DataAddressMut] {
             let Some(function) = self.get_or_declare_new(module, geometry_function(field), signature) else { continue };
             let builder = ctx.create_builder();
             let entry = ctx.append_basic_block(function, "entry");
@@ -697,6 +699,34 @@ impl<'ctx> TensorIR<'ctx> {
                     let count = builder.build_int_z_extend(owners, word, "payload_owners").or_llvm_err()?;
                     builder.build_select(present, count, word.const_zero(), "allocated_owners")
                         .or_llvm_err()?.into_int_value()
+                }
+                DataAddress | DataAddressMut => {
+                    // Native handles point at the logical origin. Kernels currently
+                    // materialize CPU storage, including for strided input views.
+                    let data = self.load_header_ptr(&builder, pointer, OFF_DATA, "payload")?;
+                    let count = self.load_header_i64(&builder, pointer, OFF_NUMEL, "elements")?;
+                    let empty = builder.build_int_compare(IntPredicate::EQ, count, word.const_zero(), "empty").or_llvm_err()?;
+                    let present = builder.build_is_not_null(data, "has_payload").or_llvm_err()?;
+                    let valid = builder.build_or(empty, present, "has_origin").or_llvm_err()?;
+                    let borrow = ctx.append_basic_block(function, "borrow_origin");
+                    builder.build_conditional_branch(valid, borrow, reject).or_llvm_err()?;
+                    builder.position_at_end(borrow);
+                    if field == DataAddressMut {
+                        let owners = self.storage_owners(&builder, pointer)?;
+                        let unique = builder.build_int_compare(
+                            IntPredicate::EQ, owners, ctx.i32_type().const_int(1, false), "unique"
+                        ).or_llvm_err()?;
+                        let writable = builder.build_or(empty, unique, "writable").or_llvm_err()?;
+                        let access = ctx.append_basic_block(function, "unique_origin");
+                        let shared = ctx.append_basic_block(function, "shared_origin");
+                        builder.build_conditional_branch(writable, access, shared).or_llvm_err()?;
+                        builder.position_at_end(shared);
+                        self.emit_failure(module, &builder, "mutable tensor address requires unique writable storage", "shared_tensor_origin")?;
+                        builder.build_unreachable().or_llvm_err()?;
+                        builder.position_at_end(access);
+                    }
+                    let address = builder.build_ptr_to_int(data, word, "origin").or_llvm_err()?;
+                    builder.build_select(empty, word.const_zero(), address, "origin_or_zero").or_llvm_err()?.into_int_value()
                 }
                 Extent | Stride => {
                     let in_bounds = builder.build_int_compare(IntPredicate::ULT, axis, rank, "axis_in_header").or_llvm_err()?;

@@ -333,6 +333,8 @@ fn tensor_storage_contract_requires_the_audited_lowering_and_operand_layout() {
         "TENSOR_STORAGE_GENERATION",
         "TENSOR_STORAGE_BYTES",
         "TENSOR_STORAGE_OWNERS",
+        "TENSOR_DATA_PTR_CONST",
+        "TENSOR_DATA_PTR",
     ] {
         let mut op = lookup_intrinsic(name).expect(name).intrinsic.clone();
         assert_eq!(op.call_bound(), IntrinsicCallBound::Synchronous, "{name}");

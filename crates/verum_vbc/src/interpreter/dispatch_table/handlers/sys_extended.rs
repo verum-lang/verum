@@ -391,6 +391,32 @@ fn sys_extended_body(
             Ok(DispatchResult::Continue)
         }
 
+        Some(SysSubOpcode::DebugDisassemble) => {
+            let pc = state.pc() as usize;
+            if state.module.header.version_minor < crate::format::DISASSEMBLY_VERSION {
+                return Err(InterpreterError::InvalidBytecode {
+                    pc, message: "DEBUG_DISASSEMBLE requires VBC 2.153".into(),
+                });
+            }
+            let [dst, source] = super::bytecode_io::read_operand(state, crate::encoding::decode_disassembly)?;
+            if state.call_stack.current().is_none_or(|frame| dst.0 >= frame.reg_count || source.0 >= frame.reg_count) {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "invalid DEBUG_DISASSEMBLE register".into(),
+                });
+            }
+            let missing = || InterpreterError::Panic {
+                message: crate::disassemble::INVALID_FUNCTION.into(),
+            };
+            let id = state.get_reg(source).try_as_u64_bits()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(missing)?;
+            let text = crate::disassemble::runtime_listing(&state.module, crate::module::FunctionId(id))
+                .map_err(|error| InterpreterError::InvalidBytecode { pc, message: error.to_string() })?
+                .ok_or_else(missing)?;
+            let result = super::string_helpers::alloc_string_value(state, &text)?;
+            state.set_reg(dst, result);
+            Ok(DispatchResult::Continue)
+        }
         Some(op @ (SysSubOpcode::DebugInstructionCount | SysSubOpcode::DebugResetInstructionCount)) => {
             if state.module.header.version_minor < crate::format::INSTRUCTION_COUNTER_VERSION {
                 return Err(InterpreterError::InvalidBytecode {

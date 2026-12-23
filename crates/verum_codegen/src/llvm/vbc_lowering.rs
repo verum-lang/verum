@@ -798,6 +798,7 @@ pub struct VbcToLlvmLowering<'ctx> {
     /// Shared read-only snapshot of `self.functions` built lazily once per
     /// declaration pass, avoiding O(F²) HashMap cloning across functions.
     functions_arc: Option<std::sync::Arc<HashMap<u32, FunctionValue<'ctx>>>>,
+    disassembly: std::cell::OnceCell<super::disassembly::Table<'ctx>>,
     execution_counter: Option<super::instruction_counter::Counter<'ctx>>,
     signal_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     readiness_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
@@ -1052,6 +1053,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             config,
             functions: HashMap::new(),
             functions_arc: None,
+            disassembly: Default::default(),
             execution_counter: None,
             signal_runtime: Default::default(),
             readiness_runtime: Default::default(),
@@ -1194,6 +1196,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
             _ => None,
         };
+        let _ = self.disassembly.take();
         self.native_calls.clear();
         let thread_statics = super::static_initialization::install_declarations(&self.module, vbc_module)?;
         *self.callable_entries.get_mut() = Default::default();
@@ -2967,6 +2970,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             llvm_fn,
             func_name,
         );
+        ctx.disassembly = Some(&self.disassembly);
         ctx.execution_counter = self.execution_counter;
         ctx.signal_runtime = Some(&self.signal_runtime);
         ctx.readiness_runtime = Some(&self.readiness_runtime);

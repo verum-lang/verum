@@ -5475,7 +5475,9 @@ pub enum SysSubOpcode {
     DebugInstructionCount = 0x23,
     /// Begin a new observation after this instruction without modifying execution limits.
     DebugResetInstructionCount = 0x24,
-    // 0x25-0x2F  RESERVED for runtime introspection.
+    /// Return a Text listing of one linked VBC function (dst, UInt32 ID).
+    DebugDisassemble = 0x25,
+    // 0x26-0x2F  RESERVED for runtime introspection.
     /// Read an environment variable (dst, name) → Text | Unit.
     EnvGet = 0x30,
     /// Set an environment variable (name, value).
@@ -5531,6 +5533,7 @@ impl SysSubOpcode {
             0x22 => Some(Self::BacktraceFrames),
             0x23 => Some(Self::DebugInstructionCount),
             0x24 => Some(Self::DebugResetInstructionCount),
+            0x25 => Some(Self::DebugDisassemble),
             0x30 => Some(Self::EnvGet),
             0x31 => Some(Self::EnvSet),
             0x32 => Some(Self::EnvUnset),
@@ -14636,6 +14639,12 @@ impl Instruction {
             Self::TargetHasAtomic { dst, .. } | Self::TargetHasFeature { dst, .. } => {
                 (*dst, crate::types::TypeId::BOOL)
             }
+            Self::SysExtended { sub_op, operands }
+                if SysSubOpcode::from_byte(*sub_op) == Some(SysSubOpcode::DebugDisassemble) =>
+            {
+                let [dst, _] = crate::encoding::decode_disassembly(operands, &mut 0).ok()?;
+                (dst, crate::types::TypeId::TEXT)
+            }
             Self::SysExtended { sub_op, operands } => {
                 let ty = match SysSubOpcode::from_byte(*sub_op)? {
                     SysSubOpcode::DebugInstructionCount => crate::types::TypeId::U64,
@@ -15032,6 +15041,10 @@ pub enum TensorGeometryField {
     StorageBytes = 5,
     /// Owners of the payload allocation at the instant of the read.
     StorageOwners = 6,
+    /// Address of the first logical element of a live CPU tensor, or zero for an empty view.
+    DataAddress = 7,
+    /// As DataAddress, requiring a unique, writable allocation.
+    DataAddressMut = 8,
 }
 
 impl TensorGeometryField {
@@ -15041,12 +15054,18 @@ impl TensorGeometryField {
             0 => Some(Self::Rank), 1 => Some(Self::Dtype),
             2 => Some(Self::Extent), 3 => Some(Self::Stride),
             4 => Some(Self::Generation), 5 => Some(Self::StorageBytes),
-            6 => Some(Self::StorageOwners), _ => None,
+            6 => Some(Self::StorageOwners), 7 => Some(Self::DataAddress),
+            8 => Some(Self::DataAddressMut), _ => None,
         }
     }
 
     /// Extents and strides select one axis of the tensor.
     pub fn needs_axis(self) -> bool { matches!(self, Self::Extent | Self::Stride) }
+
+    /// A legacy module may ask for dimensions, but cannot expose an address.
+    pub fn borrows_address(self) -> bool {
+        matches!(self, Self::DataAddress | Self::DataAddressMut)
+    }
 }
 
 /// Tensor binary operations.
@@ -18194,13 +18213,14 @@ mod tests {
         assert_wire_layout(
             SysSubOpcode::from_byte,
             SysSubOpcode::to_byte,
-            |byte| matches!(byte, 0x00..=0x08 | 0x20..=0x24 | 0x30..=0x40),
-            31,
+            |byte| matches!(byte, 0x00..=0x08 | 0x20..=0x25 | 0x30..=0x40),
+            32,
         );
         for (byte, operation) in [
             (0x22, SysSubOpcode::BacktraceFrames),
             (0x23, SysSubOpcode::DebugInstructionCount),
             (0x24, SysSubOpcode::DebugResetInstructionCount),
+            (0x25, SysSubOpcode::DebugDisassemble),
             (0x33, SysSubOpcode::ArgumentCount),
             (0x34, SysSubOpcode::ArgumentBytes),
             (0x35, SysSubOpcode::EnvironmentBytes),

@@ -5,7 +5,8 @@
 
 use std::fmt::Write;
 
-use crate::instruction::{Instruction, Reg};
+use crate::error::{VbcError, VbcResult};
+use crate::instruction::{Instruction, Reg, SysSubOpcode};
 use crate::module::{Constant, FunctionDescriptor, VbcModule};
 use crate::types::{CbgrTier, Mutability, TypeId, TypeRef};
 
@@ -51,7 +52,7 @@ fn write_module(out: &mut String, module: &VbcModule) -> std::fmt::Result {
     }
 
     for func in &module.functions {
-        match write_function(out, module, func) {
+        match write_function(out, module, func, false) {
             Ok(()) => writeln!(out)?,
             Err(error) => writeln!(
                 out,
@@ -64,6 +65,28 @@ fn write_module(out: &mut String, module: &VbcModule) -> std::fmt::Result {
     Ok(())
 }
 
+/// Failure shared by both execution tiers. Function IDs are linked module
+/// slots, not source order, native addresses or cross-module relocation IDs.
+pub const INVALID_FUNCTION: &str =
+    "DEBUG_DISASSEMBLE requires a valid module function ID with a VBC body";
+
+/// Inspect a function without executing it. A missing or declaration-only
+/// slot has no listing. A malformed body is a decoding error, never a partial
+/// result. Prefer the original bytes on both tiers: the LLVM driver also
+/// caches decoded instructions with rewritten branch displacements.
+pub fn runtime_listing(
+    module: &VbcModule,
+    id: crate::module::FunctionId,
+) -> crate::error::VbcResult<Option<verum_common::Text>> {
+    let Some(func) = module.get_function(id) else {
+        return Ok(None);
+    };
+    if func.id != id || !func.has_definition() || func.requires_intrinsic_implementation() {
+        return Ok(None);
+    }
+    disassemble_function(module, func).map(|listing| Some(listing.into()))
+}
+
 /// Decode one descriptor, including bodies loaded from a serialized archive.
 /// Stored offsets are relative to the start of the selected function.
 pub fn disassemble_function(
@@ -71,7 +94,7 @@ pub fn disassemble_function(
     func: &FunctionDescriptor,
 ) -> crate::error::VbcResult<String> {
     let mut out = String::new();
-    write_function(&mut out, module, func)?;
+    write_function(&mut out, module, func, true)?;
     Ok(out)
 }
 
@@ -79,6 +102,7 @@ fn write_function(
     out: &mut String,
     module: &VbcModule,
     func: &FunctionDescriptor,
+    strict: bool,
 ) -> crate::error::VbcResult<()> {
     let name = module.get_string(func.name).unwrap_or("?");
     write!(out, "; fn {name}(").expect("writing to String");
@@ -90,14 +114,28 @@ fn write_function(
     writeln!(out, ") -> {}  [id={}, regs={}, locals={}]",
         format_type_ref(module, &func.return_type), func.id.0, func.register_count, func.locals_count)
         .expect("writing to String");
-    let mut line = |position: usize, instruction: &Instruction| {
+    let mut line = |position: usize, instruction: &Instruction| -> VbcResult<()> {
         write!(out, "  {position:04}  ").expect("writing to String");
-        write_instruction(out, module, instruction).expect("writing to String");
+        if let Instruction::SysExtended { sub_op, operands } = instruction
+            && *sub_op == SysSubOpcode::DebugDisassemble.to_byte()
+        {
+            // The outer decoder treats extended operands as an opaque envelope.
+            // Only the diagnostic module dump may render a malformed operation.
+            match listing_operands(module, func, position, operands) {
+                Ok([dst, source]) => write!(out, "DEBUG_DISASSEMBLE {}, {}", r(&dst), r(&source)),
+                Err(error) if strict => return Err(error),
+                Err(error) => write!(out, "DEBUG_DISASSEMBLE <{error}>"),
+            }
+            .expect("writing to String");
+        } else {
+            write_instruction(out, module, instruction).expect("writing to String");
+        }
         out.push('\n');
+        Ok(())
     };
-    if let Some(instructions) = &func.instructions {
+    if let Some(instructions) = func.instructions.as_ref().filter(|_| !strict || func.bytecode_length == 0) {
         for (index, instruction) in instructions.iter().enumerate() {
-            line(index, instruction);
+            line(index, instruction)?;
         }
     } else {
         let invalid_range = || crate::error::VbcError::SectionOverflow {
@@ -114,10 +152,40 @@ fn write_function(
         while pc < code.len() {
             let start = pc;
             let instruction = crate::bytecode::decode_instruction(code, &mut pc)?;
-            line(start, &instruction);
+            line(start, &instruction)?;
         }
     }
     Ok(())
+}
+
+fn listing_operands(
+    module: &VbcModule,
+    func: &FunctionDescriptor,
+    position: usize,
+    operands: &[u8],
+) -> VbcResult<[Reg; 2]> {
+    if module.header.version_minor < crate::format::DISASSEMBLY_VERSION {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: position,
+            reason: "DEBUG_DISASSEMBLE requires VBC 2.153".into(),
+        });
+    }
+    let regs = crate::encoding::decode_disassembly(operands, &mut 0).map_err(|error| {
+        VbcError::InvalidInstructionEncoding {
+            offset: position,
+            reason: format!("DEBUG_DISASSEMBLE operands: {error}"),
+        }
+    })?;
+    for reg in regs {
+        if reg.0 >= func.register_count {
+            return Err(VbcError::RegisterOutOfBounds {
+                reg: reg.0,
+                max: func.register_count,
+                context: format!("fn#{}@0x{position:x} DEBUG_DISASSEMBLE", func.id.0),
+            });
+        }
+    }
+    Ok(regs)
 }
 
 fn write_constant(out: &mut String, module: &VbcModule, c: &Constant) -> std::fmt::Result {
@@ -133,10 +201,10 @@ fn write_constant(out: &mut String, module: &VbcModule, c: &Constant) -> std::fm
         Constant::Float(v) => write!(out, "Float({:?})", v),
         Constant::String(sid) => {
             let s = module.get_string(*sid).unwrap_or("?");
-            if s.len() > 60 {
-                // UTF-8-safe character truncation via verum_common.
+            if s.len() > 60 && s.chars().nth(60).is_some() {
+                // Keep escapes intact and the truncation marker outside the literal.
                 let preview = verum_common::text_utf8::truncate_chars(s, 57);
-                write!(out, "String(\"{}...\")", preview)
+                write!(out, "String({preview:?}...)")
             } else {
                 write!(out, "String({:?})", s)
             }

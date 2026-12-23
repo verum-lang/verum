@@ -740,6 +740,34 @@ impl TensorHandle {
         self.flags.contains(TensorFlags::CONTIGUOUS)
     }
 
+    /// Borrow element zero of an issued handle. An offset is measured in
+    /// elements, including for views with signed strides. No temporary
+    /// contiguous copy may escape through this address.
+    ///
+    /// # Safety
+    /// The caller must retain a live tensor owner for this inspection. A
+    /// copied header alone does not keep its non-null payload pointer valid.
+    pub(in crate::interpreter) unsafe fn host_origin(&self, writable: bool) -> Result<usize, &'static str> {
+        if self.numel == 0 {
+            return Ok(0);
+        }
+        let data = self.data.ok_or("missing tensor payload")?;
+        // SAFETY: the caller holds the live owner for this entire inspection.
+        let allocation = unsafe { data.as_ref() };
+        if !allocation.is_cpu() || allocation.needs_host_sync() {
+            return Err("tensor address requires current CPU storage");
+        }
+        if writable && (self.flags.contains(TensorFlags::READ_ONLY) || allocation.refcount() != 1) {
+            return Err("mutable tensor address requires unique writable storage");
+        }
+        let width = self.dtype.size();
+        let offset = self.offset.checked_mul(width).ok_or("tensor byte offset overflow")?;
+        if width == 0 || offset.checked_add(width).is_none_or(|end| end > allocation.capacity()) {
+            return Err("tensor origin outside its payload");
+        }
+        Ok(allocation.as_ptr().wrapping_add(offset) as usize)
+    }
+
     /// Returns the total size in bytes.
     #[inline]
     pub fn size_bytes(&self) -> usize {

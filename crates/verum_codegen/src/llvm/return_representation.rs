@@ -1290,6 +1290,20 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }
                 I::DebugPrint { value } => use_input(*value, 8, &state),
                 I::SysExtended { sub_op, operands }
+                    if Sys::from_byte(*sub_op) == Some(Sys::DebugDisassemble) =>
+                {
+                    let Ok([dst, id]) = verum_vbc::encoding::decode_disassembly(operands, &mut 0) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if dst.0 >= fd.register_count || id.0 >= fd.register_count {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    use_input(id, 8, &state);
+                    may_write = true;
+                    state.invalidate_storage();
+                    write = Some((dst, R::Value));
+                }
+                I::SysExtended { sub_op, operands }
                     if matches!(Sys::from_byte(*sub_op),
                         Some(Sys::GetPid | Sys::GetTid | Sys::RandomU64 | Sys::RandomFloat
                             | Sys::ExecutionTier | Sys::IsInterpreted | Sys::ArgumentCount

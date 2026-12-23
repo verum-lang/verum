@@ -654,6 +654,7 @@ pub struct FunctionContext<'a, 'ctx> {
     // Candidate registers only. Per-use native evidence proves a load.
     pub(super) borrowed_payloads: Set<u16>,
     pub(super) local_borrow_grants: super::local_borrow_grants::LocalBorrowGrants<'ctx>,
+    pub(super) disassembly: Option<&'a std::cell::OnceCell<super::disassembly::Table<'ctx>>>,
     pub(super) execution_counter: Option<super::instruction_counter::Counter<'ctx>>,
     pub(super) forward_tangents: Option<super::forward_tangents::Frame<'ctx>>,
     pub(super) foreign_record_inputs: super::vbc_lowering::instruction_flow::foreign::RecordInputs,
@@ -1023,6 +1024,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             indexed_callback_slots: Map::new(),
             borrowed_payloads: Set::new(),
             local_borrow_grants: Default::default(),
+            disassembly: None,
             execution_counter: None,
             forward_tangents: None,
             foreign_record_inputs: Default::default(),
@@ -1169,6 +1171,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             indexed_callback_slots: Map::new(),
             borrowed_payloads: Set::new(),
             local_borrow_grants: Default::default(),
+            disassembly: None,
             execution_counter: None,
             forward_tangents: None,
             foreign_record_inputs: Default::default(),

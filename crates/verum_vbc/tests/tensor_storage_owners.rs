@@ -196,6 +196,48 @@ fn storage_queries_inspect_the_kernel_layout_and_require_a_live_owner() {
 }
 
 #[test]
+fn reject_old_address_encodings_and_bad_registers_before_execution() {
+    use verum_vbc::{
+        FunctionId, Instruction, bytecode::encode_instruction, format::TENSOR_ADDRESS_VERSION,
+        instruction::{Reg, TensorSubOpcode}, module::FunctionDescriptor,
+        types::TypeId, validate::validate_module,
+    };
+
+    fn image(operands: &[u8], version: u16) -> VbcModule {
+        let mut module = VbcModule::new("tensor_geometry".into());
+        module.header.version_minor = version;
+        let mut f = FunctionDescriptor::new(module.intern_string("probe"));
+        f.id = FunctionId(0);
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.register_count = 3;
+        for instruction in [
+            Instruction::TensorExtended {
+                sub_op: TensorSubOpcode::StorageGeometry as u8,
+                operands: operands.into(),
+            },
+            Instruction::Ret { value: Reg(0) },
+        ] {
+            encode_instruction(&instruction, &mut module.bytecode);
+        }
+        f.bytecode_length = module.bytecode.len() as u32;
+        module.header.function_table_count = 1;
+        module.add_function(f);
+        module
+    }
+
+    let current = TENSOR_ADDRESS_VERSION;
+    for field in [7, 8] {
+        let code = [0, field, 1];
+        assert!(validate_module(&image(&code, current)).is_ok());
+        assert!(validate_module(&image(&code, current - 1)).is_err());
+    }
+    assert!(validate_module(&image(&[0, 2, 1, 2], current - 1)).is_ok());
+    for code in [&[3, 7, 1][..], &[0, 8, 3], &[0, 2, 1, 3]] {
+        assert!(validate_module(&image(code, current)).is_err(), "{code:?}");
+    }
+}
+
+#[test]
 fn geometry_operands_require_a_known_field_and_its_exact_arity() {
     use verum_vbc::{
         bytecode::decode_tensor_geometry_operands, instruction::Reg,
@@ -209,7 +251,8 @@ fn geometry_operands_require_a_known_field_and_its_exact_arity() {
         decode_tensor_geometry_operands(&[1, 2, 2, 3]).unwrap(),
         (Reg(1), Field::Extent, Reg(2), Some(Reg(3)))
     );
-    for (code, field) in [(4, Field::Generation), (5, Field::StorageBytes), (6, Field::StorageOwners)] {
+    for (code, field) in [(4, Field::Generation), (5, Field::StorageBytes), (6, Field::StorageOwners),
+        (7, Field::DataAddress), (8, Field::DataAddressMut)] {
         assert_eq!(
             decode_tensor_geometry_operands(&[1, code, 2]).unwrap(),
             (Reg(1), field, Reg(2), None)
@@ -219,7 +262,7 @@ fn geometry_operands_require_a_known_field_and_its_exact_arity() {
     for malformed in [
         &[1, 0, 2, 3][..],
         &[1, 3, 2],
-        &[1, 7, 2],
+        &[1, 7],
         &[1, 9, 2],
         &[1, 0],
         &[1, 3, 2, 0x80],

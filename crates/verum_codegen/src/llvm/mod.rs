@@ -174,6 +174,7 @@ mod callable_entries;
 mod dense_hessian;
 mod element_reference;
 mod forward_tangents;
+mod disassembly;
 mod instruction_counter;
 mod local_borrow_grants;
 mod recording_guards;

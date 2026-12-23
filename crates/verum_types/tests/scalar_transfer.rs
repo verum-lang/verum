@@ -199,6 +199,8 @@ fn fixed_scalar_aliases_accept_declared_widths_and_explicit_conversion() {
         @intrinsic("f32_to_bits") fn encode32(x: Float32) -> UInt32;
         @intrinsic("f64_from_bits") fn decode64(x: UInt64) -> Float64;
         @intrinsic("f64_to_bits") fn encode64(x: Float) -> UInt64;
+        @intrinsic("f32_from_bits") fn short32(x: U32) -> F32;
+        @intrinsic("f64_to_bits") fn short64(x: Float) -> U64;
         fn round32(x: UInt32) -> UInt32 { encode32(decode32(x)) }
         fn round64(x: UInt64) -> UInt64 { encode64(decode64(x)) }
         fn signed(x: Float) -> Int64 { encode64(x) as Int64 }
@@ -240,5 +242,31 @@ fn fixed_scalar_operations_require_a_value_from_a_borrowed_variant() {
         );
         let good = errors(&source("*x"));
         assert!(good.is_empty(), "{operation}: {good:?}");
+    }
+}
+
+#[test]
+fn disassembly_requires_a_module_slot_and_produces_text() {
+    for source in [
+        "type FunctionId is U32; fn inspect(id: FunctionId) -> Text { @vbc(DEBUG_DISASSEMBLE, id) }",
+        "type FunctionId is UInt32; fn inspect(id: FunctionId) -> Text { @vbc(DEBUG_DISASSEMBLE, id) }",
+        r#"@intrinsic("DEBUG_DISASSEMBLE") fn inspect(id: U32) -> Text;"#,
+    ] {
+        let got = errors(source);
+        assert!(got.is_empty(), "{source}: {got:?}");
+    }
+    for source in [
+        "fn inspect(id: Int) -> Text { @vbc(DEBUG_DISASSEMBLE, id) }",
+        "fn inspect(id: I32) -> Text { @vbc(DEBUG_DISASSEMBLE, id) }",
+        "type NotASlot is { id: U32 }; fn inspect(id: NotASlot) -> Text { @vbc(DEBUG_DISASSEMBLE, id) }",
+        "fn inspect(id: U32) -> U32 { @vbc(DEBUG_DISASSEMBLE, id) }",
+        r#"@intrinsic("DEBUG_DISASSEMBLE") fn inspect(id: U64) -> Text;"#,
+        r#"@intrinsic("DEBUG_DISASSEMBLE") fn inspect(id: U32) -> Bool;"#,
+    ] {
+        let got = errors(source);
+        assert!(
+            got.iter().any(|issue| issue.starts_with("E0444 ")),
+            "{source}: {got:?}"
+        );
     }
 }
