@@ -3,6 +3,7 @@
 //! This module provides a safe wrapper around Z3's context and solver,
 //! with configuration options for timeout, memory limits, and more.
 
+use crate::routing_stats::TheoryClass;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -143,9 +144,14 @@ impl Context {
     /// records the call as `SolverChoice::Z3Only` plus the outcome and
     /// elapsed time, so `verum smt-stats` reflects real work.
     pub fn check(&self, solver: &z3::Solver) -> z3::SatResult {
+        self.check_theory(solver, TheoryClass::Quantified)
+    }
+
+    /// Record the actual fragment when a typed encoder knows it exactly.
+    pub fn check_theory(&self, solver: &z3::Solver, theory: TheoryClass) -> z3::SatResult {
         let start = std::time::Instant::now();
         let verdict = solver.check();
-        self.record_check(&verdict, start.elapsed());
+        self.record_check(&verdict, start.elapsed(), theory);
         verdict
     }
 
@@ -159,24 +165,18 @@ impl Context {
     ) -> z3::SatResult {
         let start = std::time::Instant::now();
         let verdict = solver.check_assumptions(assumptions);
-        self.record_check(&verdict, start.elapsed());
+        self.record_check(&verdict, start.elapsed(), TheoryClass::Quantified);
         verdict
     }
 
     /// Internal: record one Z3 `check()` outcome into the shared
     /// routing-stats collector, if present. No-op otherwise.
-    fn record_check(&self, verdict: &z3::SatResult, elapsed: std::time::Duration) {
+    fn record_check(&self, verdict: &z3::SatResult, elapsed: Duration, theory: TheoryClass) {
         let Some(stats) = self.inner.routing_stats.as_ref() else {
             return;
         };
         use crate::capability_router::SolverChoice;
         use crate::portfolio_executor::SolverVerdict;
-        use crate::routing_stats::TheoryClass;
-
-        // Contract / refinement verification uses quantified first-order
-        // logic — bucket as Quantified. A future enhancement can
-        // classify per-goal from the translated assertions.
-        let theory = TheoryClass::Quantified;
         stats.record_routing(
             &SolverChoice::Z3Only {
                 confidence: 1.0,

@@ -43,6 +43,8 @@ use verum_smt::source_words::Refutation;
 use verum_verification::tactic_evaluation::{Goal, GoalMetadata, Hypothesis};
 use verum_verification::tactic_heuristics::{TacticSuggestion, suggest_next_tactics};
 
+mod checked_result;
+
 // ---------------------------------------------------------------------------
 // Public result types
 // ---------------------------------------------------------------------------
@@ -1831,6 +1833,24 @@ pub fn verify_proof_body_with_policy(
     let primary_goal = source_theorem_goal(theorem, alias_map, engine.variant_map());
     let proposition = &primary_goal.goal;
     let hypotheses = &primary_goal.hypotheses;
+    let failed_word_query = |reason: Refutation| {
+        let kind = match &reason {
+            Refutation::Counterexample(_) => ProofFailureKind::Counterexample,
+            Refutation::Inconclusive(_) => ProofFailureKind::Inconclusive,
+            Refutation::Stopped(stop) => stop.into(),
+        };
+        ProofVerificationResult::Failed {
+            kind,
+            verified_steps: List::new(),
+            unproved: [UnprovedSubgoal {
+                goal: reason.to_string().into(),
+                hypotheses: hypotheses.iter().map(format_expr).collect(),
+                suggestions: List::new(),
+            }]
+            .into_iter()
+            .collect(),
+        }
+    };
 
     let result = match proof_body {
         // ----------------------------------------------------------------
@@ -1889,13 +1909,21 @@ pub fn verify_proof_body_with_policy(
             let step_start = Instant::now();
             let tactic = convert_tactic(tactic_expr);
 
-            let result = engine
-                .execute_tactic(&tactic, &primary_goal)
-                .map_err(ProofVerificationError::from)
-                .and_then(|sub_goals| {
-                    discharge_subgoals(engine, smt_ctx, &sub_goals, "tactic proof")?;
-                    Ok(())
-                });
+            // An ordinary payload match has no projection in the untyped
+            // translator. Only an exact typed judgment can use this encoding.
+            let projection = module.and_then(|m| {
+                checked_result::discharge(engine, smt_ctx, &tactic, &primary_goal, theorem, m)
+            });
+            let result = match projection {
+                Some(Err(reason)) => return failed_word_query(reason),
+                Some(Ok(())) => Ok(()),
+                None => engine
+                    .execute_tactic(&tactic, &primary_goal)
+                    .map_err(ProofVerificationError::from)
+                    .and_then(|sub_goals| {
+                        discharge_subgoals(engine, smt_ctx, &sub_goals, "tactic proof")
+                    }),
+            };
 
             match result {
                 Ok(()) => {
@@ -2021,22 +2049,7 @@ pub fn verify_proof_body_with_policy(
         return result;
     }
     if let Some(reason) = verum_smt::source_words::refute(smt_ctx, theorem, proposition, module) {
-        let kind = match &reason {
-            Refutation::Counterexample(_) => ProofFailureKind::Counterexample,
-            Refutation::Inconclusive(_) => ProofFailureKind::Inconclusive,
-            Refutation::Stopped(stop) => stop.into(),
-        };
-        return ProofVerificationResult::Failed {
-            kind,
-            verified_steps: List::new(),
-            unproved: [UnprovedSubgoal {
-                goal: reason.to_string().into(),
-                hypotheses: hypotheses.iter().map(format_expr).collect(),
-                suggestions: List::new(),
-            }]
-            .into_iter()
-            .collect(),
-        };
+        return failed_word_query(reason);
     }
 
     result

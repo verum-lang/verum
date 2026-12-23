@@ -5,7 +5,7 @@
 //
 
 // Provides arithmetic operations with explicit overflow handling:
-// - Checked: Returns Maybe<T>, None on overflow
+// - Checked: Returns CheckedResult<T>, Overflow on overflow
 // - Saturating: Clamps to min/max on overflow
 // - Wrapping: Wraps around (modular arithmetic)
 //
@@ -535,20 +535,50 @@ implement<T> FromResidual<CheckedResult<Never>> for CheckedResult<T> {
 }
 
 // =============================================================================
-// Substantive checked-arithmetic theorems (SMT-discharged)
+// Signed identities and overflow boundaries for the public operations
 // =============================================================================
 
-/// Checked addition of zero is identity.
-theorem checked_add_zero(x: Int)
-    ensures x + 0 == x
+/// Adding zero preserves every signed value, including both endpoints.
+theorem checked_add_zero(x: Int64)
+    ensures match checked_add(x, 0) {
+        CheckedResult.Ok(value) => value == x,
+        CheckedResult.Overflow => false,
+    }
     proof by auto;
 
-/// Checked multiplication by one is identity.
-theorem checked_mul_one(x: Int)
-    ensures x * 1 == x
+/// Multiplication by one must succeed and return the original value.
+theorem checked_mul_one(x: Int64)
+    ensures match checked_mul(x, 1) {
+        CheckedResult.Ok(value) => value == x,
+        CheckedResult.Overflow => false,
+    }
     proof by auto;
 
-/// Checked subtraction of self yields zero.
-theorem checked_sub_self(x: Int)
-    ensures x - x == 0
+/// The exact difference is representable even for Int64.MIN.
+theorem checked_sub_self(x: Int64)
+    ensures match checked_sub(x, x) {
+        CheckedResult.Ok(value) => value == 0,
+        CheckedResult.Overflow => false,
+    }
+    proof by auto;
+
+theorem checked_add_above_max()
+    ensures match checked_add(Int64.MAX, 1) {
+        CheckedResult.Ok(value) => false,
+        CheckedResult.Overflow => true,
+    }
+    proof by auto;
+
+theorem checked_sub_below_min()
+    ensures match checked_sub(Int64.MIN, 1) {
+        CheckedResult.Ok(value) => false,
+        CheckedResult.Overflow => true,
+    }
+    proof by auto;
+
+theorem checked_mul_below_min()
+    ensures match checked_mul(Int64.MIN, 2) {
+        CheckedResult.Ok(value) => false,
+        CheckedResult.Overflow => true,
+    }
     proof by auto;

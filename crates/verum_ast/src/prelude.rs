@@ -69,6 +69,26 @@ pub fn inject_implicit_prelude_mount(module: &mut crate::Module) {
         inject_demand_script_prelude_mounts(module, span);
     }
 
+    let decl = prelude_mount(path, span);
+    module
+        .items
+        .insert(0, Item::new(ItemKind::Mount(decl), span));
+}
+
+/// Recognize only the declaration inserted by this module. A source glob,
+/// an alias, or a longer path under the prelude is still an ordinary import.
+/// This check deliberately does not consult the current process environment.
+pub fn is_injected_prelude_mount(item: &Item, file_id: crate::FileId) -> bool {
+    let ItemKind::Mount(decl) = &item.kind else {
+        return false;
+    };
+    let span = Span::new(0, 0, file_id);
+    item.span == span
+        && item.attributes.is_empty()
+        && decl == &prelude_mount(IMPLICIT_PRELUDE, span)
+}
+
+fn prelude_mount(path: &str, span: Span) -> MountDecl {
     let segments = path
         .split('.')
         .map(|part| PathSegment::Name(Ident::new(Text::from(part), span)))
@@ -78,15 +98,12 @@ pub fn inject_implicit_prelude_mount(module: &mut crate::Module) {
         alias: Maybe::None,
         span,
     };
-    let decl = MountDecl {
+    MountDecl {
         visibility: Visibility::Private,
         tree,
         alias: Maybe::None,
         span,
-    };
-    module
-        .items
-        .insert(0, Item::new(ItemKind::Mount(decl), span));
+    }
 }
 
 /// Curated demand-driven script prelude mapping:

@@ -4817,17 +4817,7 @@ impl ProofSearchEngine {
         timeout_ms: &Maybe<u64>,
         goal: &ProofGoal,
     ) -> Result<List<ProofGoal>, ProofError> {
-        // Honor both limits. Z3 interprets a zero timeout as unlimited.
-        let mut config = crate::ContextConfig::default();
-        let mut budget = self.timeout.min(config.timeout.unwrap_or(self.timeout));
-        if let Some(ms) = timeout_ms {
-            budget = budget.min(Duration::from_millis(*ms));
-        }
-        if budget.as_millis() == 0 {
-            return Err(SolverStop::Timeout.into());
-        }
-        config.timeout = Some(budget);
-        let z3_context = Context::with_config(config);
+        let z3_context = self.tactic_context(crate::ContextConfig::default(), *timeout_ms)?;
         let _ = solver;
 
         match self.try_smt_discharge(&z3_context, goal) {
@@ -4837,6 +4827,24 @@ impl ProofSearchEngine {
             )),
             Err(e) => Err(e),
         }
+    }
+
+    /// Apply the same solver limits to ordinary SMT goals and typed source
+    /// projections. Z3 would interpret a zero-millisecond timeout as unlimited.
+    pub fn tactic_context(
+        &self,
+        mut config: crate::ContextConfig,
+        timeout_ms: Maybe<u64>,
+    ) -> Result<Context, SolverStop> {
+        let mut budget = self.timeout.min(config.timeout.unwrap_or(self.timeout));
+        if let Some(ms) = timeout_ms {
+            budget = budget.min(Duration::from_millis(ms));
+        }
+        if budget.as_millis() == 0 {
+            return Err(SolverStop::Timeout);
+        }
+        config.timeout = Some(budget.min(Duration::from_millis(u64::from(u32::MAX))));
+        Ok(Context::with_config(config))
     }
 
     /// Transport either the goal or the selected local proposition along the
