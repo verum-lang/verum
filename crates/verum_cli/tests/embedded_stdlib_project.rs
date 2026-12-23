@@ -342,3 +342,32 @@ fn main() {}
         );
     }
 }
+
+#[test]
+fn distant_manifest_does_not_shadow_archived_variant_in_standalone_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let file = root.join("vcs/specs/core/math/entry.vr");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        root.join("Verum.toml"),
+        "[cog]\nname = \"other\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &file,
+        r#"
+mount core.math.tensor.DType;
+
+fn classify(value: DType) -> Bool { value is DType.F64 }
+fn main() {
+    assert(classify(DType.F64));
+    assert(!classify(DType.F32));
+}
+"#,
+    )
+    .unwrap();
+    for cwd in [root, file.parent().unwrap()] {
+        invoke(cwd, &["run", "--interp", file.to_str().unwrap()], true);
+    }
+}

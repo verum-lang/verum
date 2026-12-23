@@ -460,7 +460,7 @@ impl<'s> CompilationPipeline<'s> {
                 }
                 // Check if parent has a Verum.toml (meaning this is inside a project)
                 if let Some(parent) = dir.parent() {
-                    if parent.join("Verum.toml").exists() || parent.join("verum.toml").exists() {
+                    if Self::project_manifest_path(parent).is_some() {
                         // Special case: if the parent directory is named "core", this
                         // is a stdlib file. Use core/'s parent as the src_root so that
                         // file_path_to_module_path produces paths like "core.async".
@@ -469,6 +469,15 @@ impl<'s> CompilationPipeline<'s> {
                                 found_src = Some(grandparent.to_path_buf());
                                 break;
                             }
+                        }
+                        // Match the loader's ownership boundary for a standalone entry.
+                        // Otherwise an unrelated ancestor can give the file a synthetic
+                        // module path such as specs.core.math.entry, shadowing core mounts.
+                        if !project_root
+                            .parent()
+                            .is_some_and(|directory| Self::owns_source_dir(parent, directory))
+                        {
+                            break;
                         }
                         // This directory (or "src" subdirectory) is the source root
                         let src_dir = parent.join("src");
