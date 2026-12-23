@@ -403,6 +403,57 @@ fn source_nominal_payloads_load_deep_chains_on_an_ordinary_stack() {
     }).join().unwrap();
 }
 
+fn inherited_source(deepest: &str) -> List<Text> {
+    let mut registry = ModuleRegistry::new();
+    let mut declarations = Text::new();
+    for index in 0..128 {
+        declarations.push_str(&format!(
+            "public type Step{index} is protocol extends Step{} {{}};\n",
+            index + 1
+        ));
+    }
+    declarations.push_str(deepest);
+    register(&mut registry, "contracts", &declarations);
+    register(&mut registry, "consumer", "mount contracts.Step0; fn consume<T: Step0>(x: T) {}");
+    check(&registry, "consumer")
+}
+
+#[test]
+fn source_inheritance_loads_deep_ancestors_on_an_ordinary_stack() {
+    let errors = inherited_source("public type Step128 is protocol {};");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn source_inheritance_checks_the_last_ancestor_and_denies_cycles() {
+    let missing = inherited_source("public type Step128 is protocol extends UnboundParent {};");
+    assert!(missing.iter().any(|error| error.contains("UnboundParent")), "{missing:?}");
+    let cyclic = inherited_source("public type Step128 is protocol extends Step0 {};");
+    assert!(cyclic.iter().any(|error| error.to_lowercase().contains("cycl")), "{cyclic:?}");
+}
+
+#[test]
+fn imported_generic_diamond_uses_the_parent_scope_and_checks_arguments() {
+    for (arg, valid) in [("T", true), ("UndeclaredArgument", false)] {
+        let mut registry = ModuleRegistry::new();
+        register(&mut registry, "base", "public type Root<T> is protocol {};");
+        register(&mut registry, "contracts", &format!(
+            "mount base.{{Root as Parent}};\n\
+             public type Left<T> is protocol extends Parent<T> {{}};\n\
+             public type Right<T> is protocol extends Parent<{arg}> {{}};\n\
+             public type Child<T> is protocol extends Left<T> + Right<T> {{}};"
+        ));
+        register(&mut registry, "consumer",
+            "mount contracts.Child; type Parent is (); fn consume<T: Child<Int>>(x: T) {}");
+        let errors = check(&registry, "consumer");
+        if valid {
+            assert!(errors.is_empty(), "{errors:?}");
+        } else {
+            assert!(errors.iter().any(|error| error.contains("UndeclaredArgument")), "{errors:?}");
+        }
+    }
+}
+
 #[test]
 fn deep_payload_chain_checks_its_last_referenced_declaration() {
     std::thread::spawn(|| {

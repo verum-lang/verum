@@ -1,4 +1,4 @@
-//! Source field and constructor dependencies are admitted on a worklist. A
+//! Source field, constructor and superprotocol dependencies are admitted on a worklist. A
 //! recursive nominal head is provisional until all bodies in its transaction
 //! pass. Transparent aliases cannot supply such a head.
 use super::{TypeChecker, source_declarations::SourceTypeDeclaration};
@@ -313,6 +313,23 @@ impl TypeChecker {
         let mut field = |ty, bound, storage| work.push((ty, bound, storage));
         let empty: &[GenericParam] = &[];
         match (&source.body, alias.as_ref()) {
+            (TypeDeclBody::Protocol(body) | TypeDeclBody::Coinductive(body), _) => {
+                // Resolve inherited heads in the declaring file before checking
+                // the child. Otherwise every imported parent re-enters the
+                // entire declaration checker from protocol_constraint_scope.
+                // Inheritance contributes no stored fields. Leave arguments
+                // (including Self and projections) to the real binder scope.
+                for parent in body.extends.iter().rev() {
+                    let head = match &parent.kind {
+                        TypeKind::Generic { base, .. } => base.as_ref(),
+                        TypeKind::Path(_) => parent,
+                        _ => continue,
+                    };
+                    if matches!(head.kind, TypeKind::Path(_)) {
+                        field(head, empty, Storage::indirect());
+                    }
+                }
+            }
             (_, Some(ty)) | (TypeDeclBody::Alias(ty), None) => {
                 result.transparent = true;
                 field(ty, empty, Storage::default());
