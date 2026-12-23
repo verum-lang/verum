@@ -12,8 +12,8 @@ a phase that one entry point runs and another does not.
     validation phase added to `build` was never inherited: a forbidden
     context was enforced by `verum build` and silently ignored by
     `verum check`.
-  * T1101 — `run_check_only` does not call `phase_cbgr_analysis`.
-    `verum check` reports zero diagnostics for
+  * T1101 — `run_check_only` did not call `phase_cbgr_analysis`.
+    `verum check` reported zero diagnostics for
 
         let r: &Int = { let v: Int = 5; &v };  print(*r);
 
@@ -43,15 +43,9 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
-DISPATCH = REPO / "crates/verum_compiler/src/pipeline/dispatch.rs"
-INTERP = REPO / "crates/verum_compiler/src/pipeline/interpreter.rs"
+from pipeline_calls import PIPELINE, calls, load_methods
 
-ENTRY_POINTS = [
-    ("run_check_only", DISPATCH),
-    ("run_interpreter", DISPATCH),
-    ("run_for_test", INTERP),
-]
+ENTRY_POINTS = ("run_check_only", "run_interpreter", "run_for_test")
 
 # phase -> sorted tuple of entry points that call it.
 #
@@ -83,55 +77,27 @@ EXPECTED = {
     # INTENDED: the harness variant, with output capture.
     "phase_meta_evaluation": ("run_check_only",),
     # INTENDED: meta evaluation is a check-time service.
-    "phase_context_validation": ("run_check_only",),
-    # DEFECT T1095, closed 2026-09-03 by 9c0d94e12 — and the row still
-    # reads as one caller, which needs both halves said or the next
-    # reader draws the wrong conclusion from it.
-    #
-    # WHY ONE NAME IS CORRECT HERE: the other two entry points reach
-    # context validation INDIRECTLY — `run_interpreter` through
-    # `phase_interpret`, `run_for_test` through `validate_module` — and
-    # this gate reads direct `self.phase_*(` calls out of a body. Every
-    # row means "who calls it here", never "who runs it". Read the other
-    # way, this row looks like a two-thirds gap that does not exist.
-    #
-    # WHY THE ROW IS STILL MARKED DEFECT: single-file `verum check
-    # <file>` ran no context validation at all, so `using [!Ctx]` — a
-    # documented compile-time guarantee — was enforced by `verum build`
-    # and ignored by `verum check`. `check_project` had been fixed first
-    # and that was not enough: the single-file path is a THIRD entry
-    # point, and "fixed the project path" read as "fixed check".
-    #
-    # The measurement that made it visible is the one to copy: a
-    # 120-file corpus scored "0 violations" BEFORE the fix, and the
-    # known-bad control INSIDE the same run also scored 0 — the clean
-    # result came from not checking. After: 120 files 0, control 1.
-    # Same number, opposite meaning.
-    #
-    # This row is also the first live demonstration that this gate
-    # works: it went red on main the moment that one line landed.
+    "check_context_for_owner": ("run_check_only",),
+    # INTENDED: the file and parsed-module check routes retain their explicit
+    # owner and send warnings to the session. Interpreter and test execution
+    # use the trace adapter through nested methods. The reachability gate
+    # follows both adapters to the shared validator (T1095, T5927).
     "phase_ats_v": (),
     # INTENDED: reached through validate_module, never called directly here.
 }
 
-CALL = re.compile(r"self\.(phase_[a-z_0-9]+)\(")
-FNDEF = re.compile(r"^    (?:pub(?:\([a-z()]+\))? )?(?:async )?fn (\w+)")
-
-
-def body(path: Path, name: str):
-    lines = path.read_text().splitlines()
-    start = None
-    for i, line in enumerate(lines):
-        m = FNDEF.match(line)
-        if m and m.group(1) == name:
-            start = i
-            break
-    if start is None:
-        return None
-    for j in range(start + 1, len(lines)):
-        if FNDEF.match(lines[j]):
-            return lines[start:j]
-    return lines[start:]
+def phase_mapping(methods):
+    actual = {}
+    for name in ENTRY_POINTS:
+        direct = calls(methods[name])
+        # The check driver has an explicit continuation for parsed modules.
+        # Removing its call must also remove the phases contributed by it.
+        if "check_parsed_module" in direct:
+            direct.update(calls(methods["check_parsed_module"]))
+        for phase in direct:
+            if phase.startswith("phase_") or phase == "check_context_for_owner":
+                actual.setdefault(phase, set()).add(name)
+    return {key: tuple(sorted(owners)) for key, owners in actual.items()}
 
 
 def main(argv):
@@ -154,22 +120,12 @@ def main(argv):
     # Two checks for one property is how the weaker of them ends up giving
     # false comfort. Kept here as the reason the general gate exists.
     update = "--update" in argv
-    actual = {}
-    for name, path in ENTRY_POINTS:
-        b = body(path, name)
-        if b is None:
-            print(f"check_phase_parity: FAILED — entry point `{name}` not found in {path.name}.")
-            print("  The gate cannot compare what it cannot locate; if the function was")
-            print("  renamed, rename it here too rather than deleting the row.")
-            return 1
-        # Check has both file and parsed-module callers. Follow its actual
-        # call edge to the common phases; a removed call must fail this gate.
-        if "self.check_parsed_module(" in "\n".join(b):
-            b += body(path, "check_parsed_module") or []
-        for phase in set(CALL.findall("\n".join(b))):
-            actual.setdefault(phase, set()).add(name)
-
-    actual = {k: tuple(sorted(v)) for k, v in actual.items()}
+    try:
+        methods = load_methods([PIPELINE / "dispatch.rs", PIPELINE / "interpreter.rs"])
+        actual = phase_mapping(methods)
+    except (KeyError, OSError, ValueError) as error:
+        print(f"check_phase_parity: FAILED — cannot read pipeline methods: {error}")
+        return 1
     for k in EXPECTED:
         actual.setdefault(k, ())
 
@@ -215,12 +171,11 @@ def main(argv):
     if partial:
         verdicts = _row_verdicts()
         defects = [k for k in partial if verdicts.get(k, "").startswith("DEFECT")]
-        print(f"  NOT parity: {len(partial)} of {n} phases run by some entry "
-              f"points and not others.")
+        print(f"  {len(partial)} of {n} phases have indirect or entry-specific calls.")
         for k in partial:
-            missing = [e for e, _ in ENTRY_POINTS if e not in actual[k]]
+            missing = [e for e in ENTRY_POINTS if e not in actual[k]]
             print(f"    [{verdicts.get(k, 'UNANNOTATED')}] {k}: "
-                  f"missing from {', '.join(missing)}")
+                  f"no direct call from {', '.join(missing)}")
         if defects:
             print(f"  {len(defects)} of those are marked DEFECT and are OPEN "
                   f"work, not design.")
@@ -235,11 +190,10 @@ def _row_verdicts():
     The verdicts are already written beside the rows; parse them rather than
     make the reader open the file to find out which lines matter.
     """
-    import re
     src = Path(__file__).read_text(encoding="utf-8").splitlines()
     verdicts, current = {}, None
     for line in src:
-        m = re.match(r'\s*"(phase_[a-z_]+)":', line)
+        m = re.match(r'\s*"([a-z_]+)":', line)
         if m:
             current = m.group(1)
             continue

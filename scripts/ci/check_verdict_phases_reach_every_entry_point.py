@@ -17,15 +17,9 @@ It was a comment, and it was violated three times in one day:
                              reference outliving its referent passed
                              `verum check` clean and panicked at run time
 
-WHY THIS IS NOT check_entry_points_agree_on_their_phases.py. That gate
-records the mapping of DIRECT calls in three flat bodies and fails on any
-change, which is what caught the T1095 edit. This one asks a different
-question — is the phase REACHED — and so it can include `check_project`,
-which reaches most of its phases through `on_module_parsed` and would be
-permanent noise under a direct-call reading.
-
-The two answer "who calls it here" and "who runs it". Both are worth
-having; neither substitutes for the other.
+The phase mapping gate records direct calls. This gate follows the
+calls through pipeline adapters and checks that context diagnostics are
+computed and delivered on the single-file and project routes.
 
 VERDICT PHASES are listed by hand, because "does this phase decide
 whether the user's program is accepted" is not derivable from the source.
@@ -41,90 +35,66 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
-PIPELINE = REPO / "crates" / "verum_compiler" / "src" / "pipeline"
-PIPELINE_RS = REPO / "crates" / "verum_compiler" / "src" / "pipeline.rs"
+from pipeline_calls import PIPELINE, PIPELINE_RS, calls, load_methods
 
 # phase -> what a user gets when an entry point skips it.
 VERDICT_PHASES = {
     "phase_type_check": "a type error goes unreported",
     "phase_verify": "a false theorem is accepted (T0105)",
-    "phase_context_validation": "`using [!Ctx]` forbids nothing (T1095)",
+    "context_diagnostics": "`using [!Ctx]` forbids nothing (T1095)",
     "phase_cbgr_analysis": "a reference outliving its referent is accepted (T1101)",
     "phase_dependency_analysis": "a target constraint is not enforced",
 }
 
-# Entry points that print a verdict to a user, and where they live.
-#
-# `check_project` is DELIBERATELY ABSENT, and the reason matters more
-# than the omission. It does not call the `phase_*` wrappers: its body
-# is 46k characters that register types and call `check_item(...)`
-# directly, so name-based reachability cannot see work it genuinely
-# does. Including it produced four "gaps" of which three were false —
-# `verum check` in a project reports E400 on a type error, measured.
-#
-# A gate that reports a gap which is not there is worse than no gate:
-# the next reader either chases a phantom or learns to skim the output.
-# When `check_project` is folded into the orchestrated phase list — the
-# open half of T0692 — it belongs here, and the fold is what makes the
-# question askable, not this file.
-ENTRY_POINTS = {
-    "run_check_only": "dispatch.rs",
-    "run_interpreter": "dispatch.rs",
-    "run_for_test": "interpreter.rs",
-}
-
-CALL = re.compile(r"self\.([a-z_][a-z_0-9]*)\s*\(")
+ENTRY_POINTS = ("run_check_only", "run_interpreter", "run_for_test")
 
 
-def body(text: str, sig: str) -> str | None:
-    """The brace-balanced body of `fn <sig>(`, or None."""
-    i = text.find(f"fn {sig}(")
-    if i == -1:
-        return None
-    j = text.find("{", i)
-    if j == -1:
-        return None
-    d = 0
-    for k in range(j, len(text)):
-        if text[k] == "{":
-            d += 1
-        elif text[k] == "}":
-            d -= 1
-            if d == 0:
-                return text[j:k]
-    return text[j:]
-
-
-def sources(root: Path, extra: Path) -> dict[Path, str]:
-    out = {p: p.read_text(errors="ignore") for p in sorted(root.glob("*.rs"))}
-    if extra.is_file():
-        out[extra] = extra.read_text(errors="ignore")
-    return out
-
-
-def reaches(fn: str, srcs: dict[Path, str], target: str,
-            seen: set[str] | None = None, depth: int = 0) -> bool:
-    """Does `fn` call `target`, directly or through another method?"""
-    if depth > 6:
-        return False
-    seen = seen if seen is not None else set()
-    if fn in seen:
-        return False
-    seen.add(fn)
-    for text in srcs.values():
-        b = body(text, fn)
-        if b is None:
+def reachable(methods: dict[str, str], entry: str) -> set[str]:
+    """Follow method and associated-function calls once per definition."""
+    pending = [entry]
+    reached = set()
+    while pending:
+        name = pending.pop()
+        if name in reached or name not in methods:
             continue
-        callees = set(CALL.findall(b))
-        if target in callees:
-            return True
-        for c in callees:
-            if c == fn or c in seen:
-                continue
-            if reaches(c, srcs, target, seen, depth + 1):
-                return True
-    return False
+        reached.add(name)
+        pending.extend(calls(methods[name]) - reached)
+    return reached
+
+
+def verdict_gaps(methods: dict[str, str]) -> list[str]:
+    gaps = []
+    for entry in ENTRY_POINTS:
+        reached = reachable(methods, entry)
+        for target, consequence in VERDICT_PHASES.items():
+            if target not in reached:
+                gaps.append(f"{entry} does not reach {target} — {consequence}")
+
+    # A sibling module can reach context_diagnostics even if the entry module
+    # was skipped. Check each call site as well as the common destination.
+    # Project checking owns its own source walk outside the full phase matrix.
+    for caller, adapter in (
+        ("check_parsed_module", "check_context_for_owner"),
+        ("phase_context_validation", "validate_context_for_owner"),
+        ("check_project", "check_context_for_owner"),
+        ("phase_interpret", "phase_context_validation"),
+        ("phase_interpret_with_args", "phase_context_validation"),
+        ("validate_module", "phase_context_validation"),
+    ):
+        if adapter not in calls(methods.get(caller, "")):
+            gaps.append(f"{caller} does not call {adapter}")
+        elif "context_diagnostics" not in reachable(methods, adapter):
+            gaps.append(f"{adapter} does not reach context_diagnostics")
+
+    for adapter in ("check_context_for_owner", "validate_context_for_owner"):
+        if not re.search(r"\bself\s*\.\s*session\s*\.\s*emit_diagnostic\s*\(",
+                         methods.get(adapter, "")):
+            gaps.append(f"{adapter} does not emit context diagnostics to the session")
+    if not re.search(r"\bContextWarnings\s*::\s*Session\b", methods.get("check_context_for_owner", "")):
+        gaps.append("check_context_for_owner does not route context warnings to the session")
+    if not re.search(r"\.\s*validate_module_public\s*\(", methods.get("context_diagnostics", "")):
+        gaps.append("context_diagnostics does not invoke the context validator")
+    return gaps
 
 
 def main() -> int:
@@ -135,51 +105,27 @@ def main() -> int:
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
 
-    srcs = sources(args.pipeline, args.pipeline_rs)
-    if len(srcs) < 3:
-        print(f"check-verdict-phases: only {len(srcs)} pipeline sources found — "
-              "refusing to pass vacuously", file=sys.stderr)
+    try:
+        methods = load_methods([*sorted(args.pipeline.glob("*.rs")), args.pipeline_rs])
+    except (OSError, ValueError) as error:
+        print(f"check-verdict-phases: {error}", file=sys.stderr)
         return 1
 
     if args.self_test:
-        ok = True
-        # Every entry point must be findable, or its column is free.
-        for fn in ENTRY_POINTS:
-            if not any(body(t, fn) for t in srcs.values()):
-                print(f"self-test FAIL: entry point `{fn}` not found")
-                ok = False
-        # A phase nothing calls must NOT read as reachable.
-        if reaches("run_check_only", srcs, "phase_zzq_does_not_exist"):
-            print("self-test FAIL: an absent phase read as reachable")
-            ok = False
-        # The known-indirect case must read as reachable — this is the
-        # whole reason the gate walks instead of grepping one body.
-        if not reaches("run_for_test", srcs, "phase_context_validation"):
-            print("self-test FAIL: run_for_test -> validate_module -> "
-                  "phase_context_validation was not followed")
-            ok = False
-        # And a direct one, so the walk is not the only thing tested.
-        if not reaches("run_check_only", srcs, "phase_type_check"):
-            print("self-test FAIL: a direct call was not seen")
-            ok = False
-        print("self-test: ok" if ok else "self-test: FAILED")
-        return 0 if ok else 1
+        import unittest
+        tests = unittest.defaultTestLoader.discover(
+            str(Path(__file__).parent / "tests"), pattern="test_pipeline_calls.py"
+        )
+        result = unittest.TextTestRunner().run(tests)
+        if not result.testsRun or not result.wasSuccessful():
+            return 1
 
-    gaps: list[str] = []
-    for phase, consequence in sorted(VERDICT_PHASES.items()):
-        for fn in sorted(ENTRY_POINTS):
-            if not reaches(fn, srcs, phase):
-                gaps.append(f"  {fn} does not reach {phase} — {consequence}")
+    gaps = verdict_gaps(methods)
     print(f"check-verdict-phases: {len(VERDICT_PHASES)} verdict phases × "
-          f"{len(ENTRY_POINTS)} entry points, {len(gaps)} gaps")
-    if gaps:
-        print("\nA verdict phase an entry point never reaches means that "
-              "command answers a different question than the others:",
-              file=sys.stderr)
-        for g in gaps:
-            print(g, file=sys.stderr)
-        return 1
-    return 0
+          f"{len(ENTRY_POINTS)} entry points plus context routes, {len(gaps)} gaps")
+    for gap in gaps:
+        print(f"  {gap}", file=sys.stderr)
+    return int(bool(gaps))
 
 
 if __name__ == "__main__":
