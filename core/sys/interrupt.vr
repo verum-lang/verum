@@ -441,30 +441,23 @@ public type IdtEntry is {
 
 @cfg(target_arch = "x86_64")
 implement IdtEntry {
-    /// Create an IDT entry for an interrupt handler.
-    @cfg(target_arch = "x86_64")
-    public fn new(handler: fn(&mut ExceptionFrame), selector: UInt16, ist: UInt8) -> IdtEntry {
-        let addr = handler as USize;
+    /// Pack the address of a platform-provided interrupt entry point.
+    /// An ordinary Verum callable does not supply this address or ABI.
+    public fn new(entry_address: USize, selector: UInt16, ist: UInt8) -> IdtEntry {
+        IdtEntry.encode(entry_address, selector, ist, 0x8E)
+    }
+
+    /// Pack a trap entry point, leaving interrupts enabled.
+    public fn trap_gate(entry_address: USize, selector: UInt16) -> IdtEntry {
+        IdtEntry.encode(entry_address, selector, 0, 0x8F)
+    }
+
+    fn encode(addr: USize, selector: UInt16, ist: UInt8, attributes: UInt8) -> IdtEntry {
         IdtEntry {
             offset_low: (addr & 0xFFFF) as UInt16,
             selector: selector,
             ist: ist,
-            type_attr: 0x8E,  // Present, DPL=0, Interrupt Gate
-            offset_mid: ((addr >> 16) & 0xFFFF) as UInt16,
-            offset_high: (addr >> 32) as UInt32,
-            reserved: 0,
-        }
-    }
-
-    /// Create a trap gate entry (interrupts stay enabled).
-    @cfg(target_arch = "x86_64")
-    public fn trap_gate(handler: fn(&mut ExceptionFrame), selector: UInt16) -> IdtEntry {
-        let addr = handler as USize;
-        IdtEntry {
-            offset_low: (addr & 0xFFFF) as UInt16,
-            selector: selector,
-            ist: 0,
-            type_attr: 0x8F,  // Present, DPL=0, Trap Gate
+            type_attr: attributes,
             offset_mid: ((addr >> 16) & 0xFFFF) as UInt16,
             offset_high: (addr >> 32) as UInt32,
             reserved: 0,
