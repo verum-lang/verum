@@ -4,8 +4,6 @@
 // @expected-exit: 0
 // @description: Run deterministic and context-bound layers, inspect parameter views and update optimizer rates.
 
-module public_neural_layers;
-
 mount core.collections.list.List;
 mount core.context.random.Random;
 mount core.math.gpu.{ComputeDevice, CPUDevice};
@@ -69,10 +67,10 @@ fn probe_dropout() -> Int {
     unsafe { DRAWS = 0; }
     let mut layer = Dropout.new(0.5);
     layer.eval();
-    let a: Float = @vbc(TENSOR_GET_SCALAR, layer.forward(arange(3.0,12.0,2.0)), 3);
+    let a: Float = layer.forward(arange(3.0,12.0,2.0)).get(&[3]);
     layer.train();
     let zero = Dropout.new(0.0);
-    let b: Float = @vbc(TENSOR_GET_SCALAR, zero.forward(arange(-2.0,6.0,2.0)), 2);
+    let b: Float = zero.forward(arange(-2.0,6.0,2.0)).get(&[2]);
     if a == 9.0 && b == 2.0 && unsafe { DRAWS } == 0 { 1 } else { 0 }
 }
 

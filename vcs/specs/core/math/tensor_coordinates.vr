@@ -1,11 +1,11 @@
-// @test: run-interpreter
-// @tier: 0
+// @test: differential
+// @tier: all
 // @level: L2
 // @expected-exit: 0
 // @tags: math, tensor, coordinates
 
 module core.math.tensor.tensor_coordinates;
-mount core.math.tensor.coordinate_index;
+mount core.math.tensor.{DynTensor, coordinate_index, full};
 mount core.math.gpu.{ComputeDevice, CPUDevice};
 mount core.math.simple.arange;
 
@@ -18,12 +18,30 @@ fn probe_coordinates() -> Int {
     let last: [USize; 2] = [1, 2];
     if coordinate_index(&dimensions[..], &last[..]) != 5 { return 0; }
     let index = coordinate_index(&dimensions[..], &coordinates[..]);
-    let handle = arange(0.0, 6.0, 1.0);
-    let old: Float = @vbc(TENSOR_GET_SCALAR, handle, index);
-    let updated: Float = @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_SET_SCALAR, handle, index, 23.5), index);
-    let original: Float = @vbc(TENSOR_GET_SCALAR, handle, index);
-    let adjacent: Float = @vbc(TENSOR_GET_SCALAR, @vbc(TENSOR_SET_SCALAR, handle, index, 23.5), 5);
+    let flat: DynTensor<Float> = arange(0.0, 6.0, 1.0);
+    let handle = flat.reshape(&dimensions[..]);
+    let old: Float = handle.get(&coordinates[..]);
+    let mut changed = handle;
+    changed.set(&coordinates[..], 23.5);
+    let updated: Float = changed.get(&coordinates[..]);
+    let original: Float = handle.get(&coordinates[..]);
+    let adjacent: Float = changed.get(&last[..]);
     if index == 4 && old == 4.0 && original == 4.0 && updated == 23.5 && adjacent == 5.0 { 1 } else { 0 }
 }
 
-fn main() -> Int { if probe_coordinates() == 1 { 0 } else { 1 } }
+fn check_grid() {
+    provide ComputeDevice = CPUDevice;
+    let mut grid = full<Float>(&[3, 4], 4.5);
+    assert(grid.rank() == 2 && grid.dim(0) == 3 && grid.dim(1) == 4);
+    assert(grid.get(&[0, 2]) == 4.5 && grid.get(&[2, 2]) == 4.5);
+    grid.set(&[0, 2], -1.25);
+    assert(grid.get(&[0, 2]) == -1.25 && grid.get(&[2, 2]) == 4.5);
+    grid.set(&[2, 2], 7.75);
+    assert(grid.get(&[0, 2]) == -1.25 && grid.get(&[2, 2]) == 7.75);
+    assert(grid.get(&[2, 1]) == 4.5 && grid.get(&[2, 3]) == 4.5);
+}
+
+fn main() -> Int {
+    check_grid();
+    if probe_coordinates() == 1 { 0 } else { 1 }
+}

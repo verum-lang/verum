@@ -2289,3 +2289,176 @@ fn a_flat_copy_needs_both_exact_receipts_and_never_forwards_the_container_addres
     assert_eq!(unknown.result, R::Unknown);
     assert!(unknown.may_write);
 }
+
+#[test]
+fn scalar_update_only_consumes_the_storage_index_and_converted_number() {
+    use verum_vbc::intrinsics::registry::{CodegenStrategy, INTRINSIC_REGISTRY};
+    let entry = INTRINSIC_REGISTRY.lookup("TENSOR_SET_SCALAR").unwrap();
+    let CodegenStrategy::TensorExtendedOpcode(op) = &entry.strategy else {
+        panic!("expected the clone-and-set tensor instruction");
+    };
+    assert_eq!(*op, TensorSubOpcode::SetElementFromArgs);
+    let ast = verum_fast_parser::Parser::new(
+        "fn change(owner: Int, index: Int, number: Float) -> Int { owner }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = module.find_function_by_name("change").unwrap();
+    let calls = Map::from_iter([(id.0, List::new())]);
+    for (operands, expected) in [
+        (vec![6, 4, 1, 5], Some([1, 8, 8])),
+        (vec![6, 0, 1, 5], Some([9, 8, 8])),
+        (vec![6, 4, 0, 5], Some([9, 0, 8])),
+        (vec![6, 4, 1, 0], Some([9, 8, 8])),
+        (vec![6, 4, 1], None),
+        (vec![6, 4, 1, 5, 0], None),
+        (vec![6, 0x80, 4, 1, 5], None),
+        (vec![6, 4, 1, 7], None),
+    ] {
+        let f = module.get_function_mut(id).unwrap();
+        f.register_count = 7;
+        f.instructions = Some(vec![
+            I::CvtToF {
+                dst: Reg(5),
+                src: Reg(2),
+            },
+            I::GetF {
+                dst: Reg(3),
+                obj: Reg(0),
+                field_idx: 0,
+            },
+            I::GetF {
+                dst: Reg(4),
+                obj: Reg(3),
+                field_idx: 4,
+            },
+            I::TensorExtended {
+                sub_op: op.to_byte(),
+                operands,
+            },
+            I::Ret { value: Reg(6) },
+        ]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(id);
+        if let Some(uses) = expected {
+            assert_eq!(facts.parameter_uses.as_slice(), uses);
+            assert!(!facts.may_write);
+        } else {
+            assert!(facts.parameter_uses.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_function_provider_preserves_selected_local_borrows_without_exposing_the_provider() {
+    use crate::llvm::native_call::NativeArgument;
+    use verum_llvm::context::Context;
+    use verum_vbc::instruction::RegRange;
+
+    let ast = verum_fast_parser::Parser::new(
+        "fn observe(record: Int) -> Int { record } fn caller(provider: Int) -> Int { provider }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let observer = module.find_function_by_name("observe").unwrap();
+    let caller = module.find_function_by_name("caller").unwrap();
+    let f = module.get_function_mut(observer).unwrap();
+    f.register_count = 2;
+    f.instructions = Some(vec![
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::Ret { value: Reg(1) },
+    ]);
+    let context = Context::create();
+    let native = context.create_module("context_receipts");
+    let word = context.i64_type();
+    let signature = word.fn_type(&[word.into()], false);
+    let read = native.add_function("observe", signature, None);
+    let outer = native.add_function("caller", signature, None);
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(outer, "entry"));
+    let value = outer.get_nth_param(0).unwrap().into();
+    let call = builder.build_call(read, &[value], "result").unwrap();
+    builder.build_unreachable().unwrap();
+
+    for (offset, marker, overwrite, adapted, expected) in [
+        (0, 2, false, false, true),
+        (1, 2, false, false, false),
+        (0, 1, false, false, false),
+        (0, 2, true, false, false),
+        (0, 2, false, true, false),
+    ] {
+        let f = module.get_function_mut(caller).unwrap();
+        f.register_count = 5;
+        f.instructions = Some(vec![
+            I::CtxProvide {
+                ctx_type: 0,
+                value: Reg(0),
+                body_offset: offset,
+            },
+            I::LoadI {
+                dst: Reg(1),
+                value: 1,
+            },
+            I::RefLocal {
+                dst: Reg(2),
+                src: Reg(1),
+            },
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(2),
+            },
+            if overwrite {
+                I::LoadUnit { dst: Reg(3) }
+            } else {
+                I::Nop
+            },
+            I::Call {
+                dst: Reg(4),
+                func_id: observer.0,
+                args: RegRange::new(Reg(3), 1),
+            },
+            I::CtxEnd,
+            I::Ret { value: Reg(4) },
+        ]);
+        let view = if adapted {
+            ArgumentView::Adjusted(3)
+        } else {
+            ArgumentView::Register(3)
+        };
+        let edge = NativeCallReceipt {
+            instruction: 5,
+            destination: 4,
+            call,
+            arguments: List::from_iter([NativeArgument { view, value }]),
+            result: None,
+            result_view: ResultView::Opaque,
+        };
+        let calls = Map::from_iter([
+            (caller.0, List::from_iter([(observer.0, edge)])),
+            (observer.0, List::new()),
+        ]);
+        let sites = Map::from_iter([(
+            caller.0,
+            List::from_iter([ReferenceSite {
+                instruction: 2,
+                kind: ReferenceSiteKind::SlotOutput(marker),
+                anchor: None,
+            }]),
+        )]);
+        let facts = Analysis::new(&module, &calls, &sites).body(caller);
+        assert_eq!(!facts.call_inputs.is_empty(), expected);
+        if offset == 0 {
+            assert_eq!(facts.parameter_uses.as_slice(), [4]);
+            assert!(facts.may_write);
+        }
+    }
+}

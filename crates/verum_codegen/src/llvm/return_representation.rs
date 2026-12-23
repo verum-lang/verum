@@ -767,7 +767,9 @@ fn enclosing_try_handlers(body: &[I]) -> Option<List<Option<usize>>> {
             | I::Throw { .. }
             | I::RethrowException
             | I::Unreachable => {}
-            I::TailCall { .. } | I::Switch { .. } | I::CtxProvide { .. } => return None,
+            // A zero-offset provider falls through. It has no branch or handler of its own.
+            I::CtxProvide { body_offset, .. } if *body_offset != 0 => return None,
+            I::TailCall { .. } | I::Switch { .. } => return None,
             _ => {
                 if pc + 1 < body.len() {
                     push_edge(pc + 1, current, &mut stacks, &mut queue)?;
@@ -1244,12 +1246,12 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(index, 8, &state);
                     write = Some((dst, R::Value));
                 }
-                // from_slice reads two independent sequences (or scalar
-                // inputs) and a dtype, then copies into fresh tensor storage.
-                // These words are opaque here. They do not consume unrelated
-                // parameters used to project fields before or after the copy.
+                // Both operations read exactly three input words and allocate
+                // fresh storage. SetElementFromArgs writes only its clone. The
+                // subsequent SetF that publishes that clone is a separate write.
                 I::TensorExtended { sub_op, operands }
-                    if *sub_op == TensorSubOpcode::FromSliceArgs.to_byte() =>
+                    if matches!(TensorSubOpcode::from_byte(*sub_op),
+                        Some(TensorSubOpcode::FromSliceArgs | TensorSubOpcode::SetElementFromArgs)) =>
                 {
                     let Ok(registers) = super::instruction::exact_operand_registers::<4>(operands) else {
                         return BodyFacts::unknown(instructions.len());
@@ -1259,8 +1261,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     {
                         return BodyFacts::unknown(instructions.len());
                     }
-                    let [dst, values, shape, dtype] = registers;
-                    for source in [values, shape, dtype] {
+                    let [dst, first, second, third] = registers;
+                    for source in [first, second, third] {
                         use_input(source, 8, &state);
                     }
                     write = Some((dst, R::Value));
@@ -1328,7 +1330,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     write = Some((dst, R::Value));
                 }
                 I::Exp10 { dst, src, .. } | I::ScalarBitcast { dst, src, .. } |
-                I::Not { dst, src } | I::CvtToI { dst, src }
+                I::Not { dst, src } | I::CvtToI { dst, src } | I::CvtToF { dst, src }
                 | I::UnaryI { dst, src, .. } | I::UnaryF { dst, src, .. } => {
                     use_input(*src, 8, &state);
                     write = Some((*dst, R::Value));
@@ -1892,6 +1894,22 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     next = false;
                 }
                 I::RethrowException => next = false,
+                // A function-scoped provider publishes its exact word to the
+                // context stack. Keep that word opaque, invalidate aliased
+                // storage, and continue collecting later local borrow receipts.
+                // No analogous inference is made for a nonzero body offset.
+                I::CtxProvide { value, body_offset: 0, .. } => {
+                    if value.0 >= fd.register_count {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    use_input(*value, 4, &state);
+                    may_write = true;
+                    state.invalidate_storage();
+                }
+                I::CtxEnd => {
+                    may_write = true;
+                    state.invalidate_storage();
+                }
                 I::TailCall { .. }
                 | I::Switch { .. }
                 | I::CtxProvide { .. } => return BodyFacts::unknown(instructions.len()),
