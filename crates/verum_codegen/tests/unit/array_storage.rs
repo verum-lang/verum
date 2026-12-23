@@ -33,7 +33,11 @@ fn listed() -> [Byte; 2] { [7 as Byte, 9 as Byte] }
         .unwrap();
     let packed_target = targets[&module.functions[packed].id.0];
     let listed_target = targets[&module.functions[listed].id.0];
-    let summaries = selected_source_returns(&module, |id| targets.get(&id).copied()).arrays;
+    let selected = selected_source_returns(&module, |id| targets.get(&id).copied());
+    let summaries = &selected.arrays;
+    let listed_projection = &selected.projections[&listed_target];
+    assert_eq!(listed_projection.target, module.functions[listed].id);
+    assert_eq!(listed_projection.fact, ArrayResultFact::List);
     assert_eq!(
         summaries.get(&packed_target),
         Some(&ArrayResultFact::Packed {
@@ -68,7 +72,9 @@ fn listed() -> [Byte; 2] { [7 as Byte, 9 as Byte] }
     );
     // Matching signatures or names cannot select one of two descriptors that
     // the actual backend map resolves to the same native function.
-    assert!(selected_source_returns(&module, |_| Some(listed_target)).arrays.is_empty());
+    let ambiguous = selected_source_returns(&module, |_| Some(listed_target));
+    assert!(ambiguous.arrays.is_empty());
+    assert!(ambiguous.projections.is_empty());
 }
 
 #[test]
@@ -597,6 +603,139 @@ fn local_list_lengths_need_a_live_producer_on_every_edge() {
     loop_body[2] = Instruction::Nop;
     loop_body[1] = Instruction::Len { dst: Reg(3), arr: Reg(2), type_hint: 5 };
     assert!(analyze(&loop_body).is_none());
+}
+
+#[test]
+fn shared_list_view_requires_the_selected_field_borrow_and_live_read() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        FunctionDescriptor, Instruction as I, TypeId,
+        instruction::{CbgrSubOpcode, RegRange},
+        module::ParamDescriptor,
+        types::{CbgrTier, Mutability},
+    };
+    let source = "type Frame is { sizes: List<Int>, data: [Byte; 3] }; fn dummy() -> Int { 0 }";
+    let mut module = VbcCodegen::new()
+        .compile_module(&Parser::new(source).parse_module().unwrap())
+        .unwrap();
+    let frame = module.types.iter().find(|ty| module.get_string(ty.name) == Some("Frame"))
+        .unwrap().id;
+    let shared = |ty| TypeRef::reference(ty, Mutability::Immutable, CbgrTier::Tier0);
+    let mut accessor = FunctionDescriptor::new(module.intern_string("dimensions"));
+    accessor.params.push(ParamDescriptor {
+        type_ref: shared(TypeRef::Concrete(frame)),
+        ..Default::default()
+    });
+    let int = TypeRef::Concrete(TypeId::INT);
+    accessor.return_type = shared(TypeRef::Slice(verum_common::Heap::new(int.clone())));
+    let field = |index| I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefField.to_byte(),
+        operands: vec![3, 0, index],
+    };
+    let invoke = |method_id| I::CallM {
+        dst: Reg(2), receiver: Reg(3), method_id, args: RegRange::new(Reg(0), 0),
+    };
+    let body = [
+        I::GetF { dst: Reg(1), obj: Reg(0), field_idx: 0 },
+        field(0),
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::CapAttenuate.to_byte(),
+            operands: vec![3, 3, 65, 0],
+        },
+        I::SetCallWitness { type_args: vec![int] },
+        invoke(module.intern_string("as_slice").0),
+        I::Mov { dst: Reg(1), src: Reg(2) },
+        I::Ret { value: Reg(1) },
+    ];
+    let wrong_selector = invoke(module.intern_string("Other.as_slice").0);
+    let proven = |ops: &[I]| sealed_fields::returns_shared_list_view(&module, &accessor, ops);
+    assert!(proven(&body));
+    for (pc, replacement) in [
+        (1, field(1)),
+        (2, I::Nop),
+        (3, I::SetCallWitness { type_args: vec![TypeRef::Concrete(TypeId::U8)] }),
+        (4, wrong_selector),
+        (5, I::Mov { dst: Reg(1), src: Reg(3) }),
+        (5, I::LoadUnit { dst: Reg(1) }),
+    ] {
+        let mut modified = body.clone();
+        modified[pc] = replacement;
+        assert!(!proven(&modified), "{modified:?}");
+    }
+
+    let check = |alternate, access| {
+        let body = [
+            I::Call { dst: Reg(3), func_id: 7, args: RegRange::new(Reg(8), 1) },
+            I::JmpNot { cond: Reg(2), offset: 2 },
+            alternate,
+            access,
+            I::RetV,
+        ];
+        InstructionFlow::build(&module, &body).unwrap()
+            .selected_container_inputs(&body, |id, count| {
+                (id == 7 && count == 1).then_some(SelectedContainer::SharedListView)
+            })
+            .unwrap().inputs
+    };
+    let get = I::GetE { dst: Reg(1), arr: Reg(3), idx: Reg(0) };
+    assert!(check(I::Nop, get.clone()).unwrap().is_empty());
+    assert!(check(I::LoadUnit { dst: Reg(3) }, get.clone()).is_none());
+    assert!(check(I::RefMut { dst: Reg(1), src: Reg(3) }, get).is_none());
+    assert!(check(I::Nop, I::SetE { arr: Reg(3), idx: Reg(0), value: Reg(1) }).is_none());
+}
+
+#[test]
+fn shared_list_view_follows_the_witnessed_specialization() {
+    use verum_vbc::{
+        Instruction as I, TypeId,
+        instruction::CbgrSubOpcode,
+        mono::{InstantiationGraph, SourceLocation, monomorphize_minimal},
+    };
+    let source = r#"
+        module core.collections.list;
+        public type List<T> is { public len: Int };
+        implement<T> List<T> {
+            public fn as_slice(&self) -> &[T] { &self[..] }
+        }
+    "#;
+    let module =
+        VbcCodegen::new().compile_module(&Parser::new(source).parse_module().unwrap()).unwrap();
+    let generic = module.find_function_by_name("core.collections.list.List.as_slice").unwrap();
+    let selector = module.get_function(generic).unwrap().name;
+    let element = TypeRef::Concrete(TypeId::INT);
+    let mut graph = InstantiationGraph::new();
+    graph.record_instantiation(generic, vec![element.clone()], SourceLocation::default());
+    let module = monomorphize_minimal(module, &graph).unwrap().module;
+    let selected = module.specialized_function_id(generic, std::slice::from_ref(&element)).unwrap();
+    let proven = |image: &VbcModule| sealed_fields::witnessed_list_view(image, selector, &element);
+    assert!(proven(&module), "{:?}", module.get_function(selected));
+    let mut absent = module.clone();
+    absent.specializations.clear();
+    assert!(!proven(&absent));
+    assert!(!sealed_fields::witnessed_list_view(&module, selector, &TypeRef::Concrete(TypeId::U8)));
+
+    for mutation in ["stride", "access", "base", "count", "result"] {
+        let mut altered = module.clone();
+        let body = altered.get_function_mut(selected).unwrap().instructions.as_mut().unwrap();
+        let op = body
+            .iter_mut()
+            .find(|op| {
+                matches!(op, I::CbgrExtended { sub_op, .. }
+            if *sub_op == CbgrSubOpcode::RefSlice.to_byte())
+            })
+            .unwrap();
+        let I::CbgrExtended { operands, .. } = op else { unreachable!() };
+        match mutation {
+            "stride" => operands[4] = 1,
+            "access" => {
+                operands.pop();
+            }
+            "base" => operands[1] = operands[2],
+            "count" => operands[3] = operands[2],
+            _ => *body.last_mut().unwrap() = I::Ret { value: Reg(0) },
+        }
+        assert!(!proven(&altered), "{mutation}");
+    }
 }
 
 #[test]
@@ -2616,7 +2755,12 @@ fn returned_list_word_is_confined_to_one_selected_read_origin() {
         func_id: id,
         args: RegRange::new(Reg(0), 0),
     };
-    let inspect = |other, after| {
+    let get = I::GetE {
+        dst: Reg(4),
+        arr: Reg(3),
+        idx: Reg(0),
+    };
+    let inspect = |other, projection, after| {
         let body = [
             call(1, 40),
             call(2, 41),
@@ -2633,11 +2777,7 @@ fn returned_list_word_is_confined_to_one_selected_read_origin() {
                 dst: Reg(3),
                 src: Reg(other),
             },
-            I::GetE {
-                dst: Reg(4),
-                arr: Reg(3),
-                idx: Reg(0),
-            },
+            projection,
             after,
             I::Ret { value: Reg(4) },
         ];
@@ -2659,7 +2799,7 @@ fn returned_list_word_is_confined_to_one_selected_read_origin() {
             .unwrap();
         (storage, inputs)
     };
-    let (mut storage, inputs) = inspect(1, I::Nop);
+    let (mut storage, inputs) = inspect(1, get.clone(), I::Nop);
     assert_eq!(inputs.get(&6), Some(&(Reg(3), Some(ArrayResultFact::List))));
     assert_eq!(
         storage.projection_calls.get(&0),
@@ -2695,7 +2835,7 @@ fn returned_list_word_is_confined_to_one_selected_read_origin() {
             },
         ),
     ] {
-        let (mut rejected, inputs) = inspect(other, after);
+        let (mut rejected, inputs) = inspect(other, get.clone(), after);
         assert!(inputs.is_empty());
         assert!(rejected.projection_calls.is_empty());
         assert!(
@@ -2703,6 +2843,21 @@ fn returned_list_word_is_confined_to_one_selected_read_origin() {
                 .selected_call_result(0, Reg(1), None, Some(&list))
                 .is_err()
         );
+    }
+
+    // A shared slice of a returned List uses receiver layout (stride 0).
+    // Require a unique origin at the join, and reject raw-byte stride 1.
+    let slice = |stride| I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefSlice.to_byte(),
+        operands: vec![4, 3, 0, 0, stride, 1],
+    };
+    let (accepted, inputs) = inspect(1, slice(0), I::Nop);
+    assert_eq!(inputs.get(&6), Some(&(Reg(3), Some(ArrayResultFact::List))));
+    assert_eq!(accepted.projection_calls.get(&0), Some(&(Reg(1), list.target)));
+    for (other, stride) in [(2, 0), (0, 0), (1, 1)] {
+        let (rejected, inputs) = inspect(other, slice(stride), I::Nop);
+        assert!(inputs.is_empty());
+        assert!(rejected.projection_calls.is_empty());
     }
 }
 

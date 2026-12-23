@@ -27,6 +27,9 @@ pub(super) type ContainerInputs = Map<usize, (Reg, Maybe<ArrayResultFact>)>;
 pub(super) enum SelectedContainer {
     Text,
     LocalList,
+    /// An immutable view selected from a List field. Only its separation
+    /// from packed array data is known, never a static stride or length.
+    SharedListView,
     FreshPacked(ArrayResultFact),
     ByteCopy(byte_copies::ByteCopy),
     Array(ArrayResultFact),
@@ -67,6 +70,7 @@ pub(super) struct ArrayReturns<'ctx> {
     /// Result comes from an unescaped allocation on every normal return.
     pub fresh_packed: Set<FunctionValue<'ctx>>,
     pub text: Set<u32>,
+    pub shared_list_views: Map<FunctionValue<'ctx>, verum_vbc::module::FunctionId>,
     /// Closed-world concrete record `[Byte; N]` fields proven packed everywhere.
     pub sealed_record_fields: sealed_fields::SealedRecordFields,
     /// Selected source callees proven by `byte_borrows::reads` to perform only
@@ -224,6 +228,7 @@ pub(super) fn selected_source_returns<'ctx>(
     }
     let mut returns = ArrayReturns::default();
     let mut projections = packed_returns::Plan::default();
+    let trace_view = std::env::var("VERUM_TRACE_ARRAY_VIEW").ok().filter(|s| !s.is_empty());
     let mut forwarders = fresh_results::Forwarders::default();
     let mut callers = verum_common::List::new();
     for (target, owner) in owners {
@@ -265,6 +270,28 @@ pub(super) fn selected_source_returns<'ctx>(
                 .get_function(descriptor.id)
                 .is_some_and(|d| std::ptr::eq(d, descriptor))
         {
+            let shared = sealed_fields::returns_shared_list_view(module, descriptor, body);
+            if let Some(filter) = trace_view.as_ref()
+                && let Some(name) = module.get_string(descriptor.name)
+                && name.contains(filter.as_str())
+            {
+                eprintln!(
+                    "[array-view] {name} id={} shared={shared} params={:?} receiver={:?} result={:?} semantic={:?}",
+                    descriptor.id.0, descriptor.params.first().map(|p| &p.type_ref),
+                    descriptor.source_receiver, descriptor.return_type, descriptor.semantic_return,
+                );
+                for (pc, op) in body.iter().take(16).enumerate() {
+                    let method = match op {
+                        Instruction::CallM { method_id, .. } =>
+                            module.get_string(verum_vbc::types::StringId(*method_id)),
+                        _ => None,
+                    };
+                    eprintln!("[array-view] {pc} {op:?} {method:?}");
+                }
+            }
+            if shared {
+                returns.shared_list_views.insert(target, descriptor.id);
+            }
             if let Some((counts, modes)) =
                 byte_borrows::reads(Some(module), body, &descriptor.params)
             {

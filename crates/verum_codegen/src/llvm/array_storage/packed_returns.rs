@@ -68,37 +68,38 @@ impl<'ctx> Plan<'ctx> {
         {
             return;
         }
-        if **element != TypeRef::Concrete(TypeId::U8) {
-            // Concrete monomorphized `InitMemory` `SlotArray` callees (e.g.
-            // `zeroed<[&unsafe Byte; 4]>`) return a heap `List` of 8-byte slots
-            // and already carry `ArrayResultFact::List` in `returns.arrays`.
-            // Record them in `returns.projections` so callers whose CFG splits
-            // across `TryBegin` drop scopes or branches still prove slot-strided
-            // `RefSlice` projections (`layout.stride == 0`).
-            if returns.arrays.get(&target) == Some(&ArrayResultFact::List)
-                && matches!(
+        let bytes = **element == TypeRef::Concrete(TypeId::U8);
+        // A [Byte; N] literal can return a List of slots or a packed byte
+        // buffer. Only the selected body determines which one. The ordinary
+        // List summary also needs a projection proof when a caller crosses a
+        // cleanup edge before RefSlice. Keep the same slot-only access check
+        // as for concrete InitMemory SlotArray results.
+        if returns.arrays.get(&target) == Some(&ArrayResultFact::List)
+            && (bytes
+                || matches!(
                     verum_vbc::type_layout::storage_init_layout(module, &f.return_type),
                     Ok(Some(verum_vbc::type_layout::StorageInitLayout::SlotArray { .. }))
-                )
-            {
-                returns.projections.insert(
-                    target,
-                    ProjectedReturn {
-                        target: f.id,
-                        fact: ArrayResultFact::List,
-                        edge: None,
-                        receiver: None,
-                    },
-                );
-            }
+                ))
+        {
+            returns.projections.insert(
+                target,
+                ProjectedReturn {
+                    target: f.id,
+                    fact: ArrayResultFact::List,
+                    edge: None,
+                    receiver: None,
+                },
+            );
+            return;
+        }
+        if !bytes {
             return;
         }
         let Ok(flow) = InstructionFlow::build(module, body) else {
             return;
         };
-        // The ordinary return summary already covers linear List builders.
-        // A non-linear builder proves only the representation of a closed
-        // indexed read. Do not promote this to a general array result fact.
+        // A non-linear builder can supply a projection-only proof. Do not
+        // promote that evidence to a general array result fact.
         if !returns.arrays.contains_key(&target)
             && matches!(flow.returned_list_word(body), Ok(true))
         {

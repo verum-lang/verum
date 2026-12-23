@@ -429,6 +429,225 @@ fn read_only_attenuation(op: &I) -> Maybe<[Reg; 2]> {
     (cursor == end).then_some([dst, src])
 }
 
+fn immutable_slice_element(result: &TypeRef) -> Maybe<&TypeRef> {
+    use verum_vbc::types::Mutability;
+    match result {
+        TypeRef::Reference { inner, mutability: Mutability::Immutable, .. } => {
+            let TypeRef::Slice(element) = inner.as_ref() else {
+                return None;
+            };
+            Some(element.as_ref())
+        }
+        TypeRef::Slice(element) => Some(element.as_ref()),
+        _ => None,
+    }
+}
+
+/// A witness can select a source specialization before the native List
+/// identity cast runs. Mirror that selection and require the exact returned
+/// value to be an immutable, receiver-strided projection of the input List.
+pub(super) fn witnessed_list_view(
+    module: &VbcModule,
+    selector: StringId,
+    element: &TypeRef,
+) -> bool {
+    use verum_vbc::{
+        encoding::{ProjectionAccess, SliceProjectionLayout},
+        instruction::BinaryIntOp,
+        types::Mutability,
+    };
+    let (generic, arguments) =
+        match module.witnessed_source_method(selector, 0, std::slice::from_ref(element)) {
+            Ok(None) => return true, // No witnessed override. The caller still checks ordinary dispatch.
+            Ok(Some(selected)) => selected,
+            Err(_) => return false,
+        };
+    let Some(id) = module.specialized_function_id(generic, &arguments) else {
+        return false;
+    };
+    let Some(target) = module.get_function(id) else {
+        return false;
+    };
+    let [param] = target.params.as_slice() else {
+        return false;
+    };
+    let Some([ops @ .., I::Ret { value }]) = target.instructions.as_deref() else {
+        return false;
+    };
+    if ops.len() > 64
+        || target.id != id
+        || !target.has_definition()
+        || module.get_string(target.name).and_then(|name| module.source_instance_method(name, 0))
+            != Some(id)
+        || !matches!(&param.type_ref, TypeRef::Reference { inner, mutability: Mutability::Immutable, .. }
+            if matches!(inner.as_ref(), TypeRef::Instantiated { base, args }
+                if module.is_list_declaration(*base) && args.as_slice() == std::slice::from_ref(element)))
+        || immutable_slice_element(&target.return_type) != Some(element)
+    {
+        return false;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Origin {
+        Input,
+        Zero,
+        Length,
+        View,
+    }
+    let mut origins = Map::new();
+    origins.insert(Reg(0), Origin::Input);
+    for op in ops {
+        let (dst, origin) = match op {
+            I::LoadSmallI { dst, value: 0 } | I::LoadI { dst, value: 0 } => (*dst, Origin::Zero),
+            I::Len { dst, arr, type_hint: 0 | 1 } if origins.get(arr) == Some(&Origin::Input) => {
+                (*dst, Origin::Length)
+            }
+            I::BinaryI { op: BinaryIntOp::Sub, dst, a, b }
+                if origins.get(a) == Some(&Origin::Length)
+                    && origins.get(b) == Some(&Origin::Zero) =>
+            {
+                (*dst, Origin::Length)
+            }
+            I::CbgrExtended { sub_op, operands }
+                if *sub_op == CbgrSubOpcode::RefSlice.to_byte() =>
+            {
+                let mut cursor = 0;
+                let Ok(([dst, input, start, count], layout)) =
+                    SliceProjectionLayout::decode(operands, &mut cursor)
+                else {
+                    return false;
+                };
+                if cursor != operands.len()
+                    || layout.stride != 0
+                    || layout.access != ProjectionAccess::Shared
+                    || origins.get(&input) != Some(&Origin::Input)
+                    || origins.get(&start) != Some(&Origin::Zero)
+                    || origins.get(&count) != Some(&Origin::Length)
+                {
+                    return false;
+                }
+                (dst, Origin::View)
+            }
+            I::Mov { dst, src } => {
+                let Some(&origin) = origins.get(src) else {
+                    return false;
+                };
+                (*dst, origin)
+            }
+            I::Nop => continue,
+            _ => return false,
+        };
+        if dst.0 >= target.register_count {
+            return false;
+        }
+        origins.insert(dst, origin);
+    }
+    origins.get(value) == Some(&Origin::View)
+}
+
+/// Prove that a selected accessor returns an immutable view of an actual
+/// List field. A slice result type alone does not establish the producer.
+/// Track only linear, read-only accessors, with no branch, store, indirect
+/// call or other operation capable of substituting the backing storage.
+pub(super) fn returns_shared_list_view(
+    module: &VbcModule,
+    function: &FunctionDescriptor,
+    body: &[I],
+) -> bool {
+    let result = function.semantic_return.as_ref().unwrap_or(&function.return_type);
+    let Some(element) = immutable_slice_element(result) else {
+        return false;
+    };
+    let [param] = function.params.as_slice() else {
+        return false;
+    };
+    let [ops @ .., I::Ret { value }] = body else {
+        return false;
+    };
+    if ops.len() > 64 || type_ref_contains_generic(element, 0) {
+        return false;
+    }
+    let input = function.semantic_params.as_ref().and_then(|p| p.first())
+        .and_then(Option::as_ref).unwrap_or(&param.type_ref);
+    let owner = TypeLat::Known(input.clone());
+    let list_field = |index| {
+        matches!(record_field_type(module, &owner, index),
+            TypeLat::Known(TypeRef::Instantiated { base, args })
+                if module.is_list_declaration(base) && args.as_slice() == std::slice::from_ref(element))
+    };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Origin { Record, List, Field, Shared, View }
+    let mut origins = Map::new();
+    origins.insert(Reg(0), Origin::Record);
+    let mut witness = false;
+    for op in ops {
+        if witness && !matches!(op, I::CallM { .. }) {
+            return false;
+        }
+        let (dst, origin) = match op {
+            I::GetF { dst, obj, field_idx }
+                if origins.get(obj) == Some(&Origin::Record) && list_field(*field_idx) =>
+            {
+                (*dst, Origin::List)
+            }
+            I::CbgrExtended { sub_op, operands } if *sub_op == CbgrSubOpcode::RefField.to_byte() => {
+                let mut cursor = 0;
+                let Ok(([dst, base], field)) = decode_record_field_projection(operands, &mut cursor)
+                else {
+                    return false;
+                };
+                if cursor != operands.len() || origins.get(&base) != Some(&Origin::Record)
+                    || !list_field(field)
+                {
+                    return false;
+                }
+                (dst, Origin::Field)
+            }
+            I::CbgrExtended { .. } => {
+                let Some([dst, src]) = read_only_attenuation(op) else {
+                    return false;
+                };
+                if origins.get(&src) != Some(&Origin::Field) {
+                    return false;
+                }
+                (dst, Origin::Shared)
+            }
+            I::SetCallWitness { type_args } if type_args.as_slice() == std::slice::from_ref(element) => {
+                witness = true;
+                continue;
+            }
+            I::CallM { dst, receiver, method_id, args }
+                if args.count == 0 && origins.get(receiver) == Some(&Origin::Shared) =>
+            {
+                let selector = StringId(*method_id);
+                let Some(name) = module.get_string(selector) else {
+                    return false;
+                };
+                // Ordinary overrides and protocol dispatch are opaque. An
+                // adjacent witness can also select a generic source method.
+                if !matches!(name, "as_slice" | "List.as_slice" | "core.collections.list.List.as_slice")
+                    || (witness && !witnessed_list_view(module, selector, element))
+                    || module.source_instance_method(name, 0).is_some()
+                    || !matches!(module.nominal_protocol_receiver(selector), Ok(None))
+                {
+                    return false;
+                }
+                witness = false;
+                (*dst, Origin::View)
+            }
+            I::Mov { dst, src } => {
+                let Some(&origin) = origins.get(src) else {
+                    return false;
+                };
+                (*dst, origin)
+            }
+            I::Nop => continue,
+            _ => return false,
+        };
+        origins.insert(dst, origin);
+    }
+    !witness && origins.get(value) == Some(&Origin::View)
+}
+
 /// Strictly checks that a `RefField` at `pc` is immediately attenuated to a
 /// read-only reference at `pc + 1` (never `&mut rec.bytes`).
 fn is_readonly_ref_field(body: &[I], pc: usize, dst: Reg) -> bool {

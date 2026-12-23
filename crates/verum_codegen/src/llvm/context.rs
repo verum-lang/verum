@@ -3250,6 +3250,9 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 return Some(SelectedContainer::Text);
             }
             let target = self.resolve_func_id(callee.id.0)?;
+            if returns.shared_list_views.get(&target) == Some(&callee.id) {
+                return Some(SelectedContainer::SharedListView);
+            }
             if let Some(&copy) = returns.copies.get(&target)
                 && copy.target == callee.id
             {
