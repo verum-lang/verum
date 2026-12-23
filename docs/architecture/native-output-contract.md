@@ -43,6 +43,14 @@ a failed body write. Numeric print uses its bounded formatter buffer and the
 same writer as Text and Bool. The internal NUL scan uses volatile byte loads
 so LLVM cannot synthesize a libc `strlen` during optimization.
 
+On failure, the native VBC `Assert` instruction sends the prefix
+`Assertion failed: `, the message and a final LF to stderr (fd 2) through
+`verum_internal_write_all`. The byte count includes any embedded NUL.
+After the writer returns, the instruction exits with status 1.
+Both panic strategies preserve this behavior and leave stdout for program data.
+A successful assertion produces no output. The regression tests are in
+`crates/verum_codegen/tests/native_panic_policy.rs`.
+
 The language's existing Unit-returning `print` lowering still ignores the final
 puts status. This change prevents ordinary short writes from truncating output;
 it does not establish a language policy for reporting terminal I/O failure.

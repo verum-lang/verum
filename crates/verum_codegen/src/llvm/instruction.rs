@@ -6918,11 +6918,8 @@ fn lower_instruction_impl<'ctx>(
 
             let module = ctx.get_module();
             let i1_type = ctx.types().bool_type();
-            let _ptr_type = ctx.types().ptr_type();
 
-            // Inline assert_fail: puts(msg) + _exit(1). Exit code 1
-            // matches the interpreter's behavior (InterpreterError →
-            // exit 1). Previous: abort() produced exit 134 on Unix.
+            // Assert terminates with status 1 independently of the panic strategy.
             let parent = ctx
                 .builder()
                 .get_insert_block()
@@ -6950,11 +6947,12 @@ fn lower_instruction_impl<'ctx>(
                 .build_conditional_branch(cond_bool, cont_bb, then_bb)
                 .or_llvm_err()?;
 
-            // Fail block: puts(message) then _exit(1)
+            // Keep stdout for program data. Count UTF-8 bytes, including any
+            // embedded NUL, in the same complete write as the final newline.
             ctx.builder().position_at_end(then_bb);
-            let _i32_ty = ctx.types().i32_type();
             let i64_type = ctx.types().i64_type();
-            let puts_fn = get_or_declare_internal_puts(ctx.llvm_context(), &module)?;
+            let write_all =
+                RuntimeLowering::new(ctx.llvm_context()).get_or_declare_write_all(module)?;
             let fn_type = ctx
                 .llvm_context()
                 .void_type()
@@ -6965,13 +6963,21 @@ fn lower_instruction_impl<'ctx>(
                 "verum_internal_exit_i64",
                 fn_type,
             );
-            let full_msg = format!("Assertion failed: {}", msg);
-            let msg_ptr = ctx
-                .builder()
-                .build_global_string_ptr(&full_msg, "assert_msg")
-                .or_llvm_err()?;
+            let full_msg = format!("Assertion failed: {msg}\n");
+            let bytes = ctx.llvm_context().const_string(full_msg.as_bytes(), false);
+            let diagnostic = module.add_global(bytes.get_type(), None, "assert_msg");
+            diagnostic.set_initializer(&bytes);
+            diagnostic.set_constant(true);
+            diagnostic.set_linkage(verum_llvm::module::Linkage::Private);
+            diagnostic.set_unnamed_addr(true);
+            let stderr = i64_type.const_int(2, false);
+            let len = i64_type.const_int(full_msg.len() as u64, false);
             ctx.builder()
-                .build_call(puts_fn, &[msg_ptr.as_pointer_value().into()], "")
+                .build_call(
+                    write_all,
+                    &[stderr.into(), diagnostic.as_pointer_value().into(), len.into()],
+                    "",
+                )
                 .or_llvm_err()?;
             ctx.builder()
                 .build_call(exit_fn, &[i64_type.const_int(1, false).into()], "")

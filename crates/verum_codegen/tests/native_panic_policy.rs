@@ -148,6 +148,81 @@ fn explicit_panic_calls_canonical_runtime_abi() {
 }
 
 #[test]
+fn assertion_failure_uses_counted_stderr_and_keeps_exit_one() {
+    use verum_llvm::targets::TargetTriple;
+
+    for target in [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-pc-windows-msvc",
+        "x86_64-pc-windows-msvc",
+    ] {
+        let context = Context::create();
+        let module = context.create_module("assert_output");
+        module.set_triple(&TargetTriple::create(target));
+        let ty = context
+            .void_type()
+            .fn_type(&[context.i64_type().into()], false);
+        let function = module.add_function("probe", ty, None);
+        let mut vbc = VbcModule::new("assert_output".into());
+        let message_id = vbc.intern_string("é\0tail").0;
+        let mut ctx = FunctionContext::with_vbc_module(&context, &module, &vbc, function, "probe");
+        ctx.builder()
+            .position_at_end(context.append_basic_block(function, "entry"));
+        ctx.set_register(0, function.get_first_param().unwrap());
+        lower_instruction(
+            &mut ctx,
+            &Instruction::Assert {
+                cond: Reg(0),
+                message_id,
+            },
+        )
+        .unwrap();
+        ctx.builder().build_return(None).unwrap();
+        module.verify().unwrap();
+
+        let body = function.print_to_string().to_string();
+        let len = "Assertion failed: é\0tail\n".len();
+        assert!(
+            body.lines()
+                .any(|line| line.contains("@verum_internal_write_all(i64 2,")
+                    && line.contains(&format!("i64 {len})"))),
+            "{target}: {body}"
+        );
+        assert!(
+            body.contains("@verum_internal_exit_i64(i64 1)"),
+            "{target}: {body}"
+        );
+        assert!(!body.contains("@verum_internal_puts"), "{target}: {body}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn assertion_diagnostics_leave_program_output_intact_under_both_policies() {
+    let source = r#"
+        fn main() -> Int {
+            assert(true, "must stay silent");
+            print(73);
+            assert(false, "é\0tail");
+            0
+        }
+    "#;
+    for policy in [PanicStrategy::Unwind, PanicStrategy::Abort] {
+        let result = native_process(source, policy, false);
+        assert_eq!(result.status.code(), Some(1), "{policy:?}: {result:?}");
+        assert_eq!(result.stdout.as_slice(), b"73\n", "{policy:?}: {result:?}");
+        assert_eq!(
+            result.stderr.as_slice(),
+            "Assertion failed: é\0tail\n".as_bytes(),
+            "{policy:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn raw_and_decoded_exception_dispositions_use_the_same_native_operations() {
     use verum_vbc::instruction::ExtendedSubOpcode as Ext;
 
