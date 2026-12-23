@@ -125,6 +125,60 @@ fn generic_raw_memory_operations_use_the_declared_scalar_width() {
 }
 
 #[test]
+fn packed_array_exchange_uses_the_declared_sign_and_preserves_neighbors() {
+    let source = r#"
+        module packed_exchange;
+        mount core.base.memory.replace;
+
+        fn signed(index: Int) -> Int8 {
+            let mut xs: [Int8; 10] = [11_i8; 10];
+            xs[1] = -12;
+            let old = replace<Int8>(&mut xs[index], -37);
+            assert(xs[0] == 11 && xs[1] == -37 && xs[2] == 11);
+            old
+        }
+        fn unsigned() -> Byte {
+            let mut xs: [Byte; 10] = [11_u8; 10];
+            xs[1] = 244;
+            let old = replace<Byte>(&mut xs[1], 219);
+            assert(xs[0] == 11 && xs[1] == 219 && xs[2] == 11);
+            old
+        }
+        fn half(index: Int) -> Int16 {
+            let mut xs: [Int16; 6] = [13_i16; 6];
+            xs[1] = -311;
+            let old = replace<Int16>(&mut xs[index], -513);
+            assert(xs[0] == 13 && xs[1] == -513 && xs[2] == 13);
+            old
+        }
+    "#;
+    let memory = selected_stdlib::source_unit("base/memory.vr", "replace", 1);
+    let client = Parser::new(source).parse_module().unwrap();
+    let units = [&memory, &client];
+    let mut generator = VbcCodegen::new();
+    generator.initialize();
+    generator.collect_unit_declarations(&units).unwrap();
+    generator.resolve_pending_imports();
+    generator.compile_unit_items(&units, verum_vbc::codegen::ItemFailurePolicy::Strict).unwrap();
+    let module = generator.finalize_module().unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()] {
+        let signed = image.find_function_by_name("packed_exchange.signed").unwrap();
+        let unsigned = image.find_function_by_name("packed_exchange.unsigned").unwrap();
+        let half = image.find_function_by_name("packed_exchange.half").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        let index = &[Value::from_i64(1)];
+        assert_eq!(vm.execute_function_with_args(signed, index).unwrap().try_as_i64(), Some(-12));
+        assert_eq!(vm.execute_function(unsigned).unwrap().try_as_i64(), Some(244));
+        assert_eq!(vm.execute_function_with_args(half, index).unwrap().try_as_i64(), Some(-311));
+        for (entry, invalid) in [(signed, -1), (signed, 10), (half, -1), (half, 6)] {
+            let error = vm.execute_function_with_args(entry, &[Value::from_i64(invalid)]).unwrap_err();
+            assert!(matches!(error, verum_vbc::interpreter::InterpreterError::IndexOutOfBounds { .. }), "{error:?}");
+        }
+    }
+}
+
+#[test]
 fn casting_a_pointer_field_loads_its_address_and_borrowing_it_addresses_the_slot() {
     let source = r#"
         type Buffer is { pad: Int, data: *mut Byte };

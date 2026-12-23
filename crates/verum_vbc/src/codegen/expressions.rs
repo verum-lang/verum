@@ -6288,6 +6288,30 @@ impl VbcCodegen {
         // a pointer into the List's backing storage and DerefMut
         // writes through to `arr[i]` directly.
         //
+        // A mutable element borrow must retain the lane layout across a
+        // call. ElementAddr deliberately erases it for explicit pointer
+        // casts. Form the same bounded view as &mut a[..] before indexing
+        // a packed allocation, whose header is not a List descriptor.
+        if op == UnOp::RefMut
+            && let ExprKind::Index { expr: base, index } = &inner.kind
+            && let Some(stride) = self.packed_index_element_size(base)
+            && let Some(count) = self.static_array_count(base).and_then(|n| i64::try_from(n).ok())
+        {
+            let array = self.compile_expr(base)?.or_internal("array has no value")?;
+            let idx = self.compile_expr(index)?.or_internal("array index has no value")?;
+            let start = self.ctx.alloc_temp();
+            let length = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::LoadSmallI { dst: start, value: 0 });
+            self.ctx.emit(Instruction::LoadI { dst: length, value: count });
+            let view = self.emit_slice_projection(array, start, length, stride as u16, true);
+            let dst = self.ctx.alloc_temp();
+            self.emit_list_element_reference(dst, view, idx, true);
+            for temp in [view, length, start, idx, array] {
+                self.ctx.free_temp(temp);
+            }
+            return Ok(Some(dst));
+        }
+
         // **TYPED-ARRAY PRIORITY** (closes the `&a[0]` on `[Byte; N]`
         // fixed-array class).  For fixed-size byte / typed arrays
         // (`let a: [Byte; 5] = [..]`) the storage layout is a packed

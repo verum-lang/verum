@@ -439,6 +439,68 @@ const PACKED_BYTE: &str =
     "let mut values: [Int8; 3] = [0_i8; 3]; values[0] = -128; values[1] = -1; values[2] = 1;";
 
 #[test]
+fn replace_distinguishes_a_signed_packed_element_from_a_raw_address() {
+    let module = source(
+        r#"
+        fn exchange(place: &mut Int8, number: Int8) -> Int8 {
+            @intrinsic("replace", place, number)
+        }
+        fn probe() -> Int {
+            let mut data: [Int8; 3] = [0_i8; 3];
+            data[0] = 23;
+            data[1] = -12;
+            data[2] = 11;
+            let old = exchange(&mut data[1], -37);
+            if old == -12 && data[0] == 23 && data[1] == -37 &&
+                data[2] == 11 { 1 } else { 0 }
+        }
+        "#,
+    );
+    for image in [&module, &decoded_wire(&module)] {
+        native(image, |engine| {
+            // SAFETY: probe has no arguments and returns a Verum Int.
+            let value = unsafe {
+                engine
+                    .get_function::<unsafe extern "C" fn() -> i64>("probe")
+                    .expect("native signed exchange probe")
+                    .call()
+            };
+            assert_eq!(value, 1);
+        });
+    }
+}
+
+#[test]
+fn replace_returns_the_old_float_and_writes_only_the_selected_lane() {
+    let module = source(
+        r#"
+        fn exchange(place: &mut Float32, number: Float32) -> Float32 {
+            @intrinsic("replace", place, number)
+        }
+        fn update(xs: &mut [Float32]) -> Float32 {
+            exchange(&mut xs[1], -4.5)
+        }
+        fn probe() -> Int {
+            let mut data: [Float32; 3] = [7.5, 3.25, 1.25];
+            let old = update(&mut data[..]);
+            if old == 3.25 && data[0] == 7.5 && data[1] == -4.5 &&
+                data[2] == 1.25 { 1 } else { 0 }
+        }
+        "#,
+    );
+    native(&module, |engine| {
+        // SAFETY: probe is a zero-argument function returning a Verum Int.
+        let value = unsafe {
+            engine
+                .get_function::<unsafe extern "C" fn() -> i64>("probe")
+                .expect("native exchange probe")
+                .call()
+        };
+        assert_eq!(value, 1);
+    });
+}
+
+#[test]
 fn packed_float32_slice_preserves_the_lane_after_a_second_projection() {
     let module = source(
         r#"

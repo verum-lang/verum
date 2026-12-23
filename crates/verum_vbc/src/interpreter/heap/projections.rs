@@ -336,6 +336,68 @@ impl Heap {
         self.cache_projection(target)
     }
 
+    /// Only the allocation, never the requested address width, establishes
+    /// the physical encoding. Resolve the complete lane before exposing it.
+    pub(crate) fn expose_packed_element(
+        &mut self, array: Value, index: i64, width: usize,
+    ) -> InterpreterResult<Value> {
+        if array.is_nil() {
+            return Err(InterpreterError::NullPointer);
+        }
+        if !array.is_regular_ptr() || !self.contains(array.as_ptr()) {
+            return Err(invalid("expected a live packed array"));
+        }
+        let owner = array.as_ptr::<ObjectHeader>();
+        // SAFETY: exact membership establishes the allocation header.
+        let header = unsafe { &*owner };
+        let encoding = ProjectionEncoding::inline_array(header.type_id)
+            .filter(|e| e.packed_type().is_some() && e.width() == width)
+            .ok_or_else(|| invalid("packed element address differs from array layout"))?;
+        let length = header.size as usize / encoding.width();
+        if index < 0 || index as u64 >= length as u64 {
+            return Err(InterpreterError::IndexOutOfBounds { index, length });
+        }
+        let target = HeapSlotRef {
+            owner: owner as usize,
+            offset: index as usize * encoding.width(),
+            caps: Capabilities::new(Capabilities::READ | Capabilities::WRITE),
+            shape: ProjectionShape::Element(encoding),
+            container: None,
+            storage: SlotStorage::Object {
+                backing: owner as usize, backing_field: None,
+                generation: header.generation, epoch: header.epoch,
+            },
+        };
+        let address = self.resolve_slot(target)?.ptr;
+        Ok(Value::from_ptr(address))
+    }
+
+    pub(crate) fn is_packed_element(&self, reference: Value) -> InterpreterResult<bool> {
+        let Some(id) = reference.projection_id() else { return Ok(false) };
+        Ok(matches!(self.projection_target(id)?.shape,
+            ProjectionShape::Element(layout) if layout.packed_type().is_some()))
+    }
+
+    /// Packed integer arrays share physical storage across signedness.
+    /// A selected parameter can refine the scalar codec, never its extent.
+    pub(crate) fn typed_array_referent(
+        &mut self, reference: Value, declared: crate::TypeId, writable: bool,
+    ) -> InterpreterResult<Value> {
+        let Some(id) = reference.projection_id() else { return Ok(reference) };
+        let mut target = self.projection_target(id)?;
+        let ProjectionShape::Element(encoding) = target.shape else { return Ok(reference) };
+        let Some(storage) = encoding.packed_type() else { return Ok(reference) };
+        let layout = crate::interpreter::registers::NativeScalarLayout::declared(declared)
+            .filter(|layout| super::typed_array_element_spec(storage) == Some((layout.width(), declared.is_float())))
+            .ok_or_else(|| invalid("declared scalar differs from packed element storage"))?;
+        target.shape = ProjectionShape::Element(ProjectionEncoding::Native(layout));
+        if !writable {
+            target.caps = target.caps.attenuate(Capabilities::WRITE);
+        }
+        self.resolve_slot(target)?;
+        self.cache_projection(target)
+    }
+
     /// Keep the exact owner incarnation alongside a declared record field's
     /// physical address. Repeated exports of the same field reuse its ticket.
     pub(crate) fn expose_object_field(

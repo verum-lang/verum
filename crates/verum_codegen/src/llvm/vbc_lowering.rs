@@ -727,6 +727,7 @@ fn initialize_parameter_register<'ctx>(
     declared: &TypeRef,
 ) -> Result<()> {
     let value = lower_parameter_value(ctx, value, declared)?;
+    let value = super::element_reference::bind_signed_parameter(ctx, value, declared)?;
     ctx.set_register(register, value);
     if let TypeRef::Reference { inner, tier, .. } = declared
         && *tier != verum_vbc::types::CbgrTier::Tier2

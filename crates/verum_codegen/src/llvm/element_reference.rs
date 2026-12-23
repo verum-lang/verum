@@ -242,6 +242,60 @@ const SIGNED_SHORT: u64 = 5;
 const SIGNED_INT: u64 = 6;
 const SINGLE_FLOAT: u64 = 7;
 
+/// A packed sequence establishes physical width. The selected signed
+/// parameter supplies the interpretation of that width across a call.
+/// Never rescale an address, reinterpret a float or retag a full word.
+pub(super) fn bind_signed_parameter<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    value: verum_llvm::values::BasicValueEnum<'ctx>,
+    declared: &verum_vbc::TypeRef,
+) -> Result<verum_llvm::values::BasicValueEnum<'ctx>> {
+    use verum_llvm::values::BasicValueEnum;
+    use verum_vbc::{TypeId, TypeRef, types::CbgrTier};
+    let TypeRef::Reference { inner, tier, .. } = declared else {
+        return Ok(value);
+    };
+    let (width, tag) = match inner.as_ref() {
+        TypeRef::Concrete(TypeId::I8) => (1, SIGNED_BYTE),
+        TypeRef::Concrete(TypeId::I16) => (2, SIGNED_SHORT),
+        TypeRef::Concrete(TypeId::I32) => (4, SIGNED_INT),
+        _ => return Ok(value),
+    };
+    if *tier == CbgrTier::Tier2 || !supports_scalar_formats(ctx.vbc_module()) {
+        return Ok(value);
+    }
+    let word = ctx.types().i64_type();
+    let b = ctx.builder();
+    let bits = match value {
+        BasicValueEnum::IntValue(i) if i.get_type() == word => i,
+        BasicValueEnum::PointerValue(p) => {
+            b.build_ptr_to_int(p, word, "element_param").or_llvm_err()?
+        }
+        _ => return Ok(value),
+    };
+    let (address, format) = decode(ctx, bits)?;
+    let packed = b
+        .build_int_compare(
+            IntPredicate::EQ,
+            format,
+            word.const_int(width, false),
+            "signed_element_width",
+        )
+        .or_llvm_err()?;
+    let signed = encode(ctx, address, word.const_int(tag, false))?;
+    let bound = b
+        .build_select(packed, signed, bits, "signed_element_param")
+        .or_llvm_err()?
+        .into_int_value();
+    if let BasicValueEnum::PointerValue(p) = value {
+        return Ok(b
+            .build_int_to_ptr(bound, p.get_type(), "signed_element_pointer")
+            .or_llvm_err()?
+            .into());
+    }
+    Ok(bound.into())
+}
+
 /// Resolve an atomic operand to the integer cell it addresses. Raw addresses
 /// and ordinary word slots keep their native pointer, including its low bits.
 pub(super) fn integer_address<'ctx>(

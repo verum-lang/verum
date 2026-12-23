@@ -2339,6 +2339,35 @@ fn load_managed_ref<'ctx>(
     super::element_reference::load(ctx.llvm_context(), ctx.get_module(), ctx.builder(), ctx.vbc_module(), bits, name)
 }
 
+/// Assignment and exchange use the same one-word carrier. A floating
+/// register is a value to encode, not evidence of an ordinary word slot.
+fn managed_scalar_word<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    reference: BasicValueEnum<'ctx>,
+    value: BasicValueEnum<'ctx>,
+) -> Result<Option<IntValue<'ctx>>> {
+    if reference.is_struct_value() {
+        return Ok(None);
+    }
+    match value {
+        BasicValueEnum::IntValue(i) if i.get_type().get_bit_width() > 64 => Ok(None),
+        BasicValueEnum::IntValue(_) | BasicValueEnum::FloatValue(_) => {
+            native_slot_value(ctx, value, "replacement_word").map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn store_managed_scalar<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    reference: BasicValueEnum<'ctx>,
+    word: IntValue<'ctx>,
+) -> Result<()> {
+    let (data, format) = managed_ref_storage(ctx, reference)?;
+    super::element_reference::check_values(ctx, &[(format, word)])?;
+    super::element_reference::store(ctx, data, format, word)
+}
+
 /// Convert any value to i64, handling all types correctly.
 /// This is the SINGLE point where type coercion happens for integer operations.
 /// Pointers are converted via ptrtoint at point-of-use (not at register load),
@@ -7057,12 +7086,8 @@ fn lower_instruction_impl<'ctx>(
                 return exchange_text_descriptor(ctx, ptr, value.0, None);
             }
 
-            let scalar_integer = store_val.is_int_value() && store_val.into_int_value().get_type().get_bit_width() <= 64;
-            if !ref_val.is_struct_value() && (scalar_integer || store_val.is_float_value()) {
-                let (data, format) = managed_ref_storage(ctx, ref_val)?;
-                let word = native_slot_value(ctx, store_val, "replacement_word")?;
-                super::element_reference::check_values(ctx, &[(format, word)])?;
-                super::element_reference::store(ctx, data, format, word)?;
+            if let Some(word) = managed_scalar_word(ctx, ref_val, store_val)? {
+                store_managed_scalar(ctx, ref_val, word)?;
             } else {
                 ctx.builder().build_store(ptr, store_val).or_llvm_err()?;
             }
@@ -27158,13 +27183,9 @@ fn lower_mem_extended<'ctx>(
             }
             let ptr = reference_slot_operand(ctx, ptr_reg)?;
             let new_val = ctx.get_register(new_val_reg)?;
-            if !ptr.is_struct_value() && new_val.is_int_value()
-                && new_val.into_int_value().get_type().get_bit_width() == 64
-            {
+            if let Some(word) = managed_scalar_word(ctx, ptr, new_val)? {
                 let old = load_managed_ref(ctx, ptr, "replace_old")?;
-                let (pointer, width) = managed_ref_storage(ctx, ptr)?;
-                super::element_reference::check_values(ctx, &[(width, new_val.into_int_value())])?;
-                super::element_reference::store(ctx, pointer, width, new_val.into_int_value())?;
+                store_managed_scalar(ctx, ptr, word)?;
                 ctx.set_register(dst, old.into());
                 return Ok(());
             }

@@ -1,0 +1,33 @@
+// @test: differential
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+// @tags: tensor, host-buffer, packed, reference
+
+mount core.base.memory.replace;
+
+fn update(xs: &mut [Float32]) -> Float32 {
+    replace<Float32>(&mut xs[1], -4.5)
+}
+
+fn main() {
+    let mut data: [Float32; 5] = [8.5, 7.5, 3.25, 1.25, 6.0];
+    let old = update(&mut data[1..4]);
+    assert(old == 3.25, "previous Float32");
+    assert(data[2] == -4.5, "replacement Float32");
+    assert(data[0] == 8.5 && data[1] == 7.5 && data[3] == 1.25 && data[4] == 6.0, "Float32 neighbors");
+
+    let mut narrow: [Int8; 3] = [0_i8; 3];
+    narrow[0] = 23;
+    narrow[1] = -12;
+    narrow[2] = 11;
+    let previous = replace<Int8>(&mut narrow[1], -37);
+    assert(previous == -12, "previous Int8");
+    assert(narrow[1] == -37, "replacement Int8");
+    assert(narrow[0] == 23 && narrow[2] == 11, "Int8 neighbors");
+
+    let mut number: Float = 1.125;
+    let prior = replace<Float>(&mut number, -2.75);
+    assert(prior == 1.125, "previous Float");
+    assert(number == -2.75, "replacement Float");
+}

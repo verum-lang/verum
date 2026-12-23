@@ -1982,58 +1982,12 @@ unsafe {
         }
 
         0x31 => {
-            // Get address of element in byte array (for &mut buf[idx] as *mut Byte)
-            // Format: dst:reg, arr:reg, idx:reg
-            // Returns: dst = arr_ptr + OBJECT_HEADER_SIZE + idx
             let packed = read_packed_array(state, PackedArrayLayout::Bytes)?;
             let [dst, arr_reg, idx_reg] = packed.regs;
-
-            let arr_val = state.get_reg(arr_reg);
-            if arr_val.is_nil() {
-                return Err(InterpreterError::NullPointer);
-            }
-            if !arr_val.is_regular_ptr() || !state.heap.contains(arr_val.as_ptr()) {
-                return Err(InterpreterError::TypeMismatch {
-                    expected: "byte array (TypeId::U8)",
-                    got: "non-pointer",
-                    operation: "ByteArrayElementAddr",
-                });
-            }
-            let arr_ptr = arr_val.as_ptr::<u8>();
-
-            let idx = state.get_reg(idx_reg).as_i64();
-
-            // Verify this is a byte array
-            // SAFETY: `arr_ptr` was null-checked above. Every pointer tagged via
-            // `Value::from_ptr` that survives the heap's lifetime starts with an
-            // `ObjectHeader`, so the cast is layout-compatible. The reference is
-            // short-lived and does not outlive this dispatch call.
-            let header = unsafe { &*(arr_ptr as *const super::super::super::heap::ObjectHeader) };
-            if header.type_id != TypeId::U8 {
-                return Err(InterpreterError::TypeMismatch {
-                    expected: "byte array (TypeId::U8)",
-                    got: "non-byte-array",
-                    operation: "ByteArrayElementAddr",
-                });
-            }
-
-            // Bounds check
-            let array_size = header.size as usize;
-            if idx < 0 || idx as usize >= array_size {
-                return Err(InterpreterError::IndexOutOfBounds {
-                    index: idx,
-                    length: array_size,
-                });
-            }
-
-            // Compute element address: arr_ptr + OBJECT_HEADER_SIZE + idx
-            // SAFETY: `idx` was bounds-checked against `array_size`, so the
-            // offset cannot exceed the allocation. The resulting pointer lies
-            // within the live byte-array allocation.
-            let elem_addr = unsafe {
-                arr_ptr.add(super::super::super::heap::OBJECT_HEADER_SIZE + idx as usize)
-            };
-            state.set_reg(dst, Value::from_ptr(elem_addr));
+            let array = state.get_reg(arr_reg);
+            let index = state.get_reg(idx_reg).as_i64();
+            let address = state.heap.expose_packed_element(array, index, 1)?;
+            state.set_reg(dst, address);
             Ok(DispatchResult::Continue)
         }
 
@@ -2263,57 +2217,12 @@ unsafe {
         }
 
         0x35 => {
-            // Get element address for typed array with specified element size
-            // Format: dst:reg, arr:reg, idx:reg, elem_size:u8
             let packed = read_packed_array(state, PackedArrayLayout::Access)?;
             let [dst, arr_reg, idx_reg] = packed.regs;
-            let elem_size = packed.format as usize;
-
-            let arr_val = state.get_reg(arr_reg);
-            if arr_val.is_nil() {
-                return Err(InterpreterError::NullPointer);
-            }
-            if !arr_val.is_regular_ptr() || !state.heap.contains(arr_val.as_ptr()) {
-                return Err(InterpreterError::TypeMismatch {
-                    expected: "typed array pointer",
-                    got: "non-pointer",
-                    operation: "TypedArrayElementAddr",
-                });
-            }
-            let arr_ptr = arr_val.as_ptr::<u8>();
-
-            let idx = state.get_reg(idx_reg).as_i64();
-            if idx < 0 {
-                return Err(InterpreterError::IndexOutOfBounds {
-                    index: idx,
-                    length: 0,
-                });
-            }
-
-            // Compute element address: base + header + (idx * elem_size) with overflow checks
-            let idx_usize = idx as usize;
-            let offset = idx_usize.checked_mul(elem_size).ok_or({
-                InterpreterError::IndexOutOfBounds {
-                    index: idx,
-                    length: 0,
-                }
-            })?;
-            let total_offset = super::super::super::heap::OBJECT_HEADER_SIZE
-                .checked_add(offset)
-                .ok_or({
-                    InterpreterError::IndexOutOfBounds {
-                        index: idx,
-                        length: 0,
-                    }
-                })?;
-            // SAFETY: `total_offset` was produced by checked arithmetic, so it
-            // cannot wrap. `arr_ptr` is non-null and points to a live typed
-            // array. The caller (Verum emitter) is responsible for ensuring
-            // `idx * elem_size` stays within the allocation — this path mirrors
-            // the AOT lowering, which applies the same contract.
-            let elem_addr = unsafe { arr_ptr.add(total_offset) };
-
-            state.set_reg(dst, Value::from_ptr(elem_addr));
+            let array = state.get_reg(arr_reg);
+            let index = state.get_reg(idx_reg).as_i64();
+            let address = state.heap.expose_packed_element(array, index, usize::from(packed.format))?;
+            state.set_reg(dst, address);
             Ok(DispatchResult::Continue)
         }
 
