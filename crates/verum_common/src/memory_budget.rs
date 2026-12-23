@@ -229,9 +229,8 @@ fn read_env_usize(name: &std::ffi::CStr) -> Option<usize> {
 ///   which writes a crash report under the memory pressure that just
 ///   triggered this — and leaves `.ips` files behind.
 ///
-/// So: format into a stack buffer with integer arithmetic, write it
-/// with one `write(2)`, and leave through `_exit(2)`, which skips
-/// handlers entirely.
+/// Format into a stack buffer with integer arithmetic. Even when
+/// stderr is unavailable, leave via `_exit` without running handlers.
 fn report_and_exit(live: usize, ceiling: usize) -> ! {
     // Megabytes, in integers — no float formatting machinery, no
     // allocation. MB rather than fractional GB because the first
@@ -280,31 +279,67 @@ fn report_and_exit(live: usize, ceiling: usize) -> ! {
         &mut at,
     );
 
-    // SAFETY: `write` to fd 2 with a pointer/length pair from a live
-    // stack buffer; `_exit` never returns. Neither touches the
-    // allocator, which is the entire point.
-    unsafe {
-        let mut written = 0usize;
-        while written < at {
-            let n = libc_write(2, buf.as_ptr().add(written).cast(), at - written);
-            if n <= 0 {
-                break;
-            }
-            written += n as usize;
+    let mut remaining = &buf[..at];
+    while !remaining.is_empty() {
+        let written = write_stderr(remaining);
+        if written == 0 || written > remaining.len() {
+            break;
         }
-        libc_exit(EXIT_CODE_MEMORY_CEILING)
+        remaining = &remaining[written..];
     }
+    // SAFETY: _exit never returns and skips atexit handlers and stdio flushing.
+    unsafe { libc_exit(EXIT_CODE_MEMORY_CEILING) }
 }
 
-// The two syscalls this needs, declared directly rather than pulling in
-// a dependency for them. Both are in libSystem/libc on every platform
-// this compiler is hosted on.
-// Signatures match libc's canonical prototypes exactly — rustc's
-// `suspicious_runtime_symbol_definitions` lint checks declarations of
-// runtime symbols the standard library itself uses (`write`) against
-// those prototypes, and a `*const u8` where libc says `*const c_void`
-// is a hard error under `-D warnings`.
+// This is the Rust host allocator, including host proc-macro DLLs. These
+// bindings depend on the host OS regardless of the Verum compilation target.
+#[cfg(not(windows))]
+fn write_stderr(bytes: &[u8]) -> usize {
+    // SAFETY: the slice is readable for the duration of the synchronous write.
+    let written = unsafe { libc_write(2, bytes.as_ptr().cast(), bytes.len()) };
+    written.max(0) as usize
+}
+
+#[cfg(windows)]
+fn write_stderr(bytes: &[u8]) -> usize {
+    use std::os::windows::io::RawHandle;
+
+    const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> RawHandle;
+        fn WriteFile(
+            handle: RawHandle,
+            buffer: *const std::ffi::c_void,
+            count: u32,
+            written: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    // SAFETY: GetStdHandle returns a borrowed standard handle. A host
+    // without a console may have a redirected handle or no stderr at all.
+    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if handle.is_null() || handle as isize == -1 {
+        return 0;
+    }
+    let mut written = 0;
+    // SAFETY: synchronous write with a live buffer (at most 512 bytes)
+    // and writable DWORD count. No CRT descriptor or stderr lock is needed.
+    let ok = unsafe {
+        WriteFile(
+            handle,
+            bytes.as_ptr().cast(),
+            bytes.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 { 0 } else { written as usize }
+}
+
 unsafe extern "C" {
+    #[cfg(not(windows))]
     #[link_name = "write"]
     fn libc_write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     #[link_name = "_exit"]

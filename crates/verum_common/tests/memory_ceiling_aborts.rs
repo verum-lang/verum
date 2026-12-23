@@ -29,8 +29,18 @@ static ALLOC: verum_common::memory_budget::BudgetedAllocator =
 
 #[test]
 fn crossing_the_ceiling_aborts_with_a_legible_message() {
-    if std::env::var(CHILD_MARKER).is_ok() {
-        // Child: allocate past a 1 GB ceiling in chunks the allocator
+    if let Ok(_mode) = std::env::var(CHILD_MARKER) {
+        #[cfg(windows)]
+        if _mode == "detached" {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetStdHandle(which: u32, handle: std::os::windows::io::RawHandle) -> i32;
+            }
+            // SAFETY: remove STD_ERROR_HANDLE only in this disposable child.
+            let ok = unsafe { SetStdHandle(-12_i32 as u32, std::ptr::null_mut()) };
+            assert_ne!(ok, 0, "could not disconnect stderr");
+        }
+        // Child: allocate past a 64 MB ceiling in chunks the allocator
         // sees one at a time, and keep them live so the count climbs.
         let mut held: Vec<Vec<u8>> = Vec::new();
         for _ in 0..8 {
@@ -42,23 +52,8 @@ fn crossing_the_ceiling_aborts_with_a_legible_message() {
         return;
     }
 
-    let exe = std::env::current_exe().expect("test binary path");
-    let output = Command::new(exe)
-        .arg("crossing_the_ceiling_aborts_with_a_legible_message")
-        .arg("--exact")
-        .arg("--nocapture")
-        .env(CHILD_MARKER, "1")
-        .env("VERUM_MEMORY_CEILING_MB", "64")
-        .output()
-        .expect("spawn child");
-
+    let output = run_child("redirected");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(verum_common::memory_budget::EXIT_CODE_MEMORY_CEILING),
-        "child should stop with the ceiling's own status; stdout was:\n{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
     assert!(
         stderr.contains("MEMORY CEILING REACHED"),
         "child died without the ceiling message; stderr was:\n{}",
@@ -69,4 +64,30 @@ fn crossing_the_ceiling_aborts_with_a_legible_message() {
         "the message must name the knob that changes it; stderr was:\n{}",
         stderr
     );
+    assert!(stderr.contains("ceiling 64 MB"), "wrong limit: {stderr}");
+
+    #[cfg(windows)]
+    {
+        let detached = run_child("detached");
+        assert!(detached.stderr.is_empty());
+    }
+}
+
+fn run_child(mode: &str) -> std::process::Output {
+    let exe = std::env::current_exe().expect("test binary path");
+    let output = Command::new(exe)
+        .arg("crossing_the_ceiling_aborts_with_a_legible_message")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(CHILD_MARKER, mode)
+        .env("VERUM_MEMORY_CEILING_MB", "64")
+        .output()
+        .expect("spawn child");
+
+    assert_eq!(
+        output.status.code(),
+        Some(verum_common::memory_budget::EXIT_CODE_MEMORY_CEILING),
+        "unexpected child termination: {output:?}"
+    );
+    output
 }

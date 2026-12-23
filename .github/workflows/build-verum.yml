@@ -100,6 +100,18 @@ jobs:
         with:
           shared-key: release-${{ matrix.triple }}
 
+      # A host proc macro is a DLL. A metadata-only check misses unresolved
+      # symbols in its dependencies. Exercise the allocator before the CLI bake.
+      - name: Link Windows host proc macro and check memory ceiling
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          target="${{ matrix.triple }}"
+          cargo build --release --locked -p verum_ast_derive --target "$target"
+          cargo test --locked -p verum_common --test memory_ceiling_aborts --target "$target"
+
       - name: Build verum
         shell: bash
         env:
