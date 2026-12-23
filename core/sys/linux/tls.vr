@@ -228,7 +228,24 @@ implement Eq for ThreadLocalError {}
 /// * `Result.Ok(())` - TLS initialized successfully
 /// * `Result.Err(ThreadLocalError)` - Initialization failed
 public fn init_main_thread_tls() -> Result<(), ThreadLocalError> {
-    init_thread_tls_with_size(DEFAULT_TLS_SIZE)
+    init_thread_tls_with_size(DEFAULT_TLS_SIZE as USize)
+}
+
+// mmap and pointer offsets use signed Int on both Linux targets.
+// Round the available space down before touching the requested size.
+fn checked_tls_payload_size(tls_size: USize, fixed_size: USize) -> Result<USize, ThreadLocalError> {
+    let alignment: USize = TLS_ALIGN as USize;
+    let limit: USize = Int.MAX as USize;
+    if fixed_size > limit {
+        return Result.Err(ThreadLocalError.InvalidSize { size: tls_size });
+    }
+    let available: USize = limit - fixed_size;
+    let largest: USize = available - (available % alignment);
+    if tls_size > largest {
+        return Result.Err(ThreadLocalError.InvalidSize { size: tls_size });
+    }
+    let padding: USize = (alignment - (tls_size % alignment)) % alignment;
+    Result.Ok(tls_size + padding)
 }
 
 /// Initialize TLS with custom TLS data size.
@@ -237,13 +254,11 @@ public fn init_main_thread_tls() -> Result<(), ThreadLocalError> {
 /// # Arguments
 /// * `tls_size` - Size of TLS data segment (will be rounded up to alignment)
 public fn init_thread_tls_with_size(tls_size: USize) -> Result<(), ThreadLocalError> {
-    // Round up to alignment
-    let aligned_tls_size = (tls_size + TLS_ALIGN - 1) & !(TLS_ALIGN - 1);
-
-    // Calculate total size: TCB + TLS data + context slots
-    let tcb_size = ThreadControlBlock.size;
-    let ctx_size = RawContextSlots.size;
-    let total_size = tcb_size + aligned_tls_size + ctx_size;
+    let tcb_size: USize = ThreadControlBlock.size as USize;
+    let ctx_size: USize = RawContextSlots.size as USize;
+    let fixed_size: USize = tcb_size + ctx_size;
+    let aligned_tls_size: USize = checked_tls_payload_size(tls_size, fixed_size)?;
+    let total_size: USize = aligned_tls_size + fixed_size;
 
     // Allocate memory via mmap (anonymous, private)
     // A METHOD CALL ON AN ASSOCIATED CONST DOES NOT COMPILE (T1337):
@@ -345,7 +360,7 @@ public fn init_thread_tls_with_size(tls_size: USize) -> Result<(), ThreadLocalEr
 
 /// Returns a pointer suitable for CLONE_SETTLS argument.
 public fn create_thread_tls(stack_size: USize) -> Result<&unsafe ThreadControlBlock, ThreadLocalError> {
-    init_thread_tls_with_size(DEFAULT_TLS_SIZE)?;
+    init_thread_tls_with_size(DEFAULT_TLS_SIZE as USize)?;
     get_current_tcb()
 }
 
