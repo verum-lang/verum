@@ -6,6 +6,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
+struct DecodedBase {
+    content_hash: u64,
+    bytes: List<u8>,
+}
+
 struct DecodedPage {
     anchor: usize,
     rows: Vec<(usize, Range<usize>)>,
@@ -17,7 +22,7 @@ struct DecodedPage {
 /// once per member (up to 64x per archive walk).
 #[derive(Default)]
 pub(super) struct PageCache {
-    bases: RwLock<HashMap<usize, Arc<List<u8>>>>,
+    bases: RwLock<HashMap<usize, Arc<DecodedBase>>>,
     pages: RwLock<HashMap<usize, Arc<DecodedPage>>>,
 }
 
@@ -34,13 +39,9 @@ impl Clone for PageCache {
 }
 
 impl PageCache {
-    pub(super) fn clear(&self) {
-        if let Ok(mut bases) = self.bases.write() {
-            bases.clear();
-        }
-        if let Ok(mut pages) = self.pages.write() {
-            pages.clear();
-        }
+    pub(super) fn clear(&mut self) {
+        // Exclusive ownership also permits discarding poisoned cache entries.
+        *self = Self::default();
     }
 }
 use std::io::{self, ErrorKind};
@@ -415,6 +416,42 @@ fn leader(a: &VbcArchive, index: usize) -> io::Result<usize> {
     }
     Ok(id)
 }
+
+/// Cache hits avoid decompression. Payload mutation invalidates all
+/// decoded data, but the public index can change independently.
+fn verified_base(a: &VbcArchive, anchor: usize) -> io::Result<Arc<DecodedBase>> {
+    let expected = a
+        .index
+        .get(anchor)
+        .ok_or_else(|| bad("missing frame index"))?
+        .content_hash;
+    let bases = &a.module_data.cache.bases;
+    if let Some(base) = bases
+        .read()
+        .ok()
+        .and_then(|entries| entries.get(&anchor).cloned())
+    {
+        if base.content_hash != expected {
+            return Err(bad("incorrect archive frame fingerprint"));
+        }
+        return Ok(base);
+    }
+    let (FRAME, frame) = entry(a, anchor)? else {
+        return Err(bad("invalid archive base"));
+    };
+    if !(MIN_MATCH..=MAX_BASE).contains(&frame_size(frame)?) {
+        return Err(bad("archive base exceeds budget"));
+    }
+    let base = Arc::new(DecodedBase {
+        content_hash: expected,
+        bytes: checked_frame(a, anchor, frame)?,
+    });
+    if let Ok(mut entries) = bases.write() {
+        entries.insert(anchor, Arc::clone(&base));
+    }
+    Ok(base)
+}
+
 pub(super) fn decode(a: &VbcArchive, index: usize) -> io::Result<List<u8>> {
     let (tag, bytes) = entry(a, index)?;
     let page = match tag {
@@ -428,43 +465,45 @@ pub(super) fn decode(a: &VbcArchive, index: usize) -> io::Result<List<u8>> {
         FOLLOWER => leader(a, index)?,
         _ => return Err(bad("invalid page tag")),
     };
-    if let Some(cached_page) = a
-        .compact_cache
+    let cached = a
+        .module_data
+        .cache
         .pages
         .read()
         .ok()
-        .and_then(|map| map.get(&page).cloned())
-    {
-        let offset = index - page;
-        let (size, range) = cached_page
-            .rows
-            .get(offset)
-            .cloned()
-            .ok_or_else(|| bad("missing cached patch"))?;
-        let base = if let Some(cached_base) = a
-            .compact_cache
-            .bases
-            .read()
-            .ok()
-            .and_then(|map| map.get(&cached_page.anchor).cloned())
-        {
-            cached_base
-        } else {
-            let (FRAME, frame) = entry(a, cached_page.anchor)? else {
-                return Err(bad("invalid archive base"));
-            };
-            if !(MIN_MATCH..=MAX_BASE).contains(&frame_size(frame)?) {
-                return Err(bad("archive base exceeds budget"));
+        .and_then(|pages| pages.get(&page).cloned());
+    let (decoded, base) = match cached {
+        Some(decoded) => {
+            let base = verified_base(a, decoded.anchor)?;
+            (decoded, base)
+        }
+        None => {
+            let (decoded, base) = decode_page(a, page, index)?;
+            let decoded = Arc::new(decoded);
+            if let Ok(mut pages) = a.module_data.cache.pages.write() {
+                pages.insert(page, Arc::clone(&decoded));
             }
-            let decoded = Arc::new(checked_frame(a, cached_page.anchor, frame)?);
-            if let Ok(mut bases) = a.compact_cache.bases.write() {
-                bases.insert(cached_page.anchor, Arc::clone(&decoded));
-            }
-            decoded
-        };
-        return apply(&base, &cached_page.patches[range], size, a.header.version_minor);
-    }
+            (decoded, base)
+        }
+    };
+    let (size, range) = decoded
+        .rows
+        .get(index - page)
+        .cloned()
+        .ok_or_else(|| bad("missing patch"))?;
+    apply(
+        &base.bytes,
+        &decoded.patches[range],
+        size,
+        a.header.version_minor,
+    )
+}
 
+fn decode_page(
+    a: &VbcArchive,
+    page: usize,
+    index: usize,
+) -> io::Result<(DecodedPage, Arc<DecodedBase>)> {
     let (PAGE, bytes) = entry(a, page)? else {
         return Err(bad("expected page owner"));
     };
@@ -502,42 +541,18 @@ pub(super) fn decode(a: &VbcArchive, index: usize) -> io::Result<List<u8>> {
         rows.push((size, end..next));
         end = next;
     }
-    let base = if let Some(cached_base) = a
-        .compact_cache
-        .bases
-        .read()
-        .ok()
-        .and_then(|map| map.get(&anchor).cloned())
-    {
-        cached_base
-    } else {
-        let (FRAME, frame) = entry(a, anchor)? else {
-            return Err(bad("invalid archive base"));
-        };
-        if !(MIN_MATCH..=MAX_BASE).contains(&frame_size(frame)?) {
-            return Err(bad("archive base exceeds budget"));
-        }
-        let decoded = Arc::new(checked_frame(a, anchor, frame)?);
-        if let Ok(mut bases) = a.compact_cache.bases.write() {
-            bases.insert(anchor, Arc::clone(&decoded));
-        }
-        decoded
-    };
+    // Check the declared anchor before allocating space for patch expansion.
+    let base = verified_base(a, anchor)?;
     let patches = zstd::bulk::decompress(payload, end)?;
     if patches.len() != end {
         return Err(bad("invalid page size"));
     }
-    let (size, range) = rows
-        .get(index - page)
-        .cloned()
-        .ok_or_else(|| bad("missing patch"))?;
-    let decoded_page = Arc::new(DecodedPage {
-        anchor,
-        rows,
-        patches,
-    });
-    if let Ok(mut pages) = a.compact_cache.pages.write() {
-        pages.insert(page, Arc::clone(&decoded_page));
-    }
-    apply(&base, &decoded_page.patches[range], size, a.header.version_minor)
+    Ok((
+        DecodedPage {
+            anchor,
+            rows,
+            patches,
+        },
+        base,
+    ))
 }

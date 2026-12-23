@@ -438,6 +438,36 @@ pub fn member_hash(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(blake3::hash(bytes).as_bytes()[..8].try_into().unwrap())
 }
 
+/// Payload bytes own their decoded views. Granting exclusive access to
+/// any frame retires the cache before the caller can edit an anchor, a
+/// page or any of its external references. Swapping this entire value moves
+/// the cache with its bytes. The independently editable index is checked
+/// against the cached base on every access.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ArchiveFrames {
+    frames: verum_common::List<verum_common::List<u8>>,
+    #[cfg(feature = "compression")]
+    #[serde(skip)]
+    cache: compact::PageCache,
+}
+
+impl std::ops::Deref for ArchiveFrames {
+    type Target = verum_common::List<verum_common::List<u8>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.frames
+    }
+}
+
+impl std::ops::DerefMut for ArchiveFrames {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        #[cfg(feature = "compression")]
+        self.cache.clear();
+        &mut self.frames
+    }
+}
+
 /// VBC Archive - a collection of VBC modules
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VbcArchive {
@@ -446,11 +476,7 @@ pub struct VbcArchive {
     /// Module index
     pub index: Vec<ModuleEntry>,
     /// Serialized module data (in archive order)
-    pub module_data: Vec<Vec<u8>>,
-    /// Per-archive cache of verified compact base frames and patch pages.
-    #[cfg(feature = "compression")]
-    #[serde(skip)]
-    compact_cache: compact::PageCache,
+    pub module_data: ArchiveFrames,
 }
 
 impl VbcArchive {
@@ -459,9 +485,7 @@ impl VbcArchive {
         Self {
             header: ArchiveHeader::new(),
             index: Vec::new(),
-            module_data: Vec::new(),
-            #[cfg(feature = "compression")]
-            compact_cache: compact::PageCache::default(),
+            module_data: ArchiveFrames::default(),
         }
     }
 
@@ -470,9 +494,7 @@ impl VbcArchive {
         Self {
             header: ArchiveHeader::stdlib(),
             index: Vec::new(),
-            module_data: Vec::new(),
-            #[cfg(feature = "compression")]
-            compact_cache: compact::PageCache::default(),
+            module_data: ArchiveFrames::default(),
         }
     }
 
@@ -570,8 +592,7 @@ impl VbcArchive {
         }
         #[cfg(feature = "compression")]
         if let Some(frames) = compact::pack(self)? {
-            self.compact_cache.clear();
-            self.module_data = frames.into_iter().map(Into::into).collect();
+            *self.module_data = frames;
             self.header.version_minor = ARCHIVE_VERSION_MINOR;
             self.header.flags.insert(ArchiveFlags::SHARED_BASE);
             self.update_layout();
@@ -583,7 +604,7 @@ impl VbcArchive {
     fn update_layout(&mut self) {
         self.header.module_count = self.index.len() as u32;
         let mut offset = ARCHIVE_HEADER_SIZE as u64;
-        for (entry, data) in self.index.iter_mut().zip(&self.module_data) {
+        for (entry, data) in self.index.iter_mut().zip(self.module_data.iter()) {
             entry.data_offset = offset;
             entry.data_size = data.len() as u64;
             offset += entry.data_size;
@@ -744,7 +765,7 @@ impl ArchiveBuilder {
             content_hash,
             dependencies: dep_indices,
         });
-        self.archive.module_data.push(stored_data);
+        self.archive.module_data.push(stored_data.into());
         self.name_to_index.insert(name.to_string(), index);
 
         Ok(index)
@@ -797,7 +818,7 @@ impl ArchiveBuilder {
             content_hash,
             dependencies: dep_indices,
         });
-        self.archive.module_data.push(compressed_data);
+        self.archive.module_data.push(compressed_data.into());
         self.name_to_index.insert(name.to_string(), index);
 
         Ok(index)
@@ -910,7 +931,7 @@ pub fn write_archive<W: Write>(archive: &VbcArchive, mut writer: W) -> io::Resul
     writer.write_all(&encoded_index_size(&archive.index).to_le_bytes())?;
 
     // Write module data
-    for data in &archive.module_data {
+    for data in archive.module_data.iter() {
         writer.write_all(data)?;
     }
 
@@ -1184,20 +1205,21 @@ pub fn read_archive<R: Read + Seek>(mut reader: R) -> io::Result<VbcArchive> {
 
     // Read module data. `module_count` and per-entry `data_size`
     // already bounded above.
-    let mut module_data = Vec::with_capacity(module_count as usize);
+    let mut frames = verum_common::List::with_capacity(module_count as usize);
     for entry in &index {
         reader.seek(SeekFrom::Start(entry.data_offset))?;
         let mut data = vec![0u8; entry.data_size as usize];
         reader.read_exact(&mut data)?;
-        module_data.push(data);
+        frames.push(data.into());
     }
 
     Ok(VbcArchive {
         header,
         index,
-        module_data,
-        #[cfg(feature = "compression")]
-        compact_cache: compact::PageCache::default(),
+        module_data: ArchiveFrames {
+            frames,
+            ..Default::default()
+        },
     })
 }
 
