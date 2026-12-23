@@ -101,6 +101,47 @@ fn a_contextual_parameter_keeps_its_own_input_contract() {
 }
 
 #[test]
+fn callable_annotations_share_primitive_identity_with_declared_signatures() {
+    // A variant stored in a record exercises the same inward checking path
+    // as an exported callback, without depending on an installed archive.
+    for source in [
+        "type Entry is Unary(fn(UInt64) -> UInt64) | Missing;
+         type Export is { public entry: Entry };
+         fn pack() -> Export { Export { entry: Entry.Unary(move |n: USize| n) } }",
+        "fn direct() -> fn(UInt64) -> UInt64 { |n: USize| n }",
+        "fn output() -> fn(UInt64) -> UInt64 { |n: UInt64| -> USize { n } }",
+        "fn inverse() -> fn(USize) -> USize { |n: UInt64| -> UInt64 { n } }",
+        "fn borrowed() -> fn(&UInt64) -> Bool { |n: &USize| true }",
+        "fn apply<F: fn(UInt64) -> UInt64>(f: F, n: UInt64) -> UInt64 { f(n) }
+         fn pass(n: UInt64) -> UInt64 { apply(|x: USize| x, n) }",
+    ] {
+        let (errors, _, _) = check(source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+}
+
+#[test]
+fn callable_identity_rejects_numeric_coercions_and_shadowed_builtins() {
+    for source in [
+        "fn narrow() -> fn(UInt64) -> Bool { |n: UInt32| true }",
+        "fn signed() -> fn(UInt64) -> Bool { |n: Int64| true }",
+        "fn borrowed() -> fn(&UInt64) -> Bool { |n: &UInt32| true }",
+        "fn writable() -> fn(&UInt64) -> Bool { |n: &mut USize| true }",
+        "fn output() -> fn(UInt32) -> UInt64 { |n: UInt32| -> UInt32 { n } }",
+        "type USize is { raw: UInt64 };
+         fn nominal() -> fn(UInt64) -> Bool { |n: USize| true }",
+    ] {
+        let (errors, _, _) = check(source);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("expected") && error.contains("UInt64")),
+            "missing callback mismatch for {source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn a_universal_callback_cannot_choose_a_concrete_input_or_result() {
     let accept = "fn apply(f: fn<A>(A) -> A) -> Int { f(7) }";
     for callback in ["|v: Int| v", "|v| 7", "|v| -> Int { 7 }"] {

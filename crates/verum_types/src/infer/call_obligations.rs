@@ -831,6 +831,17 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Source annotations can preserve a primitive spelling (e.g. USize)
+    /// where a declaration interface carries its canonical identity (UInt64).
+    /// Resolve exact equality through the declaration registry, including
+    /// scalar occurrences inside references and other type applications.
+    /// Numeric unification alone also accepts changes of width or signedness.
+    fn call_type_bound_holds(&self, actual: &Type, bound: &Type) -> bool {
+        self.subtyping.is_subtype(actual, bound)
+            || self.check_protocol_coercion(actual, bound)
+            || self.protocol_checker.read().types_structurally_equal(actual, bound)
+    }
+
     pub(super) fn check_call_type_bound(
         &mut self,
         actual: &Type,
@@ -898,9 +909,7 @@ impl TypeChecker {
             }
             return Ok(());
         }
-        if self.subtyping.is_subtype(&actual, &bound)
-            || self.check_protocol_coercion(&actual, &bound)
-        {
+        if self.call_type_bound_holds(&actual, &bound) {
             return Ok(());
         }
         // A callable bound permits invoking F, not identifying universal F
@@ -919,9 +928,7 @@ impl TypeChecker {
         // proof of compatibility (e.g. nested callable property contracts).
         let actual = self.unifier.try_apply(&actual, span)?;
         let bound = self.unifier.try_apply(&bound, span)?;
-        if self.subtyping.is_subtype(&actual, &bound)
-            || self.check_protocol_coercion(&actual, &bound)
-        {
+        if self.call_type_bound_holds(&actual, &bound) {
             Ok(())
         } else {
             Err(TypeError::Mismatch {
