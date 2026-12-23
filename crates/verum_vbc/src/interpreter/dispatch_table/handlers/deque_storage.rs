@@ -202,7 +202,7 @@ pub(super) fn access(
             place.capabilities
         };
         let data = ring.data.cast();
-        let extent = super::cbgr::bridge_extent(state, data as usize);
+        let extent = super::cbgr::bridge_projection_extent(state, data as usize)?;
         let view = state.heap.project_sequence(
             place.value.as_ptr::<u8>() as usize,
             0,

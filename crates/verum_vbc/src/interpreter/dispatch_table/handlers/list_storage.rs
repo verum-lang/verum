@@ -128,7 +128,8 @@ impl Storage {
         } else {
             heap::ProjectionEncoding::Value
         };
-        let raw_extent = super::cbgr::bridge_extent(state, self.data as usize);
+        let raw_extent = super::cbgr::bridge_projection_extent(state, self.data as usize)
+            .map_err(|_| invalid("List storage backing has no live allocation extent"))?;
         state.heap.project_sequence(
             self.owner, 2, self.backing, self.data, raw_extent, self.len, encoding, capabilities,
         )

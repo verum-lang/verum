@@ -141,6 +141,13 @@ pub(super) fn borrow_live_heap_slot(
 ) -> InterpreterResult<Value> {
     use crate::interpreter::InterpreterError;
     use verum_common::layout::{ALLOCATION_HEADER_CAPABILITIES_OFFSET, ALLOCATION_HEADER_SIZE};
+    if super::cbgr::bridge_projection_extent(state, address)?
+        .is_none_or(|(base, extent)| base != address || extent < len)
+    {
+        return Err(InterpreterError::InvalidOperand {
+            message: "Heap borrow requires a complete live allocation".into(),
+        });
+    }
     let header = address - ALLOCATION_HEADER_SIZE as usize;
     // SAFETY: the caller verified that address is the base of a live CBGR allocation.
     let caps =

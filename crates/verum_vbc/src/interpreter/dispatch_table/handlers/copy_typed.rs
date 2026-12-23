@@ -365,7 +365,8 @@ fn counter(
                 ));
             }
             if last {
-                let (owner, len) = super::cbgr::bridge_extent(state, slot as usize)
+                let (owner, len) = super::cbgr::bridge_projection_extent(state, slot as usize)
+                    .map_err(preparation_error)?
                     .ok_or_else(|| invalid("retained counter allocation disappeared"))?;
                 return state
                     .heap

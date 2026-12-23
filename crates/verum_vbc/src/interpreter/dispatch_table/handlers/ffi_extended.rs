@@ -656,8 +656,8 @@ fn ffi_extended_body(
                 // Value slot here. Foreign layouts and plain word pointers
                 // keep their native representation, even for tag-like bits.
                 if scalar.is_none() && matches!(storage, FieldAddressStorage::Headerless) {
-                    let (allocation, len) = super::cbgr::bridge_extent(state, owner)
-                        .expect("live allocation established by bridge_extent_room");
+                    let (allocation, len) = super::cbgr::bridge_projection_extent(state, owner)?
+                        .expect("physical allocation bounds established by bridge_extent_room");
                     state.heap.expose_raw_field(allocation, len, owner - allocation + offset)?;
                 }
                 (obj_ptr.wrapping_add(offset), true)
@@ -2359,6 +2359,9 @@ pub(super) fn cbgr_user_invalidate(state: &mut InterpreterState, user: i64) -> O
         (&*((header_addr + l::ALLOCATION_HEADER_GENERATION_OFFSET as usize) as *const AtomicU32))
             .store(verum_common::cbgr::GEN_UNALLOCATED, Ordering::SeqCst);
     }
+    // Raw projection tickets carry no generation snapshot. Retire them now
+    // while retaining physical storage for outstanding guards and drop.
+    state.heap.revoke_projections(user as usize);
     Some(header_addr)
 }
 
@@ -2393,7 +2396,6 @@ pub(super) fn cbgr_user_deallocate(state: &mut InterpreterState, user: i64) {
         return;
     };
     state.cbgr_allocations.remove(&header_addr);
-    state.heap.revoke_projections(user as usize);
     state.heap_cell_elements.remove(&(user as usize));
     state.source_heap_slots.remove(&(user as usize));
     state.cbgr_bridge_extents.remove(&(user as usize));

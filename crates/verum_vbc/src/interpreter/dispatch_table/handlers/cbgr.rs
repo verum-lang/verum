@@ -483,7 +483,8 @@ pub(super) fn bridge_extent_room(
     Some(len - (addr - user))
 }
 
-/// Base and extent of the live raw allocation containing an address.
+/// Physical bounds only. A retired allocation remains present until guards
+/// have drained and the allocator can release it.
 pub(super) fn bridge_extent(state: &InterpreterState, addr: usize) -> Option<(usize, usize)> {
     let (&user, &len) = state.cbgr_bridge_extents.range(..=addr).next_back()?;
     let offset = addr.checked_sub(user)?;
@@ -491,6 +492,27 @@ pub(super) fn bridge_extent(state: &InterpreterState, addr: usize) -> Option<(us
         return None;
     }
     Some((user, len))
+}
+
+/// An address outside the bridge may have a managed owner. A retired
+/// bridge allocation must instead fail before a new ticket can be issued.
+/// Look up the header at the base even when a sequence starts inside it.
+/// Registered foreign extents have no CBGR header and retain their bounds.
+pub(super) fn bridge_projection_extent(
+    state: &InterpreterState,
+    addr: usize,
+) -> InterpreterResult<Option<(usize, usize)>> {
+    let Some((base, len)) = bridge_extent(state, addr) else {
+        return Ok(None);
+    };
+    if super::ffi_extended::cbgr_user_header_generation(state, base as i64)
+        .is_some_and(|(generation, _)| generation == verum_common::cbgr::GEN_UNALLOCATED)
+    {
+        return Err(InterpreterError::InvalidOperand {
+            message: "cannot borrow a retired bridge allocation".into(),
+        });
+    }
+    Ok(Some((base, len)))
 }
 
 /// Why [`bridge_extent_room`] answered `None` — TRACE ONLY.
@@ -2693,7 +2715,7 @@ fn cbgr_extended_body(
             let reference = if state.heap.contains(ptr.cast()) && !header.type_id.is_list_like() {
                 let offset = index as usize * std::mem::size_of::<Value>();
                 state.heap.project_object_field(ptr as usize, offset, receiver.capabilities)?
-            } else if let Some((base, extent)) = bridge_extent(state, elem_ptr as usize) {
+            } else if let Some((base, extent)) = bridge_projection_extent(state, elem_ptr as usize)? {
                 state.heap.project_raw_slot(base, extent, elem_ptr as usize - base, receiver.capabilities)?
             } else {
                 return Err(InterpreterError::InvalidOperand {
@@ -2760,8 +2782,10 @@ fn cbgr_extended_body(
                 })?;
             if let Some(slot) = super::cbgr_helpers::raw_record_field_slot(state, base_val, field_offset)? {
                 let address = slot as usize;
-                let (owner, len) = bridge_extent(state, address)
-                    .expect("raw_record_field_slot established a live allocation");
+                let (owner, len) = bridge_projection_extent(state, address)?
+                    .ok_or_else(|| InterpreterError::InvalidOperand {
+                        message: "RefField: missing backing allocation for raw field".into(),
+                    })?;
                 let reference = state.heap.project_raw_slot(
                     owner, len, address - owner, capabilities,
                 )?;

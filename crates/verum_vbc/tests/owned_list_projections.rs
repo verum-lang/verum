@@ -693,6 +693,68 @@ fn raw_invalidation_retires_existing_and_new_sequence_projections() {
 }
 
 #[test]
+fn retirement_of_an_interior_byte_list_is_local_and_survives_reallocation() {
+    fn attach(vm: &mut Interpreter, owner: &Object) -> Value {
+        let raw = call(vm, "allocate", &[Value::from_i64(4), Value::from_i64(8)]).unwrap();
+        let address = raw.as_i64() as *mut u8;
+        assert!(!address.is_null());
+        // SAFETY: AllocateUser supplied four bytes. The three initialized
+        // elements start one byte into it. The List owns three Value fields.
+        unsafe {
+            address.cast::<[u8; 4]>().write([0, 11, 42, 99]);
+            owner
+                .data_ptr()
+                .cast::<Value>()
+                .add(2)
+                .write(Value::from_i64(raw.as_i64() + 1));
+        }
+        raw
+    }
+
+    let mut vm = fixture();
+    let (owner, _) = list(&mut vm, true);
+    let (other, _) = list(&mut vm, true);
+    let raw = attach(&mut vm, &owner);
+    let neighbor = attach(&mut vm, &other);
+    let span = full(&mut vm, &owner, true);
+    let reference = element(&mut vm, span, 1);
+    let unaffected = full(&mut vm, &other, false);
+    let index = Value::from_i64(1);
+    assert_eq!(call(&mut vm, "read", &[reference]).unwrap().try_as_i64(), Some(42));
+
+    call(&mut vm, "invalidate", &[raw]).unwrap();
+    let base = raw.as_i64() as usize;
+    assert_eq!(vm.state.cbgr_bridge_extents.get(&base), Some(&4));
+    stale(call(&mut vm, "write", &[reference, Value::from_i64(73)]).unwrap_err());
+    stale(call(&mut vm, "get", &[span, index]).unwrap_err());
+    let error = call(
+        &mut vm,
+        "shared_element",
+        &[Value::from_ptr(owner.as_ptr()), index],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, InterpreterError::Panic { ref message }
+            if message == "List storage backing has no live allocation extent"),
+        "{error:?}"
+    );
+    assert_eq!(call(&mut vm, "get", &[unaffected, index]).unwrap().try_as_i64(), Some(42));
+
+    call(&mut vm, "free", &[raw]).unwrap();
+    assert!(!vm.state.cbgr_bridge_extents.contains_key(&base));
+    // A same-sized allocation may reuse the address. Correctness must not
+    // depend on which address the host allocator selects.
+    let replacement = attach(&mut vm, &owner);
+    let live = full(&mut vm, &owner, true);
+    assert_ne!(live.bits(), span.bits());
+    assert_eq!(call(&mut vm, "get", &[live, index]).unwrap().try_as_i64(), Some(42));
+    stale(call(&mut vm, "read", &[reference]).unwrap_err());
+    stale(call(&mut vm, "get", &[span, index]).unwrap_err());
+    call(&mut vm, "free", &[replacement]).unwrap();
+    call(&mut vm, "free", &[neighbor]).unwrap();
+}
+
+#[test]
 fn method_calls_preserve_sequence_tickets_and_subview_offsets() {
     for bytes in [false, true] {
         let mut vm = fixture();
