@@ -1052,6 +1052,22 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::TensorExtended { sub_op, operands }
+                if matches!(
+                    crate::instruction::TensorSubOpcode::from_byte(*sub_op),
+                    Some(crate::instruction::TensorSubOpcode::Arange
+                        | crate::instruction::TensorSubOpcode::Linspace)
+                ) =>
+            {
+                match crate::encoding::decode_tensor_range_operands(operands, &mut 0) {
+                    Ok(registers) => {
+                        for reg in registers {
+                            self.check_reg(reg, max_reg, &func_name);
+                        }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::TensorExtended { sub_op, operands }
                 if *sub_op == crate::instruction::TensorSubOpcode::GetElementFromArgs as u8 =>
             {
                 match crate::encoding::decode_tensor_scalar_operands(operands, &mut 0) {

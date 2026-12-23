@@ -4643,6 +4643,9 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     Some(TensorSubOpcode::GetElementFromArgs) => {
                         crate::encoding::decode_tensor_scalar_operands(&operands, &mut 0)?;
                     }
+                    Some(TensorSubOpcode::Arange | TensorSubOpcode::Linspace) => {
+                        crate::encoding::decode_tensor_range_operands(&operands, &mut 0)?;
+                    }
                     Some(op) if let Some(layout) = crate::encoding::RdmaLayout::tensor(op) => {
                         layout.decode(&operands, &mut 0)?;
                     }

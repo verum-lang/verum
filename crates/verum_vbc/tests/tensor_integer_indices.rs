@@ -71,11 +71,11 @@ fn index_vector_preserves_integral_bits_and_rejects_invalid_reads() {
                 take(tail, 2) == ~0 as USize { 1 } else { 0 }
         }
         fn selected() -> USize {
-            let values = @vbc(TENSOR_ARANGE, -1.0, 3.0, 1.0, 1);
+            let values = @vbc(TENSOR_ARANGE, -1.0, 3.0, 1.0, 0);
             @vbc(TENSOR_INDEX_VALUE, @vbc(TENSOR_ARGMAX, values, -1), 0)
         }
         fn wrong_dtype() -> USize {
-            @vbc(TENSOR_INDEX_VALUE, @vbc(TENSOR_ARANGE, 0.0, 3.0, 1.0, 1), 0)
+            @vbc(TENSOR_INDEX_VALUE, @vbc(TENSOR_ARANGE, 0.0, 3.0, 1.0, 0), 0)
         }
         fn outside() -> USize {
             let values: [USize; 2] = [2, 5];

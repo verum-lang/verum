@@ -2069,79 +2069,76 @@ pub fn tensor_clone(src: &TensorHandle) -> Option<TensorHandle> {
     Some(result)
 }
 
+/// Validate dimensions and scalar inputs before converting a floating point
+/// extent or allocating. This separates a bad range from allocator failure.
+pub(super) struct TensorRange {
+    start: f64,
+    step: f64,
+    count: usize,
+    dtype: DType,
+}
+
+impl TensorRange {
+    fn limit(dtype: DType) -> Option<usize> {
+        matches!(dtype, DType::F32 | DType::F64)
+            .then(|| TensorData::MAX_TENSOR_ALLOC / dtype.size())
+    }
+
+    pub(super) fn arange(start: f64, end: f64, step: f64, dtype: DType) -> Option<Self> {
+        if !start.is_finite() || !end.is_finite() || !step.is_finite() || step == 0.0 {
+            return None;
+        }
+        let count = ((end - start) / step).ceil();
+        if !(1.0..=Self::limit(dtype)? as f64).contains(&count) {
+            return None;
+        }
+        Some(Self { start, step, count: count as usize, dtype })
+    }
+
+    pub(super) fn linspace(start: f64, end: f64, count: usize, dtype: DType) -> Option<Self> {
+        if !start.is_finite() || !end.is_finite() || !(1..=Self::limit(dtype)?).contains(&count) {
+            return None;
+        }
+        let step = if count == 1 { 0.0 } else { (end - start) / (count - 1) as f64 };
+        step.is_finite().then_some(Self { start, step, count, dtype })
+    }
+
+    pub(super) fn materialize(self) -> Option<TensorHandle> {
+        let Self { start, step, count, dtype } = self;
+        let mut result = TensorHandle::zeros(&[count], dtype)?;
+        // Compute from the element index, avoiding accumulated rounding error.
+        let value = |i: usize| start + step * i as f64;
+        // SAFETY: the nonempty, newly allocated CPU tensor is unaliased and
+        // contains exactly count contiguous elements of the matching dtype.
+        unsafe {
+            match dtype {
+                DType::F32 => {
+                    let ptr = result.data_ptr_f32_mut();
+                    for i in 0..count {
+                        *ptr.add(i) = value(i) as f32;
+                    }
+                }
+                DType::F64 => {
+                    let ptr = result.data_ptr_f64_mut();
+                    for i in 0..count {
+                        *ptr.add(i) = value(i);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(result)
+    }
+}
+
 /// Creates a tensor with values from start to end (exclusive).
 pub fn tensor_arange(start: f64, end: f64, step: f64, dtype: DType) -> Option<TensorHandle> {
-    if step == 0.0 {
-        return None;
-    }
-
-    let n = ((end - start) / step).ceil() as usize;
-    if n == 0 {
-        return None;
-    }
-
-    let result = TensorHandle::zeros(&[n], dtype)?;
-    let data = result.data.as_ref()?;
-
-    // SAFETY: data pointer is valid for n elements
-    unsafe {
-        let ptr = (*data.as_ptr()).as_mut_ptr();
-        match dtype {
-            DType::F32 => {
-                let d = ptr as *mut f32;
-                for i in 0..n {
-                    *d.add(i) = (start + step * i as f64) as f32;
-                }
-            }
-            DType::F64 => {
-                let d = ptr as *mut f64;
-                for i in 0..n {
-                    *d.add(i) = start + step * i as f64;
-                }
-            }
-            _ => return None,
-        }
-    }
-
-    Some(result)
+    TensorRange::arange(start, end, step, dtype)?.materialize()
 }
 
 /// Creates a tensor with linearly spaced values.
 pub fn tensor_linspace(start: f64, end: f64, steps: usize, dtype: DType) -> Option<TensorHandle> {
-    if steps == 0 {
-        return None;
-    }
-
-    let result = TensorHandle::zeros(&[steps], dtype)?;
-    let data = result.data.as_ref()?;
-
-    let step = if steps == 1 {
-        0.0
-    } else {
-        (end - start) / (steps - 1) as f64
-    };
-
-    // SAFETY: data pointer is valid for steps elements
-    unsafe {
-        let ptr = (*data.as_ptr()).as_mut_ptr();
-        match dtype {
-            DType::F32 => {
-                let d = ptr as *mut f32;
-                for i in 0..steps {
-                    *d.add(i) = (start + step * i as f64) as f32;
-                }
-            }
-            DType::F64 => {
-                let d = ptr as *mut f64;
-                for i in 0..steps {
-                    *d.add(i) = start + step * i as f64;
-                }
-            }
-            _ => return None,
-        }
-    }
-
-    Some(result)
+    TensorRange::linspace(start, end, steps, dtype)?.materialize()
 }
 
 /// Concatenates row-major logical slices along an existing dimension.

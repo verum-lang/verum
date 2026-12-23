@@ -8960,90 +8960,20 @@ fn lower_instruction_impl<'ctx>(
         // Remaining instructions that map to existing implementations
         // ====================================================================
 
-        // Tensor individual instructions: delegate to LLVM IR runtime (tensor_ir.rs)
-        // ====================================================================
-        // Tensor creation/manipulation (#82): route through verum_tensor
-        // C-ABI runtime. The runtime is a thin shim over the host BLAS /
-        // tensor backend (verum_tensor crate). All ops use the uniform
-        // i64-only ABI: register values pass as Value bits, dtype passes
-        // as i64-encoded enum, shape vectors pass as `(ptr_i64, len_i64)`
-        // pairs pointing at a stack-allocated i64 array. The runtime
-        // returns an i64 tensor handle (or 0 on error).
-        //
-
-        // Optimisation hooks: each call site is annotated with the
-        // operation name via the LLVM call-site metadata so the
-        // optimiser can recognise tensor-handle-producing calls and
-        // fold trivial chains (e.g. `clone(reshape(x))` when shape is
-        // identity). The runtime shim guarantees `noalias` on the
-        // returned tensor, which lets LLVM hoist subsequent reads.
-        // ====================================================================
-        // Phase 4: TensorFull / TensorFromSlice AOT lowering arms
-        // deleted; canonical form `Instruction::TensorExtended` lowers
-        // via `lower_tensor_extended` (see line ~5359).
-        Instruction::TensorArange {
-            dst,
-            start,
-            end,
-            step,
-            dtype,
-        } => {
-            let i64_ty = ctx.types().i64_type();
-            let module = ctx.get_module();
-            let s = as_i64(ctx, ctx.get_register(start.0)?, "ar_start")?;
-            let e = as_i64(ctx, ctx.get_register(end.0)?, "ar_end")?;
-            let st = as_i64(ctx, ctx.get_register(step.0)?, "ar_step")?;
-            let dtype_val = i64_ty.const_int(*dtype as u64, false);
-            let fn_type = i64_ty.fn_type(&[i64_ty.into(); 4], false);
-            let f = module
-                .get_function("verum_tensor_arange")
-                .unwrap_or_else(|| module.add_function("verum_tensor_arange", fn_type, None));
-            let result = ctx
-                .builder()
-                .build_call(
-                    f,
-                    &[s.into(), e.into(), st.into(), dtype_val.into()],
-                    "tensor_arange",
-                )
-                .or_llvm_err()?
-                .try_as_basic_value()
-                .basic()
-                .unwrap_or_else(|| i64_ty.const_zero().into());
-            ctx.set_register(dst.0, result);
-            Ok(())
-        }
-
-        Instruction::TensorLinspace {
-            dst,
-            start,
-            end,
-            num,
-            dtype,
-        } => {
-            let i64_ty = ctx.types().i64_type();
-            let module = ctx.get_module();
-            let s = as_i64(ctx, ctx.get_register(start.0)?, "ls_start")?;
-            let e = as_i64(ctx, ctx.get_register(end.0)?, "ls_end")?;
-            let n = as_i64(ctx, ctx.get_register(num.0)?, "ls_num")?;
-            let dtype_val = i64_ty.const_int(*dtype as u64, false);
-            let fn_type = i64_ty.fn_type(&[i64_ty.into(); 4], false);
-            let f = module
-                .get_function("verum_tensor_linspace")
-                .unwrap_or_else(|| module.add_function("verum_tensor_linspace", fn_type, None));
-            let result = ctx
-                .builder()
-                .build_call(
-                    f,
-                    &[s.into(), e.into(), n.into(), dtype_val.into()],
-                    "tensor_linspace",
-                )
-                .or_llvm_err()?
-                .try_as_basic_value()
-                .basic()
-                .unwrap_or_else(|| i64_ty.const_zero().into());
-            ctx.set_register(dst.0, result);
-            Ok(())
-        }
+        // Structured ranges carry an immediate dtype and have no device
+        // register. Both instruction forms use the same typed CPU kernels.
+        Instruction::TensorArange { dst, start, end, step, dtype } => lower_tensor_range(
+            ctx,
+            super::tensor_ir::TensorRangeOp::Arange,
+            [*dst, *start, *end, *step],
+            *dtype,
+        ),
+        Instruction::TensorLinspace { dst, start, end, num, dtype } => lower_tensor_range(
+            ctx,
+            super::tensor_ir::TensorRangeOp::Linspace,
+            [*dst, *start, *end, *num],
+            *dtype,
+        ),
 
         Instruction::TensorRand { dst, shape, dtype } => {
             let i64_ty = ctx.types().i64_type();
@@ -40058,6 +39988,77 @@ fn lower_tensor_scalar<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8
     Ok(())
 }
 
+fn tensor_range_integer<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    reg: Reg,
+    role: &str,
+) -> Result<IntValue<'ctx>> {
+    let value = ctx.get_register(reg.0)?;
+    if ctx.is_bool_register(reg.0)
+        || !matches!(value, BasicValueEnum::IntValue(i) if (2..=64).contains(&i.get_type().get_bit_width()))
+        || scalar_reg_is_float(ctx, reg.0, value)
+        || ctx
+            .get_scalar_register_type(reg.0)
+            .and_then(TypeId::from_well_known_scalar_name)
+            .is_some_and(|ty| !ty.is_integer())
+    {
+        return Err(LlvmLoweringError::unsupported(format!(
+            "tensor range {role} requires an integer"
+        )));
+    }
+    as_i64(ctx, value, role)
+}
+
+fn lower_tensor_range<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    op: super::tensor_ir::TensorRangeOp,
+    [dst, start, end, last]: [Reg; 4],
+    dtype: verum_vbc::instruction::TensorDType,
+) -> Result<()> {
+    use super::tensor_ir::TensorRangeOp;
+    use verum_vbc::instruction::TensorDType;
+    if !matches!(dtype, TensorDType::F32 | TensorDType::F64) {
+        return Err(LlvmLoweringError::unsupported(
+            "tensor range requires a real dtype",
+        ));
+    }
+    if [start, end, last].iter().any(|reg| ctx.is_bool_register(reg.0)) {
+        return Err(LlvmLoweringError::unsupported("tensor range requires numeric operands"));
+    }
+    let start = tensor_indices::numeric_value(ctx, start)?;
+    let end = tensor_indices::numeric_value(ctx, end)?;
+    let final_arg: BasicMetadataValueEnum<'ctx> = match op {
+        TensorRangeOp::Arange => tensor_indices::numeric_value(ctx, last)?.into(),
+        TensorRangeOp::Linspace => tensor_range_integer(ctx, last, "count")?.into(),
+    };
+    let function = op.declare(ctx.get_module())?;
+    let storage = ctx
+        .builder()
+        .build_call(
+            function,
+            &[start.into(), end.into(), final_arg],
+            "tensor_range",
+        )
+        .or_llvm_err()?
+        .basic_value_or("tensor range storage")?
+        .into_int_value();
+    // The wire TensorDType and the runtime DType assign different float tags.
+    let result = if dtype == TensorDType::F32 {
+        let f32_tag = ctx
+            .types()
+            .i64_type()
+            .const_int(verum_vbc::dtype::DType::F32 as u64, false);
+        let output =
+            call_tensor_runtime_i64(ctx, "verum_tensor_cast", &[storage, f32_tag], "range_f32")?;
+        call_tensor_runtime_void(ctx, "verum_tensor_free", &[storage])?;
+        output
+    } else {
+        storage
+    };
+    ctx.set_register(dst.0, result.into());
+    Ok(())
+}
+
 fn unsupported_rdma(ctx: &FunctionContext<'_, '_>, mnemonic: &str) -> LlvmLoweringError {
     LlvmLoweringError::unsupported(format!(
         "{} at VBC instruction {} ({mnemonic}): native RDMA transport is unavailable. Remove this operation from the native execution path.",
@@ -40079,6 +40080,28 @@ fn lower_tensor_extended<'ctx>(
         | TensorSubOpcode::RdmaWrite | TensorSubOpcode::RdmaCheckValid)) = decoded
     {
         return Err(unsupported_rdma(ctx, op.mnemonic()));
+    }
+
+    // Range constructors use full register encodings, including the
+    // placement operand. Never synthesize a CPU device for a short envelope.
+    if let Some(op @ (TensorSubOpcode::Arange | TensorSubOpcode::Linspace)) = decoded {
+        use super::tensor_ir::TensorRangeOp;
+        let [dst, start, end, last, device] =
+            verum_vbc::encoding::decode_tensor_range_operands(operands, &mut 0)
+                .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
+        let device = tensor_range_integer(ctx, device, "device")?;
+        let cpu = ctx.builder()
+            .build_int_compare(IntPredicate::EQ, device, device.get_type().const_zero(), "tensor_cpu")
+            .or_llvm_err()?;
+        callable_lifecycle::guard(ctx, cpu, "tensor scalar factory requires the CPU device")?;
+        let op = if op == TensorSubOpcode::Arange {
+            TensorRangeOp::Arange
+        } else {
+            TensorRangeOp::Linspace
+        };
+        return lower_tensor_range(
+            ctx, op, [dst, start, end, last], verum_vbc::instruction::TensorDType::F64,
+        );
     }
 
     // Validate the complete variable-width envelope before legacy tensor
@@ -40902,30 +40925,6 @@ fn lower_tensor_extended<'ctx>(
         // ==================================================================
         // Tensor Creation & Utilities (0xE4-0xFF)
         // ==================================================================
-        Some(TensorSubOpcode::Arange) => {
-            let start = get_arg(ctx, 0)?;
-            let end = get_arg(ctx, 1)?;
-            let step = get_arg(ctx, 2)?;
-            let result = call_tensor_runtime_i64(
-                ctx,
-                "verum_tensor_arange_i",
-                &[start, end, step],
-                "arange",
-            )?;
-            ctx.set_register(dst_reg, result.into());
-        }
-        Some(TensorSubOpcode::Linspace) => {
-            let start = get_arg(ctx, 0)?;
-            let end = get_arg(ctx, 1)?;
-            let steps = get_arg(ctx, 2)?;
-            let result = call_tensor_runtime_i64(
-                ctx,
-                "verum_tensor_linspace_i",
-                &[start, end, steps],
-                "linsp",
-            )?;
-            ctx.set_register(dst_reg, result.into());
-        }
         Some(TensorSubOpcode::Rand) => {
             let shape = get_arg(ctx, 0)?;
             let dtype = get_arg(ctx, 1)?;

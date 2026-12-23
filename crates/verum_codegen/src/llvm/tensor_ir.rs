@@ -32,10 +32,12 @@ use verum_llvm::{AddressSpace, FloatPredicate, IntPredicate};
 
 mod components;
 mod index_vector;
+mod range;
 mod reduction;
 mod selection;
 mod slice;
 mod storage;
+pub(super) use range::TensorRangeOp;
 pub(super) use reduction::TensorResultOp;
 pub(super) use storage::geometry_function;
 
@@ -100,6 +102,7 @@ impl<'ctx> TensorIR<'ctx> {
 
         // Core tensor lifecycle
         self.emit_tensor_new(module)?;
+        self.emit_tensor_ranges(module)?;
         self.emit_tensor_fill(module)?;
         self.emit_tensor_fill_sequence(module)?;
         self.emit_tensor_from_data(module)?;
@@ -2957,7 +2960,6 @@ impl<'ctx> TensorIR<'ctx> {
             "verum_tensor_cumulative",
             "verum_tensor_masked_fill_i",
             "verum_tensor_arange_i",
-            "verum_tensor_linspace_i",
             "verum_tensor_broadcast_to",
         ];
         for name in stubs_i64_3 {

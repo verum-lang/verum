@@ -1,0 +1,27 @@
+// @test: differential
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, range
+
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.simple.{arange, linspace};
+
+fn probe_ranges() {
+    provide ComputeDevice = CPUDevice;
+    let descending = arange(2.75, 0.25, -0.75);
+    assert(descending.rank() == 1 && descending.dim(0) == 4);
+    assert(descending.get(&[0]) == 2.75 && descending.get(&[1]) == 2.0);
+    assert(descending.get(&[2]) == 1.25 && descending.get(&[3]) == 0.5);
+    let interval = linspace(-0.5, 1.5, 5);
+    assert(interval.dim(0) == 5);
+    assert(interval.get(&[0]) == -0.5 && interval.get(&[2]) == 0.5);
+    assert(interval.get(&[4]) == 1.5);
+    let one = linspace(3.25, -100.0, 1);
+    assert(one.dim(0) == 1 && one.get(&[0]) == 3.25);
+}
+
+fn main() -> Int {
+    probe_ranges();
+    0
+}

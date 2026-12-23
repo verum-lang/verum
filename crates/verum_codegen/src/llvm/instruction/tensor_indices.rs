@@ -78,7 +78,7 @@ fn geometry<'ctx>(
     emit_container_view(ctx, container, "tensor_sequence")
 }
 
-fn numeric_value<'ctx>(
+pub(super) fn numeric_value<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>,
     reg: Reg,
 ) -> Result<verum_llvm::values::FloatValue<'ctx>> {

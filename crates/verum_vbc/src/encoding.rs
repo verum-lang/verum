@@ -354,19 +354,32 @@ impl RdmaLayout {
     }
 }
 
-/// Read exactly the destination, tensor storage and flat index of TENSOR_GET_SCALAR.
-pub fn decode_tensor_scalar_operands(bytes: &[u8], cursor: &mut usize) -> VbcResult<[Reg; 3]> {
-    let mut registers = [Reg(0); 3];
+fn decode_tensor_registers<const N: usize>(
+    bytes: &[u8],
+    cursor: &mut usize,
+    operation: &str,
+) -> VbcResult<[Reg; N]> {
+    let mut registers = [Reg(0); N];
     for reg in &mut registers {
-        *reg = decode_tensor_register(bytes, cursor, "scalar")?;
+        *reg = decode_tensor_register(bytes, cursor, operation)?;
     }
     if *cursor != bytes.len() {
         return Err(VbcError::InvalidInstructionEncoding {
             offset: *cursor,
-            reason: "unexpected trailing tensor scalar operands".into(),
+            reason: format!("unexpected trailing tensor {operation} operands"),
         });
     }
     Ok(registers)
+}
+
+/// Read exactly the destination, tensor storage and flat index of TENSOR_GET_SCALAR.
+pub fn decode_tensor_scalar_operands(bytes: &[u8], cursor: &mut usize) -> VbcResult<[Reg; 3]> {
+    decode_tensor_registers(bytes, cursor, "scalar")
+}
+
+/// Registry ranges carry five registers: destination, start, end, step or count, and device.
+pub fn decode_tensor_range_operands(bytes: &[u8], cursor: &mut usize) -> VbcResult<[Reg; 5]> {
+    decode_tensor_registers(bytes, cursor, "range")
 }
 
 /// All three modes produce a storage handle. Whole reduction has no axis register.

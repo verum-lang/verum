@@ -95,11 +95,11 @@ public fn tensor_from_array<T>(data: T) -> Int { @intrinsic("TENSOR_FROM_ARRAY",
 // SECTION 2: Factory Functions
 // =============================================================================
 
-/// Create tensor with evenly spaced values
-public fn tensor_arange<S, E, T>(start: S, end: E, step: T) -> Int { @intrinsic("TENSOR_ARANGE", start, end, step) }
+/// Create a half-open range on the CPU.
+public fn tensor_arange<S, E, T>(start: S, end: E, step: T) -> Int { @intrinsic("TENSOR_ARANGE", start, end, step, 0) }
 
-/// Create tensor with evenly spaced values over interval
-public fn tensor_linspace<S, E>(start: S, end: E, steps: Int) -> Int { @intrinsic("TENSOR_LINSPACE", start, end, steps) }
+/// Create evenly spaced values on the CPU, including both endpoints for steps > 1.
+public fn tensor_linspace<S, E>(start: S, end: E, steps: Int) -> Int { @intrinsic("TENSOR_LINSPACE", start, end, steps, 0) }
 
 /// Create random tensor (uniform [0,1))
 public fn tensor_rand<S>(shape: S) -> Int { @intrinsic("TENSOR_RAND", shape) }

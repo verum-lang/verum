@@ -3299,38 +3299,8 @@ fn tensor_extended_body(
         // Registry wire ([dst][arg-regs]; T0193): values come from
         // registers, never from inline immediates — the emitter
         // packs the .vr call's argument registers verbatim.
-        Some(TensorSubOpcode::Arange) => {
-            // tensor_arange(start, end, step)
-            let dst = read_reg(state)?;
-            let start = read_operand_f64(state)?;
-            let end = read_operand_f64(state)?;
-            let step = read_operand_f64(state)?;
-            if let Some(result) =
-                super::super::super::tensor::tensor_arange(start, end, step, DType::F64)
-            {
-                let carrier = alloc_tensor_value(state, result)?;
-                state.set_reg(dst, carrier);
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(TensorSubOpcode::Linspace) => {
-            // tensor_linspace(start, end, steps)
-            let dst = read_reg(state)?;
-            let start = read_operand_f64(state)?;
-            let end = read_operand_f64(state)?;
-            let steps = read_operand_i64(state)?.max(0) as usize;
-            if let Some(result) =
-                super::super::super::tensor::tensor_linspace(start, end, steps, DType::F64)
-            {
-                let carrier = alloc_tensor_value(state, result)?;
-                state.set_reg(dst, carrier);
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
-            Ok(DispatchResult::Continue)
+        Some(op @ (TensorSubOpcode::Arange | TensorSubOpcode::Linspace)) => {
+            tensor_range(state, op)
         }
 
         Some(TensorSubOpcode::Identity) => {
@@ -4578,6 +4548,48 @@ pub(super) fn quantized_matmul_operands(state: &mut InterpreterState) -> Interpr
         .ok_or_else(|| InterpreterError::InvalidOperand {
             message: "incompatible quantized matrix dimensions or element types".into(),
         })?;
+    let carrier = alloc_tensor_value(state, result)?;
+    state.set_reg(dst, carrier);
+    Ok(DispatchResult::Continue)
+}
+
+/// The registry encodes the placement as a register. Both real-valued
+/// constructors produce F64 storage, with the declared cast applied by core.
+fn tensor_range(
+    state: &mut InterpreterState,
+    op: TensorSubOpcode,
+) -> InterpreterResult<DispatchResult> {
+    use crate::interpreter::tensor::{DType, DeviceId, TensorRange};
+
+    let [dst, start, end, third, device] =
+        read_operand(state, crate::encoding::decode_tensor_range_operands)?;
+    if state.get_reg(device).try_as_u64_bits() != Some(u64::from(DeviceId::CPU.0)) {
+        return Err(InterpreterError::InvalidOperand {
+            message: "tensor scalar factory requires the CPU device".into(),
+        });
+    }
+    let arange = op == TensorSubOpcode::Arange;
+    let invalid = || InterpreterError::InvalidOperand {
+        message: if arange { "invalid tensor arange" } else { "invalid tensor linspace" }.into(),
+    };
+    let real = |reg| {
+        let value = state.get_reg(reg);
+        value.try_as_f64()
+            .or_else(|| value.try_as_u64_bits().map(|bits| (bits as i64) as f64))
+            .ok_or_else(invalid)
+    };
+    let (start, end) = (real(start)?, real(end)?);
+    let range = if arange {
+        TensorRange::arange(start, end, real(third)?, DType::F64)
+    } else {
+        let count = state.get_reg(third).try_as_u64_bits()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(invalid)?;
+        TensorRange::linspace(start, end, count, DType::F64)
+    }.ok_or_else(invalid)?;
+    let result = range.materialize().ok_or_else(|| InterpreterError::Panic {
+        message: "tensor range allocation failed".into(),
+    })?;
     let carrier = alloc_tensor_value(state, result)?;
     state.set_reg(dst, carrier);
     Ok(DispatchResult::Continue)

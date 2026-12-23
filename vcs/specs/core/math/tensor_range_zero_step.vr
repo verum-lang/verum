@@ -1,0 +1,14 @@
+// @test: run-panic
+// @tier: all
+// @level: L2
+// @expected-panic: invalid tensor arange
+// @tags: math, tensor, range, bounds
+
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.simple.arange;
+
+fn main() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let invalid = arange(1.0, 4.0, 0.0);
+    invalid.rank() as Int
+}
