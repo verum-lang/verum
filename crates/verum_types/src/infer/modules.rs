@@ -70,7 +70,67 @@ use verum_common::{Heap, List, Map, Maybe, Set, Shared, Text, ToText};
 #[allow(unused_imports)]
 use verum_modules::{ModulePath, ModuleRegistry, NameResolver, resolve_import, resolver::NameKind};
 
+/// A namespace walk may run under the registry read lock. Give it only
+/// immutable inputs and the caller's view of the registry, so it cannot
+/// re-enter the type checker and acquire the same lock recursively.
+struct NamespaceVisibility<'a> {
+    current_module_path: &'a str,
+    inline_modules: &'a Map<Text, verum_ast::decl::ModuleDecl>,
+    cfg_evaluator: &'a verum_ast::cfg::CfgEvaluator,
+}
+
+impl NamespaceVisibility<'_> {
+    /// A namespace alias cannot make a declared private module public. Walk
+    /// canonical ancestors without loading their contents or cloning their ASTs.
+    fn check(
+        &self,
+        owner: &Text,
+        registry: &verum_modules::ModuleRegistry,
+        span: Span,
+    ) -> Result<()> {
+        let mut namespace = owner.as_str();
+        while let Some((parent, name)) = namespace.rsplit_once('.') {
+            let inline = self.inline_modules.get(&Text::from(namespace));
+            let parent_module = registry.get_by_path_aliased(parent);
+            let declaration = inline.or_else(|| {
+                parent_module.as_ref()?.ast.items.iter()
+                    .filter(|item| self.cfg_evaluator.should_include(&item.attributes))
+                    .find_map(|item| match &item.kind {
+                        verum_ast::ItemKind::Module(declaration)
+                            if declaration.name.name == name => Some(declaration),
+                        _ => None,
+                    })
+            });
+            if let Some(declaration) = declaration {
+                let visibility = declaration.visibility.resolve_declared_scope(parent)
+                    .map_err(|reason| TypeError::VisibilityError {
+                        declaration_span: Some(declaration.name.span),
+                        name: name.into(), visibility: reason,
+                        module_path: parent.into(), span,
+                    })?;
+                if !visibility.visible_from(parent.split('.'), self.current_module_path.split('.')) {
+                    return Err(TypeError::VisibilityError {
+                        declaration_span: Some(declaration.name.span),
+                        name: name.into(), visibility: visibility.source_spelling().into(),
+                        module_path: parent.into(), span,
+                    });
+                }
+            }
+            namespace = parent;
+        }
+        Ok(())
+    }
+}
+
 impl TypeChecker {
+    fn namespace_visibility(&self) -> NamespaceVisibility<'_> {
+        NamespaceVisibility {
+            current_module_path: self.current_module_path.as_str(),
+            inline_modules: &self.inline_modules,
+            cfg_evaluator: &self.cfg_evaluator,
+        }
+    }
+
     /// Type check an item declaration using the bounded inference traversal.
     pub fn check_item(&mut self, item: &verum_ast::Item) -> Result<()> {
         let outer = self.source_type_registration.receiver_proofs.replace(Default::default());
@@ -2073,7 +2133,7 @@ impl TypeChecker {
                         }));
                     let registered = registry.get_by_path_aliased(&full_normalized);
                     let namespace_access = match &registered {
-                        Some(module) => self.check_namespace_visibility(
+                        Some(module) => self.namespace_visibility().check(
                             &module.path.to_string().into(), registry, import.span,
                         ),
                         None => Ok(()),
@@ -2214,7 +2274,7 @@ impl TypeChecker {
                     })
                     .unwrap_or(canonical);
                 if let Some(module) = registry.get_by_path_aliased(&module_path) {
-                    self.check_namespace_visibility(&module.path.to_string().into(), registry, import.span)?;
+                    self.namespace_visibility().check(&module.path.to_string().into(), registry, import.span)?;
                 }
                 tracing::debug!(
                     "mount Glob: requested='{}', normalized='{}', registry_has={}",
@@ -2243,7 +2303,7 @@ impl TypeChecker {
                         );
                         let requested = normalize_module_path(&extract_path(&namespace));
                         let result = if let Some(owner) = self.mount_module_target(requested.as_str(), registry) {
-                            self.check_namespace_visibility(&owner, registry, leaf.span)
+                            self.namespace_visibility().check(&owner, registry, leaf.span)
                                 .map(|()| {
                                     let name = leaf.alias.map(|alias| alias.name.clone())
                                         .or_else(|| owner.as_str().rsplit('.').next().map(Text::from));
@@ -3971,47 +4031,6 @@ impl TypeChecker {
         Some(items)
     }
 
-    /// A namespace alias cannot make a declared private module public. Walk
-    /// canonical ancestors without loading their contents or cloning their ASTs.
-    fn check_namespace_visibility(
-        &self,
-        owner: &Text,
-        registry: &verum_modules::ModuleRegistry,
-        span: Span,
-    ) -> Result<()> {
-        let mut namespace = owner.as_str();
-        while let Some((parent, name)) = namespace.rsplit_once('.') {
-            let inline = self.inline_modules.get(&Text::from(namespace));
-            let parent_module = registry.get_by_path_aliased(parent);
-            let declaration = inline.or_else(|| {
-                parent_module.as_ref()?.ast.items.iter()
-                    .filter(|item| self.cfg_evaluator.should_include(&item.attributes))
-                    .find_map(|item| match &item.kind {
-                        verum_ast::ItemKind::Module(declaration)
-                            if declaration.name.name == name => Some(declaration),
-                        _ => None,
-                    })
-            });
-            if let Some(declaration) = declaration {
-                let visibility = declaration.visibility.resolve_declared_scope(parent)
-                    .map_err(|reason| TypeError::VisibilityError {
-                        declaration_span: Some(declaration.name.span),
-                        name: name.into(), visibility: reason,
-                        module_path: parent.into(), span,
-                    })?;
-                if !visibility.visible_from(parent.split('.'), self.current_module_path.as_str().split('.')) {
-                    return Err(TypeError::VisibilityError {
-                        declaration_span: Some(declaration.name.span),
-                        name: name.into(), visibility: visibility.source_spelling().into(),
-                        module_path: parent.into(), span,
-                    });
-                }
-            }
-            namespace = parent;
-        }
-        Ok(())
-    }
-
     /// Normalise a mount-path spelling to the spelling the archive
     /// descriptors use: `cog.` prefixes are stripped, `std.` reads as
     /// `core.`.  `None` for an empty path.
@@ -4469,7 +4488,7 @@ impl TypeChecker {
                                             item_name
                                         );
                                         if let Some(inline_mod_info) = registry.get_by_path(&inline_path_str)
-                                            && self.check_namespace_visibility(
+                                            && self.namespace_visibility().check(
                                                 &inline_path_str.as_str().into(), registry, type_decl.span,
                                             ).is_ok()
                                         {
@@ -7125,12 +7144,15 @@ impl TypeChecker {
         }
         // An archive namespace is a projection with an empty AST. A live
         // provider supersedes any older archived copy of its declaration.
-        let registry = self.module_registry.read();
-        if registry.get_by_path_aliased(owner.as_str()).is_some_and(|module|
-            !module.ast.items.is_empty() || module.path.to_string() != owner.as_str())
-            || self.check_namespace_visibility(owner, &registry, Span::dummy()).is_err()
         {
-            return false;
+            let visibility = self.namespace_visibility();
+            let registry = self.module_registry.read();
+            if registry.get_by_path_aliased(owner.as_str()).is_some_and(|module|
+                !module.ast.items.is_empty() || module.path.to_string() != owner.as_str())
+                || visibility.check(owner, &registry, Span::dummy()).is_err()
+            {
+                return false;
+            }
         }
         source.visibility.resolve_declared_scope(owner.as_str()).is_ok_and(|scope|
             scope.visible_from(owner.as_str().split('.'), self.current_module_path.as_str().split('.')))
@@ -7153,7 +7175,9 @@ impl TypeChecker {
         if !descriptor.is_public && owner != &self.current_module_path {
             return self.scoped_archive_function_visible(descriptor, requested);
         }
-        self.check_namespace_visibility(owner, &self.module_registry.read(), Span::dummy()).is_ok()
+        let visibility = self.namespace_visibility();
+        let registry = self.module_registry.read();
+        visibility.check(owner, &registry, Span::dummy()).is_ok()
     }
 
     /// Resolve public metadata values with their declaration identity. Constants
@@ -24573,7 +24597,7 @@ impl TypeChecker {
         mut name: Text,
         registry: &ModuleRegistry,
     ) -> Option<(Shared<verum_modules::ModuleInfo>, Text)> {
-        self.check_namespace_visibility(&module.path.to_string().into(), registry, module.ast.span).ok()?;
+        self.namespace_visibility().check(&module.path.to_string().into(), registry, module.ast.span).ok()?;
         let mut caller = verum_modules::ModulePath::from_str(&self.current_module_path);
         let mut visited = Set::new();
         loop {
