@@ -2,6 +2,46 @@
 //! This is a focused dependency closure, not whole-standard-library admission.
 use verum_common::Text;
 
+/// This partial image imports two pure slice operations. Check their actual
+/// bodies together before serializing either the root or qualified fixture.
+pub fn compile(source: &str) -> verum_vbc::VbcModule {
+    use verum_ast::{ItemKind, decl::ImplItemKind, source_signature::needs_pure_write_evidence};
+    let mut ast = verum_fast_parser::Parser::new(source)
+        .parse_module()
+        .unwrap();
+    let mut suppliers = ast.clone();
+    suppliers.items.retain_mut(|item| match &mut item.kind {
+        ItemKind::Function(f) => needs_pure_write_evidence(f),
+        ItemKind::Impl(decl) => {
+            decl.items.retain(|entry| {
+                matches!(
+                    &entry.kind, ImplItemKind::Function(f) if needs_pure_write_evidence(f)
+                )
+            });
+            !decl.items.is_empty()
+        }
+        _ => false,
+    });
+    if !suppliers.items.is_empty() {
+        let mut checker = verum_types::TypeChecker::new();
+        checker.register_primitives();
+        checker.register_builtins();
+        let mut errors = verum_common::List::new();
+        let declarations = checker.with_prepared_module(&suppliers, |checker| {
+            errors.extend(checker.check_prepared_module_bodies(&suppliers));
+        });
+        errors.extend(declarations);
+        errors.extend(checker.take_deferred_errors());
+        assert!(errors.is_empty(), "{errors:?}");
+        let diagnostics = checker.diagnostic_sources();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        checker.commit_resolved_call_targets(&mut ast);
+    }
+    verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .expect("source VBC")
+}
+
 pub fn canonical_hash_source() -> Text {
     let protocols = include_str!("../../../../core/base/protocols.vr");
     let start = protocols
@@ -44,7 +84,7 @@ pub fn canonical_hash_source() -> Text {
     source.push_str(" } ");
     let memory = include_str!("../../../../core/intrinsics/memory.vr");
     let start = memory
-        .find("public fn slice_len<T>(")
+        .find("public pure fn slice_len<T>(")
         .expect("registered slice primitive");
     let end = start + memory[start..].find('\n').expect("intrinsic end");
     source.push_str(&memory[start..end]);

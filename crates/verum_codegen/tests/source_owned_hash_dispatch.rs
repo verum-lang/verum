@@ -4,11 +4,11 @@
 mod source_image;
 #[path = "support/canonical_hash_source.rs"]
 mod canonical_hash_source;
+use canonical_hash_source::compile;
 use verum_codegen::llvm::context::FunctionContext;
 use verum_codegen::llvm::instruction::lower_instruction;
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_common::{Map, Text};
-use verum_fast_parser::Parser;
 use verum_llvm::OptimizationLevel;
 use verum_llvm::context::Context;
 use verum_llvm::memory_buffer::MemoryBuffer;
@@ -19,9 +19,11 @@ use verum_vbc::instruction::{Instruction, Reg, RegRange};
 use verum_vbc::module::{FunctionId, VbcModule};
 use verum_vbc::types::StringId;
 
-fn compile(source: &str) -> VbcModule {
-    let ast = Parser::new(source).parse_module().expect("source parses");
-    VbcCodegen::new().compile_module(&ast).expect("source VBC")
+#[cfg(target_os = "macos")]
+fn run_checked(source: &str) {
+    let bytes = verum_vbc::serialize::serialize_module(&compile(source)).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    source_image::run_module(wire, |_| {});
 }
 
 fn roundtrip(source: &VbcModule) -> VbcModule {
@@ -411,7 +413,7 @@ fn actual_default_body_executes_without_direct_name_substitution() {
     "#);
     // No runtime body substitution is performed by this fixture. If the actual
     // source dependency graph cannot execute, retain its exact refusal.
-    source_image::run(&source);
+    run_checked(&source);
 }
 
 fn qualified_hash_source() -> Text {
@@ -480,7 +482,7 @@ fn qualified_hash_dispatch_requires_actual_slots_even_with_matching_linkage_name
 #[cfg(target_os = "macos")]
 #[test]
 fn int_hash_selects_the_materialized_default_or_override_by_receiver() {
-    source_image::run(&qualified_hash_source());
+    run_checked(&qualified_hash_source());
 }
 
 #[test]

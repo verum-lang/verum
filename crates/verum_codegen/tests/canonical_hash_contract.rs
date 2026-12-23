@@ -1,6 +1,9 @@
 //! T1587: native primitive hashing follows the declared DefaultHasher byte stream.
 #[path = "support/canonical_hash_source.rs"]
 mod canonical_hash_source;
+#[allow(dead_code)]
+#[path = "support/source_image.rs"]
+mod source_image;
 use canonical_hash_source::canonical_hash_source as canonical_source;
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_common::{List, Set, Text};
@@ -13,7 +16,6 @@ use verum_llvm::{
     targets::{InitializationConfig, Target},
     values::AnyValue,
 };
-use verum_vbc::codegen::VbcCodegen;
 
 fn reachable_ir(module: &Module, roots: &[&str]) -> Text {
     let mut ir = Text::new();
@@ -58,8 +60,13 @@ fn reachable_ir(module: &Module, roots: &[&str]) -> Text {
 
 fn with_source(source: &str, check: impl for<'ctx> FnOnce(&'ctx Context, &Module<'ctx>)) {
     Target::initialize_native(&InitializationConfig::default()).expect("native target");
-    let ast = Parser::new(source).parse_module().expect("grammar");
-    let vbc = VbcCodegen::new().compile_module(&ast).expect("source VBC");
+    // Match native source execution. The inherited Hasher.write body needs
+    // the concrete Slice.len<Byte> even when the probe only calls write_int.
+    let compiled = canonical_hash_source::compile(source);
+    let bytes = verum_vbc::serialize::serialize_module(&compiled).expect("serialize source VBC");
+    let wire =
+        verum_vbc::deserialize::deserialize_module_validated(&bytes).expect("load source VBC");
+    let vbc = source_image::specialize(wire);
     let context = Context::create();
     let mut lowering = VbcToLlvmLowering::new(
         &context,
@@ -156,7 +163,6 @@ fn pointer_shaped_integer_bits_are_hashed_without_loading_memory() {
         },
     );
 }
-
 
 #[test]
 fn real_declared_hash_default_agrees_with_the_byte_contract() {
@@ -355,7 +361,7 @@ fn native_map_key_operations_keep_the_same_canonical_hash() {
                     "Map.get",
                     "Map.contains_key",
                     "Map.remove",
-                    "verum_os_free",
+                    "verum_dealloc",
                 ],
             );
             let module = context
@@ -385,8 +391,8 @@ fn native_map_key_operations_keep_the_same_canonical_hash() {
                 engine.get_function::<unsafe extern "C" fn(i64, i64) -> i64>("Map.remove")
             }
             .unwrap();
-            let free = unsafe {
-                engine.get_function::<unsafe extern "C" fn(*mut u8, u64)>("verum_os_free")
+            let dealloc = unsafe {
+                engine.get_function::<unsafe extern "C" fn(*mut u8, u64)>("verum_dealloc")
             }
             .unwrap();
             let consume = |value: i64, expected: Option<i64>| {
@@ -394,7 +400,7 @@ fn native_map_key_operations_keep_the_same_canonical_hash() {
                 let ptr = value as *mut u8;
                 // SAFETY: Map returns a runtime-allocated Maybe, whose tag always
                 // exists and whose payload exists only for Some. Read then release
-                // through the matching verum_os_alloc/verum_os_free pair.
+                // through verum_dealloc with the exact verum_alloc extent.
                 unsafe {
                     let tag = ptr.add(VARIANT_TAG_OFFSET as usize).cast::<u32>().read();
                     assert_eq!(
@@ -413,7 +419,7 @@ fn native_map_key_operations_keep_the_same_canonical_hash() {
                             expected
                         );
                     }
-                    free.call(
+                    dealloc.call(
                         ptr,
                         VARIANT_PAYLOAD_OFFSET + if expected.is_some() { 8 } else { 0 },
                     );
