@@ -896,6 +896,8 @@ public type FakeProofWitness is {
     has_universal_property: Bool,
 };
 theorem omitted() proof by auto;
+theorem mixed(y: Int) requires y > 0 ensures y >= 0 : y == y proof by auto;
+theorem strengthened(z: Int) requires z > 0 ensures z > 0 : z != 0 proof by auto;
 axiom missing();
 "#;
     let temp = create_temp_source(source);
@@ -924,6 +926,7 @@ axiom missing();
         ("ATS-V-AP-041", "omitted"),
         ("ATS-V-AP-041", "true"),
         ("ATS-V-AP-041", "x == x"),
+        ("ATS-V-AP-041", "y == y"),
         ("ATS-V-AP-043", "has_universal_property"),
     ]);
 }

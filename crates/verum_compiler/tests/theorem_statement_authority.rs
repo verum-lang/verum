@@ -588,6 +588,9 @@ fn tactic_alternatives_cannot_turn_an_exhausted_budget_into_success() {
 fn a_trailing_proposition_cannot_discard_postconditions() {
     for source in [
         "theorem t(x: Int) ensures x == 0 : x == x proof by auto;",
+        "theorem t(x: Int) requires x > 0 ensures x >= 0, x != 0 : x < 0 proof by auto;",
+        "theorem t(x: Int) requires x > 0 ensures x >= 0 : x == x proof by auto;",
+        "theorem t(x: Int) ensures 1 + 1 == 2 : x == x proof by auto;",
         "theorem t(x: Int) ensures x == x : x == 0 proof by auto;",
         "theorem t(x: Int) requires x > 0 ensures x > 0, x < 0 : x != 0 proof by auto;",
         "theorem t(x: Int) requires x == 1 ensures x == 2 : x == 1 proof by assumption;",
@@ -599,11 +602,44 @@ fn a_trailing_proposition_cannot_discard_postconditions() {
     }
     for source in [
         "theorem t(x: Int) requires x > 0 ensures x >= 0 : x != 0 proof by auto;",
+        "theorem t(x: Int) requires x > 0 ensures x > 0 : x != 0 proof by auto;",
         "theorem t(x: Int) requires x > 0 ensures x >= 0, x != 0 proof by auto;",
     ] {
         for policy in [ProofVerificationPolicy::draft(), ProofVerificationPolicy::strict()] {
             let verdict = verify_under(source, policy);
             assert!(matches!(verdict, ProofVerificationResult::Verified(_)), "{source}: {verdict:?}");
         }
+    }
+}
+
+#[test]
+fn mixed_conclusions_audit_all_goals_at_their_own_locations() {
+    use verum_compiler::phases::proof_verification::check_theorem_honesty_with_policy;
+
+    let source = "theorem t(x: Int) requires x > 0, x < 10 ensures x > 0 : x < 10 proof by auto;";
+    let module = FastParser::new().parse_module_str(source, FileId::new(0)).unwrap();
+    let ItemKind::Theorem(theorem) = &module.items[0].kind else { panic!("missing theorem") };
+    let (errors, warnings) =
+        check_theorem_honesty_with_policy(theorem, ProofVerificationPolicy::strict());
+    assert!(warnings.is_empty());
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].rule.code(), "ARH-003");
+    assert_eq!(errors[0].span, Some(theorem.ensures[0].span));
+    assert!(errors[0].clause_text.contains("x < 10"), "{errors:?}");
+    let (draft_errors, draft_warnings) =
+        check_theorem_honesty_with_policy(theorem, ProofVerificationPolicy::draft());
+    assert!(draft_errors.is_empty());
+    assert_eq!(draft_warnings, errors);
+
+    let source = "theorem t(x: Int) requires x > 0 ensures x >= 0, x != 0 : x == x proof by auto;";
+    let module = FastParser::new().parse_module_str(source, FileId::new(0)).unwrap();
+    let ItemKind::Theorem(theorem) = &module.items[0].kind else { panic!("missing theorem") };
+    for policy in [ProofVerificationPolicy::draft(), ProofVerificationPolicy::strict()] {
+        let (errors, warnings) = check_theorem_honesty_with_policy(theorem, policy);
+        assert!(warnings.is_empty());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].rule.code(), "ARH-002");
+        let span = errors[0].span.expect("location of the trailing proposition");
+        assert_eq!(&source[span.start as usize..span.end as usize], "x == x");
     }
 }

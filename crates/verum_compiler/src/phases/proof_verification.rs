@@ -225,14 +225,7 @@ fn is_pure_ground_int_comparison(expr: &Expr, depth: usize) -> bool {
 /// ground integer arithmetic comparison (not a boolean tautology or reflexive
 /// variable identity).
 pub fn is_pure_ground_arithmetic_theorem(theorem: &TheoremDecl) -> bool {
-    if !theorem.ensures.is_empty() {
-        theorem
-            .ensures
-            .iter()
-            .all(|e| is_pure_ground_int_comparison(e, 0))
-    } else {
-        is_pure_ground_int_comparison(&theorem.proposition, 0)
-    }
+    is_pure_ground_int_comparison(&theorem.proposition, 0)
 }
 
 /// Run `verum_verification::contract_honesty::check_theorem_honesty` filtered

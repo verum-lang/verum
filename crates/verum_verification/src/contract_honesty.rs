@@ -153,7 +153,13 @@ pub fn check_theorem_honesty(decl: &TheoremDecl) -> List<HonestyViolation> {
     }
 
     if !decl.ensures.is_empty() {
-        return check_ast_contract_honesty(decl.requires.as_slice(), decl.ensures.as_slice());
+        // The parser conjoins each ensures clause and the optional trailing
+        // proposition once. Audit the same conclusion as the proof engine.
+        // Echoing is a property of the whole non-vacuous conclusion.
+        return check_ast_contract_honesty(
+            decl.requires.as_slice(),
+            std::slice::from_ref(decl.proposition.as_ref()),
+        );
     }
 
     // Proposition-style theorem (`theorem foo(...): prop { ... }`).
