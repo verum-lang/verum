@@ -520,7 +520,7 @@ fn ast_is_vacuous_inner(expr: &Expr, depth: usize) -> bool {
                 BinOp::Or => {
                     ast_is_vacuous_inner(l, depth + 1)
                         || ast_is_vacuous_inner(r, depth + 1)
-                        || ast_are_complements(l, r, depth + 1)
+                        || ast_pair(l, r, depth + 1, PairTest::Exhaustive)
                 }
                 BinOp::Imply => {
                     ast_is_vacuous_inner(r, depth + 1)
@@ -581,7 +581,7 @@ fn ast_is_contradiction_inner(expr: &Expr, depth: usize) -> bool {
                 BinOp::And => {
                     ast_is_contradiction_inner(l, depth + 1)
                         || ast_is_contradiction_inner(r, depth + 1)
-                        || ast_are_complements(l, r, depth + 1)
+                        || ast_pair(l, r, depth + 1, PairTest::Disjoint)
                 }
                 BinOp::Or => {
                     ast_is_contradiction_inner(l, depth + 1)
@@ -774,7 +774,79 @@ fn eval_const_ast_bool(expr: &Expr, depth: usize) -> Option<bool> {
     }
 }
 
-fn ast_are_complements(a: &Expr, b: &Expr, depth: usize) -> bool {
+/// A conjunction needs a common witness. A disjunction is vacuous only
+/// if it covers every ordering, including equality. Direct negations satisfy
+/// both predicates, whereas strict comparisons in opposite directions do not.
+#[derive(Clone, Copy)]
+enum PairTest {
+    Exhaustive,
+    Disjoint,
+}
+
+impl PairTest {
+    fn comparisons(
+        self,
+        first: ContractBinOp,
+        second: ContractBinOp,
+        left: (&Text, &Text),
+        right: (&Text, &Text),
+    ) -> bool {
+        const LESS: u8 = 1;
+        const EQUAL: u8 = 2;
+        const GREATER: u8 = 4;
+        const ALL: u8 = LESS | EQUAL | GREATER;
+
+        fn outcomes(op: ContractBinOp, reversed: bool) -> Maybe<u8> {
+            let (lt, gt) = if reversed {
+                (GREATER, LESS)
+            } else {
+                (LESS, GREATER)
+            };
+            Some(match op {
+                ContractBinOp::Eq => EQUAL,
+                ContractBinOp::Ne => lt | gt,
+                ContractBinOp::Lt => lt,
+                ContractBinOp::Le => lt | EQUAL,
+                ContractBinOp::Gt => gt,
+                ContractBinOp::Ge => gt | EQUAL,
+                _ => return None,
+            })
+        }
+
+        // A truncated canonical expression cannot establish operand identity.
+        if [left.0, left.1, right.0, right.1]
+            .iter()
+            .any(|part| part.as_str().contains("<max-depth>"))
+        {
+            return false;
+        }
+        let reversed = left != right;
+        if reversed && left != (right.1, right.0) {
+            return false;
+        }
+        let (Some(a), Some(b)) = (outcomes(first, false), outcomes(second, reversed)) else {
+            return false;
+        };
+        match self {
+            Self::Exhaustive => a | b == ALL,
+            Self::Disjoint => a & b == 0,
+        }
+    }
+}
+
+fn comparison_op(op: BinOp) -> Maybe<ContractBinOp> {
+    Some(match op {
+        BinOp::Eq => ContractBinOp::Eq,
+        BinOp::Ne => ContractBinOp::Ne,
+        BinOp::Lt => ContractBinOp::Lt,
+        BinOp::Le => ContractBinOp::Le,
+        BinOp::Gt => ContractBinOp::Gt,
+        BinOp::Ge => ContractBinOp::Ge,
+        _ => return None,
+    })
+}
+
+fn ast_pair(a: &Expr, b: &Expr, depth: usize, test: PairTest) -> bool {
     if depth >= MAX_ANALYSIS_DEPTH {
         return false;
     }
@@ -801,7 +873,7 @@ fn ast_are_complements(a: &Expr, b: &Expr, depth: usize) -> bool {
         }
     }
 
-    // Contradictory comparison pairs over identical operands.
+    // Compare the same operands in either order.
     if let (
         ExprKind::Binary {
             op: op1,
@@ -815,48 +887,15 @@ fn ast_are_complements(a: &Expr, b: &Expr, depth: usize) -> bool {
         },
     ) = (&a.kind, &b.kind)
     {
+        let (Some(op1), Some(op2)) = (comparison_op(*op1), comparison_op(*op2)) else {
+            return false;
+        };
         let cl1 = canonicalize_ast(l1, depth + 1);
         let cr1 = canonicalize_ast(r1, depth + 1);
         let cl2 = canonicalize_ast(l2, depth + 1);
         let cr2 = canonicalize_ast(r2, depth + 1);
 
-        let same_dir = cl1 == cl2 && cr1 == cr2;
-        let flipped_dir = cl1 == cr2 && cr1 == cl2;
-
-        if same_dir {
-            return matches!(
-                (op1, op2),
-                (BinOp::Eq, BinOp::Ne)
-                    | (BinOp::Ne, BinOp::Eq)
-                    | (BinOp::Lt, BinOp::Ge)
-                    | (BinOp::Ge, BinOp::Lt)
-                    | (BinOp::Le, BinOp::Gt)
-                    | (BinOp::Gt, BinOp::Le)
-                    | (BinOp::Lt, BinOp::Gt)
-                    | (BinOp::Gt, BinOp::Lt)
-                    | (BinOp::Lt, BinOp::Eq)
-                    | (BinOp::Eq, BinOp::Lt)
-                    | (BinOp::Gt, BinOp::Eq)
-                    | (BinOp::Eq, BinOp::Gt)
-            );
-        }
-        if flipped_dir {
-            return matches!(
-                (op1, op2),
-                (BinOp::Eq, BinOp::Ne)
-                    | (BinOp::Ne, BinOp::Eq)
-                    | (BinOp::Lt, BinOp::Lt)
-                    | (BinOp::Gt, BinOp::Gt)
-                    | (BinOp::Lt, BinOp::Le)
-                    | (BinOp::Le, BinOp::Lt)
-                    | (BinOp::Gt, BinOp::Ge)
-                    | (BinOp::Ge, BinOp::Gt)
-                    | (BinOp::Lt, BinOp::Eq)
-                    | (BinOp::Eq, BinOp::Lt)
-                    | (BinOp::Gt, BinOp::Eq)
-                    | (BinOp::Eq, BinOp::Gt)
-            );
-        }
+        return test.comparisons(op1, op2, (&cl1, &cr1), (&cl2, &cr2));
     }
 
     false
@@ -886,7 +925,7 @@ fn check_ast_requires_contradiction(
     let n = conjuncts.len();
     for i in 0..n {
         for j in (i + 1)..n {
-            if ast_are_complements(conjuncts[i], conjuncts[j], 0) {
+            if ast_pair(conjuncts[i], conjuncts[j], 0, PairTest::Disjoint) {
                 let left = canonicalize_ast(conjuncts[i], 0);
                 let right = canonicalize_ast(conjuncts[j], 0);
                 let pair = Text::from(format!("{} && {}", left.as_str(), right.as_str()));
@@ -1076,7 +1115,7 @@ fn contract_is_vacuous_inner(expr: &ContractExpr, depth: usize) -> bool {
                 ContractBinOp::Or => {
                     contract_is_vacuous_inner(l, depth + 1)
                         || contract_is_vacuous_inner(r, depth + 1)
-                        || contract_are_complements(l, r, depth + 1)
+                        || contract_pair(l, r, depth + 1, PairTest::Exhaustive)
                 }
                 ContractBinOp::Imply => {
                     contract_is_vacuous_inner(r, depth + 1)
@@ -1129,7 +1168,7 @@ fn contract_is_contradiction_inner(expr: &ContractExpr, depth: usize) -> bool {
                 ContractBinOp::And => {
                     contract_is_contradiction_inner(l, depth + 1)
                         || contract_is_contradiction_inner(r, depth + 1)
-                        || contract_are_complements(l, r, depth + 1)
+                        || contract_pair(l, r, depth + 1, PairTest::Disjoint)
                 }
                 ContractBinOp::Or => {
                     contract_is_contradiction_inner(l, depth + 1)
@@ -1285,7 +1324,12 @@ fn eval_const_contract_bool(expr: &ContractExpr, depth: usize) -> Option<bool> {
     }
 }
 
-fn contract_are_complements(a: &ContractExpr, b: &ContractExpr, depth: usize) -> bool {
+fn contract_pair(
+    a: &ContractExpr,
+    b: &ContractExpr,
+    depth: usize,
+    test: PairTest,
+) -> bool {
     if depth >= MAX_ANALYSIS_DEPTH {
         return false;
     }
@@ -1313,43 +1357,7 @@ fn contract_are_complements(a: &ContractExpr, b: &ContractExpr, depth: usize) ->
         let cl2 = canonicalize_contract(l2, depth + 1);
         let cr2 = canonicalize_contract(r2, depth + 1);
 
-        let same_dir = cl1 == cl2 && cr1 == cr2;
-        let flipped_dir = cl1 == cr2 && cr1 == cl2;
-
-        if same_dir {
-            return matches!(
-                (op1, op2),
-                (ContractBinOp::Eq, ContractBinOp::Ne)
-                    | (ContractBinOp::Ne, ContractBinOp::Eq)
-                    | (ContractBinOp::Lt, ContractBinOp::Ge)
-                    | (ContractBinOp::Ge, ContractBinOp::Lt)
-                    | (ContractBinOp::Le, ContractBinOp::Gt)
-                    | (ContractBinOp::Gt, ContractBinOp::Le)
-                    | (ContractBinOp::Lt, ContractBinOp::Gt)
-                    | (ContractBinOp::Gt, ContractBinOp::Lt)
-                    | (ContractBinOp::Lt, ContractBinOp::Eq)
-                    | (ContractBinOp::Eq, ContractBinOp::Lt)
-                    | (ContractBinOp::Gt, ContractBinOp::Eq)
-                    | (ContractBinOp::Eq, ContractBinOp::Gt)
-            );
-        }
-        if flipped_dir {
-            return matches!(
-                (op1, op2),
-                (ContractBinOp::Eq, ContractBinOp::Ne)
-                    | (ContractBinOp::Ne, ContractBinOp::Eq)
-                    | (ContractBinOp::Lt, ContractBinOp::Lt)
-                    | (ContractBinOp::Gt, ContractBinOp::Gt)
-                    | (ContractBinOp::Lt, ContractBinOp::Le)
-                    | (ContractBinOp::Le, ContractBinOp::Lt)
-                    | (ContractBinOp::Gt, ContractBinOp::Ge)
-                    | (ContractBinOp::Ge, ContractBinOp::Gt)
-                    | (ContractBinOp::Lt, ContractBinOp::Eq)
-                    | (ContractBinOp::Eq, ContractBinOp::Lt)
-                    | (ContractBinOp::Gt, ContractBinOp::Eq)
-                    | (ContractBinOp::Eq, ContractBinOp::Gt)
-            );
-        }
+        return test.comparisons(*op1, *op2, (&cl1, &cr1), (&cl2, &cr2));
     }
 
     false
@@ -1373,7 +1381,7 @@ fn check_contract_requires_contradiction(
     let n = conjuncts.len();
     for i in 0..n {
         for j in (i + 1)..n {
-            if contract_are_complements(conjuncts[i], conjuncts[j], 0) {
+            if contract_pair(conjuncts[i], conjuncts[j], 0, PairTest::Disjoint) {
                 let left = canonicalize_contract(conjuncts[i], 0);
                 let right = canonicalize_contract(conjuncts[j], 0);
                 let pair = Text::from(format!("{} && {}", left.as_str(), right.as_str()));

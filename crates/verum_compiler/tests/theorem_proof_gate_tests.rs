@@ -311,6 +311,18 @@ fn closed_module_rejects_a_false_postcondition_before_a_valid_conclusion() {
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
+#[test]
+fn strict_order_disjunction_can_fail_at_equality_and_reaches_the_prover() {
+    for condition in ["x < 0 || x > 0", "x < 0 || 0 < x", "x == 0 || x > 0"] {
+        let (ok, errors, warnings) = check(&format!(
+            "theorem partition(x: Int) ensures {condition} : x == x proof by auto;"
+        ));
+        assert!(!ok);
+        assert_eq!(errors, ["E0319"], "{condition}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
 /// Discharge each theorem without sibling assumptions, then submit the whole
 /// source to the compiler with its original imports and attributes.
 fn verify_closed_module(path: &std::path::Path) {

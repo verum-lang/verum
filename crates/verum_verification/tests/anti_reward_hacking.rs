@@ -482,3 +482,90 @@ fn negative_arh008_dispatch_proof_via_kernel_requires_expected_type() {
         coh_verdict
     );
 }
+
+#[test]
+fn comparison_pairs_distinguish_exhaustive_from_disjoint_in_both_representations() {
+    use verum_verification::contract::{ContractBinOp as C, ContractExpr as Term};
+    use verum_verification::contract_honesty::{
+        ast_expr_is_contradiction, ast_expr_is_vacuous_tautology, contract_expr_is_contradiction,
+        contract_expr_is_vacuous_tautology,
+    };
+
+    let ops = [
+        (BinOp::Lt, C::Lt),
+        (BinOp::Le, C::Le),
+        (BinOp::Gt, C::Gt),
+        (BinOp::Ge, C::Ge),
+        (BinOp::Eq, C::Eq),
+        (BinOp::Ne, C::Ne),
+    ];
+    let eval = |op, x: i32, y: i32| match op {
+        C::Lt => x < y,
+        C::Le => x <= y,
+        C::Gt => x > y,
+        C::Ge => x >= y,
+        C::Eq => x == y,
+        C::Ne => x != y,
+        _ => unreachable!(),
+    };
+    let cmp = |op, a: &str, b: &str| {
+        Term::BinOp(
+            op,
+            Heap::new(Term::Var(Text::from(a))),
+            Heap::new(Term::Var(Text::from(b))),
+        )
+    };
+    for (a, ca) in ops {
+        for (b, cb) in ops {
+            for reversed in [false, true] {
+                let (x, y) = if reversed { ("y", "x") } else { ("x", "y") };
+                // Integers below, at and above zero witness every ordering.
+                let cases = [-1, 0, 1].map(|n| {
+                    (
+                        eval(ca, n, 0),
+                        if reversed {
+                            eval(cb, 0, n)
+                        } else {
+                            eval(cb, n, 0)
+                        },
+                    )
+                });
+                let exhaustive = cases.iter().all(|&(p, q)| p || q);
+                let disjoint = cases.iter().all(|&(p, q)| !(p && q));
+                let ast = |op| bin(op, bin(a, var("x"), var("y")), bin(b, var(x), var(y)));
+                let lowered =
+                    |op| Term::BinOp(op, Heap::new(cmp(ca, "x", "y")), Heap::new(cmp(cb, x, y)));
+                let label = format!("{a:?} {b:?}, reversed={reversed}");
+                assert_eq!(
+                    ast_expr_is_vacuous_tautology(&ast(BinOp::Or)),
+                    exhaustive,
+                    "{label}"
+                );
+                assert_eq!(
+                    ast_expr_is_contradiction(&ast(BinOp::And)),
+                    disjoint,
+                    "{label}"
+                );
+                assert_eq!(
+                    contract_expr_is_vacuous_tautology(&lowered(C::Or)),
+                    exhaustive,
+                    "{label}"
+                );
+                assert_eq!(
+                    contract_expr_is_contradiction(&lowered(C::And)),
+                    disjoint,
+                    "{label}"
+                );
+            }
+        }
+    }
+    for op in [BinOp::Or, BinOp::And] {
+        let unrelated = bin(
+            op,
+            bin(BinOp::Lt, var("x"), var("y")),
+            bin(BinOp::Ge, var("x"), var("z")),
+        );
+        assert!(!ast_expr_is_vacuous_tautology(&unrelated));
+        assert!(!ast_expr_is_contradiction(&unrelated));
+    }
+}
