@@ -215,11 +215,32 @@ pub(super) fn from_slice<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[
     Ok(())
 }
 
+/// Both constructors accept a scalar extent or a sequence of dimensions.
+/// Lower a zero initializer through the checked sequence constructor too:
+/// the address of a List must never be used as an allocation count.
+pub(super) fn zeroed<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
+    let [dst, shape, dtype] = exact_operand_registers(operands)?;
+    construct(ctx, dst, shape, None, dtype)
+}
+
 pub(super) fn fill<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, operands: &[u8]) -> Result<()> {
-    let [dst, source, value, dtype] = exact_operand_registers(operands)?;
+    let [dst, shape, value, dtype] = exact_operand_registers(operands)?;
+    construct(ctx, dst, shape, Some(value), dtype)
+}
+
+fn construct<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    dst: Reg,
+    shape: Reg,
+    value: Option<Reg>,
+    dtype: Reg,
+) -> Result<()> {
     let word = ctx.types().i64_type();
-    let (data, length, width) = shape_geometry(ctx, source)?;
-    let scalar = numeric_value(ctx, value)?;
+    let (data, length, width) = shape_geometry(ctx, shape)?;
+    let scalar = match value {
+        Some(reg) => numeric_value(ctx, reg)?,
+        None => ctx.types().f64_type().const_float(0.0),
+    };
     let dtype = as_i64(ctx, ctx.get_register(dtype.0)?, "tensor_dtype")?;
     let signature = word.fn_type(
         &[

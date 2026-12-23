@@ -40091,6 +40091,8 @@ fn lower_tensor_extended<'ctx>(
                 "retired tensor SUM operation. Recompile with TENSOR_REDUCE_ALL and TENSOR_GET_SCALAR",
             ));
         }
+        op if op == TensorSubOpcode::NewFromArgs as u8 => return tensor_indices::zeroed(ctx, operands),
+        op if op == TensorSubOpcode::FillFromArgs as u8 => return tensor_indices::fill(ctx, operands),
         op if op == TensorSubOpcode::ReduceFromArgs as u8 => return lower_tensor_reduction(ctx, operands),
         op if op == TensorSubOpcode::GetElementFromArgs as u8 => return lower_tensor_scalar(ctx, operands),
         _ => {}
@@ -40150,40 +40152,6 @@ fn lower_tensor_extended<'ctx>(
         // These are emitted by @intrinsic("TENSOR_*", ...) via the intrinsic
         // registry. Args are passed as raw register values.
         // ==================================================================
-        Some(TensorSubOpcode::NewFromArgs) => {
-            // @intrinsic("TENSOR_NEW", shape_size, dtype)
-            // Create a 1-D tensor of given size. shape_size=element count, dtype=type tag.
-            let shape_size = get_arg(ctx, 0)?;
-            let dtype = get_arg(ctx, 1)?;
-            // Build a 1-element shape array on stack with [shape_size]
-            let shape_alloca = ctx
-                .builder()
-                .build_alloca(i64_ty, "shape_1d")
-                .or_llvm_err()?;
-            ctx.builder()
-                .build_store(shape_alloca, shape_size)
-                .or_llvm_err()?;
-            // Convert shape pointer to i64 — all verum_tensor_new params are i64
-            let shape_i64 = ctx
-                .builder()
-                .build_ptr_to_int(shape_alloca, i64_ty, "shape_i64")
-                .or_llvm_err()?;
-            let ndim = i64_ty.const_int(1, false);
-            let fn_type = i64_ty.fn_type(&[i64_ty.into(), i64_ty.into(), i64_ty.into()], false);
-            let f = ctx
-                .get_module()
-                .get_function("verum_tensor_new")
-                .unwrap_or_else(|| {
-                    ctx.get_module()
-                        .add_function("verum_tensor_new", fn_type, None)
-                });
-            let result = ctx
-                .builder()
-                .build_call(f, &[ndim.into(), shape_i64.into(), dtype.into()], "tnew")
-                .or_llvm_err()?
-                    .basic_value_or("NewFromArgs: expected return value")?;
-            ctx.set_register(dst_reg, result);
-        }
         Some(TensorSubOpcode::FromSliceArgs) => tensor_indices::from_slice(ctx, operands)?,
         Some(TensorSubOpcode::BinopFromArgs) => {
             // @intrinsic("TENSOR_BINOP", a, b, op)
@@ -40215,7 +40183,6 @@ fn lower_tensor_extended<'ctx>(
             ctx.set_register(dst_reg, result.into());
         }
         Some(TensorSubOpcode::SliceFromArgs) => tensor_indices::slice(ctx, operands)?,
-        Some(TensorSubOpcode::FillFromArgs) => tensor_indices::fill(ctx, operands)?,
         Some(TensorSubOpcode::ReshapeFromArgs) => tensor_indices::reshape(ctx, operands)?,
         Some(operation @ (TensorSubOpcode::Complex128FromComponents | TensorSubOpcode::Complex128Components)) => {
             let [dst, source] = exact_operand_registers(operands)?;

@@ -107,6 +107,43 @@ fn nested_slices_preserve_rows_dtype_and_storage_after_the_source_drops() {
 }
 
 #[test]
+fn zero_initialization_uses_the_same_shape_evidence_as_fill() {
+    let module = image(r#"
+        fn zeros(axes: &[USize]) -> TensorStorage {
+            @vbc(TENSOR_NEW, &axes[1..3], 1)
+        }
+        fn main() -> Int {
+            let dimensions: [USize; 2] = [2, 3];
+            let matrix: TensorStorage = @vbc(TENSOR_NEW, &dimensions[..], 1);
+            let vector: TensorStorage = @vbc(TENSOR_NEW, 5, 0);
+            let literal: TensorStorage = @vbc(TENSOR_NEW, [4], 1);
+            let window = zeros(&[91, 3, 2, 77]);
+            assert(@vbc(TENSOR_STORAGE_RANK, window) == 2);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, window, 0) == 3);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, window, 1) == 2);
+            assert(@vbc(TENSOR_STORAGE_RANK, matrix) == 2);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, matrix, 0) == 2);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, matrix, 1) == 3);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, vector, 0) == 5);
+            assert(@vbc(TENSOR_STORAGE_EXTENT, literal, 0) == 4);
+            let end: Float = @vbc(TENSOR_GET_SCALAR, matrix, 5);
+            if end == 0.0 { 73 } else { 0 }
+        }
+    "#);
+    joined_task::check_both_images(module.clone(), "core.math.tensor.main", 73);
+    #[cfg(target_os = "macos")]
+    {
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        source_image::run_module(wire, |ir| {
+            // Check the shape-aware calls before launching the native program.
+            let text = ir.print_to_string().to_string();
+            assert!(text.matches("call i64 @verum_tensor_fill_sequence(").count() >= 4);
+        });
+    }
+}
+
+#[test]
 fn scalar_operations_reject_out_of_bounds_access_on_both_tiers() {
     for (count, index, write) in [(2, 2, false), (2, -1, true), (0, 0, false), (0, 0, true)] {
         let access = if write {
