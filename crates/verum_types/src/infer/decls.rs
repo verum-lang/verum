@@ -5657,6 +5657,32 @@ impl TypeChecker {
         }
     }
 
+    /// Use the same declaration key as conformance resolution. Imported
+    /// spellings and re-exports carry no authority to add implementations.
+    /// Both source registration and archive replay retain the TypeDecl.
+    fn check_sealed_protocol_owner(&self, identity: &Text, span: Span) -> Result<()> {
+        let owner = identity.rsplit_once('.').map_or("", |(module, _)| module);
+        if owner == self.current_module_path.as_str() {
+            return Ok(());
+        }
+        let declaration = self.source_type_registration.declaration(identity).or_else(|| {
+            let metadata = self.core_metadata.as_ref()?;
+            Self::metadata_type_with_declaring_key(metadata.as_ref(), identity)?
+                .source_declaration.as_ref()
+        });
+        if declaration.is_some_and(|decl| decl.attributes.iter().any(|attr| attr.is_named("sealed"))) {
+            let owner = if owner.is_empty() { "<root>" } else { owner };
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: format!(
+                    "sealed protocol `{identity}` can only be implemented in its defining module `{owner}`"
+                ).into(),
+                span,
+            });
+        }
+        Ok(())
+    }
+
     /// Register method signatures from a `implement Protocol for Type { ... }` block.
     /// Processes both instance and static methods, registers blanket impls,
     /// inherits default methods from the protocol, and commits the ProtocolImpl.
@@ -5675,6 +5701,7 @@ impl TypeChecker {
         let ImplKind::Protocol { protocol, protocol_args, for_type } = &impl_decl.kind
             else { unreachable!() };
         let protocol_identity = self.resolve_protocol_conformance_identity(protocol)?;
+        self.check_sealed_protocol_owner(&protocol_identity, protocol.span)?;
         if protocol_identity == super::raw_storage_owner::RAW_STORAGE_PROTOCOL && !impl_decl.is_unsafe {
             return Err(TypeError::OtherWithCodeSpanned {
                 code: "E707".into(),

@@ -235,6 +235,19 @@ impl TypeChecker {
         declarations: &[TypeError],
     ) -> Option<TypeError> {
         let error = self.check_item(item).err()?;
+        // Checking an implementation replays conformance registration before
+        // its method bodies. Preserve rejection, but report the same registration
+        // failure once. Never merge unrelated spans, messages or generated sites.
+        if let (ItemKind::Impl(_), TypeError::OtherWithCodeSpanned { code, msg, span }) =
+            (&item.kind, &error)
+            && !span.is_dummy() && span.start < span.end
+            && declarations.iter().any(|prior| matches!(prior,
+                TypeError::OtherWithCodeSpanned { code: previous, msg: text, span: at }
+                    if code == previous && msg == text && span == at
+            ))
+        {
+            return None;
+        }
         if let TypeError::TypeArgumentCount(application) = &error
             && !application.span.is_dummy()
             && application.span.start < application.span.end
