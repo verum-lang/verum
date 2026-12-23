@@ -287,21 +287,13 @@ impl<'a> RecursiveParser<'a> {
                 break;
             }
 
-            // Check for explicit proposition with `:` syntax after requires/ensures
-            // This allows: theorem T(x: Int) requires x > 0 : x + 0 == x { ... }
-            let prop = if self.stream.consume(&TokenKind::Colon).is_some() {
-                // Explicit proposition syntax after contracts
-                self.parse_expr_no_struct()?
-            } else if !enss.is_empty() {
-                // Combine all ensures with logical AND
-                self.make_conjunction(&enss)
+            // A trailing proposition adds an obligation to the contract.
+            let explicit = if self.stream.consume(&TokenKind::Colon).is_some() {
+                Some(self.parse_expr_no_struct()?)
             } else {
-                // Default to true literal
-                Expr::new(
-                    ExprKind::Literal(verum_ast::Literal::bool(true, self.stream.current_span())),
-                    self.stream.current_span(),
-                )
+                None
             };
+            let prop = TheoremDecl::contract_proposition(&enss, explicit, self.stream.current_span());
 
             // Optional where clause
             let (gw, mw) = if self.stream.check(&TokenKind::Where) {
@@ -387,34 +379,6 @@ impl<'a> RecursiveParser<'a> {
         }
 
         Ok(exprs)
-    }
-
-    /// Create a conjunction (AND) of expressions.
-    fn make_conjunction(&self, exprs: &[Expr]) -> Expr {
-        if exprs.is_empty() {
-            Expr::new(
-                ExprKind::Literal(verum_ast::Literal::bool(true, Span::default())),
-                Span::default(),
-            )
-        } else if exprs.len() == 1 {
-            exprs[0].clone()
-        } else {
-            // Combine with logical AND
-            let mut result = exprs[0].clone();
-            for expr in &exprs[1..] {
-                // Use the span from the first expression, extending to the end of the last
-                let span = Span::new(result.span.start, expr.span.end, result.span.file_id);
-                result = Expr::new(
-                    ExprKind::Binary {
-                        op: verum_ast::BinOp::And,
-                        left: Heap::new(result),
-                        right: Heap::new(expr.clone()),
-                    },
-                    span,
-                );
-            }
-            result
-        }
     }
 
     /// Separate generic and meta predicates from a where clause.

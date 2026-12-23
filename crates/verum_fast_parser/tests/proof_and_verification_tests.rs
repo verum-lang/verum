@@ -1716,3 +1716,33 @@ fn axiom_contract_proposition_rejects_assignment() {
         "assignment `=` (bp 2) must not be accepted as an axiom proposition"
     );
 }
+
+#[test]
+fn flat_postconditions_and_explicit_conclusion_keep_order_and_log_depth() {
+    use verum_ast::{BinOp, ExprKind};
+    let mut source = verum_common::Text::from("theorem many(x: Int) ");
+    for i in 0..1024 {
+        source.push_str(&format!("ensures x != {i} "));
+    }
+    source.push_str(": x == x proof by auto;");
+    let module = parse_module(&source);
+    let ItemKind::Theorem(t) = &module.items[0].kind else { panic!("expected theorem") };
+    assert_eq!(t.ensures.len(), 1024);
+    let mut pending = verum_common::List::from_iter([(t.proposition.as_ref(), 0)]);
+    let mut index = 0;
+    while let Some((term, depth)) = pending.pop() {
+        assert!(depth <= 11, "a flat list must not create a linear expression spine");
+        if let ExprKind::Binary { op: BinOp::And, left, right } = &term.kind {
+            pending.push((right.as_ref(), depth + 1));
+            pending.push((left.as_ref(), depth + 1));
+        } else {
+            if index < t.ensures.len() {
+                assert_eq!(term, &t.ensures[index]);
+            } else {
+                assert!(term.span.start > t.ensures[1023].span.end);
+            }
+            index += 1;
+        }
+    }
+    assert_eq!(index, 1025);
+}

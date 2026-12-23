@@ -2437,8 +2437,7 @@ pub struct TheoremDecl {
     /// Example: `ensures result == a + b`
     pub ensures: List<Expr>,
 
-    /// The proposition to prove (legacy field - combined from ensures for backwards compat)
-    /// This will be synthesized from ensures clauses if not explicitly provided
+    /// Full conclusion, including every postcondition and any explicit proposition.
     pub proposition: Heap<Expr>,
 
     /// Generic type constraints (where type clause)
@@ -2477,6 +2476,40 @@ impl TheoremDecl {
         }
     }
 
+    /// Build the one conclusion consumed by tactics, dependencies and replay.
+    /// Postconditions retain their source order. Combining adjacent pairs
+    /// bounds tree depth even for a long flat list of contract clauses.
+    pub fn contract_proposition(ensures: &[Expr], explicit: Maybe<Expr>, span: Span) -> Expr {
+        let mut terms: List<_> = ensures.iter().cloned().chain(explicit).collect();
+        while terms.len() > 1 {
+            let mut next = List::with_capacity(terms.len().div_ceil(2));
+            let mut iter = terms.into_iter();
+            while let Some(left) = iter.next() {
+                let Some(right) = iter.next() else {
+                    next.push(left);
+                    break;
+                };
+                let range = if left.span.file_id == right.span.file_id {
+                    left.span.merge(right.span)
+                } else {
+                    span
+                };
+                next.push(Expr::new(
+                    crate::ExprKind::Binary {
+                        op: crate::BinOp::And,
+                        left: Heap::new(left),
+                        right: Heap::new(right),
+                    },
+                    range,
+                ));
+            }
+            terms = next;
+        }
+        terms.pop().unwrap_or_else(|| {
+            Expr::new(crate::ExprKind::Literal(crate::Literal::bool(true, span)), span)
+        })
+    }
+
     /// Create a new theorem with requires/ensures clauses
     pub fn with_contracts(
         name: Ident,
@@ -2485,29 +2518,7 @@ impl TheoremDecl {
         ensures: List<Expr>,
         span: Span,
     ) -> Self {
-        // Synthesize proposition from ensures clauses
-        let proposition = if ensures.is_empty() {
-            Expr::new(
-                crate::ExprKind::Literal(crate::Literal::bool(true, span)),
-                span,
-            )
-        } else if ensures.len() == 1 {
-            ensures.iter().next().unwrap().clone()
-        } else {
-            // Combine multiple ensures with AND
-            let mut iter = ensures.iter();
-            let first = iter.next().unwrap().clone();
-            iter.fold(first, |acc, e| {
-                Expr::new(
-                    crate::ExprKind::Binary {
-                        op: crate::BinOp::And,
-                        left: Heap::new(acc),
-                        right: Heap::new(e.clone()),
-                    },
-                    span,
-                )
-            })
-        };
+        let proposition = Self::contract_proposition(&ensures, None, span);
         Self {
             visibility: Visibility::Private,
             name,

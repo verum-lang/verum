@@ -67,7 +67,8 @@ use verum_common::Text;
 /// Revision 4 publishes only discharged local theorem hints.
 /// Revision 5 checks conditional simplification premises and resolves named rules.
 /// Revision 6 resolves both the equality and the written rewrite location.
-const VERDICT_SCHEMA_REV: u32 = 6;
+/// Revision 7 verifies checked signed result projections and their full conclusion.
+const VERDICT_SCHEMA_REV: u32 = 7;
 
 /// The version string stamped into every cache fingerprint: the
 /// kernel's `VVA_VERSION` (any kernel-rule edit changes the trust

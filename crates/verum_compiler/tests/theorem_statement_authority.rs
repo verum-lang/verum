@@ -2,7 +2,7 @@
 use verum_ast::ItemKind;
 use verum_common::span::FileId;
 use verum_compiler::phases::proof_verification::{
-    ProofEvidence, ProofVerificationResult, verify_proof_body_with_aliases_and_graph,
+    ProofEvidence, ProofVerificationPolicy, ProofVerificationResult, verify_proof_body_with_policy,
 };
 use verum_fast_parser::FastParser;
 use verum_smt::Context;
@@ -11,6 +11,10 @@ use verum_smt::proof_search::ProofSearchEngine;
 use verum_smt::refinement_reflection::RefinementReflectionRegistry;
 
 fn verify(source: &str) -> ProofVerificationResult {
+    verify_under(source, ProofVerificationPolicy::legacy_unrestricted())
+}
+
+fn verify_under(source: &str, policy: ProofVerificationPolicy) -> ProofVerificationResult {
     let module = FastParser::new()
         .parse_module_str(source, FileId::new(0))
         .expect("valid source");
@@ -39,13 +43,14 @@ fn verify(source: &str) -> ProofVerificationResult {
             _ => None,
         })
         .expect("theorem");
-    verify_proof_body_with_aliases_and_graph(
+    verify_proof_body_with_policy(
         &mut engine,
         &Context::new(),
         theorem,
         &Default::default(),
         None,
         Some(&module),
+        policy,
     )
 }
 
@@ -577,4 +582,28 @@ fn tactic_alternatives_cannot_turn_an_exhausted_budget_into_success() {
     };
     let alternate = T::Alt(Heap::new(ordinary), Heap::new(T::Done));
     assert!(engine.execute_tactic(&alternate, &goal).unwrap().is_empty());
+}
+
+#[test]
+fn a_trailing_proposition_cannot_discard_postconditions() {
+    for source in [
+        "theorem t(x: Int) ensures x == 0 : x == x proof by auto;",
+        "theorem t(x: Int) ensures x == x : x == 0 proof by auto;",
+        "theorem t(x: Int) requires x > 0 ensures x > 0, x < 0 : x != 0 proof by auto;",
+        "theorem t(x: Int) requires x == 1 ensures x == 2 : x == 1 proof by assumption;",
+    ] {
+        for policy in [ProofVerificationPolicy::draft(), ProofVerificationPolicy::strict()] {
+            let verdict = verify_under(source, policy);
+            assert!(matches!(verdict, ProofVerificationResult::Failed { .. }), "{source}: {verdict:?}");
+        }
+    }
+    for source in [
+        "theorem t(x: Int) requires x > 0 ensures x >= 0 : x != 0 proof by auto;",
+        "theorem t(x: Int) requires x > 0 ensures x >= 0, x != 0 proof by auto;",
+    ] {
+        for policy in [ProofVerificationPolicy::draft(), ProofVerificationPolicy::strict()] {
+            let verdict = verify_under(source, policy);
+            assert!(matches!(verdict, ProofVerificationResult::Verified(_)), "{source}: {verdict:?}");
+        }
+    }
 }
