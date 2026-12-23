@@ -173,22 +173,29 @@ fn invalid_indices_fail_at_the_inner_term_and_generic_syntax_stays_distinct() {
     assert!(generic.judgment.is_none());
 }
 
-#[test]
-fn rank_two_indices_are_invariant_under_renaming_but_not_argument_swaps() {
-    let template = "theorem nested(X:Type,act:fn(X,X)->X,i:X,j:X,P:fn(X)->Type,h:P(i),
-        step:fn<u:meta X,v:meta X>(P(v))->P(act(u,v)),
-        path:fn<M:meta fn(X)->Type>(M(i),fn<u:meta X,v:meta X>(M(v))->M(act(u,v)))->M(j)):P(j)
-        proof = path(P,h,step);";
+fn check_family_renamings(
+    template: &str,
+    binder: &str,
+    names: &[&str],
+    term: &str,
+    mutation: &str,
+    generic_form: &str,
+) {
+    assert_eq!(template.matches(term).count(), 1);
     let mut canonical = None;
-    for name in ["act", "op", "l", "L", "K"] {
+    for name in names {
         let check = |source: &str, expected| {
             let input = SourceRequest {
                 profile: PROFILE.into(),
                 declaration: "nested".into(),
-                source: source.replace("act", name),
+                source: source.replace(binder, name),
             };
             let report = replay(&serde_json::to_vec(&input).unwrap());
-            assert_eq!(report.validate_for(&input), Ok(expected), "{name}: {report:?}");
+            assert_eq!(
+                report.validate_for(&input),
+                Ok(expected),
+                "{name}: {report:?}"
+            );
             report
         };
         let valid = check(template, SourceOutcome::Verified).judgment.unwrap();
@@ -196,16 +203,46 @@ fn rank_two_indices_are_invariant_under_renaming_but_not_argument_swaps() {
         proof_checker_nbe::verify_certificate(&valid.certificate).unwrap();
         let first = canonical.get_or_insert_with(|| valid.statement.clone());
         assert_eq!(*first, valid.statement);
-        let swapped = check(
-            &template.replace("M(act(u,v))", "M(act(v,u))"),
-            SourceOutcome::Rejected,
-        );
-        assert!(swapped.judgment.is_none());
-        assert_eq!(swapped.diagnostic.unwrap().code, "ill_typed_source");
+        let invalid = check(&template.replace(term, mutation), SourceOutcome::Rejected);
+        assert!(invalid.judgment.is_none());
+        assert_eq!(invalid.diagnostic.unwrap().code, "ill_typed_source");
         let generic = check(
-            &template.replace("M(act(u,v))", "M<act(u,v)>"),
+            &template.replace(term, generic_form),
             SourceOutcome::Unsupported,
         );
         assert!(generic.judgment.is_none());
     }
+}
+
+#[test]
+fn inner_unary_step_keeps_the_outer_family_and_successor_binders() {
+    let template = "theorem nested(N:Type,z:N,succ:fn(N)->N,n:N,P:fn(N)->Type,zero:P(z),
+        step:fn<t:meta N>(P(t))->P(succ(t)),
+        steps:fn<M:meta fn(N)->Type>(M(z),fn<t:meta N>(M(t))->M(succ(t)))->M(n)):P(n)
+        proof = steps(P,zero,step);";
+    // Only the eliminator loses the successor. The supplied step still advances.
+    check_family_renamings(
+        template,
+        "succ",
+        &["succ", "S", "s", "Advance"],
+        "M(succ(t))",
+        "M(t)",
+        "M<succ(t)>",
+    );
+}
+
+#[test]
+fn rank_two_indices_are_invariant_under_renaming_but_not_argument_swaps() {
+    let template = "theorem nested(X:Type,act:fn(X,X)->X,i:X,j:X,P:fn(X)->Type,h:P(i),
+        step:fn<u:meta X,v:meta X>(P(v))->P(act(u,v)),
+        path:fn<M:meta fn(X)->Type>(M(i),fn<u:meta X,v:meta X>(M(v))->M(act(u,v)))->M(j)):P(j)
+        proof = path(P,h,step);";
+    check_family_renamings(
+        template,
+        "act",
+        &["act", "op", "l", "L", "K"],
+        "M(act(u,v))",
+        "M(act(v,u))",
+        "M<act(u,v)>",
+    );
 }
