@@ -28,40 +28,33 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  ARTIFACT_VERSION: ${{ inputs.artifact-version }}
 
 jobs:
+  # The versioned collector reads the same matrix, including experimental
+  # hosts. Only rolling dev builds tolerate a missing experimental runner.
+  hosts:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.hosts.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test release asset validation
+        run: python3 -B scripts/ci/tests/test_release_assets.py
+      - id: hosts
+        run: |
+          matrix=$(jq -ce . .github/verum-hosts.json)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: hosts
     name: Build ${{ matrix.triple }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
-    # `experimental` platforms may fail without failing the release.
-    continue-on-error: ${{ matrix.experimental }}
+    continue-on-error: ${{ inputs.artifact-version == 'dev' && matrix.experimental }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - triple: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-            experimental: false
-          - triple: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-            experimental: false
-          # Intel macOS: macos-13 was retired; macos-15-intel is the
-          # current Intel-hosted runner label.
-          - triple: x86_64-apple-darwin
-            runner: macos-15-intel
-            experimental: false
-          - triple: aarch64-apple-darwin
-            runner: macos-latest
-            experimental: false
-          - triple: x86_64-pc-windows-msvc
-            runner: windows-latest
-            experimental: false
-          # windows-11-arm hosted runners are newer and the Windows/ARM64
-          # LLVM prebuilt lands last — keep experimental until proven green.
-          - triple: aarch64-pc-windows-msvc
-            runner: windows-11-arm
-            experimental: true
+      matrix: ${{ fromJSON(needs.hosts.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -157,7 +150,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          NAME="verum-${{ inputs.artifact-version }}-${{ matrix.triple }}"
+          NAME="verum-${ARTIFACT_VERSION}-${{ matrix.triple }}"
           mkdir -p dist/stage
           cp LICENSE README.md dist/stage/
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
@@ -185,7 +178,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          NAME="verum-${{ inputs.artifact-version }}-${{ matrix.triple }}"
+          NAME="verum-${ARTIFACT_VERSION}-${{ matrix.triple }}"
           ASSET="dist/${NAME}.tar.gz"
           [[ "${RUNNER_OS}" == "Windows" ]] && ASSET="dist/${NAME}.zip"
           python3 scripts/ci/check_host_tls_dependencies.py \

@@ -1,0 +1,10 @@
+{
+  "include": [
+    {"triple": "x86_64-unknown-linux-gnu", "runner": "ubuntu-latest", "experimental": false},
+    {"triple": "aarch64-unknown-linux-gnu", "runner": "ubuntu-24.04-arm", "experimental": false},
+    {"triple": "x86_64-apple-darwin", "runner": "macos-15-intel", "experimental": false},
+    {"triple": "aarch64-apple-darwin", "runner": "macos-latest", "experimental": false},
+    {"triple": "x86_64-pc-windows-msvc", "runner": "windows-latest", "experimental": false},
+    {"triple": "aarch64-pc-windows-msvc", "runner": "windows-11-arm", "experimental": true}
+  ]
+}
