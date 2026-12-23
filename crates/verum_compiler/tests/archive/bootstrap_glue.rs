@@ -42,15 +42,17 @@ fn named_external_glue_is_kept_by_exact_declaring_file_identity() {
         if reversed {
             decoded.reverse();
         }
+        let mut required = RequiredArchiveOwners::default();
         let keep = compute_merge_keep_sets(
             &decoded,
             &HashMap::new(),
             &HashSet::new(),
-            &HashSet::new(),
-            &mut Default::default(),
+            &HashSet::from(["Token".to_owned()]),
+            &mut required,
             decoded.len(),
             false,
         );
+        assert!(required.calls.is_empty());
         assert_eq!(keep["alpha"], HashSet::from([0, 1]));
         assert!(
             keep["beta"].is_empty(),
@@ -65,18 +67,44 @@ fn missing_qualified_glue_does_not_borrow_an_ancestor_or_sibling() {
         owner("beta"),
         consumer("alpha.child.memory"),
     ];
+    let mut required = RequiredArchiveOwners::default();
     let keep = compute_merge_keep_sets(
         &decoded,
         &HashMap::new(),
         &HashSet::new(),
-        &HashSet::new(),
-        &mut Default::default(),
+        &HashSet::from(["Token".to_owned()]),
+        &mut required,
         decoded.len(),
         false,
     );
     assert!(keep["alpha"].is_empty());
     assert!(keep["beta"].is_empty());
+    assert_eq!(required.calls.len(), 2);
+    for method in ["drop", "clone"] {
+        let expected = Text::from(format!("alpha.child.memory.Token.{method}"));
+        assert!(required.calls.contains(&expected), "missing request for {expected}");
+    }
 }
+
+#[test]
+fn unused_auxiliary_type_does_not_root_its_external_glue() {
+    for target in ["alpha.memory", "missing.memory"] {
+        let decoded = [owner("alpha"), consumer(target)];
+        let mut required = RequiredArchiveOwners::default();
+        let keep = compute_merge_keep_sets(
+            &decoded,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut required,
+            0,
+            false,
+        );
+        assert!(keep["alpha"].is_empty());
+        assert!(required.calls.is_empty());
+    }
+}
+
 #[test]
 fn an_open_method_keeps_only_the_requested_protocol_members_in_auxiliary_groups() {
     use verum_vbc::codegen::VbcCodegen;
