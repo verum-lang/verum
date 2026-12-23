@@ -1,0 +1,24 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: unsupported CPU matrix precision
+// @tags: math, tensor, precision
+
+mount core.math.advanced.{PrecisionMode, Precision, RoundingMode, MatrixFloat64, matmul_precise};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.DynTensor;
+
+type Reduced is ();
+implement PrecisionMode for Reduced {
+    fn precision() -> Precision { Precision.TensorFloat32 }
+    fn allow_denormals() -> Bool { true }
+    fn rounding_mode() -> RoundingMode { MatrixFloat64.rounding_mode() }
+}
+
+fn main() {
+    provide ComputeDevice = CPUDevice;
+    provide PrecisionMode = Reduced;
+    let a = DynTensor<Float>.from_slice(&[2.0], &[1,1]);
+    let result = matmul_precise<Float>(&a, &a);
+    println(result.item());
+}

@@ -1,0 +1,142 @@
+mount core.math.internal.MemRefLayout;
+mount core.math.mlir.{MLIRBuilder, MLIROp, MLIRBuildError, MLIRType, ElementType};
+
+@test
+fn checked_module_snapshot() {
+    let t = MLIRType.ScalarType(ElementType.F64);
+    let mut builder = MLIRBuilder.new("poly1", &[t, t], &t).ok().expect("signature");
+    let x = builder.parameter(0).ok().expect("x");
+    let y = builder.parameter(1).ok().expect("y");
+    let xx = builder.emit(MLIROp.MulF, &[x, x]).ok().expect("square");
+    assert(builder.parameter(2) is Result.Err(MLIRBuildError.InvalidParameter));
+    let z = builder.emit_typed(MLIROp.AddF, &[xx, y], &t).ok().expect("offset");
+    assert(z.element() is ElementType.F64);
+    let ir = builder.finish(&z).ok().expect("module");
+    assert(ir == "module {\n  func.func @poly1(%v0: f64, %v1: f64) -> f64 {\n    %v2 = arith.mulf %v0, %v0 : f64\n    %v3 = arith.addf %v2, %v1 : f64\n    func.return %v3 : f64\n  }\n}\n");
+    assert(builder.finish(&z).ok().expect("repeat") == ir);
+}
+
+@test
+fn definitions_are_local_even_with_equal_symbols_and_slots() {
+    let t = MLIRType.ScalarType(ElementType.I32);
+    let mut left = MLIRBuilder.new("example", &[t], &t).ok().expect("left");
+    let right = MLIRBuilder.new("example", &[t], &t).ok().expect("right");
+    let x = left.parameter(0).ok().expect("x");
+    let y = right.parameter(0).ok().expect("y");
+    assert(left.emit(MLIROp.AddI, &[x, y]) is Result.Err(MLIRBuildError.ForeignValue));
+    assert(left.emit_typed(MLIROp.AddI, &[y, x], &t) is Result.Err(MLIRBuildError.ForeignValue));
+    assert(left.finish(&y) is Result.Err(MLIRBuildError.ForeignValue));
+    let mut branch = left;
+    let a = left.emit(MLIROp.AddI, &[x, x]).ok().expect("twice");
+    assert(branch.finish(&a) is Result.Err(MLIRBuildError.ForeignValue));
+    let b = branch.emit(MLIROp.MulI, &[x, x]).ok().expect("square");
+    assert(left.emit(MLIROp.SubI, &[a, b]) is Result.Err(MLIRBuildError.ForeignValue));
+    assert(branch.finish(&a) is Result.Err(MLIRBuildError.ForeignValue));
+    assert(left.finish(&a).is_ok() && branch.finish(&b).is_ok());
+}
+
+@test
+fn validation_precedes_append() {
+    let t = MLIRType.ScalarType(ElementType.F32);
+    let i = MLIRType.ScalarType(ElementType.I64);
+    let b = MLIRType.ScalarType(ElementType.Bool);
+    let mut builder = MLIRBuilder.new("pick", &[t, i], &t).ok().expect("builder");
+    let x = builder.parameter(0).ok().expect("x");
+    let y = builder.parameter(1).ok().expect("y");
+    let start = builder.finish(&x).ok().expect("identity");
+    assert(builder.emit(MLIROp.AddF, &[]) is Result.Err(MLIRBuildError.InvalidArity));
+    assert(builder.emit(MLIROp.NegF, &[x, x]) is Result.Err(MLIRBuildError.InvalidArity));
+    assert(builder.emit(MLIROp.Select, &[x, x]) is Result.Err(MLIRBuildError.InvalidArity));
+    assert(builder.emit(MLIROp.MulF, &[x, y]) is Result.Err(MLIRBuildError.OperandTypeMismatch));
+    assert(builder.emit(MLIROp.AddI, &[x, x]) is Result.Err(MLIRBuildError.OperandTypeMismatch));
+    assert(builder.emit(MLIROp.DivF, &[y, y]) is Result.Err(MLIRBuildError.OperandTypeMismatch));
+    assert(builder.emit(MLIROp.Select, &[x, x, x]) is Result.Err(MLIRBuildError.OperandTypeMismatch));
+    assert(builder.emit_typed(MLIROp.CmpIEq, &[y, y], &i) is Result.Err(MLIRBuildError.ResultTypeMismatch));
+    assert(builder.emit_typed(MLIROp.SubF, &[x, x], &i) is Result.Err(MLIRBuildError.ResultTypeMismatch));
+    assert(builder.finish(&y) is Result.Err(MLIRBuildError.ResultTypeMismatch));
+    assert(builder.finish(&x).ok().expect("unchanged") == start);
+    let cond = builder.emit_typed(MLIROp.CmpIEq, &[y, y], &b).ok().expect("predicate");
+    assert(cond.element() is ElementType.Bool);
+    assert(builder.emit(MLIROp.Select, &[cond, x, y]) is Result.Err(MLIRBuildError.OperandTypeMismatch));
+    let neg = builder.emit(MLIROp.NegF, &[x]).ok().expect("negative");
+    let z = builder.emit(MLIROp.Select, &[cond, x, neg]).ok().expect("select");
+    let ir = builder.finish(&z).ok().expect("module");
+    assert(ir == "module {\n  func.func @pick(%v0: f32, %v1: i64) -> f32 {\n    %v2 = arith.cmpi eq, %v1, %v1 : i64\n    %v3 = arith.negf %v0 : f32\n    %v4 = arith.select %v2, %v0, %v3 : f32\n    func.return %v4 : f32\n  }\n}\n");
+}
+
+@test
+fn reject_symbols_and_unimplemented_types() {
+    let t = MLIRType.ScalarType(ElementType.F64);
+    assert(MLIRBuilder.new("empty", &[], &t) is Result.Err(MLIRBuildError.InvalidArity));
+    let mut shape: List<ISize> = List.new();
+    shape.push(2 as ISize);
+    let shaped = MLIRType.TensorType { element: ElementType.F64, shape };
+    let memory = MLIRType.MemRefType {
+        element: ElementType.I8, shape, layout: MemRefLayout.Contiguous,
+    };
+    for name in ["", "1name", "x y", "name) {\n}", "x.y", "é"] {
+        assert(MLIRBuilder.new(name, &[t], &t) is Result.Err(MLIRBuildError.InvalidSymbol));
+    }
+    assert(MLIRBuilder.new("func", &[shaped], &t) is Result.Err(MLIRBuildError.UnsupportedType));
+    assert(MLIRBuilder.new("func", &[t], &memory) is Result.Err(MLIRBuildError.UnsupportedType));
+    shape.push(-3 as ISize);
+    let malformed = MLIRType.TensorType { element: ElementType.F32, shape };
+    assert(MLIRBuilder.new("func", &[t], &malformed) is Result.Err(MLIRBuildError.UnsupportedType));
+    let mut builder = MLIRBuilder.new("_id", &[t], &t).ok().expect("builder");
+    let x = builder.parameter(0).ok().expect("parameter");
+    assert(builder.emit_typed(MLIROp.NegF, &[x], &shaped) is Result.Err(MLIRBuildError.UnsupportedType));
+}
+
+fn arithmetic_module(element: ElementType, floating: Bool) -> Text {
+    let t = MLIRType.ScalarType(element);
+    let b = MLIRType.ScalarType(ElementType.Bool);
+    let mut builder = MLIRBuilder.new("arithmetic", &[t, t], &t).ok().expect("signature");
+    let x = builder.parameter(0).ok().expect("x");
+    let y = builder.parameter(1).ok().expect("y");
+    let add = if floating { MLIROp.AddF } else { MLIROp.AddI };
+    let sub = if floating { MLIROp.SubF } else { MLIROp.SubI };
+    let mul = if floating { MLIROp.MulF } else { MLIROp.MulI };
+    let eq = if floating { MLIROp.CmpFOeq } else { MLIROp.CmpIEq };
+    let sum = builder.emit(add, &[x, y]).ok().expect("sum");
+    let delta = builder.emit(sub, &[x, y]).ok().expect("difference");
+    let product = builder.emit(mul, &[sum, delta]).ok().expect("product");
+    let other = if floating {
+        let neg = builder.emit(MLIROp.NegF, &[x]).ok().expect("negative");
+        builder.emit(MLIROp.DivF, &[neg, y]).ok().expect("quotient")
+    } else {
+        delta
+    };
+    let cond = builder.emit_typed(eq, &[x, y], &b).ok().expect("equality");
+    let z = builder.emit_typed(MLIROp.Select, &[cond, product, other], &t).ok().expect("choice");
+    assert(z.element() == element);
+    let ir = builder.finish(&z).ok().expect("module");
+    if floating {
+        assert(ir.contains("arith.divf %v5, %v1"));
+        assert(ir.contains("arith.cmpf oeq, %v0, %v1"));
+        assert(ir.contains("arith.select %v7, %v4, %v6"));
+    } else {
+        assert(ir.contains("arith.subi %v0, %v1"));
+        assert(ir.contains("arith.cmpi eq, %v0, %v1"));
+        assert(ir.contains("arith.select %v5, %v4, %v3"));
+    }
+    ir
+}
+
+@test
+fn arithmetic_for_each_scalar() {
+    for ty in [ElementType.F16, ElementType.BF16, ElementType.F32, ElementType.F64] {
+        assert(!arithmetic_module(ty, true).is_empty());
+    }
+    for ty in [ElementType.I8, ElementType.I16, ElementType.I32, ElementType.I64,
+               ElementType.Bool, ElementType.Index] {
+        assert(!arithmetic_module(ty, false).is_empty());
+    }
+}
+
+fn main() {
+    checked_module_snapshot();
+    definitions_are_local_even_with_equal_symbols_and_slots();
+    validation_precedes_append();
+    reject_symbols_and_unimplemented_types();
+    arithmetic_for_each_scalar();
+}

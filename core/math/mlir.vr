@@ -1,0 +1,252 @@
+// Single-block scalar MLIR construction. A completed module can be passed to
+// an MLIR parser or toolchain. Building a module does not execute a program.
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.mlir;
+
+mount core.base.memory.Shared;
+
+/// Types accepted at the builder boundary. Construction currently requires scalar types.
+public type MLIRType is
+    | TensorType { public element: ElementType, public shape: List<ISize> }
+    | MemRefType { public element: ElementType, public shape: List<ISize>, public layout: MemRefLayout }
+    | ScalarType(ElementType);
+
+/// MLIR scalar element types.
+public type ElementType is
+    | F64 | F32 | F16 | BF16
+    | I64 | I32 | I16 | I8
+    | Index
+    | Bool;
+
+/// Memory reference layout.
+public type MemRefLayout is
+    | Contiguous
+    | Strided(List<ISize>)
+    | AffineMap(Text);
+
+/// Closed arith dialect subset. CmpIEq and CmpFOeq produce i1. Select takes
+/// an i1 condition followed by two values of the same scalar type.
+public type MLIROp is
+    | AddF | SubF | MulF | DivF | NegF | CmpFOeq
+    | AddI | SubI | MulI | CmpIEq | Select;
+
+public type MLIRBuildError is
+    | InvalidSymbol
+    | UnsupportedType
+    | InvalidParameter
+    | ForeignValue
+    | InvalidArity
+    | OperandTypeMismatch
+    | ResultTypeMismatch;
+
+/// Each definition owns a fresh allocation. Keeping that allocation alive
+/// avoids address reuse while a handle exists. Copies of a builder share
+/// their common prefix, never independently appended values at the same slot.
+public type MLIRValue is {
+    private slot: USize,
+    private definition: Shared<ElementType>,
+};
+
+implement MLIRValue {
+    public fn element(&self) -> ElementType { *self.definition.borrow() }
+}
+
+type MLIRInstruction is {
+    op: MLIROp,
+    inputs: List<USize>,
+};
+
+/// One function with fixed parameter and result types. All names except the
+/// checked function symbol are generated from SSA definition order.
+public type MLIRBuilder is {
+    private symbol: Text,
+    private parameters: USize,
+    private result: ElementType,
+    private definitions: List<Shared<ElementType>>,
+    private instructions: List<MLIRInstruction>,
+};
+
+fn valid_symbol(symbol: &Text) -> Bool {
+    if symbol.is_empty() { return false; }
+    let mut first = true;
+    for ch in symbol.chars() {
+        let letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+        if !letter && ch != '_' && (first || ch < '0' || ch > '9') { return false; }
+        first = false;
+    }
+    true
+}
+
+fn scalar_element(ty: &MLIRType) -> Result<ElementType, MLIRBuildError> {
+    match ty {
+        MLIRType.ScalarType(element) => Result.Ok(element),
+        _ => Result.Err(MLIRBuildError.UnsupportedType),
+    }
+}
+
+fn element_name(element: ElementType) -> Text {
+    match element {
+        ElementType.I8 => "i8",
+        ElementType.I16 => "i16",
+        ElementType.I32 => "i32",
+        ElementType.I64 => "i64",
+        ElementType.F16 => "f16",
+        ElementType.BF16 => "bf16",
+        ElementType.F32 => "f32",
+        ElementType.F64 => "f64",
+        ElementType.Index => "index",
+        ElementType.Bool => "i1",
+    }
+}
+
+fn operation_name(op: MLIROp) -> Text {
+    match op {
+        MLIROp.AddF => "arith.addf",
+        MLIROp.SubF => "arith.subf",
+        MLIROp.MulF => "arith.mulf",
+        MLIROp.DivF => "arith.divf",
+        MLIROp.NegF => "arith.negf",
+        MLIROp.CmpFOeq => "arith.cmpf oeq,",
+        MLIROp.AddI => "arith.addi",
+        MLIROp.SubI => "arith.subi",
+        MLIROp.MulI => "arith.muli",
+        MLIROp.CmpIEq => "arith.cmpi eq,",
+        MLIROp.Select => "arith.select",
+    }
+}
+
+fn arity(op: MLIROp) -> USize {
+    match op {
+        MLIROp.NegF => 1,
+        MLIROp.Select => 3,
+        MLIROp.AddF | MLIROp.SubF | MLIROp.MulF | MLIROp.DivF | MLIROp.CmpFOeq |
+        MLIROp.AddI | MLIROp.SubI | MLIROp.MulI | MLIROp.CmpIEq => 2,
+    }
+}
+
+fn infer_element(op: MLIROp, inputs: &[MLIRValue]) -> Result<ElementType, MLIRBuildError> {
+    let first = inputs[0].element();
+    if op is MLIROp.Select {
+        if !(first is ElementType.Bool) || inputs[1].element() != inputs[2].element() {
+            return Result.Err(MLIRBuildError.OperandTypeMismatch);
+        }
+        return Result.Ok(inputs[1].element());
+    }
+    if inputs.len() == 2 && first != inputs[1].element() {
+        return Result.Err(MLIRBuildError.OperandTypeMismatch);
+    }
+    let floating = match first {
+        ElementType.F16 | ElementType.BF16 | ElementType.F32 | ElementType.F64 => true,
+        _ => false,
+    };
+    let needs_float = match op {
+        MLIROp.AddI | MLIROp.SubI | MLIROp.MulI | MLIROp.CmpIEq => false,
+        MLIROp.AddF | MLIROp.SubF | MLIROp.MulF | MLIROp.DivF | MLIROp.NegF | MLIROp.CmpFOeq => true,
+        MLIROp.Select => false,
+    };
+    if floating != needs_float { return Result.Err(MLIRBuildError.OperandTypeMismatch); }
+    if op is MLIROp.CmpIEq || op is MLIROp.CmpFOeq { return Result.Ok(ElementType.Bool); }
+    Result.Ok(first)
+}
+
+implement MLIRBuilder {
+    /// Symbols use the ASCII subset [A-Za-z_][A-Za-z_0-9]*. At least one
+    /// parameter is required because this subset has no constant operation.
+    public fn new(
+        symbol: Text, parameters: &[MLIRType], result_type: &MLIRType,
+    ) -> Result<MLIRBuilder, MLIRBuildError> {
+        if !valid_symbol(&symbol) { return Result.Err(MLIRBuildError.InvalidSymbol); }
+        if parameters.len() == 0 { return Result.Err(MLIRBuildError.InvalidArity); }
+        let result = scalar_element(result_type)?;
+        let mut definitions: List<Shared<ElementType>> = List.new();
+        for i in 0..parameters.len() {
+            let ty = scalar_element(&parameters[i])?;
+            definitions.push(Shared.new(ty));
+        }
+        Result.Ok(MLIRBuilder {
+            symbol, parameters: parameters.len(), result, definitions, instructions: List.new(),
+        })
+    }
+
+    public fn parameter(&self, index: USize) -> Result<MLIRValue, MLIRBuildError> {
+        if index >= self.parameters { return Result.Err(MLIRBuildError.InvalidParameter); }
+        Result.Ok(MLIRValue { slot: index, definition: self.definitions[index] })
+    }
+
+    fn owns(&self, value: &MLIRValue) -> Bool {
+        value.slot < self.definitions.len() &&
+            self.definitions[value.slot].ptr_eq(&value.definition)
+    }
+
+    /// Append an instruction with its inferred result type.
+    public fn emit(
+        &mut self, op: MLIROp, operands: &[MLIRValue],
+    ) -> Result<MLIRValue, MLIRBuildError> {
+        self.append(op, operands, Maybe.None)
+    }
+
+    /// Append only when the inferred result matches the requested type.
+    public fn emit_typed(
+        &mut self, op: MLIROp, operands: &[MLIRValue], result_type: &MLIRType,
+    ) -> Result<MLIRValue, MLIRBuildError> {
+        let expected = scalar_element(result_type)?;
+        self.append(op, operands, Maybe.Some(expected))
+    }
+
+    fn append(
+        &mut self, op: MLIROp, operands: &[MLIRValue], expected: Maybe<ElementType>,
+    ) -> Result<MLIRValue, MLIRBuildError> {
+        if operands.len() != arity(op) { return Result.Err(MLIRBuildError.InvalidArity); }
+        let mut inputs: List<USize> = List.new();
+        for i in 0..operands.len() {
+            if !self.owns(&operands[i]) { return Result.Err(MLIRBuildError.ForeignValue); }
+            inputs.push(operands[i].slot);
+        }
+        let result = infer_element(op, operands)?;
+        if let Maybe.Some(requested) = expected {
+            if result != requested { return Result.Err(MLIRBuildError.ResultTypeMismatch); }
+        }
+        let value = MLIRValue { slot: self.definitions.len(), definition: Shared.new(result) };
+        self.definitions.push(value.definition);
+        self.instructions.push(MLIRInstruction { op, inputs });
+        Result.Ok(value)
+    }
+
+    /// Export a snapshot of the function as a complete MLIR module.
+    public fn finish(&self, output: &MLIRValue) -> Result<Text, MLIRBuildError> {
+        if !self.owns(output) { return Result.Err(MLIRBuildError.ForeignValue); }
+        if output.element() != self.result { return Result.Err(MLIRBuildError.ResultTypeMismatch); }
+        let mut text = "module {\n  func.func @";
+        text.push_str(&self.symbol);
+        text.push_str(&"(");
+        for i in 0..self.parameters {
+            if i != 0 { text.push_str(&", "); }
+            let ty = element_name(*self.definitions[i].borrow());
+            text.push_str(&f"%v{i}: {ty}");
+        }
+        let result = element_name(self.result);
+        text.push_str(&f") -> {result}");
+        text.push_str(&" {\n");
+        for i in 0..self.instructions.len() {
+            let node = self.instructions[i];
+            let slot = self.parameters + i;
+            let name = operation_name(node.op);
+            text.push_str(&f"    %v{slot} = {name} ");
+            for j in 0..node.inputs.len() {
+                if j != 0 { text.push_str(&", "); }
+                text.push_str(&f"%v{node.inputs[j]}");
+            }
+            // Comparisons print the input type. Select prints its value type.
+            let value_slot = if node.op is MLIROp.Select { node.inputs[1] } else { node.inputs[0] };
+            let ty = element_name(*self.definitions[value_slot].borrow());
+            text.push_str(&f" : {ty}\n");
+        }
+        text.push_str(&f"    func.return %v{output.slot} : {result}\n");
+        text.push_str(&"  }\n}\n");
+        Result.Ok(text)
+    }
+}

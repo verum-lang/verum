@@ -8,14 +8,10 @@
 // A pullback applies a cotangent seed to the retained tape. The forward-mode
 // entry points propagate tangents alongside the primal computation.
 //
-// # Context System Integration
+// TensorTape owns one CPU accumulation window. Watch leaf tensors before
+// recording operations and call backward or accumulated_backward on that
+// same tape. Other providers may expose their own services through contexts.
 //
-
-// Operations use Verum's context system for:
-// - AutodiffContext: Graph and differentiation services for context-aware operations
-// - GradientAccumulation: Micro-batching support
-//
-
 // Spec: math-spec.md Part VII (L6)
 // =============================================================================
 
@@ -26,7 +22,7 @@
 )
 module core.math.autodiff;
 
-mount super.tensor.{CompareOp, DynTensor, Tensor, zeros, ones, full, zeros_like, ones_like, full_like};
+mount super.tensor.{CompareOp, Device, DynTensor, Tensor, zeros, ones, full, zeros_like, ones_like, full_like};
 mount super.tensor.{add, sub, mul, div, neg, tensor_pow, tensor_exp, tensor_log, tensor_sqrt, tensor_sin, tensor_cos, tensor_tanh};
 mount super.tensor.{matmul, transpose, softmax, sum_axis, sum_keepdim, mean_axis, unsqueeze, require_same_shape, narrow, cat, mul_scalar};
 mount super.linalg.{Vector, Matrix};
@@ -913,23 +909,6 @@ context GradientAccumulation {
     fn should_sync() -> Bool;
 }
 
-// Backward pass with gradient accumulation
-//
-
-// Scales gradients by 1/accumulation_steps and only
-// synchronizes on the final micro-batch.
-@stub_runtime(ACCUMULATED_BACKWARD)
-public fn accumulated_backward<T: RealField>(
-    loss: &DynTensor<T>,
-    accumulation_steps: USize,
-    should_sync: Bool,
-) using [AutodiffContext] {
-    // Tensor-level gradient accumulation needs a working tensor backward()
-    // (see backward() above) — not yet wired (T0460 AOT / T0179). Fail loudly
-    // rather than silently skip the backward pass and desync training.
-    panic("accumulated_backward() is not yet implemented — see T0460 (AOT) / T0179 (tensor autodiff)")
-}
-
 // =============================================================================
 // AutodiffContext Definition
 // =============================================================================
@@ -1159,6 +1138,307 @@ implement ComputeGraph {
 }
 
 // =============================================================================
+// Explicit tensor recording
+// =============================================================================
+
+/// Tensor operators are recorded only when executed by the owning tape.
+/// A failed precondition leaves the current recording and accumulation intact.
+public type TensorTapeError is
+    | UnsupportedDevice
+    | UnsupportedOperation
+    | IncompatibleShapes
+    | InvalidArity
+    | InvalidRuleName
+    | DuplicateRule
+    | MissingRule
+    | NotRecorded
+    | AlreadyRecorded
+    | NonScalarLoss
+    | InvalidStepCount
+    | InvalidSync
+    | NotSynchronized
+    | AlreadySynchronized
+    | GradientShapeMismatch;
+
+// Forward and pullback live together for the lifetime of the tape.
+// The Float parameter is constant with respect to the input tensor.
+public type TensorRule<T: AutodiffScalar> is protocol {
+    fn forward(&self, x: &DynTensor<T>, parameter: Float) -> DynTensor<T>;
+    fn pullback(&self, x: &DynTensor<T>, parameter: Float, seed: &DynTensor<T>) -> DynTensor<T>;
+};
+
+/// A simple rule for a scalar multiplier. As with any custom rule, a name
+/// must be explicitly registered on the tape before the first invocation.
+public type TensorScale is ();
+
+implement<T: AutodiffScalar> TensorRule<T> for TensorScale {
+    fn forward(&self, x: &DynTensor<T>, parameter: Float) -> DynTensor<T> {
+        x.mul_scalar(T.from_float(parameter))
+    }
+
+    fn pullback(&self, x: &DynTensor<T>, parameter: Float, seed: &DynTensor<T>) -> DynTensor<T> {
+        seed.mul_scalar(T.from_float(parameter))
+    }
+}
+
+/// One CPU accumulation window. Each step starts a fresh graph. Watch each
+/// leaf again in the next step, retaining the same tensor for shared weights.
+/// Only reached leaves acquire a gradient. Intermediate tensors are released
+/// after their step and pending gradients become readable together at sync.
+/// A single rule type can represent several named operations with a sum type.
+public type TensorTape<T: AutodiffScalar, R: TensorRule<T> = TensorScale> is {
+    graph: ComputeGraph,
+    primals: Map<AutodiffTensorId, DynTensor<T>>,
+    gradients: Map<AutodiffTensorId, DynTensor<T>>,
+    rules: Map<Text, R>,
+    parameters: Map<AutodiffTensorId, Float>,
+    steps: USize,
+    completed: USize,
+};
+
+fn tape_key<T>(value: &DynTensor<T>) -> AutodiffTensorId {
+    AutodiffTensorId(value.storage_generation() as USize)
+}
+
+fn add_contribution<T: AutodiffScalar>(
+    @noescape dst: &mut Map<AutodiffTensorId, DynTensor<T>>,
+    key: AutodiffTensorId, value: DynTensor<T>,
+) {
+    if let Maybe.Some(previous) = dst.get(key) {
+        require_same_shape(&previous, &value);
+        dst.insert(key, add(&previous, &value));
+    } else {
+        dst.insert(key, value);
+    }
+}
+
+fn validate_cotangent<T>(value: &DynTensor<T>, grad: &DynTensor<T>) -> Result<(), TensorTapeError> {
+    if !(grad.device() is Device.CPU) { return Result.Err(TensorTapeError.UnsupportedDevice); }
+    if value.rank() != grad.rank() { return Result.Err(TensorTapeError.GradientShapeMismatch); }
+    for axis in 0..value.rank() {
+        if value.dim(axis as USize) != grad.dim(axis as USize) {
+            return Result.Err(TensorTapeError.GradientShapeMismatch);
+        }
+    }
+    Result.Ok(())
+}
+
+implement<T: AutodiffScalar, R: TensorRule<T>> TensorTape<T, R> {
+    public fn new() -> Self {
+        TensorTape {
+            graph: ComputeGraph.new(), primals: Map.new(), gradients: Map.new(),
+            rules: Map.new(), parameters: Map.new(), steps: 0, completed: 0,
+        }
+    }
+
+    public fn is_synchronized(&self) -> Bool {
+        self.steps > 0 && self.completed == self.steps
+    }
+
+    public fn watch(&mut self, value: &DynTensor<T>) -> Result<(), TensorTapeError> {
+        if self.is_synchronized() { return Result.Err(TensorTapeError.AlreadySynchronized); }
+        if !(value.device() is Device.CPU) { return Result.Err(TensorTapeError.UnsupportedDevice); }
+        let key = tape_key(value);
+        if self.primals.contains_key(key) { return Result.Err(TensorTapeError.AlreadyRecorded); }
+        self.primals.insert(key, *value);
+        Result.Ok(())
+    }
+
+    /// Supported operations are Add, Sub, Mul, Div, Neg and full Sum.
+    /// Evaluate the operation as well as recording it. Accepting a caller's
+    /// arbitrary output ID would let a different primal stand in for the result.
+    public fn apply(
+        &mut self, op: OpType, inputs: &[DynTensor<T>],
+    ) -> Result<DynTensor<T>, TensorTapeError> {
+        if self.is_synchronized() { return Result.Err(TensorTapeError.AlreadySynchronized); }
+        let arity: Int = match op {
+            OpType.Add | OpType.Sub | OpType.Mul | OpType.Div => 2,
+            OpType.Neg | OpType.Sum => 1,
+            _ => return Result.Err(TensorTapeError.UnsupportedOperation),
+        };
+        if inputs.len() != arity { return Result.Err(TensorTapeError.InvalidArity); }
+        let mut ids: List<AutodiffTensorId> = List.with_capacity(arity);
+        for i in 0..arity {
+            let key = tape_key(&inputs[i]);
+            if !self.primals.contains_key(key) { return Result.Err(TensorTapeError.NotRecorded); }
+            ids.push(key);
+        }
+        // Binary kernels align dimensions from the right. Reject incompatible
+        // extents before dispatch, with the recording still available for retry.
+        if arity == 2 {
+            let mut a = inputs[0].rank();
+            let mut b = inputs[1].rank();
+            while a > 0 && b > 0 {
+                a -= 1;
+                b -= 1;
+                let m = inputs[0].dim(a);
+                let n = inputs[1].dim(b);
+                if m != n && m != 1 && n != 1 { return Result.Err(TensorTapeError.IncompatibleShapes); }
+            }
+        }
+        let out: DynTensor<T> = match op {
+            OpType.Add => add(&inputs[0], &inputs[1]),
+            OpType.Sub => sub(&inputs[0], &inputs[1]),
+            OpType.Mul => mul(&inputs[0], &inputs[1]),
+            OpType.Div => div(&inputs[0], &inputs[1]),
+            OpType.Neg => neg(&inputs[0]),
+            OpType.Sum => sum_axis(&inputs[0].reshape(&[inputs[0].numel()]), 0),
+            _ => unreachable(),
+        };
+        self.record_output(op, ids, out)
+    }
+
+    fn record_output(
+        &mut self, op: OpType, ids: List<AutodiffTensorId>, out: DynTensor<T>,
+    ) -> Result<DynTensor<T>, TensorTapeError> {
+        if !(out.device() is Device.CPU) { return Result.Err(TensorTapeError.UnsupportedDevice); }
+        let key = tape_key(&out);
+        if self.primals.contains_key(key) { return Result.Err(TensorTapeError.AlreadyRecorded); }
+        let recorded = self.graph.record_op(op, ids.as_slice(), key, Maybe.None, Maybe.None);
+        assert(recorded.is_ok(), "tensor tape rejected a fresh output");
+        self.primals.insert(key, out);
+        Result.Ok(out)
+    }
+
+    /// A name cannot be rebound, even between steps. A pullback must
+    /// return a cotangent on the same device and with the input shape.
+    public fn register_vjp(
+        &mut self, name: Text, rule: R,
+    ) -> Result<(), TensorTapeError> {
+        if self.is_synchronized() { return Result.Err(TensorTapeError.AlreadySynchronized); }
+        if name.is_empty() { return Result.Err(TensorTapeError.InvalidRuleName); }
+        if self.rules.contains_key(name) { return Result.Err(TensorTapeError.DuplicateRule); }
+        self.rules.insert(name, rule);
+        Result.Ok(())
+    }
+
+    /// Each invocation must produce a distinct output. Its scalar parameter
+    /// is saved by output generation, so calls with the same rule can differ.
+    public fn apply_custom(
+        &mut self, name: Text, x: &DynTensor<T>, parameter: Float,
+    ) -> Result<DynTensor<T>, TensorTapeError> {
+        if self.is_synchronized() { return Result.Err(TensorTapeError.AlreadySynchronized); }
+        let id = tape_key(x);
+        if !self.primals.contains_key(id) { return Result.Err(TensorTapeError.NotRecorded); }
+        if !self.rules.contains_key(name) { return Result.Err(TensorTapeError.MissingRule); }
+        let result = self.run_custom(name, x, parameter);
+        let output = self.record_output(OpType.Custom(name), List.of(id), result)?;
+        self.parameters.insert(tape_key(&output), parameter);
+        Result.Ok(output)
+    }
+
+    fn run_custom(&self, name: Text, x: &DynTensor<T>, parameter: Float) -> DynTensor<T> {
+        let rule = self.rules.get(name).expect("missing recorded rule");
+        rule.forward(x, parameter)
+    }
+
+    fn unary_pullback(
+        &self, node: &GraphNode, x: &DynTensor<T>, seed: &DynTensor<T>,
+    ) -> Result<DynTensor<T>, TensorTapeError> {
+        let grad = match node.op {
+            OpType.Sum => sum_vjp(x, seed.item()),
+            OpType.Neg => neg_vjp(x, seed),
+            OpType.Custom(name) => {
+                let rule = self.rules.get(name).expect("missing recorded rule");
+                let parameter = self.parameters.get(node.output).expect("missing recorded parameter");
+                rule.pullback(x, parameter, seed)
+            }
+            _ => unreachable(),
+        };
+        validate_cotangent(x, &grad)?;
+        Result.Ok(grad)
+    }
+
+    /// A new adjoint map for each sweep prevents old contributions from
+    /// propagating again. Reverse evaluation order handles fan-out and
+    /// both occurrences of a repeated input before reaching its producer.
+    fn sweep(
+        &self, loss: &DynTensor<T>, scale: T,
+    ) -> Result<Map<AutodiffTensorId, DynTensor<T>>, TensorTapeError> {
+        let mut adjoints: Map<AutodiffTensorId, DynTensor<T>> = Map.new();
+        adjoints.insert(tape_key(loss), full_like(loss, scale));
+        let mut i = self.graph.nodes.len();
+        while i > 0 {
+            i -= 1;
+            let node = &self.graph.nodes[i];
+            if let Maybe.Some(seed) = adjoints.remove(node.output) {
+                let left = node.inputs[0];
+                let x = self.primals.get(left).expect("missing recorded tensor");
+                if node.inputs.len() == 1 {
+                    let dx = self.unary_pullback(node, &x, &seed)?;
+                    add_contribution(&mut adjoints, left, dx);
+                } else {
+                    let right = node.inputs[1];
+                    let y = self.primals.get(right).expect("missing recorded tensor");
+                    let (dx, dy) = match node.op {
+                        OpType.Add => add_vjp(&x, &y, &seed),
+                        OpType.Sub => sub_vjp(&x, &y, &seed),
+                        OpType.Mul => mul_vjp(&x, &y, &seed),
+                        OpType.Div => div_vjp(&x, &y, &seed),
+                        _ => unreachable(),
+                    };
+                    add_contribution(&mut adjoints, left, dx);
+                    add_contribution(&mut adjoints, right, dy);
+                }
+            }
+        }
+        Result.Ok(adjoints)
+    }
+
+    public fn backward(&mut self, loss: &DynTensor<T>) -> Result<(), TensorTapeError> {
+        self.accumulated_backward(loss, 1, true)
+    }
+
+    /// Synchronization publishes the complete local mean, with no transport
+    /// or global gradient state. Do not expose intermediate microbatch means.
+    public fn accumulated_backward(
+        &mut self, loss: &DynTensor<T>, accumulation_steps: USize, should_sync: Bool,
+    ) -> Result<(), TensorTapeError> {
+        if self.is_synchronized() { return Result.Err(TensorTapeError.AlreadySynchronized); }
+        // Form an exact Float denominator before rounding the coefficient to T.
+        if accumulation_steps == 0 || (accumulation_steps as U64) > 9_007_199_254_740_992
+            || (self.completed > 0 && accumulation_steps != self.steps) {
+            return Result.Err(TensorTapeError.InvalidStepCount);
+        }
+        if should_sync != (self.completed == accumulation_steps - 1) {
+            return Result.Err(TensorTapeError.InvalidSync);
+        }
+        if !self.primals.contains_key(tape_key(loss)) { return Result.Err(TensorTapeError.NotRecorded); }
+        if loss.numel() != 1 { return Result.Err(TensorTapeError.NonScalarLoss); }
+        let scale = T.from_float(1.0 / accumulation_steps.to_float());
+        let adjoints: Map<AutodiffTensorId, DynTensor<T>> = self.sweep(loss, scale)?;
+        for (key, value) in adjoints {
+            add_contribution(&mut self.gradients, key, value);
+        }
+        self.primals.clear();
+        self.parameters.clear();
+        self.graph = ComputeGraph.new();
+        self.steps = accumulation_steps;
+        self.completed += 1;
+        Result.Ok(())
+    }
+
+    /// None before synchronization or for an unreached generation. An ordinary
+    /// copy preserves the identity. Replacing the tensor storage changes it.
+    public fn get_grad(&self, value: &DynTensor<T>) -> Maybe<DynTensor<T>> {
+        if !self.is_synchronized() { return Maybe.None; }
+        self.gradients.get(tape_key(value))
+    }
+
+    /// Replace only an existing leaf cotangent in the synchronized result.
+    public fn set_grad(
+        &mut self, value: &DynTensor<T>, grad: DynTensor<T>,
+    ) -> Result<(), TensorTapeError> {
+        if !self.is_synchronized() { return Result.Err(TensorTapeError.NotSynchronized); }
+        let key = tape_key(value);
+        if !self.gradients.contains_key(key) { return Result.Err(TensorTapeError.NotRecorded); }
+        validate_cotangent(value, &grad)?;
+        self.gradients.insert(key, grad);
+        Result.Ok(())
+    }
+}
+
+// =============================================================================
 // Helper Functions
 // =============================================================================
 
@@ -1185,18 +1465,6 @@ fn reduce_to_shape<T: RealField>(grad: &DynTensor<T>, target_shape: &[USize]) ->
 // Broadcast tensor to target shape
 fn broadcast_to<T: RealField>(x: &DynTensor<T>, target_shape: &[USize]) -> DynTensor<T> {
     @vbc(TENSOR_BROADCAST_TO, x, target_shape)
-}
-
-// Backward pass (computes gradients)
-//
-// Tensor-level reverse mode needs forward recording of tensor ops onto the tape,
-// which is not yet wired at either tier (tensor autodiff = T0460 AOT / T0179).
-// GRAD_BACKWARD now drives the SCALAR tape (grad()/vjp), taking a tape handle +
-// seed; routing a tensor through it would misread the handle. Fail loudly rather
-// than silently mis-differentiate.
-@stub_runtime(TENSOR_BACKWARD)
-fn backward<T: RealField>(loss: &DynTensor<T>) {
-    panic("tensor-level backward() is not yet implemented — see T0460 (AOT) / T0179 (tensor autodiff)")
 }
 
 // Greater-than comparison for masks (tensor-level)
@@ -1255,10 +1523,8 @@ fn reshape<T: RealField>(x: &DynTensor<T>, shape: &[USize]) -> DynTensor<T> {
 // GradientTape context — records operations for backward pass
 // =============================================================================
 
-/// The gradient tape context tracks tensor operations during the
-/// forward pass and provides the backward() call to compute
-/// gradients. Used via `using [GradientTape]` in functions that
-/// need autodiff support.
+/// A provider-defined gradient service. Its identifiers belong to that
+/// provider. The explicit TensorTape API owns its primals directly.
 public context GradientTape {
     /// Record a tensor operation for later backward pass.
     fn record_op(output_id: Int, op_name: Text, input_ids: List<Int>);

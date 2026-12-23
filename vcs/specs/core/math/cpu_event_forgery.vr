@@ -1,0 +1,17 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E202
+// @expected-error-count: 1
+// @tags: math, streams, ownership
+
+module external.cpu_event_forgery;
+mount core.math.advanced.CpuEvent;
+
+fn forge(event: CpuEvent) -> CpuEvent {
+    let mut changed = event;
+    changed.position = 0;
+    changed
+}
+
+fn main() {}

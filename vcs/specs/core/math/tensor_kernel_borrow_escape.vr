@@ -1,0 +1,23 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @expected-error-count: 1
+// @tags: math, tensor, kernels, ownership
+
+module external.tensor_kernel_borrow_escape;
+mount core.math.advanced.{KernelRegistry, KernelVariant, SimdLevel, register_kernel};
+mount core.math.tensor.DynTensor;
+
+fn shape(inputs: &[DynTensor<Float>]) -> List<USize> { [1] }
+fn escape() -> KernelRegistry<Float> {
+    let registry = KernelRegistry<Float>.new();
+    let factor = 2.0;
+    let borrowed = &factor;
+    let scale = move |inputs: &[DynTensor<Float>]| -> DynTensor<Float> {
+        inputs[0].mul_scalar(*borrowed)
+    };
+    let reg = register_kernel<Float>(&registry, "dangling", 1, KernelVariant.cpu(SimdLevel.Scalar), shape, scale);
+    match reg { Result.Ok(next) => next, Result.Err(_) => panic("registration failed"), }
+}
+fn main() { let escaped = escape(); }

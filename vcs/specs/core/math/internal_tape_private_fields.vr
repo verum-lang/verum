@@ -1,0 +1,30 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E202 "'axis' is private" at line 22
+// @expected-error: E202 "'axis' is private" at line 23
+// @expected-error: E202 "'exponent' is private" at line 24
+// @expected-error: E202 "'stride' is private" at line 25
+// @expected-error: E202 "'kernel_size' is private" at line 26
+// @expected-error: E202 "'normalized_shape' is private" at line 27
+// @expected-error: E202 "'running_mean' is private" at line 28
+// @expected-error: E202 "'name' is private" at line 29
+// @expected-error-count: 8
+// @tags: math, autodiff, visibility
+// @description: Clients may name tape variants but cannot construct private payloads.
+
+module external.internal_tape_private_fields;
+mount core.math.internal.{TapeOp, TensorId};
+
+fn main() {
+    let id = 1 as TensorId;
+    let pair = (2 as USize, 2 as USize);
+    let _ = TapeOp.Mean { axis: Maybe.None, keepdim: false };
+    let _ = TapeOp.Softmax { axis: -1 };
+    let _ = TapeOp.Pow { exponent: 2.0 };
+    let _ = TapeOp.Conv2d { stride: pair, padding: pair };
+    let _ = TapeOp.MaxPool2d { kernel_size: pair, stride: pair };
+    let _ = TapeOp.LayerNorm { normalized_shape: List.from([2 as USize]) };
+    let _ = TapeOp.BatchNorm { running_mean: id, running_var: 2 as TensorId };
+    let _ = TapeOp.Custom { name: "custom", saved_tensors: List.from([id]) };
+}

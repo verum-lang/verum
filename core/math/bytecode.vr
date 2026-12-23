@@ -1,0 +1,155 @@
+// Construct a straight-line VBC function body for a declared signature.
+// No register is a host address. Installing or executing a body remains the
+// responsibility of the module linker and verifier.
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.bytecode;
+
+mount core.base.memory.Shared;
+
+public type SlotType is | Integer | Floating | Storage;
+public type EmitError is
+    | UnsupportedOpcode
+    | InvalidArity
+    | InvalidParameter
+    | ForeignOperand
+    | OperandTypeMismatch
+    | RegisterLimit;
+
+/// A register names a particular definition, even after a builder is copied.
+public type VbcOperand is {
+    private index: USize,
+    private definition: Shared<SlotType>,
+};
+
+public type FunctionBody is {
+    private parameter_count: USize,
+    private definitions: List<Shared<SlotType>>,
+    private code: List<Byte>,
+};
+
+// The highest register is 16383. Higher values fit in two bytes but are
+// rejected by the VBC operand decoder.
+private const REGISTER_COUNT_LIMIT: USize = 16384;
+
+// Short registers take one byte. Wide registers use a flagged high byte.
+fn encode_slot(@noescape bytes: &mut List<Byte>, index: USize) {
+    if index >= 128 {
+        bytes.push((128 + (index >> 8)) as Byte);
+    }
+    bytes.push((index & 255) as Byte);
+}
+
+implement FunctionBody {
+    public fn new(parameters: &[SlotType]) -> Result<Self, EmitError> {
+        if parameters.len() > REGISTER_COUNT_LIMIT { return Result.Err(EmitError.RegisterLimit); }
+        let mut definitions: List<Shared<SlotType>> = List.new();
+        for i in 0..parameters.len() {
+            definitions.push(Shared.new(parameters[i]));
+        }
+        Result.Ok(FunctionBody {
+            parameter_count: parameters.len(), definitions, code: List.new(),
+        })
+    }
+
+    public fn register_count(&self) -> USize { self.definitions.len() }
+
+    public fn parameter(&self, index: USize) -> Result<VbcOperand, EmitError> {
+        if index >= self.parameter_count { return Result.Err(EmitError.InvalidParameter); }
+        Result.Ok(VbcOperand { index, definition: self.definitions[index] })
+    }
+
+    fn require(&self, operand: &VbcOperand, expected: SlotType) -> Result<(), EmitError> {
+        if operand.index >= self.definitions.len() ||
+            !self.definitions[operand.index].ptr_eq(&operand.definition) {
+            return Result.Err(EmitError.ForeignOperand);
+        }
+        if *operand.definition.borrow() != expected {
+            return Result.Err(EmitError.OperandTypeMismatch);
+        }
+        Result.Ok(())
+    }
+
+    /// VBC AddI, SubI, MulI, AddF, SubF and MulF. All other opcodes, including
+    /// branches and calls, require contracts outside this scalar builder.
+    public fn emit_raw_opcode(
+        &mut self, opcode: Byte, operands: &[VbcOperand],
+    ) -> Result<VbcOperand, EmitError> {
+        let element = match opcode {
+            0x10 | 0x11 | 0x12 => SlotType.Integer,
+            0x20 | 0x21 | 0x22 => SlotType.Floating,
+            _ => return Result.Err(EmitError.UnsupportedOpcode),
+        };
+        if operands.len() != 2 { return Result.Err(EmitError.InvalidArity); }
+        self.require(&operands[0], element)?;
+        self.require(&operands[1], element)?;
+        let dst = self.define(element)?;
+        self.code.push(opcode);
+        encode_slot(&mut self.code, dst.index);
+        encode_slot(&mut self.code, operands[0].index);
+        encode_slot(&mut self.code, operands[1].index);
+        Result.Ok(dst)
+    }
+
+    /// The 64-bit CLZ, CTZ and population count instructions.
+    public fn emit_arith_extended(
+        &mut self, sub_opcode: Byte, input: &VbcOperand,
+    ) -> Result<VbcOperand, EmitError> {
+        if sub_opcode < 0x50 || sub_opcode > 0x52 { return Result.Err(EmitError.UnsupportedOpcode); }
+        self.require(input, SlotType.Integer)?;
+        self.unary(0xbd, sub_opcode, Maybe.None, input)
+    }
+
+    /// Scalar metadata of a kernel-issued tensor storage parameter. Return
+    /// rank, dtype, generation, byte capacity or owner count. Address queries
+    /// require an unsafe borrow and cannot be encoded by this interface.
+    public fn emit_tensor_extended(
+        &mut self, sub_opcode: Byte, field: Byte, input: &VbcOperand,
+    ) -> Result<VbcOperand, EmitError> {
+        if sub_opcode != 0x25 || (field != 0 && field != 1 && field != 4 && field != 5 && field != 6) {
+            return Result.Err(EmitError.UnsupportedOpcode);
+        }
+        self.require(input, SlotType.Storage)?;
+        self.unary(0xfc, sub_opcode, Maybe.Some(field), input)
+    }
+
+    fn define(&mut self, kind: SlotType) -> Result<VbcOperand, EmitError> {
+        let index = self.register_count();
+        if index >= REGISTER_COUNT_LIMIT { return Result.Err(EmitError.RegisterLimit); }
+        let definition = Shared.new(kind);
+        self.definitions.push(definition);
+        Result.Ok(VbcOperand { index, definition })
+    }
+
+    fn unary(
+        &mut self, opcode: Byte, sub_opcode: Byte, mode: Maybe<Byte>, input: &VbcOperand,
+    ) -> Result<VbcOperand, EmitError> {
+        let dst = self.define(SlotType.Integer)?;
+        // At most two registers and a mode, so the varint fits in one byte.
+        let mut size: Byte = 2;
+        if dst.index >= 128 { size += 1; }
+        if input.index >= 128 { size += 1; }
+        if mode is Maybe.Some(_) { size += 1; }
+        self.code.push(opcode);
+        self.code.push(sub_opcode);
+        self.code.push(size);
+        encode_slot(&mut self.code, dst.index);
+        if let Maybe.Some(field) = mode { self.code.push(field); }
+        encode_slot(&mut self.code, input.index);
+        Result.Ok(dst)
+    }
+
+    /// Return a snapshot. A second return or a subsequent append cannot
+    /// change an already published body. Storage cannot escape this way.
+    public fn finish(&self, result: &VbcOperand, expected: SlotType) -> Result<List<Byte>, EmitError> {
+        self.require(result, expected)?;
+        if expected is SlotType.Storage { return Result.Err(EmitError.OperandTypeMismatch); }
+        let mut code = self.code;
+        code.push(0x59);
+        encode_slot(&mut code, result.index);
+        Result.Ok(code)
+    }
+}

@@ -1,0 +1,17 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: matrix precision must match element type
+// @tags: math, tensor, precision
+
+mount core.math.advanced.{PrecisionMode, MatrixFloat32, matmul_precise};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.DynTensor;
+
+fn main() {
+    provide ComputeDevice = CPUDevice;
+    provide PrecisionMode = MatrixFloat32;
+    let a = DynTensor<Float>.from_slice(&[2.0], &[1,1]);
+    let wrong = matmul_precise<Float>(&a, &a);
+    println(wrong.item());
+}

@@ -1,0 +1,47 @@
+// @test: differential
+// @tier: 0, 3
+// @level: L2
+// @tags: differential, math, tensor, precision, tiles
+// @timeout: 120000
+
+mount core.math.advanced.{PrecisionMode, MatrixFloat32, MatrixFloat64, matmul_precise, matmul_tiled};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, transpose, zeros};
+
+fn check_single() {
+    provide ComputeDevice = CPUDevice;
+    provide PrecisionMode = MatrixFloat32;
+    // Rounding only at publication would incorrectly yield 1.
+    let x = DynTensor<Float32>.from_slice(&[16777216.0f32, 1.0f32, -16777216.0f32], &[1,3]);
+    let y = DynTensor<Float32>.from_slice(&[1.0f32, 1.0f32, 1.0f32], &[3,1]);
+    let z = matmul_tiled<Float32>(&x, &y, 1, 1, 2);
+    println(z.item() as Float);
+    assert(z.item() as Float == 0.0);
+}
+
+fn main() {
+    check_single();
+    provide ComputeDevice = CPUDevice;
+    provide PrecisionMode = MatrixFloat64;
+    let a = DynTensor<Float>.from_slice(&[1.0,4.0,7.0,2.0,5.0,8.0,3.0,6.0,9.0], &[3,3]);
+    let left = transpose<Float>(&a);
+    let right = DynTensor<Float>.from_slice(&[1.0,2.0,3.0,4.0,5.0,6.0], &[3,2]);
+    let product = matmul_tiled<Float>(&left, &right, 2, 1, 2);
+    let precise = matmul_precise<Float>(&left, &right);
+    let huge = ~(0 as USize);
+    let oversized = matmul_tiled<Float>(&left, &right, huge, huge, huge);
+    let expected: [Float; 6] = [22.0, 28.0, 49.0, 64.0, 76.0, 100.0];
+    for i in (0 as USize)..3 {
+        for j in (0 as USize)..2 {
+            let value = product.get(&[i,j]);
+            println(value);
+            assert(value == expected[i * 2 + j]);
+            assert(precise.get(&[i,j]) == value && oversized.get(&[i,j]) == value);
+        }
+    }
+    let x = zeros<Float>(&[2,0]);
+    let y = zeros<Float>(&[0,3]);
+    let empty = matmul_tiled<Float>(&x, &y, 1, 2, 1);
+    assert(empty.dim(0) == 2 && empty.dim(1) == 3);
+    assert(empty.get(&[1,2]) == 0.0);
+}

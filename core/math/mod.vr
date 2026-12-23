@@ -360,6 +360,10 @@ public module advanced;
 @internal
 public module internal;
 
+// Checked, export-only construction of scalar MLIR functions.
+public module mlir;
+public module bytecode;
+
 // =============================================================================
 // Diakrisis foundation modules (MSFS / VVA)
 // =============================================================================
@@ -1004,6 +1008,8 @@ public mount .distributed.{
     SupervisionDecision,
     DefaultSupervision,
     // RDMA
+    RdmaContext,
+    RdmaPayload,
     RdmaRef,
 
 };

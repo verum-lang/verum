@@ -1,7 +1,8 @@
 mount core.math.internal.{
     get_backend_capabilities, instruction_count, ptr_alignment, reset_instruction_count,
-    tensor_from_handle, tensor_handle
+    tensor_from_handle, tensor_handle, tensor_ptr, tensor_ptr_const
 };
+mount core.intrinsics.memory.{ptr_read, ptr_write};
 mount core.math.gpu.{DeviceSelector, GPUBackend, select_device};
 mount core.math.tensor.{DType, DynTensor};
 
@@ -39,6 +40,19 @@ fn address_alignment_uses_the_lowest_set_bit() {
     let top = (1 as USize) << (USize.BITS - 1);
     assert(ptr_alignment(top) == top);
     assert(ptr_alignment(maximum) == 1);
+}
+
+@test
+fn cpu_addresses_borrow_the_existing_payload() {
+    let mut numbers = DynTensor<USize>.from_indices(&[11, 23], &[2]);
+    let origin = unsafe { tensor_ptr_const(&numbers) };
+    assert(origin != 0);
+    assert(unsafe { ptr_read<USize>(origin as *const USize) } == 11);
+    let writable = unsafe { tensor_ptr(&mut numbers) };
+    assert(writable == origin);
+    unsafe { ptr_write<USize>(writable as *mut USize, 37); };
+    let values = numbers.to_indices();
+    assert(values[0] == 37 && values[1] == 23);
 }
 
 @test

@@ -1,0 +1,55 @@
+mount core.math.internal.{ffi_symbol, ffi_call_raw, FFIExport, FFIEntry, FFIBindingError};
+
+fn identity_word(n: USize) -> USize { n }
+fn pair_word(x: USize, y: USize) -> USize { 10 * x + y }
+fn three_words(x: USize, y: USize, z: USize) -> USize { 100 * x + 10 * y + z }
+fn answer_word() -> USize { 42 }
+fn forbidden_call() -> USize { assert(false, "foreign code entered on an invalid request"); 0 }
+
+fn call_offset(offset: USize, value: USize) -> USize {
+    let local = [
+        FFIExport { library: "math", symbol: "shift", entry: FFIEntry.Unary(move |n: USize| n + offset) },
+    ];
+    let shift = ffi_symbol(&local, &"math", &"shift").ok().expect("shift");
+    ffi_call_raw(shift, &[value]).ok().expect("call")
+}
+
+@test
+fn qualified_exports_resolve_and_preserve_word_order() {
+    let table = [
+        FFIExport { library: "first", symbol: "project", entry: FFIEntry.Unary(identity_word) },
+        FFIExport { library: "second", symbol: "project", entry: FFIEntry.Binary(pair_word) },
+        FFIExport { library: "first", symbol: "origin", entry: FFIEntry.Nullary(answer_word) },
+    ];
+    let same = ffi_symbol(&table, &"first", &"project").ok().expect("first");
+    let pair = ffi_symbol(&table, &"second", &"project").ok().expect("second");
+    let origin = ffi_symbol(&table, &"first", &"origin").ok().expect("origin");
+    let high = ~(0 as USize);
+    assert(ffi_call_raw(same, &[high]).ok().expect("word") == high);
+    assert(ffi_call_raw(pair, &[3, 4]).ok().expect("pair") == 34);
+    assert(ffi_call_raw(origin, &[]).ok().expect("origin") == 42);
+    assert(ffi_call_raw(FFIEntry.Ternary(three_words), &[1, 2, 3]).ok().expect("triple") == 123);
+    assert(call_offset(31, 11) == 42);
+}
+
+@test
+fn malformed_exports_never_dispatch() {
+    let table = [
+        FFIExport { library: "x", symbol: "f", entry: FFIEntry.Nullary(forbidden_call) },
+        FFIExport { library: "x", symbol: "f", entry: FFIEntry.Unary(identity_word) },
+    ];
+    assert(ffi_symbol(&table, &"x", &"f") is Result.Err(FFIBindingError.AmbiguousSymbol));
+    assert(ffi_symbol(&table, &"y", &"f") is Result.Err(FFIBindingError.UnknownSymbol));
+    assert(ffi_symbol(&table, &"x", &"F") is Result.Err(FFIBindingError.UnknownSymbol));
+    assert(ffi_symbol(&table, &"", &"f") is Result.Err(FFIBindingError.InvalidName));
+    assert(ffi_symbol(&table, &"x", &"f\n") is Result.Err(FFIBindingError.InvalidName));
+    assert(ffi_call_raw(FFIEntry.Nullary(forbidden_call), &[1]) is Result.Err(FFIBindingError.InvalidArity));
+    assert(ffi_call_raw(FFIEntry.Unary(identity_word), &[]) is Result.Err(FFIBindingError.InvalidArity));
+    assert(ffi_call_raw(FFIEntry.Binary(pair_word), &[1]) is Result.Err(FFIBindingError.InvalidArity));
+    assert(ffi_call_raw(FFIEntry.Ternary(three_words), &[1, 2, 3, 4]) is Result.Err(FFIBindingError.InvalidArity));
+}
+
+fn main() {
+    qualified_exports_resolve_and_preserve_word_order();
+    malformed_exports_never_dispatch();
+}

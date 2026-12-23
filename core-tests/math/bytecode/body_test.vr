@@ -1,0 +1,109 @@
+mount core.math.bytecode.{SlotType, EmitError, FunctionBody};
+
+@test
+fn math_body_layout_and_rejected_appends() {
+    let mut body = FunctionBody.new(&[SlotType.Integer, SlotType.Integer, SlotType.Storage]).ok().expect("body");
+    let x = body.parameter(0).ok().expect("x");
+    let y = body.parameter(1).ok().expect("y");
+    let storage = body.parameter(2).ok().expect("storage");
+    assert(body.parameter(3) is Result.Err(EmitError.InvalidParameter));
+    assert(body.emit_raw_opcode(0x59, &[x]) is Result.Err(EmitError.UnsupportedOpcode));
+    assert(body.emit_raw_opcode(0x10, &[x]) is Result.Err(EmitError.InvalidArity));
+    assert(body.emit_raw_opcode(0x10, &[x, storage]) is Result.Err(EmitError.OperandTypeMismatch));
+    assert(body.emit_arith_extended(0x52, &storage) is Result.Err(EmitError.OperandTypeMismatch));
+    assert(body.emit_arith_extended(0x53, &x) is Result.Err(EmitError.UnsupportedOpcode));
+    assert(body.emit_tensor_extended(0x25, 0, &x) is Result.Err(EmitError.OperandTypeMismatch));
+    assert(body.emit_tensor_extended(0x25, 2, &storage) is Result.Err(EmitError.UnsupportedOpcode));
+    assert(body.emit_tensor_extended(0x25, 3, &storage) is Result.Err(EmitError.UnsupportedOpcode));
+    assert(body.emit_tensor_extended(0x25, 7, &storage) is Result.Err(EmitError.UnsupportedOpcode));
+    assert(body.emit_tensor_extended(0x25, 8, &storage) is Result.Err(EmitError.UnsupportedOpcode));
+    assert(body.emit_tensor_extended(0x24, 0, &storage) is Result.Err(EmitError.UnsupportedOpcode));
+    assert(body.finish(&storage, SlotType.Storage) is Result.Err(EmitError.OperandTypeMismatch));
+    assert(body.register_count() == 3);
+    let z = body.emit_raw_opcode(0x10, &[x, y]).ok().expect("add");
+    let bits = body.emit_arith_extended(0x52, &z).ok().expect("popcount");
+    let rank = body.emit_tensor_extended(0x25, 0, &storage).ok().expect("rank");
+    let result = body.emit_raw_opcode(0x12, &[rank, bits]).ok().expect("mul");
+    assert(body.finish(&result, SlotType.Floating) is Result.Err(EmitError.OperandTypeMismatch));
+    let code = body.finish(&result, SlotType.Integer).ok().expect("return");
+    let expected: List<Byte> = [
+        0x10, 3, 0, 1, 0xbd, 0x52, 2, 4, 3, 0xfc, 0x25, 3, 5, 0, 2, 0x12, 6, 5, 4, 0x59, 6,
+    ];
+    assert(code == expected && body.register_count() == 7);
+}
+
+@test
+fn registers_belong_to_the_definition_even_after_a_fork() {
+    let mut left = FunctionBody.new(&[SlotType.Floating]).ok().expect("body");
+    let mut right = left;
+    let x = left.parameter(0).ok().expect("x");
+    let a = left.emit_raw_opcode(0x20, &[x, x]).ok().expect("add");
+    let b = right.emit_raw_opcode(0x22, &[x, x]).ok().expect("mul");
+    assert(left.emit_raw_opcode(0x21, &[a, b]) is Result.Err(EmitError.ForeignOperand));
+    assert(right.finish(&a, SlotType.Floating) is Result.Err(EmitError.ForeignOperand));
+    let bytes = left.finish(&a, SlotType.Floating).ok().expect("return");
+    let c = left.emit_raw_opcode(0x21, &[a, x]).ok().expect("sub");
+    let longer = left.finish(&c, SlotType.Floating).ok().expect("return");
+    assert(bytes.len() == 6 && bytes[4] == 0x59 && longer.len() == 10);
+}
+
+@test
+fn wide_registers_are_big_endian_and_counted_in_the_payload() {
+    let mut types: List<SlotType> = List.new();
+    for i in 0..129 { types.push(SlotType.Integer); }
+    let mut body = FunctionBody.new(types.as_slice()).ok().expect("body");
+    let parameter = body.parameter(128).ok().expect("last");
+    let result = body.emit_arith_extended(0x50, &parameter).ok().expect("clz");
+    let code = body.finish(&result, SlotType.Integer).ok().expect("return");
+    let expected: List<Byte> = [0xbd, 0x50, 4, 0x80, 129, 0x80, 128, 0x59, 0x80, 129];
+    assert(code == expected);
+}
+
+@test
+fn mixed_width_tensor_fields_are_encoded_as_immediates() {
+    let mut types: List<SlotType> = List.new();
+    for i in 0..127 { types.push(SlotType.Integer); }
+    types.push(SlotType.Storage);
+    let mut body = FunctionBody.new(types.as_slice()).ok().expect("body");
+    let parameter = body.parameter(127).ok().expect("last short register");
+    let dtype = body.emit_tensor_extended(0x25, 1, &parameter).ok().expect("dtype");
+    let generation = body.emit_tensor_extended(0x25, 4, &parameter).ok().expect("generation");
+    let capacity = body.emit_tensor_extended(0x25, 5, &parameter).ok().expect("bytes");
+    let owners = body.emit_tensor_extended(0x25, 6, &parameter).ok().expect("owners");
+    let out = body.emit_arith_extended(0x51, &owners).ok().expect("ctz");
+    let code = body.finish(&out, SlotType.Integer).ok().expect("return");
+    let expected: List<Byte> = [
+        0xfc, 0x25, 4, 0x80, 128, 1, 127,
+        0xfc, 0x25, 4, 0x80, 129, 4, 127,
+        0xfc, 0x25, 4, 0x80, 130, 5, 127,
+        0xfc, 0x25, 4, 0x80, 131, 6, 127,
+        0xbd, 0x51, 4, 0x80, 132, 0x80, 131,
+        0x59, 0x80, 132,
+    ];
+    assert(code == expected);
+}
+
+@test
+fn register_limit_is_the_vbc_contract() {
+    let mut types: List<SlotType> = List.new();
+    for i in 0..16383 { types.push(SlotType.Integer); }
+    let mut body = FunctionBody.new(types.as_slice()).ok().expect("body");
+    let x = body.parameter(16382).ok().expect("input");
+    let y = body.emit_raw_opcode(0x11, &[x, x]).ok().expect("last register");
+    assert(body.register_count() == 16384);
+    assert(body.emit_arith_extended(0x50, &y) is Result.Err(EmitError.RegisterLimit));
+    assert(body.emit_raw_opcode(0x12, &[x, y]) is Result.Err(EmitError.RegisterLimit));
+    let expected: List<Byte> = [0x11, 0xbf, 255, 0xbf, 254, 0xbf, 254, 0x59, 0xbf, 255];
+    assert(body.finish(&y, SlotType.Integer).ok().expect("unchanged") == expected);
+    types.push(SlotType.Integer);
+    types.push(SlotType.Integer);
+    assert(FunctionBody.new(types.as_slice()) is Result.Err(EmitError.RegisterLimit));
+}
+
+fn main() {
+    math_body_layout_and_rejected_appends();
+    registers_belong_to_the_definition_even_after_a_fork();
+    wide_registers_are_big_endian_and_counted_in_the_payload();
+    mixed_width_tensor_fields_are_encoded_as_immediates();
+    register_limit_is_the_vbc_contract();
+}

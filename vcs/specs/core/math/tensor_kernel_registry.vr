@@ -1,0 +1,150 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, kernels, ownership
+
+module external.tensor_kernel_registry;
+mount core.math.advanced.{KernelError, KernelRegistry, KernelVariant, SimdLevel, register_kernel};
+mount core.math.gpu.{ComputeDevice, CPUDevice, GPUBackend};
+mount core.math.internal.invoke_kernel_direct;
+mount core.math.tensor.{DynTensor, add, mul_scalar};
+
+fn vector_shape(inputs: &[DynTensor<Float>]) -> List<USize> {
+    [inputs[0].dim(0)]
+}
+
+fn sum_pair(inputs: &[DynTensor<Float>]) -> DynTensor<Float> {
+    add<Float>(&inputs[0], &inputs[1])
+}
+
+fn double_first(inputs: &[DynTensor<Float>]) -> DynTensor<Float> {
+    mul_scalar<Float>(&inputs[0], 2.0)
+}
+
+fn must_not_run(inputs: &[DynTensor<Float>]) -> DynTensor<Float> {
+    panic("a rejected kernel ran")
+}
+
+fn must_not_predict(inputs: &[DynTensor<Float>]) -> List<USize> {
+    panic("a rejected kernel predicted a shape")
+}
+
+fn wrong_rank(inputs: &[DynTensor<Float>]) -> List<USize> {
+    [1, inputs[0].dim(0)]
+}
+
+fn opposite_axes(inputs: &[DynTensor<Float>]) -> DynTensor<Float> {
+    inputs[0].reshape(&[inputs[0].dim(0), 1])
+}
+
+fn portable() -> KernelVariant { KernelVariant.cpu(SimdLevel.Scalar) }
+
+fn make_registry() -> KernelRegistry<Float> {
+    let registry = KernelRegistry<Float>.new();
+    let reg = register_kernel<Float>(&registry, "сумма2", 2, portable(), vector_shape, sum_pair);
+    let registry = match reg {
+        Result.Ok(next) => next,
+        Result.Err(_) => panic("register binary"),
+    };
+    let twice = register_kernel<Float>(&registry, "twice", 1, portable(), vector_shape, double_first);
+    let registry = match twice {
+        Result.Ok(next) => next,
+        Result.Err(_) => panic("register unary"),
+    };
+    let repeated = register_kernel<Float>(&registry, "сумма2", 1, portable(), must_not_predict, must_not_run);
+    assert(repeated is Result.Err(KernelError.DuplicateName), "duplicate preserves original");
+
+    registry
+}
+
+fn valid_calls() -> DynTensor<Float> {
+    provide ComputeDevice = CPUDevice;
+    let registry = make_registry();
+    let av: [Float; 2] = [1.0, -2.0];
+    let bv: [Float; 2] = [2.0, -1.0];
+    let a = DynTensor<Float>.from_slice(&av[..], &[2]);
+    let b = DynTensor<Float>.from_slice(&bv[..], &[2]);
+    let pair: [DynTensor<Float>; 2] = [a, b];
+    let bad_name = invoke_kernel_direct<Float>(&registry, &" ", &pair[..]);
+    assert(bad_name is Result.Err(KernelError.InvalidName), "reject invalid lookup");
+    let sum = match invoke_kernel_direct<Float>(&registry, &"сумма2", &pair[..]) {
+        Result.Ok(value) => value,
+        Result.Err(_) => panic("sum denied"),
+    };
+    assert(sum.get(&[0]) == 3.0 && sum.get(&[1]) == -3.0, "both inputs");
+    let single: [DynTensor<Float>; 1] = [sum];
+    let doubled = match invoke_kernel_direct<Float>(&registry, &"twice", &single[..]) {
+        Result.Ok(value) => value,
+        Result.Err(_) => panic("double denied"),
+    };
+    assert(pair[0].get(&[0]) == 1.0 && pair[1].get(&[1]) == -1.0, "owners retained");
+    let other = KernelRegistry<Float>.new();
+    let absent = invoke_kernel_direct<Float>(&other, &"twice", &single[..]);
+    assert(absent is Result.Err(KernelError.UnknownName), "registry isolation");
+    doubled
+}
+
+fn reject_invalid() {
+    provide ComputeDevice = CPUDevice;
+    let registry = KernelRegistry<Float>.new();
+    let empty = register_kernel<Float>(&registry, "", 1, portable(), must_not_predict, must_not_run);
+    assert(empty is Result.Err(KernelError.InvalidName), "empty name");
+    let blank = register_kernel<Float>(&registry, "bad name", 1, portable(), must_not_predict, must_not_run);
+    assert(blank is Result.Err(KernelError.InvalidName), "malformed name");
+    let zero = register_kernel<Float>(&registry, "guard", 0, portable(), must_not_predict, must_not_run);
+    assert(zero is Result.Err(KernelError.InvalidArity), "zero arity");
+    let cuda = KernelVariant {
+        backend: GPUBackend.CUDA, compute_capability: Maybe.None, simd: Maybe.None,
+        block_size: Maybe.None, shared_memory: 0,
+    };
+    let unsupported = register_kernel<Float>(&registry, "guard", 1, cuda, must_not_predict, must_not_run);
+    assert(unsupported is Result.Err(KernelError.UnsupportedVariant), "no device fallback");
+    let simd = KernelVariant.cpu(SimdLevel.Avx2);
+    assert(simd.available() == @intrinsic("target_has_feature", "avx2"), "target SIMD");
+    if !simd.available() {
+        let unavailable = register_kernel<Float>(&registry, "guard", 1, simd, must_not_predict, must_not_run);
+        assert(unavailable is Result.Err(KernelError.UnsupportedVariant), "unavailable SIMD");
+    }
+    let mut mixed = portable();
+    mixed.shared_memory = 16;
+    let incompatible = register_kernel<Float>(&registry, "guard", 1, mixed, must_not_predict, must_not_run);
+    assert(incompatible is Result.Err(KernelError.UnsupportedVariant), "CPU rejects GPU launches");
+
+    let av: [Float; 2] = [1.0, -2.0];
+    let input = DynTensor<Float>.from_slice(&av[..], &[2]);
+    let single: [DynTensor<Float>; 1] = [input];
+    let missing = invoke_kernel_direct<Float>(&registry, &"guard", &single[..]);
+    assert(missing is Result.Err(KernelError.UnknownName), "no publication on failure");
+    let guard = register_kernel<Float>(&registry, "guard", 2, portable(), must_not_predict, must_not_run);
+    let registry = match guard {
+        Result.Ok(next) => next,
+        Result.Err(_) => panic("register after rejection"),
+    };
+    let bad_count = invoke_kernel_direct<Float>(&registry, &"guard", &single[..]);
+    assert(bad_count is Result.Err(KernelError.InvalidArity), "arity before callbacks");
+
+    let rank = register_kernel<Float>(&registry, "rank", 1, portable(), wrong_rank, double_first);
+    let registry = match rank {
+        Result.Ok(next) => next,
+        Result.Err(_) => panic("rank operation"),
+    };
+    let bad_rank = invoke_kernel_direct<Float>(&registry, &"rank", &single[..]);
+    assert(bad_rank is Result.Err(KernelError.ShapeMismatch), "rank mismatch");
+    let axes = register_kernel<Float>(&registry, "axes", 1, portable(), wrong_rank, opposite_axes);
+    let untouched = invoke_kernel_direct<Float>(&registry, &"axes", &single[..]);
+    assert(untouched is Result.Err(KernelError.UnknownName), "previous registry remains unchanged");
+    let registry = match axes {
+        Result.Ok(next) => next,
+        Result.Err(_) => panic("axis operation"),
+    };
+    let bad_axes = invoke_kernel_direct<Float>(&registry, &"axes", &single[..]);
+    assert(bad_axes is Result.Err(KernelError.ShapeMismatch), "equal numel, different dimensions");
+}
+
+fn main() -> Int {
+    let retained = valid_calls();
+    if retained.get(&[0]) != 6.0 || retained.get(&[1]) != -6.0 { return 1; }
+    reject_invalid();
+    0
+}

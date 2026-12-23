@@ -412,6 +412,16 @@ implement<T> DynTensor<T> {
         @vbc(TENSOR_STORAGE_OWNERS, self.data.storage)
     }
 
+    public(in core.math) unsafe fn storage_address(&self) -> USize {
+        assert(self.device() is Device.CPU, "tensor address requires CPU storage");
+        @vbc(TENSOR_DATA_PTR_CONST, self.data.storage)
+    }
+
+    public(in core.math) unsafe fn storage_address_mut(&mut self) -> USize {
+        assert(self.device() is Device.CPU, "tensor address requires CPU storage");
+        @vbc(TENSOR_DATA_PTR, self.data.storage)
+    }
+
     public(in core.math) fn snapshot_strides(&self) -> List<ISize> {
         self.data.strides.clone()
     }
@@ -1433,7 +1443,7 @@ public(in core.math) fn require_same_shape<A, B>(a: &DynTensor<A>, b: &DynTensor
     }
 }
 
-fn scalar_at<T>(input: &DynTensor<T>, index: USize) -> Float {
+public(in core.math) fn scalar_at<T>(input: &DynTensor<T>, index: USize) -> Float {
     @vbc(TENSOR_GET_SCALAR, input.data.storage, index)
 }
 
@@ -3340,7 +3350,7 @@ public(in core.math) fn dtype_of<T: RealField>() -> DType {
 // Gather logical values first and publish the new storage only after every
 // coordinate has been checked. One bulk write also avoids a whole tensor
 // copy on every scalar store. CPU storage accepts Float data for both dtypes.
-fn tensor_buffer(count: USize) -> List<Float> {
+public(in core.math) fn tensor_buffer(count: USize) -> List<Float> {
     assert(count <= (~(0 as USize)) / 16, "tensor buffer exceeds addressable bytes");
     List.with_capacity(count as Int)
 }
@@ -3353,7 +3363,7 @@ fn real_buffer<T: RealField>(x: &DynTensor<T>) -> List<Float> {
     values
 }
 
-fn real_result<T: RealField>(x: &DynTensor<T>, values: &[Float], shape: &[USize]) -> DynTensor<T> {
+public(in core.math) fn real_result<T: RealField>(x: &DynTensor<T>, values: &[Float], shape: &[USize]) -> DynTensor<T> {
     assert(x.device() is Device.CPU, "tensor buffer requires CPU storage");
     assert(values.len() == shape_element_count(shape), "tensor result length must match shape");
     let code = real_dtype_tag(x.dtype());

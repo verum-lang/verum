@@ -1,0 +1,190 @@
+mount core.math.autodiff.{OpType, TensorTape, TensorTapeError, TensorRule, TensorScale};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, mul, sum_axis};
+
+// Cases
+
+fn scalar_objective(x: Float, b: Float) -> Float {
+    let y = x * x + b;
+    y * y - x
+}
+
+fn difference(x: Float, b: Float) -> Float {
+    let h = 0.00001;
+    (scalar_objective(x + h, b) - scalar_objective(x - h, b)) / (2.0 * h)
+}
+
+@test
+fn tensor_broadcast_fanout_and_repeated_inputs() {
+    provide ComputeDevice = CPUDevice;
+    let mut tape = TensorTape<Float>.new();
+    let x = DynTensor<Float>.from_slice(&[2.0, -3.0], &[2]);
+    let bias = DynTensor<Float>.from_slice(&[1.0], &[1]);
+    let unused = DynTensor<Float>.from_slice(&[0.0], &[1]);
+    assert(tape.watch(&x).is_ok());
+    assert(tape.watch(&bias).is_ok());
+    assert(tape.watch(&unused).is_ok());
+    let sq = tape.apply(OpType.Mul, &[x, x]).ok().expect("square");
+    let y = tape.apply(OpType.Add, &[sq, bias]).ok().expect("broadcast");
+    let z = tape.apply(OpType.Mul, &[y, y]).ok().expect("repeated input");
+    let delta = tape.apply(OpType.Sub, &[z, x]).ok().expect("fan-out");
+    let loss = tape.apply(OpType.Sum, &[delta]).ok().expect("scalar loss");
+    // Unreachable expressions must not contribute (even when nonfinite).
+    assert(tape.apply(OpType.Div, &[bias, unused]).is_ok());
+    assert(loss.item() == 126.0);
+    assert(tape.backward(&loss).is_ok());
+    assert(tape.is_synchronized());
+    let dx = tape.get_grad(&x).expect("input gradient");
+    let db = tape.get_grad(&bias).expect("broadcast gradient");
+    assert(dx.get(&[0]) == 39.0 && dx.get(&[1]) == -121.0);
+    assert((dx.get(&[0]) - difference(2.0, 1.0)).abs() < 0.00001);
+    assert((dx.get(&[1]) - difference(-3.0, 1.0)).abs() < 0.00001);
+    assert(db.rank() == 1 && db.dim(0) == 1 && db.item() == 30.0);
+    assert(tape.get_grad(&unused) is Maybe.None);
+    assert(tape.get_grad(&y) is Maybe.None);
+    assert(tape.set_grad(&bias, dx) is Result.Err(TensorTapeError.GradientShapeMismatch));
+    assert(tape.get_grad(&bias).expect("unchanged").item() == 30.0);
+    assert(tape.set_grad(&unused, db) is Result.Err(TensorTapeError.NotRecorded));
+    assert(tape.set_grad(&bias, unused).is_ok());
+    assert(tape.get_grad(&bias).expect("updated").item() == 0.0);
+}
+
+@test
+fn accumulation_validates_the_window_and_publishes_once() {
+    provide ComputeDevice = CPUDevice;
+    let mut tape = TensorTape<Float>.new();
+    let w = DynTensor<Float>.from_slice(&[3.0], &[1]);
+    let input = DynTensor<Float>.from_slice(&[4.0], &[1]);
+    assert(tape.watch(&w).is_ok());
+    let first = tape.apply(OpType.Mul, &[w, w]).ok().expect("first loss");
+    if USize.BITS == 64 {
+        assert(tape.accumulated_backward(&first, USize.MAX, false) is Result.Err(TensorTapeError.InvalidStepCount));
+    }
+    assert(tape.accumulated_backward(&first, 0, false) is Result.Err(TensorTapeError.InvalidStepCount));
+    assert(tape.accumulated_backward(&first, 2, true) is Result.Err(TensorTapeError.InvalidSync));
+    assert(tape.accumulated_backward(&first, 2, false).is_ok());
+    assert(!tape.is_synchronized());
+    assert(tape.get_grad(&w) is Maybe.None);
+    assert(tape.set_grad(&w, input) is Result.Err(TensorTapeError.NotSynchronized));
+    assert(tape.accumulated_backward(&first, 2, true) is Result.Err(TensorTapeError.NotRecorded));
+    assert(tape.watch(&w).is_ok());
+    assert(tape.watch(&input).is_ok());
+    let second = tape.apply(OpType.Mul, &[w, input]).ok().expect("second loss");
+    assert(tape.accumulated_backward(&second, 3, false) is Result.Err(TensorTapeError.InvalidStepCount));
+    assert(tape.accumulated_backward(&second, 2, false) is Result.Err(TensorTapeError.InvalidSync));
+    assert(tape.accumulated_backward(&second, 2, true).is_ok());
+    // d/dw (w*w + w*input)/2 = 5. The input only occurs in step two.
+    assert(tape.get_grad(&w).expect("weight gradient").item() == 5.0);
+    assert(tape.get_grad(&input).expect("input gradient").item() == 1.5);
+    assert(tape.backward(&second) is Result.Err(TensorTapeError.AlreadySynchronized));
+    assert(tape.watch(&w) is Result.Err(TensorTapeError.AlreadySynchronized));
+}
+
+@test
+fn reject_unknown_values_and_unsupported_operations() {
+    provide ComputeDevice = CPUDevice;
+    let mut tape = TensorTape<Float>.new();
+    let x = DynTensor<Float>.from_slice(&[2.0, 3.0], &[2]);
+    let detached = mul(&x, &x);
+    let mismatch = DynTensor<Float>.from_slice(&[2.0, 3.0, 4.0], &[3]);
+    assert(tape.watch(&mismatch).is_ok());
+    assert(tape.watch(&x).is_ok());
+    assert(tape.watch(&x) is Result.Err(TensorTapeError.AlreadyRecorded));
+    assert(tape.apply(OpType.Neg, &[detached]) is Result.Err(TensorTapeError.NotRecorded));
+    assert(tape.apply(OpType.Mul, &[x, mismatch]) is Result.Err(TensorTapeError.IncompatibleShapes));
+    assert(tape.apply(OpType.Mul, &[x]) is Result.Err(TensorTapeError.InvalidArity));
+    assert(tape.apply(OpType.Custom("missing"), &[x]) is Result.Err(TensorTapeError.UnsupportedOperation));
+    assert(tape.backward(&x) is Result.Err(TensorTapeError.NonScalarLoss));
+    let loss = tape.apply(OpType.Sum, &[x]).ok().expect("sum");
+    let mut other = TensorTape<Float>.new();
+    assert(other.watch(&x).is_ok());
+    assert(other.backward(&loss) is Result.Err(TensorTapeError.NotRecorded));
+    assert(tape.backward(&loss).is_ok());
+    assert(other.get_grad(&x) is Maybe.None);
+    assert(tape.get_grad(&x).expect("leaf").get(&[1]) == 1.0);
+}
+
+@test
+fn tensor_tape_preserves_float32_and_operand_order() {
+    provide ComputeDevice = CPUDevice;
+    let mut tape = TensorTape<Float32>.new();
+    let x = DynTensor<Float32>.from_slice(&[6.0f32], &[1]);
+    let y = DynTensor<Float32>.from_slice(&[2.0f32], &[1]);
+    assert(tape.watch(&x).is_ok());
+    assert(tape.watch(&y).is_ok());
+    let quotient = tape.apply(OpType.Div, &[x, y]).ok().expect("divide");
+    let loss = tape.apply(OpType.Neg, &[quotient]).ok().expect("negative");
+    assert(tape.backward(&loss).is_ok());
+    assert(tape.get_grad(&x).expect("numerator").item() == -0.5f32);
+    assert(tape.get_grad(&y).expect("denominator").item() == 1.5f32);
+}
+
+type WeightedSquare is { malformed: Bool };
+
+implement TensorRule<Float> for WeightedSquare {
+    fn forward(&self, x: &DynTensor<Float>, scale: Float) -> DynTensor<Float> {
+        mul(x, x).mul_scalar(scale)
+    }
+
+    fn pullback(
+        &self, x: &DynTensor<Float>, scale: Float, seed: &DynTensor<Float>,
+    ) -> DynTensor<Float> {
+        let grad = mul(x, seed).mul_scalar(2.0 * scale);
+        if self.malformed { sum_axis(&grad, 0) } else { grad }
+    }
+}
+
+@test
+fn custom_rules_are_owned_and_keep_the_parameter_of_each_call() {
+    provide ComputeDevice = CPUDevice;
+    let x = DynTensor<Float>.from_slice(&[3.0], &[1]);
+    let mut tape = TensorTape<Float, WeightedSquare>.new();
+    assert(tape.watch(&x).is_ok());
+    assert(tape.register_vjp("weighted", WeightedSquare { malformed: false }).is_ok());
+    let a = tape.apply_custom("weighted", &x, 2.0).ok().expect("first call");
+    let b = tape.apply_custom("weighted", &x, 3.0).ok().expect("second call");
+    let loss = tape.apply(OpType.Add, &[a, b]).ok().expect("loss");
+    assert(loss.item() == 45.0);
+    assert(tape.register_vjp("weighted", WeightedSquare { malformed: true })
+        is Result.Err(TensorTapeError.DuplicateRule));
+    assert(tape.backward(&loss).is_ok());
+    assert(tape.get_grad(&x).expect("weighted derivative").item() == 30.0);
+
+    let mut other = TensorTape<Float, WeightedSquare>.new();
+    assert(other.watch(&x).is_ok());
+    assert(other.apply_custom("weighted", &x, 4.0) is Result.Err(TensorTapeError.MissingRule));
+    assert(other.register_vjp("weighted", WeightedSquare { malformed: true }).is_ok());
+    let invalid = other.apply_custom("weighted", &x, 4.0).ok().expect("forward");
+    assert(other.backward(&invalid) is Result.Err(TensorTapeError.GradientShapeMismatch));
+    assert(!other.is_synchronized());
+    assert(other.get_grad(&x) is Maybe.None);
+    assert(other.backward(&x).is_ok());
+    assert(other.get_grad(&x).expect("retry").item() == 1.0);
+}
+
+@test
+fn tensor_generation_is_retained_across_value_copies() {
+    provide ComputeDevice = CPUDevice;
+    let mut tape = TensorTape<Float>.new();
+    let mut x = DynTensor<Float>.from_slice(&[3.0], &[1]);
+    let saved = x;
+    assert(tape.watch(&x).is_ok());
+    assert(tape.register_vjp("", TensorScale()) is Result.Err(TensorTapeError.InvalidRuleName));
+    assert(tape.register_vjp("scale", TensorScale()).is_ok());
+    let square = tape.apply(OpType.Mul, &[x, saved]).ok().expect("shared input");
+    let loss = tape.apply_custom("scale", &square, 4.0).ok().expect("scaled square");
+    x.set(&[0], 10.0);
+    assert(saved.item() == 3.0 && x.item() == 10.0);
+    assert(tape.backward(&loss).is_ok());
+    assert(tape.get_grad(&saved).expect("stored generation").item() == 24.0);
+    assert(tape.get_grad(&x) is Maybe.None);
+}
+
+fn main() {
+    tensor_generation_is_retained_across_value_copies();
+    custom_rules_are_owned_and_keep_the_parameter_of_each_call();
+    tensor_tape_preserves_float32_and_operand_order();
+    tensor_broadcast_fanout_and_repeated_inputs();
+    accumulation_validates_the_window_and_publishes_once();
+    reject_unknown_values_and_unsupported_operations();
+}

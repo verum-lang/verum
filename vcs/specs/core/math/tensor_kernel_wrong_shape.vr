@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E400
+// @expected-error-count: 1
+// @tags: math, tensor, kernels, ownership
+
+module external.tensor_kernel_wrong_shape;
+mount core.math.advanced.{KernelRegistry, KernelVariant, SimdLevel, register_kernel};
+mount core.math.tensor.DynTensor;
+
+fn wrong_shape(inputs: &[DynTensor<Float>]) -> List<Text> { ["bad"] }
+fn keep(inputs: &[DynTensor<Float>]) -> DynTensor<Float> { inputs[0].clone() }
+
+fn main() {
+    let registry = KernelRegistry<Float>.new();
+    let rejected = register_kernel<Float>(&registry, "bad", 1, KernelVariant.cpu(SimdLevel.Scalar), wrong_shape, keep);
+}

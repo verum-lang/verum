@@ -1,0 +1,30 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, kernels, ownership
+
+module external.tensor_kernel_float32;
+mount core.math.advanced.{KernelRegistry, KernelVariant, SimdLevel, register_kernel};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.internal.invoke_kernel_direct;
+mount core.math.tensor.DynTensor;
+
+fn preserve_shape(inputs: &[DynTensor<Float32>]) -> List<USize> { [inputs[0].dim(0)] }
+fn preserve(inputs: &[DynTensor<Float32>]) -> DynTensor<Float32> { inputs[0].clone() }
+fn main() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let registry = KernelRegistry<Float32>.new();
+    let spec = KernelVariant.cpu(SimdLevel.Scalar);
+    let ok = register_kernel<Float32>(&registry, "preserve", 1, spec, preserve_shape, preserve);
+    let registry = match ok {
+        Result.Ok(next) => next,
+        Result.Err(_) => return 1,
+    };
+    let a: DynTensor<Float32> = DynTensor<Float>.full(&[1], 2.0).cast<Float32>();
+    let single: [DynTensor<Float32>; 1] = [a];
+    match invoke_kernel_direct<Float32>(&registry, &"preserve", &single[..]) {
+        Result.Ok(out) => if out.item() as Float == 2.0 { 0 } else { 2 },
+        Result.Err(_) => 3,
+    }
+}

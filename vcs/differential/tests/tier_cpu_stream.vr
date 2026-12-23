@@ -1,0 +1,64 @@
+// @test: differential
+// @tier: 0, 3
+// @level: L2
+// @tags: differential, math, streams, ownership
+// @timeout: 120000
+
+mount core.math.advanced.{
+    CpuTask, CpuStream, record_event, wait_event, stream_synchronize, with_stream,
+};
+mount core.math.gpu.DeviceId;
+
+type Digit is { value: Int };
+implement CpuTask<Int> for Digit {
+    fn run(@noescape &self, @noescape input: &Int) -> Int {
+        10 * *input + self.value
+    }
+}
+
+fn finish(n: Int) -> Int { n + 1 }
+
+type Pair is { first: Int, second: Int };
+implement CpuTask<Int> for Pair {
+    fn run(@noescape &self, @noescape input: &Int) -> Int {
+        let mut digits: List<Digit> = List.new();
+        digits.push(Digit { value: self.first });
+        digits.push(Digit { value: self.second });
+        let inner = CpuStream.new(DeviceId.cpu(), *input, digits);
+        with_stream(inner, finish)
+    }
+}
+
+fn main() {
+    let mut tasks: List<Pair> = List.new();
+    tasks.push(Pair { first: 1, second: 2 });
+    tasks.push(Pair { first: 3, second: 4 });
+    let work = CpuStream.new(DeviceId.cpu(), 0, tasks);
+    let origin = record_event(&work, 0);
+    let middle = record_event(&work, 1);
+    let end = record_event(&work, 2);
+
+    let first = wait_event(work, &middle);
+    let prefix = *first.current() + 0;
+    println(prefix);
+    assert(first.completed() == 1 && prefix == 13);
+
+    // A wait on an older marker, then a repeated wait, cannot replay work.
+    let older = wait_event(first, &origin);
+    let repeated = wait_event(older, &middle);
+    let same = *repeated.current() + 0;
+    println(same);
+    assert(repeated.completed() == 1 && same == 13);
+
+    let complete = wait_event(repeated, &end);
+    let drained = stream_synchronize(complete);
+    let result = with_stream(drained, finish);
+    println(result);
+    assert(result == 1336);
+
+    let empty: List<Pair> = List.new();
+    let zero = CpuStream.new(DeviceId.cpu(), 7, empty);
+    let answer = with_stream(zero, finish);
+    println(answer);
+    assert(answer == 8);
+}

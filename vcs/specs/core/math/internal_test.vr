@@ -1,22 +1,26 @@
 // =============================================================================
 // internal_test.vr - Tests for math library internal types
 // =============================================================================
-// @test: typecheck-pass
+// @test: run-interpreter
+// @expected-exit: 0
+// @expected-stdout: loss 46 gradients 6 8 -27
 // @level: L1
 // @tier: 0
-// @note: internal.vr fixed — renamed tensor keyword params to t
 // @tags: math, internal, mlir, tape, value, ffi, backend
 // @description: Tests for MLIRType, ElementType, MemRefLayout, TapeOp,
-//               ValueTag, FFIAbi, and BackendCapabilities types.
+//               ValueTag, typed foreign entries, and BackendCapabilities.
 // =============================================================================
 
+module external.math_internal_test;
 mount core.math.internal.{
     MLIRType, ElementType, MemRefLayout,
-    TapeOp, TensorId, ValueTag, FFIAbi,
+    TapeOp, TensorId, ValueTag, FFIEntry, FFIExport, FFIBindingError, ffi_symbol, ffi_call_raw,
     BackendCapabilities, Value, FunctionId,
-    TensorDebugInfo,
+    TensorDebugInfo, tensor_id, tensor_debug_info, tape_push_op,
 };
-mount core.math.tensor.{DType, Device};
+mount core.math.autodiff.{TensorScale, TensorTape, TensorTapeError};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DType, Device, DynTensor};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.collections.list.List;
 
@@ -139,7 +143,7 @@ fn test_element_type_match_exhaustive() {
 fn test_mlir_type_tensor() {
     let t = MLIRType.TensorType {
         element: ElementType.F32,
-        shape: List.from(&[2 as ISize, 3 as ISize, 4 as ISize]),
+        shape: List.from([2 as ISize, 3 as ISize, 4 as ISize]),
     };
     assert(t is MLIRType.TensorType);
 }
@@ -148,7 +152,7 @@ fn test_mlir_type_tensor() {
 fn test_mlir_type_tensor_values() {
     let t = MLIRType.TensorType {
         element: ElementType.F64,
-        shape: List.from(&[10 as ISize, 20 as ISize]),
+        shape: List.from([10 as ISize, 20 as ISize]),
     };
     match t {
         MLIRType.TensorType { element, shape } => {
@@ -163,7 +167,7 @@ fn test_mlir_type_tensor_values() {
 fn test_mlir_type_memref() {
     let t = MLIRType.MemRefType {
         element: ElementType.I32,
-        shape: List.from(&[100 as ISize]),
+        shape: List.from([100 as ISize]),
         layout: MemRefLayout.Contiguous,
     };
     assert(t is MLIRType.MemRefType);
@@ -173,8 +177,8 @@ fn test_mlir_type_memref() {
 fn test_mlir_type_memref_strided() {
     let t = MLIRType.MemRefType {
         element: ElementType.F16,
-        shape: List.from(&[8 as ISize, 16 as ISize]),
-        layout: MemRefLayout.Strided(List.from(&[16 as ISize, 1 as ISize])),
+        shape: List.from([8 as ISize, 16 as ISize]),
+        layout: MemRefLayout.Strided(List.from([16 as ISize, 1 as ISize])),
     };
     match t {
         MLIRType.MemRefType { element, shape, layout } => {
@@ -195,7 +199,7 @@ fn test_mlir_type_scalar() {
 fn test_mlir_type_tensor_is_not_scalar() {
     let t = MLIRType.TensorType {
         element: ElementType.F32,
-        shape: List.from(&[1 as ISize]),
+        shape: List.from([1 as ISize]),
     };
     assert(!(t is MLIRType.ScalarType));
 }
@@ -204,7 +208,7 @@ fn test_mlir_type_tensor_is_not_scalar() {
 fn test_mlir_type_memref_is_not_scalar() {
     let m = MLIRType.MemRefType {
         element: ElementType.F32,
-        shape: List.from(&[1 as ISize]),
+        shape: List.from([1 as ISize]),
         layout: MemRefLayout.Contiguous,
     };
     assert(!(m is MLIRType.ScalarType));
@@ -229,7 +233,7 @@ fn test_memref_layout_contiguous() {
 
 @test
 fn test_memref_layout_strided() {
-    let l = MemRefLayout.Strided(List.from(&[4 as ISize, 1 as ISize]));
+    let l = MemRefLayout.Strided(List.from([4 as ISize, 1 as ISize]));
     assert(l is MemRefLayout.Strided);
 }
 
@@ -243,7 +247,7 @@ fn test_memref_layout_affine_map() {
 fn test_memref_layout_distinctness() {
     assert(!(MemRefLayout.Contiguous is MemRefLayout.Strided));
     assert(!(MemRefLayout.Contiguous is MemRefLayout.AffineMap));
-    let strided = MemRefLayout.Strided(List.from(&[1 as ISize]));
+    let strided = MemRefLayout.Strided(List.from([1 as ISize]));
     assert(!(strided is MemRefLayout.Contiguous));
 }
 
@@ -333,33 +337,6 @@ fn test_tape_op_sqrt() {
 fn test_tape_op_sum_with_data() {
     let op = TapeOp.Sum { axis: Some(-1), keepdim: true };
     assert(op is TapeOp.Sum);
-}
-
-@test
-fn test_tape_op_mean_with_data() {
-    let op = TapeOp.Mean { axis: None, keepdim: false };
-    assert(op is TapeOp.Mean);
-}
-
-@test
-fn test_tape_op_softmax_with_data() {
-    let op = TapeOp.Softmax { axis: -1 };
-    assert(op is TapeOp.Softmax);
-}
-
-@test
-fn test_tape_op_pow_with_data() {
-    let op = TapeOp.Pow { exponent: 2.0 };
-    assert(op is TapeOp.Pow);
-}
-
-@test
-fn test_tape_op_custom_with_data() {
-    let op = TapeOp.Custom {
-        name: "flash_attention",
-        saved_tensors: List.from(&[1 as TensorId, 2 as TensorId, 3 as TensorId]),
-    };
-    assert(op is TapeOp.Custom);
 }
 
 @test
@@ -459,74 +436,24 @@ fn test_value_tag_match_exhaustive() {
 }
 
 // =============================================================================
-// Section 6: FFIAbi Variants
+// Section 6: Foreign word signatures
 // =============================================================================
 
-@test
-fn test_ffi_abi_c() {
-    let abi = FFIAbi.C;
-    assert(abi is FFIAbi.C);
-}
+fn foreign_identity(n: USize) -> USize { n }
+fn foreign_result() -> USize { 17 }
 
 @test
-fn test_ffi_abi_stdcall() {
-    let abi = FFIAbi.Stdcall;
-    assert(abi is FFIAbi.Stdcall);
-}
-
-@test
-fn test_ffi_abi_fastcall() {
-    let abi = FFIAbi.Fastcall;
-    assert(abi is FFIAbi.Fastcall);
-}
-
-@test
-fn test_ffi_abi_vectorcall() {
-    let abi = FFIAbi.Vectorcall;
-    assert(abi is FFIAbi.Vectorcall);
-}
-
-@test
-fn test_ffi_abi_sysv64() {
-    let abi = FFIAbi.SysV64;
-    assert(abi is FFIAbi.SysV64);
-}
-
-@test
-fn test_ffi_abi_win64() {
-    let abi = FFIAbi.Win64;
-    assert(abi is FFIAbi.Win64);
-}
-
-@test
-fn test_ffi_abi_distinctness() {
-    assert(!(FFIAbi.C is FFIAbi.Stdcall));
-    assert(!(FFIAbi.Stdcall is FFIAbi.Fastcall));
-    assert(!(FFIAbi.Fastcall is FFIAbi.Vectorcall));
-    assert(!(FFIAbi.Vectorcall is FFIAbi.SysV64));
-    assert(!(FFIAbi.SysV64 is FFIAbi.Win64));
-    assert(!(FFIAbi.Win64 is FFIAbi.C));
-}
-
-@test
-fn test_ffi_abi_match_exhaustive() {
-    let abis = [
-        FFIAbi.C, FFIAbi.Stdcall, FFIAbi.Fastcall,
-        FFIAbi.Vectorcall, FFIAbi.SysV64, FFIAbi.Win64,
+fn test_ffi_lookup_and_arity() {
+    let exports = [
+        FFIExport { library: "a", symbol: "value", entry: FFIEntry.Nullary(foreign_result) },
+        FFIExport { library: "b", symbol: "value", entry: FFIEntry.Unary(foreign_identity) },
     ];
-    let mut count = 0;
-
-    for abi in abis {
-        match abi {
-            FFIAbi.C => count = count + 1,
-            FFIAbi.Stdcall => count = count + 1,
-            FFIAbi.Fastcall => count = count + 1,
-            FFIAbi.Vectorcall => count = count + 1,
-            FFIAbi.SysV64 => count = count + 1,
-            FFIAbi.Win64 => count = count + 1,
-        }
-    }
-    assert_eq(count, 6);
+    let a = ffi_symbol(&exports, &"a", &"value").ok().expect("a");
+    let b = ffi_symbol(&exports, &"b", &"value").ok().expect("b");
+    assert(ffi_call_raw(a, &[]).ok().expect("nullary") == 17);
+    assert(ffi_call_raw(b, &[23]).ok().expect("unary") == 23);
+    assert(ffi_symbol(&exports, &"c", &"value") is Result.Err(FFIBindingError.UnknownSymbol));
+    assert(ffi_call_raw(FFIEntry.Unary(foreign_identity), &[]) is Result.Err(FFIBindingError.InvalidArity));
 }
 
 // =============================================================================
@@ -602,186 +529,123 @@ fn test_backend_capabilities_arm() {
 }
 
 // =============================================================================
-// Section 8: TapeOp Missing Variants (Conv2d, MaxPool2d, LayerNorm, BatchNorm)
+// Section 8: Evaluate and differentiate through the public tape descriptors
 // =============================================================================
 
 @test
-fn test_tape_op_conv2d() {
-    let stride = (1 as USize, 1 as USize);
-    let padding = (0 as USize, 0 as USize);
-    let op = TapeOp.Conv2d { stride: stride, padding: padding };
-    assert(op is TapeOp.Conv2d);
-}
+fn test_tape_binary_ops_and_total() {
+    provide ComputeDevice = CPUDevice;
+    let mut tape = TensorTape<Float>.new();
+    let x = DynTensor<Float>.from_slice(&[6.0, 8.0], &[2]);
+    let b = DynTensor<Float>.from_slice(&[2.0], &[1]);
+    assert(tape.watch(&x).is_ok());
+    assert(tape.watch(&b).is_ok());
 
-@test
-fn test_tape_op_conv2d_with_stride() {
-    let stride = (2 as USize, 2 as USize);
-    let padding = (1 as USize, 1 as USize);
-    let op = TapeOp.Conv2d { stride: stride, padding: padding };
-    assert(op is TapeOp.Conv2d);
-    assert(!(op is TapeOp.MaxPool2d));
-}
-
-@test
-fn test_tape_op_maxpool2d() {
-    let ks = (2 as USize, 2 as USize);
-    let stride = (2 as USize, 2 as USize);
-    let op = TapeOp.MaxPool2d { kernel_size: ks, stride: stride };
-    assert(op is TapeOp.MaxPool2d);
-}
-
-@test
-fn test_tape_op_maxpool2d_asymmetric() {
-    let ks = (3 as USize, 3 as USize);
-    let stride = (1 as USize, 1 as USize);
-    let op = TapeOp.MaxPool2d { kernel_size: ks, stride: stride };
-    assert(op is TapeOp.MaxPool2d);
-    assert(!(op is TapeOp.Conv2d));
-}
-
-@test
-fn test_tape_op_layernorm() {
-    let shape = List.from(&[768 as USize]);
-    let op = TapeOp.LayerNorm { normalized_shape: shape };
-    assert(op is TapeOp.LayerNorm);
-}
-
-@test
-fn test_tape_op_layernorm_2d() {
-    let shape = List.from(&[768 as USize, 512 as USize]);
-    let op = TapeOp.LayerNorm { normalized_shape: shape };
-    assert(op is TapeOp.LayerNorm);
-    assert(!(op is TapeOp.BatchNorm));
-}
-
-@test
-fn test_tape_op_batchnorm() {
-    let mean_id = 10 as TensorId;
-    let var_id = 11 as TensorId;
-    let op = TapeOp.BatchNorm { running_mean: mean_id, running_var: var_id };
-    assert(op is TapeOp.BatchNorm);
-}
-
-@test
-fn test_tape_op_batchnorm_is_not_layernorm() {
-    let mean_id = 5 as TensorId;
-    let var_id = 6 as TensorId;
-    let op = TapeOp.BatchNorm { running_mean: mean_id, running_var: var_id };
-    assert(!(op is TapeOp.LayerNorm));
-    assert(!(op is TapeOp.Add));
+    // sum((x + b) * (x - b) / b) = sum(x*x/b - b), with b broadcast.
+    let plus = tape_push_op(&mut tape, TapeOp.Add, &[x, b]).ok().expect("add");
+    let minus = tape_push_op(&mut tape, TapeOp.Sub, &[x, b]).ok().expect("subtract");
+    let product = tape_push_op(&mut tape, TapeOp.Mul, &[plus, minus]).ok().expect("multiply");
+    let quotient = tape_push_op(&mut tape, TapeOp.Div, &[product, b]).ok().expect("divide");
+    assert(quotient.get(&[0]) == 16.0 && quotient.get(&[1]) == 30.0);
+    let total = TapeOp.Sum { axis: Maybe.None, keepdim: false };
+    let loss = tape_push_op(&mut tape, total, &[quotient]).ok().expect("sum");
+    assert(loss.item() == 46.0);
+    assert(tape.backward(&loss).is_ok());
+    let dx = tape.get_grad(&x).expect("input gradient");
+    let db = tape.get_grad(&b).expect("broadcast gradient");
+    let value = loss.item();
+    let first = dx.get(&[0]);
+    let second = dx.get(&[1]);
+    let shared = db.item();
+    print(f"loss {value} gradients {first} {second} {shared}");
+    assert(first == 6.0 && second == 8.0 && shared == -27.0);
+    assert(tape_push_op(&mut tape, total, &[x]) is Result.Err(TensorTapeError.AlreadySynchronized));
 }
 
 // =============================================================================
-// Section 9: TapeOp Match Exhaustive (all 22 variants)
+// Section 9: Exhaustive descriptor classification, including reserved variants
 // =============================================================================
+
+// A client can match the tags of private payloads without constructing them.
+// Construction is covered separately by internal_tape_private_fields.vr.
+fn tape_op_label(op: TapeOp) -> Text {
+    match op {
+        TapeOp.Add => "add",
+        TapeOp.Sub => "sub",
+        TapeOp.Mul => "mul",
+        TapeOp.Div => "div",
+        TapeOp.MatMul => "matmul",
+        TapeOp.Transpose => "transpose",
+        TapeOp.Reshape => "reshape",
+        TapeOp.Sum { axis, keepdim } => "sum",
+        TapeOp.Mean => "mean",
+        TapeOp.Softmax => "softmax",
+        TapeOp.Relu => "relu",
+        TapeOp.Sigmoid => "sigmoid",
+        TapeOp.Tanh => "tanh",
+        TapeOp.Exp => "exp",
+        TapeOp.Log => "log",
+        TapeOp.Sqrt => "sqrt",
+        TapeOp.Pow => "pow",
+        TapeOp.Conv2d => "conv2d",
+        TapeOp.MaxPool2d => "maxpool2d",
+        TapeOp.LayerNorm => "layernorm",
+        TapeOp.BatchNorm => "batchnorm",
+        TapeOp.Custom => "custom",
+    }
+}
 
 @test
 fn test_tape_op_match_all_variants() {
-    let ops = [
-        TapeOp.Add,
-        TapeOp.Sub,
-        TapeOp.Mul,
-        TapeOp.Div,
-        TapeOp.MatMul,
-        TapeOp.Transpose,
-        TapeOp.Reshape,
-        TapeOp.Sum { axis: None, keepdim: false },
-        TapeOp.Mean { axis: Some(0), keepdim: true },
-        TapeOp.Softmax { axis: -1 },
-        TapeOp.Relu,
-        TapeOp.Sigmoid,
-        TapeOp.Tanh,
-        TapeOp.Exp,
-        TapeOp.Log,
-        TapeOp.Sqrt,
-        TapeOp.Pow { exponent: 2.0 },
-        TapeOp.Conv2d { stride: (1 as USize, 1 as USize), padding: (0 as USize, 0 as USize) },
-        TapeOp.MaxPool2d { kernel_size: (2 as USize, 2 as USize), stride: (2 as USize, 2 as USize) },
-        TapeOp.LayerNorm { normalized_shape: List.from(&[128 as USize]) },
-        TapeOp.BatchNorm { running_mean: 1 as TensorId, running_var: 2 as TensorId },
-        TapeOp.Custom { name: "test", saved_tensors: List.from(&[1 as TensorId]) },
+    let total = TapeOp.Sum { axis: Maybe.None, keepdim: false };
+    assert(tape_op_label(TapeOp.Add) == "add");
+    assert(tape_op_label(TapeOp.Sub) == "sub");
+    assert(tape_op_label(TapeOp.Mul) == "mul");
+    assert(tape_op_label(TapeOp.Div) == "div");
+    assert(tape_op_label(total) == "sum");
+    assert(tape_op_label(TapeOp.MatMul) == "matmul");
+    assert(tape_op_label(TapeOp.Transpose) == "transpose");
+    assert(tape_op_label(TapeOp.Reshape) == "reshape");
+    assert(tape_op_label(TapeOp.Relu) == "relu");
+    assert(tape_op_label(TapeOp.Sigmoid) == "sigmoid");
+    assert(tape_op_label(TapeOp.Tanh) == "tanh");
+    assert(tape_op_label(TapeOp.Exp) == "exp");
+    assert(tape_op_label(TapeOp.Log) == "log");
+    assert(tape_op_label(TapeOp.Sqrt) == "sqrt");
+}
+
+// =============================================================================
+// Section 10: Unsupported descriptors and invalid operands preserve the tape
+// =============================================================================
+
+@test
+fn test_tape_op_rejections_and_retry() {
+    provide ComputeDevice = CPUDevice;
+    let mut tape = TensorTape<Float>.new();
+    let x = DynTensor<Float>.from_slice(&[2.0, -3.0], &[2]);
+    let other = DynTensor<Float>.from_slice(&[1.0], &[1]);
+    assert(tape.watch(&x).is_ok());
+    assert(tape_push_op(&mut tape, TapeOp.Add, &[x]) is Result.Err(TensorTapeError.InvalidArity));
+    assert(tape_push_op(&mut tape, TapeOp.Div, &[x, other]) is Result.Err(TensorTapeError.NotRecorded));
+
+    let unsupported = [
+        TapeOp.MatMul, TapeOp.Transpose, TapeOp.Reshape,
+        TapeOp.Relu, TapeOp.Sigmoid, TapeOp.Tanh, TapeOp.Exp, TapeOp.Log, TapeOp.Sqrt,
+        TapeOp.Sum { axis: Maybe.Some(-1), keepdim: true },
+        TapeOp.Sum { axis: Maybe.Some(0), keepdim: false },
+        TapeOp.Sum { axis: Maybe.Some(2), keepdim: true },
+        TapeOp.Sum { axis: Maybe.None, keepdim: true },
     ];
-    let mut count = 0;
-    for op in ops {
-        match op {
-            TapeOp.Add => count = count + 1,
-            TapeOp.Sub => count = count + 1,
-            TapeOp.Mul => count = count + 1,
-            TapeOp.Div => count = count + 1,
-            TapeOp.MatMul => count = count + 1,
-            TapeOp.Transpose => count = count + 1,
-            TapeOp.Reshape => count = count + 1,
-            TapeOp.Sum { axis, keepdim } => count = count + 1,
-            TapeOp.Mean { axis, keepdim } => count = count + 1,
-            TapeOp.Softmax { axis } => count = count + 1,
-            TapeOp.Relu => count = count + 1,
-            TapeOp.Sigmoid => count = count + 1,
-            TapeOp.Tanh => count = count + 1,
-            TapeOp.Exp => count = count + 1,
-            TapeOp.Log => count = count + 1,
-            TapeOp.Sqrt => count = count + 1,
-            TapeOp.Pow { exponent } => count = count + 1,
-            TapeOp.Conv2d { stride, padding } => count = count + 1,
-            TapeOp.MaxPool2d { kernel_size, stride } => count = count + 1,
-            TapeOp.LayerNorm { normalized_shape } => count = count + 1,
-            TapeOp.BatchNorm { running_mean, running_var } => count = count + 1,
-            TapeOp.Custom { name, saved_tensors } => count = count + 1,
-        }
+    for op in unsupported {
+        assert(tape_push_op(&mut tape, op, &[x]) is Result.Err(TensorTapeError.UnsupportedOperation));
     }
-    assert_eq(count, 22);
-}
-
-// =============================================================================
-// Section 10: TapeOp Field Variations
-// =============================================================================
-
-@test
-fn test_tape_op_sum_none_axis() {
-    let op = TapeOp.Sum { axis: None, keepdim: false };
-    assert(op is TapeOp.Sum);
-}
-
-@test
-fn test_tape_op_sum_positive_axis() {
-    let op = TapeOp.Sum { axis: Some(2), keepdim: true };
-    assert(op is TapeOp.Sum);
-}
-
-@test
-fn test_tape_op_mean_none_axis_keepdim() {
-    let op = TapeOp.Mean { axis: None, keepdim: true };
-    assert(op is TapeOp.Mean);
-}
-
-@test
-fn test_tape_op_mean_with_axis_no_keepdim() {
-    let op = TapeOp.Mean { axis: Some(1), keepdim: false };
-    assert(op is TapeOp.Mean);
-}
-
-@test
-fn test_tape_op_softmax_axis_zero() {
-    let op = TapeOp.Softmax { axis: 0 };
-    assert(op is TapeOp.Softmax);
-}
-
-@test
-fn test_tape_op_pow_fractional() {
-    let op = TapeOp.Pow { exponent: 0.5 };
-    assert(op is TapeOp.Pow);
-}
-
-@test
-fn test_tape_op_pow_negative() {
-    let op = TapeOp.Pow { exponent: 0.0 - 1.0 };
-    assert(op is TapeOp.Pow);
-}
-
-@test
-fn test_tape_op_custom_empty_tensors() {
-    let empty: List<TensorId> = List.new();
-    let op = TapeOp.Custom { name: "identity", saved_tensors: empty };
-    assert(op is TapeOp.Custom);
+    let total = TapeOp.Sum { axis: Maybe.None, keepdim: false };
+    let loss = tape_push_op(&mut tape, total, &[x]).ok().expect("retry sum");
+    assert(loss.item() == -1.0);
+    assert(tape.backward(&loss).is_ok());
+    let dx = tape.get_grad(&x).expect("retry gradient");
+    assert(dx.get(&[0]) == 1.0 && dx.get(&[1]) == 1.0);
+    assert(tape.get_grad(&other) is Maybe.None);
 }
 
 // =============================================================================
@@ -792,7 +656,7 @@ fn test_tape_op_custom_empty_tensors() {
 fn test_memref_layout_match_exhaustive() {
     let layouts = [
         MemRefLayout.Contiguous,
-        MemRefLayout.Strided(List.from(&[8 as ISize, 1 as ISize])),
+        MemRefLayout.Strided(List.from([8 as ISize, 1 as ISize])),
         MemRefLayout.AffineMap("(d0) -> (d0)"),
     ];
     let mut count = 0;
@@ -812,7 +676,7 @@ fn test_memref_layout_match_exhaustive() {
 
 @test
 fn test_element_type_in_list() {
-    let types: List<ElementType> = List.from(&[
+    let types: List<ElementType> = List.from([
         ElementType.F64,
         ElementType.F32,
         ElementType.I32,
@@ -852,7 +716,7 @@ fn test_mlir_type_tensor_0d_scalar_shape() {
 fn test_mlir_type_tensor_1d() {
     let t = MLIRType.TensorType {
         element: ElementType.F64,
-        shape: List.from(&[1024 as ISize]),
+        shape: List.from([1024 as ISize]),
     };
     assert(t is MLIRType.TensorType);
 }
@@ -861,7 +725,7 @@ fn test_mlir_type_tensor_1d() {
 fn test_mlir_type_tensor_3d() {
     let t = MLIRType.TensorType {
         element: ElementType.F16,
-        shape: List.from(&[3 as ISize, 224 as ISize, 224 as ISize]),
+        shape: List.from([3 as ISize, 224 as ISize, 224 as ISize]),
     };
     assert(t is MLIRType.TensorType);
 }
@@ -870,7 +734,7 @@ fn test_mlir_type_tensor_3d() {
 fn test_mlir_type_tensor_4d_batch() {
     let t = MLIRType.TensorType {
         element: ElementType.BF16,
-        shape: List.from(&[32 as ISize, 3 as ISize, 224 as ISize, 224 as ISize]),
+        shape: List.from([32 as ISize, 3 as ISize, 224 as ISize, 224 as ISize]),
     };
     match t {
         MLIRType.TensorType { element, shape } => {
@@ -885,7 +749,7 @@ fn test_mlir_type_tensor_4d_batch() {
 fn test_mlir_type_memref_with_affine() {
     let t = MLIRType.MemRefType {
         element: ElementType.F32,
-        shape: List.from(&[4 as ISize, 8 as ISize]),
+        shape: List.from([4 as ISize, 8 as ISize]),
         layout: MemRefLayout.AffineMap("(d0, d1) -> (d1 * 4 + d0)"),
     };
     match t {
@@ -901,7 +765,7 @@ fn test_mlir_type_memref_with_affine() {
 fn test_mlir_type_memref_contiguous_1d() {
     let t = MLIRType.MemRefType {
         element: ElementType.I64,
-        shape: List.from(&[256 as ISize]),
+        shape: List.from([256 as ISize]),
         layout: MemRefLayout.Contiguous,
     };
     match t {
@@ -932,11 +796,11 @@ fn test_mlir_type_match_exhaustive() {
     let types = [
         MLIRType.TensorType {
             element: ElementType.F32,
-            shape: List.from(&[2 as ISize]),
+            shape: List.from([2 as ISize]),
         },
         MLIRType.MemRefType {
             element: ElementType.I32,
-            shape: List.from(&[4 as ISize]),
+            shape: List.from([4 as ISize]),
             layout: MemRefLayout.Contiguous,
         },
         MLIRType.ScalarType(ElementType.Bool),
@@ -1016,7 +880,7 @@ fn test_tensor_id_type_exists() {
 
 @test
 fn test_tensor_id_in_list() {
-    let ids: List<TensorId> = List.from(&[
+    let ids: List<TensorId> = List.from([
         1 as TensorId,
         2 as TensorId,
         3 as TensorId,
@@ -1026,10 +890,12 @@ fn test_tensor_id_in_list() {
 
 @test
 fn test_tensor_id_as_field() {
-    let mean_id = 42 as TensorId;
-    let var_id = 43 as TensorId;
-    let op = TapeOp.BatchNorm { running_mean: mean_id, running_var: var_id };
-    assert(op is TapeOp.BatchNorm);
+    provide ComputeDevice = CPUDevice;
+    let x = DynTensor<Float>.from_slice(&[3.0], &[1]);
+    let info = tensor_debug_info(&x);
+    let id: TensorId = info.id;
+    assert(id + 0 == tensor_id(&x));
+    assert(id + 0 == info.generation as U64);
 }
 
 // =============================================================================
@@ -1206,7 +1072,7 @@ fn test_element_type_in_mlir_and_tape() {
     // ElementType used in MLIRType
     let mlir = MLIRType.TensorType {
         element: ElementType.F32,
-        shape: List.from(&[16 as ISize, 32 as ISize]),
+        shape: List.from([16 as ISize, 32 as ISize]),
     };
     assert(mlir is MLIRType.TensorType);
 
@@ -1217,25 +1083,26 @@ fn test_element_type_in_mlir_and_tape() {
 
 @test
 fn test_tensor_id_in_tape_ops() {
-    let id1 = 100 as TensorId;
-    let id2 = 200 as TensorId;
-    let id3 = 300 as TensorId;
-
-    let custom = TapeOp.Custom {
-        name: "fused_attention",
-        saved_tensors: List.from(&[id1, id2, id3]),
-    };
-    assert(custom is TapeOp.Custom);
-
-    let bn = TapeOp.BatchNorm { running_mean: id1, running_var: id2 };
-    assert(bn is TapeOp.BatchNorm);
+    provide ComputeDevice = CPUDevice;
+    let mut tape = TensorTape<Float>.new();
+    let x = DynTensor<Float>.from_slice(&[3.0], &[1]);
+    let saved = x;
+    assert(tensor_id(&saved) == tensor_id(&x));
+    assert(tape.watch(&x).is_ok());
+    assert(tape.watch(&saved) is Result.Err(TensorTapeError.AlreadyRecorded));
+    assert(tape.apply_custom("scale", &x, 4.0) is Result.Err(TensorTapeError.MissingRule));
+    assert(tape.register_vjp("scale", TensorScale()).is_ok());
+    let y = tape.apply_custom("scale", &saved, 4.0).ok().expect("scale");
+    assert(tensor_id(&y) != tensor_id(&x));
+    assert(y.item() == 12.0);
+    assert(tape.backward(&y).is_ok());
+    assert(tape.get_grad(&x).expect("scale gradient").item() == 4.0);
 }
 
 @test
-fn test_ffi_abi_as_param() {
-    fn accept_abi(a: &FFIAbi) -> Bool { true }
-    let abi = FFIAbi.C;
-    assert(accept_abi(&abi));
+fn test_ffi_entry_as_param() {
+    fn invoke(a: FFIEntry) -> USize { ffi_call_raw(a, &[]).ok().expect("entry") }
+    assert(invoke(FFIEntry.Nullary(foreign_result)) == 17);
 }
 
 @test
@@ -1246,5 +1113,18 @@ fn test_value_tag_as_param() {
 }
 
 fn main() {
-    // Tests run via @test annotations
+    test_element_type_match_exhaustive();
+    test_mlir_type_tensor_values();
+    test_mlir_type_match_exhaustive();
+    test_memref_layout_match_exhaustive();
+    test_value_tag_match_exhaustive();
+    test_backend_capabilities_minimal();
+    test_tape_op_distinctness();
+    test_tape_binary_ops_and_total();
+    test_tape_op_match_all_variants();
+    test_tape_op_rejections_and_retry();
+    test_tensor_id_as_field();
+    test_tensor_id_in_tape_ops();
+    test_ffi_lookup_and_arity();
+    test_ffi_entry_as_param();
 }

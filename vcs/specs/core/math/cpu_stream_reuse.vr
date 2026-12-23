@@ -1,0 +1,24 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E310 "used after move"
+// @expected-error-count: 1
+// @tags: math, streams, ownership
+
+module external.cpu_stream_reuse;
+mount core.math.advanced.{CpuTask, CpuStream, stream_synchronize};
+mount core.math.gpu.DeviceId;
+
+type Add is { value: Int };
+implement CpuTask<Int> for Add {
+    fn run(@noescape &self, @noescape input: &Int) -> Int { *input + self.value }
+}
+
+fn main() {
+    let mut tasks: List<Add> = List.new();
+    tasks.push(Add { value: 1 });
+    let submitted = CpuStream.new(DeviceId.cpu(), 0, tasks);
+    let first = stream_synchronize(submitted);
+    println(first.completed());
+    let _ = stream_synchronize(submitted);
+}

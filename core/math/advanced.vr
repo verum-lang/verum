@@ -28,13 +28,10 @@
 // mount core.math.advanced.*;
 //
 
-// fn optimized_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Tensor
-//  using [ComputeDevice]
+// fn projection(a: &DynTensor<Float>, b: &DynTensor<Float>) -> DynTensor<Float>
+//  using [ComputeDevice, PrecisionMode]
 // {
-//  // Use tiled matmul for cache efficiency
-//  let scores = matmul_tiled(q, &transpose(k), 32, 32, 32);
-//  let attn = softmax_precise(&scores, -1);
-//  matmul_tiled(&attn, v, 32, 32, 32)
+//  matmul_tiled<Float>(a, b, 32, 32, 32)
 // }
 // ```
 //
@@ -49,42 +46,101 @@
 )
 module core.math.advanced;
 
-mount core.base.memory.{drop, replace};
+mount core.base.memory.{drop, replace, Shared};
 mount core.intrinsics.memory.list_storage_stride;
+mount core.intrinsics.float.{f32_from_bits, f32_to_bits};
 mount super.tensor.{
-    DynTensor, Tensor, DType, Device, Layout, TensorHandle,
+    DynTensor, Tensor, DType, Device, Layout,
     zeros, ones, full, matmul, add, mul, mul_scalar, div_scalar, softmax, require_same_shape,
     dtype_of, shape_element_count, stride_magnitude, require_view_span,
+    scalar_at, real_result, tensor_buffer,
 };
-mount super.autodiff.{GradientTape, GradientScope, checkpoint_side, stop_gradient};
+mount super.autodiff.{GradientScope, checkpoint_side, stop_gradient};
 mount super.gpu.{
     ComputeDevice, GPUBackend, GPUKernel, LaunchConfig, Dim3,
-    GpuStream, GpuEvent, CudaGraph,
+    DeviceId, CudaGraph,
 };
 mount super.nn.{Module, Parameter, Trainable};
 mount super.algebra.RealField;
+mount super.differentiable.AutodiffScalar;
 
 // =============================================================================
 // Tiled Matrix Operations
 // =============================================================================
 
-// Matrix multiply with explicit tiling parameters
-//
+// Each extent is clipped to the remaining dimension before adding. Tile
+// requests up to USize.max therefore cannot wrap the traversal cursor.
+fn tile_end(start: USize, limit: USize, width: USize) -> USize {
+    if width < limit - start { start + width } else { limit }
+}
 
-// Tiling improves cache locality for large matrices. Tile sizes should be
-// chosen based on L1/L2 cache sizes (typically 32-64 for L1, 128-256 for L2).
-//
+// VBC scalar registers can be wider than a storage element. Force both
+// product and sum to the selected format, including at tile boundaries.
+fn round_single(value: Float) -> Float {
+    f32_from_bits(f32_to_bits(Float32.from_float(value))) as Float
+}
 
-// # Parameters
-// - `a`, `b`: Input matrices
-// - `tile_m`, `tile_n`, `tile_k`: Tile dimensions
-//
+fn matrix_product<T: RealField>(
+    a: &DynTensor<T>, b: &DynTensor<T>,
+    tile_m: USize, tile_n: USize, tile_k: USize, precision: Precision,
+) -> DynTensor<T> {
+    assert(tile_m > 0 && tile_n > 0 && tile_k > 0, "matrix tile sizes must be positive");
+    assert(a.rank() == 2 && b.rank() == 2, "tiled product requires two matrices");
+    assert(kernel_tensor_supported<T>(a) && kernel_tensor_supported<T>(b), "matrix product requires matching CPU storage");
+    let single = precision is Precision.Float32;
+    assert(single || precision is Precision.Float64, "unsupported CPU matrix precision");
+    assert((single && T.id == Float32.id) || (!single && T.id == Float.id), "matrix precision must match element type");
+    let rows = a.dim(0);
+    let inner = a.dim(1);
+    let cols = b.dim(1);
+    assert(inner == b.dim(0), "matrix product inner dimensions must match");
+    let count = shape_element_count(&[rows, cols]);
+    let mut sums = tensor_buffer(count);
+    for i in 0..count { sums.push(0.0); }
+    if count > 0 && inner > 0 {
+        let mut row: USize = 0;
+        while row < rows {
+            let bottom = tile_end(row, rows, tile_m);
+            let mut col: USize = 0;
+            while col < cols {
+                let right = tile_end(col, cols, tile_n);
+                let mut depth: USize = 0;
+                while depth < inner {
+                    let back = tile_end(depth, inner, tile_k);
+                    for i in row..bottom {
+                        let base = (i as USize) * cols;
+                        for k in depth..back {
+                            let left = scalar_at(a, (i as USize) * inner + (k as USize));
+                            let offset = (k as USize) * cols;
+                            for j in col..right {
+                                let pos = base + (j as USize);
+                                let term = left * scalar_at(b, offset + (j as USize));
+                                let prior = sums[pos];
+                                sums[pos] = if single { round_single(prior + round_single(term)) }
+                                            else { prior + term };
+                            }
+                        }
+                    }
+                    depth = back;
+                }
+                col = right;
+            }
+            row = bottom;
+        }
+    }
+    real_result<T>(a, sums.as_slice(), &[rows, cols])
+}
 
-// # Example
-// ```verum
-// // 32x32x32 tiles for L1 cache (32KB)
-// let c = matmul_tiled(&a, &b, 32, 32, 32);
-// ```
+// CPU products use round-to-nearest, ties to even, with gradual underflow.
+fn matrix_precision() -> Precision using [PrecisionMode] {
+    let rounding: RoundingMode = PrecisionMode.rounding_mode();
+    assert(rounding is RoundingMode.RoundNearest, "unsupported CPU matrix rounding mode");
+    assert(PrecisionMode.allow_denormals(), "CPU matrix products require gradual underflow");
+    PrecisionMode.precision()
+}
+
+/// Multiply two CPU matrices in m/n/k tiles. The requested precision must
+/// match both operands. Reduction visits each inner index in ascending order.
 public fn matmul_tiled<T: RealField>(
     a: &DynTensor<T>,
     b: &DynTensor<T>,
@@ -94,26 +150,20 @@ public fn matmul_tiled<T: RealField>(
 ) -> DynTensor<T>
     using [ComputeDevice, PrecisionMode]
 {
-    let _ = (tile_m, tile_n, tile_k);
-    matmul(a, b)
+    let device: DeviceId = ComputeDevice.device();
+    assert(device.raw() == DeviceId.cpu().raw(), "tiled product requires the CPU device");
+    matrix_product<T>(a, b, tile_m, tile_n, tile_k, matrix_precision())
 }
 
-// Matrix multiply with precision control
-//
-
-// # Precision Modes
-// - `Float64`: Full double precision accumulation
-// - `Float32`: Single precision (default for ML)
-// - `TensorFloat32`: Tensor cores with TF32 precision (Ampere+)
-// - `Float16`: Half precision with FP16 accumulation
-// - `BFloat16`: BF16 with FP32 accumulation
+/// Multiply two CPU matrices with the selected precision and default tiles.
+/// No device transfer, element conversion or reduced precision fallback.
 public fn matmul_precise<T: RealField>(
     a: &DynTensor<T>,
     b: &DynTensor<T>,
 ) -> DynTensor<T>
     using [PrecisionMode]
 {
-    matmul(a, b)
+    matrix_product<T>(a, b, 32, 32, 32, matrix_precision())
 }
 
 /// Replace the value of `output` with the matrix product on the selected device.
@@ -140,17 +190,128 @@ public fn matmul_into<T: RealField>(
 
 // Kernel variant specification for hardware-specific implementations
 public type KernelVariant is {
-    // Target backend (CPU, CUDA, ROCm, Metal)
-    backend: GPUBackend,
+    // GPUBackend.None selects the CPU. A device launch is never implicit.
+    public backend: GPUBackend,
     // CUDA compute capability (for GPU variants)
-    compute_capability: Maybe<(USize, USize)>,
+    public compute_capability: Maybe<(USize, USize)>,
     // SIMD level for CPU variants
-    simd: Maybe<SimdLevel>,
+    public simd: Maybe<SimdLevel>,
     // Thread block size (for GPU)
-    block_size: Maybe<(USize, USize)>,
+    public block_size: Maybe<(USize, USize)>,
     // Shared memory requirement in bytes
-    shared_memory: USize,
+    public shared_memory: USize,
 };
+
+/// A caller-owned collection of named CPU kernels for one real element type.
+/// Each invocation borrows tensors and returns an owned tensor. No addresses
+/// or globally registered call targets are part of this interface.
+public type KernelRegistry<T: RealField> is {
+    entries: List<KernelEntry<T>>,
+};
+
+type KernelEntry<T: RealField> is {
+    name: Text,
+    arity: USize,
+    variant: KernelVariant,
+    output_shape: async fn(&[DynTensor<T>]) -> List<USize>,
+    run: async fn(&[DynTensor<T>]) -> DynTensor<T>,
+};
+
+public type KernelError is
+    | InvalidName
+    | DuplicateName
+    | UnknownName
+    | InvalidArity
+    | UnsupportedVariant
+    | UnsupportedTensor
+    | ShapeMismatch;
+
+implement KernelVariant {
+    /// The direct callback is a host function. Its SIMD level is a minimum
+    /// requirement checked against enabled target features.
+    public fn cpu(level: SimdLevel) -> KernelVariant {
+        KernelVariant {
+            backend: GPUBackend.None,
+            compute_capability: Maybe.None,
+            simd: Maybe.Some(level),
+            block_size: Maybe.None,
+            shared_memory: 0,
+        }
+    }
+
+    public fn available(&self) -> Bool {
+        if !(self.backend is GPUBackend.None) || self.shared_memory != 0
+            || self.compute_capability is Maybe.Some(_) || self.block_size is Maybe.Some(_) {
+            return false;
+        }
+        match self.simd {
+            Maybe.None => true,
+            Maybe.Some(level) => match level {
+                SimdLevel.Scalar => true,
+                SimdLevel.Sse42 => @intrinsic("target_has_feature", "sse4.2"),
+                SimdLevel.Avx2 => @intrinsic("target_has_feature", "avx2"),
+                SimdLevel.Avx512 => @intrinsic("target_has_feature", "avx512f"),
+                SimdLevel.Neon => @intrinsic("target_has_feature", "neon"),
+            },
+        }
+    }
+}
+
+// Compare names exactly, without trimming or silently normalizing a key.
+fn valid_kernel_name(name: &Text) -> Bool {
+    if name.is_empty() { return false; }
+    for c in name.chars() {
+        if c.is_whitespace() || c.is_control() { return false; }
+    }
+    true
+}
+
+fn kernel_tensor_supported<T: RealField>(value: &DynTensor<T>) -> Bool {
+    if !(value.device() is Device.CPU) { return false; }
+    (T.id == Float.id && value.dtype() is DType.F64)
+        || (T.id == Float32.id && value.dtype() is DType.F32)
+}
+
+implement<T: RealField> KernelRegistry<T> {
+    public fn new() -> KernelRegistry<T> {
+        KernelRegistry { entries: List.new() }
+    }
+
+    fn kernel_index(&self, name: &Text) -> Maybe<Int> {
+        for i in 0..self.entries.len() {
+            if self.entries[i].name == *name { return Maybe.Some(i); }
+        }
+        Maybe.None
+    }
+
+    public(in core.math) fn invoke_registered(
+        &self, name: &Text, inputs: &[DynTensor<T>],
+    ) -> Result<DynTensor<T>, KernelError> {
+        if !valid_kernel_name(name) { return Result.Err(KernelError.InvalidName); }
+        let index = match self.kernel_index(name) {
+            Maybe.Some(i) => i,
+            Maybe.None => return Result.Err(KernelError.UnknownName),
+        };
+        let entry = &self.entries[index];
+        if !entry.variant.available() { return Result.Err(KernelError.UnsupportedVariant); }
+        if inputs.len() != entry.arity { return Result.Err(KernelError.InvalidArity); }
+        for i in 0..inputs.len() {
+            if !kernel_tensor_supported<T>(&inputs[i]) { return Result.Err(KernelError.UnsupportedTensor); }
+        }
+        // Snapshot both callbacks before calling either one. No reference
+        // to a registration slot needs to span arbitrary guest code.
+        let shape_fn = entry.output_shape;
+        let compute = entry.run;
+        let expected = shape_fn(inputs);
+        let result = compute(inputs);
+        if !kernel_tensor_supported<T>(&result) { return Result.Err(KernelError.UnsupportedTensor); }
+        if result.rank() != expected.len() { return Result.Err(KernelError.ShapeMismatch); }
+        for i in 0..expected.len() {
+            if result.dim(i as USize) != expected[i] { return Result.Err(KernelError.ShapeMismatch); }
+        }
+        Result.Ok(result)
+    }
+}
 
 // SIMD instruction set levels
 public type SimdLevel is
@@ -160,50 +321,24 @@ public type SimdLevel is
     | Avx512      // AVX-512 (512-bit)
     | Neon;       // ARM NEON (128-bit)
 
-// Register a custom kernel for a tensor operation
-//
-
-// # Parameters
-// - `name`: Unique kernel name
-// - `kernel`: Kernel function
-// - `variants`: Hardware-specific implementations
-//
-
-// # Example
-// ```verum
-// register_kernel<FlashAttentionOp>(
-//  "flash_attention_v2",
-//  flash_attention_kernel,
-//  &[
-//  KernelVariant {
-//  backend: GPUBackend.Cuda,
-//  compute_capability: Maybe.Some((8, 0)), // Ampere+
-//  block_size: Maybe.Some((128, 128)),
-//  shared_memory: 98304,
-//  simd: Maybe.None,
-//  },
-//  ],
-// );
-// ```
-@stub_runtime(KERNEL_REGISTER)
-public fn register_kernel<Op: TensorOp>(
-    name: Text,
-    kernel: fn(&[TensorHandle]) -> TensorHandle,
-    variants: &[KernelVariant],
-) {
-    let _ = (name, kernel, variants);
-    panic("KERNEL_REGISTER is not implemented in this runtime")
+/// Return a new registry containing this kernel. The input registry stays
+/// unchanged. Names are case-sensitive and exclude whitespace and controls.
+/// At least one input is required. The shape callback runs before the kernel.
+/// Both callables may use ordinary tensor operations with inferred properties.
+public fn register_kernel<T: RealField>(
+    @noescape registry: &KernelRegistry<T>, name: Text, arity: USize, variant: KernelVariant,
+    output_shape: async fn(&[DynTensor<T>]) -> List<USize>,
+    run: async fn(&[DynTensor<T>]) -> DynTensor<T>,
+) -> Result<KernelRegistry<T>, KernelError> {
+    if !valid_kernel_name(&name) { return Result.Err(KernelError.InvalidName); }
+    if arity == 0 { return Result.Err(KernelError.InvalidArity); }
+    if registry.kernel_index(&name) is Maybe.Some(_) { return Result.Err(KernelError.DuplicateName); }
+    if T.id != Float.id && T.id != Float32.id { return Result.Err(KernelError.UnsupportedTensor); }
+    if !variant.available() { return Result.Err(KernelError.UnsupportedVariant); }
+    let entries = registry.entries;
+    let extra: List<KernelEntry<T>> = List.of(KernelEntry { name, arity, variant, output_shape, run });
+    Result.Ok(KernelRegistry { entries: entries.concat(extra) })
 }
-
-// Protocol for custom tensor operations
-public type TensorOp is protocol {
-    // Operation identifier
-    fn name() -> Text;
-    // Expected input count
-    fn num_inputs() -> USize;
-    // Compute output shape from inputs
-    fn output_shape(inputs: &[&TensorHandle]) -> List<USize>;
-};
 
 // =============================================================================
 // Manual Memory Management
@@ -535,10 +670,26 @@ public type Precision is
 
 // Precision mode context (public so it's discoverable by the
 // embedded archive scanner for single-file check mode)
-public context PrecisionMode {
+public context protocol PrecisionMode {
     fn precision() -> Precision;
     fn allow_denormals() -> Bool;
     fn rounding_mode() -> RoundingMode;
+}
+
+/// IEEE binary64 arithmetic for matrices of Float elements.
+public type MatrixFloat64 is ();
+implement PrecisionMode for MatrixFloat64 {
+    fn precision() -> Precision { Precision.Float64 }
+    fn allow_denormals() -> Bool { true }
+    fn rounding_mode() -> RoundingMode { RoundingMode.RoundNearest }
+}
+
+/// IEEE binary32 arithmetic for matrices of Float32 elements.
+public type MatrixFloat32 is ();
+implement PrecisionMode for MatrixFloat32 {
+    fn precision() -> Precision { Precision.Float32 }
+    fn allow_denormals() -> Bool { true }
+    fn rounding_mode() -> RoundingMode { RoundingMode.RoundNearest }
 }
 
 // Rounding modes for floating-point operations
@@ -577,20 +728,24 @@ fn require_cotangent<T: RealField>(value: &DynTensor<T>, gradient: &DynTensor<T>
 fn record_segments<T: RealField, S: CheckpointSegment<T>>(
     layers: List<S>, inputs: List<DynTensor<T>>, interval: Int,
 ) -> GradientCheckpoint<T, S> {
-    let count = layers.len();
-    let mut boundaries: List<DynTensor<T>> = List.new();
-    let mut current: DynTensor<T> = if count == 0 {
-        assert(inputs.len() == 1, "an empty checkpoint sequence takes one input");
-        inputs[0].clone()
+    if interval <= 0 {
+        panic("checkpoint interval must be positive")
     } else {
-        layers[0].forward(inputs.as_slice())
-    };
-    for i in 1..count {
-        if i % interval == 0 { boundaries.push(current.clone()); }
-        let args: [DynTensor<T>; 1] = [current];
-        current = layers[i].forward(&args[..]);
+        let count = layers.len();
+        let mut boundaries: List<DynTensor<T>> = List.new();
+        let mut current: DynTensor<T> = if count == 0 {
+            assert(inputs.len() == 1, "an empty checkpoint sequence takes one input");
+            inputs[0].clone()
+        } else {
+            layers[0].forward(inputs.as_slice())
+        };
+        for i in 1..count {
+            if i % interval == 0 { boundaries.push(current.clone()); }
+            let args: [DynTensor<T>; 1] = [current];
+            current = layers[i].forward(&args[..]);
+        }
+        GradientCheckpoint { primal: current, inputs, layers, boundaries, interval }
     }
-    GradientCheckpoint { primal: current, inputs, layers, boundaries, interval }
 }
 
 // Run a segment once and save the inputs that will be needed during backward.
@@ -656,43 +811,8 @@ implement<T: RealField, S: CheckpointSegment<T>> GradientCheckpoint<T, S> {
     }
 }
 
-// =============================================================================
-// Custom VJP Registration
-// =============================================================================
-
-// Register a custom VJP (vector-Jacobian product) rule
-//
-
-// # Parameters
-// - `name`: Operation name
-// - `forward`: Forward function
-// - `vjp`: VJP function (receives output grad, returns input grads)
-//
-
-// # Example
-// ```verum
-// GradientTape.register_vjp(
-//  "softmax_temperature",
-//  |x, temp| softmax(&x.div_scalar(temp), -1),
-//  |x, temp, grad_out| {
-//  let s = softmax(&x.div_scalar(temp), -1);
-//  let sum_term = (&grad_out * &s).sum_keepdim(-1);
-//  (&s * (&grad_out - &sum_term)).div_scalar(temp)
-//  },
-// );
-// ```
-@stub_runtime(GRAD_REGISTER_VJP)
-public fn register_vjp<F, V>(
-    name: Text,
-    forward: F,
-    vjp: V,
-) where
-    F: fn(&DynTensor<Float>, Float) -> DynTensor<Float>,
-    V: fn(&DynTensor<Float>, Float, &DynTensor<Float>) -> DynTensor<Float>,
-{
-    let _ = (name, forward, vjp);
-    panic("GRAD_REGISTER_VJP is not implemented in this runtime")
-}
+// For a custom tensor VJP implement core.math.autodiff.TensorRule and
+// register it on the same TensorTape that evaluates the forward operation.
 
 // =============================================================================
 // Profiling
@@ -730,36 +850,92 @@ public fn profile_cbgr<T, F: fn() -> T>(label: Text, sample_rate: Float, f: F) -
 }
 
 // =============================================================================
-// GpuStream and Event Management
+// Ordered CPU task streams
 // =============================================================================
 
-// Execute operations on a specific stream
-@stub_runtime(STREAM_PUSH)
-public fn with_stream<T, F: fn() -> T>(stream: &GpuStream, f: F) -> T
-    using [ComputeDevice]
-{
-    let _ = (stream, f);
-    panic("STREAM_PUSH is not implemented in this runtime")
+/// The caller selects a stream by passing its owner. No global or
+/// thread-local state needs restoring when an inner task fails.
+/// Only the CPU can execute these commands. GPU command submission
+/// requires a hardware provider and is rejected by the constructor.
+///
+/// A synchronous transition over caller-selected state. A sum type can
+/// represent a heterogeneous sequence of commands in one owned batch.
+public type CpuTask<T> is protocol {
+    fn run(@noescape &self, @noescape input: &T) -> T;
+};
+
+/// An affine CPU stream owns a fixed batch and its current state. Moving
+/// the stream through waits prevents two cursors from executing the same task.
+@opaque
+public type affine CpuStream<T, Q: CpuTask<T>> is {
+    owner: Shared<Int>,
+    tasks: List<Q>,
+    state: T,
+    completed: Int,
+};
+
+/// An immutable prefix boundary. Sharing the owner allocation prevents
+/// an event from matching a different stream with identical contents.
+@opaque
+public type CpuEvent is {
+    owner: Shared<Int>,
+    position: Int,
+};
+
+implement<T, Q: CpuTask<T>> CpuStream<T, Q> {
+    /// Submit an owned batch. No task runs until a wait, synchronization
+    /// or call to with_stream. A non-CPU device fails before any work.
+    public fn new(device: DeviceId, initial: T, tasks: List<Q>) -> Self {
+        assert(device.raw() == 0, "CPU streams require the CPU device");
+        CpuStream { owner: Shared.new(0), tasks, state: initial, completed: 0 }
+    }
+
+    public fn completed(&self) -> Int { self.completed }
+
+    public fn current(&self) -> &T { &self.state }
+
+    fn drain(self, position: Int) -> Self {
+        let mut queue = self;
+        assert(position >= 0 && position <= queue.tasks.len(), "invalid CPU stream position");
+        while queue.completed < position {
+            let index = queue.completed;
+            let next = queue.tasks[index].run(&queue.state);
+            queue.state = next;
+            queue.completed = index + 1;
+        }
+        queue
+    }
 }
 
-// Record an event on the current stream
-@stub_runtime(EVENT_RECORD)
-public fn record_event(event: &mut GpuEvent) using [ComputeDevice] {
-    let _ = event;
-    panic("EVENT_RECORD is not implemented in this runtime")
+/// Drain the stream and pass its final state to a synchronous continuation.
+/// Nested calls select their own streams explicitly. An error in any task
+/// stops the batch before the continuation can run.
+public fn with_stream<T, Q: CpuTask<T>, R>(stream: CpuStream<T, Q>, f: fn(T) -> R) -> R {
+    let queue = stream_synchronize(stream);
+    f(queue.state)
 }
 
-// Wait for an event to complete
-@stub_runtime(EVENT_WAIT)
-public fn wait_event(event: &GpuEvent) using [ComputeDevice] {
-    let _ = event;
-    panic("EVENT_WAIT is not implemented in this runtime")
+/// Mark the boundary after the first position tasks, including zero.
+public fn record_event<T, Q: CpuTask<T>>(
+    @noescape stream: &CpuStream<T, Q>, position: Int,
+) -> CpuEvent {
+    assert(position >= 0 && position <= stream.tasks.len(), "invalid CPU stream position");
+    CpuEvent { owner: stream.owner.clone(), position }
 }
 
-// Synchronize the current stream
-@stub_runtime(STREAM_SYNC)
-public fn stream_synchronize() using [ComputeDevice] {
-    panic("STREAM_SYNC is not implemented in this runtime")
+/// Execute through the marked boundary. A previously reached event never
+/// replays work or rewinds the stream.
+public fn wait_event<T, Q: CpuTask<T>>(
+    stream: CpuStream<T, Q>, @noescape event: &CpuEvent,
+) -> CpuStream<T, Q> {
+    assert(stream.owner.ptr_eq(&event.owner), "event belongs to another CPU stream");
+    stream.drain(event.position)
+}
+
+/// Execute the remaining tasks in submission order.
+public fn stream_synchronize<T, Q: CpuTask<T>>(stream: CpuStream<T, Q>) -> CpuStream<T, Q> {
+    let position = stream.tasks.len();
+    stream.drain(position)
 }
 
 // =============================================================================

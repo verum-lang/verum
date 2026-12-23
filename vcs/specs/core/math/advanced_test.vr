@@ -4,24 +4,25 @@
 // @test: typecheck-pass
 // @level: L1
 // @tier: 0
-// @tags: math, advanced, simd, precision, cbgr, mixed-precision, kernel,
-//        workspace, tiling, gradient-checkpointing
-// @description: Tests for SimdLevel, Precision, RoundingMode, CBGRStats,
-//               MixedPrecisionContext, KernelVariant, Workspace, and function
-//               import existence from the advanced math module.
+// @tags: math, advanced, simd, precision, cbgr, mixed-precision, kernel, workspace, tiling, streams
+// @description: Check typed clients of the public CPU tensor, precision,
+//               profiling, kernel, workspace and stream interfaces.
 // =============================================================================
 
+mount core.math.autodiff.{TensorScale, TensorTape, TensorTapeError};
+mount core.math.tensor.{DynTensor, full};
+mount core.math.gpu.{CPUDevice, ComputeDevice, DeviceId, GPUBackend};
 mount core.math.advanced.{
-    SimdLevel, Precision, RoundingMode,
+    SimdLevel, Precision, RoundingMode as MatrixRounding,
+    PrecisionMode, MatrixFloat32, MatrixFloat64, CpuStream, CpuTask,
     CBGRStats, MixedPrecisionContext,
-    KernelVariant, Workspace,
+    KernelRegistry, KernelVariant, Workspace,
     with_tier1, with_tier2,
     matmul_tiled, matmul_precise, matmul_into,
     scale_inplace, add_inplace, mul_inplace, softmax_into,
     profile, profile_cbgr,
     cbgr_stats, register_kernel,
     tensor_with_buffer,
-    register_vjp,
     with_stream, record_event, wait_event, stream_synchronize,
 };
 
@@ -167,328 +168,142 @@ fn test_precision_match_exhaustive() {
 }
 
 // =============================================================================
-// Section 3: RoundingMode Variants
+// Matrix precision and rounding
 // =============================================================================
 
-@test
-fn test_rounding_mode_nearest() {
-    let r = RoundingMode.RoundNearest;
-    assert(r is RoundingMode.RoundNearest);
-}
-
-@test
-fn test_rounding_mode_to_zero() {
-    let r = RoundingMode.RoundToZero;
-    assert(r is RoundingMode.RoundToZero);
-}
-
-@test
-fn test_rounding_mode_up() {
-    let r = RoundingMode.RoundUp;
-    assert(r is RoundingMode.RoundUp);
-}
-
-@test
-fn test_rounding_mode_down() {
-    let r = RoundingMode.RoundDown;
-    assert(r is RoundingMode.RoundDown);
-}
-
-@test
-fn test_rounding_mode_distinctness() {
-    assert(!(RoundingMode.RoundNearest is RoundingMode.RoundToZero));
-    assert(!(RoundingMode.RoundNearest is RoundingMode.RoundUp));
-    assert(!(RoundingMode.RoundToZero is RoundingMode.RoundDown));
-    assert(!(RoundingMode.RoundUp is RoundingMode.RoundDown));
-}
-
-@test
-fn test_rounding_mode_match_exhaustive() {
-    let modes = [
-        RoundingMode.RoundNearest,
-        RoundingMode.RoundToZero,
-        RoundingMode.RoundUp,
-        RoundingMode.RoundDown,
-    ];
-    let mut counts = [0, 0, 0, 0];
-
-    for mode in modes {
-        match mode {
-            RoundingMode.RoundNearest => counts[0] = counts[0] + 1,
-            RoundingMode.RoundToZero => counts[1] = counts[1] + 1,
-            RoundingMode.RoundUp => counts[2] = counts[2] + 1,
-            RoundingMode.RoundDown => counts[3] = counts[3] + 1,
-        }
+// This is the floating-point mode returned by PrecisionMode, distinct from
+// the decimal API's RoundingMode. Cover every public variant without a catch-all.
+fn rounding_index(mode: MatrixRounding) -> Int {
+    match mode {
+        MatrixRounding.RoundNearest => 0,
+        MatrixRounding.RoundToZero => 1,
+        MatrixRounding.RoundUp => 2,
+        MatrixRounding.RoundDown => 3,
     }
-    assert_eq(counts[0], 1);
-    assert_eq(counts[1], 1);
-    assert_eq(counts[2], 1);
-    assert_eq(counts[3], 1);
-}
-
-// =============================================================================
-// Section 4: CBGRStats Construction and Methods
-// =============================================================================
-
-@test
-fn test_cbgr_stats_construction() {
-    let stats = CBGRStats {
-        tier0_checks: 1000 as U64,
-        tier1_checks: 500 as U64,
-        tier2_accesses: 100 as U64,
-        total_overhead_ns: 15000 as U64,
-    };
-    assert_eq(stats.tier0_checks, 1000 as U64);
-    assert_eq(stats.tier1_checks, 500 as U64);
-    assert_eq(stats.tier2_accesses, 100 as U64);
-    assert_eq(stats.total_overhead_ns, 15000 as U64);
 }
 
 @test
-fn test_cbgr_stats_all_zeros() {
-    let stats = CBGRStats {
-        tier0_checks: 0 as U64,
-        tier1_checks: 0 as U64,
-        tier2_accesses: 0 as U64,
-        total_overhead_ns: 0 as U64,
-    };
+fn test_matrix_float64_rounding() {
+    provide PrecisionMode = MatrixFloat64;
+    let mode: MatrixRounding = PrecisionMode.rounding_mode();
+    assert_eq(rounding_index(mode), 0);
+    assert(PrecisionMode.precision() is Precision.Float64);
+    assert(PrecisionMode.allow_denormals());
+}
+
+@test
+fn test_matrix_float32_rounding() {
+    provide PrecisionMode = MatrixFloat32;
+    let mode: MatrixRounding = PrecisionMode.rounding_mode();
+    assert_eq(rounding_index(mode), 0);
+    assert(PrecisionMode.precision() is Precision.Float32);
+    assert(PrecisionMode.allow_denormals());
+}
+
+// =============================================================================
+// CBGR and profiling
+// =============================================================================
+
+fn check_distribution(stats: &CBGRStats) {
     let (t0, t1, t2) = stats.tier_distribution();
-    assert_eq(t0, 0.0);
-    assert_eq(t1, 0.0);
-    assert_eq(t2, 0.0);
+    assert(t0 >= 0.0 && t0 <= 1.0);
+    assert(t1 >= 0.0 && t1 <= 1.0);
+    assert(t2 >= 0.0 && t2 <= 1.0);
+    let total = t0 + t1 + t2;
+    // A snapshot with no events reports three zeros. Otherwise the
+    // distribution is normalized, allowing for floating-point addition.
+    assert(total == 0.0 || (total >= 0.999999999999 && total <= 1.000000000001));
+}
+
+fn sample_work() -> Int { 42 }
+
+@test
+fn test_cbgr_stats_and_tier_callbacks() {
+    let initial: CBGRStats = cbgr_stats();
+    check_distribution(&initial);
+    let first: Int = with_tier1(sample_work);
+    assert_eq(first, 42);
+    check_distribution(&cbgr_stats());
+    // The Tier 2 callback touches no references.
+    let second: Int = with_tier2(sample_work);
+    assert_eq(second, 42);
+    check_distribution(&cbgr_stats());
 }
 
 @test
-fn test_cbgr_stats_tier_distribution_all_tier0() {
-    let stats = CBGRStats {
-        tier0_checks: 100 as U64,
-        tier1_checks: 0 as U64,
-        tier2_accesses: 0 as U64,
-        total_overhead_ns: 1500 as U64,
-    };
-    let (t0, t1, t2) = stats.tier_distribution();
-    assert_eq(t0, 1.0);
-    assert_eq(t1, 0.0);
-    assert_eq(t2, 0.0);
-}
-
-@test
-fn test_cbgr_stats_tier_distribution_even() {
-    let stats = CBGRStats {
-        tier0_checks: 100 as U64,
-        tier1_checks: 100 as U64,
-        tier2_accesses: 100 as U64,
-        total_overhead_ns: 1500 as U64,
-    };
-    let (t0, t1, t2) = stats.tier_distribution();
-    assert(t0 > 0.33);
-    assert(t0 < 0.34);
-    assert(t1 > 0.33);
-    assert(t1 < 0.34);
-    assert(t2 > 0.33);
-    assert(t2 < 0.34);
-}
-
-@test
-fn test_cbgr_stats_tier_distribution_all_tier1() {
-    let stats = CBGRStats {
-        tier0_checks: 0 as U64,
-        tier1_checks: 200 as U64,
-        tier2_accesses: 0 as U64,
-        total_overhead_ns: 0 as U64,
-    };
-    let (t0, t1, t2) = stats.tier_distribution();
-    assert_eq(t0, 0.0);
-    assert_eq(t1, 1.0);
-    assert_eq(t2, 0.0);
-}
-
-@test
-fn test_cbgr_stats_tier_distribution_all_tier2() {
-    let stats = CBGRStats {
-        tier0_checks: 0 as U64,
-        tier1_checks: 0 as U64,
-        tier2_accesses: 50 as U64,
-        total_overhead_ns: 0 as U64,
-    };
-    let (t0, t1, t2) = stats.tier_distribution();
-    assert_eq(t0, 0.0);
-    assert_eq(t1, 0.0);
-    assert_eq(t2, 1.0);
-}
-
-@test
-fn test_cbgr_stats_tier_distribution_mixed() {
-    let stats = CBGRStats {
-        tier0_checks: 50 as U64,
-        tier1_checks: 30 as U64,
-        tier2_accesses: 20 as U64,
-        total_overhead_ns: 750 as U64,
-    };
-    let (t0, t1, t2) = stats.tier_distribution();
-    assert_eq(t0, 0.5);
-    assert_eq(t1, 0.3);
-    assert_eq(t2, 0.2);
-}
-
-@test
-fn test_cbgr_stats_large_values() {
-    let stats = CBGRStats {
-        tier0_checks: 1000000 as U64,
-        tier1_checks: 500000 as U64,
-        tier2_accesses: 500000 as U64,
-        total_overhead_ns: 15000000 as U64,
-    };
-    let (t0, t1, t2) = stats.tier_distribution();
-    assert_eq(t0, 0.5);
-    assert_eq(t1, 0.25);
-    assert_eq(t2, 0.25);
-}
-
-@test
-fn test_cbgr_stats_overhead_field() {
-    let stats = CBGRStats {
-        tier0_checks: 10 as U64,
-        tier1_checks: 20 as U64,
-        tier2_accesses: 30 as U64,
-        total_overhead_ns: 99999 as U64,
-    };
-    assert_eq(stats.total_overhead_ns, 99999 as U64);
+fn test_profile_preserves_result() {
+    let measured: Int = profile("work", sample_work);
+    assert_eq(measured, 42);
+    let sampled: Int = profile_cbgr("work", 0.5, sample_work);
+    assert_eq(sampled, 42);
+    check_distribution(&cbgr_stats());
 }
 
 // =============================================================================
-// Section 5: MixedPrecisionContext Construction
+// Mixed precision through the public loss and gradient operations
 // =============================================================================
 
-@test
-fn test_mixed_precision_context_new() {
-    let ctx = MixedPrecisionContext.new();
-    assert_eq(ctx.loss_scale, 65536.0);
-    assert_eq(ctx.growth_factor, 2.0);
-    assert_eq(ctx.backoff_factor, 0.5);
-    assert_eq(ctx.growth_interval, 2000);
-    assert_eq(ctx.steps_since_growth, 0);
-    assert_eq(ctx.overflow_count, 0);
+fn check_scale(scaler: &mut MixedPrecisionContext, scale: Float) {
+    provide ComputeDevice = CPUDevice;
+    let loss = full<Float>(&[1], -2.0);
+    let scaled: DynTensor<Float> = scaler.scale_loss(&loss);
+    assert_eq(scaled.item(), -2.0 * scale);
+    let mut gradients: List<DynTensor<Float>> = List.of(scaled);
+    assert(scaler.unscale_and_check(&mut gradients));
+    assert_eq(gradients[0].item(), -2.0);
 }
 
 @test
-fn test_mixed_precision_context_with_scale() {
-    let ctx = MixedPrecisionContext.with_scale(1024.0);
-    assert_eq(ctx.loss_scale, 1024.0);
-    assert_eq(ctx.growth_factor, 2.0);
-    assert_eq(ctx.backoff_factor, 0.5);
-    assert_eq(ctx.growth_interval, 2000);
+fn test_mixed_precision_initial_scales() {
+    let mut standard = MixedPrecisionContext.new();
+    check_scale(&mut standard, 65536.0);
+    for scale in [1.0, 256.0, 1024.0, 32768.0, 65536.0, 131072.0] {
+        let mut custom = MixedPrecisionContext.with_scale(scale);
+        check_scale(&mut custom, scale);
+    }
 }
 
 @test
-fn test_mixed_precision_context_with_scale_one() {
-    let ctx = MixedPrecisionContext.with_scale(1.0);
-    assert_eq(ctx.loss_scale, 1.0);
-}
-
-@test
-fn test_mixed_precision_context_with_scale_large() {
-    let ctx = MixedPrecisionContext.with_scale(131072.0);
-    assert_eq(ctx.loss_scale, 131072.0);
-}
-
-@test
-fn test_mixed_precision_context_direct_construction() {
-    let ctx = MixedPrecisionContext {
-        loss_scale: 32768.0,
-        growth_factor: 4.0,
-        backoff_factor: 0.25,
-        growth_interval: 1000,
-        steps_since_growth: 50,
-        overflow_count: 3,
-    };
-    assert_eq(ctx.loss_scale, 32768.0);
-    assert_eq(ctx.growth_factor, 4.0);
-    assert_eq(ctx.backoff_factor, 0.25);
-    assert_eq(ctx.growth_interval, 1000);
-    assert_eq(ctx.steps_since_growth, 50);
-    assert_eq(ctx.overflow_count, 3);
-}
-
-@test
-fn test_mixed_precision_context_new_defaults_match() {
-    let ctx = MixedPrecisionContext.new();
-    let ctx2 = MixedPrecisionContext {
-        loss_scale: 65536.0,
-        growth_factor: 2.0,
-        backoff_factor: 0.5,
-        growth_interval: 2000,
-        steps_since_growth: 0,
-        overflow_count: 0,
-    };
-    assert_eq(ctx.loss_scale, ctx2.loss_scale);
-    assert_eq(ctx.growth_factor, ctx2.growth_factor);
-    assert_eq(ctx.backoff_factor, ctx2.backoff_factor);
-    assert_eq(ctx.growth_interval, ctx2.growth_interval);
-    assert_eq(ctx.steps_since_growth, ctx2.steps_since_growth);
-    assert_eq(ctx.overflow_count, ctx2.overflow_count);
-}
-
-@test
-fn test_mixed_precision_context_with_scale_preserves_defaults() {
-    let ctx = MixedPrecisionContext.with_scale(256.0);
-    let default_ctx = MixedPrecisionContext.new();
-    assert_eq(ctx.growth_factor, default_ctx.growth_factor);
-    assert_eq(ctx.backoff_factor, default_ctx.backoff_factor);
-    assert_eq(ctx.growth_interval, default_ctx.growth_interval);
-    assert_eq(ctx.steps_since_growth, default_ctx.steps_since_growth);
-    assert_eq(ctx.overflow_count, default_ctx.overflow_count);
+fn test_mixed_precision_overflow_resets_growth_interval() {
+    provide ComputeDevice = CPUDevice;
+    let one = full<Float>(&[1], 1.0);
+    let mut scaler = MixedPrecisionContext.with_scale(256.0);
+    let mut valid = List.of(full<Float>(&[1], 0.0));
+    assert(scaler.unscale_and_check(&mut valid));
+    let mut failed = List.of(full<Float>(&[1], Float.infinity()));
+    assert(!scaler.unscale_and_check(&mut failed));
+    assert_eq(scaler.scale_loss(&one).item(), 128.0);
+    for step in 0..1999 {
+        assert(scaler.unscale_and_check(&mut valid));
+    }
+    assert_eq(scaler.scale_loss(&one).item(), 128.0);
+    assert(scaler.unscale_and_check(&mut valid));
+    assert_eq(scaler.scale_loss(&one).item(), 256.0);
 }
 
 // =============================================================================
-// Section 6: KernelVariant Type Existence
+// Kernel variants and workspaces
 // =============================================================================
 
-@test
-fn test_kernel_variant_type_exists() {
-    fn accept_kv(kv: &KernelVariant) -> Bool { true }
-    let _ = accept_kv;
+fn scalar_variant() -> KernelVariant { KernelVariant.cpu(SimdLevel.Scalar) }
+
+fn check_scalar_variant(variant: &KernelVariant) {
+    assert(variant.available());
+    assert(variant.backend is GPUBackend.None);
+    assert(variant.simd is Maybe.Some(SimdLevel.Scalar));
+    assert(variant.compute_capability is Maybe.None);
+    assert(variant.block_size is Maybe.None);
+    assert_eq(variant.shared_memory, 0 as USize);
 }
 
 @test
-fn test_kernel_variant_as_return_type() {
-    fn return_kv() -> KernelVariant { panic("type check only") }
-    let _ = return_kv;
+fn test_cpu_variants_in_a_registry_input_list() {
+    let variants: List<KernelVariant> = List.of(scalar_variant());
+    check_scalar_variant(&variants[0]);
+    let mut invalid = scalar_variant();
+    invalid.shared_memory = 64;
+    assert(!invalid.available());
 }
-
-@test
-fn test_kernel_variant_has_shared_memory_field() {
-    fn get_shared_mem(kv: &KernelVariant) -> USize { kv.shared_memory }
-    let _ = get_shared_mem;
-}
-
-@test
-fn test_kernel_variant_has_simd_field() {
-    fn get_simd(kv: &KernelVariant) -> &Maybe<SimdLevel> { &kv.simd }
-    let _ = get_simd;
-}
-
-@test
-fn test_kernel_variant_has_compute_capability_field() {
-    fn get_cc(kv: &KernelVariant) -> &Maybe<(USize, USize)> { &kv.compute_capability }
-    let _ = get_cc;
-}
-
-@test
-fn test_kernel_variant_has_block_size_field() {
-    fn get_bs(kv: &KernelVariant) -> &Maybe<(USize, USize)> { &kv.block_size }
-    let _ = get_bs;
-}
-
-@test
-fn test_kernel_variant_in_collection() {
-    fn make_list() -> List<KernelVariant> { panic("type check only") }
-    let _ = make_list;
-}
-
-// =============================================================================
-// Section 7: Workspace Type
-// =============================================================================
 
 @test
 fn test_workspace_capacity_and_cursor() {
@@ -504,120 +319,116 @@ fn test_workspace_capacity_and_cursor() {
 }
 
 // =============================================================================
-// Section 8: Function Import Existence — Tiled Operations
+// Matrix products, in-place operations and host storage
 // =============================================================================
 
 @test
-fn test_matmul_tiled_fn_exists() {
-    let _ = matmul_tiled;
+fn test_matmul_variants_on_the_same_rectangular_inputs() {
+    provide ComputeDevice = CPUDevice;
+    provide PrecisionMode = MatrixFloat64;
+    let a = DynTensor<Float>.from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]);
+    let b = DynTensor<Float>.from_slice(&[1.0, 1.0, -1.0], &[3, 1]);
+    let expected: [Float; 2] = [0.0, 3.0];
+    let tiled: DynTensor<Float> = matmul_tiled<Float>(&a, &b, 1, 1, 2);
+    let precise: DynTensor<Float> = matmul_precise<Float>(&a, &b);
+    let mut destination = full<Float>(&[2, 1], 99.0);
+    matmul_into<Float>(&mut destination, &a, &b);
+    for row in (0 as USize)..2 {
+        assert_eq(tiled.get(&[row, 0]), expected[row]);
+        assert_eq(precise.get(&[row, 0]), expected[row]);
+        assert_eq(destination.get(&[row, 0]), expected[row]);
+    }
 }
 
 @test
-fn test_matmul_precise_fn_exists() {
-    let _ = matmul_precise;
+fn test_inplace_arithmetic_and_softmax() {
+    provide ComputeDevice = CPUDevice;
+    let mut values = DynTensor<Float>.from_slice(&[1.0, 2.0], &[1, 2]);
+    let adjustment = DynTensor<Float>.from_slice(&[2.0, 0.0], &[1, 2]);
+    scale_inplace<Float>(&mut values, 2.0);
+    assert_eq(values.get(&[0, 1]), 4.0);
+    add_inplace<Float>(&mut values, &adjustment);
+    assert_eq(values.get(&[0, 0]), 4.0);
+    let mut normalized = full<Float>(&[1, 2], 0.0);
+    softmax_into<Float>(&mut normalized, &values, 1);
+    assert_eq(normalized.get(&[0, 0]), 0.5);
+    assert_eq(normalized.get(&[0, 1]), 0.5);
+    mul_inplace<Float>(&mut values, &adjustment);
+    assert_eq(values.get(&[0, 0]), 8.0);
+    assert_eq(values.get(&[0, 1]), 0.0);
 }
 
 @test
-fn test_matmul_into_fn_exists() {
-    let _ = matmul_into;
-}
-
-// =============================================================================
-// Section 9: Function Import Existence — In-Place Operations
-// =============================================================================
-
-@test
-fn test_scale_inplace_fn_exists() {
-    let _ = scale_inplace;
-}
-
-@test
-fn test_add_inplace_fn_exists() {
-    let _ = add_inplace;
-}
-
-@test
-fn test_mul_inplace_fn_exists() {
-    let _ = mul_inplace;
-}
-
-@test
-fn test_softmax_into_fn_exists() {
-    let _ = softmax_into;
-}
-
-// =============================================================================
-// Section 10: Function Import Existence — CBGR & Profiling
-// =============================================================================
-
-@test
-fn test_with_tier1_fn_exists() {
-    let _ = with_tier1;
-}
-
-@test
-fn test_with_tier2_fn_exists() {
-    let _ = with_tier2;
-}
-
-@test
-fn test_cbgr_stats_fn_exists() {
-    let _ = cbgr_stats;
-}
-
-@test
-fn test_profile_fn_exists() {
-    let _ = profile;
-}
-
-@test
-fn test_profile_cbgr_fn_exists() {
-    let _ = profile_cbgr;
+fn test_tensor_with_strided_host_buffer() {
+    let mut cells: [Float; 5] = [1.0, 2.0, -1.0, 3.0, 4.0];
+    {
+        let matrix = tensor_with_buffer<Float>(&mut cells[..], &[2, 2], &[3, 1]);
+        assert_eq(matrix.get(&[1, 1]), 4.0);
+        let written = matrix.write(&[1, 0], 7.0);
+        assert_eq(written.get(&[1, 0]), 7.0);
+    }
+    assert_eq(cells[2], -1.0);
+    assert_eq(cells[3], 7.0);
 }
 
 // =============================================================================
-// Section 11: Function Import Existence — Memory Management
+// Kernel registration and reverse-mode hooks
 // =============================================================================
 
+fn kernel_sample_shape(inputs: &[DynTensor<Float>]) -> List<USize> {
+    [inputs[0].dim(0)]
+}
+
+fn kernel_sample_copy(inputs: &[DynTensor<Float>]) -> DynTensor<Float> {
+    inputs[0].clone()
+}
+
 @test
-fn test_tensor_with_buffer_fn_exists() {
-    let _ = tensor_with_buffer;
+fn test_register_kernel_on_an_explicit_registry() {
+    let registry = KernelRegistry<Float>.new();
+    let cpu = KernelVariant.cpu(SimdLevel.Scalar);
+    let registered = register_kernel<Float>(
+        &registry, "copy", 1, cpu, kernel_sample_shape, kernel_sample_copy,
+    );
+    assert(registered is Result.Ok(_), "registration failed");
+}
+
+@test
+fn test_register_vjp_on_an_explicit_tape() {
+    let mut tape = TensorTape<Float>.new();
+    assert(tape.register_vjp("scale", TensorScale()).is_ok());
+    assert(tape.register_vjp("scale", TensorScale()) is Result.Err(TensorTapeError.DuplicateRule));
 }
 
 // =============================================================================
-// Section 12: Function Import Existence — Kernel & Stream
+// Ordered CPU stream, prefix events and a typed final continuation
 // =============================================================================
 
-@test
-fn test_register_kernel_fn_exists() {
-    let _ = register_kernel;
+type AppendDigit is { digit: Int };
+
+implement CpuTask<Int> for AppendDigit {
+    fn run(@noescape &self, @noescape input: &Int) -> Int {
+        10 * *input + self.digit
+    }
 }
 
-@test
-fn test_register_vjp_fn_exists() {
-    let _ = register_vjp;
-}
+fn finish_stream(value: Int) -> Bool { value == 42 }
 
 @test
-fn test_with_stream_fn_exists() {
-    let _ = with_stream;
-}
-
-@test
-fn test_record_event_fn_exists() {
-    let _ = record_event;
-}
-
-@test
-fn test_wait_event_fn_exists() {
-    let _ = wait_event;
-}
-
-@test
-fn test_stream_synchronize_fn_exists() {
-    let _ = stream_synchronize;
+fn test_cpu_event_then_synchronize() {
+    let mut tasks: List<AppendDigit> = List.new();
+    tasks.push(AppendDigit { digit: 4 });
+    tasks.push(AppendDigit { digit: 2 });
+    let queue = CpuStream.new(DeviceId.cpu(), 0, tasks);
+    let first = record_event(&queue, 1);
+    let partial = wait_event(queue, &first);
+    assert(partial.completed() == 1 && *partial.current() == 4);
+    let drained = stream_synchronize(partial);
+    assert_eq(drained.completed(), 2);
+    let finished: Bool = with_stream(drained, finish_stream);
+    assert(finished);
 }
 
 fn main() {
-    // Tests run via @test annotations
+    // The conformance runner type-checks the clients above.
 }

@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E400
+// @expected-error-count: 1
+// @tags: math, tensor, kernels, ownership
+
+module external.tensor_kernel_raw_address;
+mount core.math.internal.invoke_kernel_direct;
+
+fn main() {
+    let raw: USize = 0;
+    let words: [USize; 1] = [raw];
+    let rejected = invoke_kernel_direct<Float>(raw, &words[..], &words[..]);
+}

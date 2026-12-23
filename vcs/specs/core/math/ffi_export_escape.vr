@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @expected-error-count: 1
+// @tags: math, ffi, lifetime
+
+module external.ffi_export_escape;
+mount core.math.internal.{ffi_symbol, FFIEntry, FFIExport, FFIBindingError};
+
+fn escaping() -> Result<FFIEntry, FFIBindingError> {
+    let delta: USize = 7;
+    let borrowed = &delta;
+    let table = [
+        FFIExport { library: "math", symbol: "shift", entry: FFIEntry.Unary(move |n: USize| n + *borrowed) },
+    ];
+    ffi_symbol(&table, &"math", &"shift")
+}
+
+fn main() {
+    let escaped = escaping();
+}

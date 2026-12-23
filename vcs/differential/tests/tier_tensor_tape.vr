@@ -1,0 +1,42 @@
+// @test: differential
+// @tier: 0, 3
+// @level: L2
+// @tags: differential, tensor, autodiff
+// @timeout: 120000
+
+mount core.math.autodiff.{TensorScale, TensorTape, TensorTapeError};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.internal.{TapeOp, tape_push_op};
+mount core.math.tensor.DynTensor;
+
+fn main() {
+    provide ComputeDevice = CPUDevice;
+    let mut tape = TensorTape<Float>.new();
+    let w = DynTensor<Float>.from_slice(&[3.0, -2.0], &[2]);
+    let total = TapeOp.Sum { axis: Maybe.None, keepdim: false };
+    assert(tape.watch(&w).is_ok());
+    let square = tape_push_op(&mut tape, TapeOp.Mul, &[w, w]).ok().expect("square");
+    let axis = TapeOp.Sum { axis: Maybe.Some(0), keepdim: false };
+    let keep = TapeOp.Sum { axis: Maybe.None, keepdim: true };
+    assert(tape_push_op(&mut tape, axis, &[square]) is Result.Err(TensorTapeError.UnsupportedOperation));
+    assert(tape_push_op(&mut tape, keep, &[square]) is Result.Err(TensorTapeError.UnsupportedOperation));
+    let first = tape_push_op(&mut tape, total, &[square]).ok().expect("sum squares");
+    assert(tape.accumulated_backward(&first, 2, true) is Result.Err(TensorTapeError.InvalidSync));
+    assert(tape.accumulated_backward(&first, 2, false).is_ok());
+    assert(tape.get_grad(&w) is Maybe.None);
+
+    assert(tape.watch(&w).is_ok());
+    assert(tape.register_vjp("scale", TensorScale()).is_ok());
+    let scaled = tape.apply_custom("scale", &w, 4.0).ok().expect("scaled input");
+    let second = tape_push_op(&mut tape, total, &[scaled]).ok().expect("sum scaled");
+    assert(tape.accumulated_backward(&second, 2, true).is_ok());
+    let dx = tape.get_grad(&w).expect("mean gradient");
+    let a = dx.get(&[0]);
+    let b = dx.get(&[1]);
+    print(f"gradient {a} {b}");
+    // (2*w + 4) / 2
+    assert(a == 5.0 && b == 0.0);
+    assert(tape.set_grad(&w, first) is Result.Err(TensorTapeError.GradientShapeMismatch));
+    assert(tape.set_grad(&w, w).is_ok());
+    assert(tape.get_grad(&w).expect("replacement").get(&[1]) == -2.0);
+}

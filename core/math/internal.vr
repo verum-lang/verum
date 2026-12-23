@@ -6,7 +6,7 @@
 
 // Low-level library utilities. Tensor handles retain ownership and CBGR
 // semantics. Encoded words and backend snapshots are descriptive data.
-// Unsupported raw operations fail explicitly when called.
+// Emission and declared foreign calls validate operands before dispatch.
 
 // Spec: math-spec.md §6.4 - Internal API
 // =============================================================================
@@ -19,105 +19,38 @@
 module core.math.internal;
 
 mount super.tensor.{DynTensor, TensorHandle, DType, Device};
+mount super.advanced.{KernelRegistry, KernelError};
+mount super.algebra.RealField;
+mount super.differentiable.AutodiffScalar;
+mount super.autodiff.{OpType, TensorRule, TensorTape, TensorTapeError};
 mount super.gpu.{DeviceSelector, GPUBackend, select_device};
 mount core.collections.slice.*;
 mount core.intrinsics.float.{f64_from_bits, f64_to_bits};
 
-// =============================================================================
-// Raw VBC Opcode Emission
-// =============================================================================
-
-// Runtime opcode emission is unsupported. Intrinsics require a typed,
-// registered operation and a checked operand list at compile time.
-@stub_runtime(VBC_EMIT_RAW)
-public fn emit_raw_opcode(opcode: U8, operands: &[Value]) -> Value {
-    let _ = opcode;
-    let _ = operands;
-    panic("VBC_EMIT_RAW is not implemented in this runtime")
-}
-
-//Emit a TensorExtended sub-opcode
-//
-
-//TensorExtended (0xFF) uses sub-opcodes for specialized operations.
-@stub_runtime(VBC_EMIT_TENSOR_EXTENDED)
-public fn emit_tensor_extended(sub_opcode: U8, operands: &[Value]) -> Value {
-    let _ = sub_opcode;
-    let _ = operands;
-    panic("VBC_EMIT_TENSOR_EXTENDED is not implemented in this runtime")
-}
-
-//Emit an ArithExtended sub-opcode
-@stub_runtime(VBC_EMIT_ARITH_EXTENDED)
-public fn emit_arith_extended(sub_opcode: U8, operands: &[Value]) -> Value {
-    let _ = sub_opcode;
-    let _ = operands;
-    panic("VBC_EMIT_ARITH_EXTENDED is not implemented in this runtime")
-}
-
-// =============================================================================
-// Direct MLIR Dialect Access
-// =============================================================================
-
-// Neither execution tier supports dynamic MLIR emission.
-@stub_runtime(MLIR_EMIT)
-public fn emit_mlir(dialect: Text, operation: Text, operands: &[Value]) -> Value {
-    let _ = dialect;
-    let _ = operation;
-    let _ = operands;
-    panic("MLIR_EMIT is not implemented in this runtime")
-}
-
-//Emit MLIR with explicit types
-@stub_runtime(MLIR_EMIT_TYPED)
-public fn emit_mlir_typed(
-    dialect: Text,
-    operation: Text,
-    operands: &[Value],
-    result_type: &MLIRType,
-) -> Value {
-    let _ = dialect;
-    let _ = operation;
-    let _ = operands;
-    let _ = result_type;
-    panic("MLIR_EMIT_TYPED is not implemented in this runtime")
-}
-
-//MLIR type representation
-public type MLIRType is
-    | TensorType { element: ElementType, shape: List<ISize> }
-    | MemRefType { element: ElementType, shape: List<ISize>, layout: MemRefLayout }
-    | ScalarType(ElementType);
-
-//MLIR element types
-public type ElementType is
-    | F64 | F32 | F16 | BF16
-    | I64 | I32 | I16 | I8
-    | Index
-    | Bool;
-
-//MemRef layout
-public type MemRefLayout is
-    | Contiguous
-    | Strided(List<ISize>)
-    | AffineMap(Text);
+// Emission requires a signature and handles owned by the current builder.
+// A Value is a data word. It cannot identify a register or an SSA definition.
+public mount super.bytecode.{FunctionBody, SlotType, VbcOperand, EmitError};
+public mount super.mlir.{
+    MLIRBuilder, MLIRValue, MLIROp, MLIRBuildError, MLIRType, ElementType, MemRefLayout,
+};
 
 // =============================================================================
 // Raw Tensor Data Access
 // =============================================================================
 
-// Get raw pointer to tensor data (unsafe: pointer validity not guaranteed)
-@stub_runtime(TENSOR_DATA_PTR)
-public fn tensor_ptr<T>(t: &DynTensor<T>) -> USize {
-    let _ = t;
-    panic("TENSOR_DATA_PTR is not implemented in this runtime")
+/// Address of the first logical CPU element, or zero for an empty tensor.
+/// Requires a unique writable allocation. The caller must keep the tensor
+/// exclusively borrowed and alive, honor its dtype, shape and signed strides,
+/// and stop using the address before any operation that can replace storage.
+public unsafe fn tensor_ptr<T>(t: &mut DynTensor<T>) -> USize {
+    unsafe { t.storage_address_mut() }
 }
 
-// Get raw pointer to tensor data with const qualifier
-@stub_runtime(TENSOR_DATA_PTR_CONST)
-public fn tensor_ptr_const<T>(t: &DynTensor<T>) -> USize {
-    let _ = t;
-    panic("TENSOR_DATA_PTR_CONST is not implemented in this runtime")
+/// Borrow the first logical CPU element for reading, or zero if empty.
+/// The caller must retain the tensor, respect its dtype and signed strides,
+/// and never mutate or free the payload through this address.
+public unsafe fn tensor_ptr_const<T>(t: &DynTensor<T>) -> USize {
+    unsafe { t.storage_address() }
 }
 
 /// Borrow the handle for the lifetime of the tensor.
@@ -252,11 +185,21 @@ public fn cbgr_bypass<T, F: fn() -> T>(f: F) -> T {
 // Autodiff Internals
 // =============================================================================
 
-//Access gradient tape directly
-@stub_runtime(TAPE_PUSH_OP)
-public fn tape_push_op(op: TapeOp, inputs: &[TensorId], output: TensorId) {
-    let _ = (op, inputs, output);
-    panic("TAPE_PUSH_OP is not implemented in this runtime")
+/// Evaluate and record a supported descriptor in the supplied tape.
+/// A raw input or output ID cannot establish the required primal values.
+/// Use TensorTape.apply_custom for a registered rule and its scalar parameter.
+public fn tape_push_op<T: AutodiffScalar, R: TensorRule<T>>(
+    tape: &mut TensorTape<T, R>, op: TapeOp, inputs: &[DynTensor<T>],
+) -> Result<DynTensor<T>, TensorTapeError> {
+    let operation = match op {
+        TapeOp.Add => OpType.Add,
+        TapeOp.Sub => OpType.Sub,
+        TapeOp.Mul => OpType.Mul,
+        TapeOp.Div => OpType.Div,
+        TapeOp.Sum { axis: Maybe.None, keepdim: false } => OpType.Sum,
+        _ => return Result.Err(TensorTapeError.UnsupportedOperation),
+    };
+    tape.apply(operation, inputs)
 }
 
 //Tensor ID for gradient tracking
@@ -271,7 +214,7 @@ public type TapeOp is
     | MatMul
     | Transpose
     | Reshape
-    | Sum { axis: Maybe<ISize>, keepdim: Bool }
+    | Sum { public axis: Maybe<ISize>, public keepdim: Bool }
     | Mean { axis: Maybe<ISize>, keepdim: Bool }
     | Softmax { axis: ISize }
     | Relu
@@ -293,33 +236,19 @@ public fn tensor_id<T>(t: &DynTensor<T>) -> TensorId {
     t.storage_generation() as U64
 }
 
-//Get accumulated gradient for a tensor
-@stub_runtime(GRAD_GET)
-public fn get_grad<T>(tensor_id: TensorId) -> Maybe<DynTensor<T>> {
-    let _ = tensor_id;
-    panic("GRAD_GET is not implemented in this runtime")
-}
-
-//Set gradient for a tensor
-@stub_runtime(GRAD_SET)
-public fn set_grad<T>(tensor_id: TensorId, grad: DynTensor<T>) {
-    let _ = (tensor_id, grad);
-    panic("GRAD_SET is not implemented in this runtime")
-}
+// Read or replace a synchronized leaf gradient with TensorTape.get_grad
+// and TensorTape.set_grad. Both use the generation of the supplied tensor.
 
 // =============================================================================
 // Kernel Dispatch Internals
 // =============================================================================
 
-// Direct kernel invocation (bypasses dispatch layer)
-@stub_runtime(KERNEL_INVOKE_DIRECT)
-public fn invoke_kernel_direct(
-    kernel_ptr: USize,
-    args: &[USize],
-    arg_sizes: &[USize],
-) -> Value {
-    let _ = (kernel_ptr, args, arg_sizes);
-    panic("KERNEL_INVOKE_DIRECT is not implemented in this runtime")
+/// Call exactly the registered implementation with borrowed tensor owners.
+/// The returned tensor retains its own storage receipt.
+public fn invoke_kernel_direct<T: RealField>(
+    registry: &KernelRegistry<T>, name: &Text, inputs: &[DynTensor<T>],
+) -> Result<DynTensor<T>, KernelError> {
+    registry.invoke_registered(name, inputs)
 }
 
 /// Target features enabled for CPU dispatch and devices in the active registry.
@@ -373,11 +302,11 @@ public type BackendCapabilities is {
 // Debug and Introspection
 // =============================================================================
 
-//Print VBC bytecode for a function
-@stub_runtime(DEBUG_DISASSEMBLE)
+/// Return a textual listing of one function in the linked VBC module.
+/// FunctionId is a zero-based slot local to this image. Missing slots and
+/// declarations without an executable VBC body are rejected.
 public fn disassemble_function(func_id: FunctionId) -> Text {
-    let _ = func_id;
-    panic("DEBUG_DISASSEMBLE is not implemented in this runtime")
+    @vbc(DEBUG_DISASSEMBLE, func_id)
 }
 
 /// Count VBC instructions executed on the current interpreter or native thread
@@ -428,33 +357,79 @@ public type TensorDebugInfo is {
 // FFI Internals
 // =============================================================================
 
-// Get function pointer for FFI symbol
-@stub_runtime(FFI_GET_SYMBOL)
-public fn ffi_symbol(library: Text, symbol: Text) -> USize {
-    let _ = (library, symbol);
-    panic("FFI_GET_SYMBOL is not implemented in this runtime")
+/// A foreign entry point is bound at its declaration site. The adapter
+/// converts words to the declared parameter types and calls the extern
+/// under its own ABI and safety contract. The selected variant fixes arity.
+/// No word is cast to a code address or used as a return buffer.
+public type FFIEntry is
+    | Nullary(fn() -> USize)
+    | Unary(fn(USize) -> USize)
+    | Binary(fn(USize, USize) -> USize)
+    | Ternary(fn(USize, USize, USize) -> USize);
+
+/// Only exports supplied by the caller participate in lookup. No implicit
+/// process-wide search, library loading, or fallback to an unqualified name.
+public type FFIExport is {
+    public library: Text,
+    public symbol: Text,
+    public entry: FFIEntry,
+};
+
+public type FFIBindingError is
+    | InvalidName
+    | UnknownSymbol
+    | AmbiguousSymbol
+    | InvalidArity;
+
+fn valid_ffi_name(name: &Text) -> Bool {
+    if name.is_empty() { return false; }
+    for ch in name.chars() {
+        if ch.is_control() { return false; }
+    }
+    true
 }
 
-// Call FFI function with raw arguments
-@stub_runtime(FFI_CALL_RAW)
-public fn ffi_call_raw(
-    func_ptr: USize,
-    args: &[USize],
-    ret_ptr: USize,
-    abi: FFIAbi,
-) {
-    let _ = (func_ptr, args, ret_ptr, abi);
-    panic("FFI_CALL_RAW is not implemented in this runtime")
+/// Resolve an exact (library, symbol) pair once. The returned callable owns
+/// its captures and does not borrow an index into the caller's export table.
+public fn ffi_symbol(
+    @noescape exports: &[FFIExport], @noescape library: &Text, @noescape symbol: &Text,
+) -> Result<FFIEntry, FFIBindingError> {
+    if !valid_ffi_name(library) || !valid_ffi_name(symbol) {
+        return Result.Err(FFIBindingError.InvalidName);
+    }
+    let mut found = exports.len();
+    for i in 0..exports.len() {
+        if exports[i].library == *library && exports[i].symbol == *symbol {
+            if found != exports.len() { return Result.Err(FFIBindingError.AmbiguousSymbol); }
+            found = i;
+        }
+    }
+    if found == exports.len() { return Result.Err(FFIBindingError.UnknownSymbol); }
+    Result.Ok(exports[found].entry)
 }
 
-//FFI calling conventions
-public type FFIAbi is
-    | C
-    | Stdcall
-    | Fastcall
-    | Vectorcall
-    | SysV64
-    | Win64;
+/// Invoke a resolved word adapter. Check the entire signature before
+/// indexing any argument or entering foreign code, even for a nullary call.
+public fn ffi_call_raw(entry: FFIEntry, @noescape args: &[USize]) -> Result<USize, FFIBindingError> {
+    match entry {
+        FFIEntry.Nullary(call) => {
+            if args.len() != 0 { return Result.Err(FFIBindingError.InvalidArity); }
+            Result.Ok(call())
+        },
+        FFIEntry.Unary(call) => {
+            if args.len() != 1 { return Result.Err(FFIBindingError.InvalidArity); }
+            Result.Ok(call(args[0]))
+        },
+        FFIEntry.Binary(call) => {
+            if args.len() != 2 { return Result.Err(FFIBindingError.InvalidArity); }
+            Result.Ok(call(args[0], args[1]))
+        },
+        FFIEntry.Ternary(call) => {
+            if args.len() != 3 { return Result.Err(FFIBindingError.InvalidArity); }
+            Result.Ok(call(args[0], args[1], args[2]))
+        },
+    }
+}
 
 // =============================================================================
 // Value Type (Internal Representation)
@@ -577,16 +552,21 @@ public type ValueTag is
 public type FunctionId is U32;
 
 // =============================================================================
-// Substantive internal-utility theorems (SMT-discharged)
+// Arithmetic behind check_byte_span and its callers
 // =============================================================================
 
-/// Buffer capacity is non-negative.
-theorem buffer_capacity_non_neg(c: Int{>= 0})
-    ensures c >= 0
+/// After the start check, the subtraction in the count check cannot wrap.
+/// This includes the empty suffix at the end of the slice.
+theorem buffer_capacity_non_neg(length: Int, start: Int)
+    requires 0 <= start && start <= length
+    ensures 0 <= length - start && length - start <= length
     proof by auto;
 
-/// Index within bounds implies non-negative.
-theorem index_within_bounds(i: Int{>= 0}, len: Int{> 0})
-    requires i < len
-    ensures i >= 0
+/// Every loop iteration in copy_bytes, fill_bytes and compare_bytes addresses
+/// an element of the original slice. The checked end itself may equal length.
+theorem index_within_bounds(length: Int, start: Int, count: Int, i: Int)
+    requires 0 <= start && start <= length
+    requires 0 <= count && count <= length - start
+    requires 0 <= i && i < count
+    ensures start <= start + i && start + i < length
     proof by auto;
