@@ -290,12 +290,30 @@ fn finite_kt_comparisons_discharge_and_reversed_comparisons_fail() {
     }
 }
 
-/// An explicit external-module gate for closed arithmetic theorem modules.
-/// The whole supplied source goes through the current check-only compiler;
-/// each theorem is also discharged without registering sibling assumptions.
 #[test]
-#[ignore = "requires VERUM_CLOSED_THEOREM_MODULE pointing to an external .vr source"]
 fn external_closed_theorem_module() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/closed_arithmetic.vr");
+    verify_closed_module(&fixture);
+    if let Some(path) = std::env::var_os("VERUM_CLOSED_THEOREM_MODULE") {
+        verify_closed_module(std::path::Path::new(&path));
+    }
+}
+
+#[test]
+fn closed_module_rejects_a_false_postcondition_before_a_valid_conclusion() {
+    let source = include_str!("fixtures/closed_arithmetic.vr");
+    let mutated = source.replace("}) <= x", "}) < x");
+    assert_ne!(source, mutated);
+    let (ok, errors, warnings) = check_module(&mutated);
+    assert!(!ok);
+    assert_eq!(errors, ["E0319"]);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// Discharge each theorem without sibling assumptions, then submit the whole
+/// source to the compiler with its original imports and attributes.
+fn verify_closed_module(path: &std::path::Path) {
     use verum_ast::ItemKind;
     use verum_common::span::FileId;
     use verum_compiler::phases::proof_verification::{
@@ -304,8 +322,7 @@ fn external_closed_theorem_module() {
     use verum_fast_parser::FastParser;
     use verum_smt::{Context, proof_search::ProofSearchEngine};
 
-    let path = std::env::var_os("VERUM_CLOSED_THEOREM_MODULE").expect("explicit source path");
-    let source = std::fs::read_to_string(&path).expect("read actual external module");
+    let source = std::fs::read_to_string(path).expect("read actual external module");
     let module = FastParser::new()
         .parse_module_str(&source, FileId::new(0))
         .expect("external module parses");
@@ -344,7 +361,7 @@ fn external_closed_theorem_module() {
         "{errors:?} {warnings:?}"
     );
     assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
+        std::fs::read_to_string(path).unwrap(),
         source,
         "source changed during verification"
     );

@@ -1,0 +1,10 @@
+@no_implicit_prelude module test.closed_arithmetic;
+
+theorem minimum_bounds(x: Int, y: Int)
+    ensures (if x <= y { x } else { y }) <= x
+    : (if x <= y { x } else { y }) <= y
+    proof by auto;
+
+theorem zero_case(x: Int64)
+    ensures match x { 0 => x == 0, _ => x != 0 }
+    proof by auto;
