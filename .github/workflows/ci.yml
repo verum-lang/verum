@@ -51,16 +51,17 @@ jobs:
       - uses: actions/checkout@v4
         id: sources
 
-      # The production-claims gate compares the public status table to
-      # the intrinsic registry. A clean runner has no sibling website.
-      - name: Fetch the public status table for source checks
+      # A clean runner needs both public references for the source gates.
+      - name: Fetch the public status table and keyword reference
         uses: actions/checkout@v4
         with:
           repository: verum-lang/website
           path: .website
           persist-credentials: false
           sparse-checkout-cone-mode: false
-          sparse-checkout: /docs/stdlib/security/overview.md
+          sparse-checkout: |
+            /docs/stdlib/security/overview.md
+            /docs/reference/keywords.md
 
       # Includes check-vr-syntax, check-op-bytes, check-str-alias and check-rings.
       # Keep one source of truth for this list in the Makefile.

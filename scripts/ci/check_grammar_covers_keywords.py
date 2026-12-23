@@ -1,41 +1,16 @@
 #!/usr/bin/env python3
-"""Gate: every keyword the lexer accepts must appear in the grammar.
+"""Check every spelling recognized by the lexer against grammar/verum.ebnf.
 
-`grammar/verum.ebnf` is declared the ONLY source of truth for Verum
-syntax, and AGENTS.md tells every contributor to check syntax against it
-before writing a `.vr` file. That instruction is only sound if the file
-actually contains the syntax the parser accepts.
-
-IT DID NOT. Six keywords were live in the lexer, reached by the parser,
-accepted by a release compiler, and absent from this file:
-
-    layer        a named group of `provide` bindings, plus `A + B`
-                 composition — an ITEM, not a statement
-    link         an accepted synonym for `mount`
-    inductive    `type Nat is inductive { | Zero | Succ(Nat) };`
-    coinductive  `type Str<A> is coinductive { fn head(&self) -> A; };`
-    inject       `inject Log` — the context INSTANCE as a value
-    implies      a specification connective, with `<->`
-
-Two of them were cited BY the parser against productions that did not
-exist: `decl.rs` carries `Spec: grammar/verum.ebnf - inductive_def` and
-`- coinductive_def`.
-
-WHY THIS IS WORSE THAN A MISSING PARAGRAPH: a reader consulting the
-authority concludes that valid syntax is invented. That is not
-hypothetical — it happened during the session that wrote this gate. The
-`layer` blocks in the context documentation were nearly deleted as
-fiction because the grammar did not mention the keyword; a compile
-probe, not the grammar, is what established they were real.
-
-The direction matters. This checks LEXER -> GRAMMAR: syntax the
-compiler accepts and the grammar omits. The reverse (grammar names a
-keyword the lexer lacks) is a different defect and this gate does not
-look for it — it would need a parse, not a grep.
+The scanner maps words to KeywordTag and then to TokenKind. Count spellings
+before that conversion so aliases such as cog and crate are both checked.
+Grammar coverage requires a quoted terminal outside EBNF comments. The
+optional keyword reference must name the word in prose or code. Both checks
+are case sensitive. Contextual identifiers can also appear in the grammar,
+so coverage only runs from the lexer to the reference.
 
 Usage:
-    check_grammar_covers_keywords.py            # report
-    check_grammar_covers_keywords.py --check    # exit 1 if any missing
+    check_grammar_covers_keywords.py                     # report
+    check_grammar_covers_keywords.py --check [--docs FILE]
     check_grammar_covers_keywords.py --self-test
 """
 
@@ -47,108 +22,119 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-LEXER = REPO / "crates" / "verum_lexer" / "src" / "token.rs"
+LEXER = REPO / "crates" / "verum_lexer" / "src" / "scanner.rs"
 EBNF = REPO / "grammar" / "verum.ebnf"
-
-# `#[token("word")]` — word-shaped only. Symbol tokens (`->`, `<->`) are
-# spelled many ways in a grammar and matching them by string produces
-# noise; keywords are unambiguous.
-TOKEN = re.compile(r'#\[token\("([a-z_][a-z_0-9]*)"\)\]')
-
-# A terminal in this grammar is single-quoted: 'mount', 'is', 'layer'.
-TERMINAL = re.compile(r"'([a-z_][a-z_0-9]*)'")
+WORD = r"[A-Za-z_][A-Za-z_0-9]*"
 
 
-def keywords() -> set[str]:
-    return set(TOKEN.findall(LEXER.read_text()))
+def match_body(scanner: str, function: str, selector: str) -> str:
+    """Read one top-level scanner table, excluding unrelated Rust matches."""
+    bodies = re.findall(rf"^fn {function}\b[^{{]*\{{(.*?)^\}}", scanner, re.M | re.S)
+    if len(bodies) != 1:
+        raise ValueError(f"expected one {function} definition, found {len(bodies)}")
+    body = re.sub(r"//[^\n]*|/\*.*?\*/", " ", bodies[0], flags=re.S)
+    table = re.fullmatch(rf"\s*match\s+{re.escape(selector)}\s*\{{(.*)\}}\s*", body, re.S)
+    if not table:
+        raise ValueError(f"unrecognized {function} dispatch")
+    return table[1]
 
 
-def terminals() -> set[str]:
-    return set(TERMINAL.findall(EBNF.read_text()))
+def keywords(scanner: str) -> set[str]:
+    """Account for every arm, including aliases sharing an existing tag."""
+    lookup = match_body(scanner, "lookup_keyword_tag", "word.len()")
+    conversion = match_body(scanner, "keyword_from_tag", "tag")
+    bucket = re.compile(r"(\d+)\s*=>\s*match\s+word\s*\{([^{}]*)\}\s*,?")
+    arm = re.compile(rf'"({WORD})"\s*=>\s*Some\(KeywordTag::({WORD})\)\s*,')
+    fallback = r"\s*_\s*=>\s*None\s*,?\s*"
+    if not re.fullmatch(fallback, bucket.sub("", lookup)):
+        raise ValueError("unrecognized length dispatch in lookup_keyword_tag")
+    spellings: dict[str, str] = {}
+    for length, body in bucket.findall(lookup):
+        if not re.fullmatch(fallback, arm.sub("", body)):
+            raise ValueError(f"unrecognized keyword arm in length {length}")
+        for word, tag in arm.findall(body):
+            if len(word) != int(length) or word in spellings:
+                raise ValueError(f"unreachable or duplicate keyword {word!r}")
+            spellings[word] = tag
+    if not spellings:
+        raise ValueError("no keywords extracted from lookup_keyword_tag")
+
+    # This second table is an independent check on the spelling extraction.
+    dispatch = re.compile(rf"KeywordTag::({WORD})\s*=>\s*TokenKind::{WORD}\s*,?")
+    if dispatch.sub("", conversion).strip():
+        raise ValueError("unrecognized arm in keyword_from_tag")
+    unmatched = set(dispatch.findall(conversion)) ^ set(spellings.values())
+    if unmatched:
+        raise ValueError(f"scanner tables disagree on KeywordTag variants {sorted(unmatched)}")
+    return set(spellings)
 
 
-def main() -> int:
+def terminals(grammar: str) -> set[str]:
+    # Quoted punctuation can contain a comment delimiter. Comments can nest.
+    words = set()
+    depth = 0
+    for token in re.findall(r"\(\*|\*\)|'(?:\\.|[^'\\\n])*'", grammar):
+        if token == "(*":
+            depth += 1
+        elif token == "*)":
+            if depth == 0:
+                raise ValueError("unmatched EBNF comment terminator")
+            depth -= 1
+        elif depth == 0 and re.fullmatch(WORD, token[1:-1]):
+            words.add(token[1:-1])
+    if depth or not words:
+        raise ValueError("unclosed EBNF comment or no word terminals")
+    return words
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--docs", type=Path, default=None,
-                    help="also require every keyword to be NAMED on this page "
-                         "(the keyword reference); 14 were missing when this was added, "
-                         "`using` and `link` among them")
+    ap.add_argument("--docs", type=Path, help="also require every keyword on this page")
     ap.add_argument("--self-test", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.self_test:
-        # The gate's own extraction, against text with a known answer —
-        # including the case that motivated it (a keyword present in the
-        # lexer and absent from the grammar) and its opposite, so a
-        # regex that matched everything or nothing would be caught.
-        ok = True
-        got_kw = set(TOKEN.findall('#[token("layer")]\nLayer,\n#[token("mount")]'))
-        if got_kw != {"layer", "mount"}:
-            print(f"self-test FAIL: keywords -> {got_kw}")
-            ok = False
-        got_t = set(TERMINAL.findall("x = 'mount' , y ;"))
-        if got_t != {"mount"}:
-            print(f"self-test FAIL: terminals -> {got_t}")
-            ok = False
-        if got_kw - got_t != {"layer"}:
-            print("self-test FAIL: the difference is not the missing keyword")
-            ok = False
-        # A symbol token must NOT be collected: it would report forever.
-        if TOKEN.findall('#[token("<->")]'):
-            print("self-test FAIL: symbol token collected as a keyword")
-            ok = False
-        print("self-test: ok" if ok else "self-test: FAILED")
-        return 0 if ok else 1
+        import unittest
 
-    kws, terms = keywords(), terminals()
+        tests = unittest.defaultTestLoader.discover(
+            str(Path(__file__).parent / "tests"), pattern="test_grammar_covers_keywords.py"
+        )
+        result = unittest.TextTestRunner().run(tests)
+        return 0 if result.testsRun and result.wasSuccessful() else 1
+
+    try:
+        kws = keywords(LEXER.read_text(encoding="utf-8"))
+        terms = terminals(EBNF.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        print(f"check-grammar-covers-keywords: {error}", file=sys.stderr)
+        return 1
+
     missing = sorted(kws - terms)
-
-    for m in missing:
-        print(f"  {m}")
+    for word in missing:
+        print(f"  {word}")
     print(
-        f"\ncheck-grammar-covers-keywords: {len(missing)} of {len(kws)} lexer "
-        f"keywords are absent from grammar/verum.ebnf"
+        f"check-grammar-covers-keywords: {len(missing)} of {len(kws)} lexer "
+        "keywords are absent from grammar/verum.ebnf"
     )
 
-    # Same question, second target. A keyword reference that omits a
-    # keyword is the documentation form of the defect this gate exists
-    # for: `using` — the word the whole context system turns on — was
-    # absent from the page that calls itself the full list, along with
-    # `link`, `layer`, `volatile` and the ten tactic names.
-    #
-    # A WORD-SCAN, not a code-fence scan: the page lists most keywords
-    # inside plain fences and a few in prose, and a fence-only reader
-    # reported 57 absent when the true answer was 14. The question here
-    # is only "is the word on the page at all", which is the weakest
-    # claim worth gating and the one with no false positives.
     doc_missing: list[str] = []
     if args.docs is not None:
-        if not args.docs.is_file():
-            print(f"--docs {args.docs}: not a file — NOT CHECKED")
-        else:
-            words = set(re.findall(r"\b([a-z_][a-z_0-9]*)\b", args.docs.read_text()))
-            doc_missing = sorted(kws - words)
-            for m in doc_missing:
-                print(f"  {m}  — not named on {args.docs.name}")
-            print(
-                f"check-keywords-documented: {len(doc_missing)} of {len(kws)} "
-                f"lexer keywords are not named on {args.docs.name}"
-            )
+        try:
+            docs = args.docs.read_text(encoding="utf-8")
+        except (OSError, ValueError) as error:
+            print(f"check-keywords-documented: --docs {args.docs}: {error}", file=sys.stderr)
+            return 1
+        words = set(re.findall(rf"\b{WORD}\b", docs))
+        doc_missing = sorted(kws - words)
+        for word in doc_missing:
+            print(f"  {word}  — not named on {args.docs.name}")
+        print(
+            f"check-keywords-documented: {len(doc_missing)} of {len(kws)} "
+            f"lexer keywords are not named on {args.docs.name}"
+        )
 
-    if args.check and (missing or doc_missing):
-        if missing:
-            print(
-                "The grammar is the only source of truth for Verum syntax; a "
-                "keyword it omits reads to a contributor as invalid syntax."
-            )
-        if doc_missing:
-            print(
-                "A keyword absent from the keyword reference is a word a "
-                "reader cannot look up and will not use."
-            )
-        return 1
-    return 0
+    return 1 if args.check and (missing or doc_missing) else 0
 
 
 if __name__ == "__main__":

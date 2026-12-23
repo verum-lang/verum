@@ -80,6 +80,11 @@ ident_continue  = letter | digit | '_' ;
 identifier      = ident_start , { ident_continue } ;
 type_param_name = uppercase_letter , { ident_continue } ;
 
+(* Lexical subset of identifier. The scanner emits dedicated prelude
+ * variant tokens, and the parser accepts them in identifier positions.
+ * Capitalized Some is distinct from the existential keyword some. *)
+prelude_variant_token = 'Some' | 'None' | 'Ok' | 'Err' ;
+
 (* 1.4 Keywords *)
 
 (* Core reserved keywords.
