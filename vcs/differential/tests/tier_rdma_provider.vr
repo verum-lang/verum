@@ -1,0 +1,93 @@
+// @test: differential
+// @tier: 0, 3
+// @level: L2
+// @tags: differential, math, authorization
+// @timeout: 120000
+
+mount core.math.distributed.{ActorId, RdmaPayload, RdmaContext, RdmaRef};
+mount core.sync.atomic.{AtomicU64, MemoryOrdering};
+
+// A single-threaded, single-slot fixture for the transport contract. A
+// registration key changes on publication, never on an ordinary write.
+static SLOT_OWNER: AtomicU64 = AtomicU64.new(0);
+static SLOT_GENERATION: AtomicU64 = AtomicU64.new(0);
+static SLOT_PAYLOAD: AtomicU64 = AtomicU64.new(0);
+
+fn live_slot(owner: U64, region: U64) -> Bool {
+    owner != 0 && owner == SLOT_OWNER.load(MemoryOrdering.Relaxed)
+        && region != 0 && region == SLOT_GENERATION.load(MemoryOrdering.Relaxed)
+}
+
+type Owner is ();
+type Other is ();
+type Sample is { item: U64 };
+
+implement RdmaContext for Owner {
+    fn domain() -> U64 { 19 }
+    fn is_live(owner: U64, region: U64) -> Bool { live_slot(owner, region) }
+}
+
+// A mismatched domain must short-circuit before disclosing either key.
+implement RdmaContext for Other {
+    fn domain() -> U64 { 20 }
+    fn is_live(owner: U64, region: U64) -> Bool {
+        panic("foreign registration disclosed")
+    }
+}
+
+implement RdmaPayload for Sample {
+    fn rdma_publish(self, domain: U64, owner: U64) -> U64 {
+        assert(domain == 19 && owner > 0);
+        let generation = SLOT_GENERATION.load(MemoryOrdering.Relaxed) + 1;
+        SLOT_OWNER.store(owner, MemoryOrdering.Relaxed);
+        SLOT_PAYLOAD.store(self.item, MemoryOrdering.Relaxed);
+        SLOT_GENERATION.store(generation, MemoryOrdering.Relaxed);
+        generation
+    }
+    fn rdma_read(domain: U64, owner: U64, region: U64) -> Self {
+        assert(domain == 19 && live_slot(owner, region));
+        Sample { item: SLOT_PAYLOAD.load(MemoryOrdering.Relaxed) }
+    }
+    fn rdma_write(self, domain: U64, owner: U64, region: U64) {
+        assert(domain == 19 && live_slot(owner, region));
+        SLOT_PAYLOAD.store(self.item, MemoryOrdering.Relaxed);
+    }
+}
+
+fn elsewhere(r: &RdmaRef<Sample>) -> Bool {
+    provide RdmaContext = Other;
+    r.is_valid()
+}
+
+fn main() {
+    provide RdmaContext = Owner;
+    let value = Sample { item: 42 };
+    let actor = ActorId.new();
+    let owner = actor.raw();
+    let r: RdmaRef<Sample> = RdmaRef<Sample>.from_local(value, actor);
+    assert(SLOT_OWNER.load(MemoryOrdering.Relaxed) == owner);
+    assert(r.is_valid());
+    assert(!elsewhere(&r));
+    assert(r.is_valid());
+    let initial = r.fetch();
+    println(initial.item);
+    assert(initial.item + 0 == 42);
+    r.write(Sample { item: 51 });
+    let updated = r.fetch();
+    println(updated.item);
+    assert(updated.item + 0 == 51);
+
+    // Reusing this slot for the same actor must invalidate the old generation.
+    let fresh = RdmaRef<Sample>.from_local(Sample { item: 73 }, actor);
+    assert(!r.is_valid());
+    assert(fresh.is_valid());
+    let current = fresh.fetch();
+    println(current.item);
+    assert(current.item + 0 == 73);
+
+    // Independently vary the owner without changing domain or generation.
+    let other = ActorId.new();
+    assert(other.raw() != owner);
+    SLOT_OWNER.store(other.raw(), MemoryOrdering.Relaxed);
+    assert(!fresh.is_valid());
+}
