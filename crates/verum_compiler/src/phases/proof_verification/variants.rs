@@ -16,9 +16,9 @@ pub(crate) struct ProofVariants {
 }
 
 impl ProofVariants {
-    pub(crate) fn collect<'a>(
-        module: &'a Module,
-        siblings: impl IntoIterator<Item = &'a Module>,
+    pub(crate) fn collect(
+        module: &Module,
+        mounted: &verum_smt::source_words::MountedTypes<'_>,
     ) -> Self {
         // The SMT surface currently uses short names. Local declarations
         // shadow imports. Ambiguous imported names cannot certify a split.
@@ -31,18 +31,11 @@ impl ProofVariants {
                 declarations.insert(name, unique.then_some(td));
             }
         }
-        for sibling in siblings {
-            for item in &sibling.items {
-                let ItemKind::Type(td) = &item.kind else {
-                    continue;
-                };
-                if td.visibility != Visibility::Public || local.contains(&td.name.name) {
-                    continue;
-                }
-                declarations
-                    .entry(td.name.name.clone())
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(Some(td));
+        // A loaded sibling is not a mount. Use only checked bindings, under
+        // the names visible in this module, including explicit renames.
+        for (name, td) in mounted {
+            if td.visibility == Visibility::Public && !local.contains(name) {
+                declarations.insert(name.clone(), Some(*td));
             }
         }
 

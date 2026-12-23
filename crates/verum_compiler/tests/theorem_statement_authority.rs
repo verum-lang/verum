@@ -50,6 +50,7 @@ fn verify_under(source: &str, policy: ProofVerificationPolicy) -> ProofVerificat
         &Default::default(),
         None,
         Some(&module),
+        &Default::default(),
         policy,
     )
 }
@@ -430,6 +431,7 @@ fn shared_helper_graphs_preserve_symbolic_arguments_and_dead_branches() {
             theorem,
             &theorem.proposition,
             Some(&module),
+            &Default::default(),
         ).map(|reason| reason.to_string());
         if expected_witness {
             assert!(
@@ -461,6 +463,7 @@ fn signed_division_and_remainder_use_executable_truncation() {
             theorem,
             &theorem.proposition,
             Some(&module),
+            &Default::default(),
         ).map(|reason| reason.to_string());
         match failure {
             Some(evidence) => assert!(
@@ -504,6 +507,7 @@ fn signed_word_refutation_matches_vbc_bitwise_and_shift_counts() {
                 theorem,
                 &theorem.proposition,
                 Some(&module),
+                &Default::default(),
             ).map(|reason| reason.to_string());
             if negate {
                 let witness = verdict.expect("negation must be refuted");
@@ -539,6 +543,7 @@ fn signed_word_refutation_keeps_untranslated_bit_operands_inconclusive() {
             theorem,
             &theorem.proposition,
             Some(&module),
+            &Default::default(),
         ).map(|reason| reason.to_string());
         assert!(
             verdict
@@ -571,6 +576,7 @@ fn only_unconditionally_asserted_word_equalities_specialize_helper_calls() {
             theorem,
             &theorem.proposition,
             Some(&module),
+            &Default::default(),
         ).map(|reason| reason.to_string());
         match failure {
             None => assert_eq!(result, None),

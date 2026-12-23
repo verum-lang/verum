@@ -354,13 +354,15 @@ impl<'s> VerifyCommand<'s> {
         self.session.options_mut().verify_mode = crate::options::VerifyMode::Runtime;
         let mut pipeline = CompilationPipeline::new(self.session);
         pipeline.run_check_only()?;
+        let bindings = pipeline.take_mounted_proof_types(file_id);
+        let mounted = crate::phases::proof_verification::mounted_types(&bindings);
 
         let module = self
             .session
             .get_module(file_id)
             .ok_or_else(|| anyhow::anyhow!("Module not found after parsing"))?;
 
-        let mut report = self.verify_module(&module, function_name)?;
+        let mut report = self.verify_module(&module, function_name, &mounted)?;
         let finished = Instant::now();
         report.elapsed = Some(finished.duration_since(started));
         if let Some(offset) = phase_offset {
@@ -477,6 +479,7 @@ impl<'s> VerifyCommand<'s> {
         &mut self,
         module: &Module,
         filter: Option<&str>,
+        mounted: &verum_smt::source_words::MountedTypes<'_>,
     ) -> Result<VerificationReport> {
         let mut report = VerificationReport::new();
         let timeout = Duration::from_secs(self.session.options().smt_timeout_secs);
@@ -530,15 +533,9 @@ impl<'s> VerifyCommand<'s> {
         // Module type facts for member-bearing bodies (T0843) — the
         // same env the pipeline-side reflection scan builds.
         //
-        // The file's OWN declarations first, so a name it declares
-        // itself wins; then every other module the check loaded, for
-        // the types this one MOUNTS. Without the second half a theorem
-        // parameter typed by a mounted record or variant had no
-        // declared shape, kept the `Int` default while the predicate it
-        // was passed to was declared over that type's own sort, and the
-        // application was refused — the claim could not be stated at
-        // all, which reads from the outside exactly like a claim that
-        // failed to prove (T0904).
+        // Retain the legacy sibling scan for methods and positional layouts.
+        // Constructor coverage and match reflection share only local and
+        // checked imported variants, even if an unrelated sibling is loaded.
         let mut reflection_env =
             verum_smt::expr_to_smtlib::ReflectionTypeEnv::from_module(&module);
         // The MODULE REGISTRY, not the session's parsed-file cache: the
@@ -557,13 +554,11 @@ impl<'s> VerifyCommand<'s> {
                 .collect()
         };
         for other in &sibling_modules {
-            reflection_env.absorb_types_from(&other.ast);
+            reflection_env.absorb_sibling_members(&other.ast);
         }
+        reflection_env.bind_mounted_types(mounted);
 
-        let variant_facts = crate::phases::proof_verification::ProofVariants::collect(
-            module,
-            sibling_modules.iter().map(|info| &info.ast),
-        );
+        let variant_facts = crate::phases::proof_verification::ProofVariants::collect(module, mounted);
         let variant_registry = &variant_facts.types;
 
         let sort_of_declared = |ty: &verum_ast::ty::Type| -> Text {
@@ -817,6 +812,7 @@ impl<'s> VerifyCommand<'s> {
             let result = self.verify_theorem(
                 thm,
                 module,
+                mounted,
                 kind_name,
                 timeout,
                 &alias_map,
@@ -877,6 +873,7 @@ impl<'s> VerifyCommand<'s> {
         &self,
         theorem: &TheoremDecl,
         module: &Module,
+        mounted: &verum_smt::source_words::MountedTypes<'_>,
         kind_name: &str,
         timeout: Duration,
         alias_map: &std::collections::HashMap<Text, Vec<Expr>>,
@@ -1039,6 +1036,7 @@ impl<'s> VerifyCommand<'s> {
             alias_map,
             None,
             Some(module),
+            mounted,
             policy,
         ) {
             ProofVerificationResult::Verified(cert) => {

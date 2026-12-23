@@ -454,37 +454,36 @@ impl<'s> CompilationPipeline<'s> {
         // Pre-collect (path, module) pairs in topological order so we
         // can hand the parallel iterator a self-contained work list and
         // keep the hot-path closure free of HashMap lookups.
-        let analysis_workset: Vec<(Text, Arc<Module>)> = module_paths
-            .iter()
-            .filter(|path| !verify_only.contains(*path))
-            .filter_map(|path| {
-                self.modules
-                    .get(path)
-                    .map(|module_rc| (path.clone(), Arc::clone(module_rc)))
-            })
-            .collect();
+        self.mounted_proof_types.clear();
+        let verify = self.session.options().verify_mode.use_smt();
+        let mut analysis_workset: List<_> = module_paths.iter().filter_map(|path| {
+            let module = self.modules.get(path)?;
+            // A cached body can still refer to a different external record.
+            // Refresh the bindings of verify-only theorem files before Pass 4.
+            if verify_only.contains(path) && !(verify && module.items.iter().any(|item| {
+                matches!(item.kind, ItemKind::Theorem(_) | ItemKind::Lemma(_) | ItemKind::Corollary(_))
+            })) {
+                return None;
+            }
+            Some((path, Arc::clone(module), super::MountedProofTypes::new()))
+        }).collect();
 
+        // Workers own disjoint output slots. Publish only after the entire
+        // analysis pass succeeds, regardless of the parallel schedule.
+        let analyze = |(path, module, bindings): &mut (&Text, Arc<Module>, super::MountedProofTypes)| -> Result<()> {
+            debug!("  Analyzing: {}", path.as_str());
+            *bindings = self.analyze_module(path, module)?;
+            Ok(())
+        };
         if parallel_analyze && analysis_workset.len() > 1 {
             use rayon::prelude::*;
-            debug!(
-                "  Analyzing {} modules in parallel (rayon)",
-                analysis_workset.len()
-            );
-            // `try_for_each` short-circuits on the first Err — preserves
-            // the sequential loop's "bail on first failure" semantics.
-            // Diagnostics from other threads still flow into the session
-            // queue, so the post-pass `abort_if_errors` reports the
-            // complete set rather than a single first-failure.
-            analysis_workset
-                .par_iter()
-                .try_for_each(|(path, module)| -> Result<()> {
-                    debug!("  Analyzing: {}", path.as_str());
-                    self.analyze_module(path, module)
-                })?;
+            analysis_workset.as_mut_slice().par_iter_mut().try_for_each(analyze)?;
         } else {
-            for (path, module) in &analysis_workset {
-                debug!("  Analyzing: {}", path.as_str());
-                self.analyze_module(path, module)?;
+            analysis_workset.iter_mut().try_for_each(analyze)?;
+        }
+        for (_, module, bindings) in analysis_workset {
+            if !bindings.is_empty() {
+                self.mounted_proof_types.insert(module.file_id, bindings);
             }
         }
 

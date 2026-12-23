@@ -123,12 +123,10 @@ impl<'s> CompilationPipeline<'s> {
         if ordered.is_empty() {
             return Ok(());
         }
-        let variant_facts = {
-            let registry = self.session.module_registry();
-            let modules = registry.read();
-            let siblings = modules.all_modules().map(|(_, info)| &info.ast);
-            ProofVariants::collect(module, siblings)
-        };
+        let empty = super::MountedProofTypes::new();
+        let bindings = self.mounted_proof_types.get(&module.file_id).unwrap_or(&empty);
+        let mounted = crate::phases::proof_verification::mounted_types(bindings);
+        let variant_facts = ProofVariants::collect(module, &mounted);
         let variants = variant_facts.types.iter()
             .filter(|(_, names)| !names.is_empty())
             .map(|(name, names)| (name.clone(), names.clone().into()))
@@ -170,7 +168,8 @@ impl<'s> CompilationPipeline<'s> {
             // signatures) let predicate bodies over record witnesses
             // and protocol receivers reflect as projection symbols
             // instead of being refused outright (T0843).
-            let reflection_env = ReflectionTypeEnv::from_module(module);
+            let mut reflection_env = ReflectionTypeEnv::from_module(module);
+            reflection_env.bind_mounted_types(&mounted);
             let mut registry = RefinementReflectionRegistry::new();
             variant_facts.register_reflection(&mut registry);
             for item in &module.items {
@@ -226,7 +225,14 @@ impl<'s> CompilationPipeline<'s> {
                 let mut hash = blake3::Hasher::new();
                 // Mounted constructor lists affect proof search even when
                 // the theorem source itself is byte-for-byte unchanged.
-                serde_json::to_writer(&mut hash, &(module, &variant_facts.types)).map(|()| (store, hash.finalize()))
+                // A provider can change without changing the importer. Include
+                // both identity and shape in deterministic source-name order.
+                let mut imports: verum_common::List<_> = bindings.iter()
+                    .map(|(name, (owner, index))| (name, owner.path.to_string(), &owner.ast.items[*index]))
+                    .collect();
+                imports.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                serde_json::to_writer(&mut hash, &(module, &variant_facts.types, imports))
+                    .map(|()| (store, hash.finalize()))
             })
             .transpose()?;
 
@@ -419,6 +425,7 @@ impl<'s> CompilationPipeline<'s> {
                         &alias_map,
                         Some(&apply_graph),
                         Some(module),
+                        &mounted,
                         policy,
                     ) {
                         ProofVerificationResult::Verified(cert) => {
@@ -500,6 +507,7 @@ impl<'s> CompilationPipeline<'s> {
                         &alias_map,
                         Some(&apply_graph),
                         Some(module),
+                        &mounted,
                         policy,
                     ) {
                         ProofVerificationResult::Verified(cert) => {

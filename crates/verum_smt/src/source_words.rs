@@ -243,7 +243,12 @@ fn needs_word_check(theorem: &TheoremDecl, conclusion: &Expr, module: Option<&Mo
     uses.found
 }
 
+/// Explicit type imports keyed by the spelling bound in the checked file.
+/// The importer cannot supply declarations for unqualified types in a provider.
+pub type MountedTypes<'a> = verum_common::Map<verum_common::Text, &'a verum_ast::TypeDecl>;
+
 struct Encoding<'a> {
+    mounted: &'a MountedTypes<'a>,
     module: Option<&'a Module>,
     inputs: Bindings,
     calls: HashMap<(String, Bindings), Value>,
@@ -276,7 +281,8 @@ impl Encoding<'_> {
                         ItemKind::Type(t) if t.name.as_str() == head => Some(t),
                         _ => None,
                     });
-                let decl = found.next()?;
+                let local = found.next();
+                let decl = local.or_else(|| self.mounted.get_borrowed(head).copied())?;
                 if found.next().is_some()
                     || !decl.generics.is_empty()
                     || !decl.attributes.is_empty()
@@ -292,7 +298,11 @@ impl Encoding<'_> {
                 };
                 let mut values = Bindings::new();
                 for field in fields {
-                    if !field.attributes.is_empty() || field.bit_spec.is_some() {
+                    // Only scalar leaves are independent of the exporting scope.
+                    if !field.attributes.is_empty()
+                        || field.bit_spec.is_some()
+                        || (local.is_none() && !matches!(field.ty.kind, TypeKind::Int | TypeKind::Bool))
+                    {
                         return None;
                     }
                     let field_name = field.name.as_str();
@@ -600,6 +610,7 @@ pub fn refute(
     theorem: &TheoremDecl,
     conclusion: &Expr,
     module: Option<&Module>,
+    mounted: &MountedTypes<'_>,
 ) -> verum_common::Maybe<Refutation> {
     let incomplete = |enc: &Encoding<'_>| {
         needs_word_check(theorem, conclusion, module).then(|| {
@@ -618,6 +629,7 @@ pub fn refute(
     };
     let mut enc = Encoding {
         module,
+        mounted,
         inputs: Bindings::new(),
         calls: HashMap::new(),
         has_words: false,

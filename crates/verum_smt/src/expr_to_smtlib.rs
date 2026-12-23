@@ -124,31 +124,56 @@ pub struct ReflectionTypeEnv {
     pub positional: std::collections::HashMap<String, Vec<(String, Option<String>)>>,
 }
 
+/// The reflection and proof-search encoders must agree on each projection.
+pub fn record_layout(
+    fields: &[verum_ast::decl::RecordField],
+) -> std::collections::HashMap<String, (String, Option<String>)> {
+    fields.iter().map(|field| {
+        (field.name.as_str().to_owned(), type_to_sort_and_name(&field.ty))
+    }).collect()
+}
+
 impl ReflectionTypeEnv {
+    /// The checker excludes local collisions. Apply its exact spelling after
+    /// ambient sibling discovery to shadow conflicting short names of any kind.
+    pub fn bind_mounted_types(&mut self, mounted: &crate::source_words::MountedTypes<'_>) {
+        for (name, decl) in mounted.iter() {
+            self.variants.remove(name.as_str());
+            self.record_fields.remove(name.as_str());
+            self.positional.remove(name.as_str());
+            if name != &decl.name.name {
+                self.methods.remove(name.as_str());
+            }
+            if let verum_ast::TypeDeclBody::Record(fields) = &decl.body {
+                self.record_fields.insert(name.as_str().to_owned(), record_layout(fields));
+            } else if decl.visibility == verum_ast::Visibility::Public
+                && let Some(finite) = crate::proof_search::FiniteVariant::from_declaration(decl)
+            {
+                // The selected declaration supplies both the pattern set and
+                // proof-search coverage. Payload cases remain opaque here.
+                let cases = finite.constructors().iter()
+                    .map(|ctor| (ctor.as_str().to_owned(), Default::default()))
+                    .collect();
+                self.variants.insert(name.as_str().to_owned(), cases);
+            }
+        }
+    }
+
     /// Harvest record fields and protocol/impl method signatures from
     /// a module — the same single-file scope the reflection scan
     /// itself walks.
     pub fn from_module(module: &verum_ast::Module) -> Self {
         let mut env = Self::default();
-        env.absorb_types_from(module);
+        env.absorb_types_from(module, true);
         env
     }
 
-    /// Add the TYPE SHAPES this module declares — record fields,
-    /// protocol and impl methods — to an env that already exists.
-    ///
-    /// Existing entries are kept, so the env's FIRST module wins any
-    /// name clash. That is the file under verification: a type it
-    /// declares itself is the one it means, whatever a sibling calls
-    /// the same name.
-    ///
-    /// This exists because a type a module MOUNTS is not in its
-    /// `items`, so a theorem parameter typed by one had no declared
-    /// shape and kept the `Int` default while the predicate it was
-    /// passed to was declared over that type's own sort — the
-    /// application was then refused and the claim could not be stated
-    /// at all (T0904).
-    pub fn absorb_types_from(&mut self, module: &verum_ast::Module) {
+    /// Sibling membership cannot authorize constructors or exhaustive matches.
+    pub fn absorb_sibling_members(&mut self, module: &verum_ast::Module) {
+        self.absorb_types_from(module, false);
+    }
+
+    fn absorb_types_from(&mut self, module: &verum_ast::Module, local: bool) {
         use verum_ast::ItemKind;
         use verum_ast::decl::{ImplItemKind, ImplKind, ProtocolItemKind, TypeDeclBody};
         let mut env = &mut *self;
@@ -188,7 +213,7 @@ impl ReflectionTypeEnv {
         for item in &module.items {
             match &item.kind {
                 ItemKind::Type(td) => match &td.body {
-                    TypeDeclBody::Variant(vs) => {
+                    TypeDeclBody::Variant(vs) if local => {
                         // First declarer wins — see `absorb_types_from`.
                         let name = td.name.name.as_str().to_string();
                         if env.variants.contains_key(&name) {
@@ -214,16 +239,7 @@ impl ReflectionTypeEnv {
                     TypeDeclBody::Record(fields) => {
                         // First declarer wins — see `absorb_types_from`.
                         let name = td.name.name.as_str().to_string();
-                        if env.record_fields.contains_key(&name) {
-                            continue;
-                        }
-                        let m = env.record_fields.entry(name).or_default();
-                        for f in fields.iter() {
-                            m.insert(
-                                f.name.name.as_str().to_string(),
-                                type_to_sort_and_name(&f.ty),
-                            );
-                        }
+                        env.record_fields.entry(name).or_insert_with(|| record_layout(fields));
                     }
                     TypeDeclBody::Protocol(p) => {
                         let mut fns = p.items.iter().filter_map(|it| match &it.kind {

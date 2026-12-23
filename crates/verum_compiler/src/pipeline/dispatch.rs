@@ -380,6 +380,10 @@ impl<'s> CompilationPipeline<'s> {
             let mut module = source.phase_parse(file_id)?;
             source.check_parsed_module(&mut module)?;
             source.session.cache_module(file_id, module);
+            #[cfg(feature = "smt-verification")]
+            {
+                self.mounted_proof_types = std::mem::take(&mut source.mounted_proof_types);
+            }
         } else {
             let mut module = self.phase_parse(file_id)?;
             self.check_parsed_module(&mut module)?;

@@ -4416,6 +4416,9 @@ impl TypeChecker {
                                 self.publish_context_protocol_binding(
                                     &type_decl, &declaration_key, register_name.into(),
                                 );
+                                if is_explicit {
+                                    self.note_mounted_type(register_name, &declaration_key, &type_decl);
+                                }
                                 if source_module_path != *resolved_module_path
                                     && matches!(type_decl.body, verum_ast::TypeDeclBody::Protocol(_))
                                 {

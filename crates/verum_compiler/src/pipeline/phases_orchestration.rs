@@ -252,6 +252,8 @@ impl<'s> CompilationPipeline<'s> {
 
     pub(super) fn check_entry_types(&mut self, module: &Module, core_owner: Option<&str>) -> Result<()> {
         self.checked_project_entry = None;
+        #[cfg(feature = "smt-verification")]
+        self.mounted_proof_types.clear();
         debug!("Type checking module");
 
         // Safety-gate pre-pass. Still invoked here (in addition to the
@@ -924,6 +926,11 @@ impl<'s> CompilationPipeline<'s> {
 
         // Abort if errors
         self.session.abort_if_errors()?;
+
+        #[cfg(feature = "smt-verification")]
+        if checker.has_dependent_types() {
+            self.mounted_proof_types.insert(module.file_id, checker.mounted_proof_types(module));
+        }
 
         Ok(())
     }

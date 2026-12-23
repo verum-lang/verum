@@ -288,6 +288,7 @@ fn proof_policy_strict_positive_and_negative_controls() {
                     &aliases,
                     None,
                     Some(&module),
+                    &Default::default(),
                     ProofVerificationPolicy::strict(),
                 );
                 assert!(
@@ -309,6 +310,7 @@ fn proof_policy_strict_positive_and_negative_controls() {
                     &aliases,
                     None,
                     Some(&module),
+                    &Default::default(),
                     ProofVerificationPolicy::strict(),
                 );
                 assert!(
@@ -327,6 +329,7 @@ fn proof_policy_strict_positive_and_negative_controls() {
                     &aliases,
                     None,
                     Some(&module),
+                    &Default::default(),
                     ProofVerificationPolicy::draft(),
                 );
                 assert!(
@@ -348,6 +351,7 @@ fn proof_policy_strict_positive_and_negative_controls() {
                     &aliases,
                     None,
                     Some(&module),
+                    &Default::default(),
                     ProofVerificationPolicy::strict(),
                 );
                 assert!(

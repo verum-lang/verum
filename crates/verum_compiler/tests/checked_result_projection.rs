@@ -63,6 +63,7 @@ fn verify_with_context(
         &Default::default(),
         None,
         Some(&module),
+        &Default::default(),
         ProofVerificationPolicy::strict(),
     )
 }
@@ -226,6 +227,7 @@ fn separate_postconditions_in_a_supplied_ast_stop_before_the_solver() {
         &Default::default(),
         None,
         Some(&module),
+        &Default::default(),
         ProofVerificationPolicy::strict(),
     );
     assert!(
@@ -383,6 +385,7 @@ fn a_selected_method_or_different_constructor_cannot_supply_the_payload() {
             &Default::default(),
             None,
             Some(&module),
+            &Default::default(),
             ProofVerificationPolicy::strict(),
         );
         assert_eq!(

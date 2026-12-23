@@ -1416,6 +1416,19 @@ pub fn verify_proof_body_with_aliases(
     verify_proof_body_with_aliases_and_graph(engine, smt_ctx, theorem, alias_map, None, None)
 }
 
+/// Keep the owning module alive while sharing exactly the declarations selected
+/// by the type checker. A registry-wide name search cannot resolve aliases.
+pub(crate) fn mounted_types(
+    bindings: &crate::pipeline::MountedProofTypes,
+) -> verum_smt::source_words::MountedTypes<'_> {
+    bindings.iter().filter_map(|(name, (owner, index))| {
+        let verum_ast::ItemKind::Type(decl) = &owner.ast.items.get(*index)?.kind else {
+            return None;
+        };
+        Some((name.clone(), decl))
+    }).collect()
+}
+
 /// Same as [`verify_proof_body_with_aliases`] but accepts an optional
 /// workspace-wide [`ApplyGraph`](verum_kernel::soundness::apply_graph::ApplyGraph).
 /// When provided, kernel-bridge discharge failures are enriched with a
@@ -1452,6 +1465,7 @@ pub fn verify_proof_body_with_aliases_and_graph(
         alias_map,
         apply_graph,
         module,
+        &Default::default(),
         ProofVerificationPolicy::legacy_unrestricted(),
     )
 }
@@ -1470,6 +1484,7 @@ pub fn verify_proof_body_with_policy(
     alias_map: &std::collections::HashMap<Text, Vec<Expr>>,
     apply_graph: Option<&verum_kernel::soundness::apply_graph::ApplyGraph>,
     module: Option<&verum_ast::Module>,
+    mounted: &verum_smt::source_words::MountedTypes<'_>,
     policy: ProofVerificationPolicy,
 ) -> ProofVerificationResult {
     // Anti-reward-hacking Gate 1: fail closed on `admit` / `sorry` unless
@@ -1551,44 +1566,21 @@ pub fn verify_proof_body_with_policy(
     // "for a receiver whose type the obligation never declared" — and
     // on this path NO record type was ever declared, so it was not a
     // fallback here but the only route.
-    if let Some(m) = module {
-        use verum_ast::decl::TypeDeclBody;
-        for item in &m.items {
-            let verum_ast::ItemKind::Type(td) = &item.kind else {
-                continue;
-            };
-            let TypeDeclBody::Record(fields) = &td.body else {
-                continue;
-            };
-            let mut layout: std::collections::HashMap<String, (String, Option<String>)> =
-                std::collections::HashMap::new();
-            for f in fields.iter() {
-                layout.insert(
-                    f.name.name.as_str().to_string(),
-                    verum_smt::expr_to_smtlib::type_to_sort_and_name(&f.ty),
-                );
-            }
-            engine.register_record_type(td.name.name.clone(), layout);
+    let locals = module.into_iter().flat_map(|m| m.items.iter()).filter_map(|item| {
+        match &item.kind {
+            verum_ast::ItemKind::Type(td) => Some((&td.name.name, td)),
+            _ => None,
+        }
+    });
+    let mut declared_types = verum_common::Set::new();
+    for (name, td) in locals.chain(mounted.iter().map(|(name, td)| (name, *td))) {
+        if !declared_types.insert(name.clone()) {
+            continue;
+        }
+        if let verum_ast::TypeDeclBody::Record(fields) = &td.body {
+            engine.register_record_type(name.clone(), verum_smt::expr_to_smtlib::record_layout(fields));
         }
     }
-
-    // Type names this module declares. `declared_sort_of` in
-    // `verify_cmd.rs` asks the same question of three separate
-    // registries — records, variants, positional (newtype) layouts —
-    // and all three reduce to "is this name declared here". The module
-    // is the one authority that answers for all three at once, and it
-    // is what this entry point has.
-    let declared_types: std::collections::HashSet<String> = module
-        .map(|m| {
-            m.items
-                .iter()
-                .filter_map(|it| match &it.kind {
-                    verum_ast::ItemKind::Type(td) => Some(td.name.name.as_str().to_string()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let proof_start = Instant::now();
     let theorem_name = theorem.name.name.clone();
 
@@ -1695,7 +1687,7 @@ pub fn verify_proof_body_with_policy(
                     || (sort.starts_with("Verum!")
                         && type_name
                             .as_deref()
-                            .is_some_and(|n| declared_types.contains(n) || engine.variant_map().contains_key(&Text::from(n))));
+                            .is_some_and(|n| declared_types.contains_borrowed(n) || engine.variant_map().contains_key(&Text::from(n))));
                 if safe_sort {
                     engine.register_value_sort(name.name.clone(), Text::from(sort.as_str()));
                 }
@@ -2041,7 +2033,7 @@ pub fn verify_proof_body_with_policy(
     ) {
         return result;
     }
-    if let Some(reason) = verum_smt::source_words::refute(smt_ctx, theorem, proposition, module) {
+    if let Some(reason) = verum_smt::source_words::refute(smt_ctx, theorem, proposition, module, mounted) {
         return failed_word_query(reason);
     }
 

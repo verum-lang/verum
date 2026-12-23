@@ -37,6 +37,8 @@ use tracing::{debug, info, warn};
 use verum_ast::Module;
 use verum_common::{List, Map, Text};
 use verum_diagnostics::DiagnosticBuilder;
+pub(crate) type MountedProofTypes = Map<Text, (verum_common::Shared<verum_modules::ModuleInfo>, usize)>;
+
 // VBC-first architecture imports
 
 // VBC → LLVM IR lowering (CPU compilation path)
@@ -635,6 +637,9 @@ pub struct CompilationPipeline<'s> {
     /// The output module name is independent of this lexical namespace.
     checked_project_entry: Maybe<(verum_ast::FileId, Text)>,
 
+    /// Explicit type bindings retained from the checked entry for theorem verification.
+    mounted_proof_types: Map<verum_ast::FileId, MountedProofTypes>,
+
     /// Type registry from type checking phase
     /// Contains inferred types for expressions, enabling codegen to use
     /// type information for things like closure parameter inference.
@@ -937,6 +942,11 @@ pub(super) fn should_parse_as_script(
 }
 
 impl<'s> CompilationPipeline<'s> {
+    #[cfg(feature = "smt-verification")]
+    pub(crate) fn take_mounted_proof_types(&mut self, file: verum_ast::FileId) -> MountedProofTypes {
+        self.mounted_proof_types.remove(&file).unwrap_or_default()
+    }
+
     /// Create a new compilation pipeline for normal user code compilation.
     ///
     /// This is the default mode that loads pre-compiled stdlib and compiles
@@ -1033,6 +1043,7 @@ impl<'s> CompilationPipeline<'s> {
             stdlib_artifacts: None,
             collected_contexts: List::new(),
             checked_project_entry: None,
+            mounted_proof_types: Map::new(),
             type_registry: None,
             resolved_call_targets: std::collections::HashMap::new(),
             deref_adjustments: std::collections::HashMap::new(),
@@ -1166,6 +1177,7 @@ impl<'s> CompilationPipeline<'s> {
             stdlib_artifacts: None,
             collected_contexts: List::new(),
             checked_project_entry: None,
+            mounted_proof_types: Map::new(),
             type_registry: None,
             resolved_call_targets: std::collections::HashMap::new(),
             deref_adjustments: std::collections::HashMap::new(),

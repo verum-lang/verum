@@ -289,6 +289,9 @@ pub(crate) struct SourceTypeRegistration {
     /// snapshot (bypassed whenever read observations or inline modules are active).
     pub(super) declaring_type_cache: std::cell::RefCell<DeclaringTypeCache>,
     completed: Map<Text, AcceptedSourceType>,
+    /// Explicit type imports retain the lexical owner and exact source selected
+    /// by the visibility check. A second distinct target invalidates the binding.
+    pub(super) mounted_types: Map<(Text, Text), Option<(Text, super::source_declarations::SourceTypeDeclaration)>>,
     pub(super) pending: Map<Text, super::source_declarations::SourceTypeDeclaration>,
     /// Exact nominal back-edges permitted by the active payload traversal.
     pub(super) forward_payloads: Map<Text, super::source_declarations::SourceTypeDeclaration>,
@@ -408,8 +411,14 @@ impl SourceTypeRegistration {
             .map(|accepted| accepted.declaration.matches(declaration))
     }
 
+    pub(super) fn completed_source(
+        &self, key: &Text,
+    ) -> Option<&super::source_declarations::SourceTypeDeclaration> {
+        self.completed.get(key).map(|accepted| &accepted.declaration)
+    }
+
     pub(super) fn completed_declaration(&self, key: &Text) -> Option<&TypeDecl> {
-        self.completed.get(key).map(|accepted| &*accepted.declaration)
+        self.completed_source(key).map(|source| &**source)
     }
 
     pub(super) fn is_completed(&self, key: &Text) -> bool {

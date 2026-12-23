@@ -881,6 +881,7 @@ jobs:
           --test stdlib_cache_identity
           --test stdlib_cache_alias_archive
           --test theorem_statement_authority
+          --test mounted_type_shape_reaches_the_verifier
           --test checked_result_projection
           --test theorem_proof_gate_tests
           --test ats_v_live_phase_test

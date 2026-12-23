@@ -178,6 +178,76 @@ pub(super) fn source_mount_targets_with_owner<'a>(
 }
 
 impl TypeChecker {
+    /// A direct sum import normally publishes a structural Type::Variant.
+    /// Retain its declaring key before the lexical type loses that identity.
+    pub(super) fn note_mounted_type(
+        &mut self,
+        local: &str,
+        key: &Text,
+        source: &SourceTypeDeclaration,
+    ) {
+        let scope = (self.current_module_path.clone(), Text::from(local));
+        self.source_type_registration.mounted_types.entry(scope)
+            .and_modify(|binding| {
+                if let Some((previous, decl)) = binding
+                    && (previous != key || !decl.matches(source))
+                {
+                    *binding = None;
+                }
+            })
+            .or_insert_with(|| Some((key.clone(), source.clone())));
+    }
+
+    /// Snapshot only completed declarations actually visible at this entry.
+    /// Registration also visits dependency declarations in their own scopes,
+    /// so the entry AST, not the checker's accumulated names, owns shadowing.
+    pub fn mounted_proof_types(
+        &self,
+        entry: &verum_ast::Module,
+    ) -> verum_common::Map<Text, (Shared<ModuleInfo>, usize)> {
+        use verum_ast::{ItemKind, TypeDeclBody, Visibility};
+        let mut bindings = verum_common::Map::new();
+        if !entry.items.iter().any(|item| {
+            matches!(item.kind, ItemKind::Theorem(_) | ItemKind::Lemma(_) | ItemKind::Corollary(_))
+                && self.cfg_evaluator.should_include_item(item)
+        }) {
+            return bindings;
+        }
+        for ((owner, local), binding) in &self.source_type_registration.mounted_types {
+            if owner != &self.current_module_path
+                || !self.explicit_imports.contains(local.as_str())
+                || self.single_import_source(local).is_none()
+                || self.local_source_type_declaration_index(entry, local.as_str()).is_some()
+            {
+                continue;
+            }
+            let Some((key, SourceTypeDeclaration::Registered { module, item })) = binding else {
+                continue;
+            };
+            let ItemKind::Type(decl) = &module.ast.items[*item].kind else { continue };
+            if module.file_id == entry.file_id
+                || !self.source_type_registration.completed_source(key)
+                    .is_some_and(|accepted| accepted.matches(decl))
+                || !matches!(decl.body, TypeDeclBody::Record(_) | TypeDeclBody::Variant(_))
+            {
+                continue;
+            }
+            if matches!(decl.body, TypeDeclBody::Variant(_))
+                && (decl.visibility != Visibility::Public
+                    // A single name in a sum-shaped AST can elaborate to an alias.
+                    || !matches!(self.resolved_type(key.as_str()), Some(Type::Variant(_)))
+                    || module.ast.items.iter().enumerate().any(|(index, other)| {
+                        index != *item && self.cfg_evaluator.should_include_item(other)
+                            && matches!(&other.kind, ItemKind::Type(td) if td.name.name == decl.name.name)
+                    }))
+            {
+                continue;
+            }
+            bindings.insert(local.clone(), (module.clone(), *item));
+        }
+        bindings
+    }
+
     /// Bind refinement names in the file that declared the type, using the
     /// same declaration inventory and import resolver as module loading. This
     /// establishes name availability only; it does not prove the predicate.

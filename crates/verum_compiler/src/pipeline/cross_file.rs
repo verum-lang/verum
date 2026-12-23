@@ -868,7 +868,7 @@ impl<'s> CompilationPipeline<'s> {
     /// `lazy_resolver` is `Arc<Mutex<dyn LazyModuleResolver>>` so
     /// concurrent late-loads serialise on a single mutex — acceptable
     /// because reachability-narrowing makes late loads rare.
-    pub(super) fn analyze_module(&self, path: &Text, module: &Module) -> Result<()> {
+    pub(super) fn analyze_module(&self, path: &Text, module: &Module) -> Result<super::MountedProofTypes> {
         use verum_ast::ItemKind;
 
         // Type check all items in the module
@@ -1169,7 +1169,11 @@ impl<'s> CompilationPipeline<'s> {
         // Abort if errors occurred
         self.session.abort_if_errors()?;
 
-        Ok(())
+        Ok(if self.session.options().verify_mode.use_smt() {
+            checker.mounted_proof_types(module)
+        } else {
+            super::MountedProofTypes::new()
+        })
     }
 
     // ==================== COMPILATION PHASES ====================
