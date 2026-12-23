@@ -160,3 +160,49 @@ fn type_namespace_call_keeps_the_requested_associated_function() {
         31
     );
 }
+
+#[test]
+fn applied_owner_aliases_preserve_static_witnesses() {
+    let module = compile(
+        r#"
+        type Pair<A,B> is { a:A, b:B };
+        implement<R,L> Pair<L,R> {
+            fn inspect() -> Int {
+                if R.id == Float32.id && L.id == Bool.id { 73 } else { 11 }
+            }
+        }
+        type Applied is Pair<Bool,Float32>;
+        type Indirect is Applied;
+        type Other is { n:Int };
+        implement Other { fn inspect(&self) -> Int { self.n } }
+
+        fn explicit() -> Int { Pair<Bool,Float32>.inspect() }
+        fn direct() -> Int { Applied.inspect() }
+        fn nested() -> Int { Indirect.inspect() }
+        fn shadow() -> Int { let Applied = Other { n: 17 }; Applied.inspect() }
+        "#,
+    );
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    // No runtime argument or result type supplies the owner's binders.
+    for name in ["explicit", "direct", "nested"] {
+        let entry = function(&module, name);
+        let body = module
+            .get_function(entry)
+            .unwrap()
+            .instructions
+            .as_ref()
+            .unwrap();
+        assert!(
+            body.iter()
+                .any(|op| matches!(op, Instruction::CallG { type_args, args, .. }
+                if args.count == 0 && type_args.len() == 2)),
+            "{name}: {body:?}"
+        );
+        assert_eq!(execute_static(module.clone(), entry), 73, "{name}");
+        assert_eq!(execute_static(decoded.clone(), entry), 73, "{name} on wire");
+    }
+    let shadow = function(&module, "shadow");
+    assert_eq!(execute_static(module, shadow), 17);
+    assert_eq!(execute_static(decoded, shadow), 17);
+}

@@ -1,0 +1,22 @@
+// @test: differential
+// @tier: all
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, host-buffer, alias
+
+mount core.math.advanced.HostTensorView;
+mount core.math.tensor.DType;
+
+type SingleHost is HostTensorView<Float32>;
+
+fn main() {
+    let mut data: [Float32; 3] = [1.0, 2.0, 3.0];
+    {
+        let window = SingleHost.at_offset(&mut data[..], &[2], &[-1], 2);
+        assert(window.dtype() is DType.F32);
+        assert(window.get(&[0]) == 3.0);
+        let changed = window.write(&[1], 4.5);
+        assert(changed.get(&[1]) == 4.5);
+    }
+    assert(data[0] == 1.0 && data[1] == 4.5 && data[2] == 3.0);
+}

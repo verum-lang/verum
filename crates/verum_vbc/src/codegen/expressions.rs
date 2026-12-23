@@ -14796,8 +14796,8 @@ impl VbcCodegen {
         // Resolve the receiver as a static type name when the user wrote either
         // `Foo.method(...)` (bare path) or `Foo<T>.method(...)` (TypeExpr emitted
         // by the parser because of explicit type arguments). Both forms designate
-        // the same static method — type arguments are erased at the VBC layer
-        // (every value is one NaN-boxed slot).
+        // the same static method. Its implementation may require owner witnesses
+        // even when none of the runtime arguments mentions them.
         //
 
         // For the bare-Path form, only treat the segment as a type name when it
@@ -15049,8 +15049,18 @@ impl VbcCodegen {
         // The implementation can rename, reorder or specialize the nominal
         // parameters. Match its declared receiver to the written application
         // before passing witnesses to the selected method's frame.
-        if let ExprKind::TypeExpr(ty) = &receiver.kind
-            && let Some(owner) = self.explicit_type_witness(ty, None)
+        // A bare alias can own the entire application. Expand the declaration
+        // selected in this scope (after ruling out a value binding), before a
+        // textual fallback could emit a receiver call on an erased type head.
+        let applied_owner = match &receiver.kind {
+            ExprKind::TypeExpr(ty) => self.explicit_type_witness(ty, None),
+            ExprKind::Path(_) => static_receiver_type.as_deref()
+                .and_then(|name| self.nominal_type_id(name))
+                .and_then(|id| self.expand_declared_alias(crate::types::TypeRef::Concrete(id)))
+                .filter(|owner| matches!(owner, crate::types::TypeRef::Instantiated { .. })),
+            _ => None,
+        };
+        if let Some(owner) = applied_owner
             && let Some((function, receiver_ty)) =
                 self.declared_static_receiver_method(&owner, method.as_str(), args.len())?
         {
