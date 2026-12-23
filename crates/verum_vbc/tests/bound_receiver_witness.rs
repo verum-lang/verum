@@ -80,73 +80,116 @@ fn implementation_binders_follow_the_self_pattern_including_repeated_positions()
     assert_eq!(repeated.receiver_type_arguments(&actual), None);
 }
 
-#[test]
-fn a_receiver_declaration_cannot_escape_to_a_later_call() {
-    use verum_vbc::{
-        bytecode::decode_instruction,
-        instruction::{Instruction, Opcode},
-    };
+/// Read the emitted wire, including any setup for the owned argument. The
+/// binding and its call share a control-flow entry, not a fixed byte offset.
+fn bound_call() -> (verum_vbc::VbcModule, usize, usize) {
+    use verum_vbc::{Instruction, TypeRef, bytecode::decode_instruction, types::StringId};
     let parsed = Parser::new(include_str!("fixtures/bound_receiver.vr"))
         .parse_module()
         .unwrap();
-    let mut module = VbcCodegen::new().compile_module(&parsed).unwrap();
+    let source = VbcCodegen::new().compile_module(&parsed).unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let mut module = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    module.resolve_protocol_dispatch();
     let id = module.find_function_by_name("measure").unwrap();
+    let descriptor = module.get_function(id).unwrap();
+    let start = descriptor.bytecode_offset as usize;
+    let body = &module.bytecode[start..start + descriptor.bytecode_length as usize];
+    let mut pc = 0;
+    let mut site = None;
+    while pc < body.len() {
+        let prefix = pc;
+        let instruction = decode_instruction(body, &mut pc).unwrap();
+        let Instruction::BindMethodReceiver { type_ref } = instruction else { continue };
+        assert_eq!(type_ref, TypeRef::Generic(descriptor.type_params[0].id));
+        let call = pc;
+        let Instruction::CallM { method_id, args, .. } = decode_instruction(body, &mut pc).unwrap()
+        else { panic!("the receiver must bind the following method call") };
+        let name = module.get_string(StringId(method_id)).unwrap();
+        assert!(name.starts_with("dyn:") && name.ends_with("Measure.width"), "{name}");
+        assert_eq!(args.count, 0);
+        assert!(site.replace((prefix, call)).is_none(), "multiple bound calls");
+    }
+    let (prefix, call) = site.unwrap_or_else(|| {
+        panic!("missing width binding: {:?}", verum_vbc::bytecode::decode_instructions(body))
+    });
+    (module, prefix, call)
+}
+
+/// Preserve the enclosing exception region when inserting a probe. Offsets
+/// must include both the new instruction and any wider encoded displacements.
+fn insert_at(
+    module: &mut verum_vbc::VbcModule,
+    relative: usize,
+    instruction: verum_vbc::Instruction,
+) -> (usize, usize) {
+    let id = module.find_function_by_name("measure").unwrap();
+    let descriptor = module.get_function(id).unwrap();
+    let start = descriptor.bytecode_offset as usize;
+    let end = start + descriptor.bytecode_length as usize;
+    use verum_vbc::{Instruction, bytecode};
+    let at = bytecode::decode_instructions(&module.bytecode[start..start + relative]).unwrap().len();
+    let mut body = bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+    bytecode::jump_offsets_to_instr_indices(&mut body);
+    for (pc, op) in body.iter_mut().enumerate() {
+        let displacement = match op {
+            Instruction::TryBegin { handler_offset } => handler_offset,
+            Instruction::Jmp { offset } => offset,
+            _ => continue,
+        };
+        let target = pc.checked_add_signed(*displacement as isize).unwrap();
+        *displacement += i32::from(target >= at) - i32::from(pc >= at);
+    }
+    body.insert(at, instruction);
+    bytecode::fixup_jump_offsets(&mut body);
+    let offset = module.bytecode.len();
+    for op in &body[..at] {
+        bytecode::encode_instruction(op, &mut module.bytecode);
+    }
+    let inserted = module.bytecode.len();
+    bytecode::encode_instruction(&body[at], &mut module.bytecode);
+    let next = module.bytecode.len();
+    for op in &body[at + 1..] {
+        bytecode::encode_instruction(op, &mut module.bytecode);
+    }
+    let length = module.bytecode.len() - offset;
+    let descriptor = module.get_function_mut(id).unwrap();
+    descriptor.bytecode_offset = u32::try_from(offset).unwrap();
+    descriptor.bytecode_length = u32::try_from(length).unwrap();
+    (inserted, next)
+}
+
+#[test]
+fn a_receiver_declaration_cannot_escape_to_a_later_call() {
+    let (mut module, prefix, call) = bound_call();
     let entry = module.find_function_by_name("probe").unwrap();
-    let mut pc = module.get_function(id).unwrap().bytecode_offset as usize;
-    assert!(matches!(
-        decode_instruction(&module.bytecode, &mut pc).unwrap(),
-        Instruction::BindMethodReceiver { .. }
-    ));
-    assert_eq!(module.bytecode[pc], Opcode::CallM.to_byte());
-    module.bytecode[pc] = Opcode::RetV.to_byte();
+    // Leave the real CallM in place. Even a Nop must break adjacency.
+    let (gap, _) = insert_at(&mut module, call, verum_vbc::Instruction::Nop);
+    let message = "receiver declaration must immediately precede a method call";
     let error = verum_vbc::validate::validate_module(&module).unwrap_err();
-    assert!(
-        format!("{error:?}")
-            .contains("receiver declaration must immediately precede a method call")
-    );
+    assert!(matches!(&error, verum_vbc::VbcError::InvalidInstructionEncoding { offset, reason }
+        if *offset == gap - (call - prefix) && reason == message), "{error:?}");
     let error = Interpreter::new(Arc::new(module))
         .execute_function(entry)
         .unwrap_err();
-    assert!(
-        format!("{error:?}")
-            .contains("receiver declaration must immediately precede a method call")
-    );
+    assert!(format!("{error:?}").contains(message), "{error:?}");
 }
 
 #[test]
 fn a_branch_cannot_skip_the_bound_receivers_declaration() {
-    use verum_vbc::{
-        Instruction,
-        bytecode::{decode_instruction, encode_instruction},
-    };
+    use verum_vbc::{Instruction, VbcError, validate::validate_module};
+    let (mut module, prefix, call) = bound_call();
+    let mut control = module.clone();
+    insert_at(&mut control, prefix, Instruction::Jmp { offset: 1 });
+    validate_module(&control).expect("a jump to the receiver is valid");
+    let entry = control.find_function_by_name("probe").unwrap();
+    let mut vm = Interpreter::new(Arc::new(control));
+    assert_eq!(vm.execute_function(entry).unwrap().as_i64(), 108);
 
-    let parsed = Parser::new(include_str!("fixtures/bound_receiver.vr"))
-        .parse_module()
-        .unwrap();
-    let mut module = VbcCodegen::new().compile_module(&parsed).unwrap();
-    let id = module.find_function_by_name("measure").unwrap();
-    let descriptor = module.get_function(id).unwrap();
-    let start = descriptor.bytecode_offset as usize;
-    let original = module.bytecode[start..start + descriptor.bytecode_length as usize].to_vec();
-    let mut prefix_len = 0;
-    assert!(matches!(
-        decode_instruction(&original, &mut prefix_len).unwrap(),
-        Instruction::BindMethodReceiver { .. }
-    ));
-    let offset = module.bytecode.len() as u32;
-    encode_instruction(
-        &Instruction::Jmp {
-            offset: prefix_len as i32,
-        },
-        &mut module.bytecode,
-    );
-    module.bytecode.extend_from_slice(&original);
-    let len = module.bytecode.len() as u32 - offset;
-    let descriptor = module.functions.iter_mut().find(|f| f.id == id).unwrap();
-    descriptor.bytecode_offset = offset;
-    descriptor.bytecode_length = len;
-    let error = verum_vbc::validate::validate_module(&module).unwrap_err();
-    assert!(format!("{error:?}").contains("JumpOutOfBounds"));
+    let (jump, next) = insert_at(&mut module, prefix, Instruction::Jmp { offset: 2 });
+    let error = validate_module(&module).unwrap_err();
+    assert!(matches!(&error, VbcError::JumpOutOfBounds { offset, target, .. }
+        if *offset as usize == jump && *target as usize == next + (call - prefix)), "{error:?}");
 }
 
 #[test]
