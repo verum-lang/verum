@@ -439,6 +439,8 @@ struct ImplReceiverWitness {
 #[derive(Debug, Clone)]
 struct DeferredImplScope {
     receiver: ImplReceiverWitness,
+    /// A blanket selects a new implementation, even on the same receiver.
+    associated_equalities: ImplementationEquations,
     /// Lexical protocol application before a method's binders shadow its parameters.
     protocol: Option<std::sync::Arc<protocol_applications::ProtocolApplication>>,
     source_substitution: source_substitution::SourceTypeSubstitution,
@@ -456,7 +458,15 @@ struct DeferredImplDeclaration {
     ordered_generics: Vec<String>,
     ast_generics: verum_common::List<verum_ast::ty::GenericParam>,
     where_clause: Option<verum_ast::ty::WhereClause>,
-    associated_equalities: verum_common::List<(TypeRef, TypeRef)>,
+}
+
+type ImplementationEquations = verum_common::Shared<verum_common::List<(TypeRef, TypeRef)>>;
+
+/// Keep the declaration's equations alongside its protocol after the deferred
+/// body queue is drained. A result binder need not occur in the receiver type.
+struct DefaultMethodOrigin {
+    application: std::sync::Arc<protocol_applications::ProtocolApplication>,
+    equations: ImplementationEquations,
 }
 
 #[derive(Debug, Clone)]
@@ -1293,7 +1303,7 @@ pub struct VbcCodegen {
     /// Whether a checked indexed List declaration selects runtime storage or a specialized body.
     indexed_list_members: Map<(Text, verum_ast::Span), bool>,
     /// The declaring protocol of each locally registered default body.
-    default_method_protocols: HashMap<FunctionId, std::sync::Arc<protocol_applications::ProtocolApplication>>,
+    default_method_origins: Map<FunctionId, DefaultMethodOrigin>,
 
     /// FN-BOUND-CARRY (T0701 next-leg): the CURRENT impl block's AST
     /// generic params, armed around the impl-item compile loop.  The
@@ -2641,7 +2651,7 @@ impl VbcCodegen {
             ambiguous_bare_type_names: std::collections::HashSet::new(),
             impl_method_registrations: HashMap::new(),
             indexed_list_members: Map::new(),
-            default_method_protocols: HashMap::new(),
+            default_method_origins: Map::new(),
             current_impl_ast_generics: None,
             current_impl_definition: None,
             binding_irrefutable_let: false,
@@ -3801,7 +3811,6 @@ impl VbcCodegen {
             type_generics, const_generics, ordered_generics,
             ast_generics: self.implementation_source_parameters(implementation)?,
             where_clause: implementation.generic_where_clause.clone(),
-            associated_equalities,
         });
         // Collect all protocols to check (this protocol + all superprotocols
         // + any blanket-impl derived protocol whose base is in the chain).
@@ -3816,17 +3825,18 @@ impl VbcCodegen {
         let head = self.retained_implementation_application(&application, declaration.definition);
         let root_application = application.key.clone();
         let root_protocol = application.protocol;
-        let mut protocols_to_check = vec![application];
         // The receiver has implementation scope, never method scope. Resolve
         // it once using the same binder prefix as ordinary method lowering.
-        let deferred_scope = DeferredImplScope {
+        let deferred_scope = std::sync::Arc::new(DeferredImplScope {
             receiver: receiver.clone(),
+            associated_equalities: verum_common::Shared::new(associated_equalities),
             protocol: None,
             dense: scope,
             shadow: Default::default(),
             source_substitution: Default::default(),
             declaration: declaration.clone(),
-        };
+        });
+        let mut protocols_to_check = vec![(application, deferred_scope)];
         let mut checked: HashMap<String, source_substitution::SourceTypeSubstitution> = HashMap::new();
 
         // Shadowed per-protocol override: blanket-impl entries carry their
@@ -3841,7 +3851,7 @@ impl VbcCodegen {
         let mut implementation_preparation =
             implementation_obligations::ImplementationPreparation::default();
 
-        while let Some(application) = protocols_to_check.pop() {
+        while let Some((application, deferred_scope)) = protocols_to_check.pop() {
             if let Some(previous) = checked.get(&application.key) {
                 if previous != &application.substitution {
                     return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
@@ -3923,6 +3933,18 @@ impl VbcCodegen {
                 // default method binds `Self`/the type param to `type_name`,
                 // so the body's `self.cmp(other)` dispatches to `Int.cmp`.
                 let selected_items = self.selected_impl_items(&blanket.declaration)?;
+                // The bound selects the receiver. Its members do not define
+                // those of the selected protocol, even for homonymous items.
+                let blanket_equations = self.with_protocol_source_scope(
+                    blanket.source_module.clone(), blanket_substitution.clone(), Some(receiver.clone()),
+                    |cg| cg.declaration_member_equations(
+                        &blanket.declaration, &receiver, &HashMap::new(), &declared_ids, &blanket_substitution,
+                    ),
+                )?;
+                let blanket_scope = std::sync::Arc::new(DeferredImplScope {
+                    associated_equalities: verum_common::Shared::new(blanket_equations),
+                    ..(*deferred_scope).clone()
+                });
                 let blanket_row = self.queue_blanket_row(
                     &blanket, &derived, implementation, type_name, &receiver, &selected_items,
                 )?;
@@ -3943,7 +3965,7 @@ impl VbcCodegen {
                     // materialisation below — explicit bodies from
                     // LATER blocks must win the unsuffixed slot.
                     let mut method = Self::deferred_default_method(
-                        body_func, type_name, &deferred_scope,
+                        body_func, type_name, &blanket_scope,
                         blanket.source_module.clone(), None,
                     );
                     method.blanket_row = blanket_row;
@@ -3965,7 +3987,7 @@ impl VbcCodegen {
                 per_proto_overrides
                     .entry(derived.key.clone())
                     .or_insert(selected_overrides);
-                protocols_to_check.push(derived);
+                protocols_to_check.push((derived, blanket_scope));
             }
 
             if let Some(protocol_info) = self.protocol_registry.get(&application.key).cloned() {
@@ -3975,7 +3997,7 @@ impl VbcCodegen {
                         Some(protocol_info.source_module.clone()), application.substitution.clone(), Some(receiver.clone()),
                         |cg| cg.resolve_protocol_application(path, args, &HashMap::new(), &declared_ids, &protocol_info.generics, &receiver),
                     )?;
-                    protocols_to_check.push(parent);
+                    protocols_to_check.push((parent, deferred_scope.clone()));
                 }
 
                 if protocol_info.default_methods.is_empty() { continue; }
@@ -4056,6 +4078,7 @@ impl VbcCodegen {
             directly_implemented: false,
             blanket_row: None,
             implementation: DeferredImplScope {
+                associated_equalities: implementation.associated_equalities.clone(),
                 protocol: implementation.protocol.clone(),
                 dense,
                 shadow,
@@ -4084,7 +4107,7 @@ impl VbcCodegen {
         let previous_definition = std::mem::replace(&mut self.current_impl_definition, definition);
         let previous_ast = self.current_impl_ast_generics.replace(scope.declaration.ast_generics.clone());
         let previous_where = std::mem::replace(&mut self.current_impl_where_clause, scope.declaration.where_clause.clone());
-        let previous_associated = std::mem::replace(&mut self.current_impl_associated_equalities, scope.declaration.associated_equalities.clone());
+        let previous_associated = std::mem::replace(&mut self.current_impl_associated_equalities, (*scope.associated_equalities).clone());
         let previous_types = std::mem::replace(&mut self.ctx.generic_type_params, scope.declaration.type_generics.iter().cloned().collect());
         let previous_consts = std::mem::replace(&mut self.ctx.const_generic_params, scope.declaration.const_generics.iter().cloned().collect());
         let previous_order = std::mem::replace(&mut self.ctx.generic_type_params_ordered, scope.declaration.ordered_generics.clone());
@@ -4272,7 +4295,10 @@ impl VbcCodegen {
             }).map_err(|error| error.with_context(format!("in inherited signature {full_method_name}")))?;
             if let Some(application) = method.implementation.protocol.as_ref()
                 && application.protocol.is_some() {
-                self.default_method_protocols.insert(id, application.clone());
+                self.default_method_origins.insert(id, DefaultMethodOrigin {
+                    application: application.clone(),
+                    equations: method.implementation.associated_equalities.clone(),
+                });
             }
             if let Some((row, slot)) = blanket_slot {
                 self.pending_blanket_rows[row].implementation.methods[slot] = id.0;
@@ -19717,7 +19743,7 @@ impl VbcCodegen {
             self.collect_receiver_protocols(
                 &func.generics, func.generic_where_clause.as_ref(), &caller_generics, &declared_ids,
                 &method_declaration_scope, &mut bounds,
-                self.default_method_protocols.contains_key(&func_info.id).then_some(&func_info),
+                self.default_method_origins.contains_key(&func_info.id).then_some(&func_info),
             );
         }
         self.current_protocol_bounds = bounds;

@@ -1,10 +1,10 @@
 //! Ownership of temporary sums in refutable conditions.
-use super::{CodegenResult, VbcCodegen};
+use super::{CodegenError, CodegenResult, VbcCodegen};
 use crate::codegen::registers::{BindingObservation, PatternAlias};
 use crate::instruction::{Instruction, Reg};
 use crate::types::{TypeKind, TypeRef};
-use verum_ast::{Expr, ExprKind, Pattern, PatternKind, VariantPatternData};
-use verum_common::{List, ResourceDiscipline};
+use verum_ast::{Expr, ExprKind, Ident, Pattern, PatternKind, VariantPatternData};
+use verum_common::{List, ResourceDiscipline, Set};
 
 struct Field {
     name: verum_common::Text,
@@ -27,6 +27,62 @@ impl ConditionalSubject {
 }
 
 impl VbcCodegen {
+    /// Only direct, by-value bindings can take a slot of a retiring sum.
+    /// Record patterns may rename, omit or reorder slots. The scrutinee's
+    /// selected variant owns their positions, irrespective of pattern order.
+    fn conditional_field_bindings<'a>(
+        &self,
+        pattern: &'a Pattern,
+        ty: &TypeRef,
+    ) -> CodegenResult<List<(u32, &'a Ident)>> {
+        fn direct(pattern: &Pattern) -> Option<&Ident> {
+            match &pattern.kind {
+                PatternKind::Ident { name, by_ref: false, subpattern: None, .. } => Some(name),
+                _ => None,
+            }
+        }
+
+        let mut bindings = List::new();
+        match &pattern.kind {
+            PatternKind::Variant { data: Some(VariantPatternData::Tuple(parts)), .. } => {
+                for (index, part) in parts.iter().enumerate() {
+                    if let Some(name) = direct(part) {
+                        bindings.push((index as u32, name));
+                    }
+                }
+            }
+            PatternKind::Record { path, fields, .. }
+            | PatternKind::Variant { path, data: Some(VariantPatternData::Record { fields, .. }) } => {
+                let path = self.resolve_variant_path_alias(&path.to_string().replace("::", "."));
+                let variant = ty.base_type_id().and_then(|id| self.type_by_id(id))
+                    .and_then(|owner| self.scrutinee_variant(owner, &path))
+                    .ok_or_else(|| CodegenError::unsupported_expr(
+                        "variant pattern does not belong to the scrutinee declaration"))?;
+                let mut seen = Set::new();
+                for field in fields {
+                    let index = variant.fields.iter().position(|slot| {
+                        self.ctx.strings.get(slot.name.0 as usize)
+                            .is_some_and(|name| name == field.name.as_str())
+                    }).ok_or_else(|| CodegenError::unsupported_expr(
+                        "variant pattern field does not belong to the selected variant"))?;
+                    if !seen.insert(index) {
+                        return Err(CodegenError::unsupported_expr(
+                            "a variant pattern cannot take the same field twice"));
+                    }
+                    let name = match &field.pattern {
+                        None => Some(&field.name),
+                        Some(part) => direct(part),
+                    };
+                    if let Some(name) = name {
+                        bindings.push((index as u32, name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(bindings)
+    }
+
     /// Keep the evaluated shell in the lexical exit inventory. Both a normal
     /// pattern exit and an early return must release its remaining fields.
     pub(in crate::codegen) fn own_pattern_subject(&mut self, value: Reg, ty: &TypeRef) -> Reg {
@@ -92,35 +148,36 @@ impl VbcCodegen {
                 Instruction::JmpNot { cond: test, offset }
             });
         self.ctx.free_temp(test);
+        let bind_start = self.ctx.instructions.len();
         self.compile_pattern_bind_from_expr(pattern, subject.register, expr, ty.as_ref())?;
         self.exit_scrutinee_type_for_bind(previous);
 
         // A direct owned field can outlive its temporary shell, including an
         // unrestricted record with storage of its own.
-        if subject
+        if let Some(ty) = subject
             .declared
             .as_ref()
-            .is_some_and(|ty| self.can_extract_sum_field(ty))
-            && let PatternKind::Variant {
-                data: Some(VariantPatternData::Tuple(parts)),
-                ..
-            } = &pattern.kind
+            .filter(|ty| self.can_extract_sum_field(ty))
         {
-            for (field, part) in parts.iter().enumerate() {
-                let PatternKind::Ident {
-                    name,
-                    by_ref: false,
-                    subpattern: None,
-                    ..
-                } = &part.kind
-                else {
-                    continue;
-                };
+            // The field and the binding must agree with the actual extraction.
+            // A bare unit pattern, for example, can leave an outer binding
+            // with the same name visible without introducing a new one.
+            let extracted: Set<_> = self.ctx.instructions[bind_start..]
+                .windows(2)
+                .filter_map(|pair| match pair {
+                    [Instruction::GetVariantData { dst: value, variant, field },
+                     Instruction::Mov { dst, src }]
+                        if *variant == subject.register && src == value => Some((*field, *dst)),
+                    _ => None,
+                })
+                .collect();
+            for (field, name) in self.conditional_field_bindings(pattern, ty)? {
                 let Some(binding) = self.ctx.lookup_var(name.as_str()) else {
                     continue;
                 };
                 let reg = binding.reg;
-                if binding.pattern_alias == Some(PatternAlias::Scrutinee)
+                if extracted.contains(&(field, reg))
+                    && binding.pattern_alias == Some(PatternAlias::Scrutinee)
                     && self
                         .ctx
                         .registers
@@ -142,7 +199,7 @@ impl VbcCodegen {
                     subject.fields.push(Field {
                         name: name.name.clone(),
                         register: reg,
-                        field: field as u32,
+                        field,
                         reads,
                     });
                 }

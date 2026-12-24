@@ -88,7 +88,7 @@ impl VbcCodegen {
             if signature.name.name != name.name || signature.is_method() {
                 return Err(invalid());
             }
-            if self.default_method_protocols.get(&id).and_then(|application| application.protocol) != Some(member.owner) {
+            if self.default_method_origins.get(&id).and_then(|origin| origin.application.protocol) != Some(member.owner) {
                 let declaration = source.declaration().map_err(|_| invalid())?;
                 if descriptor
                     .origin_module
@@ -189,9 +189,9 @@ impl VbcCodegen {
                 return true;
             };
             if let Some(owner_proto) = self
-                .default_method_protocols
+                .default_method_origins
                 .get(&candidate_id)
-                .and_then(|app| app.protocol)
+                .and_then(|origin| origin.application.protocol)
             {
                 return owner_proto.0 == wanted.0;
             }

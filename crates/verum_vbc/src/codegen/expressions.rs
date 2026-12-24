@@ -11945,6 +11945,16 @@ impl VbcCodegen {
                     "ranked call requires one consistent type for every local parameter".into()), func.span))?),
             other => other,
         };
+        // A callback bound can still name Self.Item. Use the selected body's
+        // equations for both argument ownership and the emitted call witness.
+        // Keep an already witnessed signature intact, including nominal aliases.
+        let signature = match signature {
+            Some(bound @ crate::TypeRef::Function { .. }) if !crate::mono::witnessed_signature(&bound) => {
+                let resolved = self.current_type_equalities.normalize(self, &bound)?;
+                Some(resolved)
+            }
+            other => other,
+        };
         let parameters = match &signature {
             Some(crate::types::TypeRef::Function { params, .. }) => Some(params),
             _ => None,

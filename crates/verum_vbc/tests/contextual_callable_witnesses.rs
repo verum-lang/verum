@@ -173,6 +173,82 @@ fn consumed_pattern_payloads_can_return_the_selected_callable_result() {
     );
 }
 
+#[test]
+fn default_callback_uses_the_selected_item_even_when_the_method_result_differs() {
+    // B and F are rebound by the method. The implementation's B is Int,
+    // the method's B is Bool, and a different protocol also declares Item.
+    let source = r#"
+        module callback_scope;
+        type Adapter<F> is { produce: F };
+        type Other is protocol { type Item; };
+        implement<F> Other for Adapter<F> { type Item = Bool; }
+        type Producer is protocol {
+            type Item;
+            fn next(&self) -> Self.Item;
+            fn inspect<B, F: fn(&Self.Item) -> B>(&self, test: F) -> B {
+                let value = self.next();
+                test(&value)
+            }
+        };
+        implement<F: fn(Int) -> B, B> Producer for Adapter<F> {
+            type Item = B;
+            fn next(&self) -> B { (self.produce)(41) }
+        }
+        fn produce(n: Int) -> Int { n + 2 }
+        fn accept(value: &Int) -> Bool { *value == 43 }
+        fn foreign(value: &Bool) -> Bool { *value }
+        fn probe() -> Int {
+            let adapter = Adapter { produce: produce };
+            let yes: Bool = adapter.inspect(accept);
+            if yes { 47 } else { 1 }
+        }
+    "#;
+    run(source, 47);
+    let invalid = source.replace("inspect(accept)", "inspect(foreign)");
+    let ast = verum_fast_parser::Parser::new(&invalid).parse_module().unwrap();
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("callback_scope"));
+    compiler.collect_unit_declarations(&[&ast]).unwrap();
+    let error = compiler.compile_unit_items(&[&ast], ItemFailurePolicy::Strict).unwrap_err();
+    let span = error.span.expect("foreign callback operand");
+    assert_eq!(&invalid[span.start as usize..span.end as usize], "foreign", "{error}");
+}
+
+#[test]
+fn a_blanket_default_checks_its_own_item_instead_of_the_triggering_protocols_item() {
+    // Source selects the blanket, but Derived does not inherit Source.Item.
+    let source = r#"
+        module callback_scope;
+        type Source is protocol { type Item; };
+        type Derived is protocol {
+            type Item;
+            fn choose<F: fn(Self.Item) -> Int>(&self, callback: F) -> F { callback }
+        };
+        implement<T: Source> Derived for T { type Item = Bool; }
+        type Cell is { value: Int };
+        implement Source for Cell { type Item = Int; }
+        fn accept(value: Bool) -> Int { if value { 47 } else { 0 } }
+        fn trigger(value: Int) -> Int { value + 4 }
+        fn probe() -> Int {
+            let cell = Cell { value: 43 };
+            let chosen = cell.choose(accept);
+            chosen(true)
+        }
+    "#;
+    run(source, 47);
+
+    // Keep the eventual invocation well-typed for either callback. Only the
+    // bound at choose can reject the callback that takes Source.Item.
+    let invalid = source
+        .replace("choose(accept)", "choose(trigger)")
+        .replace("chosen(true)", "chosen(43)");
+    let ast = verum_fast_parser::Parser::new(&invalid).parse_module().unwrap();
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("callback_scope"));
+    compiler.collect_unit_declarations(&[&ast]).unwrap();
+    let error = compiler.compile_unit_items(&[&ast], ItemFailurePolicy::Strict).unwrap_err();
+    let span = error.span.expect("trigger callback operand");
+    assert_eq!(&invalid[span.start as usize..span.end as usize], "trigger", "{error}");
+}
+
 fn pattern_payloads(callback: &str, call: &str, argument: &str) {
     for (shape, make, pattern) in [
         ("(T)", "((self.produce)(41))", "(item)"),

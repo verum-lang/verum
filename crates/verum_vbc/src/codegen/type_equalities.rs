@@ -315,19 +315,29 @@ impl VbcCodegen {
         // A materialized default retains the protocol application in which its
         // signature was written. Resolve Self's members through that hierarchy
         // before considering homonymous assignments on the concrete receiver.
-        let qualify = |application: TypeRef| {
+        let qualify = |application: TypeRef, target: &TypeRef| {
             let mut bounds = verum_common::Map::new();
             bounds.insert(receiver.clone(), List::from_single(application.into()));
-            self.qualify_bound_projections(ty, &bounds)
+            self.qualify_bound_projections(target, &bounds)
         };
-        let normalize = |qualified: &TypeRef| {
-            let normalized = DeclarationEqualities::default().normalize(self, qualified).ok()?;
+        let normalize = |qualified: &TypeRef, equations: DeclarationEqualities| {
+            let normalized = equations.normalize(self, qualified).ok()?;
             super::formal_parameters::resolved(&normalized, &function.type_param_ids, 0)
                 .then_some(normalized)
         };
-        if let Some(application) = self.default_method_protocols.get(&function.id) {
-            let qualified = qualify(self.declared_protocol_application(application)?)?;
-            if qualified != *ty { return normalize(&qualified); }
+        if let Some(origin) = self.default_method_origins.get(&function.id) {
+            let application = self.declared_protocol_application(&origin.application)?;
+            let qualified = qualify(application.clone(), ty)?;
+            // A nominal descriptor can express Item = T for Wrapper<T>, but
+            // not Item = B for Wrapper<F> where F: fn(A) -> B. Interpret the
+            // qualified default with the same owner slots as its body, before
+            // substituting either the caller's types or shadowing method slots.
+            if qualified != *ty || !origin.equations.is_empty() {
+                let equations = self.qualified_implementation_equalities(
+                    &origin.equations, |member| qualify(application.clone(), member),
+                ).ok()?;
+                return normalize(&qualified, equations);
+            }
         }
         let Some(parent) = descriptor.parent_type.and_then(|id| self.type_by_id(id))
             else { return unrefined(); };
@@ -356,8 +366,8 @@ impl VbcCodegen {
                 }
                 selected = Some(application);
             }
-            let qualified = qualify(selected?)?;
-            return normalize(&qualified);
+            let qualified = qualify(selected?, ty)?;
+            return normalize(&qualified, DeclarationEqualities::default());
         }
         if source.origin_module() != owner { return None; }
         let ImplKind::Protocol { for_type, .. } = &implementation.kind else { return None; };
@@ -400,14 +410,24 @@ impl VbcCodegen {
         receiver: &super::ImplReceiverWitness,
         scope: &std::collections::HashMap<String, u16>,
     ) -> CodegenResult<List<(TypeRef, TypeRef)>> {
+        let substitution = self.implementation_value_scope(implementation, scope)?;
+        let ids = Self::ordered_generic_param_ids(scope, &Default::default());
+        self.declaration_member_equations(implementation, receiver, scope, &ids, &substitution)
+    }
+
+    pub(super) fn declaration_member_equations(
+        &self, implementation: &verum_ast::decl::ImplDecl,
+        receiver: &super::ImplReceiverWitness,
+        scope: &std::collections::HashMap<String, u16>,
+        ids: &[crate::types::TypeParamId],
+        substitution: &super::source_substitution::SourceTypeSubstitution,
+    ) -> CodegenResult<List<(TypeRef, TypeRef)>> {
         use super::formal_parameters::DeclarationTypeScope;
         use verum_ast::decl::ImplItemKind;
-        let substitution = self.implementation_value_scope(implementation, scope)?;
         let declaration = DeclarationTypeScope {
             owner: self.ctx.current_source_module.as_deref().unwrap_or(&self.config.module_name),
-            substitution: &substitution, receiver: Some(receiver),
+            substitution, receiver: Some(receiver),
         };
-        let ids = Self::ordered_generic_param_ids(scope, &Default::default());
         let mut equations = List::new();
         for item in self.selected_impl_items(implementation)? {
             let ImplItemKind::Type { name, ty, type_params } = &item.kind else { continue; };
@@ -418,7 +438,7 @@ impl VbcCodegen {
                 return Err(invalid("associated implementation equation has no declared receiver"));
             }
             let target = self.semantic_formal_type_in_declaration(
-                ty, scope, &ids, &Default::default(), &declaration,
+                ty, scope, ids, &Default::default(), &declaration,
             ).ok_or_else(|| invalid("associated implementation equation has no declared target"))?;
             equations.push((TypeRef::AssociatedProjection {
                 base: Box::new(receiver.ty.clone()), qualifier: None,
@@ -428,18 +448,25 @@ impl VbcCodegen {
         Ok(equations)
     }
 
-    pub(super) fn implementation_equalities(&self) -> CodegenResult<DeclarationEqualities> {
-        let mut members = self.current_impl_associated_equalities.clone();
-        if self.current_deferred_impl.is_some() {
-            for (subject, target) in self.current_impl_associated_equalities.iter() {
-                if let Some(qualified) = self.deferred_protocol_result(subject.clone())
-                    && qualified != *subject
-                {
-                    members.push((qualified, target.clone()));
-                }
+    fn qualified_implementation_equalities(
+        &self,
+        equations: &List<(TypeRef, TypeRef)>,
+        qualify: impl Fn(&TypeRef) -> Maybe<TypeRef>,
+    ) -> CodegenResult<DeclarationEqualities> {
+        let mut members = equations.clone();
+        for (subject, target) in equations {
+            if let Some(qualified) = qualify(subject)
+                && qualified != *subject
+            {
+                members.push((qualified, target.clone()));
             }
         }
         DeclarationEqualities::with_members(self, members)
+    }
+
+    pub(super) fn implementation_equalities(&self) -> CodegenResult<DeclarationEqualities> {
+        self.qualified_implementation_equalities(&self.current_impl_associated_equalities,
+            |member| self.deferred_protocol_result(member.clone()))
     }
 
     pub(super) fn deferred_protocol_result(&self, ty: TypeRef) -> Maybe<TypeRef> {

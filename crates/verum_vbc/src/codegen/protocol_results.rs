@@ -286,7 +286,7 @@ impl VbcCodegen {
         self.bind_associated_equations(retained, None, &scope, &declaration, bindings)?;
         // A protocol default also needs the selected row's protocol arguments.
         // Its method equations are opened in bind_overloaded_method_equations.
-        if descriptor.source_signature.is_some() && !self.default_method_protocols.contains_key(&function.id) {
+        if descriptor.source_signature.is_some() && !self.default_method_origins.contains_key(&function.id) {
             self.bind_signature_equations(function, descriptor, &declaration, bindings)?;
         }
         Some(())
@@ -347,7 +347,7 @@ impl VbcCodegen {
         let source = descriptor.source_signature.as_ref()?;
         if source.generics.is_empty() && source.generic_where_clause.is_none() { return Some(()); }
         let mut substitution = super::source_substitution::SourceTypeSubstitution::default();
-        let owner = if let Some(protocol) = self.default_method_protocols.get(&function.id).and_then(|application| application.protocol) {
+        let owner = if let Some(protocol) = self.default_method_origins.get(&function.id).and_then(|origin| origin.application.protocol) {
             let declaration = self.type_by_id(protocol)?;
             let arguments = &row.application.as_ref()?.arguments;
             if protocol != TypeId(row.protocol.0) || declaration.type_params.len() != arguments.len() { return None; }

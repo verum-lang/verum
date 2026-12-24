@@ -163,6 +163,9 @@ pub(super) struct ReturnUseCapture {
     pub unhandled: bool,
     pub transferred: bool,
     pub call_transferred: bool,
+    /// The typed invocation must itself produce the returned slot. Operand
+    /// transfers, including those of nested calls, cannot certify the result.
+    typed_call: Maybe<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -381,6 +384,11 @@ impl ValueUseRecorder {
     pub(super) fn observe_with_role(
         &mut self, instruction: &Instruction, index: usize, role: OperandRole,
     ) {
+        if let Instruction::CallClosureTyped { .. } = instruction
+            && let Some(capture) = self.return_use_capture.last_mut()
+        {
+            capture.typed_call = Some(index);
+        }
         self.capture_return_inputs(instruction, role);
         match instruction {
             Instruction::Mov { dst, src } => {
@@ -1560,9 +1568,36 @@ impl super::VbcCodegen {
         });
     }
 
-    /// Transfer a direct affine local or a fresh aggregate whose owning stores
-    /// already consumed their inputs. Unproven selected results and calls remain
-    /// refused. Both routes discharge the remaining lexical locals on this edge.
+    /// A typed invocation checks its complete signature against the actual
+    /// callable producer, including caller witnesses. Accept only its own
+    /// by-value output, with no later conversion or alternative result edge.
+    fn owns_typed_call_result(
+        &self, expr: &verum_ast::Expr, source: Reg, index: usize, declared: &TypeRef,
+    ) -> bool {
+        let verum_ast::ExprKind::Call { args, .. } = &Self::normalized_place(expr).kind else {
+            return false;
+        };
+        let Some(Instruction::CallClosureTyped { dst, args: operands, type_ref, .. }) =
+            self.ctx.instructions.get(index) else { return false; };
+        let TypeRef::Function { is_async: false, params, return_type, .. } = type_ref else {
+            return false;
+        };
+        let end = self.ctx.instructions.len();
+        *dst == source && index + 1 == end && !self.ctx.has_label_in_instruction_range(end, end)
+            && self.ctx.registers.emits_owned_parameter_calls
+            && params.len() == args.len() && params.len() == usize::from(operands.count)
+            && return_type.as_ref() == declared && self.declared_type_in_scope(type_ref)
+            && self.parameter_ownership(Some(declared), None)
+                .is_ok_and(|ownership| ownership == ParameterOwnership::Value)
+            && params.iter().zip(args).all(|(expected, arg)| {
+                self.declared_expression_result(arg, None, 0, 0)
+                    .is_some_and(|actual| self.same_body_declaration_type(expected, &actual))
+            })
+    }
+
+    /// Transfer a direct affine local, a fresh aggregate whose stores consumed
+    /// their inputs, or the verified result slot of a typed invocation.
+    /// Each route discharges remaining lexical locals on this edge.
     /// No native destructor is enabled here.
     pub(super) fn emit_direct_affine_return(
         &mut self,
@@ -1598,11 +1633,12 @@ impl super::VbcCodegen {
             binding.reg == source && fact.is_some_and(|fact| fact.id == binding.binding_id)
         });
         let direct_local = exact_local && self.consumes_named_place(expr, source);
-        // A consumed argument cannot establish a resource-bearing result.
-        // An unrestricted result needs no resource handoff of its own, but
-        // still leaves the remaining lexical locals to clean up on this edge.
+        // An unrestricted result needs no resource handoff of its own.
+        // A consumed argument alone cannot establish a resource-bearing result.
         let supported_temporary = capture.transferred && !unproved_handoff && fact.is_none()
-            && (!capture.call_transferred || declared_discipline == Some(ResourceDiscipline::Unrestricted));
+            && (!capture.call_transferred || declared_discipline == Some(ResourceDiscipline::Unrestricted)
+                || capture.typed_call.zip(declared.as_ref()).is_some_and(|(index, ty)|
+                    self.owns_typed_call_result(expr, source, index, ty)));
         let unsupported = if !direct_local && !supported_temporary {
             Some(verum_common::Text::from("the selected result has no proved ownership handoff"))
         } else if self.ctx.has_pending_defers() {

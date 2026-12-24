@@ -471,6 +471,115 @@ fn make(counter: &mut Count) -> Watch {
 }
 
 #[test]
+fn typed_callback_returns_its_own_affine_value_after_consuming_a_pattern_payload() {
+    for (shape, make, pattern) in [
+        ("(Watch, Watch)", "(extra, selected)", "(_, held)"),
+        (
+            "{ extra: Watch, payload: Watch }",
+            "{ extra, payload: selected }",
+            "{ payload: held, .. }",
+        ),
+        (
+            "{ extra: Watch, held: Watch }",
+            "{ extra, held: selected }",
+            "{ held, extra: _ }",
+        ),
+    ] {
+        let source = r#"
+type Slot is Empty | Full$SHAPE;
+fn supply(counter: &mut Count) -> Slot {
+    let extra = Watch { counter, digit: 4 };
+    let selected = Watch { counter, digit: 2 };
+    Slot.Full$MAKE
+}
+fn replace(held: Watch, counter: &mut Count) -> Watch {
+    Watch { counter, digit: 3 }
+}
+fn make(counter: &mut Count, apply: fn(Watch, &mut Count) -> Watch) -> Watch {
+    let retained = Watch { counter, digit: 1 };
+    if let Slot.Full$PATTERN = supply(counter) {
+        return (apply(held, counter));
+    }
+    panic("missing payload")
+}
+fn probe() -> Int {
+    let mut counter = Count { value: 0 };
+    {
+        let received = make(&mut counter, replace);
+        if counter.value != 241 { return -1; }
+        if received.digit != 3 { return -2; }
+    }
+    counter.value
+}
+"#
+        .replace("$SHAPE", shape)
+        .replace("$MAKE", make)
+        .replace("$PATTERN", pattern);
+        for bootstrap in [false, true] {
+            assert_eq!(run(&source, bootstrap), 2413, "{pattern}, bootstrap={bootstrap}");
+        }
+    }
+}
+
+#[test]
+fn a_typed_callback_cannot_consume_a_named_field_still_owned_by_its_scrutinee() {
+    for (drop_impl, subject) in [
+        ("", "existing"),
+        ("", "supply(counter) && observed(&held)"),
+        ("implement Drop for Slot { fn drop(&mut self) {} }", "supply(counter)"),
+    ] {
+        let source = format!(r#"
+type Slot is Empty | Full {{ value: Watch }};
+{drop_impl}
+fn supply(counter: &mut Count) -> Slot {{
+    Slot.Full {{ value: Watch {{ counter, digit: 2 }} }}
+}}
+fn observed(held: &Watch) -> Bool {{ held.digit == 2 }}
+fn make(existing: Slot, counter: &mut Count, apply: fn(Watch) -> Watch) -> Watch {{
+    if let Slot.Full {{ value: held }} = {subject} {{ return apply(held); }}
+    panic("empty")
+}}
+"#);
+        for bootstrap in [false, true] {
+            let error = compile(&source, bootstrap)
+                .err()
+                .expect("the scrutinee retains the field");
+            assert!(error.contains("still owned by the scrutinee"), "{source}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_typed_callback_cannot_certify_another_return_producer() {
+    for source in [
+        r#"
+fn make(held: Watch, apply: fn(Int) -> Watch) -> Watch { return apply(held); }
+"#,
+        r#"
+fn make<T, U>(held: T, apply: fn(T) -> T) -> U { return apply(held); }
+"#,
+        r#"
+type Outcome is Ready(Watch) | Failed(Int);
+fn make(held: Watch, apply: fn(Watch) -> Watch) -> Outcome {
+    return Outcome.Ready(apply(held));
+}
+"#,
+        r#"
+fn make(held: Watch, other: Watch, apply: fn(Watch) -> Watch, flag: Bool) -> Watch {
+    return if flag { apply(held) } else { apply(other) };
+}
+"#,
+    ] {
+        for bootstrap in [false, true] {
+            let error = compile(source, bootstrap)
+                .err()
+                .expect("only the exact typed result slot can leave the function");
+            assert!(error.contains("affine return"), "{source}: {error}");
+        }
+    }
+}
+
+#[test]
 fn returned_nested_scope_does_not_resolve_departed_names_as_outer_affine_bindings() {
     let source = r#"
 type Outcome is Ready(Watch) | Failed(Int);
