@@ -230,20 +230,20 @@ public type PosInt is Int{> 0};
 public type Dim is USize{> 0};
 
 // =============================================================================
-// Substantive constants theorems (SMT-discharged)
+// Bounds on the exported binary64 values
 // =============================================================================
 
-/// Pi is approximately 3 (integer approximation: 3 > 0).
+/// The stored circular constant lies strictly between consecutive millionths.
 theorem pi_positive()
-    ensures 3 > 0
+    ensures PI > 3.141592 && PI < 3.141593
     proof by auto;
 
-/// Euler's number is approximately 2 (integer: 2 > 0).
+/// Bound the stored base of the natural logarithm.
 theorem e_positive()
-    ensures 2 > 0
+    ensures E > 2.718281 && E < 2.718282
     proof by auto;
 
-/// The golden ratio is approximately 1 (integer: 1 > 0).
+/// Bound the stored golden ratio.
 theorem golden_ratio_positive()
-    ensures 1 > 0
+    ensures PHI > 1.618033 && PHI < 1.618034
     proof by auto;

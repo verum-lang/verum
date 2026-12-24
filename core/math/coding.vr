@@ -32,11 +32,8 @@
 // ```
 //
 
-// # Known toolchain blockers (2026-07-10)
-// Loop sweeps over these functions currently trip VBC interpreter defects
-// (repro/uhm_call_arg_result_aliasing.vr, repro/uhm_loop_local_slot_aliasing.vr);
-// semantics of every function below is verified by the exhaustive external
-// oracle (128-word sweep, 112 single-bit flips, 16 encode round-trips).
+// The exhaustive test compares all 128 received words with every encoded
+// center and checks decoding, correction and the weight distribution.
 //
 
 // =============================================================================
@@ -177,18 +174,36 @@ public fn hamming_codewords() -> List<Int> {
 }
 
 // =============================================================================
-// Theorems (SMT-checkable arithmetic facts of the construction)
+// Properties of the actual code and decoder
 // =============================================================================
 
-/// Perfect-code tiling: 16 codewords x radius-1 balls of size 8 tile F_2^7.
-/// (Mask-level facts H1|H2|H3 = 127 and H1&H2&H3 = 64 are checked by the
-/// executable oracle; the SMT bridge has no bitwise semantics yet — V-L8.)
-theorem hamming7_perfect_tiling()
-    ensures 16 * (1 + 7) == 128
+/// Every received word has a codeword at distance at most one, and every
+/// codeword within that radius is exactly the decoder's choice.
+theorem hamming7_perfect_tiling(w: Int, center: Int)
+    requires w >= 0 && w < 128 && center >= 0 && center < 128
+    ensures hamming_correct(w) >= 0 && hamming_correct(w) < 128
+    ensures hamming_is_codeword(hamming_correct(w))
+    ensures hamming_weight(w ^ hamming_correct(w)) <= 1
+    ensures !hamming_is_codeword(center) || hamming_weight(w ^ center) > 1 || hamming_correct(w) == center
     proof by auto;
 
-/// Weight census of the code: 1 + 7 + 7 + 1 = 16 (empty word, Fano lines,
-/// their complements, the all-ones word).
+/// Enumerate the kernel of the parity check independently of the encoder.
+fn hamming7_weight_count(weight: Int) -> Int {
+    let mut w = 0;
+    let mut count = 0;
+    while w < 128 {
+        if hamming_is_codeword(w) && hamming_weight(w) == weight {
+            count += 1;
+        }
+        w += 1;
+    }
+    count
+}
+
+/// The complete weight distribution, including the empty classes.
 theorem hamming7_weight_census()
-    ensures 1 + 7 + 7 + 1 == 16
+    ensures hamming7_weight_count(0) == 1 && hamming7_weight_count(1) == 0
+    ensures hamming7_weight_count(2) == 0 && hamming7_weight_count(3) == 7
+    ensures hamming7_weight_count(4) == 7 && hamming7_weight_count(5) == 0
+    ensures hamming7_weight_count(6) == 0 && hamming7_weight_count(7) == 1
     proof by auto;
