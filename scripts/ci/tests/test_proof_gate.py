@@ -1,7 +1,9 @@
 """Exercise the stdlib proof ratchet with both CLI summary formats."""
 import contextlib
+import copy
 import importlib.util
 import io
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +14,10 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("proof_gate", Path(__file__).parents[1] / "proof_gate.py")
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
+math_spec = importlib.util.spec_from_file_location("math_gate", Path(spec.origin).with_name("check_math_obligations.py"))
+math_gate = importlib.util.module_from_spec(math_spec)
+with patch.dict(sys.modules, {"proof_gate": gate}):
+    math_spec.loader.exec_module(math_gate)
 
 
 def verify(text, code=0):
@@ -22,6 +28,134 @@ def current(proved=0, tactics=0, assumed=0, admitted=0, failed=0, timeout=0, ski
     return (f"Summary: {proved} proved, {tactics} tactic-checked, {assumed} assumed, "
             f"{admitted} admitted, {failed} failed, {timeout} timeout, "
             f"{skipped} skipped, {without} without obligations")
+
+
+class MathEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.required = {"proved": ("safe",), "tactic_checked": ("theorem bounds",)}
+        self.data = {
+            "total_functions": 3, "proved": 1, "failed": 0, "tactic_checked": 1,
+            "no_obligations": 1, "timeout": 0, "skipped": 0, "admitted": 0, "assumed": 0,
+            "results": [
+                {"function": "safe", "status": "proved"},
+                {"function": "theorem bounds", "status": "tactic_checked"},
+                {"function": "other", "status": "no_obligations"},
+            ],
+        }
+        self.original = verify(current(proved=1, tactics=1, without=1))
+
+    def test_same_totals_cannot_hide_a_change_of_obligation_or_evidence(self):
+        def validate(data):
+            return math_gate.check_evidence(data, self.original, self.required)
+
+        baseline = validate(self.data)
+        self.data["results"].reverse()
+        self.assertEqual(validate(self.data), baseline)
+        for name in ("missing", "other", ""):
+            data = copy.deepcopy(self.data)
+            data["results"][1]["function"] = name
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate(data)
+        self.data["results"][1]["status"] = "proved"
+        self.data["results"][0]["status"] = "tactic_checked"
+        with self.assertRaises(ValueError):
+            validate(self.data)
+
+    def test_mutation_requires_its_own_counterexample_and_unchanged_siblings(self):
+        original = math_gate.check_evidence(self.data, self.original, self.required)
+        self.data.update(tactic_checked=0, failed=1)
+        prefix = "unproved goal: counterexample in signed 64-bit source arithmetic"
+        self.data["results"][1].update(status="failed", counterexample=f"{prefix} (y = -1, x = 0)")
+        report = verify(current(proved=1, failed=1, without=1), 105)
+
+        def validate(data):
+            return math_gate.check_evidence(data, report, self.required, original,
+                                            ("theorem bounds", "counterexample"))
+        self.assertEqual(validate(self.data)["theorem bounds"], "failed")
+        for model in ("no counterexample available", "Counterexample: x = 0", f"{prefix} ()",
+                      f"{prefix} (x = unknown)", f"{prefix} (x = 0, x = 1)",
+                      f"{prefix} (x = 9223372036854775808)", f"{prefix} (x = 1, )"):
+            self.data["results"][1]["counterexample"] = model
+            with self.subTest(model=model), self.assertRaises(ValueError):
+                validate(self.data)
+        self.data["results"][1]["counterexample"] = f"{prefix} (x = 42, y = -9223372036854775808)"
+        self.assertEqual(validate(self.data)["theorem bounds"], "failed")
+        for index, change in [(0, {"counterexample": "counterexample"}), (1, {"status": "inconclusive"}),
+                              (1, {"diagnostic": "inconclusive"}),
+                              (1, {"counterexample": None}), (2, {"function": "substitute"})]:
+            data = copy.deepcopy(self.data)
+            data["results"][index].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate(data)
+        for field, value in [("total_functions", 4), ("no_obligations", 2), ("failed", True)]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate({**self.data, field: value})
+        with self.assertRaises(ValueError):
+            validate({**self.data, "results": self.data["results"][:-1]})
+
+    def test_body_mutation_needs_bindings_and_a_division_failure_in_the_same_model(self):
+        original = math_gate.check_evidence(self.data, self.original, self.required)
+        self.data.update(proved=0, failed=1)
+        report = verify(current(tactics=1, failed=1, without=1), 105)
+        violation = "Violates: divisor is non-zero (division by zero)"
+
+        def validate(model):
+            self.data["results"][0].update(status="failed", counterexample=model)
+            return math_gate.check_evidence(self.data, report, self.required, original,
+                                            ("safe", "division by zero"))
+
+        for bindings in ("  interval = 0\n  layers = 3", "  layers = 4\n  interval = 0", "  group = 1"):
+            model = f"Counterexample:\n{bindings}\n\n{violation}\n"
+            self.assertEqual(validate(model)["safe"], "failed")
+        for model in ("division by zero", violation, f"Counterexample:\n\n{violation}",
+                      f"Counterexample:\n  group = unknown\n\n{violation}",
+                      "Counterexample:\n  interval = 0\n\nViolates: integer overflow",
+                      "Counterexample:\n  interval = 0\n\nHint: check for division by zero"):
+            with self.subTest(model=model), self.assertRaises(ValueError):
+                validate(model)
+
+    def test_failed_run_preserves_its_exact_input_and_never_reuses_a_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            relative = Path("core/math/advanced.vr")
+            source = root / relative
+            source.parent.mkdir(parents=True)
+            source.write_bytes((Path(gate.ROOT) / relative).read_bytes())
+            record = root / "advanced-original"
+            proc = subprocess.CompletedProcess(["verum"], 1, "", "verification interrupted")
+            with patch.object(math_gate.subprocess, "run", return_value=proc) as run:
+                with self.assertRaises(SystemExit):
+                    math_gate.verify("verum", root, relative, record=record)
+                self.assertEqual(run.call_args.args[0][-1], record / "report.json")
+                self.assertEqual((record / relative.name).read_bytes(), source.read_bytes())
+                process = json.loads((record / "process.json").read_text(encoding="utf-8"))
+                self.assertEqual((process["returncode"], process["stderr"]), (1, proc.stderr))
+                with self.assertRaises(FileExistsError):
+                    math_gate.verify("verum", root, relative, record=record)
+                run.assert_called_once()
+
+    def test_timeout_is_preserved_but_never_accepted_as_a_counterexample(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            relative = Path("core/math/advanced.vr")
+            record = root / "advanced-mutation"
+            timeout = subprocess.TimeoutExpired(["verum"], 120, output=b"partial\xe2", stderr=b"timed out")
+            with patch.object(math_gate.subprocess, "run", side_effect=timeout):
+                with self.assertRaisesRegex(SystemExit, "verify exceeded 120s"):
+                    math_gate.verify("verum", Path(gate.ROOT), relative, self.required,
+                                     ("record_segments", "division by zero"), record=record)
+            process = json.loads((record / "process.json").read_text(encoding="utf-8"))
+            self.assertIsNone(process["returncode"])
+            self.assertEqual(process["timeout_seconds"], 120)
+            self.assertEqual(process["stdout"], "partial\ufffd")
+            self.assertEqual(process["stderr"], "timed out")
+
+    def test_every_reviewed_theorem_has_a_mutation(self):
+        self.assertEqual(math_gate.CASES.keys(), math_gate.REQUIRED.keys())
+        for module, required in math_gate.REQUIRED.items():
+            targets = {case[0] for case in math_gate.CASES[module]}
+            self.assertLessEqual(set(required["tactic_checked"]), targets)
+            self.assertLessEqual(targets, set(required["tactic_checked"] + required["proved"]))
 
 
 class ProofGateTests(unittest.TestCase):
