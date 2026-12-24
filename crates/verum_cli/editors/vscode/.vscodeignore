@@ -1,7 +1,7 @@
 .vscode/**
 .vscode-test/**
 src/**
-node_modules/**
+tests/**
 *.map
 tsconfig.json
 AGENTS.md

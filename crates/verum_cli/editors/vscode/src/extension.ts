@@ -1,4 +1,3 @@
-import * as path from "path";
 import * as vscode from "vscode";
 import {
   LanguageClient,
@@ -8,6 +7,10 @@ import {
 } from "vscode-languageclient/node";
 
 let client: LanguageClient | undefined;
+let active = false;
+let restart: Promise<void> | undefined;
+let traceChannel: vscode.LogOutputChannel | undefined;
+let watcher: vscode.FileSystemWatcher | undefined;
 let statusBar: vscode.StatusBarItem;
 
 export function activate(context: vscode.ExtensionContext) {
@@ -31,12 +34,17 @@ export function activate(context: vscode.ExtensionContext) {
     return;
   }
 
-  startLanguageServer(context);
+  active = true;
+  startLanguageServer();
 
   // Commands
   context.subscriptions.push(
     vscode.commands.registerCommand("verum.restartServer", () => {
-      deactivate().then(() => startLanguageServer(context));
+      if (!active) return;
+      restart ??= stopLanguageServer()
+        .then(() => { if (active) startLanguageServer(); })
+        .finally(() => { restart = undefined; });
+      return restart;
     })
   );
 
@@ -78,7 +86,7 @@ export function activate(context: vscode.ExtensionContext) {
   );
 }
 
-function startLanguageServer(context: vscode.ExtensionContext) {
+function startLanguageServer() {
   // Try to find verum in PATH, then in known locations
   const serverCommand = findVerumBinary();
 
@@ -98,31 +106,35 @@ function startLanguageServer(context: vscode.ExtensionContext) {
   const config = vscode.workspace.getConfiguration("verum");
   const trace = config.get<string>("trace.server", "off");
 
+  watcher = vscode.workspace.createFileSystemWatcher("**/*.vr");
+  if (trace !== "off") {
+    traceChannel = vscode.window.createOutputChannel("Verum LSP Trace", { log: true });
+  }
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "verum" }],
     synchronize: {
-      fileEvents: vscode.workspace.createFileSystemWatcher("**/*.vr"),
+      fileEvents: watcher,
     },
     outputChannelName: "Verum Language Server",
-    traceOutputChannel:
-      trace !== "off"
-        ? vscode.window.createOutputChannel("Verum LSP Trace")
-        : undefined,
+    traceOutputChannel: traceChannel,
   };
 
-  client = new LanguageClient(
+  const next = new LanguageClient(
     "verum",
     "Verum Language Server",
     serverOptions,
     clientOptions
   );
 
-  client.start().then(
+  client = next;
+  void next.start().then(
     () => {
+      if (client !== next) return;
       statusBar.text = "$(check) Verum";
       statusBar.tooltip = "Verum Language Server running";
     },
     (err: Error) => {
+      if (client !== next) return;
       statusBar.text = "$(error) Verum";
       statusBar.tooltip = `Failed to start: ${err.message}`;
       vscode.window.showErrorMessage(
@@ -131,8 +143,6 @@ function startLanguageServer(context: vscode.ExtensionContext) {
       );
     }
   );
-
-  context.subscriptions.push(client);
 }
 
 function findVerumBinary(): string {
@@ -145,8 +155,21 @@ function findVerumBinary(): string {
 }
 
 export async function deactivate(): Promise<void> {
-  if (client) {
-    await client.stop();
-    client = undefined;
+  active = false;
+  await restart;
+  await stopLanguageServer();
+}
+
+async function stopLanguageServer(): Promise<void> {
+  const previous = client;
+  client = undefined;
+  watcher?.dispose();
+  watcher = undefined;
+  const channel = traceChannel;
+  traceChannel = undefined;
+  try {
+    await previous?.dispose();
+  } finally {
+    channel?.dispose();
   }
 }

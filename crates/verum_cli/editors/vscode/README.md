@@ -52,7 +52,7 @@ both extensions register the same language and file extension.
 ## Requirements
 
 - Verum toolchain installed (`verum --version`)
-- VS Code 1.75.0 or higher
+- VS Code 1.150.0 or higher
 
 ## Configuration
 

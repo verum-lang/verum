@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "publisher": "verum-lang",
   "engines": {
-    "vscode": "^1.75.0"
+    "vscode": "^1.150.0"
   },
   "categories": [
     "Programming Languages",
@@ -125,14 +125,14 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile",
-    "test": "node ./out/test/runTest.js"
+    "test": "node --test tests/lifecycle.test.cjs"
   },
   "devDependencies": {
-    "@types/node": "^18.0.0",
-    "@types/vscode": "^1.75.0",
-    "typescript": "^5.0.0"
+    "@types/node": "^26.6.12",
+    "@types/vscode": "^1.150.0",
+    "typescript": "^7.1.2"
   },
   "dependencies": {
-    "vscode-languageclient": "^8.1.0"
+    "vscode-languageclient": "^12.0.0"
   }
 }
