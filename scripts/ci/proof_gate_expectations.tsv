@@ -71,7 +71,6 @@ core/math/number_theory.vr	clean	24	0
 core/math/open_question.vr	failures	8	1
 core/math/operad.vr	clean	13	0
 core/math/rag.vr	unverifiable	0	0
-core/math/random.vr	unverifiable	0	0
 core/math/s_definable/class_s_s.vr	failures	1	2
 core/math/s_definable/lemma_3_4.vr	failures	0	1
 core/math/simple.vr	clean	38	0
@@ -83,6 +82,8 @@ core/math/tactics.vr	clean	60	0
 core/math/tensor.vr	unverifiable	0	0
 core/math/topology.vr	clean	30	0
 core/meta/oracle.vr	clean	9	0
+# b9efff543 moved core/math/random.vr here. Keep the same historical floor.
+core/random/deterministic.vr	unverifiable	0	0
 core/theory_interop/core.vr	unverifiable	0	0
 core/verify/kernel_v0/context.vr	clean	1	0
 core/verify/kernel_v0/lemmas/beta.vr	failures	1	1

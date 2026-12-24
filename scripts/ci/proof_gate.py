@@ -8,7 +8,8 @@ check is not an independent proof. Never count assumed, admitted, skipped
 or obligation-free entries as successful verification.
 
 Use --seed to write an initial manifest or tighten one after a clean run.
---strict adds a release check of named source goals against CLI exports.
+--strict checks the manifest, theorem-bearing files and explicit callable contracts.
+--inventory lists explicit source contracts separately without running a verifier.
 --output records per-file verdicts and input identities even on regressions.
 Exit codes: 0 pass, 1 regression, 2 harness error.
 """
@@ -84,7 +85,7 @@ def input_identities(binary, manifest):
     if errors:
         raise ValueError("; ".join(errors))
     return {
-        "verum_sha256": digest_file(Path(binary)),
+        "verum_sha256": digest_file(Path(binary)) if binary else None,
         "manifest_sha256": digest_file(Path(manifest)),
         "core_sha256": hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
     }, {"core/" + rel: digest for rel, digest in files.items()}
@@ -106,6 +107,200 @@ def source_goals(source):
             word = ""
         previous = word
     return names
+
+
+def contract_goals(source):
+    """Find explicit function and method contracts and named axioms.
+
+    This independent inventory is lexical. It follows simple local refinement
+    aliases but does not infer contracts from mounted types, calls, generated
+    items or verification conditions in bodies.
+    Keep implementation identity in the label so a free function (or a method
+    on a different receiver) cannot stand in for a missing method export.
+    """
+    words = [value for _, value in tokens(source)]
+    end, stack = {}, []
+    for i, word in enumerate(words):
+        if word in ("(", "[", "{"):
+            stack.append(i)
+        elif word in (")", "]", "}"):
+            end[stack.pop()] = i
+
+    def group_tail(i, stop):
+        """Skip optional generics, including nested function-type arguments."""
+        if i >= stop or words[i] != "<":
+            return i
+        level = 1
+        i += 1
+        while i < stop and level:
+            if words[i] == "<":
+                level += 1
+            elif words[i] == ">" and words[i - 1] != "-":
+                level -= 1
+            i = end.get(i, i) + 1
+        return i
+
+    def local_aliases():
+        """Resolve direct, file-local type aliases, independent of source order."""
+        aliases, derived = set(), {}
+        i = 0
+        while i < len(words):
+            if (i + 4 < len(words) and words[i] == "type" and words[i + 2] == "is"
+                    and words[i + 1].isidentifier()):
+                name, base = words[i + 1], words[i + 3]
+                tail = i + 4
+                if base == "(" and end[i + 3] == i + 5:
+                    base, tail = words[i + 4], i + 6
+                if base.isidentifier() and base != "protocol" and tail < len(words):
+                    if words[tail] == ";":
+                        derived.setdefault(base, []).append(name)
+                    elif words[tail] == "where" or (words[tail] == "{"
+                            and words[end[tail] + 1:end[tail] + 2] == [";"]):
+                        aliases.add(name)
+            i = end.get(i, i) + 1
+        pending = list(aliases)
+        while pending:
+            for name in derived.get(pending.pop(), ()):
+                if name not in aliases:
+                    aliases.add(name)
+                    pending.append(name)
+        return aliases
+
+    aliases = local_aliases()
+
+    def local_refinement(i):
+        return (words[i] in aliases and words[i - 1] != "."
+                and words[i + 1:i + 2] != ["."])
+
+    def refined_parameters(i):
+        # verify checks satisfiability even if the only precondition is a
+        # parameter refinement. Skip patterns and attributes before ':'.
+        stop, i = end[i], i + 1
+        while i < stop:
+            if words[i] != ":":
+                i = end.get(i, i) + 1
+                continue
+            i += 1
+            level = 0
+            while i < stop:
+                word = words[i]
+                if word == "," and not level:
+                    break
+                if word in ("<", "(", "["):
+                    level += 1
+                elif word in (")", "]") or word == ">" and words[i - 1] != "-":
+                    level -= 1
+                elif word == "where" or local_refinement(i):
+                    return True
+                elif word == "{":
+                    # A record type starts at a type boundary. A refinement
+                    # instead follows the type it constrains.
+                    if words[i - 1] not in (":", "(", "[", ",", "<", "&", "mut"):
+                        return True
+                    i = end[i]
+                i += 1
+        return False
+
+    def has_contract(i, stop):
+        i = group_tail(i, stop)
+        if i >= stop or words[i] != "(":
+            return False
+        if refined_parameters(i):
+            return True
+        i = end[i] + 1
+        has_result = False
+        while i < stop:
+            word = words[i]
+            if word in (";", "="):
+                break
+            if word == "{":
+                if words[i - 2:i] == ["-", ">"]:
+                    i = end[i] + 1  # anonymous record in result position
+                    continue
+                # A return refinement is followed by a clause or the actual
+                # body. A function's block must never be scanned as a contract.
+                following = end[i] + 1
+                return (has_result and following < stop
+                        and (words[following] in ("{", ";", "=", "using", "where", "requires", "ensures")
+                             or words[following:following + 2] == ["@", "ghost"]))
+            if word in ("requires", "ensures") or word.startswith("contract#"):
+                return True
+            if word == ">" and words[i - 1] == "-":
+                has_result = True
+            if has_result and local_refinement(i):
+                return True
+            if has_result and word == "where" and i + 1 < stop and words[i + 1] in ("it", "value"):
+                return True
+            i = end.get(i, i) + 1
+        return False
+
+    names = []
+    scopes = [(0, len(words), "")]
+    while scopes:
+        i, stop, owner = scopes.pop()
+        while i < stop:
+            word = words[i]
+            if word == "fn":
+                name = i + 1
+                if name < stop and words[name] == "*":
+                    name += 1
+                if name < stop and words[name].isidentifier() and has_contract(name + 1, stop):
+                    names.append(("method " if owner else "") + owner + words[name])
+            elif word == "axiom" and i + 1 < stop and words[i + 1].isidentifier():
+                names.append("axiom " + owner + words[i + 1])
+            elif not owner and word in ("implement", "type"):
+                # Only enter direct method scopes. Other balanced groups,
+                # including local functions and quoted expressions, stay opaque.
+                start = group_tail(i + 1, stop)
+                j = start
+                while j < stop and words[j] not in ("{", ";", "="):
+                    j = end.get(j, j) + 1
+                if j < stop and words[j] == "{":
+                    header = words[start:j]
+                    if word == "implement":
+                        if "where" in header:
+                            header = header[:header.index("where")]
+                        label = "".join(" for " if w == "for" else w for w in header)
+                    elif "protocol" in header and "is" in header and header.index("is") < header.index("protocol"):
+                        label = "protocol " + header[0]
+                    else:
+                        label = ""
+                    if label:
+                        scopes.append((j + 1, end[j], label + "."))
+            i = end.get(i, i) + 1
+    return names
+
+
+def source_inventory(manifest, sources):
+    """Use one selection rule for reporting and checking the inventory."""
+    for rel in sorted(sources.keys() | manifest.keys()):
+        laws, contracts = [], []
+        if rel in sources:
+            source = (Path(ROOT) / rel).read_text(encoding="utf-8")
+            laws = source_goals(source)
+            contracts = contract_goals(source)
+        if not (laws or contracts or rel in manifest):
+            continue
+        functions = [name for name in contracts if " " not in name]
+        methods = [name for name in contracts if name.startswith("method ")]
+        yield {
+            "path": rel, "sha256": sources.get(rel), "in_manifest": rel in manifest,
+            "strict_target": rel in manifest or bool(laws or functions or methods), "laws": laws,
+            "functions": functions, "methods": methods,
+            "axioms": [name for name in contracts if name.startswith("axiom ")],
+        }
+
+
+def inventory_report(manifest, sources):
+    """Separate candidates from proof evidence. Never run the CLI in this mode."""
+    records = list(source_inventory(manifest, sources))
+    return {
+        "kind": "declaration-inventory", "schema": 1,
+        "scope": "Explicit source declarations only. No proof evidence, inferred goals or mounted contracts.",
+        "source_files": len(sources), "strict_targets": sum(r["strict_target"] for r in records),
+        "counts": {key: sum(len(r[key]) for r in records) for key in ("laws", "functions", "methods", "axioms")},
+        "files": records,
+    }
 
 
 def parse_report(proc):
@@ -216,10 +411,12 @@ def strict_problems(report, export, goals):
         goals[name] = states.get(name)
         if goals[name] is None:
             problems.append(f"missing verification result for {name}")
+        elif name.startswith("axiom "):
+            problems.append(f"{name} is an assumption, not proof evidence ({goals[name]})")
         elif goals[name] not in ("proved", "tactic_checked"):
             problems.append(f"{name} has no checked evidence ({goals[name]})")
-    # Function obligations and axioms also contribute to the totals even
-    # though only theorem-like labels are independently discovered in source.
+    # Preserve additional body obligations and mounted declarations separately
+    # from the labels that we required independently from the source.
     goals.update((name, state) for name, state in states.items() if state != "no_obligations")
     return problems
 
@@ -295,10 +492,14 @@ def main():
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--seed", action="store_true", help="write the manifest from the current run")
     ap.add_argument("--strict", action="store_true", help="require clean current evidence for every source goal")
+    ap.add_argument("--inventory", action="store_true", help="inventory explicit declarations without checking proofs")
     ap.add_argument("--output", type=Path, help="write per-file results and SHA-256 identities to JSON")
     args = ap.parse_args()
 
-    if not os.path.isfile(args.bin):
+    if args.inventory and (not args.output or args.strict or args.seed):
+        print("proof-gate: --inventory requires --output and excludes --strict and --seed", file=sys.stderr)
+        return 2
+    if not args.inventory and not os.path.isfile(args.bin):
         print(f"proof-gate: verum binary not found at {args.bin} (set VERUM_BIN)", file=sys.stderr)
         return 2
 
@@ -311,16 +512,29 @@ def main():
             if args.output and (args.output.suffix != ".json" or not args.output.parent.is_dir()
                                 or args.output.resolve() in (Path(binary).resolve(), Path(args.manifest).resolve())):
                 raise ValueError("choose a separate .json report in an existing directory")
-            identities, sources = input_identities(binary, args.manifest)
+            identities, sources = input_identities(None if args.inventory else binary, args.manifest)
         expected = {} if args.seed and not os.path.exists(args.manifest) else load_manifest(args.manifest)
-        goals, problems, results = {}, {}, {}
+        if args.inventory:
+            report = inventory_report(expected, sources)
+            if input_identities(None, args.manifest) != (identities, sources):
+                raise ValueError("manifest or source corpus changed during inventory")
+            publish(args.output, {**report, **identities})
+            print(f"proof-gate: inventoried {len(sources)} files, {report['counts']}, no proofs checked")
+            return 0
+        goals, required, problems, results = {}, {}, {}, {}
         if args.strict:
-            for rel in sorted(sources):
-                names = source_goals((Path(ROOT) / rel).read_text(encoding="utf-8"))
-                if names:
-                    goals[rel] = dict.fromkeys(names)
-                    if len(goals[rel]) != len(names):
-                        problems[rel] = ["duplicate theorem, lemma or corollary label in source"]
+            for declaration in source_inventory(expected, sources):
+                rel = declaration["path"]
+                if not declaration["strict_target"] or rel not in sources:
+                    continue
+                names = (declaration["laws"] + declaration["functions"]
+                         + declaration["methods"] + declaration["axioms"])
+                required[rel] = names
+                goals[rel] = dict.fromkeys(names)
+                if not names:
+                    problems[rel] = ["in manifest but no longer theorem-bearing and no explicit contract was found"]
+                elif len(goals[rel]) != len(names):
+                    problems[rel] = ["duplicate source goal label"]
             files = list(goals)
         else:
             files = theorem_files()
@@ -347,6 +561,8 @@ def main():
         if reason:
             if not problems.get(rel):
                 problems[rel] = [reason]
+            elif args.strict and old and report.status not in ("invalid", "unverifiable"):
+                problems[rel].append(reason)
         elif old is None:
             new_files.append(rel)
         elif (report.completed > old.completed or report.failed < old.failed
@@ -362,7 +578,10 @@ def main():
     if args.output:
         complete = not missing and all(
             row.status in ("clean", "failures") and not row.skipped
-            and all(goals.get(rel, {}).values()) for rel, row in results.items()
+            and (not args.strict or (required[rel] and len(set(required[rel])) == len(required[rel])
+                                     and all(goals[rel].get(name) not in (None, "no_obligations")
+                                             for name in required[rel])))
+            for rel, row in results.items()
         )
         records = []
         for rel in sorted(results.keys() | missing):
@@ -371,6 +590,7 @@ def main():
                             **(asdict(row) if row else {"status": "missing"}),
                             "failure_breakdown": failure_breakdown(row.failed, goals[rel].values())
                             if rel in goals else None,
+                            "source_goals": required.get(rel),
                             "goals": goals.get(rel), "problems": problems.get(rel, [])})
         try:
             publish(args.output, {"schema": 1, "strict": args.strict, "accepted": not regressions,
@@ -405,7 +625,7 @@ def main():
         print(f"proof-gate: seeded {len(results)} rows into {args.manifest}")
         return 0
     if new_files:
-        print(f"proof-gate: {len(new_files)} NEW theorem-bearing file(s) — add via --seed: " + ", ".join(new_files))
+        print(f"proof-gate: {len(new_files)} NEW file(s) to review: " + ", ".join(new_files))
     if improvements:
         print(f"proof-gate: {len(improvements)} improvement(s) — tighten the ratchet with --seed: " + ", ".join(improvements))
     print("proof-gate: OK (ratchet holds)")

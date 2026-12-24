@@ -359,6 +359,124 @@ class StrictProofGateTests(unittest.TestCase):
         self.assertEqual(row["goals"], statuses)
         self.assertNotIn("invalid verifier export", str(row["problems"]))
 
+    def test_contract_only_manifest_requires_qualified_method_evidence(self):
+        self.source.write_text("""
+            type Reader is { count: Int };
+            implement Reader {
+                public fn depth(&self) -> Int{>= 0} ensures result == self.count { self.count }
+            }
+            fn depth() -> Int { 1 }
+        """)
+        self.manifest.write_text("core/law.vr\tclean\t1\t0\n")
+
+        def export(label, state="proved"):
+            def reply(cmd, **_):
+                unverified = state == "no_obligations"
+                Path(cmd[-1]).write_text(json.dumps({
+                    "total_functions": 2, "proved": 2 - unverified, "tactic_checked": 0,
+                    "no_obligations": int(unverified), "timeout": 0, "failed": 0, "skipped": 0,
+                    "assumed": 0, "admitted": 0,
+                    "results": [{"function": label, "status": state},
+                                {"function": "unrelated", "status": "proved"}],
+                }))
+                return subprocess.CompletedProcess(
+                    cmd, 0, current(proved=2 - unverified, without=int(unverified)), "")
+            return reply
+
+        expected = "method Reader.depth"
+        self.assertEqual(self.gate_run(export(expected), "--strict"), 0)
+        for label, state in [("depth", "proved"), ("method Another.depth", "proved"),
+                             (expected, "no_obligations")]:
+            with self.subTest(label=label, state=state):
+                self.assertEqual(self.gate_run(export(label, state), "--strict"), 1)
+                report = json.loads(self.output.read_text())
+                self.assertFalse(report["complete"])
+                row, = report["results"]
+                self.assertEqual(row["source_goals"], [expected])
+                self.assertIn(expected, " ".join(row["problems"]))
+
+    def test_inventory_covers_explicit_contracts_and_excludes_locals_and_literal_text(self):
+        src = """
+            /* implement Fake { fn missing() ensures false; } */
+            fn show() -> Text { "fn bad() requires false" }
+            fn normal(x: Int) -> Int { x }
+            fn bounded_arg(x: Int{>= 0}) -> Int { x }
+            fn record(x: { x: Int }) -> { x: Int } { x }
+            fn nested_args(x: Map<Int, Int{> 0}>) -> Int { 0 }
+            fn tuple_args(x: (Int, Int{> 0})) -> Int { 0 }
+            fn destructure(Point { x, y }: Point) -> Int { x }
+            @inline
+            fn nested() { fn nested_example() ensures false; }
+            fn typed<F: fn(Int)->Int>(f: F) -> Int{it > 0} { f(1) }
+            fn delegated() requires true { }
+            fn bounded() -> Int where ensures result >= 0 { 1 }
+            fn from_literal() -> Int contract#"ensures result >= 0" { 2 }
+            type Read<T> is protocol { fn count(&self) -> Int{>= 0}; };
+            implement<T: Eq> Read<T> for Reader<T> {
+                public(in core.x) fn count(&self) -> Int{>= 0} { 1 }
+            }
+            axiom promised() -> Bool ensures result;
+        """
+        expected = {"typed", "delegated", "bounded", "bounded_arg", "nested_args", "tuple_args",
+                    "from_literal", "method protocol Read.count",
+                    "method Read<T> for Reader<T>.count", "axiom promised"}
+        self.assertCountEqual(gate.contract_goals(src), expected)
+        self.source.write_text(src)
+        self.manifest.write_text("")
+        self.assertEqual(self.gate_run(self.clean, "--strict"), 1)
+        row, = json.loads(self.output.read_text())["results"]
+        self.assertCountEqual(row["source_goals"], expected)
+
+    def test_local_alias_chains_are_order_independent_and_stay_local(self):
+        src = """
+            fn identity(x: Count) -> Int { x }
+            fn limit() -> Maybe<Count> { Maybe.None }
+            fn imported(x: other.Count) -> other.Size { x }
+            fn same_name(Count: Int) -> Int { Count }
+            fn zero() -> Unrelated { 0 }
+            type Count is Size;
+            type Size is (Positive);
+            type Positive is Int where |n| n >= 1;
+            type Unrelated is Cycle;
+            type Cycle is Unrelated;
+        """
+        self.assertCountEqual(gate.contract_goals(src), ["identity", "limit"])
+
+    def test_inventory_mode_is_not_release_evidence(self):
+        (self.source.parent / "contracts.vr").write_text("fn check() ensures true;")
+        (self.source.parent / "assumption.vr").write_text("axiom spec() -> Bool ensures result;")
+        self.binary.unlink()
+        self.assertEqual(self.gate_run(AssertionError("must not run a verifier"), "--inventory"), 0)
+        report = json.loads(self.output.read_text())
+        self.assertNotIn("accepted", report)
+        self.assertEqual(report["kind"], "declaration-inventory")
+        self.assertEqual(report["counts"], {"laws": 1, "functions": 1, "methods": 0, "axioms": 1})
+        self.assertEqual((report["source_files"], report["strict_targets"]), (3, 2))
+        self.assertFalse(report["files"][0]["strict_target"])
+        self.assertEqual(self.gate_run(self.clean, "--inventory", "--strict"), 2)
+        self.assertEqual(self.gate_run(self.clean, "--inventory", "--seed"), 2)
+
+    def test_checked_assumption_label_cannot_count_as_a_proof(self):
+        self.source.write_text("axiom assumed() -> Bool ensures result;")
+        def mislabeled(cmd, **kwargs):
+            reply = self.clean(cmd, **kwargs)
+            path = Path(cmd[-1])
+            path.write_text(path.read_text().replace("theorem law", "axiom assumed"))
+            return reply
+        self.assertEqual(self.gate_run(mislabeled, "--strict"), 1)
+        row, = json.loads(self.output.read_text())["results"]
+        self.assertIn("axiom assumed is an assumption", " ".join(row["problems"]))
+
+    def test_moved_file_retains_its_manifest_floor(self):
+        reviewed = gate.load_manifest(gate.DEFAULT_MANIFEST)
+        self.assertNotIn("core/math/random.vr", reviewed)
+        rel = "core/random/deterministic.vr"
+        self.assertTrue((Path(gate.ROOT) / rel).is_file())
+        self.assertIn(rel, reviewed)
+        self.assertIn("core/verify/kernel_v0/context.vr", reviewed)
+        self.assertGreaterEqual(reviewed["core/verify/kernel_v0/context.vr"].completed, 1)
+        self.assertGreaterEqual(reviewed["core/math/autodiff.vr"].completed, 61)
+
     def test_reject_changed_inputs_and_seed_without_publishing(self):
         def change_source(cmd, **kwargs):
             self.source.write_text("// changed")
