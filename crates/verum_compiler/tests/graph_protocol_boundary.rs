@@ -240,15 +240,22 @@ fn actual_graph_adapter_uses_public_accessors_and_keeps_private_fields_closed() 
         fn use_protocol<G: Graph<Int, Int>>(value: &G, vertex: &Int) -> Int {{ value.degree(vertex) }}
     "#))).unwrap_or_else(|errors| panic!("public graph boundary: {errors:#?}"));
 
-    for field in ["vertex_list", "out_edges"] {
+    // The protocol's out_edges method is not a storage field. Distinguish a
+    // missing field from a private one, including both sides of the slot index.
+    for (field, expected) in [
+        ("vertex_list", "E202"),
+        ("slots", "E202"),
+        ("outgoing", "E202"),
+        ("out_edges", "E404"),
+    ] {
         let errors = check(&scoped, client(&session, &format!(
             "{imports} fn probe(value: &AdjacencyList<Int, Int>) {{ let hidden = value.{field}; }}"
         ))).expect_err("protocol ownership exposed private collection storage");
         assert!(
             errors
                 .iter()
-                .any(|error| error.code() == Some("E202") && error.message().contains(field)),
-            "private {field}: {errors:#?}"
+                .any(|error| error.code() == Some(expected) && error.message().contains(field)),
+            "field {field} should produce {expected}: {errors:#?}"
         );
     }
     let errors = check(
