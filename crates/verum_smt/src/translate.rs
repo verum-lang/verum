@@ -73,7 +73,20 @@ use z3::ast::{
     Array, Ast, BV, Bool, Dynamic, Float, Int, Real, RoundingMode, String as Z3String,
     exists_const, forall_const,
 };
-use z3::{FuncDecl, Pattern as Z3Pattern, Sort, SortKind, Symbol};
+use z3::{FuncDecl, Pattern as Z3Pattern, Sort, Symbol};
+
+/// Embed a finite binary64 value in the mathematical Real domain. Use the
+/// stored bits, including subnormals, rather than a rounded decimal spelling.
+/// Real arithmetic does not model IEEE rounding, signed zero or special values.
+pub fn exact_real(value: f64) -> Result<Real, TranslationError> {
+    let ratio = num_rational::BigRational::from_float(value).ok_or_else(|| {
+        TranslationError::UnsupportedLiteral(Text::from(format!(
+            "non-finite Float {value} has no Real representation, use IEEE floating-point semantics"
+        )))
+    })?;
+    Real::from_rational_str(&ratio.numer().to_string(), &ratio.denom().to_string())
+        .ok_or_else(|| TranslationError::UnsupportedLiteral("invalid binary64 rational".to_text()))
+}
 
 // ============================================================================
 // IEEE 754 Floating-Point Theory Configuration
@@ -1054,6 +1067,42 @@ impl<'ctx> Translator<'ctx> {
         }
     }
 
+    fn named_float_precision(&self, name: &str) -> FloatPrecision {
+        match wkt_type_names::numeric_bit_width(name) {
+            Some(32) => FloatPrecision::Float32,
+            Some(64) if name != wkt_type_names::FLOAT => FloatPrecision::Float64,
+            _ => self.config.float_precision,
+        }
+    }
+
+    fn named_float_sort(&self, name: &str) -> Sort {
+        if self.config.precise_floats {
+            self.named_float_precision(name).to_z3_sort()
+        } else {
+            Sort::real()
+        }
+    }
+
+    fn translate_float_literal(
+        &self,
+        value: f64,
+        precision: FloatPrecision,
+    ) -> Result<Dynamic, TranslationError> {
+        if self.config.precise_floats {
+            let fp = match precision {
+                FloatPrecision::Float32 => Float::from_f32(value as f32),
+                FloatPrecision::Float64 => Float::from_f64(value),
+            };
+            Ok(Dynamic::from_ast(&fp))
+        } else {
+            let value = match precision {
+                FloatPrecision::Float32 => f64::from(value as f32),
+                FloatPrecision::Float64 => value,
+            };
+            Ok(Dynamic::from_ast(&exact_real(value)?))
+        }
+    }
+
     /// Bind a variable to a Z3 expression.
     ///
     /// This allows refinement predicates to reference variables by name.
@@ -1357,15 +1406,10 @@ impl<'ctx> Translator<'ctx> {
                                 }
                             }
                             if let Some(f) = wkt_type_names::float_constant(&type_name, field_name) {
-                                // NAN / ±INFINITY have no rational value; a
-                                // free symbol is the honest translation for
-                                // them, and the guards downstream already
-                                // treat an untied binder as "not proven".
-                                if f.is_finite() {
-                                    if let Some(r) = Real::from_rational_str(&f.to_string(), "1") {
-                                        return Ok(Dynamic::from_ast(&r));
-                                    }
-                                }
+                                return self.translate_float_literal(
+                                    f,
+                                    self.named_float_precision(&type_name),
+                                );
                             }
                             // The same constant the Path arm builds, and
                             // it takes its sort from the same authority:
@@ -1701,6 +1745,8 @@ impl<'ctx> Translator<'ctx> {
         {
             let result = cond_bool.ite(&then_real, &else_real);
             Ok(Dynamic::from_ast(&result))
+        } else if then_value.as_float().is_some() && then_value.get_sort() == else_value.get_sort() {
+            Ok(cond_bool.ite(&then_value, &else_value))
         } else {
             Err(TranslationError::TypeMismatch(
                 "if branches must have same type".to_text(),
@@ -1940,20 +1986,13 @@ impl<'ctx> Translator<'ctx> {
             }
 
             LiteralKind::Float(f) => {
-                if self.config.precise_floats {
-                    // Use IEEE 754 FPA theory for precise floating-point semantics
-                    let float_val = match self.config.float_precision {
-                        FloatPrecision::Float32 => Float::from_f32(f.value as f32),
-                        FloatPrecision::Float64 => Float::from_f64(f.value),
-                    };
-                    Ok(Dynamic::from_ast(&float_val))
-                } else {
-                    // Approximate mode: Convert float to Z3 real
-                    // Use rational representation for better precision
-                    let scaled = (f.value * 1000000.0).round() as i64;
-                    let real_val = Real::from_rational(scaled, 1000000);
-                    Ok(Dynamic::from_ast(&real_val))
-                }
+                use verum_ast::literal::FloatSuffix;
+                let precision = match &f.suffix {
+                    Some(FloatSuffix::F32) => FloatPrecision::Float32,
+                    Some(FloatSuffix::F64) => FloatPrecision::Float64,
+                    _ => self.config.float_precision,
+                };
+                self.translate_float_literal(f.value, precision)
             }
 
             LiteralKind::Text(s) => {
@@ -2049,9 +2088,7 @@ impl<'ctx> Translator<'ctx> {
                             let int_val = Int::from_i64(i);
                             Ok(Dynamic::from_ast(&int_val))
                         } else if let Ok(f) = num_str.parse::<f64>() {
-                            let scaled = (f * 1000000.0).round() as i64;
-                            let real_val = Real::from_rational(scaled, 1000000);
-                            Ok(Dynamic::from_ast(&real_val))
+                            self.translate_float_literal(f, self.config.float_precision)
                         } else {
                             // Fall back to symbolic constant
                             let const_name = format!(
@@ -2360,7 +2397,7 @@ impl<'ctx> Translator<'ctx> {
         } else if self.config.precise_floats {
             // Try IEEE 754 FPA operations when precise_floats is enabled
             if let (Some(left_float), Some(right_float)) =
-                (self.try_as_float(&left_z3), self.try_as_float(&right_z3))
+                (left_z3.as_float(), right_z3.as_float())
             {
                 return self.translate_float_binop(op, &left_float, &right_float);
             }
@@ -2503,23 +2540,6 @@ impl<'ctx> Translator<'ctx> {
         }
     }
 
-    /// Try to extract a Float from a Dynamic AST node.
-    ///
-    /// Returns `Some(Float)` if the Dynamic represents an IEEE 754 floating-point value,
-    /// `None` otherwise.
-    fn try_as_float(&self, dyn_ast: &Dynamic) -> Option<Float> {
-        // Check if the sort is a floating-point sort
-        let sort = dyn_ast.get_sort();
-        if sort.kind() == SortKind::FloatingPoint {
-            // The Dynamic represents a float - wrap it
-            let ctx = dyn_ast.get_ctx();
-            let z3_ast = dyn_ast.get_z3_ast();
-            Some(unsafe { Float::wrap(ctx, z3_ast) })
-        } else {
-            None
-        }
-    }
-
     /// Translate a binary operation on IEEE 754 Float values (FPA theory).
     ///
     /// Uses the configured rounding mode for arithmetic operations.
@@ -2530,6 +2550,14 @@ impl<'ctx> Translator<'ctx> {
         left: &Float,
         right: &Float,
     ) -> Result<Dynamic, TranslationError> {
+        if left.get_sort() != right.get_sort() {
+            return Err(TranslationError::TypeMismatch(Text::from(format!(
+                "cannot apply {} to distinct floating-point sorts {} and {}",
+                op.as_str(),
+                left.get_sort(),
+                right.get_sort(),
+            ))));
+        }
         let rm = self.get_rounding_mode();
 
         match op {
@@ -2551,15 +2579,10 @@ impl<'ctx> Translator<'ctx> {
                 Ok(Dynamic::from_ast(&result))
             }
 
-            // Comparison operations (exact, no rounding)
-            BinOp::Eq => {
-                let result = left.eq(right);
-                Ok(Dynamic::from_ast(&result))
-            }
-            BinOp::Ne => {
-                let result = left.eq(right).not();
-                Ok(Dynamic::from_ast(&result))
-            }
+            // Source equality uses fp.eq. Z3 term identity instead equates
+            // NaNs and distinguishes the two signed zeros.
+            BinOp::Eq => Ok(Dynamic::from_ast(&left.eq_fpa(right))),
+            BinOp::Ne => Ok(Dynamic::from_ast(&left.eq_fpa(right).not())),
             BinOp::Lt => {
                 let result = left.lt(right);
                 Ok(Dynamic::from_ast(&result))
@@ -2599,7 +2622,7 @@ impl<'ctx> Translator<'ctx> {
                     Ok(Dynamic::from_ast(&result))
                 } else if self.config.precise_floats {
                     // Try FPA negation first when precise floats enabled
-                    if let Some(float_val) = self.try_as_float(&expr_z3) {
+                    if let Some(float_val) = expr_z3.as_float() {
                         let result = float_val.unary_neg();
                         return Ok(Dynamic::from_ast(&result));
                     }
@@ -2689,7 +2712,7 @@ impl<'ctx> Translator<'ctx> {
         }
 
         let expr_z3 = self.translate_expr(expr)?;
-        let float_val = self.try_as_float(&expr_z3).ok_or_else(|| {
+        let float_val = expr_z3.as_float().ok_or_else(|| {
             TranslationError::TypeMismatch(
                 "float special check requires floating-point expression".to_text(),
             )
@@ -2706,28 +2729,10 @@ impl<'ctx> Translator<'ctx> {
             FloatCheck::IsNormal => float.is_normal(),
             FloatCheck::IsSubnormal => float.is_subnormal(),
             FloatCheck::IsZero => float.is_zero(),
-            FloatCheck::IsNegative => {
-                // Negative: value < 0 (excluding NaN)
-                let zero = self.float_zero();
-                let lt_zero = float.lt(&zero);
-                let not_nan = float.is_nan().not();
-                Bool::and(&[&lt_zero, &not_nan])
-            }
-            FloatCheck::IsPositive => {
-                // Positive: value > 0 (excluding NaN)
-                let zero = self.float_zero();
-                let gt_zero = float.gt(&zero);
-                let not_nan = float.is_nan().not();
-                Bool::and(&[&gt_zero, &not_nan])
-            }
-        }
-    }
-
-    /// Create a floating-point zero value based on configuration.
-    fn float_zero(&self) -> Float {
-        match self.config.float_precision {
-            FloatPrecision::Float32 => Float::from_f32(0.0),
-            FloatPrecision::Float64 => Float::from_f64(0.0),
+            // Strict signs exclude both signed zeros, including when
+            // a suffix overrides the default precision.
+            FloatCheck::IsNegative => Bool::and(&[&float.is_negative(), &float.is_zero().not()]),
+            FloatCheck::IsPositive => Bool::and(&[&float.is_positive(), &float.is_zero().not()]),
         }
     }
 
@@ -2794,7 +2799,7 @@ impl<'ctx> Translator<'ctx> {
         }
 
         let expr_z3 = self.translate_expr(expr)?;
-        let float_val = self.try_as_float(&expr_z3).ok_or_else(|| {
+        let float_val = expr_z3.as_float().ok_or_else(|| {
             TranslationError::TypeMismatch("float abs requires floating-point expression".to_text())
         })?;
 
@@ -2811,7 +2816,7 @@ impl<'ctx> Translator<'ctx> {
         }
 
         let expr_z3 = self.translate_expr(expr)?;
-        let float_val = self.try_as_float(&expr_z3).ok_or_else(|| {
+        let float_val = expr_z3.as_float().ok_or_else(|| {
             TranslationError::TypeMismatch(
                 "float finite check requires floating-point expression".to_text(),
             )
@@ -3866,10 +3871,7 @@ impl<'ctx> Translator<'ctx> {
                 Ok(Dynamic::from_ast(&var))
             }
 
-            TypeKind::Float => {
-                let var = Real::new_const(name);
-                Ok(Dynamic::from_ast(&var))
-            }
+            TypeKind::Float => Ok(Dynamic::new_const(name, &self.get_float_sort())),
 
             // Z3 HAS a string theory, and this translator already uses
             // it elsewhere (`pattern_quantifiers.rs`) — but `create_var`
@@ -3930,8 +3932,7 @@ impl<'ctx> Translator<'ctx> {
                     return Ok(Dynamic::from_ast(&var));
                 }
                 if verum_common::well_known_types::type_names::is_float_type(tn) {
-                    let var = Real::new_const(name);
-                    return Ok(Dynamic::from_ast(&var));
+                    return Ok(Dynamic::new_const(name, &self.named_float_sort(tn)));
                 }
                 match tn {
                     "Bool" | "bool" => {
@@ -4086,7 +4087,7 @@ impl<'ctx> Translator<'ctx> {
                         }
                         "Bool" => Ok(Sort::bool()),
                         _ if verum_common::well_known_types::type_names::is_float_type(tn) => {
-                            Ok(self.get_float_sort())
+                            Ok(self.named_float_sort(tn))
                         }
                         name => Err(TranslationError::UnsupportedType(Text::from(format!(
                             "unsupported element type: {}",

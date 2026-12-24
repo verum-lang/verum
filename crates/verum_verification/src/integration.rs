@@ -382,28 +382,32 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
                 valid: true,
                 failed_labels: Vec::new(),
                 counterexample: Map::new(),
+                array_values: Map::new(),
             }),
             z3::SatResult::Sat => {
-                let mut failed_labels = Vec::new();
+                let mut failed_labels = List::new();
                 let mut counterexample = Map::new();
+                let mut array_values = Map::new();
                 if let Some(model) = solver.get_model() {
                     counterexample = self.extract_counterexample(&model, &var_decls);
-
-                    let mut labeled = Vec::new();
-                    collect_labeled_subformulas(formula, &mut List::new(), &mut labeled);
-                    for (id, subformula) in labeled {
-                        if let Ok(z3_sub) = self.translate_formula(subformula, &var_decls)
-                            && let Some(value) = model.eval(&z3_sub, true).and_then(|v| v.as_bool())
-                            && !value
+                    for (name, term) in &var_decls {
+                        if let Some(array) = term.as_array()
+                            && let Some(values) = model_elements(&model, &array)
                         {
-                            failed_labels.push(id);
+                            array_values.insert(name.clone(), values);
                         }
                     }
+
+                    failed_labels = refuted_labels(formula, |node| {
+                        let expr = self.translate_formula(node, &var_decls).ok()?;
+                        model.eval(&expr, false)?.as_bool()
+                    });
                 }
                 Ok(LabeledVerificationResult {
                     valid: false,
-                    failed_labels,
+                    failed_labels: failed_labels.into(),
                     counterexample,
+                    array_values,
                 })
             }
             z3::SatResult::Unknown => {
@@ -644,67 +648,39 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
             }
             SmtExpr::IntConst(n) => Ok(z3::ast::Int::from_i64(*n).into()),
             SmtExpr::BoolConst(b) => Ok(z3::ast::Bool::from_bool(*b).into()),
-            SmtExpr::RealConst(r) => {
-                // Convert f64 to rational approximation
-                let (num, denom) = float_to_rational(*r);
-                Ok(z3::ast::Real::from_rational(num as i64, denom as i64).into())
-            }
+            SmtExpr::RealConst(r) => real_constant(*r),
             SmtExpr::BitVecConst(v, w) => Ok(z3::ast::BV::from_u64(*v, *w).into()),
             SmtExpr::BinOp(op, left, right) => {
-                let z3_left = self.translate_expr_as_int(left, vars)?;
-                let z3_right = self.translate_expr_as_int(right, vars)?;
-
-                let result: z3::ast::Int = match op {
-                    SmtBinOp::Add => z3::ast::Int::add(&[&z3_left, &z3_right]),
-                    SmtBinOp::Sub => z3::ast::Int::sub(&[&z3_left, &z3_right]),
-                    SmtBinOp::Mul => z3::ast::Int::mul(&[&z3_left, &z3_right]),
-                    SmtBinOp::Div => z3_left.div(&z3_right),
-                    SmtBinOp::Mod => z3_left.rem(&z3_right),
-                    SmtBinOp::Pow => {
-                        // Z3 doesn't have direct power, use uninterpreted function
-                        let pow_decl = z3::FuncDecl::new(
-                            "pow",
-                            &[&z3::Sort::int(), &z3::Sort::int()],
-                            &z3::Sort::int(),
-                        );
-                        let result = pow_decl.apply(&[&z3_left, &z3_right]);
-                        return Ok(result);
-                    }
-                    SmtBinOp::Select => {
-                        // Array select - translate differently
-                        let arr = self.translate_expr(left, vars)?;
-                        let idx = self.translate_expr(right, vars)?;
-                        if let (Some(z3_arr), Some(z3_idx)) = (arr.as_array(), idx.as_int()) {
-                            return Ok(z3_arr.select(&z3_idx));
+                let lhs = self.translate_expr(left, vars)?;
+                let rhs = self.translate_expr(right, vars)?;
+                if *op == SmtBinOp::Select {
+                    use z3::ast::Ast;
+                    if let Some(array) = lhs.as_array() {
+                        if array.get_sort().array_domain() != Some(rhs.get_sort()) {
+                            return Err(WPError::TypeError("wrong array index sort".into()));
                         }
-                        return Ok(Self::uninterpreted_select(&arr, &idx));
+                        return Ok(array.select(&rhs));
                     }
-                };
-                Ok(result.into())
+                    return Ok(Self::uninterpreted_select(&lhs, &rhs));
+                }
+                numeric_binary(*op, lhs, rhs)
             }
             SmtExpr::UnOp(op, inner) => {
                 match op {
-                    SmtUnOp::Neg => {
-                        let z3_inner = self.translate_expr_as_int(inner, vars)?;
-                        Ok(z3_inner.unary_minus().into())
-                    }
-                    SmtUnOp::Abs => {
-                        let z3_inner = self.translate_expr_as_int(inner, vars)?;
-                        let zero = z3::ast::Int::from_i64(0);
-                        let is_neg = z3_inner.lt(&zero);
-                        let neg = z3_inner.unary_minus();
-                        Ok(is_neg.ite(&neg, &z3_inner).into())
+                    SmtUnOp::Neg | SmtUnOp::Abs => {
+                        numeric_unary(*op, self.translate_expr(inner, vars)?)
                     }
                     SmtUnOp::Deref | SmtUnOp::Len | SmtUnOp::GetVariantValue => {
                         // These are uninterpreted functions
                         let name = match op {
                             SmtUnOp::Deref => "deref",
-                            SmtUnOp::Len => "len",
+                            SmtUnOp::Len => crate::vcgen::ARRAY_LENGTH,
                             SmtUnOp::GetVariantValue => "get_variant_value",
                             _ => unreachable!(),
                         };
-                        let func = z3::FuncDecl::new(name, &[&z3::Sort::int()], &z3::Sort::int());
+                        use z3::ast::Ast;
                         let z3_inner = self.translate_expr(inner, vars)?;
+                        let func = z3::FuncDecl::new(name, &[&z3_inner.get_sort()], &z3::Sort::int());
                         Ok(func.apply(&[&z3_inner]))
                     }
                 }
@@ -767,14 +743,7 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
                 let z3_then = self.translate_expr(then_e, vars)?;
                 let z3_else = self.translate_expr(else_e, vars)?;
 
-                // Use ite on integers
-                if let (Some(then_int), Some(else_int)) = (z3_then.as_int(), z3_else.as_int()) {
-                    Ok(z3_cond.ite(&then_int, &else_int).into())
-                } else {
-                    Err(WPError::TypeError(Text::from(
-                        "ITE branches must have same type",
-                    )))
-                }
+                numeric_ite(z3_cond, z3_then, z3_else)
             }
             SmtExpr::Let(bound_var, bound_expr, body) => {
                 let z3_bound = self.translate_expr(bound_expr, vars)?;
@@ -804,7 +773,7 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
     /// invalid AST), which is how `requires denominator != 0.0`
     /// (Real variable, Int zero) took the whole verifier down once
     /// contract formulas actually started being discharged.
-    fn coerce_same_sort(
+    pub(crate) fn coerce_same_sort(
         l: z3::ast::Dynamic,
         r: z3::ast::Dynamic,
     ) -> Result<(z3::ast::Dynamic, z3::ast::Dynamic), WPError> {
@@ -835,37 +804,7 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
     ) -> Result<z3::ast::Bool, WPError> {
         let l = self.translate_expr(left, vars)?;
         let r = self.translate_expr(right, vars)?;
-        // Int × Int keeps integer semantics.
-        if let (Some(li), Some(ri)) = (l.as_int(), r.as_int()) {
-            // The closure is typed over Real; integer pairs use the
-            // native Int comparisons via to_real (order-isomorphic).
-            return Ok(cmp(&li.to_real(), &ri.to_real()));
-        }
-        let lr = l
-            .as_real()
-            .or_else(|| l.as_int().map(|i| i.to_real()))
-            .ok_or_else(|| {
-                WPError::TypeError(Text::from(format!(
-                    "ordering comparison over non-numeric sort {}",
-                    {
-                        use z3::ast::Ast;
-                        l.get_sort()
-                    }
-                )))
-            })?;
-        let rr = r
-            .as_real()
-            .or_else(|| r.as_int().map(|i| i.to_real()))
-            .ok_or_else(|| {
-                WPError::TypeError(Text::from(format!(
-                    "ordering comparison over non-numeric sort {}",
-                    {
-                        use z3::ast::Ast;
-                        r.get_sort()
-                    }
-                )))
-            })?;
-        Ok(cmp(&lr, &rr))
+        Ok(cmp(&order_operand(l)?, &order_operand(r)?))
     }
 
     /// Extract counterexample from Z3 model
@@ -878,7 +817,11 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
 
         for (name, z3_var) in vars.iter() {
             if let Some(val) = model.eval(z3_var, true) {
-                result.insert(name.clone(), Text::from(format!("{}", val)));
+                // Z3 prints negative numerals as "(- n)". Preserve signed
+                // integers as numbers instead of reparsing them as text.
+                let rendered = val.as_int().and_then(|i| i.as_i64())
+                    .map_or_else(|| val.to_string(), |i| i.to_string());
+                result.insert(name.clone(), Text::from(rendered));
             }
         }
 
@@ -886,17 +829,112 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
     }
 }
 
-/// Helper function to convert f64 to rational approximation
-fn float_to_rational(f: f64) -> (i32, i32) {
-    // Simple rational approximation for f64
-    const PRECISION: i32 = 1000000;
-    let scaled = (f * PRECISION as f64).round() as i32;
-    let gcd = gcd(scaled.abs(), PRECISION);
-    (scaled / gcd, PRECISION / gcd)
+/// Both Hoare entry points consume the same typed terms. Keep rational
+/// literals and unary signs exact until they reach the solver.
+pub(crate) fn real_constant(value: f64) -> Result<z3::ast::Dynamic, WPError> {
+    verum_smt::translate::exact_real(value)
+        .map(Into::into)
+        .map_err(|error| WPError::TypeError(Text::from(error.to_string())))
 }
 
-fn gcd(a: i32, b: i32) -> i32 {
-    if b == 0 { a } else { gcd(b, a % b) }
+/// Translate arithmetic in the VC's mathematical Int or Real domain. An
+/// integer may be embedded exactly in Real. Never truncate in the other
+/// direction, nor assign a total real value to an undefined division.
+pub(crate) fn numeric_binary(
+    op: SmtBinOp,
+    lhs: z3::ast::Dynamic,
+    rhs: z3::ast::Dynamic,
+) -> Result<z3::ast::Dynamic, WPError> {
+    use z3::ast::{Ast, Int, Real};
+    let (lhs, rhs) = HoareZ3Verifier::coerce_same_sort(lhs, rhs)?;
+    if let (Some(a), Some(b)) = (lhs.as_int(), rhs.as_int()) {
+        return Ok(match op {
+            SmtBinOp::Add => Int::add(&[&a, &b]).into(),
+            SmtBinOp::Sub => Int::sub(&[&a, &b]).into(),
+            SmtBinOp::Mul => Int::mul(&[&a, &b]).into(),
+            SmtBinOp::Div => a.div(&b).into(),
+            SmtBinOp::Mod => a.rem(&b).into(),
+            SmtBinOp::Pow => {
+                let sort = z3::Sort::int();
+                z3::FuncDecl::new("pow", &[&sort, &sort], &sort).apply(&[&a, &b])
+            }
+            SmtBinOp::Select => return Err(WPError::TypeError("expected array".into())),
+        });
+    }
+    if let (Some(a), Some(b)) = (lhs.as_real(), rhs.as_real()) {
+        return Ok(match op {
+            SmtBinOp::Add => Real::add(&[&a, &b]).into(),
+            SmtBinOp::Sub => Real::sub(&[&a, &b]).into(),
+            SmtBinOp::Mul => Real::mul(&[&a, &b]).into(),
+            SmtBinOp::Div => {
+                if b.eq(Real::from_rational(0, 1)).simplify().as_bool() != Some(false) {
+                    return Err(WPError::TypeError(
+                        "Real division requires a known nonzero denominator".into(),
+                    ));
+                }
+                a.div(&b).into()
+            }
+            _ => return Err(WPError::TypeError(Text::from(format!(
+                "unsupported operation {op:?} on Real operands"
+            )))),
+        });
+    }
+    Err(WPError::TypeError(Text::from(format!(
+        "{op:?} requires Int or Real operands, got {}",
+        lhs.get_sort()
+    ))))
+}
+
+pub(crate) fn numeric_unary(
+    op: SmtUnOp,
+    value: z3::ast::Dynamic,
+) -> Result<z3::ast::Dynamic, WPError> {
+    use z3::ast::{Ast, Int, Real};
+    if let Some(x) = value.as_int() {
+        let neg = x.unary_minus();
+        return Ok(match op {
+            SmtUnOp::Neg => neg.into(),
+            SmtUnOp::Abs => x.lt(Int::from_i64(0)).ite(&neg, &x).into(),
+            _ => return Err(WPError::TypeError("expected a numeric unary operator".into())),
+        });
+    }
+    if let Some(x) = value.as_real() {
+        let neg = x.unary_minus();
+        return Ok(match op {
+            SmtUnOp::Neg => neg.into(),
+            SmtUnOp::Abs => x.lt(Real::from_rational(0, 1)).ite(&neg, &x).into(),
+            _ => return Err(WPError::TypeError("expected a numeric unary operator".into())),
+        });
+    }
+    Err(WPError::TypeError(Text::from(format!(
+        "{op:?} requires Int or Real, got {}",
+        value.get_sort()
+    ))))
+}
+
+pub(crate) fn order_operand(value: z3::ast::Dynamic) -> Result<z3::ast::Real, WPError> {
+    use z3::ast::Ast;
+    value
+        .as_real()
+        .or_else(|| value.as_int().map(|i| i.to_real()))
+        .ok_or_else(|| {
+            WPError::TypeError(Text::from(format!(
+                "ordering comparison over non-numeric sort {}",
+                value.get_sort()
+            )))
+        })
+}
+
+pub(crate) fn numeric_ite(
+    condition: z3::ast::Bool,
+    then_value: z3::ast::Dynamic,
+    else_value: z3::ast::Dynamic,
+) -> Result<z3::ast::Dynamic, WPError> {
+    use z3::ast::Ast;
+    if then_value.get_sort() != else_value.get_sort() {
+        return Err(WPError::TypeError("ITE branches must have the same sort".into()));
+    }
+    Ok(condition.ite(&then_value, &else_value))
 }
 
 /// Variable sort for Z3 translation
@@ -933,57 +971,71 @@ pub struct LabeledVerificationResult {
     pub failed_labels: Vec<u64>,
     /// Variable assignment from the counterexample model
     pub counterexample: Map<Text, Text>,
+    /// Complete finite prefixes for inputs with an evaluated length. A
+    /// missing entry is not evidence for an empty input.
+    pub array_values: Map<Text, List<Text>>,
 }
 
-/// Only evaluate labels whose variables are available in the outer model.
-/// A bound variable can even share a spelling with an unrelated free input.
-fn collect_labeled_subformulas<'f>(
-    formula: &'f Formula,
-    bound: &mut List<&'f Variable>,
-    out: &mut Vec<(u64, &'f Formula)>,
-) {
-    match formula {
-        Formula::Labeled(id, inner) => {
-            if bound.is_empty() || {
-                let free = inner.free_variables();
-                !bound.iter().any(|v| free.contains(*v))
-            } {
-                out.push((*id, inner));
-            }
-            collect_labeled_subformulas(inner, bound, out);
-        }
-        Formula::Not(inner) => collect_labeled_subformulas(inner, bound, out),
-        Formula::And(fs) | Formula::Or(fs) => {
-            for f in fs.iter() {
-                collect_labeled_subformulas(f, bound, out);
-            }
-        }
-        Formula::Implies(a, b) | Formula::Iff(a, b) => {
-            collect_labeled_subformulas(a, bound, out);
-            collect_labeled_subformulas(b, bound, out);
-        }
-        Formula::Forall(vars, inner) | Formula::Exists(vars, inner) => {
-            let base = bound.len();
-            bound.extend(vars.iter());
-            collect_labeled_subformulas(inner, bound, out);
-            bound.truncate(base);
-        }
-        Formula::Let(var, _, inner) => {
-            bound.push(var);
-            collect_labeled_subformulas(inner, bound, out);
-            bound.pop();
-        }
-        Formula::True
-        | Formula::False
-        | Formula::Var(_)
-        | Formula::Eq(_, _)
-        | Formula::Ne(_, _)
-        | Formula::Lt(_, _)
-        | Formula::Le(_, _)
-        | Formula::Gt(_, _)
-        | Formula::Ge(_, _)
-        | Formula::Predicate(_, _) => {}
+/// Diagnostics must not allocate or iterate according to an untrusted model
+/// length. Keep the bound local to rendering, outside the proof query.
+fn model_elements(model: &z3::Model, array: &z3::ast::Array) -> Option<List<Text>> {
+    use z3::ast::{Ast, Int};
+    const MAX_ELEMENTS: u64 = 64;
+    let sort = array.get_sort();
+    if sort.array_domain()?.kind() != z3::SortKind::Int {
+        return None;
     }
+    let len = z3::FuncDecl::new(crate::vcgen::ARRAY_LENGTH, &[&sort], &z3::Sort::int());
+    let n = model.eval(&len.apply(&[array]), false)?.as_int()?.as_u64()?;
+    if n > MAX_ELEMENTS {
+        return None;
+    }
+    (0..n).map(|i| {
+        let elem = model.eval(&array.select(&Int::from_u64(i)), false)?;
+        if let Some(value) = elem.as_bool().and_then(|v| v.as_bool()) {
+            return Some(Text::from(value.to_string()));
+        }
+        let int = elem.as_int()?;
+        int.as_i64().map(|v| Text::from(v.to_string()))
+            .or_else(|| int.as_u64().map(|v| Text::from(v.to_string())))
+    }).collect()
+}
+
+/// A false leaf in a satisfied implication is not a violated obligation.
+/// Traverse positive scopes only. A model for the outer formula cannot
+/// supply a quantified iteration or a shadowed local. Without an actual
+/// inner witness, retain the failed VC but give it no source-level blame.
+fn refuted_labels(
+    root: &Formula,
+    mut truth: impl FnMut(&Formula) -> Option<bool>,
+) -> List<u64> {
+    let mut failed = List::new();
+    let mut pending = List::new();
+    pending.push(root);
+    while let Some(node) = pending.pop() {
+        match node {
+            Formula::Labeled(id, inner) if truth(inner) == Some(false) => {
+                failed.push(*id);
+                pending.push(inner);
+            }
+            Formula::And(parts) => pending.extend(parts.iter().rev()),
+            Formula::Or(parts) if truth(node) == Some(false) => pending.extend(parts.iter().rev()),
+            Formula::Implies(guard, consequent) if truth(guard) == Some(true) => {
+                pending.push(consequent);
+            }
+            Formula::Forall(vars, inner) | Formula::Exists(vars, inner) => {
+                let free = inner.free_variables();
+                if !vars.iter().any(|var| free.contains(var)) {
+                    pending.push(inner);
+                }
+            }
+            Formula::Let(var, _, inner) if !inner.free_variables().contains(var) => {
+                pending.push(inner);
+            }
+            _ => {}
+        }
+    }
+    failed
 }
 
 impl HoareVerificationResult {

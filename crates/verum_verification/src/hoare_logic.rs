@@ -57,6 +57,7 @@
 //! // let valid = logic.verify(&vc).unwrap();
 //! ```
 
+use crate::integration::{numeric_binary, numeric_ite, numeric_unary, order_operand, real_constant};
 use crate::vcgen::{
     Formula, SmtBinOp, SmtExpr, SmtUnOp, SourceLocation, VarType, Variable,
 };
@@ -1166,6 +1167,8 @@ impl HoareLogic {
             Formula::Eq(left, right) | Formula::Ne(left, right) => {
                 let left_z3 = self.expr_to_z3(left)?;
                 let right_z3 = self.expr_to_z3(right)?;
+                let (left_z3, right_z3) =
+                    crate::integration::HoareZ3Verifier::coerce_same_sort(left_z3, right_z3)?;
                 // Substitution may reveal incompatible sorts after WP generation.
                 let eq = left_z3
                     .safe_eq(&right_z3)
@@ -1177,28 +1180,27 @@ impl HoareLogic {
                 })
             }
 
-            Formula::Lt(left, right) => {
-                let left_z3 = self.expr_to_z3_int(left)?;
-                let right_z3 = self.expr_to_z3_int(right)?;
-                Ok(left_z3.lt(&right_z3))
-            }
-
-            Formula::Le(left, right) => {
-                let left_z3 = self.expr_to_z3_int(left)?;
-                let right_z3 = self.expr_to_z3_int(right)?;
-                Ok(left_z3.le(&right_z3))
-            }
-
-            Formula::Gt(left, right) => {
-                let left_z3 = self.expr_to_z3_int(left)?;
-                let right_z3 = self.expr_to_z3_int(right)?;
-                Ok(left_z3.gt(&right_z3))
-            }
-
-            Formula::Ge(left, right) => {
-                let left_z3 = self.expr_to_z3_int(left)?;
-                let right_z3 = self.expr_to_z3_int(right)?;
-                Ok(left_z3.ge(&right_z3))
+            Formula::Lt(left, right)
+            | Formula::Le(left, right)
+            | Formula::Gt(left, right)
+            | Formula::Ge(left, right) => {
+                let operand = |expr: &SmtExpr| {
+                    let value = self.expr_to_z3(expr)?;
+                    // This API has always interpreted bit vectors as signed
+                    // integers in ordering predicates.
+                    if let Some(bv) = value.as_bv() {
+                        return Ok(bv.to_int(true).to_real());
+                    }
+                    order_operand(value)
+                };
+                let lhs = operand(left)?;
+                let rhs = operand(right)?;
+                Ok(match formula {
+                    Formula::Lt(..) => lhs.lt(&rhs),
+                    Formula::Le(..) => lhs.le(&rhs),
+                    Formula::Gt(..) => lhs.gt(&rhs),
+                    _ => lhs.ge(&rhs),
+                })
             }
 
             Formula::Predicate(name, args) => {
@@ -1230,17 +1232,16 @@ impl HoareLogic {
     /// Convert an SmtExpr to Z3 Dynamic AST (generic)
     fn expr_to_z3(&self, expr: &SmtExpr) -> Result<Dynamic, WPError> {
         match expr {
+            SmtExpr::Var(v) if matches!(v.ty, Some(VarType::Real)) => {
+                Ok(Real::new_const(v.smtlib_name().as_str()).into())
+            }
             SmtExpr::Var(v) => {
                 // Default to Int for untyped variables
                 Ok(Dynamic::from_ast(&Int::new_const(v.smtlib_name().as_str())))
             }
             SmtExpr::IntConst(n) => Ok(Dynamic::from_ast(&Int::from_i64(*n))),
             SmtExpr::BoolConst(b) => Ok(Dynamic::from_ast(&Bool::from_bool(*b))),
-            SmtExpr::RealConst(r) => {
-                // Convert to rational representation
-                let scaled = (*r * 1_000_000.0) as i64;
-                Ok(Dynamic::from_ast(&Real::from_rational(scaled, 1_000_000)))
-            }
+            SmtExpr::RealConst(r) => real_constant(*r),
             SmtExpr::BitVecConst(value, width) => {
                 // Create Z3 bitvector constant with specified width
                 Ok(Dynamic::from_ast(&BV::from_u64(*value, *width)))
@@ -1275,40 +1276,26 @@ impl HoareLogic {
                     }
                 } else {
                     // Handle integer operations
-                    let left_z3 = self.expr_to_z3_int(left)?;
-                    let right_z3 = self.expr_to_z3_int(right)?;
-                    match op {
-                        SmtBinOp::Add => Ok(Dynamic::from_ast(&Int::add(&[&left_z3, &right_z3]))),
-                        SmtBinOp::Sub => Ok(Dynamic::from_ast(&Int::sub(&[&left_z3, &right_z3]))),
-                        SmtBinOp::Mul => Ok(Dynamic::from_ast(&Int::mul(&[&left_z3, &right_z3]))),
-                        SmtBinOp::Div => Ok(Dynamic::from_ast(&left_z3.div(&right_z3))),
-                        SmtBinOp::Mod => Ok(Dynamic::from_ast(&left_z3.modulo(&right_z3))),
-                        SmtBinOp::Pow => {
-                            // Power returns Real in Z3, convert to Real first
-                            let left_real = left_z3.to_real();
-                            let right_real = right_z3.to_real();
-                            Ok(Dynamic::from_ast(&left_real.power(&right_real)))
-                        }
-                        SmtBinOp::Select => {
-                            // Array/tuple selection for integer arrays
-                            self.expr_to_z3_select(left, right)
+                    if *op == SmtBinOp::Select {
+                        return self.expr_to_z3_select(left, right);
+                    }
+                    let lhs = self.expr_to_z3(left)?;
+                    let rhs = self.expr_to_z3(right)?;
+                    // Retain this API's integer modulo and exponentiation conventions.
+                    if let (Some(a), Some(b)) = (lhs.as_int(), rhs.as_int()) {
+                        match op {
+                            SmtBinOp::Mod => return Ok(a.modulo(&b).into()),
+                            SmtBinOp::Pow => return Ok(a.to_real().power(&b.to_real()).into()),
+                            _ => {}
                         }
                     }
+                    numeric_binary(*op, lhs, rhs)
                 }
             }
             SmtExpr::UnOp(op, inner) => {
                 match op {
-                    SmtUnOp::Neg => {
-                        let inner_z3 = self.expr_to_z3_int(inner)?;
-                        Ok(Dynamic::from_ast(&inner_z3.unary_minus()))
-                    }
-                    SmtUnOp::Abs => {
-                        let inner_z3 = self.expr_to_z3_int(inner)?;
-                        // abs(x) = if x >= 0 then x else -x
-                        let zero = Int::from_i64(0);
-                        Ok(Dynamic::from_ast(
-                            &inner_z3.ge(&zero).ite(&inner_z3, &inner_z3.unary_minus()),
-                        ))
+                    SmtUnOp::Neg | SmtUnOp::Abs => {
+                        numeric_unary(*op, self.expr_to_z3(inner)?)
                     }
                     SmtUnOp::Deref | SmtUnOp::Len | SmtUnOp::GetVariantValue => {
                         // These operations are not directly supported in Z3 integer context
@@ -1316,7 +1303,7 @@ impl HoareLogic {
                         let inner_z3 = self.expr_to_z3(inner)?;
                         let op_name = match op {
                             SmtUnOp::Deref => "deref",
-                            SmtUnOp::Len => "len",
+                            SmtUnOp::Len => crate::vcgen::ARRAY_LENGTH,
                             SmtUnOp::GetVariantValue => "get_variant_value",
                             _ => unreachable!(),
                         };
@@ -1347,9 +1334,7 @@ impl HoareLogic {
             }
             SmtExpr::Ite(cond, then_e, else_e) => {
                 let cond_z3 = self.formula_to_z3(cond)?;
-                let then_z3 = self.expr_to_z3_int(then_e)?;
-                let else_z3 = self.expr_to_z3_int(else_e)?;
-                Ok(Dynamic::from_ast(&cond_z3.ite(&then_z3, &else_z3)))
+                numeric_ite(cond_z3, self.expr_to_z3(then_e)?, self.expr_to_z3(else_e)?)
             }
             SmtExpr::Let(var, bound_expr, body) => {
                 // Substitute and convert
@@ -1362,15 +1347,17 @@ impl HoareLogic {
     /// Convert an SmtExpr to Z3 Int AST (integer-specific)
     fn expr_to_z3_int(&self, expr: &SmtExpr) -> Result<Int, WPError> {
         match expr {
+            SmtExpr::Var(v) if matches!(v.ty, Some(VarType::Real)) => {
+                Err(WPError::TypeError("expected Int, got Real".into()))
+            }
             SmtExpr::Var(v) => Ok(Int::new_const(v.smtlib_name().as_str())),
             SmtExpr::IntConst(n) => Ok(Int::from_i64(*n)),
             SmtExpr::BoolConst(_) => Err(WPError::TypeError(Text::from(
                 "Expected integer expression, got boolean",
             ))),
-            SmtExpr::RealConst(r) => {
-                // Truncate to integer
-                Ok(Int::from_i64(*r as i64))
-            }
+            SmtExpr::RealConst(_) => Err(WPError::TypeError(
+                "expected Int, cannot truncate Real during verification".into(),
+            )),
             SmtExpr::BitVecConst(value, width) => {
                 // Convert bitvector to integer (signed interpretation)
                 let bv = BV::from_u64(*value, *width);
@@ -1472,6 +1459,9 @@ impl HoareLogic {
         const DEFAULT_BV_WIDTH: u32 = 64;
 
         match expr {
+            SmtExpr::Var(v) if matches!(v.ty, Some(VarType::Real)) => {
+                Err(WPError::TypeError("expected bit vector, got Real".into()))
+            }
             SmtExpr::Var(v) => {
                 // Create a bitvector variable with default width
                 Ok(BV::new_const(v.smtlib_name().as_str(), DEFAULT_BV_WIDTH))
@@ -1484,10 +1474,9 @@ impl HoareLogic {
                 // Convert boolean to 1-bit bitvector
                 Ok(BV::from_u64(if *b { 1 } else { 0 }, 1))
             }
-            SmtExpr::RealConst(r) => {
-                // Truncate real to integer, then to bitvector
-                Ok(BV::from_i64(*r as i64, DEFAULT_BV_WIDTH))
-            }
+            SmtExpr::RealConst(_) => Err(WPError::TypeError(
+                "expected bit vector, cannot truncate Real during verification".into(),
+            )),
             SmtExpr::BitVecConst(value, width) => {
                 // Direct bitvector constant
                 Ok(BV::from_u64(*value, *width))

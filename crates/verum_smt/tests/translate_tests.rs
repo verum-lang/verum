@@ -1454,3 +1454,120 @@ fn test_pattern_trigger_priority() {
     };
     assert_eq!(binary_op.priority(), 50);
 }
+
+fn float_comparison(op: BinOp, left: Expr, right: Expr) -> Expr {
+    Expr::new(
+        ExprKind::Binary {
+            op,
+            left: Heap::new(left),
+            right: Heap::new(right),
+        },
+        Span::dummy(),
+    )
+}
+
+fn float_expr(value: f64) -> Expr {
+    Expr::literal(Literal::float(value, Span::dummy()))
+}
+
+#[test]
+fn real_literals_preserve_the_stored_binary64_value() {
+    let ctx = smt_context();
+    let translator = Translator::new(&ctx);
+    for value in [
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        -0.1,
+        f64::EPSILON,
+        1.0 + f64::EPSILON,
+        std::f64::consts::FRAC_PI_2,
+        -2147.483648,
+        f64::MIN,
+        f64::MAX,
+    ] {
+        let actual = translator.translate_expr(&float_expr(value)).unwrap().as_real().unwrap();
+        // Z3's independent binary64 -> real conversion is exact on finite values.
+        let reference = z3::ast::Float::from_f64(value).to_real();
+        assert_eq!(actual.eq(&reference).simplify().as_bool(), Some(true), "{value}");
+    }
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(matches!(
+            translator.translate_expr(&float_expr(value)),
+            Err(TranslationError::UnsupportedLiteral(_))
+        ));
+    }
+}
+
+#[test]
+fn signed_bounds_use_the_bound_value_and_reject_an_unresolved_name() {
+    use verum_ast::ty::Ident;
+    let ctx = smt_context();
+    let mut translator = Translator::new(&ctx);
+    let span = Span::dummy();
+    let bound = Expr::ident(Ident::new("bound", span));
+    let negative = Expr::new(
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr: Heap::new(bound),
+        },
+        span,
+    );
+    let predicate = float_comparison(BinOp::Ge, float_expr(-1.0), negative);
+    assert!(matches!(
+        translator.translate_expr(&predicate),
+        Err(TranslationError::TypeMismatch(_))
+    ));
+    for (value, valid) in [(1.0, true), (1.0 - f64::EPSILON, false)] {
+        let constant = translator.translate_expr(&float_expr(value)).unwrap();
+        translator.bind("bound".into(), constant);
+        let got = translator.translate_expr(&predicate).unwrap().as_bool().unwrap();
+        assert_eq!(got.simplify().as_bool(), Some(valid));
+    }
+}
+
+#[test]
+fn ieee_comparison_distinguishes_nan_from_term_identity_and_equates_signed_zeros() {
+    let ctx = smt_context();
+    let translator = Translator::with_config(&ctx, TranslationConfig::with_precise_floats());
+    for (op, a, b, expected) in [
+        (BinOp::Eq, f64::NAN, f64::NAN, false),
+        (BinOp::Ne, f64::NAN, f64::NAN, true),
+        (BinOp::Eq, -0.0, 0.0, true),
+        (BinOp::Ne, -0.0, 0.0, false),
+        (BinOp::Ge, f64::NAN, 0.0, false),
+        (BinOp::Lt, f64::NEG_INFINITY, f64::MIN, true),
+        (BinOp::Gt, f64::INFINITY, f64::MAX, true),
+    ] {
+        let expr = float_comparison(op, float_expr(a), float_expr(b));
+        let got = translator.translate_expr(&expr).unwrap().as_bool().unwrap();
+        assert_eq!(got.simplify().as_bool(), Some(expected), "{a} {op:?} {b}");
+    }
+}
+
+#[test]
+fn ieee_binders_match_float_aliases_and_mismatched_sorts_are_rejected() {
+    use verum_ast::ty::{Ident, Path};
+    let ctx = smt_context();
+    let mut translator = Translator::with_config(&ctx, TranslationConfig::with_precise_floats());
+    let span = Span::dummy();
+    let named = |name: &str| {
+        Type::new(
+            verum_ast::TypeKind::Path(Path::single(Ident::new(name, span))),
+            span,
+        )
+    };
+    for ty in [Type::float(span), named("Float"), named("f64"), named("Float64")] {
+        let var = translator.create_var("x", &ty).unwrap();
+        assert_eq!(var.get_sort(), z3::Sort::double());
+    }
+    for ty in [named("f32"), named("Float32"), named("F32")] {
+        let var = translator.create_var("x", &ty).unwrap();
+        assert_eq!(var.get_sort(), z3::Sort::float32());
+        translator.bind("x".into(), var);
+        let expr = float_comparison(BinOp::Gt, Expr::ident(Ident::new("x", span)), float_expr(0.0));
+        assert!(matches!(
+            translator.translate_expr(&expr),
+            Err(TranslationError::TypeMismatch(_))
+        ));
+    }
+}
