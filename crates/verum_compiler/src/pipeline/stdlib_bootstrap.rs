@@ -33,7 +33,7 @@ use verum_modules::{
 use verum_vbc::codegen::{ForeignInterfaces, VbcCodegen, context::UnavailableOperation};
 
 use super::BuildMode;
-use crate::core_compiler::{CoreConfig, StdlibCompilationResult, StdlibModule, StdlibModuleResolver};
+use crate::core_compiler::{CoreConfig, StdlibCompilationResult, StdlibInputs, StdlibModule, StdlibModuleResolver};
 use crate::Session;
 use crate::module_utils;
 
@@ -766,8 +766,8 @@ impl<'s> CompilationPipeline<'s> {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("StdlibModuleResolver not initialized"))?;
 
-        resolver
-            .discover_with_origin(origin)
+        let mut inputs = resolver
+            .discover_with_origin(origin, checked_entry.is_some())
             .map_err(|e| anyhow::anyhow!("Module discovery failed: {}", e))?;
 
         if config.verbose {
@@ -790,9 +790,10 @@ impl<'s> CompilationPipeline<'s> {
         let mut all_parsed_modules: Vec<(String, Vec<(PathBuf, verum_ast::Module)>)> = Vec::new();
 
         for module in &modules_to_compile {
-            let ast_modules = Self::parse_stdlib_module_files(self.session, resolver, module, checked_entry)?;
+            let ast_modules = Self::parse_stdlib_module_files(self.session, resolver, module, checked_entry, &mut inputs)?;
             all_parsed_modules.push((module.name.clone(), ast_modules));
         }
+        drop(inputs);
 
         // ====================================================================
         // STEP 2.25: Resolve file-relative mounts (#5 / P1.5)
@@ -1705,23 +1706,23 @@ one module and therefore never seeded",
         resolver: &StdlibModuleResolver,
         module: &StdlibModule,
         checked_entry: Option<&Path>,
+        inputs: &mut StdlibInputs,
     ) -> Result<Vec<(PathBuf, verum_ast::Module)>> {
-        use crate::api::SourceFile;
-
         module.source_files.iter().map(|path| {
             let origin = resolver.source_path(path);
-            let source = SourceFile::load(path)
+            let entry = checked_entry == Some(path.as_path());
+            let source = inputs.consume(path, entry)
                 .map_err(|e| anyhow::anyhow!("reading {}: {e}", origin.display()))?;
             // A checked entry already has a physical session snapshot. Use its
             // FileId and reject a changed file before parsing another revision
             // or replacing the path-to-FileId binding with a virtual source.
-            let file_id = if checked_entry == Some(path.as_path()) {
-                session.load_file_snapshot(path, Some(source.content.as_str()))?
+            let file_id = if entry {
+                session.load_file_snapshot(path, Some(source.as_str()))?
             } else {
-                session.load_source_string(&source.content, origin.to_path_buf())?
+                session.load_source_string(source.as_str(), origin.to_path_buf())?
             };
             let ast = verum_fast_parser::VerumParser::new()
-                .parse_module_str(&source.content, file_id)
+                .parse_module_str(source.as_str(), file_id)
                 .map_err(|e| anyhow::anyhow!("parsing {}: {e:?}", origin.display()))?;
             Ok((path.clone(), ast))
         }).collect()
@@ -3037,6 +3038,10 @@ fn sanitize_global_function_info(
     }
     sanitized
 }
+
+#[cfg(test)]
+#[path = "../../tests/bootstrap/stdlib_check_inputs.rs"]
+mod stdlib_check_inputs;
 
 #[cfg(test)]
 #[path = "../../tests/bootstrap/declaration_graph_diagnostics.rs"]

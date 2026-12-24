@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use verum_ast::cfg::TargetConfig;
-use verum_common::List;
+use verum_common::{List, Map, Text};
 use verum_diagnostics::Diagnostic;
 
 use crate::api::{CompilationError, CompilationErrorKind};
@@ -669,6 +669,44 @@ fn reaches(
     false
 }
 
+/// One source check owns its inputs until the parser consumes them. Keep
+/// physical paths here, even when diagnostics report a different source root.
+/// Archive construction and standalone discovery retain their live reads.
+#[derive(Debug)]
+pub(crate) struct StdlibInputs {
+    selected: Option<Map<PathBuf, Text>>,
+    #[cfg(test)]
+    pub(crate) reads: Map<PathBuf, usize>,
+}
+
+impl StdlibInputs {
+    fn read(&mut self, path: &Path) -> std::io::Result<Text> {
+        #[cfg(test)]
+        {
+            let count = self.reads.get_borrowed(path).copied().unwrap_or(0);
+            self.reads.insert(path.to_path_buf(), count + 1);
+        }
+        std::fs::read_to_string(path).map(Text::from)
+    }
+
+    pub(crate) fn consume(&mut self, path: &PathBuf, entry: bool) -> anyhow::Result<Text> {
+        let Some(selected) = &mut self.selected else {
+            return Ok(self.read(path)?);
+        };
+        // A missing observation (including a second consume) is an error.
+        // Reloading here could mix the graph of one revision with another AST.
+        let source = selected.remove(path).ok_or_else(|| {
+            anyhow::anyhow!("missing selected stdlib source: {}", path.display())
+        })?;
+        if entry {
+            // Reobserve the checked file at handoff. Session also compares it
+            // against the earlier physical snapshot which owns the FileId.
+            anyhow::ensure!(self.read(path)? == source, "source changed during compilation: {}", path.display());
+        }
+        Ok(source)
+    }
+}
+
 /// Resolves stdlib modules and their dependencies
 #[derive(Debug)]
 pub struct StdlibModuleResolver {
@@ -702,22 +740,31 @@ impl StdlibModuleResolver {
 
     /// Discovers all modules in the stdlib directory
     pub fn discover(&mut self) -> Result<(), CompilationError> {
-        self.discover_with_origin(None)
+        self.discover_with_origin(None, false).map(drop)
     }
 
-    pub(crate) fn discover_with_origin(&mut self, origin: Option<&Path>) -> Result<(), CompilationError> {
+    pub(crate) fn discover_with_origin(
+        &mut self,
+        origin: Option<&Path>,
+        checking_entry: bool,
+    ) -> Result<StdlibInputs, CompilationError> {
         self.source_origin = origin.map(Path::to_path_buf);
         let stdlib_path = self.stdlib_path.clone();
         self.modules.clear();
         self.compilation_order.clear();
         let mut staged = Self::with_target(stdlib_path.clone(), self.target.clone());
         staged.source_origin.clone_from(&self.source_origin);
-        staged.discover_modules(&stdlib_path, "", module_utils::SourceModuleSelection::unrestricted())?;
-        staged.resolve_dependencies()?;
+        let mut inputs = StdlibInputs {
+            selected: checking_entry.then(Map::new),
+            #[cfg(test)]
+            reads: Map::new(),
+        };
+        staged.discover_modules(&stdlib_path, "", module_utils::SourceModuleSelection::unrestricted(), &mut inputs)?;
+        staged.resolve_dependencies(&mut inputs)?;
         staged.compute_compilation_order()?;
         self.modules = staged.modules;
         self.compilation_order = staged.compilation_order;
-        Ok(())
+        Ok(inputs)
     }
 
     /// Translate only paths inside this snapshot. File I/O always uses the physical path.
@@ -731,7 +778,13 @@ impl StdlibModuleResolver {
     }
 
     /// Recursively discovers modules
-    fn discover_modules(&mut self, dir: &Path, prefix: &str, inherited: module_utils::SourceModuleSelection) -> Result<(), CompilationError> {
+    fn discover_modules(
+        &mut self,
+        dir: &Path,
+        prefix: &str,
+        inherited: module_utils::SourceModuleSelection,
+        inputs: &mut StdlibInputs,
+    ) -> Result<(), CompilationError> {
         if !dir.is_dir() {
             return Err(CompilationError::new(
                 CompilationErrorKind::IoError,
@@ -742,7 +795,7 @@ impl StdlibModuleResolver {
         let owner = if prefix.is_empty() { "core" } else { prefix };
         let header = dir.join("mod.vr");
         let mut selection = if header.is_file() {
-            self.source_selection(&header, owner)?
+            self.source_selection(&header, owner, inputs)?
         } else { module_utils::SourceModuleSelection::unrestricted() };
         selection.intersect(inherited);
         if !selection.include { return Ok(()); }
@@ -789,7 +842,7 @@ impl StdlibModuleResolver {
                         continue;
                     }
                     let file_owner = format!("{owner}.{stem}");
-                    if !self.source_selection(&path, &file_owner)?.include { continue; }
+                    if !self.source_selection(&path, &file_owner, inputs)?.include { continue; }
                 }
                 vr_files.push(path);
             }
@@ -839,23 +892,32 @@ impl StdlibModuleResolver {
                 format!("{}.{}", prefix, name)
             };
 
-            self.discover_modules(&subdir, &new_prefix, selection.for_child(&name))?;
+            self.discover_modules(&subdir, &new_prefix, selection.for_child(&name), inputs)?;
         }
 
         Ok(())
     }
 
-    fn source_selection(&self, path: &Path, owner: &str) -> Result<module_utils::SourceModuleSelection, CompilationError> {
-        let source = std::fs::read_to_string(path).map_err(|error| CompilationError::new(
+    fn source_selection(
+        &self,
+        path: &Path,
+        owner: &str,
+        inputs: &mut StdlibInputs,
+    ) -> Result<module_utils::SourceModuleSelection, CompilationError> {
+        let source = inputs.read(path).map_err(|error| CompilationError::new(
             CompilationErrorKind::IoError, format!("cannot read {}: {error}", self.source_path(path).display()),
         ))?;
-        module_utils::source_module_selection(&source, owner, &self.target).map_err(|error|
-            CompilationError::new(CompilationErrorKind::ParseError, format!("{}: {error}", self.source_path(path).display())))
+        let selection = module_utils::source_module_selection(source.as_str(), owner, &self.target).map_err(|error|
+            CompilationError::new(CompilationErrorKind::ParseError, format!("{}: {error}", self.source_path(path).display())))?;
+        if selection.include && let Some(selected) = &mut inputs.selected {
+            selected.insert(path.to_path_buf(), source);
+        }
+        Ok(selection)
     }
 
     /// Resolves dependencies between modules by analyzing imports.
     /// Dependencies may only name modules retained by source selection.
-    fn resolve_dependencies(&mut self) -> Result<(), CompilationError> {
+    fn resolve_dependencies(&mut self, inputs: &mut StdlibInputs) -> Result<(), CompilationError> {
 
         // Known dependency structure for stdlib
         // This is based on the module analysis done earlier
@@ -1039,7 +1101,7 @@ impl StdlibModuleResolver {
         // if the scan derives a cycle, it's a genuine bug in the source
         // (a mount that should be inverted), not a defect of this gate.
         // ====================================================================
-        self.augment_dependencies_from_mounts()?;
+        self.augment_dependencies_from_mounts(inputs)?;
 
         Ok(())
     }
@@ -1048,7 +1110,7 @@ impl StdlibModuleResolver {
     /// declarations and add the implied top-level module dependency.
     /// Augments (never overwrites) the entries in `known_deps`. See the
     /// comment at the call site for the architectural rationale.
-    fn augment_dependencies_from_mounts(&mut self) -> Result<(), CompilationError> {
+    fn augment_dependencies_from_mounts(&mut self, inputs: &mut StdlibInputs) -> Result<(), CompilationError> {
         // Foundation modules whose registered `@intrinsic`-decorated
         // declarations user-side codegen's mount-resolution looks up by
         // exact qualified name. When these compile BEFORE their
@@ -1120,11 +1182,18 @@ impl StdlibModuleResolver {
                 continue;
             }
             for file in module.source_files.iter() {
-                let source = match std::fs::read_to_string(file) {
-                    Ok(s) => s,
-                    Err(_) => continue, // skip on read error — scan is best-effort
+                let live;
+                let source = if let Some(selected) = &inputs.selected {
+                    selected.get(file).ok_or_else(|| CompilationError::new(
+                        CompilationErrorKind::IoError,
+                        format!("missing selected stdlib source: {}", self.source_path(file).display()),
+                    ))?
+                } else {
+                    let Ok(text) = inputs.read(file) else { continue }; // live scan is best-effort
+                    live = text;
+                    &live
                 };
-                for cap in mount_re.captures_iter(&source) {
+                for cap in mount_re.captures_iter(source.as_str()) {
                     let path = match cap.get(1) {
                         Some(m) => m.as_str(),
                         None => continue,
