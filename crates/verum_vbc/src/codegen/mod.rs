@@ -3936,10 +3936,8 @@ impl VbcCodegen {
                 // The bound selects the receiver. Its members do not define
                 // those of the selected protocol, even for homonymous items.
                 let blanket_equations = self.with_protocol_source_scope(
-                    blanket.source_module.clone(), blanket_substitution.clone(), Some(receiver.clone()),
-                    |cg| cg.declaration_member_equations(
-                        &blanket.declaration, &receiver, &HashMap::new(), &declared_ids, &blanket_substitution,
-                    ),
+                    blanket.source_module.clone(), Default::default(), Some(receiver.clone()),
+                    |cg| cg.blanket_member_equations(&blanket, &deferred_scope, &declared_ids, &prerequisite),
                 )?;
                 let blanket_scope = std::sync::Arc::new(DeferredImplScope {
                     associated_equalities: verum_common::Shared::new(blanket_equations),

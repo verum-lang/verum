@@ -216,6 +216,17 @@ fn default_callback_uses_the_selected_item_even_when_the_method_result_differs()
 #[test]
 fn a_blanket_default_checks_its_own_item_instead_of_the_triggering_protocols_item() {
     // Source selects the blanket, but Derived does not inherit Source.Item.
+    check_blanket_callback("Bool", ("from_bool", "true"), ("from_int", "43"));
+}
+
+#[test]
+fn a_blanket_default_can_forward_the_triggering_protocols_item() {
+    // T.Item is selected by T: Source before substituting Cell for T.
+    // Reinterpreting it as Derived.Item would make this definition cyclic.
+    check_blanket_callback("T.Item", ("from_int", "43"), ("from_bool", "true"));
+}
+
+fn check_blanket_callback(item: &str, valid: (&str, &str), rejected: (&str, &str)) {
     let source = r#"
         module callback_scope;
         type Source is protocol { type Item; };
@@ -223,30 +234,31 @@ fn a_blanket_default_checks_its_own_item_instead_of_the_triggering_protocols_ite
             type Item;
             fn choose<F: fn(Self.Item) -> Int>(&self, callback: F) -> F { callback }
         };
-        implement<T: Source> Derived for T { type Item = Bool; }
+        implement<T: Source> Derived for T { type Item = $ITEM; }
         type Cell is { value: Int };
         implement Source for Cell { type Item = Int; }
-        fn accept(value: Bool) -> Int { if value { 47 } else { 0 } }
-        fn trigger(value: Int) -> Int { value + 4 }
+        fn from_bool(value: Bool) -> Int { if value { 47 } else { 0 } }
+        fn from_int(value: Int) -> Int { value + 4 }
         fn probe() -> Int {
             let cell = Cell { value: 43 };
-            let chosen = cell.choose(accept);
-            chosen(true)
+            let chosen = cell.choose($CALLBACK);
+            chosen($ARG)
         }
-    "#;
-    run(source, 47);
+    "#.replace("$ITEM", item);
+    let program = |(callback, arg): (&str, &str)| {
+        source.replace("$CALLBACK", callback).replace("$ARG", arg)
+    };
+    run(&program(valid), 47);
 
     // Keep the eventual invocation well-typed for either callback. Only the
-    // bound at choose can reject the callback that takes Source.Item.
-    let invalid = source
-        .replace("choose(accept)", "choose(trigger)")
-        .replace("chosen(true)", "chosen(43)");
+    // bound at choose can reject the incompatible callback.
+    let invalid = program(rejected);
     let ast = verum_fast_parser::Parser::new(&invalid).parse_module().unwrap();
     let mut compiler = VbcCodegen::with_config(CodegenConfig::new("callback_scope"));
     compiler.collect_unit_declarations(&[&ast]).unwrap();
     let error = compiler.compile_unit_items(&[&ast], ItemFailurePolicy::Strict).unwrap_err();
-    let span = error.span.expect("trigger callback operand");
-    assert_eq!(&invalid[span.start as usize..span.end as usize], "trigger", "{error}");
+    let span = error.span.expect("blanket callback operand");
+    assert_eq!(&invalid[span.start as usize..span.end as usize], rejected.0, "{error}");
 }
 
 fn pattern_payloads(callback: &str, call: &str, argument: &str) {

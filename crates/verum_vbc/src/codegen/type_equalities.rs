@@ -415,7 +415,73 @@ impl VbcCodegen {
         self.declaration_member_equations(implementation, receiver, scope, &ids, &substitution)
     }
 
-    pub(super) fn declaration_member_equations(
+    /// Resolve I.Item in the prerequisite of `implement<I: Source> Derived
+    /// for I` before I and Self become the same concrete receiver. Otherwise
+    /// a forwarding equation like `type Item = I.Item` refers to itself.
+    pub(super) fn blanket_member_equations(
+        &self, blanket: &super::BlanketImpl, source: &super::DeferredImplScope,
+        ids: &[crate::types::TypeParamId],
+        prerequisite: &super::protocol_applications::ProtocolApplication,
+    ) -> CodegenResult<List<(TypeRef, TypeRef)>> {
+        use crate::types::TypeParamId;
+        use verum_ast::decl::ImplItemKind;
+        if !blanket.declaration.items.iter().any(|item| matches!(&item.kind, ImplItemKind::Type { .. })) {
+            return Ok(List::new());
+        }
+        let slot = match ids.last() {
+            Some(id) => id.0.checked_add(1).ok_or_else(|| invalid("no slot for blanket receiver"))?,
+            None => 0,
+        };
+        let binder = TypeParamId(slot);
+        let scope = [(blanket.receiver_parameter.clone(), slot)].into_iter().collect();
+        let mut local_ids: List<_> = ids.iter().copied().collect();
+        local_ids.push(binder);
+        let mut equations = self.declaration_member_equations(
+            &blanket.declaration, &source.receiver, &scope, &local_ids, &Default::default(),
+        )?;
+        let mut substitution = crate::mono::TypeSubstitution::empty();
+        substitution.bind(binder, source.receiver.ty.clone());
+        let mut members = verum_common::OrderedMap::new();
+        for (subject, target) in source.associated_equalities.iter() {
+            if let TypeRef::AssociatedProjection { base, qualifier: None, assoc, args } = subject
+                && **base == source.receiver.ty && args.is_empty()
+                && members.insert(assoc.clone(), target.clone()).is_some()
+            {
+                return Err(invalid("duplicate blanket prerequisite member"));
+            }
+        }
+        // A trigger reached through a superprotocol may not carry a local
+        // member equation (e.g. FusedIterator extends Iterator). Keep the
+        // original projection owner until that implementation is registered.
+        let mut remaining = MAX_TYPE_REF_NODES;
+        let mut pending: List<_> = equations.iter().map(|(_, value)| value).collect();
+        while let Some(part) = pending.pop() {
+            remaining = remaining.checked_sub(1)
+                .ok_or_else(|| invalid("blanket member exceeds the component limit"))?;
+            if let TypeRef::AssociatedProjection { base, qualifier: None, assoc, args } = part
+                && **base == TypeRef::Generic(binder) && args.is_empty()
+                && !members.contains_key(assoc)
+            {
+                let application = self.declared_protocol_application(prerequisite)
+                    .ok_or_else(|| invalid("missing blanket prerequisite application"))?;
+                let owner = self.projection_owner(&source.receiver.ty, assoc, List::from_single(application.into()))
+                    .ok_or_else(|| invalid("blanket member has no unique prerequisite owner"))?;
+                members.insert(assoc.clone(), TypeRef::AssociatedProjection {
+                    base: Box::new(source.receiver.ty.clone()), qualifier: Some(owner),
+                    assoc: assoc.clone(), args: Default::default(),
+                });
+            }
+            part.for_each_child(|child| pending.push(child));
+        }
+        let members = members.into();
+        for (_, value) in &mut equations {
+            *value = substitution.apply_with_members(value, Some((binder, &members)))
+                .map_err(|_| invalid("blanket member exceeds substitution limits"))?;
+        }
+        Ok(equations)
+    }
+
+    fn declaration_member_equations(
         &self, implementation: &verum_ast::decl::ImplDecl,
         receiver: &super::ImplReceiverWitness,
         scope: &std::collections::HashMap<String, u16>,
