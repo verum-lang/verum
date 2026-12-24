@@ -1004,21 +1004,28 @@ fn execute_method_call(
     let bare_method_name = MethodStr(&orig_method_name.as_str()[bare_start..]);
     let mut method_name = MethodName(std::borrow::Cow::Borrowed(orig_method_name.as_str()));
 
-    // The interpreter's Map stores adjacent key/value slots. Keep the cursor's
-    // original receiver until its write permission has been checked.
-    if bare_method_name == "occupied_pair_at_mut" && args.count == 1
+    // Flat buckets have no Slot.hash field. The cursor's shared occupancy
+    // probe and its exclusive projection must inspect the same key/value pair.
+    if matches!(bare_method_name.as_str(), "is_occupied_at" | "occupied_pair_at_mut")
+        && args.count == 1
         && let Some((_, method)) = declared_instance_method(state, &method_name, args.count)
         && method.parent_type.is_some_and(|id| state.module.declared_runtime_carrier(id) == Some(WKT::Map))
         && let place = resolve_receiver_place(state, receiver)?.into_record(state)?
         && super::flat_map::FlatMap::is_carrier(state, place.value)
     {
-        place.require_write()?;
+        if bare_method_name == "occupied_pair_at_mut" {
+            place.require_write()?;
+        }
         let index = resolve_arg_value(state, state.get_reg(args.start))?
             .try_as_i64().ok_or_else(|| InterpreterError::InvalidOperand {
                 message: "a Map bucket index must be an Int".into(),
             })?;
         let table = super::flat_map::FlatMap::checked(state, place.value)?;
         let slots = usize::try_from(index).ok().and_then(|i| table.occupied_pair_at(i));
+        if bare_method_name == "is_occupied_at" {
+            state.set_reg(dst, Value::from_bool(slots.is_some()));
+            return Ok(DispatchResult::Continue);
+        }
         let result = match slots {
             Some([key, value]) => {
                 let key = super::flat_map::borrow_slot(state, place.value, key, Capabilities::READ_ONLY)?;

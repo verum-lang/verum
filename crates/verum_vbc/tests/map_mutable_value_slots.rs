@@ -21,6 +21,8 @@ use verum_vbc::module::VbcModule;
 
 #[path = "support/selected_stdlib.rs"]
 mod selected_stdlib;
+#[path = "support/checked_stdlib.rs"]
+mod checked_stdlib;
 
 const PRODUCTION_MAP: &str = include_str!("../../../core/collections/map.vr");
 const PRODUCTION_LIST: &str = include_str!("../../../core/collections/list.vr");
@@ -284,14 +286,14 @@ fn grow_after_borrow_ends() -> Int {
 fn key_and_value_iterators() -> Int {
     let values: Map<Int, Int> = { 1: 11, 17: 19 };
     let mut keys = values.keys();
-    let first = match keys.next() { Maybe.Some(key) => key, _ => -1000 };
-    let second = match keys.next() { Maybe.Some(key) => key, _ => -2000 };
+    let first = match keys.next() { Maybe.Some(key) => *key, _ => -1000 };
+    let second = match keys.next() { Maybe.Some(key) => *key, _ => -2000 };
     assert(keys.next() is Maybe.None);
     assert(keys.next() is Maybe.None);
     assert(first != second);
     let mut items = values.values();
-    let left = match items.next() { Maybe.Some(item) => item, _ => -3000 };
-    let right = match items.next() { Maybe.Some(item) => item, _ => -4000 };
+    let left = match items.next() { Maybe.Some(item) => *item, _ => -3000 };
+    let right = match items.next() { Maybe.Some(item) => *item, _ => -4000 };
     assert(items.next() is Maybe.None);
     assert(left != right);
     (first + second) * 100 + left + right
@@ -431,6 +433,18 @@ fn owned_entries_dropped_once() -> Int {
 }
 "#;
 
+// A body is registered by its declaring span, including the mounted file ID.
+// Re-parsing every dependency as the entry file loses this identity.
+fn mounted_file(module: &VbcModule, name: &str) -> verum_ast::span::FileId {
+    let mut files = module.types.iter().filter_map(|ty| {
+        let declaration = ty.source_declaration.as_ref()?;
+        (declaration.name.as_str() == name).then_some(declaration.span.file_id)
+    });
+    let file = files.next().unwrap_or_else(|| panic!("missing mounted declaration for {name}"));
+    assert!(files.all(|id| id == file), "ambiguous mounted declaration for {name}");
+    file
+}
+
 fn source() -> Arc<VbcModule> {
     static MODULE: OnceLock<Arc<VbcModule>> = OnceLock::new();
     MODULE
@@ -440,19 +454,21 @@ fn source() -> Arc<VbcModule> {
                 .expect("production Map grammar");
             let caller = Parser::new(CALLER).parse_module().expect("caller grammar");
             let mut codegen = VbcCodegen::new();
-            codegen
+            let declarations = codegen
                 .compile_module_with_mounts(
                     &map,
                     concat!(env!("CARGO_MANIFEST_DIR"), "/../../core/collections/map.vr"),
                     concat!(env!("CARGO_MANIFEST_DIR"), "/../../core"),
                 )
                 .expect("complete production Map source with declared dependencies");
-            let primitives = Parser::new(PRODUCTION_PRIMITIVES)
-                .parse_module()
+            let parser = verum_fast_parser::FastParser::new();
+            let primitives = parser
+                .parse_module_str(PRODUCTION_PRIMITIVES, mounted_file(&declarations, "TryFromIntError"))
                 .expect("production primitive implementations");
-            let list = Parser::new(PRODUCTION_LIST)
-                .parse_module()
+            let list = parser
+                .parse_module_str(PRODUCTION_LIST, mounted_file(&declarations, "ListIter"))
                 .expect("production List implementation");
+            drop(declarations);
             // Mounts installed the declarations. The exercised collection helpers
             // also need the executable Int.clone and List.drop bodies.
             codegen
@@ -996,19 +1012,9 @@ fn wrong_size() -> Int {
             concat!(env!("CARGO_MANIFEST_DIR"), "/../../core"),
         )
         .expect("real Map and JsonValue declarations and public caller");
-    let file = |name: &str| {
-        declarations
-            .types
-            .iter()
-            .find_map(|t| {
-                let decl = t.source_declaration.as_ref()?;
-                (decl.name.as_str() == name).then_some(decl.span.file_id)
-            })
-            .expect("mounted source file")
-    };
     let map = cursor_methods(
         PRODUCTION_MAP,
-        file("Map"),
+        mounted_file(&declarations, "Map"),
         &[
             (
                 "Map",
@@ -1029,7 +1035,7 @@ fn wrong_size() -> Int {
     );
     let list = cursor_methods(
         PRODUCTION_LIST,
-        file("ListIter"),
+        mounted_file(&declarations, "ListIter"),
         &[("List", &["drop", "clear", "truncate", "free_buffer"])],
     );
     codegen
@@ -1113,6 +1119,7 @@ fn mutable_cursors_borrow_distinct_keys_and_values_in_both_images() {
     for source in [public.as_str(), include_str!("fixtures/map_mutable_cursor.vr")] {
         units.push(parser.parse_module_str(source, verum_ast::FileId::new(units.len() as u32 + 1)).unwrap());
     }
+    checked_stdlib::check_pure_declarations(&mut units);
     let units: List<_> = units.iter().collect();
     let mut codegen = VbcCodegen::new();
     codegen.initialize();

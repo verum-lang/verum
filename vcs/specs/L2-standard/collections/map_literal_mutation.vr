@@ -1,0 +1,21 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: collections, map, mutable-references
+mount core.base.maybe.Maybe;
+mount core.collections.map.Map;
+
+// A literal uses the interpreter's flat buckets. Exercise both mutable
+// iterators without depending on the table's traversal order.
+fn main() {
+    let mut table: Map<Int, Int> = { 1: 10, 17: 20 };
+    for value in table.values_mut() { *value = *value + 1; }
+    for (key, value) in table.iter_mut() { *value = *value + *key; }
+    let first = match table.get(1) { Maybe.Some(x) => x, _ => -1 };
+    let second = match table.get(17) { Maybe.Some(x) => x, _ => -1 };
+    print(first);
+    print(second);
+    assert(first + 0 == 12);
+    assert(second + 0 == 38);
+}
