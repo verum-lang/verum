@@ -1,5 +1,8 @@
 //! Forward callable ABI is declaration evidence, not a name/arity hint.
 #![cfg(feature = "codegen")]
+#[path = "support/checked_stdlib.rs"]
+mod checked_stdlib;
+
 use std::sync::Arc;
 use verum_ast::Module;
 use verum_fast_parser::Parser;
@@ -34,12 +37,20 @@ fn consumer_with_sources(source: &Module, interface: &VbcModule, declarations: &
 }
 
 fn actual_text_bytes_sources() -> [Module; 2] {
-    use verum_ast::{ItemKind, TypeKind, decl::{ImplItemKind, ImplKind}};
-    let mut text = parse(include_str!("../../../core/text/text.vr"));
+    use verum_ast::{FileId, ItemKind, TypeKind, decl::{ImplItemKind, ImplKind, MountTreeKind}};
+    let parser = verum_fast_parser::FastParser::new();
+    let mut text = parser.parse_module_str(include_str!("../../../core/text/text.vr"), FileId::new(1)).unwrap();
     let mut original = None;
     text.items.retain_mut(|item| match &mut item.kind {
         ItemKind::Module(declaration) => declaration.items.is_none(),
         ItemKind::Type(declaration) => declaration.name.as_str() == "Text",
+        ItemKind::Mount(mount) => {
+            let MountTreeKind::Nested { prefix, trees } = &mut mount.tree.kind else { return false };
+            if prefix.last_segment_name() != "text" { return false; }
+            trees.retain(|child| matches!(&child.kind, MountTreeKind::Path(path)
+                if path.last_segment_name() == "text_as_bytes"));
+            !trees.is_empty()
+        }
         ItemKind::Impl(declaration) if matches!(&declaration.kind,
             ImplKind::Inherent(ty) if matches!(ty.kind, TypeKind::Text)) => {
             declaration.items.retain(|item| match &item.kind {
@@ -56,15 +67,18 @@ fn actual_text_bytes_sources() -> [Module; 2] {
     assert!(text.items.iter().any(|item| matches!(&item.kind, ItemKind::Impl(declaration)
         if declaration.items.iter().any(|item| matches!(&item.kind,
             ImplItemKind::Function(function) if function == &original)))));
-    text.items.extend(parse("mount core.intrinsics.runtime.text.text_as_bytes;").items);
-    let mut intrinsic = parse(include_str!("../../../core/intrinsics/runtime/text.vr"));
+    let mut intrinsic = parser.parse_module_str(
+        include_str!("../../../core/intrinsics/runtime/text.vr"), FileId::new(2),
+    ).unwrap();
     intrinsic.items.retain(|item| match &item.kind {
         ItemKind::Module(declaration) => declaration.items.is_none(),
         ItemKind::Function(function) => function.name.as_str() == "text_as_bytes",
         _ => false,
     });
     assert_eq!(intrinsic.items.iter().filter(|item| matches!(item.kind, ItemKind::Function(_))).count(), 1);
-    [text, intrinsic]
+    let mut units = [text, intrinsic];
+    checked_stdlib::check_pure_declarations(&mut units);
+    units
 }
 fn function<'a>(module: &'a VbcModule, owner: &str) -> &'a FunctionDescriptor {
     module.functions.iter().find(|function| {
