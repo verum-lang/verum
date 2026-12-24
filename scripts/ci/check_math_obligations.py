@@ -1,6 +1,5 @@
 """Check the named math obligations and require counterexamples for corruptions."""
 import argparse
-from collections import Counter
 import hashlib
 import json
 import os
@@ -10,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
-from proof_gate import ROOT, parse_report
+from proof_gate import ROOT, evidence_states, parse_report
 
 
 # Preserve the identity and evidence of each checked declaration. A new proof
@@ -98,33 +97,15 @@ def has_model(model, reason):
 
 def check_evidence(data, report, required, original=None, failure=None):
     """Check identities as well as the independently printed summary."""
-    rows = data["results"]
-    if not isinstance(rows, list):
-        raise ValueError("expected a list of verification results")
-    states = {}
-    for row in rows:
+    states = evidence_states(data, report)
+    for row in data["results"]:
         name, state = row["function"], row["status"]
-        if not isinstance(name, str) or not name.strip() or name in states:
-            raise ValueError(f"missing or duplicate declaration {name!r}")
-        if state not in ("proved", "tactic_checked", "no_obligations", "failed"):
-            raise ValueError(f"{name} has unsupported evidence {state!r}")
-        states[name] = state
         model = row.get("counterexample")
         if state == "failed":
             if not failure or name != failure[0]:
                 raise ValueError(f"unexpected failure of {name}")
             if row.get("diagnostic") is not None or not has_model(model, failure[1]):
                 raise ValueError(f"{name} lacks its own {failure[1]!r} evidence")
-        elif model is not None:
-            raise ValueError(f"unexpected counterexample for {name}")
-    counts = Counter(states.values())
-    totals = dict(proved=report.proved, tactic_checked=report.tactics, failed=report.failed,
-                  no_obligations=report.without, skipped=0, timeout=0, assumed=0, admitted=0)
-    counts["total_functions"] = len(rows)
-    totals["total_functions"] = sum(totals.values())
-    for key, value in totals.items():
-        if type(data[key]) is not int or data[key] != value or counts[key] != value:
-            raise ValueError(f"{key} differs across JSON, rows and summary")
     if failure:
         name = failure[0]
         if not original or original.get(name) not in ("proved", "tactic_checked"):

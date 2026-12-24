@@ -1,6 +1,7 @@
 """Exercise the stdlib proof ratchet with both CLI summary formats."""
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -13,7 +14,8 @@ from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("proof_gate", Path(__file__).parents[1] / "proof_gate.py")
 gate = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(gate)
+with patch.object(sys, "path", [str(Path(spec.origin).parent), *sys.path]):
+    spec.loader.exec_module(gate)
 math_spec = importlib.util.spec_from_file_location("math_gate", Path(spec.origin).with_name("check_math_obligations.py"))
 math_gate = importlib.util.module_from_spec(math_spec)
 with patch.dict(sys.modules, {"proof_gate": gate}):
@@ -113,6 +115,16 @@ class MathEvidenceTests(unittest.TestCase):
                       "Counterexample:\n  interval = 0\n\nHint: check for division by zero"):
             with self.subTest(model=model), self.assertRaises(ValueError):
                 validate(model)
+
+    def test_open_obligations_cannot_replace_a_controlled_counterexample(self):
+        original = math_gate.check_evidence(self.data, self.original, self.required)
+        self.data.update(tactic_checked=0, failed=1)
+        summary = verify(current(proved=1, failed=1, without=1), 105)
+        for state in ("inconclusive", "interrupted"):
+            self.data["results"][1].update(status=state, diagnostic="goal still open")
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, "unsupported evidence"):
+                math_gate.check_evidence(self.data, summary, self.required, original,
+                                         ("theorem bounds", "counterexample"))
 
     def test_failed_run_preserves_its_exact_input_and_never_reuses_a_report(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -227,6 +239,133 @@ class ProofGateTests(unittest.TestCase):
                 self.assertEqual(gate.main(), 1)
                 self.assertIn("timed out", err.getvalue())
                 self.assertEqual(manifest.read_text(), expected)
+
+
+class StrictProofGateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.binary = self.root / "verum"
+        self.binary.write_bytes(b"fixture")
+        self.source = self.root / "core" / "law.vr"
+        self.source.parent.mkdir()
+        self.source.write_text("// theorem ignored\npublic theorem law() ensures 1 < 2 proof by auto;\n")
+        self.manifest = self.root / "expected.tsv"
+        self.manifest.write_text("core/law.vr\tunverifiable\t0\t0\n")
+        self.output = self.root / "report.json"
+
+    def gate_run(self, callback, *flags):
+        args = ["proof_gate", "--bin", str(self.binary), "--manifest", str(self.manifest),
+                "--output", str(self.output), *flags]
+        with patch.object(gate, "ROOT", str(self.root)), patch.object(sys, "argv", args), \
+                patch.object(gate.subprocess, "run", side_effect=callback), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return gate.main()
+
+    @staticmethod
+    def clean(cmd, **_):
+        if "--export" in cmd:
+            Path(cmd[-1]).write_text(json.dumps({
+                "total_functions": 1, "proved": 0, "tactic_checked": 1, "no_obligations": 0,
+                "timeout": 0, "failed": 0, "skipped": 0, "assumed": 0, "admitted": 0,
+                "results": [{"function": "theorem law", "status": "tactic_checked"}],
+            }))
+        return subprocess.CompletedProcess(cmd, 0, current(tactics=1), "")
+
+    def test_release_tracks_real_names_and_input_identities(self):
+        self.assertEqual(self.gate_run(self.clean, "--strict"), 0)
+        report = json.loads(self.output.read_text())
+        self.assertTrue(report["complete"] and report["accepted"])
+        self.assertEqual(report["verum_sha256"], hashlib.sha256(self.binary.read_bytes()).hexdigest())
+        row, = report["results"]
+        self.assertEqual(row["sha256"], hashlib.sha256(self.source.read_bytes()).hexdigest())
+        self.assertEqual(row["goals"], {"theorem law": "tactic_checked"})
+        self.manifest.write_text("core/law.vr\tclean\t2\t0\n")
+        self.assertEqual(self.gate_run(self.clean, "--strict"), 1)
+        self.assertEqual(self.manifest.read_text(), "core/law.vr\tclean\t2\t0\n")
+
+    def test_one_proof_does_not_cover_another_theorem_or_disappeared_files(self):
+        self.source.write_text('const label = "theorem ignored"; /* theorem hidden */\n'
+                               'pub lemma second() ensures 1 < 2 proof by auto; ' + self.source.read_text())
+        (self.source.parent / "empty.vr").write_text("// no theorems\n")
+        with self.manifest.open("a") as out:
+            out.write("core/gone.vr\tclean\t1\t0\ncore/empty.vr\tclean\t1\t0\n")
+        self.assertEqual(self.gate_run(self.clean, "--strict"), 1)
+        report = json.loads(self.output.read_text())
+        self.assertFalse(report["complete"] or report["accepted"])
+        empty, gone, law = report["results"]
+        self.assertIn("no longer theorem-bearing", empty["problems"][0])
+        self.assertIn("source is missing", gone["problems"][0])
+        self.assertEqual(law["goals"], {"theorem law": "tactic_checked", "lemma second": None})
+        self.assertIn("missing verification result for lemma second", law["problems"])
+
+    def test_strict_rejects_known_failures_skips_and_missing_exports(self):
+        for text, code in [("error: compiler rejected it", 105), ("interrupted", -9),
+                           (current(tactics=1, failed=1), 105), (current(tactics=1, skipped=1), 0),
+                           (current(proved=1, assumed=1), 0), (current(tactics=1, admitted=1), 0),
+                           (current(tactics=1, timeout=1), 105), (current(tactics=1), 0)]:
+            with self.subTest(text=text):
+                def reply(cmd, **_):
+                    return subprocess.CompletedProcess(cmd, code, text, "")
+                self.assertEqual(self.gate_run(reply, "--strict"), 1)
+                self.assertTrue(json.loads(self.output.read_text())["results"][0]["problems"])
+        self.assertEqual(self.gate_run(lambda *a, **k: subprocess.CompletedProcess(
+            [], 105, "error: compiler rejected it", "")), 0)
+
+    def test_valid_open_goals_keep_their_names_and_do_not_pass(self):
+        outcomes = {"theorem law": "inconclusive", "op": "failed", "helper": "interrupted"}
+
+        def reply(cmd, **_):
+            Path(cmd[-1]).write_text(json.dumps({
+                "total_functions": 3, "proved": 0, "tactic_checked": 0, "no_obligations": 0,
+                "failed": 3, "timeout": 0, "skipped": 0, "assumed": 0, "admitted": 0,
+                "results": [{"function": name, "status": value, "diagnostic": "unproved"}
+                            for name, value in outcomes.items()],
+            }))
+            return subprocess.CompletedProcess(cmd, 105, current(failed=3), "")
+
+        self.assertEqual(self.gate_run(reply, "--strict"), 1)
+        report = json.loads(self.output.read_text())
+        self.assertTrue(report["complete"])
+        self.assertFalse(report["accepted"])
+        row, = report["results"]
+        self.assertEqual(row["goals"], outcomes)
+        self.assertEqual(row["failed"], 3)
+        self.assertEqual(row["failure_breakdown"], report["failure_breakdown"])
+        self.assertEqual(row["failure_breakdown"],
+                         {"failed": 1, "interrupted": 1, "inconclusive": 1, "unclassified": 0})
+        self.assertNotIn("invalid verifier export", str(row["problems"]))
+        outcomes["op"] = "unexpected"
+        self.assertEqual(self.gate_run(reply, "--strict"), 1)
+        report = json.loads(self.output.read_text())
+        self.assertIn("invalid verifier export", str(report["results"][0]["problems"]))
+        self.assertEqual(report["failure_breakdown"]["unclassified"], 3)
+        self.assertFalse(report["complete"])
+
+    def test_explicit_skips_timeouts_and_assumptions_remain_named(self):
+        statuses = {"theorem law": "assumed", "axiom zero": "admitted", "foo": "timeout", "bar": "skipped"}
+
+        def reply(cmd, **_):
+            Path(cmd[-1]).write_text(json.dumps({
+                "total_functions": 4, "proved": 0, "tactic_checked": 0, "no_obligations": 0,
+                "failed": 0, "timeout": 1, "skipped": 1, "assumed": 1, "admitted": 1,
+                "results": [{"function": k, "status": v} for k, v in statuses.items()],
+            }))
+            return subprocess.CompletedProcess(cmd, 105, current(timeout=1, skipped=1, assumed=1, admitted=1), "")
+
+        self.assertEqual(self.gate_run(reply, "--strict"), 1)
+        row, = json.loads(self.output.read_text())["results"]
+        self.assertEqual(row["goals"], statuses)
+        self.assertNotIn("invalid verifier export", str(row["problems"]))
+
+    def test_reject_changed_inputs_and_seed_without_publishing(self):
+        def change_source(cmd, **kwargs):
+            self.source.write_text("// changed")
+            return self.clean(cmd, **kwargs)
+        self.assertEqual(self.gate_run(self.clean, "--strict", "--seed"), 2)
+        self.assertEqual(self.gate_run(change_source, "--strict"), 2)
+        self.assertFalse(self.output.exists())
 
 
 if __name__ == "__main__":
