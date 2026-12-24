@@ -1,6 +1,7 @@
-//! Refutation of scalar source theorems in the executable signed-word domain.
-//! A model of the negated source judgment can disqualify a proposed proof.
-//! This check never supplies a proof body or grants kernel authority.
+//! Exact source arithmetic over signed machine words and immutable record projections.
+//! A refutation can disqualify a proposed proof. A separate automatic tactic
+//! requires an inhabited domain and an unsatisfiable negated, fully translated
+//! local judgment. Neither path grants kernel authority.
 use crate::{Context, proof_search::SolverStop};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -11,6 +12,7 @@ use verum_ast::{
     BinOp, Expr, ExprKind, ItemKind, LiteralKind, Module, Pattern, PatternKind, StmtKind, Type,
     TypeKind, UnOp,
 };
+use verum_common::{List, Maybe};
 use z3::ast::{self, Ast, BV, Bool};
 
 const MAX_DEPTH: usize = 48;
@@ -23,6 +25,9 @@ enum Value {
     Word(BV),
     Truth(Bool),
     Record(String, Rc<Bindings>),
+    // Keep immutable borrows distinct from values. Only projection and
+    // forwarding to an immutable parameter are admissible.
+    SharedRecord(String, Rc<Bindings>),
 }
 
 impl Value {
@@ -30,7 +35,7 @@ impl Value {
         match self {
             Self::Word(value) => Some(value),
             Self::Truth(value) => Some(value),
-            Self::Record(..) => None,
+            Self::Record(..) | Self::SharedRecord(..) => None,
         }
     }
 
@@ -47,7 +52,37 @@ impl Value {
             (TypeKind::Path(path), Self::Record(name, _)) => {
                 path.as_ident().is_some_and(|id| id.as_str() == name)
             }
+            (
+                TypeKind::Reference {
+                    mutable: false,
+                    inner,
+                },
+                Self::SharedRecord(name, _),
+            ) => {
+                matches!(&inner.kind, TypeKind::Path(path) if path.as_ident().is_some_and(|id| id.as_str() == name))
+            }
             _ => false,
+        }
+    }
+
+    fn conditional(guard: &Bool, yes: Self, no: Self) -> Maybe<Self> {
+        match (yes, no) {
+            (Self::Word(a), Self::Word(b)) => Some(Self::Word(guard.ite(&a, &b))),
+            (Self::Truth(a), Self::Truth(b)) => Some(Self::Truth(guard.ite(&a, &b))),
+            (Self::Record(ty, a), Self::Record(other, b)) if ty == other && a.len() == b.len() => {
+                let mut fields = Bindings::new();
+                for (name, left) in a.iter() {
+                    // Constructor support is limited to flat scalar records.
+                    let value = match (left, b.get(name)?) {
+                        (Self::Word(x), Self::Word(y)) => Self::Word(guard.ite(x, y)),
+                        (Self::Truth(x), Self::Truth(y)) => Self::Truth(guard.ite(x, y)),
+                        _ => return None,
+                    };
+                    fields.insert(name.clone(), value);
+                }
+                Some(Self::Record(ty, Rc::new(fields)))
+            }
+            _ => None,
         }
     }
 }
@@ -100,7 +135,7 @@ fn specialize(scope: &Bindings, hypotheses: &[Bool]) -> Bindings {
                     Value::Record(ty, fields) => {
                         Value::Record(ty.clone(), Rc::new(narrowed(fields, known)))
                     }
-                    Value::Truth(_) => value.clone(),
+                    Value::Truth(_) | Value::SharedRecord(..) => value.clone(),
                 };
                 (name.clone(), value)
             })
@@ -188,7 +223,10 @@ impl Visitor for WordUse {
                 op: BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
                 ..
             }
-            | ExprKind::Unary { op: UnOp::Neg | UnOp::BitNot, .. } => self.found = true,
+            | ExprKind::Unary {
+                op: UnOp::Neg | UnOp::BitNot,
+                ..
+            } => self.found = true,
             ExprKind::Forall { bindings, .. } | ExprKind::Exists { bindings, .. }
                 if bindings.iter().any(|b| {
                     b.ty.as_ref()
@@ -247,6 +285,15 @@ fn needs_word_check(theorem: &TheoremDecl, conclusion: &Expr, module: Option<&Mo
 /// The importer cannot supply declarations for unqualified types in a provider.
 pub type MountedTypes<'a> = verum_common::Map<verum_common::Text, &'a verum_ast::TypeDecl>;
 
+fn plain_record(decl: &verum_ast::TypeDecl) -> bool {
+    decl.generics.is_empty()
+        && decl.attributes.is_empty()
+        && decl.value_params.is_empty()
+        && decl.resource_modifier.is_none()
+        && decl.generic_where_clause.is_none()
+        && decl.meta_where_clause.is_none()
+}
+
 struct Encoding<'a> {
     mounted: &'a MountedTypes<'a>,
     module: Option<&'a Module>,
@@ -256,9 +303,136 @@ struct Encoding<'a> {
     remaining: usize,
     stopped_at: Option<verum_ast::Span>,
     depth_exhausted: bool,
+    // Input predicates are assumptions. Each corresponding check on a
+    // newly constructed value or argument is an obligation instead.
+    domain: List<Bool>,
+    obligations: List<Bool>,
+    local_judgment: bool,
+    expanded_call: bool,
+    complete: bool,
+    requires_exact: bool,
 }
 
 impl Encoding<'_> {
+    // Only inline comparisons of the implicit subject against signed
+    // integer literals are accepted. In particular no caller binding,
+    // uninterpreted predicate or imported alias may restrict the domain.
+    fn refinement(&mut self, ty: &Type, value: &Value) -> Maybe<Bool> {
+        let TypeKind::Refined { base, predicate } = &ty.kind else {
+            return None;
+        };
+        if !matches!(base.kind, TypeKind::Int) || predicate.binding.is_some() {
+            return None;
+        }
+        let Value::Word(word) = value else {
+            return None;
+        };
+        let mut pending = List::new();
+        pending.push(&predicate.expr);
+        let mut bounds = List::new();
+        while let Some(expr) = pending.pop() {
+            self.remaining = self.remaining.checked_sub(1)?;
+            let ExprKind::Binary { op, left, right } = &expr.kind else {
+                return None;
+            };
+            if *op == BinOp::And {
+                pending.push(left.as_ref());
+                pending.push(right.as_ref());
+                continue;
+            }
+            let ExprKind::Path(path) = &left.kind else {
+                return None;
+            };
+            if path.as_ident()?.as_str() != "it" {
+                return None;
+            }
+            let ExprKind::Literal(lit) = &right.kind else {
+                return None;
+            };
+            let LiteralKind::Int(n) = &lit.kind else {
+                return None;
+            };
+            if n.suffix.is_some() {
+                return None;
+            }
+            let bound = BV::from_i64(i64::try_from(n.value).ok()?, i64::BITS);
+            bounds.push(match op {
+                BinOp::Lt => word.bvslt(&bound),
+                BinOp::Le => word.bvsle(&bound),
+                BinOp::Gt => word.bvsgt(&bound),
+                BinOp::Ge => word.bvsge(&bound),
+                BinOp::Eq => word.eq(&bound),
+                BinOp::Ne => word.eq(&bound).not(),
+                _ => return None,
+            });
+        }
+        Some(Bool::and(bounds.as_slice()))
+    }
+
+    fn check_value(&mut self, value: &Value, ty: &Type) -> Maybe<()> {
+        if matches!(ty.kind, TypeKind::Refined { .. }) {
+            let bound = self.refinement(ty, value)?;
+            self.obligations.push(bound);
+        } else if !value.has_type(ty) {
+            return None;
+        }
+        Some(())
+    }
+
+    fn construct(
+        &mut self,
+        head: &str,
+        fields: &[verum_ast::expr::FieldInit],
+        scope: &Bindings,
+        depth: usize,
+    ) -> Maybe<Value> {
+        self.requires_exact = true;
+        let mut found = self
+            .module?
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::Type(t) if t.name.as_str() == head => Some((item, t)),
+                _ => None,
+            });
+        let (item, decl) = found.next()?;
+        if !item.attributes.is_empty() || found.next().is_some() || !plain_record(decl) {
+            return None;
+        }
+        let TypeDeclBody::Record(declared) = &decl.body else {
+            return None;
+        };
+        if fields.is_empty() || fields.len() != declared.len() || fields.len() > self.remaining {
+            return None;
+        }
+        let mut expected = BTreeMap::new();
+        for field in declared {
+            if !field.attributes.is_empty()
+                || field.bit_spec.is_some()
+                || field.default_value.is_some()
+                || expected.insert(field.name.as_str(), &field.ty).is_some()
+            {
+                return None;
+            }
+        }
+        let mut values = Bindings::new();
+        for field in fields {
+            if !field.attributes.is_empty() {
+                return None;
+            }
+            let name = field.name.as_str();
+            let ty = expected.remove(name)?;
+            let value = match &field.value {
+                Some(expr) => self.value(expr, scope, depth)?,
+                None => scope.get(name)?.clone(),
+            };
+            value.scalar_ast()?;
+            self.check_value(&value, ty)?;
+            values.insert(name.to_owned(), value);
+        }
+        Some(Value::Record(head.to_owned(), Rc::new(values)))
+    }
+
     fn input(&mut self, name: &str, ty: &Type, depth: usize) -> Option<Value> {
         if depth >= MAX_DEPTH {
             self.depth_exhausted = true;
@@ -271,6 +445,13 @@ impl Encoding<'_> {
                 Value::Word(BV::fresh_const(name, i64::BITS))
             }
             TypeKind::Bool => Value::Truth(Bool::fresh_const(name)),
+            TypeKind::Refined { .. } => {
+                let value = Value::Word(BV::fresh_const(name, i64::BITS));
+                let bound = self.refinement(ty, &value)?;
+                self.domain.push(bound);
+                self.has_words = true;
+                value
+            }
             TypeKind::Path(path) => {
                 let head = path.as_ident()?.as_str();
                 let mut found = self
@@ -278,21 +459,19 @@ impl Encoding<'_> {
                     .items
                     .iter()
                     .filter_map(|item| match &item.kind {
-                        ItemKind::Type(t) if t.name.as_str() == head => Some(t),
+                        ItemKind::Type(t) if t.name.as_str() == head => Some((item, t)),
                         _ => None,
                     });
-                let local = found.next();
+                let local = match found.next() {
+                    Some((item, t)) if item.attributes.is_empty() => Some(t),
+                    Some(_) => return None,
+                    None => None,
+                };
                 let decl = local.or_else(|| self.mounted.get_borrowed(head).copied())?;
-                if found.next().is_some()
-                    || !decl.generics.is_empty()
-                    || !decl.attributes.is_empty()
-                    || !decl.value_params.is_empty()
-                    || decl.resource_modifier.is_some()
-                    || decl.generic_where_clause.is_some()
-                    || decl.meta_where_clause.is_some()
-                {
+                if found.next().is_some() || !plain_record(decl) {
                     return None;
                 }
+                self.local_judgment &= local.is_some();
                 let TypeDeclBody::Record(fields) = &decl.body else {
                     return None;
                 };
@@ -301,7 +480,9 @@ impl Encoding<'_> {
                     // Only scalar leaves are independent of the exporting scope.
                     if !field.attributes.is_empty()
                         || field.bit_spec.is_some()
-                        || (local.is_none() && !matches!(field.ty.kind, TypeKind::Int | TypeKind::Bool))
+                        || field.default_value.is_some()
+                        || (local.is_none()
+                            && !matches!(field.ty.kind, TypeKind::Int | TypeKind::Bool))
                     {
                         return None;
                     }
@@ -343,6 +524,22 @@ impl Encoding<'_> {
                     BinOp::Le => a.bvsle(&b),
                     BinOp::Gt => a.bvsgt(&b),
                     BinOp::Ge => a.bvsge(&b),
+                    BinOp::Div | BinOp::Rem if b.simplify().as_u64().is_none() => {
+                        // Neither division by zero nor MIN / -1 has a total
+                        // signed source interpretation. Z3 defines both, so
+                        // validating the divisor is part of the obligation.
+                        let zero = BV::from_i64(0, i64::BITS);
+                        let minus_one = BV::from_i64(-1, i64::BITS);
+                        let min = BV::from_i64(i64::MIN, i64::BITS);
+                        self.obligations.push(b.eq(&zero).not());
+                        self.obligations
+                            .push(Bool::and(&[a.eq(&min), b.eq(&minus_one)]).not());
+                        return Some(Value::Word(if op == BinOp::Div {
+                            a.bvsdiv(&b)
+                        } else {
+                            a.bvsrem(&b)
+                        }));
+                    }
                     _ => return word_arithmetic(op, &a, &b).map(Value::Word),
                 }
             }
@@ -361,7 +558,8 @@ impl Encoding<'_> {
     // leaves iteratively and preserve left-to-right short-circuit evaluation.
     fn logical(&mut self, op: BinOp, root: &Expr, scope: &Bindings, depth: usize) -> Option<Bool> {
         let mut pending = vec![root];
-        let mut values = Vec::new();
+        let mut values = List::new();
+        let mut reached = Bool::from_bool(true);
         let neutral = op == BinOp::And;
         while let Some(expr) = pending.pop() {
             if let ExprKind::Binary {
@@ -376,18 +574,27 @@ impl Encoding<'_> {
                 pending.push(left);
                 continue;
             }
+            let start = self.obligations.len();
             let value = self.value(expr, scope, depth)?.truth()?;
-            match value.as_bool() {
-                Some(b) if b != neutral => return Some(value),
-                Some(_) => {}
-                None => values.push(value),
+            for check in &mut self.obligations.as_mut_slice()[start..] {
+                *check = reached.implies(&*check);
             }
+            match value.as_bool() {
+                Some(b) if b == neutral => continue,
+                Some(_) if !self.complete => return Some(value),
+                // An exact discharge must still translate the skipped tail.
+                // If that fails, an opaque Boolean fallback cannot certify it.
+                Some(_) => self.requires_exact = true,
+                None => {}
+            }
+            let advance = if neutral { value.clone() } else { value.not() };
+            reached = Bool::and(&[&reached, &advance]);
+            values.push(value);
         }
-        let terms = values.iter().collect::<Vec<_>>();
         Some(if neutral {
-            Bool::and(&terms)
+            Bool::and(values.as_slice())
         } else {
-            Bool::or(&terms)
+            Bool::or(values.as_slice())
         })
     }
 
@@ -443,8 +650,15 @@ impl Encoding<'_> {
                 _ => None,
             },
             ExprKind::Path(path) => scope.get(path.as_ident()?.as_str()).cloned(),
+            ExprKind::Record {
+                path,
+                fields,
+                base: None,
+            } => self.construct(path.as_ident()?.as_str(), fields.as_slice(), scope, next),
             ExprKind::Field { expr, field } => {
-                let Value::Record(_, fields) = self.value(expr, scope, next)? else {
+                let (Value::Record(_, fields) | Value::SharedRecord(_, fields)) =
+                    self.value(expr, scope, next)?
+                else {
                     return None;
                 };
                 fields.get(field.as_str()).cloned()
@@ -461,12 +675,14 @@ impl Encoding<'_> {
                 self.binary(*op, lhs, rhs)
             }
             ExprKind::Unary { op, expr } => match (op, self.value(expr, scope, next)?) {
+                (UnOp::Ref, Value::Record(name, fields)) => Some(Value::SharedRecord(name, fields)),
                 (UnOp::Neg, Value::Word(x)) => Some(Value::Word(x.bvneg())),
                 (UnOp::BitNot, Value::Word(x)) => Some(Value::Word(x.bvnot())),
                 (UnOp::Not, Value::Truth(x)) => Some(Value::Truth(x.not())),
                 _ => None,
             },
             ExprKind::Forall { bindings, body } | ExprKind::Exists { bindings, body } => {
+                self.local_judgment = false;
                 let mut locals = scope.clone();
                 let mut bounds = Vec::new();
                 for binding in bindings {
@@ -507,18 +723,27 @@ impl Encoding<'_> {
                     return None;
                 };
                 let guard = self.value(test, scope, next)?.truth()?;
-                match guard.simplify().as_bool() {
-                    Some(true) => return self.block(then_branch, scope, next),
-                    Some(false) => return self.value(else_branch.as_deref()?, scope, next),
-                    None => {}
+                if let Some(taken) = guard.simplify().as_bool() {
+                    if !self.complete {
+                        return if taken {
+                            self.block(then_branch, scope, next)
+                        } else {
+                            self.value(else_branch.as_deref()?, scope, next)
+                        };
+                    }
+                    self.requires_exact = true;
                 }
+                let start = self.obligations.len();
                 let yes = self.block(then_branch, scope, next)?;
-                let no = self.value(else_branch.as_deref()?, scope, next)?;
-                match (yes, no) {
-                    (Value::Word(a), Value::Word(b)) => Some(Value::Word(guard.ite(&a, &b))),
-                    (Value::Truth(a), Value::Truth(b)) => Some(Value::Truth(guard.ite(&a, &b))),
-                    _ => None,
+                for check in &mut self.obligations.as_mut_slice()[start..] {
+                    *check = guard.implies(&*check);
                 }
+                let start = self.obligations.len();
+                let no = self.value(else_branch.as_deref()?, scope, next)?;
+                for check in &mut self.obligations.as_mut_slice()[start..] {
+                    *check = guard.not().implies(&*check);
+                }
+                Value::conditional(&guard, yes, no)
             }
             ExprKind::Call {
                 func,
@@ -537,16 +762,19 @@ impl Encoding<'_> {
                     .items
                     .iter()
                     .filter_map(|item| match &item.kind {
-                        ItemKind::Function(f) if f.name.as_str() == name => Some(f),
+                        ItemKind::Function(f) if f.name.as_str() == name => Some((item, f)),
                         _ => None,
                     });
-                let f = found.next()?;
+                let (item, f) = found.next()?;
                 if found.next().is_some()
+                    || !item.attributes.is_empty()
+                    || expr.resolved_call_target.is_some()
                     || !f.generics.is_empty()
                     || !f.attributes.is_empty()
                     || f.is_meta
                     || f.is_async
                     || f.is_generator
+                    || f.is_cofix
                     || f.is_unsafe
                     || f.is_variadic
                     || f.extern_abi.is_some()
@@ -564,8 +792,20 @@ impl Encoding<'_> {
                 let mut locals = Bindings::new();
                 for (param, arg) in f.params.iter().zip(args) {
                     let (name, ty) = parameter(param)?;
+                    if !param.attributes.is_empty()
+                        || !matches!(
+                            param.kind,
+                            FunctionParamKind::Regular {
+                                default_value: None,
+                                ..
+                            }
+                        )
+                    {
+                        return None;
+                    }
                     let value = self.value(arg, scope, next)?;
-                    if !value.has_type(ty) || locals.insert(name.to_owned(), value).is_some() {
+                    self.check_value(&value, ty)?;
+                    if locals.insert(name.to_owned(), value).is_some() {
                         return None;
                     }
                 }
@@ -575,15 +815,23 @@ impl Encoding<'_> {
                 if let Some(result) = self.calls.get(&key) {
                     return Some(result.clone());
                 }
+                let before = self.obligations.len();
                 let result = match f.body.as_ref()? {
                     FunctionBody::Expr(e) => self.value(e, &key.1, next)?,
                     FunctionBody::Block(b) => self.block(b, &key.1, next)?,
                     _ => return None,
                 };
-                if !result.has_type(f.return_type.as_ref()?) {
+                if matches!(result, Value::SharedRecord(..)) {
                     return None;
                 }
-                self.calls.insert(key, result.clone());
+                self.check_value(&result, f.return_type.as_ref()?)?;
+                self.expanded_call = true;
+                // Reusing a result across branches must not forget the field
+                // checks from the original branch. Only unconditional values
+                // without body obligations may be reused.
+                if self.obligations.len() == before {
+                    self.calls.insert(key, result.clone());
+                }
                 Some(result)
             }
             _ => None,
@@ -612,8 +860,52 @@ pub fn refute(
     module: Option<&Module>,
     mounted: &MountedTypes<'_>,
 ) -> verum_common::Maybe<Refutation> {
+    check_source(ctx, None, theorem, conclusion, module, mounted).err()
+}
+
+/// Outcome of checking an unhinted automatic tactic against a source judgment.
+/// The ordinary refutation API cannot produce this kind of evidence.
+pub enum AutoCheck {
+    NeedsTactic,
+    ExactLocalDischarge,
+}
+
+/// Only a complete source translation can close the tactic.
+/// A successful guard check on any other judgment still needs proof search.
+pub fn check_auto(
+    ctx: &Context,
+    statistics: &Context,
+    theorem: &TheoremDecl,
+    module: Option<&Module>,
+    mounted: &MountedTypes<'_>,
+) -> Result<AutoCheck, Refutation> {
+    // Recompute from the declared conclusion itself. A reduced tactic
+    // subgoal or an expression produced by a caller is never authority.
+    check_source(
+        ctx,
+        Some(statistics),
+        theorem,
+        &theorem.proposition,
+        module,
+        mounted,
+    )
+}
+
+fn check_source(
+    ctx: &Context,
+    statistics: Maybe<&Context>,
+    theorem: &TheoremDecl,
+    conclusion: &Expr,
+    module: Option<&Module>,
+    mounted: &MountedTypes<'_>,
+) -> Result<AutoCheck, Refutation> {
+    let start = std::time::Instant::now();
     let incomplete = |enc: &Encoding<'_>| {
-        needs_word_check(theorem, conclusion, module).then(|| {
+        if (enc.complete && enc.requires_exact)
+            || needs_word_check(theorem, conclusion, module)
+            || !enc.obligations.is_empty()
+            || !enc.domain.is_empty()
+        {
             let reason = if enc.remaining == 0 {
                 "expression budget exhausted"
             } else if enc.depth_exhausted {
@@ -621,11 +913,18 @@ pub fn refute(
             } else {
                 "source operation or type has no exact total-word translation"
             };
-            Refutation::Inconclusive(match enc.stopped_at {
-                Some(span) => format!("signed-word verification inconclusive: {reason} at {span}"),
-                None => format!("signed-word verification inconclusive: {reason}"),
-            }.into())
-        })
+            Err(Refutation::Inconclusive(
+                match enc.stopped_at {
+                    Some(span) => {
+                        format!("signed-word verification inconclusive: {reason} at {span}")
+                    }
+                    None => format!("signed-word verification inconclusive: {reason}"),
+                }
+                .into(),
+            ))
+        } else {
+            Ok(AutoCheck::NeedsTactic)
+        }
     };
     let mut enc = Encoding {
         module,
@@ -636,6 +935,22 @@ pub fn refute(
         remaining: MAX_NODES,
         stopped_at: None,
         depth_exhausted: false,
+        local_judgment: theorem.return_type.is_none()
+            && theorem.params.iter().all(|p| {
+                p.attributes.is_empty()
+                    && matches!(
+                        p.kind,
+                        FunctionParamKind::Regular {
+                            default_value: None,
+                            ..
+                        }
+                    )
+            }),
+        domain: List::new(),
+        obligations: List::new(),
+        expanded_call: false,
+        complete: statistics.is_some(),
+        requires_exact: false,
     };
     if !theorem.generics.is_empty()
         || theorem.generic_where_clause.is_some()
@@ -661,6 +976,9 @@ pub fn refute(
             .iter()
             .map(|req| enc.value(req, &scope, 0)?.truth())
             .collect::<Option<Vec<_>>>()?;
+        // A premise cannot justify its own well-definedness. Separate the
+        // checks performed while evaluating it from those of the conclusion.
+        let premise_checks = std::mem::take(&mut enc.obligations);
         let mut goal = conclusion;
         while let ExprKind::Binary {
             op: BinOp::Imply,
@@ -678,33 +996,97 @@ pub fn refute(
             goal = right;
         }
         let local = specialize(&scope, &hypotheses);
-        Some((hypotheses, enc.value(goal, &local, 0)?.truth()?))
+        Some((
+            hypotheses,
+            premise_checks,
+            enc.value(goal, &local, 0)?.truth()?,
+        ))
     })();
-    let Some((hypotheses, goal)) = judgment else {
+    let Some((hypotheses, premise_checks, goal)) = judgment else {
         return incomplete(&enc);
     };
-    if !enc.has_words {
-        return None;
-    }
-    if ctx
-        .config()
-        .timeout
-        .is_some_and(|limit| limit.as_millis() == 0)
-    {
-        return Some(Refutation::Stopped(SolverStop::Timeout));
+    let auto = statistics.is_some() && enc.local_judgment && (enc.expanded_call || enc.has_words);
+    if !enc.has_words && !auto && enc.obligations.is_empty() && premise_checks.is_empty() {
+        return Ok(AutoCheck::NeedsTactic);
     }
     let solver = ctx.solver();
-    for hyp in hypotheses {
+    for hyp in &enc.domain {
         solver.assert(hyp);
     }
-    solver.assert(goal.not());
-    match solver.check() {
-        z3::SatResult::Unsat => None,
-        z3::SatResult::Unknown => Some(Refutation::Stopped(SolverStop::from_z3(
-            solver.get_reason_unknown().as_deref(),
-        ))),
+    let theory = if enc.has_words {
+        crate::routing_stats::TheoryClass::BitVectors
+    } else {
+        crate::routing_stats::TheoryClass::Propositional
+    };
+    let check = || -> Result<z3::SatResult, Refutation> {
+        // Domain and conclusion share the tactic's original wall-time budget.
+        if let Some(limit) = ctx.config().timeout {
+            let left = limit.saturating_sub(start.elapsed()).as_millis();
+            if left == 0 {
+                return Err(Refutation::Stopped(SolverStop::Timeout));
+            }
+            let mut params = z3::Params::new();
+            params.set_u32("timeout", left.min(u128::from(u32::MAX)) as u32);
+            solver.set_params(&params);
+        }
+        if crate::solver_diagnostics::dump_smt_dir().is_some()
+            || crate::solver_diagnostics::protocol_enabled()
+        {
+            let query = solver.to_smt2();
+            crate::solver_diagnostics::dump_smt_query("source-words", &query);
+            crate::solver_diagnostics::log_send(&query);
+        }
+        let verdict = statistics.unwrap_or(ctx).check_theory(&solver, theory);
+        crate::solver_diagnostics::log_recv(match verdict {
+            z3::SatResult::Sat => "sat",
+            z3::SatResult::Unsat => "unsat",
+            z3::SatResult::Unknown => "unknown",
+        });
+        if verdict == z3::SatResult::Unknown {
+            return Err(Refutation::Stopped(SolverStop::from_z3(
+                solver.get_reason_unknown().as_deref(),
+            )));
+        }
+        Ok(verdict)
+    };
+    if !premise_checks.is_empty() {
+        solver.push();
+        solver.assert(Bool::and(premise_checks.as_slice()).not());
+        if check()? != z3::SatResult::Unsat {
+            return Err(Refutation::Inconclusive(
+                "a source premise may be undefined on the declared input domain".into(),
+            ));
+        }
+        solver.pop(1);
+    }
+    for hyp in &hypotheses {
+        solver.assert(hyp);
+    }
+    if auto && (!enc.domain.is_empty() || !hypotheses.is_empty()) && check()? != z3::SatResult::Sat
+    {
+        return Err(Refutation::Inconclusive(
+            "source theorem has no admissible inputs under its refinements and premises".into(),
+        ));
+    }
+    let obligations = Bool::and(enc.obligations.as_slice());
+    solver.assert(Bool::and(&[&obligations, &goal]).not());
+    match check()? {
+        z3::SatResult::Unsat if auto => Ok(AutoCheck::ExactLocalDischarge),
+        z3::SatResult::Unsat => Ok(AutoCheck::NeedsTactic),
+        z3::SatResult::Unknown => unreachable!("solver stops are propagated by check"),
         z3::SatResult::Sat => {
             let model = solver.get_model();
+            if !enc.obligations.is_empty()
+                && model
+                    .as_ref()
+                    .and_then(|m| m.eval(&obligations, true))
+                    .and_then(|v| v.as_bool())
+                    != Some(true)
+            {
+                return Err(Refutation::Inconclusive(
+                    "a source operation may be undefined or violate a declared refinement".into(),
+                ));
+            }
             let inputs = enc
                 .inputs
                 .iter()
@@ -713,16 +1095,19 @@ pub fn refute(
                     let text = match value {
                         Value::Word(w) => (model.eval(w, true)?.as_u64()? as i64).to_string(),
                         Value::Truth(b) => model.eval(b, true)?.as_bool()?.to_string(),
-                        Value::Record(..) => return None,
+                        Value::Record(..) | Value::SharedRecord(..) => return None,
                     };
                     Some(format!("{name} = {text}"))
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            Some(Refutation::Counterexample(format!(
-                "counterexample in signed {}-bit source arithmetic ({inputs})",
-                i64::BITS
-            ).into()))
+            Err(Refutation::Counterexample(
+                format!(
+                    "counterexample in signed {}-bit source arithmetic ({inputs})",
+                    i64::BITS
+                )
+                .into(),
+            ))
         }
     }
 }

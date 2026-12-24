@@ -1,18 +1,8 @@
 //! Model-theoretic discharge of protocol axioms at impl sites.
 //!
-//! Extracted from `pipeline.rs` (#106 Phase 3). For every `implement
-//! P for T { ... }` block in the module, this surface collects P's
-//! axioms (Self-substituted to T's concrete ops) and discharges each
-//! via:
-//!
-//!  * An explicit `proof X by tactic;` clause inside the impl block.
-//!  * `ProofSearchEngine::auto_prove` fallback.
-//!
-//! Unverified obligations surface as diagnostics at warning severity
-//! by default; the session option `model_verification_level` can
-//! elevate them to errors.
-//!
-//! Reference specification: `docs/architecture/model-theoretic-semantics.md`.
+//! Resolve the protocol in compiler scope. The same verifier as the SMT
+//! pass instantiates and checks each obligation. W0503 identifies clauses
+//! with no declared axiom, W0504 identifies unproved laws.
 
 use anyhow::Result;
 use tracing::info;
@@ -27,6 +17,10 @@ impl<'s> CompilationPipeline<'s> {
         use crate::phases::proof_verification::verify_impl_axioms;
         use verum_ast::decl::{ImplKind, TypeDeclBody};
 
+        use verum_verification::protocol_axioms::{ProtocolAxiomStatus, protocol_record_fields};
+
+        let timeout = std::time::Duration::from_secs(self.session.options().smt_timeout_secs);
+        let records = std::cell::OnceCell::new();
         let mut impl_count = 0u32;
         let mut verified_axioms = 0u32;
         let mut unverified_axioms = 0u32;
@@ -63,70 +57,65 @@ impl<'s> CompilationPipeline<'s> {
             }
 
             impl_count += 1;
-            let report = verify_impl_axioms(impl_decl, &protocol_decl);
-            verified_axioms += report.verified.len() as u32;
-            unverified_axioms += report.unverified.len() as u32;
-
-            for failure in report.unverified.iter() {
-                let diag_msg = format!(
-                    "model verification: `implement {} for <type>` does not discharge axiom `{}` ({})",
-                    report.protocol_name, failure.axiom_name, failure.reason,
+            let report = verify_impl_axioms(
+                impl_decl,
+                &protocol_decl,
+                records.get_or_init(|| protocol_record_fields(module)),
+                timeout,
+            );
+            for outcome in &report.outcomes {
+                let name = &outcome.axiom_name;
+                let unproved = |reason: &str| {
+                    (
+                        "W0504",
+                        format!(
+                            "model verification: `implement {protocol_name} for {}` does not discharge axiom `{name}` ({reason})",
+                            outcome.for_type_name,
+                        ),
+                    )
+                };
+                let (code, message) = match &outcome.status {
+                    ProtocolAxiomStatus::Discharged { .. } => {
+                        verified_axioms += 1;
+                        continue;
+                    }
+                    ProtocolAxiomStatus::UnknownProofClause => {
+                        let known = report
+                            .outcomes
+                            .iter()
+                            .filter(|o| o.instantiated_proposition.is_some())
+                            .map(|o| o.axiom_name.as_str())
+                            .collect::<verum_common::List<_>>()
+                            .as_slice()
+                            .join(", ");
+                        let hint = if known.is_empty() {
+                            format!("`{protocol_name}` declares no axioms")
+                        } else {
+                            format!("declared axioms: {known}")
+                        };
+                        (
+                            "W0503",
+                            format!(
+                                "`proof {name}` names no axiom of protocol `{protocol_name}` ({hint})"
+                            ),
+                        )
+                    }
+                    ProtocolAxiomStatus::Refuted { reason } => unproved(reason.as_str()),
+                    ProtocolAxiomStatus::DisallowedAdmit { tactic } => {
+                        unproved(&format!("incomplete proof using `{tactic}`"))
+                    }
+                };
+                unverified_axioms += 1;
+                self.session.emit_diagnostic(
+                    DiagnosticBuilder::new(Severity::Warning)
+                        .code(code)
+                        .message(message)
+                        .span(crate::phases::ast_span_to_diagnostic_span(
+                            outcome.origin_span,
+                            Some(self.session),
+                        ))
+                        .build(),
                 );
-                // A code and a location, because a warning without either
-                // cannot be looked up and cannot be found in a file of any
-                // size (T0989).
-                let diag = DiagnosticBuilder::new(Severity::Warning)
-                    .code("W0504")
-                    .message(diag_msg)
-                    .span(crate::phases::ast_span_to_diagnostic_span(
-                        failure.origin_span,
-                        Some(self.session),
-                    ))
-                    .build();
-                self.session.emit_diagnostic(diag);
-            }
-
-            // T0989: a `proof X by …` naming an axiom the protocol does NOT
-            // declare proves nothing, and was dropped in silence. So a
-            // misspelled axiom name left the real obligation to auto_prove
-            // — or unverified — while the author believed they had
-            // discharged it by hand. The clause looks like work done.
-            //
-            // The declared set is taken FROM THE REPORT rather than
-            // re-derived: the obligations it verified plus the ones it
-            // could not ARE this protocol's axioms for this impl, so there
-            // is no second list to drift.
-            let declared: Vec<&str> = report
-                .verified
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .chain(report.unverified.iter().map(|f| f.axiom_name.as_str()))
-                .collect();
-            for it in impl_decl.items.iter() {
-                if let verum_ast::decl::ImplItemKind::Proof { axiom_name, .. } = &it.kind
-                    && !declared.contains(&axiom_name.name.as_str())
-                {
-                    let known = if declared.is_empty() {
-                        format!("`{}` declares no axioms", report.protocol_name)
-                    } else {
-                        format!("declared axioms: {}", declared.join(", "))
-                    };
-                    self.session.emit_diagnostic(
-                        DiagnosticBuilder::new(Severity::Warning)
-                            .code("W0503")
-                            .message(format!(
-                                "`proof {}` names no axiom of protocol `{}` — the \
-                                 clause discharges nothing, and every axiom the \
-                                 protocol does declare is left to auto_prove ({})",
-                                axiom_name.name, report.protocol_name, known
-                            ))
-                            .span(crate::phases::ast_span_to_diagnostic_span(
-                                axiom_name.span,
-                                Some(self.session),
-                            ))
-                            .build(),
-                    );
-                }
             }
         }
 

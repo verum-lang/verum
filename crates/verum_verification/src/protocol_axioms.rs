@@ -73,6 +73,8 @@ impl ProtocolAxiomStatus {
 /// Outcome record for one protocol axiom or proof clause on an `implement` block.
 #[derive(Debug, Clone)]
 pub struct ProtocolAxiomOutcome {
+    /// Location of the supplied proof, otherwise of the declared axiom.
+    pub origin_span: Span,
     /// Name of the protocol whose law is checked.
     pub protocol_name: Text,
     /// Short name of the implementing concrete type.
@@ -177,6 +179,14 @@ pub fn verify_impl_protocol_axioms(
         &mut report,
     );
     report
+}
+
+/// Provide identical record layouts to standalone and pipeline proof checks.
+/// Collect once per module, even when many implementations share a protocol.
+pub fn protocol_record_fields(module: &Module) -> Map<Text, List<Text>> {
+    let mut records = Map::new();
+    collect_module_type_decls(module, &mut Map::new(), &mut records);
+    records
 }
 
 fn collect_module_type_decls<'a>(
@@ -292,12 +302,13 @@ fn verify_single_impl(
     let env = build_impl_env(&for_type_name, impl_decl);
 
     // Collect explicit `proof <name> by <tactic>;` clauses from the impl block.
-    let mut proof_clauses: Map<Text, &TacticExpr> = Map::new();
-    let mut proof_clause_names: List<Text> = List::new();
+    let mut proof_clauses: Map<Text, (&TacticExpr, Span)> = Map::new();
+    let mut duplicates = Set::new();
     for item in impl_decl.items.iter() {
         if let ImplItemKind::Proof { axiom_name, tactic } = &item.kind {
-            proof_clauses.insert(axiom_name.name.clone(), tactic);
-            proof_clause_names.push(axiom_name.name.clone());
+            if proof_clauses.insert(axiom_name.name.clone(), (tactic, axiom_name.span)).is_some() {
+                duplicates.insert(axiom_name.name.clone());
+            }
         }
     }
 
@@ -317,8 +328,12 @@ fn verify_single_impl(
             0,
         );
 
-        let status = match proof_clauses.get(&axiom_name) {
-            Some(explicit_tactic) => discharge_with_tactic(
+        let supplied = proof_clauses.get(&axiom_name);
+        let status = match supplied {
+            Some(_) if duplicates.contains(&axiom_name) => ProtocolAxiomStatus::Refuted {
+                reason: "multiple proof clauses for the same axiom".into(),
+            },
+            Some((explicit_tactic, _)) => discharge_with_tactic(
                 &instantiated,
                 explicit_tactic,
                 timeout_ms,
@@ -328,6 +343,7 @@ fn verify_single_impl(
         };
 
         report.outcomes.push(ProtocolAxiomOutcome {
+            origin_span: supplied.map_or(axiom_decl.span, |(_, span)| *span),
             protocol_name: protocol_name.clone(),
             for_type_name: for_type_name.clone(),
             axiom_name,
@@ -338,12 +354,15 @@ fn verify_single_impl(
 
     // T0989: any `proof <name> by ...;` naming an axiom NOT declared by `protocol`
     // discharges nothing and must be reported as an explicit failure.
-    for clause_name in proof_clause_names.iter() {
-        if !declared_axioms.contains(clause_name) {
+    for item in &impl_decl.items {
+        if let ImplItemKind::Proof { axiom_name, .. } = &item.kind
+            && !declared_axioms.contains(&axiom_name.name)
+        {
             report.outcomes.push(ProtocolAxiomOutcome {
+                origin_span: axiom_name.span,
                 protocol_name: protocol_name.clone(),
                 for_type_name: for_type_name.clone(),
-                axiom_name: clause_name.clone(),
+                axiom_name: axiom_name.name.clone(),
                 status: ProtocolAxiomStatus::UnknownProofClause,
                 instantiated_proposition: Maybe::None,
             });

@@ -631,6 +631,150 @@ fn only_unconditionally_asserted_word_equalities_specialize_helper_calls() {
 }
 
 #[test]
+fn automatic_local_record_proofs_check_constructor_domains_on_the_taken_path() {
+    let definitions = r#"
+        type Digit is { value: Int{>= 0, <= 2} };
+        fn step(x: &Digit) -> Digit {
+            let n = x.value + 1;
+            if n == 3 { Digit { value: 0 } } else { Digit { value: n } }
+        }
+        fn read(x: &Digit) -> Int { x.value }
+    "#;
+    let claim = r#"
+        theorem period(x: Digit)
+            ensures read(&step(&step(&step(&x)))) == x.value
+            proof by auto;
+    "#;
+    let source = format!("{definitions}{claim}");
+    let actual = verify_under(&source, ProofVerificationPolicy::strict());
+    assert!(matches!(actual, ProofVerificationResult::Verified(ref s)
+        if s.evidence == ProofEvidence::TacticDischarge), "{actual:?}");
+
+    // A wrong but still well-typed step must yield a concrete input.
+    let changed = source.replace("Digit { value: 0 }", "Digit { value: 1 }");
+    let actual = verify_under(&changed, ProofVerificationPolicy::strict());
+    assert!(matches!(actual, ProofVerificationResult::Failed {
+        kind: verum_compiler::phases::proof_verification::ProofFailureKind::Counterexample, ..
+    }), "{actual:?}");
+    assert!(format!("{actual:?}").contains("x.value = "), "{actual:?}");
+
+    for rejected in [
+        // Constructor without the upper bound. The conclusion about its
+        // field alone is true, but the call itself can violate the type.
+        format!("{definitions} fn bad(x:&Digit) -> Digit {{ Digit {{ value: x.value + 1 }} }}
+            theorem t(x:Digit) ensures bad(&x).value == x.value + 1 proof by auto;"),
+        // Two calls at the same arguments in opposite branches cannot
+        // share a guarded domain check from the first occurrence.
+        format!("{definitions} fn bad(x:Int) -> Digit {{ Digit {{ value: x }} }}
+            theorem t(n:Int) requires n >= 0
+            ensures (if n < 3 {{ bad(n).value }} else {{ bad(n).value }}) == n proof by auto;"),
+        format!("{definitions} theorem t(x: Digit) requires x.value > 2
+            ensures step(&x).value == 2 proof by auto;"),
+        source.replace("proof by auto", "proof by fail(\"no supplied proof\")"),
+        source.replace("proof by auto", "proof by admit"),
+    ] {
+        let actual = verify_under(&rejected, ProofVerificationPolicy::strict());
+        assert!(matches!(actual, ProofVerificationResult::Failed { .. }), "{rejected}: {actual:?}");
+    }
+}
+
+#[test]
+fn automatic_word_proofs_preserve_field_identity_and_operator_domains() {
+    for (source, expected) in [
+        ("type Point is { a: Int, b: Int }; fn flip(p:&Point) -> Point {
+             Point { b:p.a, a:p.b } }
+          theorem t(p:Point) ensures flip(&p).b == p.a proof by auto;", true),
+        ("type Point is { a: Int, b: Int }; fn flip(p:&Point) -> Point {
+             Point { b:p.a, a:p.b } }
+          theorem t(p:Point) ensures flip(&p).b == p.b proof by auto;", false),
+        ("type Bit is { value:Bool }; fn invert(x:&Bit) -> Bit { Bit { value: !x.value } }
+          theorem t(x:Bit) ensures invert(&invert(&x)).value == x.value proof by auto;", true),
+        ("type Bit is { value:Bool }; fn invert(x:&Bit) -> Bit { Bit { value: x.value } }
+          theorem t(x:Bit) ensures invert(&x).value != x.value proof by auto;", false),
+        ("theorem t(x:Int) ensures (x << 1) == x + x proof by auto;", true),
+        ("theorem t(x:Int) ensures (x << 1) > x proof by auto;", false),
+        ("theorem t(k:Int) requires k >= 0 && k <= 62
+          ensures (1 << k) > 0 proof by auto;", true),
+        ("theorem t(k:Int) requires k >= 0 && k <= 63
+          ensures (1 << k) > 0 proof by auto;", false),
+        ("theorem t(n:Int{>= 1, <= 12}) ensures n % n == 0 proof by auto;", true),
+        ("theorem t(n:Int{>= 0, <= 12}) ensures n % n == 0 proof by auto;", false),
+        // The first conjunct makes the remainder well-defined. Reversing
+        // them would let a premise justify its own undefined operation.
+        ("theorem t(n:Int) requires n != 0 && n % n == 0
+          ensures n + 0 == n proof by auto;", true),
+        ("theorem t(n:Int) requires n % n == 0 && n != 0
+          ensures n + 0 == n proof by auto;", false),
+        ("theorem t(n:Int) ensures n == 0 || n % n == 0 proof by auto;", true),
+        ("theorem t(n:Int) ensures n % n == 0 || n == 0 proof by auto;", false),
+        // A permanently dead branch still needs a well-typed translation.
+        ("theorem t(n:Int) ensures (if true { n } else { false }) == n proof by auto;", false),
+        ("theorem t(n:Int) ensures true || n proof by auto;", false),
+        ("theorem t(n:Int) requires n == 0 && n > 0
+          ensures n + 1 == n proof by auto;", false),
+    ] {
+        let actual = verify_under(source, ProofVerificationPolicy::strict());
+        assert_eq!(matches!(actual, ProofVerificationResult::Verified(_)), expected,
+            "{source}: {actual:?}");
+    }
+}
+
+#[test]
+fn compiler_protocol_laws_require_complete_explicit_evidence() {
+    use std::time::Duration;
+    use verum_compiler::phases::proof_verification::verify_impl_axioms;
+    use verum_verification::protocol_axioms::{
+        ProtocolAxiomStatus, protocol_record_fields, verify_module_protocol_axioms,
+    };
+
+    for (claim, proof, accepted) in [
+        ("true && true", "proof law by { split; trivial; trivial };", true),
+        ("true && true", "proof law by split;", false),
+        ("true && false", "proof law by split;", false),
+        ("false || true", "proof law by left;", false),
+        ("false", "proof law by admit;", false),
+        ("false", "proof law by sorry;", false),
+        ("false", "proof law by try { admit };", false),
+        ("true", "proof law by admit; proof law by trivial;", false),
+        ("true", "proof law by trivial; proof law by admit;", false),
+        ("true", "proof typo by trivial;", false),
+        ("false", "", false),
+        ("true", "", true),
+    ] {
+        let source = format!(
+            "type Laws is protocol {{ axiom law() ensures {claim}; }};
+             type Carrier is {{ value: Int }};
+             implement Laws for Carrier {{ {proof} }}"
+        );
+        let module = FastParser::new()
+            .parse_module_str(&source, FileId::new(0))
+            .expect("valid protocol and implementation");
+        let ItemKind::Type(protocol) = &module.items[0].kind else {
+            panic!("missing protocol");
+        };
+        let ItemKind::Impl(implementation) = &module.items[2].kind else {
+            panic!("missing implementation");
+        };
+        let report = verify_impl_axioms(
+            implementation,
+            protocol,
+            &protocol_record_fields(&module),
+            Duration::from_secs(5),
+        );
+        let strict = verify_module_protocol_axioms(&module, 5000, false);
+        assert_eq!(report.outcomes.len(), strict.outcomes.len());
+        assert_eq!(report.is_fully_verified(), accepted, "{source}: {report:?}");
+        for (actual, expected) in report.outcomes.iter().zip(&strict.outcomes) {
+            assert_eq!(actual.status, expected.status, "{source}");
+            assert_eq!(actual.origin_span, expected.origin_span);
+        }
+        if proof.contains("typo") {
+            assert_eq!(report.outcomes[1].status, ProtocolAxiomStatus::UnknownProofClause);
+        }
+    }
+}
+
+#[test]
 fn a_named_rewrite_location_must_exist_in_the_source_context() {
     let good = verify(
         "theorem t(a:Bool,b:Bool) requires a == b requires a : b proof by { rewrite h0 at h1; assumption };",

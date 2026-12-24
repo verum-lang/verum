@@ -101,16 +101,18 @@ cubical normaliser.
 ### 2.6 Protocol axioms (`ProtocolItemKind::Axiom`)
 
 ```verum
-type Group is protocol {
-    axiom assoc(a: T, b: T, c: T) ensures (a * b) * c == a * (b * c);
+type Monoid is protocol {
+    fn empty() -> Self;
+    fn combine(a: Self, b: Self) -> Self;
+    axiom left_identity(a: Self) ensures combine(empty(), a) == a;
 };
 ```
 
 ### 2.7 SMT integration
 
-`verum_smt::ProofSearchEngine::auto_prove(goal)` over Z3 / CVC5.
-Linked to the tactic DSL through `convert_tactic()` in
-`verum_compiler::phases::proof_verification`.
+Theorem tactics enter `verum_compiler::phases::proof_verification`.
+Protocol laws use `verum_verification::protocol_axioms` to instantiate
+the concrete operations and run `TacticEvaluator` on the resulting goal.
 
 ---
 
@@ -179,10 +181,10 @@ theory** in the model-theoretic sense:
   =  ⟨signature(methods), {M | ∀axiom ∈ axioms. M ⊨ axiom}⟩
 ```
 
-A protocol type denotes a *category of models*. `implement T for
-Concrete { ... }` picks a specific model. The discharge pipeline
-(see `model-theoretic-semantics.md`) checks `Concrete ⊨ axiom` for
-every axiom — this is classical model theory.
+An `implement T for Concrete { ... }` declaration proposes a model.
+The [protocol verification report](model-theoretic-semantics.md)
+records which laws the concrete operations satisfy under the checked
+assumptions. Each declared axiom requires its own successful outcome.
 
 ### 3.4 Tactic DSL as a proof monad
 
@@ -246,13 +248,12 @@ SMT goals are generated on demand.
 
 ### Rule 3. Model theory as a first-class construction
 
-`implement` is not sugar over a dispatch table. It is an
-existential attestation that a given type is a model of a given
-theory.
-
-**Implementation consequence.** The pipeline runs
-`collect_impl_obligations` + `verify_impl_axioms` for every
-`ImplKind::Protocol` — no bypass.
+The compiler calls `verify_impl_axioms` for resolved protocol
+implementations. Both that path and the SMT pass use
+`protocol_axioms::verify_single_impl`. The chosen tactic must close
+all subgoals. The compiler reports unproved laws as warnings, while the
+strict SMT pass counts unsuccessful outcomes as failed obligations.
+Check the set of resolved laws when the protocol comes from another module.
 
 ### Rule 4. QTT as optimisation, not restriction
 
