@@ -95,7 +95,7 @@ fn run_inspected(caller: &str, dispatch: bool, inspect: impl Fn(&verum_vbc::VbcM
         ("base/result.vr", "Result Result<T,E>.unwrap"),
         ("base/protocols.vr", "Drop Clone"),
         ("base/primitives.vr", "Int.MAX Int.checked_mul Int.checked_add Clone@Byte.clone"),
-        ("mem/allocator.vr", "AllocError"),
+        ("base/memory.vr", "AllocError"),
         ("collections/mod.vr", "List"),
         (
             "collections/list.vr",

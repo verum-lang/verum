@@ -38,6 +38,7 @@ pub(super) fn check_pure_declarations_for_target(
             "core.text.text" => &["Text"],
             "core.intrinsics.runtime.text" => &[],
             "core.collections.list" => &["List"],
+            "core.collections.slice" | "core.intrinsics.memory" => &[],
             "core.collections.deque" => &["Deque"],
             "core.sys.common" => &["OSError"],
             "core.sys.error" => &["OSErrorKind"],
@@ -74,6 +75,18 @@ pub(super) fn check_pure_declarations_for_target(
                         !decl.items.is_empty()
                     }
                     ItemKind::Mount(m) => {
+                        // [T].is_empty calls [T].len, whose pure body uses
+                        // the slice_len intrinsic from the selected memory unit.
+                        if owner == "core.collections.slice" {
+                            if let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind {
+                                if prefix.last_segment_name() == "memory" {
+                                    trees.retain(|child| matches!(&child.kind,
+                                        MountTreeKind::Path(path) if path.last_segment_name() == "slice_len"));
+                                    return !trees.is_empty();
+                                }
+                            }
+                            return false;
+                        }
                         // Text pure methods are checked against their imported
                         // runtime intrinsics, including when reached through Clone.
                         if owner == "core.text.text" {
