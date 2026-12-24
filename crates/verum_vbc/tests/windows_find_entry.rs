@@ -29,7 +29,7 @@ fn check_decoder(symbols: &str, client: &str) {
         ),
         (
             "base/memory.vr",
-            "alloc try_alloc is_null mount:AllocError mount:cbgr_alloc mount:null_ptr \
+            "alloc try_alloc is_null AllocError AllocError.message mount:cbgr_alloc mount:null_ptr \
              mount:ptr_is_null mount:ptr_offset",
         ),
         (
@@ -39,7 +39,7 @@ fn check_decoder(symbols: &str, client: &str) {
         ),
         (
             "mem/allocator.vr",
-            "AllocError AllocError.message cbgr_alloc mount:ptr_offset mount:ptr_is_null \
+            "cbgr_alloc mount:AllocError mount:ptr_offset mount:ptr_is_null \
              mount:null_ptr",
         ),
         ("intrinsics/arithmetic.vr", "checked_add checked_mul"),

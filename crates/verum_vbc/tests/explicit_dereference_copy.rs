@@ -53,11 +53,11 @@ const RESOURCE_UNITS: &[(&str, &str)] = &[
         "RETIRED_COUNT current_table hazard_domain_active is_hazard_protected ",
         "noop_retired_drop RetiredNode enqueue retire_cbgr_raw retire_cbgr_with_drop",
     )),
-    ("mem/allocator.vr", "AllocError AllocError.message cbgr_alloc cbgr_dealloc mount:cbgr_deallocate mount:retire_cbgr_raw"),
+    ("mem/allocator.vr", "cbgr_alloc cbgr_dealloc mount:AllocError mount:cbgr_deallocate mount:retire_cbgr_raw"),
     ("base/memory.vr", concat!(
         "try_alloc dealloc Shared SharedInner Shared<T>.new Shared<T>.strong_count ",
         "Shared<T>.get Shared<T>.ptr_eq Deref@Shared<T>.deref Clone@Shared<T>.clone ",
-        "Drop@Shared<T>.drop release_shared_allocation mount:cbgr_alloc mount:cbgr_dealloc mount:AllocError ",
+        "Drop@Shared<T>.drop release_shared_allocation AllocError AllocError.message mount:cbgr_alloc mount:cbgr_dealloc ",
         "mount:MemoryOrder mount:ORDERING_ACQUIRE mount:ORDERING_RELEASE mount:atomic_load_u32 ",
         "mount:atomic_fetch_sub_u32 mount:atomic_fence mount:ptr_read mount:ptr_write",
     )),

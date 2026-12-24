@@ -4,9 +4,9 @@ base/maybe.vr Maybe
 base/result.vr Result
 base/protocols.vr Clone int_to_string
 base/iterator.vr range Range Iterator Iterator#next IntoIterator IntoIterator#into_iter Iterator@Range<Int>.next
-base/memory.vr alloc try_alloc is_null
+base/memory.vr alloc try_alloc is_null AllocError AllocError.message
 base/primitives.vr Char.encode_utf8 Int.checked_add Int.MAX Int.unsigned_abs
-mem/allocator.vr AllocError AllocError.message cbgr_alloc
+mem/allocator.vr cbgr_alloc
 intrinsics/arithmetic.vr checked_add
 intrinsics/memory.vr null_ptr ptr_offset ptr_is_null
 intrinsics/runtime/mem_raw.vr memcpy_addr memset_addr __load_byte __store_byte

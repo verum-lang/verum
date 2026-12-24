@@ -3,7 +3,7 @@ base/mod.vr Maybe Result Text Byte
 base/maybe.vr Maybe Maybe<T>.is_none Maybe<T>.as_ref Maybe<T>.take
 base/result.vr Result
 base/protocols.vr Clone Clone#clone Drop Drop#drop Index Index#index
-base/memory.vr replace Shared<T>.get Shared<T>.ptr_eq Shared<T>.new Clone@Shared<T>.clone Shared SharedInner Heap Heap<T>.new Heap<T>.as_ref Heap<T>.as_mut DerefMut@Heap<T>.deref_mut Heap<T>.validate_cbgr
+base/memory.vr replace Shared<T>.get Shared<T>.ptr_eq Shared<T>.new Clone@Shared<T>.clone Shared SharedInner Heap Heap<T>.new Heap<T>.as_ref Heap<T>.as_mut DerefMut@Heap<T>.deref_mut Heap<T>.validate_cbgr AllocError AllocError.message
 collections/mod.vr List
 collections/list.vr List List<T>.new List<T>.with_capacity List<T>.push List<T>.len List<T>.as_slice List<T>.clear List<T>.truncate List<T>.free_buffer List<T>.next_cap List<T>.grow List<T>.resize_buffer List<T>.is_empty list_max_len Drop@List<T>.drop
 intrinsics/memory.vr ptr_write null_ptr_mut list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride list_storage_as_slice slice_len
@@ -47,7 +47,7 @@ security/x509/ext/key_usage.vr KeyUsage
 security/x509/ext/ext_key_usage.vr ExtKeyUsage ExtKeyUsagePurpose
 security/x509/ext/subject_alt_name.vr SubjectAltName GeneralName
 security/x509/ext/name_constraints.vr NameConstraints GeneralSubtree
-mem/allocator.vr AllocError AllocError.message cbgr_alloc
+mem/allocator.vr cbgr_alloc
 text/text.vr Text Text.is_empty Text.len Text.as_ptr Drop@Text.drop
 intrinsics/runtime/text.vr text_byte_len text_as_bytes text_release_storage
 sync/mutex.vr Mutex MutexGuard PoisonError Mutex<T>.new Mutex<T>.lock Mutex<T>.lock_recover PoisonError<T>.new Drop@MutexGuard<T>.drop DerefMut@MutexGuard<T>.deref_mut MutexGuard<T>.data_mut

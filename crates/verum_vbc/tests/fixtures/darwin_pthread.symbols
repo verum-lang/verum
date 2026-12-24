@@ -2,8 +2,8 @@ base/protocols.vr Drop
 base/result.vr Result Result<T,E>.is_err
 base/mod.vr Maybe
 base/maybe.vr Maybe
-base/memory.vr Heap Heap<T>.try_new Heap<T>.as_ref Heap<T>.as_mut Heap<T>.into_raw Heap<T>.from_raw Drop@Heap<T>.drop Heap<T>.validate_cbgr Heap<T>.header_generation Heap<T>.current_epoch GEN_OFFSET EPOCH_CAPS_OFFSET drop
-mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc
+base/memory.vr Heap Heap<T>.try_new Heap<T>.as_ref Heap<T>.as_mut Heap<T>.into_raw Heap<T>.from_raw Drop@Heap<T>.drop Heap<T>.validate_cbgr Heap<T>.header_generation Heap<T>.current_epoch GEN_OFFSET EPOCH_CAPS_OFFSET drop AllocError AllocError.message
+mem/allocator.vr cbgr_alloc cbgr_dealloc
 mem/header.vr HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET
 intrinsics/atomic.vr atomic_load_u32 atomic_store_u32 atomic_cas_u32 ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u64 atomic_cas_u64 atomic_fetch_add_u64
 intrinsics/runtime/cbgr.vr cbgr_deallocate cbgr_allocate cbgr_invalidate

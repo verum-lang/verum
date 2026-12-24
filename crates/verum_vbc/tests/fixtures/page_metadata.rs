@@ -11,6 +11,7 @@ pub fn module() -> verum_vbc::VbcModule {
         ("mod.vr", ""),
         ("base/mod.vr", "Result Ok Err"),
         ("base/result.vr", "Result"),
+        ("base/memory.vr", "AllocError"),
         ("mem/header.vr", "GEN_INITIAL"),
         (
             "intrinsics/memory.vr",
@@ -43,7 +44,7 @@ pub fn module() -> verum_vbc::VbcModule {
     ));
     let mut allocator = selected_stdlib::source_unit(
         "mem/allocator.vr",
-        "AllocError AllocPageHeader AllocPageHeader.slot_metadata AllocPageHeader.slot_metadata_mut PAGE_HEADER_SIZE cbgr_alloc_zeroed",
+        "AllocPageHeader AllocPageHeader.slot_metadata AllocPageHeader.slot_metadata_mut PAGE_HEADER_SIZE cbgr_alloc_zeroed",
         41,
     );
     let client = parse(

@@ -3,6 +3,8 @@
 
 #[path = "support/selected_stdlib.rs"]
 mod selected_stdlib;
+#[path = "support/checked_stdlib.rs"]
+mod checked_stdlib;
 
 use selected_stdlib::source_unit;
 use verum_ast::FileId;
@@ -64,22 +66,30 @@ fn timers_fire_in_deadline_and_registration_order_and_release_their_wakers() {
             "Maybe Maybe<T>.is_none Maybe<T>.is_some Maybe<T>.unwrap",
         ),
         ("base/protocols.vr", "Drop Clone Deref DerefMut"),
-        ("base/memory.vr", "replace forget alloc is_null"),
+        ("base/primitives.vr", "Int.MAX Int.checked_mul mount:checked_mul"),
+        ("intrinsics/arithmetic.vr", "checked_mul mount:Maybe"),
+        ("base/memory.vr", "replace forget alloc is_null AllocError AllocError.message"),
         (
             "intrinsics/memory.vr",
-            "null_ptr ptr_offset ptr_is_null ptr_write list_storage_write slice_from_raw_parts list_storage_read list_storage_move forget",
+            concat!(
+                "null_ptr null_ptr_mut ptr_offset ptr_is_null ptr_read ptr_write slice_from_raw_parts forget ",
+                "list_storage_stride list_storage_write list_storage_read list_storage_move list_storage_resize",
+            ),
         ),
         (
             "intrinsics/runtime/mem_raw.vr",
             "memset_addr memcpy_addr __load_byte __store_byte load_byte store_byte",
         ),
-        (
-            "mem/allocator.vr",
-            "AllocError AllocError.message cbgr_alloc",
-        ),
+        ("mem/allocator.vr", "cbgr_alloc"),
+        ("collections/mod.vr", "List"),
         (
             "collections/list.vr",
-            "List List<T>.new List<T>.push List<T>.len List<T>.as_slice List<T>.with_capacity List<T>.insert List<T>.pop List<T>.remove List<T>.truncate",
+            concat!(
+                "List List<T>.new List<T>.push List<T>.append_within_capacity List<T>.len List<T>.as_slice ",
+                "List<T>.with_capacity List<T>.insert List<T>.pop List<T>.remove List<T>.truncate ",
+                "list_max_len List<T>.grow List<T>.next_cap List<T>.resize_buffer ",
+                "List<T>.clear List<T>.free_buffer Drop@List<T>.drop",
+            ),
         ),
         (
             "async/executor.vr",
@@ -90,7 +100,7 @@ fn timers_fire_in_deadline_and_registration_order_and_release_their_wakers() {
             "noop_waker noop_vtable noop_clone noop_drop noop_wake noop_wake_by_ref Waker Waker.from_raw Waker.wake Waker.wake_by_ref Drop@Waker.drop RawWaker RawWaker.new RawWakerVTable RawWakerVTable.new",
         ),
     ];
-    let units: verum_common::List<_> = sources
+    let mut units: verum_common::List<_> = sources
         .iter()
         .enumerate()
         .map(|(index, (path, symbols))| {
@@ -109,6 +119,7 @@ fn timers_fire_in_deadline_and_registration_order_and_release_their_wakers() {
             unit
         })
         .collect();
+    checked_stdlib::check_pure_declarations(&mut units);
     let sources: verum_common::List<_> = units.iter().collect();
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new(""));
     codegen.initialize();

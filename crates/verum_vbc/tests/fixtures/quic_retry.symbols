@@ -1,6 +1,6 @@
-base/memory.vr Shared SharedInner Shared<T>.new Clone@Shared<T>.clone Drop@Shared<T>.drop release_shared_allocation alloc try_alloc is_null
+base/memory.vr Shared SharedInner Shared<T>.new Clone@Shared<T>.clone Drop@Shared<T>.drop release_shared_allocation alloc try_alloc is_null AllocError AllocError.message
 intrinsics/runtime/cbgr.vr cbgr_deallocate cbgr_allocate cbgr_invalidate
-mem/allocator.vr cbgr_alloc cbgr_dealloc AllocError AllocError.message
+mem/allocator.vr cbgr_alloc cbgr_dealloc
 intrinsics/memory.vr ptr_write ptr_read ptr_offset ptr_is_null null_ptr null_ptr_mut drop_in_place
 base/primitives.vr Clone@Byte.clone
 mac/hmac.vr hmac_sha256

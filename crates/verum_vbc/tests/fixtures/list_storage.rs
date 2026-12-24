@@ -168,7 +168,7 @@ pub fn source_module_with_dependencies(
         parse(source)
     } else {
         parse(&format!(
-            "mount core.collections.list.List; mount core.base.maybe.Maybe; mount core.base.result.Result; mount core.mem.allocator.AllocError;\n{source}"
+            "mount core.collections.list.List; mount core.base.maybe.Maybe; mount core.base.result.Result; mount core.base.memory.AllocError;\n{source}"
         ))
     };
     let mut client = ClientMethods::default();
@@ -285,7 +285,7 @@ pub fn source_module_with_dependencies(
     });
     let mut arithmetic = parse(include_str!("../../../../core/intrinsics/arithmetic.vr"));
     arithmetic.items.retain(|item| is_header(item) || matches!(&item.kind, ItemKind::Function(function) if function.name.name == "checked_mul"));
-    let mut allocation = parse(include_str!("../../../../core/mem/allocator.vr"));
+    let mut allocation = parse(include_str!("../../../../core/base/memory.vr"));
     allocation.items.retain(|item| {
         is_header(item)
             || matches!(&item.kind, ItemKind::Type(decl) if decl.name.name == "AllocError")

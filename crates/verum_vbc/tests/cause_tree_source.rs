@@ -57,14 +57,9 @@ fn map_nested_causes_in_a_linked_source_component() {
     let mut memory = source(include_str!("../../../core/base/memory.vr"), 2);
     declarations(
         &mut memory,
-        &["Heap"],
-        &[
-            "replace",
-            "GEN_OFFSET",
-            "EPOCH_CAPS_OFFSET",
-            "ORDERING_ACQUIRE",
-        ],
-        &["new", "as_ref", "as_mut", "validate_cbgr"],
+        &["Heap", "AllocError"],
+        &["replace"],
+        &["new", "as_ref", "as_mut", "validate_cbgr", "message"],
     );
     let mut result = source(include_str!("../../../core/base/result.vr"), 3);
     declarations(
@@ -83,14 +78,9 @@ fn map_nested_causes_in_a_linked_source_component() {
         &[],
     );
     let mut header = source(include_str!("../../../core/mem/header.vr"), 7);
-    declarations(&mut header, &[], &["HEADER_SIZE"], &[]);
+    declarations(&mut header, &[], &["HEADER_SIZE", "GEN_OFFSET", "EPOCH_CAPS_OFFSET"], &[]);
     let mut allocator = source(include_str!("../../../core/mem/allocator.vr"), 8);
-    declarations(
-        &mut allocator,
-        &["AllocError"],
-        &["cbgr_alloc"],
-        &["message"],
-    );
+    declarations(&mut allocator, &[], &["cbgr_alloc"], &[]);
 
     let mut compiler = VbcCodegen::with_config(CodegenConfig::new("cause_map_error_tree"));
     let units = [

@@ -1,7 +1,7 @@
-base/memory.vr alloc try_alloc is_null
+base/memory.vr alloc try_alloc is_null AllocError AllocError.message
 text/text.vr Text Text.from Text.new Text.as_ptr Text.as_bytes Text.len Clone@Text.clone Drop@Text.drop PartialEq@Text.eq Text.from_utf8_unchecked Text.from_utf8_lossy utf8_sequence utf8_valid_prefix_len
 intrinsics/runtime/mem_raw.vr memset_addr __store_byte
-mem/allocator.vr cbgr_alloc AllocError AllocError.message
+mem/allocator.vr cbgr_alloc
 net/h3/qpack/integer.vr encode
 net/h3/qpack/huffman.vr encoded_bit_length encoded_byte_length code_bits code_value huffman_table encode
 net/h3/qpack/static_table.vr QpackStaticEntry STATIC_TABLE_SIZE find find_name text_eq entry e

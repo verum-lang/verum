@@ -3,8 +3,8 @@ base/mod.vr Text Result Maybe
 base/maybe.vr Maybe
 base/result.vr Result
 base/protocols.vr From From#from Clone Clone#clone Drop Drop#drop
-base/memory.vr alloc is_null try_alloc
-mem/allocator.vr AllocError AllocError.message cbgr_alloc
+base/memory.vr alloc is_null try_alloc AllocError AllocError.message
+mem/allocator.vr cbgr_alloc
 intrinsics/memory.vr null_ptr ptr_is_null ptr_offset
 intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr __load_byte __store_byte load_byte store_byte
 intrinsics/runtime/text.vr text_capacity text_byte_len text_as_bytes text_copy text_release_storage text_adopt_owned char_encode_utf8
