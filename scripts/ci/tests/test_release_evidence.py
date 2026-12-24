@@ -145,6 +145,10 @@ class ReleaseEvidence(unittest.TestCase):
 
     def test_require_positive_named_strict_evidence_and_original_floors(self):
         for change in (
+            lambda d: d.update(schema=1),
+            lambda d: d["results"][0].pop("accepted"),
+            lambda d: d["results"][0].update(accepted=False),
+            lambda d: d["results"][0].update(accepted=1),
             lambda d: d.update(strict=False),
             lambda d: d.update(accepted=1),
             lambda d: d.update(accepted=False),

@@ -52,6 +52,12 @@ existing failures. Strict verification checks the named goals against
 fresh CLI exports and rejects missing, skipped or unverified goals. The
 math checks include mutations that must fail with a counterexample.
 
+In the strict proof report (schema 2), each file has a verifier `status`
+and a separate `accepted` verdict. A `clean` summary can still omit a
+required method or fall below a recorded proof count. Read `problems` for
+the reasons. Release validation checks the per-file verdicts, named goals
+and counts against the source inventory and manifest.
+
 After a stable release is published, use the website's
 `scripts/sync-downloads.py` with the published release metadata,
 `downloads.json` and `SHA256SUMS`. Review the generated guides and run

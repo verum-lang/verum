@@ -258,9 +258,10 @@ class StrictProofGateTests(unittest.TestCase):
     def gate_run(self, callback, *flags):
         args = ["proof_gate", "--bin", str(self.binary), "--manifest", str(self.manifest),
                 "--output", str(self.output), *flags]
+        self.stdout = io.StringIO()
         with patch.object(gate, "ROOT", str(self.root)), patch.object(sys, "argv", args), \
                 patch.object(gate.subprocess, "run", side_effect=callback), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(io.StringIO()):
             return gate.main()
 
     @staticmethod
@@ -279,11 +280,32 @@ class StrictProofGateTests(unittest.TestCase):
         self.assertTrue(report["complete"] and report["accepted"])
         self.assertEqual(report["verum_sha256"], hashlib.sha256(self.binary.read_bytes()).hexdigest())
         row, = report["results"]
+        self.assertEqual(report["schema"], 2)
+        self.assertIs(row["accepted"], True)
         self.assertEqual(row["sha256"], hashlib.sha256(self.source.read_bytes()).hexdigest())
         self.assertEqual(row["goals"], {"theorem law": "tactic_checked"})
         self.manifest.write_text("core/law.vr\tclean\t2\t0\n")
         self.assertEqual(self.gate_run(self.clean, "--strict"), 1)
         self.assertEqual(self.manifest.read_text(), "core/law.vr\tclean\t2\t0\n")
+        rejected = json.loads(self.output.read_text())
+        self.assertIs(rejected["accepted"], False)
+        row, = rejected["results"]
+        self.assertEqual(row["status"], "clean")
+        self.assertIs(row["accepted"], False)
+        self.assertTrue(row["problems"])
+        self.assertIn("strict acceptance 0/1, verifier runs 1, missing files 0, clean verifier summaries 1",
+                      self.stdout.getvalue())
+
+    def test_strict_verdict_does_not_leak_between_files(self):
+        sibling = self.source.with_name("sibling.vr")
+        sibling.write_text(self.source.read_text().replace("theorem law(", "theorem other("))
+        self.assertEqual(self.gate_run(self.clean, "--strict"), 1)
+        report = json.loads(self.output.read_text())
+        self.assertIs(report["accepted"], False)
+        self.assertEqual([(r["path"], r["status"], r["accepted"]) for r in report["results"]],
+                         [("core/law.vr", "clean", True), ("core/sibling.vr", "clean", False)])
+        self.assertIn("strict acceptance 1/2, verifier runs 2, missing files 0, clean verifier summaries 2",
+                      self.stdout.getvalue())
 
     def test_one_proof_does_not_cover_another_theorem_or_disappeared_files(self):
         self.source.write_text('const label = "theorem ignored"; /* theorem hidden */\n'
@@ -295,6 +317,10 @@ class StrictProofGateTests(unittest.TestCase):
         report = json.loads(self.output.read_text())
         self.assertFalse(report["complete"] or report["accepted"])
         empty, gone, law = report["results"]
+        self.assertEqual(law["status"], "clean")
+        for row in (empty, gone, law):
+            self.assertIs(row["accepted"], False)
+        self.assertIn("strict acceptance 0/3, verifier runs 2, missing files 1", self.stdout.getvalue())
         self.assertIn("no longer theorem-bearing", empty["problems"][0])
         self.assertIn("source is missing", gone["problems"][0])
         self.assertEqual(law["goals"], {"theorem law": "tactic_checked", "lemma second": None})

@@ -60,9 +60,9 @@ def linux_cli(tag, dist):
     return assets.read_json(dist / (name + ".stdlib.json"))["binary_sha256"]
 
 
-def read_report(path, binary):
+def read_report(path, binary, schema):
     report = assets.read_json(path)
-    require(isinstance(report, dict) and type(report.get("schema")) is int and report["schema"] == 1
+    require(isinstance(report, dict) and type(report.get("schema")) is int and report["schema"] == schema
             and report.get("complete") is True and report.get("verum_sha256") == binary,
             f"{path.name}: incomplete, unknown schema, or incorrect CLI identity")
     return report
@@ -99,10 +99,11 @@ def check_proofs(report, sources, identities, manifest):
     require(targets and manifest.keys() <= sources.keys(), "empty or missing proof targets")
     expected = {path: sources[path] for path in targets}
     for path, row in indexed(report["results"], expected, "strict proofs").items():
-        require(row.keys() == {"path", "sha256", "status", "proved", "failed", "tactics", "assumed",
+        require(row.keys() == {"path", "sha256", "status", "accepted", "proved", "failed", "tactics", "assumed",
                                "admitted", "timeout", "skipped", "without", "note", "failure_breakdown",
                                "source_goals", "goals", "problems"}
-                and row["status"] == "clean" and row["note"] == "" and row["problems"] == [],
+                and row["accepted"] is True and row["status"] == "clean"
+                and row["note"] == "" and row["problems"] == [],
                 f"{path}: unclean or malformed proof row")
         counts(row["failure_breakdown"], empty, path)
         for key in ("failed", "assumed", "admitted", "timeout", "skipped"):
@@ -137,8 +138,9 @@ def check(tag, dist, evidence):
     inputs, sources = proofs.input_identities(None, proofs.DEFAULT_MANIFEST)
     manifest = proofs.load_manifest(proofs.DEFAULT_MANIFEST)
     require(manifest, "empty proof manifest")
-    check_sources(read_report(evidence / "sources.json", binary), sources)
-    checked = check_proofs(read_report(evidence / "proofs.json", binary), sources, inputs, manifest)
+    check_sources(read_report(evidence / "sources.json", binary, 1), sources)
+    report = read_report(evidence / "proofs.json", binary, proofs.PROOF_REPORT_SCHEMA)
+    checked = check_proofs(report, sources, inputs, manifest)
     require(proofs.input_identities(None, proofs.DEFAULT_MANIFEST) == (inputs, sources),
             "checkout changed during evidence validation")
     return len(sources), checked

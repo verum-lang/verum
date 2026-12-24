@@ -11,6 +11,8 @@ Use --seed to write an initial manifest or tighten one after a clean run.
 --strict checks the manifest, theorem-bearing files and explicit callable contracts.
 --inventory lists explicit source contracts separately without running a verifier.
 --output records per-file verdicts and input identities even on regressions.
+Each status describes the verifier run. Each accepted flag includes the
+selected gate's independent checks of that file and its baseline.
 Exit codes: 0 pass, 1 regression, 2 harness error.
 """
 import argparse
@@ -485,6 +487,9 @@ def publish(path, report):
             Path(out.name).unlink(missing_ok=True)
 
 
+PROOF_REPORT_SCHEMA = 2
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=os.environ.get("VERUM_BIN", os.path.join(ROOT, "target", "release", "verum")))
@@ -573,6 +578,9 @@ def main():
         problems[rel] = ["manifest source is missing" if identities and rel not in sources
                          else "in manifest but no longer theorem-bearing"]
     regressions = [f"{rel}: {reason}" for rel in problems for reason in problems[rel]]
+    # A clean CLI summary alone says nothing about omissions from the
+    # verifier's export, duplicate goal labels, or historical regressions.
+    accepted = {path: not problems.get(path) for path in results.keys() | missing}
     breakdown = failure_breakdown(sum(r.failed for r in results.values()),
                                   (s for labels in goals.values() for s in labels.values()))
     if args.output:
@@ -588,12 +596,14 @@ def main():
             row = results.get(rel)
             records.append({"path": rel, "sha256": sources.get(rel),
                             **(asdict(row) if row else {"status": "missing"}),
+                            "accepted": accepted[rel],
                             "failure_breakdown": failure_breakdown(row.failed, goals[rel].values())
                             if rel in goals else None,
                             "source_goals": required.get(rel),
                             "goals": goals.get(rel), "problems": problems.get(rel, [])})
         try:
-            publish(args.output, {"schema": 1, "strict": args.strict, "accepted": not regressions,
+            publish(args.output, {"schema": PROOF_REPORT_SCHEMA, "strict": args.strict,
+                                  "accepted": all(accepted.values()),
                                   "complete": complete, "failure_breakdown": breakdown if args.strict else None,
                                   "verum": binary, **identities, "results": records})
         except OSError as error:
@@ -610,6 +620,9 @@ def main():
           f"{sum(r.failed for r in rows)} failed, {sum(r.timeout for r in rows)} timeout, "
           f"{sum(r.skipped for r in rows)} skipped, {sum(r.without for r in rows)} without obligations")
     if args.strict:
+        print(f"proof-gate: strict acceptance {sum(accepted.values())}/{len(accepted)}, "
+              f"verifier runs {len(results)}, missing files {len(missing)}, "
+              f"clean verifier summaries {sum(r.status == 'clean' for r in results.values())}")
         print("proof-gate: failed breakdown: " + ", ".join(f"{n} {k}" for k, n in breakdown.items()))
     if regressions:
         print("proof-gate: REGRESSIONS:", file=sys.stderr)
