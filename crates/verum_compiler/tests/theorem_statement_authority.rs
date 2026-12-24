@@ -242,6 +242,46 @@ fn exact_word_check_covers_quantifiers_scopes_and_untranslated_operands() {
 }
 
 #[test]
+fn automatic_word_refutation_preserves_the_model_and_respects_exhaustion() {
+    use verum_compiler::phases::proof_verification::ProofFailureKind;
+    use verum_smt::ContextConfig;
+
+    let source = "theorem boundary(rows:Int, devices:Int)
+        requires rows >= 0 && devices > 0
+        ensures (if devices < rows { devices } else { rows }) > 0
+        proof by auto;";
+    let result = verify_under(source, ProofVerificationPolicy::strict());
+    let ProofVerificationResult::Failed {
+        kind: ProofFailureKind::Counterexample, unproved, ..
+    } = result else {
+        panic!("expected a source counterexample, got {result:?}");
+    };
+    assert_eq!(unproved.len(), 1);
+    assert!(unproved[0].goal.as_str().contains("rows = 0"), "{unproved:?}");
+
+    let module = FastParser::new().parse_module_str(source, FileId::new(0)).unwrap();
+    let ItemKind::Theorem(theorem) = &module.items[0].kind else { panic!("expected theorem") };
+    let exhausted = Context::with_config(ContextConfig {
+        timeout: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    });
+    let mut expired_engine = ProofSearchEngine::new();
+    expired_engine.set_timeout(std::time::Duration::ZERO);
+    for (mut engine, context) in [
+        (ProofSearchEngine::new(), exhausted),
+        (expired_engine, Context::new()),
+    ] {
+        let result = verify_proof_body_with_policy(
+            &mut engine, &context, theorem, &Default::default(), None,
+            Some(&module), &Default::default(), ProofVerificationPolicy::strict(),
+        );
+        assert!(matches!(result, ProofVerificationResult::Failed {
+            kind: ProofFailureKind::Timeout, ..
+        }), "{result:?}");
+    }
+}
+
+#[test]
 fn unsupported_source_calls_cannot_discharge_false_propositions() {
     let result = verify(
         r#"

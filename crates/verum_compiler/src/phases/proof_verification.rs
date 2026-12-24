@@ -1837,6 +1837,10 @@ pub fn verify_proof_body_with_policy(
         }
     };
 
+    // A bare automatic search has no user-supplied evidence to validate.
+    // Refute its exact source arithmetic before a broader search can exhaust
+    // the budget. Absence of a counterexample never discharges the goal.
+    let mut checked_source_words = false;
     let result = match proof_body {
         // ----------------------------------------------------------------
         // Term proof (Curry-Howard)
@@ -1899,6 +1903,20 @@ pub fn verify_proof_body_with_policy(
             let projection = module.and_then(|m| {
                 checked_result::discharge(engine, smt_ctx, &tactic, &primary_goal, theorem, m)
             });
+            if projection.is_none()
+                && matches!(tactic_expr, TacticExpr::Auto { with_hints } if with_hints.is_empty())
+            {
+                let context = match engine.tactic_context(smt_ctx.config().clone(), None) {
+                    Ok(context) => context,
+                    Err(stop) => return failed_word_query(Refutation::Stopped(stop)),
+                };
+                if let Some(reason) = verum_smt::source_words::refute(
+                    &context, theorem, proposition, module, mounted,
+                ) {
+                    return failed_word_query(reason);
+                }
+                checked_source_words = true;
+            }
             let result = match projection {
                 Some(Err(reason)) => return failed_word_query(reason),
                 Some(Ok(())) => Ok(()),
@@ -2033,7 +2051,9 @@ pub fn verify_proof_body_with_policy(
     ) {
         return result;
     }
-    if let Some(reason) = verum_smt::source_words::refute(smt_ctx, theorem, proposition, module, mounted) {
+    if !checked_source_words
+        && let Some(reason) = verum_smt::source_words::refute(smt_ctx, theorem, proposition, module, mounted)
+    {
         return failed_word_query(reason);
     }
 
