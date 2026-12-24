@@ -22,11 +22,14 @@ import zipfile
 # Share executable-format parsing, never the generated-AOT import policy.
 from check_aot_dependencies import InspectionError, inspect
 
+# Keep extraction bounded while avoiding thousands of small writes for one CLI.
+IO_BLOCK = 1024 * 1024
+
 
 def digest(path: Path) -> str:
     result = hashlib.sha256()
     with path.open('rb') as source:
-        for block in iter(lambda: source.read(1024 * 1024), b''):
+        for block in iter(lambda: source.read(IO_BLOCK), b''):
             result.update(block)
     return result.hexdigest()
 
@@ -57,7 +60,7 @@ def packaged_binary(asset: Path, *, runnable: bool = False):
                 if runnable and not members[0].mode & 0o100:
                     raise InspectionError('packaged verum lacks owner execute permission')
                 with archive.extractfile(members[0]) as source, destination.open('wb') as target:
-                    shutil.copyfileobj(source, target)
+                    shutil.copyfileobj(source, target, length=IO_BLOCK)
                 if runnable:
                     destination.chmod(0o700)
         elif asset.suffix == '.zip':
@@ -66,7 +69,7 @@ def packaged_binary(asset: Path, *, runnable: bool = False):
                 if len(members) != 1 or members[0].is_dir():
                     raise InspectionError('asset must contain one root verum.exe executable')
                 with archive.open(members[0]) as source, destination.open('wb') as target:
-                    shutil.copyfileobj(source, target)
+                    shutil.copyfileobj(source, target, length=IO_BLOCK)
         else:
             raise InspectionError('unsupported release archive format')
         yield destination

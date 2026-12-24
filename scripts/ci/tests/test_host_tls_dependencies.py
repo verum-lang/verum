@@ -60,6 +60,21 @@ class HostTransportTests(unittest.TestCase):
             with guard.packaged_binary(asset) as binary:
                 self.assertEqual(binary.read_bytes(), b'pe-payload')
 
+    def test_compressed_payload_keeps_partial_last_block_in_both_formats(self):
+        payload = bytes(range(251)) * (2 * guard.IO_BLOCK // 251 + 1) + b"tail"
+        with tempfile.TemporaryDirectory() as directory:
+            tgz = Path(directory) / 'cli.tar.gz'
+            win = Path(directory) / 'cli.zip'
+            with tarfile.open(tgz, 'w:gz') as archive:
+                entry = tarfile.TarInfo('verum')
+                entry.size = len(payload)
+                archive.addfile(entry, io.BytesIO(payload))
+            with zipfile.ZipFile(win, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('verum.exe', payload)
+            for asset in (tgz, win):
+                with self.subTest(asset=asset.name), guard.packaged_binary(asset) as binary:
+                    self.assertEqual(binary.read_bytes(), payload)
+
     def test_missing_duplicate_or_symlink_tar_payload_is_not_success(self):
         for names, link in [([], False), (['verum', './verum'], False), (['verum'], True)]:
             with self.subTest(names=names, link=link), tempfile.TemporaryDirectory() as d:
