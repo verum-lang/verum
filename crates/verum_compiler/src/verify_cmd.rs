@@ -42,6 +42,10 @@ use crate::pipeline::CompilationPipeline;
 use crate::session::Session;
 use crate::verification_profiler::{FileLocation, VerificationProfiler};
 
+mod source_values;
+mod witness;
+use source_values::SourceValues;
+
 /// Parse a `distributed_cache_trust` string into the underlying
 /// `TrustLevel`. Recognised values: `"all"`, `"signatures"` (default
 /// when `None`), `"signatures_and_expiry"` (case- and whitespace-
@@ -660,6 +664,7 @@ impl<'s> VerifyCommand<'s> {
         // function bodies — `caller() { divide(10, 0) }` against
         // `divide requires b != 0` reported Proved (T0657).
         let contract_table = verum_verification::VCGenerator::build_module_contract_table(module);
+        let source_values = SourceValues::collect(self.session, module);
 
         use crate::phases::proof_dependencies;
         let ordered = proof_dependencies::ordered(module, filter);
@@ -689,6 +694,7 @@ impl<'s> VerifyCommand<'s> {
                 let start_time = Instant::now();
                 let result = self.verify_function(
                     func,
+                    &source_values,
                     timeout,
                     &alias_map,
                     &alias_bases,
@@ -1098,6 +1104,7 @@ impl<'s> VerifyCommand<'s> {
     fn verify_function(
         &self,
         func: &FunctionDecl,
+        source_values: &SourceValues,
         timeout: Duration,
         alias_map: &std::collections::HashMap<Text, Vec<Expr>>,
         alias_bases: &std::collections::HashMap<Text, Type>,
@@ -1208,7 +1215,7 @@ impl<'s> VerifyCommand<'s> {
         let mut body_vcgen = verum_verification::VCGenerator::new()
             .with_mandatory_termination(strategy.mandatory_termination())
             .with_symbol_table(contract_table.clone());
-        let body_vcs = body_vcgen.generate_body_obligation_vcs(func);
+        let mut body_vcs = body_vcgen.generate_body_obligation_vcs(func);
         let has_body_obligations = !body_vcs.is_empty();
 
         if !has_requires
@@ -1265,6 +1272,37 @@ impl<'s> VerifyCommand<'s> {
 
         // Create translator for AST -> Z3 conversion
         let mut translator = Translator::new(&ctx);
+
+        // Return-type refinement → implicit `ensures` (T0678). The
+        // validity claim of `fn foo(n: Int) -> Int{P} { body }` is
+        // "the RETURNED VALUE satisfies P" — exactly a postcondition
+        // with the predicate's binder rewritten to `result`. A
+        // previous revision left this as a comment asserting the
+        // synthesis had happened elsewhere; nothing synthesized it,
+        // so a refined-return-only function skipped Step 1 (no
+        // requires), skipped Step 2 (no ensures), and returned
+        // "Proved in 0.00s" unconditionally. Constant predicates were
+        // saved upstream by the type checker's static evaluation
+        // (E500), which is why exactly the parameter-referencing
+        // predicates — the ones only SMT can decide — escaped as
+        // false "Proved". The check pipeline rejected the same
+        // programs, inverting the trust order between `check` and
+        // `verify`.
+        let implicit_return_ensures =
+            self.synthesize_return_refinement_ensures(&func.return_type, alias_map);
+
+        let effective_ensures: List<Expr> = func
+            .ensures
+            .iter()
+            .cloned()
+            .chain(implicit_return_ensures.iter().cloned())
+            .collect();
+        source_values.bind(
+            func,
+            effective_requires.iter().chain(&effective_ensures),
+            &mut translator,
+            &mut body_vcs,
+        )?;
 
         // THE SAME VARIANTS THE OTHER TWO REGISTRIES GET.
         //
@@ -1371,24 +1409,6 @@ impl<'s> VerifyCommand<'s> {
             debug!("Preconditions verified for {}", func.name);
         }
 
-        // Return-type refinement → implicit `ensures` (T0678). The
-        // validity claim of `fn foo(n: Int) -> Int{P} { body }` is
-        // "the RETURNED VALUE satisfies P" — exactly a postcondition
-        // with the predicate's binder rewritten to `result`. A
-        // previous revision left this as a comment asserting the
-        // synthesis had happened elsewhere; nothing synthesized it,
-        // so a refined-return-only function skipped Step 1 (no
-        // requires), skipped Step 2 (no ensures), and returned
-        // "Proved in 0.00s" unconditionally. Constant predicates were
-        // saved upstream by the type checker's static evaluation
-        // (E500), which is why exactly the parameter-referencing
-        // predicates — the ones only SMT can decide — escaped as
-        // false "Proved". The check pipeline rejected the same
-        // programs, inverting the trust order between `check` and
-        // `verify`.
-        let implicit_return_ensures =
-            self.synthesize_return_refinement_ensures(&func.return_type, alias_map);
-
         // Step 2: Verify postconditions hold given preconditions. Also
         // pass the function body so `result` gets a proper Z3 binding:
         // for expression-body / block-with-tail-expr functions we assert
@@ -1398,12 +1418,6 @@ impl<'s> VerifyCommand<'s> {
         // Declared `ensures` and the return-refinement's implicit
         // ensures run through the SAME pipeline — the body→result
         // binding is what makes the obligation non-vacuous.
-        let effective_ensures: Vec<Expr> = func
-            .ensures
-            .iter()
-            .cloned()
-            .chain(implicit_return_ensures.iter().cloned())
-            .collect();
         if !effective_ensures.is_empty() {
             // Per-ensures timings are recorded inside
             // verify_postconditions (one row per clause),
@@ -1473,6 +1487,7 @@ impl<'s> VerifyCommand<'s> {
             };
 
             let post_result = self.verify_postconditions(
+                func,
                 &ctx,
                 &mut translator,
                 &effective_requires,
@@ -1613,6 +1628,26 @@ impl<'s> VerifyCommand<'s> {
                     continue;
                 }
                 let as_str = value.as_str();
+                if let Some(ty) = witness::input(func, name) {
+                    let diagnostic = |reason: Text| {
+                        let span = outcome.failed_labels.iter()
+                            .filter_map(|id| body_vcgen.obligation_meta(*id))
+                            .find_map(|meta| meta.location.span)
+                            .or(vc.source_location.span).unwrap_or(func.span);
+                        let loc = self.extract_file_location(span);
+                        witness::unresolved(name, &reason, &format!("{loc}:{} ({constraint})", loc.column))
+                    };
+                    let checked = if let Some(element) = verum_verification::vcgen::slice_element(ty) {
+                        Some(witness::slice(element, outcome.array_values.get(name),
+                            !outcome.failed_labels.is_empty()).map_err(diagnostic)?)
+                    } else {
+                        witness::check_number(ty, as_str).map_err(diagnostic)?
+                    };
+                    if let Some(typed) = checked {
+                        assignments.insert(name.clone(), typed);
+                        continue;
+                    }
+                }
                 let typed = if let Ok(i) = as_str.parse::<i64>() {
                     verum_smt::CounterExampleValue::Int(i)
                 } else if as_str == "true" {
@@ -1991,6 +2026,7 @@ impl<'s> VerifyCommand<'s> {
     /// Verify postconditions hold given preconditions
     fn verify_postconditions(
         &self,
+        func: &FunctionDecl,
         ctx: &SmtContext,
         translator: &mut Translator<'_>,
         requires: &[Expr],
@@ -2407,7 +2443,11 @@ impl<'s> VerifyCommand<'s> {
                                 // rather than Debug-formatted Z3 output.
                                 let (ce_opt, ce_summary) = match solver.get_model() {
                                     Some(m) => {
-                                        let ce = build_counterexample_from_model(&m);
+                                        let ce = build_counterexample_from_model(&m, func)
+                                            .map_err(|(name, reason)| {
+                                                let loc = self.extract_file_location(func.span);
+                                                witness::unresolved(&name, &reason, &format!("{loc}:{} (ensures)",loc.column))
+                                            })?;
                                         let summary = ce.format_with_suggestions(&[]);
                                         (Some(ce), summary)
                                     }
@@ -3334,7 +3374,10 @@ impl VerifyError {
 /// (records, arrays, non-finite bitvectors) fall through to
 /// `Unknown(text)` with the Z3 display form so users still see
 /// something actionable.
-fn build_counterexample_from_model(model: &z3::Model) -> verum_smt::CounterExample {
+fn build_counterexample_from_model(
+    model: &z3::Model,
+    func: &FunctionDecl,
+) -> Result<verum_smt::CounterExample, (Text, Text)> {
     use verum_common::{Map, Text};
     use verum_smt::{CounterExample, CounterExampleValue};
 
@@ -3353,7 +3396,19 @@ fn build_counterexample_from_model(model: &z3::Model) -> verum_smt::CounterExamp
             Some(v) => v,
             None => continue,
         };
-        let as_text = evaluated.to_string();
+        let as_text = evaluated.as_int().and_then(|i| i.as_i64())
+            .map_or_else(|| evaluated.to_string(), |i| i.to_string());
+        if let Some(ty) = witness::input(func, &name) {
+            if verum_verification::vcgen::slice_element(ty).is_some() {
+                return Err((name.into(), "contract model has no typed slice contents or length".into()));
+            }
+            if let Some(value) = witness::check_number(ty, &as_text)
+                .map_err(|reason| (Text::from(name.as_str()), reason))?
+            {
+                assignments.insert(name.into(), value);
+                continue;
+            }
+        }
 
         // Try to narrow the Z3 AST into a typed counterexample value.
         // The Z3 bindings don't expose a stable "AST kind" API, so we
@@ -3377,7 +3432,7 @@ fn build_counterexample_from_model(model: &z3::Model) -> verum_smt::CounterExamp
         assignments.insert(Text::from(name.as_str()), value);
     }
 
-    CounterExample::new(assignments, Text::from("postcondition violation"))
+    Ok(CounterExample::new(assignments, Text::from("postcondition violation")))
 }
 
 // ==================== JSON Export Structures ====================

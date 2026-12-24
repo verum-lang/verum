@@ -713,6 +713,7 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest discover -s scripts/ci/tests -p 'test_stdlib_*.py'
           python3 -B -m unittest discover -s scripts/ci/tests -p test_proof_gate.py
+          python3 -B -m unittest discover -s scripts/ci/tests -p test_release_evidence.py
           target="$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory)"
           report="$RUNNER_TEMP/stdlib-sources.json"
           status=0
@@ -929,7 +930,7 @@ jobs:
       - name: Source workers, stdlib budgets, VBC archive inspection and proof diagnostics
         timeout-minutes: 10
         run: |
-          cargo test --locked --release -p verum_cli --test ordinary_source_workers --test stdlib_precompile_paths --test vbc_version_archive --test audit_proof_honesty
+          cargo test --locked --release -p verum_cli --test ordinary_source_workers --test stdlib_precompile_paths --test vbc_version_archive --test audit_proof_honesty --test verify_source_values --test verify_file_profile
           cargo test --locked --release -p verum_stdlib_precompiler --test worker_budget
 
       # Reuses the release CLI; includes an actual interpreter positive control.
