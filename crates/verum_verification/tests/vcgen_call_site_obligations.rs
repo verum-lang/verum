@@ -298,3 +298,74 @@ fn caller(x: Text, y: Text) -> Int { takes(x, y) }
         "t == u with unconstrained distinct arguments must not verify"
     );
 }
+
+#[test]
+fn simultaneous_preconditions_do_not_rewrite_an_actual_argument() {
+    let source = r#"
+fn same(x: Int, y: Int) -> Int requires x == y { x }
+fn wrong(y: Int) -> Int requires y != 0 { same(y, 0) }
+fn correct(y: Int) -> Int requires y == 0 { same(y, 0) }
+fn swap(x: Int, y: Int) -> Int requires x != y { same(y, x) }
+fn disjoint(t: Int) -> Int requires t != 0 { same(t, 0) }
+"#;
+    for caller in ["wrong", "swap", "disjoint"] {
+        let (_, invalid) = discharge_body_obligations(source, caller);
+        assert!(invalid.is_some(), "{caller}: caller input was captured");
+    }
+    assert!(discharge_body_obligations(source, "correct").1.is_none());
+}
+
+#[test]
+fn anonymous_parameters_still_consume_positional_arguments() {
+    let source = r#"
+fn second(_: Int, y: Int) -> Int requires y == 1 { y }
+fn wrong() -> Int { second(1, 0) }
+fn correct() -> Int { second(0, 1) }
+"#;
+    assert!(discharge_body_obligations(source, "wrong").1.is_some());
+    assert!(discharge_body_obligations(source, "correct").1.is_none());
+}
+
+#[test]
+fn simultaneous_postconditions_keep_arguments_separate_from_the_call_result() {
+    let source = r#"
+fn first(x: Int, y: Int) -> Int ensures result == x { x }
+fn zero(z: Int) -> Int requires z == 0 { z }
+fn wrong(y: Int) -> Int requires y != 0 { let v = first(y, 0); zero(v) }
+fn correct(y: Int) -> Int requires y == 0 { let v = first(y, 1); zero(v) }
+fn named_result(result: Int) -> Int requires result == 0 {
+    let v = first(result, 1);
+    zero(v)
+}
+"#;
+    assert!(discharge_body_obligations(source, "wrong").1.is_some());
+    for caller in ["correct", "named_result"] {
+        let (_, invalid) = discharge_body_obligations(source, caller);
+        assert!(invalid.is_none(), "{caller}: {invalid:?}");
+    }
+}
+
+#[test]
+fn free_callee_constant_cannot_be_bound_by_a_caller_parameter_or_let() {
+    use verum_verification::vcgen::CONTRACT_EXTERNAL_PREFIX;
+    let source = r#"
+const LIMIT: Int = 10;
+fn below(x: Int) -> Int requires x < LIMIT { x }
+fn wrong(LIMIT: Int) -> Int requires LIMIT > 12 { below(11) }
+fn local() -> Int { let LIMIT = 12; below(11) }
+fn shadow(LIMIT: Int) -> Int requires LIMIT > 0 { LIMIT }
+fn correct() -> Int { shadow(12) }
+"#;
+    let module = FastParser::new()
+        .parse_module_str(source, FileId::new(0))
+        .expect("local constants and binders must parse");
+    let table = VCGenerator::build_module_contract_table(&module);
+    let external = format!("{CONTRACT_EXTERNAL_PREFIX}LIMIT");
+    let below = table.get_function("below").unwrap();
+    assert!(below.precondition.free_variables().iter().any(|v| v.name.as_str() == external.as_str()));
+    for caller in ["wrong", "local"] {
+        let (_, invalid) = discharge_body_obligations(source, caller);
+        assert!(invalid.is_some(), "{caller}: callee constant escaped its scope");
+    }
+    assert!(discharge_body_obligations(source, "correct").1.is_none());
+}

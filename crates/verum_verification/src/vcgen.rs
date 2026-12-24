@@ -54,6 +54,10 @@ use verum_ast::stmt::{Stmt, StmtKind};
 use verum_ast::ty::PathSegment;
 use verum_common::{List, Map, Maybe, Text};
 
+/// A source-level free function named `len` is not an array projection.
+/// This solver symbol cannot be a Verum identifier.
+pub(crate) const ARRAY_LENGTH: &str = "$verum.slice.length";
+
 mod substitution;
 
 /// Helper to extract string from PathSegment
@@ -612,7 +616,7 @@ impl SmtExpr {
                     SmtUnOp::Neg => "-",
                     SmtUnOp::Abs => "abs",
                     SmtUnOp::Deref => "deref",
-                    SmtUnOp::Len => "len",
+                    SmtUnOp::Len => ARRAY_LENGTH,
                     SmtUnOp::GetVariantValue => "get_variant_value",
                 };
                 Text::from(format!("({} {})", op_str, expr.to_smtlib()))
@@ -1600,6 +1604,22 @@ pub struct ObligationMeta {
     pub location: SourceLocation,
 }
 
+/// Source-level slice shape, including behind a reference or refinement.
+/// Fixed-size arrays retain their own length authority.
+pub fn slice_element(mut ty: &verum_ast::Type) -> Option<&verum_ast::Type> {
+    use verum_ast::TypeKind;
+    loop {
+        match &ty.kind {
+            TypeKind::Reference { inner, .. }
+            | TypeKind::CheckedReference { inner, .. }
+            | TypeKind::UnsafeReference { inner, .. }
+            | TypeKind::Refined { base: inner, .. } => ty = inner,
+            TypeKind::Slice(element) => return Some(element),
+            _ => return None,
+        }
+    }
+}
+
 /// Verification Condition Generator
 ///
 /// Generates verification conditions from Verum AST using Dijkstra's weakest
@@ -1662,6 +1682,46 @@ pub struct VCGenerator {
 /// Internal SMT symbols use a prefix outside the Verum identifier alphabet.
 /// Diagnostics can exclude them without hiding user variables like __vc_input.
 pub const GENERATED_SYMBOL_PREFIX: &str = "vc!";
+
+/// Unqualified names from a locally declared callee's contract belong to
+/// the module, never the caller's stack frame. The compiler resolves these
+/// against that same module's constants after body VC generation.
+pub const CONTRACT_EXTERNAL_PREFIX: &str = "vc!external!";
+
+fn protect_contract_externals(
+    mut formula: Formula,
+    function: &FunctionDecl,
+    params: &[(Text, VarType)],
+    postcondition: bool,
+) -> Formula {
+    for var in formula.free_variables() {
+        if var.version.is_some()
+            || var.name.starts_with(GENERATED_SYMBOL_PREFIX)
+            || (postcondition && var == Variable::result())
+            || params.iter().any(|(name, _)| name == &var.name)
+        {
+            continue;
+        }
+        // A nested parameter binding has no direct argument slot. Never
+        // resolve it as a module constant or assume its postcondition.
+        if function.params.iter().any(|param| {
+            matches!(&param.kind, verum_ast::decl::FunctionParamKind::Regular { pattern, .. }
+                if pattern.binds_name(var.name.as_str()))
+        }) {
+            if postcondition {
+                return Formula::True;
+            }
+            let mut unbound = var.clone();
+            unbound.name = format!("{GENERATED_SYMBOL_PREFIX}pattern!{}", var.name).into();
+            formula = formula.substitute(&var, &SmtExpr::Var(unbound));
+            continue;
+        }
+        let mut external = var.clone();
+        external.name = format!("{CONTRACT_EXTERNAL_PREFIX}{}", var.name).into();
+        formula = formula.substitute(&var, &SmtExpr::Var(external));
+    }
+    formula
+}
 
 impl VCGenerator {
     /// Create a new VC generator
@@ -1788,12 +1848,20 @@ impl VCGenerator {
         let func_name = func.name.as_str();
         self.current_function = Maybe::Some(Text::from(func_name));
 
-        // Add parameters to symbol table and track array lengths
+        // A slice length is symbolic, but is still a bound. Use the same
+        // term as an explicit `s.len()` in a contract or a range.
+        let mut lengths = List::new();
         for param in func.params.iter() {
             if let verum_ast::decl::FunctionParamKind::Regular { pattern, ty, .. } = &param.kind
                 && let PatternKind::Ident { name, .. } = &pattern.kind
             {
                 let var_ty = self.translate_type(ty);
+                if slice_element(ty).is_some() {
+                    let input = SmtExpr::Var(Variable::typed(name.as_str(), var_ty.clone()));
+                    let length = SmtExpr::UnOp(SmtUnOp::Len, verum_common::Heap::new(input));
+                    lengths.push(Formula::ge(length.clone(), SmtExpr::int(0)));
+                    self.symbol_table.add_array_length(name.as_str(), length);
+                }
                 self.symbol_table.add_variable(name.as_str(), var_ty);
 
                 // Extract array length from type if available
@@ -1804,7 +1872,11 @@ impl VCGenerator {
         }
 
         // Get precondition and postcondition (from attributes or defaults)
-        let (precondition, extracted_postcondition) = self.extract_contract(func);
+        let (mut precondition, extracted_postcondition) = self.extract_contract(func);
+        if !lengths.is_empty() {
+            lengths.push(precondition);
+            precondition = Formula::and(lengths);
+        }
         let body_safety_only = post_override.is_some();
         let postcondition = post_override.unwrap_or(extracted_postcondition);
 
@@ -2112,13 +2184,25 @@ impl VCGenerator {
             return None;
         };
 
-        let args_smt: Vec<SmtExpr> = args.iter().map(|a| self.translate_expr(a)).collect();
-        let subst_params = |formula: &Formula| -> Formula {
+        let args_smt: List<SmtExpr> = args.iter().map(|a| self.translate_expr(a)).collect();
+        let instantiate = |formula: &Formula, result: Option<&SmtExpr>| -> Formula {
+            // Simultaneous substitution: a caller's argument may name any
+            // formal, including a later one. Stage *all* callee slots in a
+            // namespace inaccessible to the caller before inserting terms.
+            // The substitution engine handles inner let/quantifier binders.
+            let slot = |i| Variable::new(format!("{GENERATED_SYMBOL_PREFIX}argument!{i}"));
             let mut out = formula.clone();
-            for (i, (param_name, _)) in sig.params.iter().enumerate() {
-                if let Some(arg_smt) = args_smt.get(i) {
-                    out = out.substitute(&Variable::new(param_name.clone()), arg_smt);
-                }
+            if result.is_some() {
+                out = out.substitute(&Variable::result(), &SmtExpr::Var(slot(sig.params.len())));
+            }
+            for (i, (name, _)) in sig.params.iter().enumerate() {
+                out = out.substitute(&Variable::new(name.clone()), &SmtExpr::Var(slot(i)));
+            }
+            for (i, arg) in args_smt.iter().take(sig.params.len()).enumerate() {
+                out = out.substitute(&slot(i), arg);
+            }
+            if let Some(term) = result {
+                out = out.substitute(&slot(sig.params.len()), term);
             }
             out
         };
@@ -2129,7 +2213,7 @@ impl VCGenerator {
             // Fold statically-known array lengths AFTER argument
             // substitution: `requires len(arr) >= 3` called with a
             // 5-element local becomes the decidable `5 >= 3`.
-            let pre_subst = self.fold_known_lengths(&subst_params(&sig.precondition));
+            let pre_subst = self.fold_known_lengths(&instantiate(&sig.precondition, None));
             Maybe::Some(self.label_obligation(
                 VCKind::Precondition,
                 format!(
@@ -2146,9 +2230,7 @@ impl VCGenerator {
             Formula::True
         } else {
             let call_term = SmtExpr::Apply(func_name.clone(), args_smt.iter().cloned().collect());
-            self.fold_known_lengths(
-                &subst_params(&sig.postcondition).substitute(&Variable::result(), &call_term),
-            )
+            self.fold_known_lengths(&instantiate(&sig.postcondition, Some(&call_term)))
         };
 
         Some((pre_obligation, post_knowledge))
@@ -2823,7 +2905,7 @@ impl VCGenerator {
         }
     }
 
-    /// Fold `len(v)` / `Len v` applications over variables whose
+    /// Fold length projections over variables whose
     /// length the symbol table knows into that length expression, so
     /// substituted contract formulas like `len(arr) >= 3` become
     /// decidable facts (`5 >= 3`) instead of uninterpreted atoms.
@@ -2838,12 +2920,6 @@ impl VCGenerator {
                 None
             };
             match e {
-                SmtExpr::Apply(name, args) if name.as_str() == "len" && args.len() == 1 => {
-                    if let Some(l) = known_len_of(&args[0]) {
-                        return l;
-                    }
-                    SmtExpr::Apply(name.clone(), args.iter().map(|a| fold_expr(this, a)).collect())
-                }
                 SmtExpr::UnOp(SmtUnOp::Len, inner) => {
                     if let Some(l) = known_len_of(inner) {
                         return l;
@@ -3902,6 +3978,9 @@ impl VCGenerator {
                 ..
             } => {
                 let recv_smt = self.translate_expr(receiver);
+                if method.as_str() == "len" && args.is_empty() {
+                    return SmtExpr::UnOp(SmtUnOp::Len, verum_common::Heap::new(recv_smt));
+                }
                 let mut all_args = vec![recv_smt];
                 all_args.extend(args.iter().map(|a| self.translate_expr(a)));
                 SmtExpr::Apply(Text::from(method.as_str()), all_args.into())
@@ -4181,7 +4260,7 @@ impl VCGenerator {
                     }
                 }
             }
-            TypeKind::Array { element, .. } => VarType::Array(
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => VarType::Array(
                 Box::new(VarType::Int),
                 Box::new(self.translate_type(element)),
             ),
@@ -5452,9 +5531,14 @@ impl VCGenerator {
                 for param in fd.params.iter() {
                     if let verum_ast::decl::FunctionParamKind::Regular { pattern, ty, .. } =
                         &param.kind
-                        && let PatternKind::Ident { name, .. } = &pattern.kind
                     {
-                        params.push((Text::from(name.as_str()), self.translate_type(ty)));
+                        // A wildcard or destructuring pattern consumes a
+                        // positional argument just like a named parameter.
+                        let slot = match &pattern.kind {
+                            PatternKind::Ident { name, .. } => name.name.clone(),
+                            _ => format!("{GENERATED_SYMBOL_PREFIX}pattern_slot!{}", params.len()).into(),
+                        };
+                        params.push((slot, self.translate_type(ty)));
                     }
                 }
                 let return_type = match &fd.return_type {
@@ -5462,6 +5546,8 @@ impl VCGenerator {
                     Maybe::None => VarType::Int,
                 };
                 let (precondition, postcondition) = self.extract_contract(fd);
+                let precondition = protect_contract_externals(precondition, fd, &params, false);
+                let postcondition = protect_contract_externals(postcondition, fd, &params, true);
                 self.symbol_table.add_function(
                     fd.name.as_str(),
                     FunctionSignature {
