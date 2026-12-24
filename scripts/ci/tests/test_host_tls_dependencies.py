@@ -22,7 +22,7 @@ class HostTransportTests(unittest.TestCase):
     def test_host_os_libraries_are_not_subject_to_aot_allowlist(self):
         for row in [evidence('Mach-O', '/usr/lib/libSystem.B.dylib', '/usr/lib/libc++.1.dylib', '/System/Library/Frameworks/Security.framework/Versions/A/Security'),
                     evidence('ELF', 'libc.so.6', 'libstdc++.so.6'), evidence('PE', 'ucrtbase.dll', 'VCRUNTIME140.dll', 'KERNEL32.dll')]:
-            self.assertEqual(guard.forbidden_transports(row), [])
+            self.assertEqual(guard.forbidden_host_imports(row), [])
 
     def test_git_and_openssl_imports_are_rejected_on_each_platform(self):
         for kind, names in [('Mach-O', ['/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib', '/usr/local/opt/openssl@3/lib/libcrypto.3.dylib', '@rpath/libgit2.1.9.dylib']),
@@ -30,14 +30,35 @@ class HostTransportTests(unittest.TestCase):
                             ('PE', ['libssl-3-x64.dll', 'LIBCRYPTO-3-ARM64.DLL', 'libgit2.dll', 'libssh2.dll'])]:
             for name in names:
                 with self.subTest(kind=kind, name=name):
-                    self.assertEqual(guard.forbidden_transports(evidence(kind, name)), [name])
+                    self.assertEqual(guard.forbidden_host_imports(evidence(kind, name)), [name])
+
+    def test_solver_libraries_must_not_be_dynamic_host_dependencies(self):
+        for kind, names in [
+            ('ELF', ['libz3.so.5.5', 'libcvc5.so.1', 'libcadical.so', 'libgmp.so.10']),
+            ('PE', [r'C:\SDK\LIBZ3.DLL', 'Z3.dll', 'libcvc5-1.dll', 'libgmpxx-4.dll']),
+            ('Mach-O', ['/usr/lib/libz3.dylib', '/usr/lib/libcvc5parser.1.dylib']),
+        ]:
+            with self.subTest(kind=kind):
+                self.assertEqual(guard.forbidden_host_imports(evidence(kind, *names)), names)
+        other = evidence('ELF', 'libz.so.1', 'libz3other.so', 'libcvc5other.so')
+        self.assertEqual(guard.forbidden_host_imports(other), [])
+
+    def test_compiler_sdk_is_not_a_host_installation_prerequisite(self):
+        for kind, names in [
+            ('ELF', ['libLLVM.so.23.1', 'libclang-cpp.so.23', 'libMLIR.so', 'liblldELF.so']),
+            ('PE', ['LLVM-C.dll', r'C:\LLVM\bin\libclang.dll', 'LTO.dll']),
+            ('Mach-O', ['/usr/lib/libLLVM.23.1.dylib']),
+        ]:
+            with self.subTest(kind=kind):
+                self.assertEqual(guard.forbidden_host_imports(evidence(kind, *names)), names)
+        self.assertEqual(guard.forbidden_host_imports(evidence('PE', 'LTOther.dll', 'lldbhelper.dll')), [])
 
     def test_non_system_macos_paths_are_not_hidden_by_a_library_name(self):
         for name in ['@rpath/custom.dylib', '/opt/local/lib/libz.dylib', '/tmp/libSystem.B.dylib']:
-            self.assertEqual(guard.forbidden_transports(evidence('Mach-O', name)), [name])
+            self.assertEqual(guard.forbidden_host_imports(evidence('Mach-O', name)), [name])
 
     def test_name_boundary_does_not_reject_unrelated_host_library(self):
-        self.assertEqual(guard.forbidden_transports(evidence('ELF', 'libssltunnel-other.so')), [])
+        self.assertEqual(guard.forbidden_host_imports(evidence('ELF', 'libssltunnel-other.so')), [])
 
     def test_tar_inspects_the_exact_root_payload_without_extracting_other_paths(self):
         with tempfile.TemporaryDirectory() as d:

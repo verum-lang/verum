@@ -305,7 +305,8 @@ class ReleaseAssets(unittest.TestCase):
         report = json.loads(path.read_text())
         for key, value in [("asset", self.assets[0].name), ("asset_sha256", "0" * 64),
                            ("binary_sha256", "1" * 64), ("status", "FAIL"), ("format", "unknown"),
-                           ("forbidden", ["libssl"]), ("dependencies", ["libssl.so.3"])]:
+                           ("forbidden", ["libssl"]), ("dependencies", ["libssl.so.3"]),
+                           ("dependencies", ["libz3.so.5.5"]), ("dependencies", ["libcvc5.so.1"])]:
             with self.subTest(key=key):
                 path.write_text(json.dumps({**report, key: value}))
                 self.reject()

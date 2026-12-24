@@ -27,7 +27,8 @@ and receipt. A partial decode fails the job.
 
 The resulting `<filename>.stdlib.json` records a SHA-256 digest for each
 of the package, executable and embedded archive. The collector rechecks the
-archive range in the executable and the host dependency report. Only after
+archive range in the executable and the host dependency report. Both checks
+reject direct imports of external Z3, cvc5, LLVM and MLIR libraries. Only after
 every target passes does it emit `SHA256SUMS` and `downloads.json`.
 The latter lists the filename, size in bytes, package and stdlib digests,
 target triple and experimental status for each download. Its `channel` is

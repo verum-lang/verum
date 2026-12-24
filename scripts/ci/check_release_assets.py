@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import zipfile
 
-from check_host_tls_dependencies import InspectionError, digest, forbidden_transports, packaged_binary
+from check_host_tls_dependencies import InspectionError, digest, forbidden_host_imports, packaged_binary
 
 MATRIX = Path(__file__).resolve().parents[2] / ".github/verum-hosts.json"
 NUMBER = r"(?:0|[1-9][0-9]*)"
@@ -160,7 +160,7 @@ def verified_package(asset, expected_format, expected_arch):
             or report.get("format") != expected_format or report.get("forbidden") != []
             or not isinstance(report.get("dependencies"), list)
             or not all(isinstance(dep, str) for dep in report["dependencies"])
-            or forbidden_transports(report)):
+            or forbidden_host_imports(report)):
         raise ValueError(f"{asset.name}: failed or inconsistent host report")
     with packaged_binary(asset) as binary:
         if not binary.stat().st_size or report.get("binary_sha256") != digest(binary):

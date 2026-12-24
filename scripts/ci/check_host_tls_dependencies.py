@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Inspect packaged host CLI transports, separately from AOT no-libc (T1588).
+"""Inspect packaged host CLI imports, separately from AOT no-libc (T1588).
 
-This gate rejects dynamically linked Git/OpenSSL transport libraries and macOS
-non-system import paths. It does not certify GLIBC/VC runtime baselines, the
-complete transitive dependency closure, or execution on a clean OS image.
+This gate rejects dynamically linked Git/OpenSSL transports, native solvers,
+LLVM toolchain libraries and macOS non-system import paths. It does not certify
+GLIBC/VC baselines, transitive dependencies or execution on a clean OS image.
 """
 from __future__ import annotations
 
@@ -34,11 +34,17 @@ def digest(path: Path) -> str:
     return result.hexdigest()
 
 
-def forbidden_transports(evidence: dict) -> list[str]:
+SDK_OR_TRANSPORT = re.compile(
+    r'^(?:lib)?(?:ssl|crypto|git2|ssh2|z3|cvc5|cvc5parser|cadical|gmp|gmpxx|'
+    r'llvm|mlir|clang|lto|lld(?:common|elf|macho|coff|wasm)?)(?:[.\-_0-9]|$)'
+)
+
+
+def forbidden_host_imports(evidence: dict) -> list[str]:
     denied = []
     for name in evidence['dependencies']:
         leaf = name.replace('\\', '/').rsplit('/', 1)[-1].lower()
-        if re.match(r'^(?:lib)?(?:ssl|crypto|git2|ssh2)(?:[.\-_0-9]|$)', leaf):
+        if SDK_OR_TRANSPORT.match(leaf):
             denied.append(name)
         elif evidence['format'] == 'Mach-O' and not name.startswith(('/usr/lib/', '/System/Library/')):
             # The current macOS archive ships no runtime dylibs. An @rpath or
@@ -77,10 +83,10 @@ def packaged_binary(asset: Path, *, runnable: bool = False):
 
 def check(binary: Path) -> dict:
     evidence = inspect(binary)
-    denied = forbidden_transports(evidence)
+    denied = forbidden_host_imports(evidence)
     return {
         'status': 'FAIL' if denied else 'PASS',
-        'scope': 'host CLI direct transport imports; not AOT or full clean-OS acceptance',
+        'scope': 'host CLI direct imports of transports, solvers and the compiler SDK',
         'binary_sha256': digest(binary),
         **evidence,
         'forbidden': denied,
@@ -106,7 +112,7 @@ def main(argv=None) -> int:
             report = check(args.binary)
         code = 0 if report['status'] == 'PASS' else 1
     except (InspectionError, OSError, tarfile.TarError, zipfile.BadZipFile) as error:
-        report = {'status': 'ERROR', 'scope': 'host CLI direct transport imports', 'error': str(error)}
+        report = {'status': 'ERROR', 'scope': 'host CLI direct imports', 'error': str(error)}
         code = 2
     output = json.dumps(report, indent=2) + '\n'
     if args.report:
