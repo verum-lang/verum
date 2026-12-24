@@ -43,6 +43,7 @@ jobs:
       - name: Test release asset validation
         run: |
           python3 -B scripts/ci/tests/test_release_assets.py
+          python3 -B scripts/ci/tests/test_release_evidence.py
           python3 -B scripts/ci/tests/test_release_commit.py
           python3 -B scripts/ci/tests/test_stdlib_packaged_script.py
       - id: hosts
@@ -220,7 +221,7 @@ jobs:
           status=0
           python3 -B scripts/ci/check_stdlib_sources.py --verum "$cli" --output "$reports/sources.json" || status=1
           python3 -B scripts/ci/proof_gate.py --strict --bin "$cli" --output "$reports/proofs.json" || status=1
-          python3 -B scripts/ci/check_math_obligations.py --verum "$cli" --evidence-dir "$reports/math" || status=1
+          python3 -B scripts/ci/check_math_obligations.py --verum "$cli" --evidence-dir "$RUNNER_TEMP/stable-math" || status=1
           exit "$status"
 
       - name: Preserve stable source and proof evidence on failure or success
@@ -229,6 +230,14 @@ jobs:
         with:
           name: stable-stdlib-evidence
           path: ${{ runner.temp }}/stable-stdlib/
+          if-no-files-found: error
+
+      - name: Preserve original and mutated math checks independently
+        if: always() && (steps.stable_stdlib.outcome == 'success' || steps.stable_stdlib.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-math-evidence
+          path: ${{ runner.temp }}/stable-math/
           if-no-files-found: error
 
       - name: Upload artifact

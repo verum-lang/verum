@@ -39,7 +39,24 @@ jobs:
           merge-multiple: false
 
       - name: Verify all host archives, reports and checksums before publishing
-        run: python3 -B scripts/ci/check_release_assets.py "$GITHUB_REF_NAME" _artifacts dist
+        id: assets
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/check_release_assets.py "$GITHUB_REF_NAME" _artifacts dist
+          channel=$(jq -er '.channel' dist/downloads.json)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Download stable source and proof reports separately
+        if: steps.assets.outputs.channel == 'stable'
+        uses: actions/download-artifact@v4
+        with:
+          name: stable-stdlib-evidence
+          path: _evidence
+
+      # Derive the requirement from the tag again. A missing or incorrect
+      # step output must not let a stable release bypass the evidence gate.
+      - name: Bind stable evidence to the checkout and packaged Linux x64 CLI
+        run: python3 -B scripts/ci/check_release_evidence.py "$GITHUB_REF_NAME" dist _evidence
 
       - name: Confirm the current tag and the latest main CI on the built commit
         env:
