@@ -10,19 +10,19 @@
     "test": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "dependencies": {
-    "@codemirror/autocomplete": "^6.20.0",
-    "@codemirror/commands": "^6.10.1",
-    "@codemirror/language": "^6.11.3",
-    "@codemirror/lint": "^6.9.7",
-    "@codemirror/search": "^6.5.11",
-    "@codemirror/state": "^6.5.2",
-    "@codemirror/view": "^6.38.6",
-    "@lezer/highlight": "^1.2.1",
-    "markdown-it": "15.0.3"
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
+    "@lezer/highlight": "^1.2.5",
+    "markdown-it": "15.2.1"
   },
   "devDependencies": {
-    "esbuild": "^0.25.11",
+    "esbuild": "^0.28.2",
     "linkedom": "0.18.15",
-    "typescript": "^5.9.3"
+    "typescript": "^7.1.2"
   }
 }

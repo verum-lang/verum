@@ -334,7 +334,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-@codemirror/commands 6.11.1 (MIT)
+@codemirror/commands 6.11.2 (MIT)
 ========================================================================
 
 MIT License
@@ -386,7 +386,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-@codemirror/lint 6.9.7 (MIT)
+@codemirror/lint 6.9.8 (MIT)
 ========================================================================
 
 MIT License
@@ -412,7 +412,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-@codemirror/search 6.7.2 (MIT)
+@codemirror/search 6.7.3 (MIT)
 ========================================================================
 
 MIT License
@@ -490,7 +490,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-@codemirror/view 6.43.15 (MIT)
+@codemirror/view 6.44.5 (MIT)
 ========================================================================
 
 MIT License
@@ -634,7 +634,7 @@ THIS IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRE
 EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
-linkify-it 6.1.0 (MIT)
+linkify-it 6.1.2 (MIT)
 ========================================================================
 
 Copyright (c) 2015 Vitaly Puzrin.
@@ -661,7 +661,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
 
-markdown-it 15.0.3 (MIT)
+markdown-it 15.2.1 (MIT)
 ========================================================================
 
 Copyright (c) 2014 Vitaly Puzrin, Alex Kocharin.

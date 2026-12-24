@@ -208,7 +208,7 @@ export function visibleDiagnosticActions(controls: HTMLElement, id: string, acti
   copy.disabled = true;
   controls.append(copy);
 
-  function update() { copy.disabled = controls.hidden || !selected; }
+  function update() { copy.disabled = Boolean(controls.hidden) || !selected; }
   return {
     show(entries: readonly HTMLButtonElement[], current: () => boolean, reports: () => string[]) {
       selected = entries.length ? { entries, current, reports } : undefined;
