@@ -98,7 +98,7 @@ def validate_report(report: object, *, marker: str = MARKER) -> list[tuple[str, 
 
 
 def inspect_archive(
-    path: Path, verum: str | None, *, marker: str = MARKER,
+    path: Path, verum: str | None, *, marker: str = MARKER, expected_archive: str | None = None,
 ) -> tuple[int, list[tuple[str, int, str]]]:
     """Validate one complete search, including the requested marker."""
     if not marker:
@@ -116,6 +116,8 @@ def inspect_archive(
         raise ValueError(f"archive decoder exited with {result.returncode}: {reason}")
     report = json.loads(result.stdout)
     rows = validate_report(report, marker=marker)
+    if expected_archive is not None and report.get("archive_blake3") != expected_archive:
+        raise ValueError("decoded archive differs from the producer receipt")
     after = path.stat()
     if (not os.path.samestat(before, after) or before.st_size != after.st_size
             or before.st_mtime_ns != after.st_mtime_ns):

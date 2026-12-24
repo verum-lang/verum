@@ -129,6 +129,7 @@ fn search_includes_unreferenced_diagnostics_and_counts_every_string_in_every_mod
         assert_eq!(
             report,
             json!({
+                "archive_blake3": blake3::hash(&std::fs::read(&path).unwrap()).to_hex().as_str(),
                 "is_stdlib": true,
                 "module_count": 2,
                 "modules_scanned": 2,

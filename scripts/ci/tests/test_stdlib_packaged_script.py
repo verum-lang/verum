@@ -3,6 +3,7 @@
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -41,6 +42,8 @@ class PackagedScriptTests(unittest.TestCase):
 
     @staticmethod
     def reply(argv):
+        if argv[1:] == ["--version"]:
+            return subprocess.CompletedProcess(argv, 0, "verum 1.0.0\n", "")
         _, script, _ = argv
         lines = script.read_text().splitlines()
         if "typo" not in lines[-1]:
@@ -101,7 +104,7 @@ class PackagedScriptTests(unittest.TestCase):
                 script_only(self.asset)
 
     def production_inputs(self, asset):
-        asset = asset.rename(asset.with_name("verum-v1-host" + "".join(asset.suffixes)))
+        asset = asset.rename(asset.with_name("verum-v1.0.0-host" + "".join(asset.suffixes)))
         archive = asset.parent / "runtime.vbca"
         archive.write_bytes(b"ayloa")
         expected = "a" * 64
@@ -118,6 +121,7 @@ class PackagedScriptTests(unittest.TestCase):
             asset, archive, log = self.production_inputs(asset)
 
             def inspect(path, decoder, **kwargs):
+                self.assertEqual(kwargs["expected_archive"], "a" * 64)
                 self.assertEqual(Path(decoder).name, name)
                 self.assertEqual(Path(decoder).read_bytes(), b"payload")
                 self.assertNotEqual(path, archive)
@@ -135,6 +139,26 @@ class PackagedScriptTests(unittest.TestCase):
                 self.assertEqual(report["archive_sha256"], guard.digest(archive))
                 self.assertEqual((report["archive_offset"], report["archive_bytes"]), (1, 5))
                 self.assertEqual((report["script"], report["diagnostic"]), ("pass", "E100"))
+
+    def test_extracted_version_must_match_even_when_binary_and_bake_match(self):
+        asset, archive, log = self.production_inputs(self.asset)
+        asset = asset.rename(asset.with_name("verum-v1.0.0-rc.1-host.zip"))
+        with patch.object(subprocess, "run", side_effect=lambda argv, **kw: self.reply(argv)) as run, \
+                self.assertRaisesRegex(RuntimeError, "does not match version 1.0.0-rc.1"):
+            guard.check(asset, archive, log)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][1:], ["--version"])
+
+    def test_clean_receipt_from_another_archive_cannot_certify_a_complete_scan(self):
+        asset, archive, log = self.production_inputs(self.asset)
+        report = dict(is_stdlib=True, module_count=1, modules_scanned=1,
+                      string_count=1, match_count=0, matches=[])
+        for field in ({}, {"archive_blake3": "b" * 64}, {"archive_blake3": None}):
+            result = subprocess.CompletedProcess([], 0, json.dumps({**report, **field}).encode(), b"")
+            with self.subTest(field=field), patch.object(guard, "check_size", return_value=0), \
+                    patch.object(guard, "check_script"), patch.object(subprocess, "run", return_value=result), \
+                    self.assertRaisesRegex(ValueError, "producer receipt"):
+                guard.check(asset, archive, log)
 
     def test_receipt_target_counts_and_archive_must_match_before_running(self):
         asset, archive, log = self.production_inputs(self.asset)

@@ -15,12 +15,15 @@ build must identify itself with the version in the tag. For example,
 
 On each host the packaging job runs the executable from the finished
 archive with an empty working directory, a fresh home and no SDK overrides.
+For a versioned build it checks the extracted CLI's version again.
 It checks a script that uses the standard library, then introduces an error
 in the same file and requires the expected diagnostic and source position.
 It matches the target and archive ID in the bake receipt against the asset
 and build log, finds the complete baked archive in the executable and uses
 that executable to scan all archive members for panic stubs and explicit
-runtime gaps. A partial decode fails the job.
+runtime gaps. Each search report includes `archive_blake3` over the complete
+on-disk archive. Both scans must identify the archive named by the build log
+and receipt. A partial decode fails the job.
 
 The resulting `<filename>.stdlib.json` records a SHA-256 digest for each
 of the package, executable and embedded archive. The collector rechecks the
@@ -31,6 +34,29 @@ target triple and experimental status for each download. Its `channel` is
 `stable` for a three-component version or `prerelease` for a version with
 a prerelease suffix. Prereleases cannot become Latest. Publishing a new
 version requires a new tag to avoid replacing an existing set of assets.
+
+Before publication the tag must still resolve to the built commit. Its
+latest push CI run on `main` must have completed successfully. Stable builds
+also require a complete source scan and proof checks on the Linux x86-64
+runner. Reproduce that part locally with an absolute path to the release
+CLI in `VERUM_BIN` and an empty directory in `REPORTS`.
+
+```sh
+python3 -B scripts/ci/check_stdlib_sources.py --verum "$VERUM_BIN" --output "$REPORTS/sources.json"
+python3 -B scripts/ci/proof_gate.py --strict --bin "$VERUM_BIN" --output "$REPORTS/proofs.json"
+python3 -B scripts/ci/check_math_obligations.py --verum "$VERUM_BIN" --evidence-dir "$REPORTS/math"
+```
+
+All three commands must succeed. The historical comparison alone allows
+existing failures. Strict verification checks the named goals against
+fresh CLI exports and rejects missing, skipped or unverified goals. The
+math checks include mutations that must fail with a counterexample.
+
+After a stable release is published, use the website's
+`scripts/sync-downloads.py` with the published release metadata,
+`downloads.json` and `SHA256SUMS`. Review the generated guides and run
+the website checks before deploying them. The site builds offline from
+the recorded release and keeps every link pinned to that tag.
 
 These checks establish the identity and contents of each tested package.
 They do not prove the contracts of every library function or qualify the

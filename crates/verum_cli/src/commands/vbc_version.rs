@@ -106,10 +106,14 @@ fn decode_header_only(data: &[u8]) -> Result<VbcHeader> {
     })
 }
 
+fn open_archive(archive: &Path) -> Result<File> {
+    File::open(archive)
+        .map_err(|e| CliError::Custom(format!("cannot open {}: {}", archive.display(), e)))
+}
+
 pub fn execute(archive: &Path, raw: bool) -> Result<()> {
     let mut buf = Vec::with_capacity(HEADER_SIZE * 2);
-    let mut f = File::open(archive)
-        .map_err(|e| CliError::Custom(format!("cannot open {}: {}", archive.display(), e)))?;
+    let mut f = open_archive(archive)?;
     let _ = f
         .by_ref()
         .take(HEADER_SIZE as u64 * 16)
@@ -271,11 +275,11 @@ enum ArchiveQuery {
 /// Visit one member at a time through the archive's storage and integrity
 /// checks. An unreadable member makes a negative lookup inconclusive.
 fn visit_modules(
-    archive: &Path,
+    archive: File,
     query: ArchiveQuery,
     mut inspect: impl FnMut(&str, &verum_vbc::VbcModule) -> Result<()>,
 ) -> Result<ArchiveSummary> {
-    let arch = verum_vbc::archive::read_archive_from_file(archive)
+    let arch = verum_vbc::archive::read_archive(std::io::BufReader::new(archive))
         .map_err(|e| CliError::Custom(format!("cannot read archive: {e}")))?;
     let mut modules_scanned = 0;
     let mut string_count = 0;
@@ -303,6 +307,7 @@ fn visit_modules(
 /// Dump raw bytes and decoded instructions for every matching baked body.
 pub fn dump_function(archive: &Path, needle: &str) -> Result<()> {
     let mut found = 0usize;
+    let archive = open_archive(archive)?;
     visit_modules(archive, ArchiveQuery::Disassembly, |owner, module| {
         for f in &module.functions {
             let name = module.strings.get(f.name).ok_or_else(|| {
@@ -376,6 +381,7 @@ pub fn dump_function(archive: &Path, needle: &str) -> Result<()> {
 /// `--dump-fn` was written to remove.
 pub fn resolve_string(archive: &Path, id: u32) -> Result<()> {
     let mut hits = 0usize;
+    let archive = open_archive(archive)?;
     visit_modules(archive, ArchiveQuery::StringTable, |owner, module| {
         if let Some(s) = module.strings.get(verum_vbc::types::StringId(id)) {
             hits += 1;
@@ -405,7 +411,7 @@ pub fn resolve_string(archive: &Path, id: u32) -> Result<()> {
 /// Search the entire pool, including literals and diagnostics that don't
 /// appear in function descriptors. Emit a report only after the last member.
 pub fn find_strings(archive: &Path, needle: &str) -> Result<()> {
-    use std::io::Write;
+    use std::io::{Seek, Write};
 
     #[derive(serde::Serialize)]
     struct StringMatch {
@@ -418,12 +424,18 @@ pub fn find_strings(archive: &Path, needle: &str) -> Result<()> {
     struct SearchResults {
         #[serde(flatten)]
         summary: ArchiveSummary,
+        archive_blake3: Text,
         match_count: usize,
         matches: List<StringMatch>,
     }
 
+    // Match the producer receipt over the exact, possibly compressed bytes.
+    // Decode through the same file handle even if a build replaces the path.
+    let mut file = open_archive(archive)?;
+    let archive_id = blake3::Hasher::new().update_reader(&mut file)?.finalize();
+    file.rewind()?;
     let mut matches = List::new();
-    let summary = visit_modules(archive, ArchiveQuery::StringTable, |owner, module| {
+    let summary = visit_modules(file, ArchiveQuery::StringTable, |owner, module| {
         for (text, id) in module.strings.iter() {
             if text.contains(needle) {
                 matches.push(StringMatch {
@@ -438,6 +450,7 @@ pub fn find_strings(archive: &Path, needle: &str) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     let report = SearchResults {
         summary,
+        archive_blake3: archive_id.to_hex().as_str().into(),
         match_count: matches.len(),
         matches,
     };

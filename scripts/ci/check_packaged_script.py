@@ -19,6 +19,7 @@ from check_archive_panic_stubs import stubs
 from check_archive_runtime_gaps import MARKER as RUNTIME_MARKER, MESSAGE as RUNTIME_MESSAGE
 from check_archive_size import check_size
 from check_host_tls_dependencies import InspectionError, digest, packaged_binary
+from check_release_assets import release_channel
 from summarize_stdlib_build import summarize
 
 # gcd runs a library body. A built-in print alone cannot exercise the bake.
@@ -31,7 +32,7 @@ println(f"{words[0]} {n}");
 """
 
 
-def check_script(binary: Path, scratch: str):
+def check_script(binary: Path, scratch: str, *, version: str | None = None):
     root = Path(scratch).resolve()
     cwd, home = root / "empty", root / "home"
     cwd.mkdir()
@@ -44,12 +45,20 @@ def check_script(binary: Path, scratch: str):
     if os.name == "nt":
         env["SystemRoot"] = os.environ["SystemRoot"]
 
-    def run(source):
-        script.write_bytes(source.encode("utf-8"))
+    def invoke(*args):
         return subprocess.run(
-            [binary, script, "hello, script"], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+            [binary, *args], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
             capture_output=True, encoding="utf-8", timeout=120,
         )
+
+    if version is not None:
+        actual = invoke("--version")
+        if actual.returncode or actual.stderr or actual.stdout != f"verum {version}\n":
+            raise RuntimeError(f"packaged CLI does not match version {version}: {actual}")
+
+    def run(source):
+        script.write_bytes(source.encode("utf-8"))
+        return invoke(script, "hello, script")
 
     good = run(SCRIPT)
     if good.returncode != 0 or good.stdout != "hello, script 6\n" or good.stderr:
@@ -80,9 +89,16 @@ def check_bake(asset: Path, archive: Path, log: Path):
         status, message = summarize(stream, expected_archive=archives[0])
     if status:
         raise ValueError(message)
+    stem = asset.name.removesuffix(".zip").removesuffix(".tar.gz")
+    if not stem.startswith("verum-"):
+        raise ValueError("invalid package name")
+    tag = stem[len("verum-"):].removesuffix("-" + targets[0])
+    if tag != "dev":
+        release_channel(tag)
+    return archives[0], None if tag == "dev" else tag[1:]
 
 
-def check_embedding(binary: Path, archive: Path, root: Path):
+def check_embedding(binary: Path, archive: Path, root: Path, archive_id: str):
     if check_size(archive.stat().st_size):
         raise ValueError("stdlib archive outside the release size limits")
     payload = archive.read_bytes()
@@ -95,10 +111,10 @@ def check_embedding(binary: Path, archive: Path, root: Path):
     # a sibling archive. The decoder comes from the package, never from PATH.
     snapshot = root / "runtime.vbca"
     snapshot.write_bytes(payload)
-    _, rows = inspect_archive(snapshot, str(binary))
+    _, rows = inspect_archive(snapshot, str(binary), expected_archive=archive_id)
     if failures := stubs(rows):
         raise ValueError(f"panic stubs in shipped archive: {sorted(failures)}")
-    _, rows = inspect_archive(snapshot, str(binary), marker=RUNTIME_MARKER)
+    _, rows = inspect_archive(snapshot, str(binary), marker=RUNTIME_MARKER, expected_archive=archive_id)
     for owner, _, text in rows:
         if RUNTIME_MESSAGE.fullmatch(text):
             raise ValueError(f"unavailable runtime operation in {owner}: {text}")
@@ -110,10 +126,10 @@ def check_embedding(binary: Path, archive: Path, root: Path):
 
 
 def check(asset: Path, archive: Path, log: Path):
-    check_bake(asset, archive, log)
+    archive_id, version = check_bake(asset, archive, log)
     with packaged_binary(asset, runnable=True) as binary, tempfile.TemporaryDirectory() as scratch:
-        check_script(binary, scratch)
-        embedding = check_embedding(binary, archive, Path(scratch))
+        check_script(binary, scratch, version=version)
+        embedding = check_embedding(binary, archive, Path(scratch), archive_id)
         return {
             "schema": 1, "asset": asset.name, "asset_sha256": digest(asset),
             "binary_sha256": digest(binary), **embedding,

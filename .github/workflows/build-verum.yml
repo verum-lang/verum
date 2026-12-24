@@ -37,15 +37,26 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.hosts.outputs.matrix }}
+      channel: ${{ steps.hosts.outputs.channel }}
     steps:
       - uses: actions/checkout@v4
       - name: Test release asset validation
         run: |
           python3 -B scripts/ci/tests/test_release_assets.py
+          python3 -B scripts/ci/tests/test_release_commit.py
           python3 -B scripts/ci/tests/test_stdlib_packaged_script.py
       - id: hosts
         run: |
+          set -euo pipefail
           matrix=$(jq -ce . .github/verum-hosts.json)
+          channel=dev
+          if [[ "$ARTIFACT_VERSION" != dev ]]; then
+            channel=$(cd scripts/ci && python3 -B -c 'import os; from check_release_assets import release_channel; print(release_channel(os.environ["ARTIFACT_VERSION"]))')
+          fi
+          if [[ "$channel" == stable ]]; then
+            jq -e 'any(.include[]; .triple == "x86_64-unknown-linux-gnu" and .experimental == false)' <<< "$matrix" >/dev/null
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
@@ -194,6 +205,31 @@ jobs:
           python3 -B scripts/ci/check_packaged_script.py "${ASSET}" \
             --archive target/precompiled-stdlib/runtime.vbca \
             --build-log "$RUNNER_TEMP/verum-release.log"
+
+      # The package and archive gates above run on every native host. Run the
+      # full source and proof inventory once, outside the write-enabled job.
+      - name: Require clean sources and proofs for stable releases
+        id: stable_stdlib
+        if: needs.hosts.outputs.channel == 'stable' && matrix.triple == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli="$PWD/target/${{ matrix.triple }}/release/verum"
+          reports="$RUNNER_TEMP/stable-stdlib"
+          mkdir "$reports"
+          status=0
+          python3 -B scripts/ci/check_stdlib_sources.py --verum "$cli" --output "$reports/sources.json" || status=1
+          python3 -B scripts/ci/proof_gate.py --strict --bin "$cli" --output "$reports/proofs.json" || status=1
+          python3 -B scripts/ci/check_math_obligations.py --verum "$cli" --evidence-dir "$reports/math" || status=1
+          exit "$status"
+
+      - name: Preserve stable source and proof evidence on failure or success
+        if: always() && (steps.stable_stdlib.outcome == 'success' || steps.stable_stdlib.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-stdlib-evidence
+          path: ${{ runner.temp }}/stable-stdlib/
+          if-no-files-found: error
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
