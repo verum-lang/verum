@@ -6,6 +6,36 @@ release acceptance remains execution of each exact asset on a clean, oldest
 supported OS image, with its dependency closure available without extra user
 installations.
 
+## Qualifying a versioned download
+
+The release matrix lives in `.github/verum-hosts.json`. Each versioned
+build must identify itself with the version in the tag. For example,
+`v1.2.3-rc.1` requires the CLI to print `verum 1.2.3-rc.1`. A rolling
+`dev` build does not carry a version tag.
+
+On each host the packaging job runs the executable from the finished
+archive with an empty working directory, a fresh home and no SDK overrides.
+It checks a script that uses the standard library, then introduces an error
+in the same file and requires the expected diagnostic and source position.
+It matches the target and archive ID in the bake receipt against the asset
+and build log, finds the complete baked archive in the executable and uses
+that executable to scan all archive members for panic stubs and explicit
+runtime gaps. A partial decode fails the job.
+
+The resulting `<filename>.stdlib.json` records a SHA-256 digest for each
+of the package, executable and embedded archive. The collector rechecks the
+archive range in the executable and the host dependency report. Only after
+every target passes does it emit `SHA256SUMS` and `downloads.json`.
+The latter lists the filename, size in bytes, package and stdlib digests,
+target triple and experimental status for each download. Its `channel` is
+`stable` for a three-component version or `prerelease` for a version with
+a prerelease suffix. Prereleases cannot become Latest. Publishing a new
+version requires a new tag to avoid replacing an existing set of assets.
+
+These checks establish the identity and contents of each tested package.
+They do not prove the contracts of every library function or qualify the
+oldest supported OS. Keep those results separate when assessing a release.
+
 ## Git and TLS packaging boundary
 
 The CLI keeps the default HTTPS and SSH capabilities of `git2`, but explicitly

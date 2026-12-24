@@ -20,7 +20,7 @@ COUNTS = re.compile(
 FINISH = re.compile(r"^\s*Finished `release` profile \[.*\] target\(s\) in .+$")
 
 
-def summarize(lines):
+def summarize(lines, *, expected_archive=None):
     reports = []
     finishes = []
     for line_number, line in enumerate(lines):
@@ -44,6 +44,8 @@ def summarize(lines):
     if index >= finishes[0] or report is None:
         return 2, unknown
     archive, operations, modules = report.groups()
+    if expected_archive is not None and archive != expected_archive:
+        return 2, "Unknown. The archive in the build log differs from the bake receipt."
     operations, modules = int(operations), int(modules)
     if modules > operations or operations >= 2**64 or bool(operations) != bool(modules):
         return 2, unknown

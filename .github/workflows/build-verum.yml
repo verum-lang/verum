@@ -6,7 +6,7 @@ name: Build Verum (reusable matrix)
 #
 #   verum-<version>-<triple>.tar.gz   (Linux / macOS)
 #   verum-<version>-<triple>.zip      (Windows)
-#   + a matching `.sha256` per asset
+#   + .sha256, .host-dependencies.json and .stdlib.json for each asset
 #
 # `<version>` is the caller-supplied `artifact-version` input (`dev` for the
 # rolling release, the tag name for versioned releases) — the same pattern
@@ -40,7 +40,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Test release asset validation
-        run: python3 -B scripts/ci/tests/test_release_assets.py
+        run: |
+          python3 -B scripts/ci/tests/test_release_assets.py
+          python3 -B scripts/ci/tests/test_stdlib_packaged_script.py
       - id: hosts
         run: |
           matrix=$(jq -ce . .github/verum-hosts.json)
@@ -144,7 +146,13 @@ jobs:
           set -euo pipefail
           BIN="target/${{ matrix.triple }}/release/verum"
           [[ "${RUNNER_OS}" == "Windows" ]] && BIN="${BIN}.exe"
-          "${BIN}" --version
+          version=$("${BIN}" --version)
+          version=${version%$'\r'}
+          printf '%s\n' "$version"
+          if [[ "$ARTIFACT_VERSION" != dev && "$version" != "verum ${ARTIFACT_VERSION#v}" ]]; then
+            echo "::error::CLI version does not match the release tag"
+            exit 1
+          fi
 
       - name: Package
         shell: bash
@@ -174,7 +182,7 @@ jobs:
 
       # Inspect and run the release payload on its own host. The build
       # runner cannot certify execution on the oldest supported OS.
-      - name: Check packaged host transport dependencies and scripting
+      - name: Check packaged host dependencies, embedded stdlib and scripting
         shell: bash
         run: |
           set -euo pipefail
@@ -183,7 +191,9 @@ jobs:
           [[ "${RUNNER_OS}" == "Windows" ]] && ASSET="dist/${NAME}.zip"
           python3 scripts/ci/check_host_tls_dependencies.py \
             --asset "${ASSET}" --report "${ASSET}.host-dependencies.json"
-          python3 -B scripts/ci/check_packaged_script.py "${ASSET}"
+          python3 -B scripts/ci/check_packaged_script.py "${ASSET}" \
+            --archive target/precompiled-stdlib/runtime.vbca \
+            --build-log "$RUNNER_TEMP/verum-release.log"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
