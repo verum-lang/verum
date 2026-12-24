@@ -1,0 +1,74 @@
+// Check published operations on their finite carriers and at wraparound boundaries.
+// These execution tests complement the proof obligations in core.math.examples.
+mount core.math.examples.{
+    two_free_monoid_identity, two_free_monoid_gen_a, two_free_monoid_gen_b, two_free_monoid_mul, length_mod4,
+    nat4_zero, nat4_one, nat4_two, nat4_three, nat4_add, nat4_neg,
+    z3_zero, z3_one, z3_two, z3_add, z3_neg, z3_eq, day_yoneda_monoidal_example,
+    pow2_empty, pow2_just_zero, pow2_just_one, pow2_full,
+    pow2_meet, pow2_join, pow2_complement, pow2_subset,
+    epistemic_propagation_example, epistemic_site_example,
+    cohesive_shape_idempotent_example, theory_translation_example,
+    coherent_triangle_example, incoherent_triangle_example,
+};
+
+@test
+fn length_is_a_residue_even_outside_small_word_examples() {
+    let a = two_free_monoid_gen_a();
+    let b = two_free_monoid_gen_b();
+    let four = [nat4_zero(), nat4_one(), nat4_two(), nat4_three()];
+    let mut x = two_free_monoid_identity();
+    for i in 0..21 {
+        assert(length_mod4(&x) == four[i % 4]);
+        let y = two_free_monoid_mul(&x, &b);
+        assert(length_mod4(&y) == nat4_add(&length_mod4(&x), &length_mod4(&b)));
+        x = two_free_monoid_mul(&x, &a);
+    }
+}
+
+@test
+fn cyclic_group_tables_agree_with_residues() {
+    let three = [z3_zero(), z3_one(), z3_two()];
+    let four = [nat4_zero(), nat4_one(), nat4_two(), nat4_three()];
+    for i in 0..3 {
+        assert(z3_eq(&z3_neg(&three[i]), &three[(3 - i) % 3]));
+        for j in 0..3 {
+            assert(z3_eq(&z3_add(&three[i], &three[j]), &three[(i + j) % 3]));
+        }
+    }
+    for i in 0..4 {
+        assert(nat4_neg(&four[i]) == four[(4 - i) % 4]);
+        for j in 0..4 {
+            assert(nat4_add(&four[i], &four[j]) == four[(i + j) % 4]);
+        }
+    }
+    assert(day_yoneda_monoidal_example());
+}
+
+@test
+fn subsets_agree_with_the_two_bit_model() {
+    let sets = [pow2_empty(), pow2_just_zero(), pow2_just_one(), pow2_full()];
+    for i in 0..4 {
+        let complement = pow2_complement(&sets[i]);
+        assert_eq(pow2_subset(&sets[1], &complement), (i & 1) == 0);
+        assert_eq(pow2_subset(&sets[2], &complement), (i & 2) == 0);
+        for j in 0..4 {
+            let meet = pow2_meet(&sets[i], &sets[j]);
+            let join = pow2_join(&sets[i], &sets[j]);
+            assert_eq(pow2_subset(&sets[1], &meet), (i & j & 1) != 0);
+            assert_eq(pow2_subset(&sets[2], &meet), (i & j & 2) != 0);
+            assert_eq(pow2_subset(&sets[1], &join), ((i | j) & 1) != 0);
+            assert_eq(pow2_subset(&sets[2], &join), ((i | j) & 2) != 0);
+            assert_eq(pow2_subset(&sets[i], &sets[j]), (i & j) == i);
+        }
+    }
+}
+
+@test
+fn worked_examples_exercise_their_models() {
+    assert(epistemic_propagation_example());
+    assert(epistemic_site_example());
+    assert(cohesive_shape_idempotent_example());
+    assert(theory_translation_example());
+    assert(coherent_triangle_example());
+    assert(incoherent_triangle_example());
+}

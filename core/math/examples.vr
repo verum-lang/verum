@@ -2850,14 +2850,9 @@ public fn walking_arrow_morphism() -> Simplex {
 // 5. Two-element free monoid (reference `Monoid` instance)
 // =============================================================================
 
-/// The free monoid on a 2-element generating set `{a, b}`, represented
-/// by natural-number pairs `(count_a, count_b)` — a concrete,
-/// computable monoid that exercises the algebraic protocol surface.
-///
-
-/// The monoid operation is componentwise addition with identity
-/// `(0, 0)`. It is the simplest abelian free monoid and the prototype
-/// for free constructions in the Phase C algebra stack.
+/// Counts of the two generators of a free commutative monoid.
+/// Natural counts model words up to permutation. The signed representation
+/// also admits differences of counts. Multiplication adds the coordinates.
 public type TwoFreeMonoid is {
     count_a: Int,
     count_b: Int,
@@ -2887,43 +2882,45 @@ public fn two_free_monoid_mul(x: &TwoFreeMonoid, y: &TwoFreeMonoid) -> TwoFreeMo
     }
 }
 
-/// The "length" (total generator count) of a monoid element.
+fn same_counts(x: &TwoFreeMonoid, y: &TwoFreeMonoid) -> Bool {
+    x.count_a == y.count_a && x.count_b == y.count_b
+}
+
+/// The total generator count of a monoid element.
 public fn two_free_monoid_length(x: &TwoFreeMonoid) -> Int {
     x.count_a + x.count_b
 }
 
 // Full `Monoid` instance for `TwoFreeMonoid` — the acid test that
 // the `Magma → Semigroup → Monoid` protocol chain from `algebra.vr`
-// can actually be implemented on a concrete Verum type. The
-// `@verify(formal)` obligations (associativity + left/right identity)
-// are discharged by `proof by auto` at the theorem level below.
+// can be implemented on a concrete Verum type. The executable law
+// checks and the proof obligations below use the same operations.
 
 implement Magma for TwoFreeMonoid {
     fn op(&self, other: &TwoFreeMonoid) -> TwoFreeMonoid {
-        TwoFreeMonoid {
-            count_a: self.count_a + other.count_a,
-            count_b: self.count_b + other.count_b,
-        }
+        two_free_monoid_mul(self, other)
     }
 }
 
 implement Semigroup for TwoFreeMonoid {
     fn associativity_axiom(&self, b: &TwoFreeMonoid, c: &TwoFreeMonoid) -> Bool {
-        true
+        let ab = two_free_monoid_mul(self, b);
+        let bc = two_free_monoid_mul(b, c);
+        same_counts(&two_free_monoid_mul(&ab, c), &two_free_monoid_mul(self, &bc))
     }
 }
 
 implement Monoid for TwoFreeMonoid {
     fn identity() -> TwoFreeMonoid {
-        TwoFreeMonoid { count_a: 0, count_b: 0 }
+        two_free_monoid_identity()
     }
 
     fn left_identity_axiom(&self) -> Bool {
-        true
+        same_counts(&two_free_monoid_mul(&two_free_monoid_identity(), self), self)
     }
 
     fn right_identity_axiom(&self) -> Bool {
-        true
+        same_counts(&two_free_monoid_mul(self, &two_free_monoid_identity()), self)
     }
 }
 
@@ -2985,85 +2982,85 @@ implement PartialEq for Bool2 {
 
 implement Lattice for Bool2 {
     fn meet(&self, other: &Bool2) -> Bool2 {
-        Bool2 { value: self.value && other.value }
+        bool2_meet(self, other)
     }
 
     fn join(&self, other: &Bool2) -> Bool2 {
-        Bool2 { value: self.value || other.value }
+        bool2_join(self, other)
     }
 
     fn meet_associativity(&self, b: &Bool2, c: &Bool2) -> Bool {
-        true
+        self.meet(b).meet(c).eq(&self.meet(&b.meet(c)))
     }
 
     fn join_associativity(&self, b: &Bool2, c: &Bool2) -> Bool {
-        true
+        self.join(b).join(c).eq(&self.join(&b.join(c)))
     }
 
     fn meet_commutativity(&self, other: &Bool2) -> Bool {
-        true
+        self.meet(other).eq(&other.meet(self))
     }
 
     fn join_commutativity(&self, other: &Bool2) -> Bool {
-        true
+        self.join(other).eq(&other.join(self))
     }
 
     fn absorption_meet_join(&self, other: &Bool2) -> Bool {
-        true
+        self.meet(&self.join(other)).eq(self)
     }
 
     fn absorption_join_meet(&self, other: &Bool2) -> Bool {
-        true
+        self.join(&self.meet(other)).eq(self)
     }
 
     fn meet_idempotent(&self) -> Bool {
-        true
+        self.meet(self).eq(self)
     }
 
     fn join_idempotent(&self) -> Bool {
-        true
+        self.join(self).eq(self)
     }
 }
 
 implement BoundedLattice for Bool2 {
     fn top() -> Bool2 {
-        Bool2 { value: true }
+        bool2_top()
     }
 
     fn bottom() -> Bool2 {
-        Bool2 { value: false }
+        bool2_bottom()
     }
 
     fn meet_top(&self) -> Bool {
-        true
+        self.meet(&bool2_top()).eq(self)
     }
 
     fn join_bottom(&self) -> Bool {
-        true
+        self.join(&bool2_bottom()).eq(self)
     }
 }
 
 implement DistributiveLattice for Bool2 {
     fn meet_distributes_over_join(&self, b: &Bool2, c: &Bool2) -> Bool {
-        true
+        self.meet(&b.join(c)).eq(&self.meet(b).join(&self.meet(c)))
     }
 
     fn join_distributes_over_meet(&self, b: &Bool2, c: &Bool2) -> Bool {
-        true
+        self.join(&b.meet(c)).eq(&self.join(b).meet(&self.join(c)))
     }
 }
 
 implement ComplementedLattice for Bool2 {
     fn complement(&self) -> Bool2 {
-        Bool2 { value: !self.value }
+        bool2_not(self)
     }
 
     fn complement_meet(&self) -> Bool {
-        true
+        self.meet(&self.complement()).eq(&bool2_bottom())
     }
 
     fn complement_join(&self) -> Bool {
-        true
+        self.join(&self.complement()).eq(&bool2_top())
     }
 }
 
@@ -3087,23 +3084,23 @@ implement BooleanAlgebra for Bool2 {
 // OrthomodularLattice direction on a concrete type.
 implement OrthomodularLattice for Bool2 {
     fn ortho(&self) -> Bool2 {
-        Bool2 { value: !self.value }
+        bool2_not(self)
     }
 
     fn involution(&self) -> Bool {
-        true
+        self.ortho().ortho().eq(self)
     }
 
     fn antitonicity(&self, other: &Bool2) -> Bool {
-        true
+        !bool2_leq(self, other) || bool2_leq(&other.ortho(), &self.ortho())
     }
 
     fn complement_laws(&self) -> Bool {
-        true
+        self.meet(&self.ortho()).eq(&bool2_bottom()) && self.join(&self.ortho()).eq(&bool2_top())
     }
 
     fn orthomodular_law(&self, other: &Bool2) -> Bool {
-        true
+        !bool2_leq(self, other) || self.join(&self.ortho().meet(other)).eq(other)
     }
 }
 
@@ -3158,49 +3155,63 @@ public fn chain3_compose(a: &Chain3, b: &Chain3, c: &Chain3) -> Bool {
 }
 
 // =============================================================================
-// 8. Proven-theorem witnesses for reference examples (SMT-discharged)
+// 8. Laws over the reference operations. Check proof status with verum verify.
 // =============================================================================
 
 /// Two-free monoid identity is the left unit for multiplication.
 theorem two_free_monoid_left_identity(x: TwoFreeMonoid)
+    ensures same_counts(&two_free_monoid_mul(&two_free_monoid_identity(), &x), &x)
     proof by auto;
 
 /// Two-free monoid identity is the right unit.
 theorem two_free_monoid_right_identity(x: TwoFreeMonoid)
+    ensures same_counts(&two_free_monoid_mul(&x, &two_free_monoid_identity()), &x)
     proof by auto;
 
 /// Two-free monoid multiplication is associative (componentwise Int
 /// addition is associative).
 theorem two_free_monoid_associativity(x: TwoFreeMonoid, y: TwoFreeMonoid, z: TwoFreeMonoid)
+    ensures same_counts(
+        &two_free_monoid_mul(&two_free_monoid_mul(&x, &y), &z),
+        &two_free_monoid_mul(&x, &two_free_monoid_mul(&y, &z)),
+    )
     proof by auto;
 
 /// Two-free monoid multiplication is commutative (the free abelian
 /// case — componentwise Int addition is commutative).
 theorem two_free_monoid_commutativity(x: TwoFreeMonoid, y: TwoFreeMonoid)
+    ensures same_counts(&two_free_monoid_mul(&x, &y), &two_free_monoid_mul(&y, &x))
     proof by auto;
 
 /// Bool2 bottom is the least element: ⊥ ≤ x for every x.
 theorem bool2_bottom_is_least(x: Bool2)
+    ensures bool2_leq(&bool2_bottom(), &x)
     proof by auto;
 
 /// Bool2 top is the greatest element: x ≤ ⊤ for every x.
 theorem bool2_top_is_greatest(x: Bool2)
+    ensures bool2_leq(&x, &bool2_top())
     proof by auto;
 
 /// Bool2 complement is involutive: ¬¬x = x.
 theorem bool2_double_negation(x: Bool2)
+    ensures bool2_not(&bool2_not(&x)).value == x.value
     proof by auto;
 
 /// Chain3 ordering is reflexive: a ≤ a for every a.
 theorem chain3_order_reflexive(a: Chain3)
+    ensures chain3_id(&a)
     proof by auto;
 
 /// Chain3 ordering is transitive: a ≤ b ∧ b ≤ c → a ≤ c.
 theorem chain3_order_transitive(a: Chain3, b: Chain3, c: Chain3)
+    requires chain3_has_morphism(&a, &b) && chain3_has_morphism(&b, &c)
+    ensures chain3_compose(&a, &b, &c)
     proof by auto;
 
 /// The walking arrow's underlying simplex has dimension 1.
 theorem walking_arrow_dim_is_one()
+    ensures walking_arrow_dim() == 1
     proof by auto;
 
 // =============================================================================
@@ -3264,61 +3275,51 @@ public fn z3_eq(x: &Z3, y: &Z3) -> Bool {
 
 // Full `AbelianGroup` instance for `Z3` — demonstrates the complete
 // `Magma → Semigroup → Monoid → Group → AbelianGroup` chain on a
-// concrete refined-Int type. All `@verify(formal)` obligations are
-// discharged by `proof by auto` via the theorem block above.
+// concrete refined-Int type.
 
 implement Magma for Z3 {
     fn op(&self, other: &Z3) -> Z3 {
-        let s = self.value + other.value;
-        if s >= 3 {
-            Z3 { value: s - 3 }
-        } else {
-            Z3 { value: s }
-        }
+        z3_add(self, other)
     }
 }
 
 implement Semigroup for Z3 {
     fn associativity_axiom(&self, b: &Z3, c: &Z3) -> Bool {
-        true
+        z3_add(&z3_add(self, b), c).value == z3_add(self, &z3_add(b, c)).value
     }
 }
 
 implement Monoid for Z3 {
     fn identity() -> Z3 {
-        Z3 { value: 0 }
+        z3_zero()
     }
 
     fn left_identity_axiom(&self) -> Bool {
-        true
+        z3_add(&z3_zero(), self).value == self.value
     }
 
     fn right_identity_axiom(&self) -> Bool {
-        true
+        z3_add(self, &z3_zero()).value == self.value
     }
 }
 
 implement Group for Z3 {
     fn inverse(&self) -> Z3 {
-        if self.value == 0 {
-            Z3 { value: 0 }
-        } else {
-            Z3 { value: 3 - self.value }
-        }
+        z3_neg(self)
     }
 
     fn left_inverse_axiom(&self) -> Bool {
-        true
+        z3_add(&z3_neg(self), self).value == z3_zero().value
     }
 
     fn right_inverse_axiom(&self) -> Bool {
-        true
+        z3_add(self, &z3_neg(self)).value == z3_zero().value
     }
 }
 
 implement AbelianGroup for Z3 {
     fn commutativity_axiom(&self, other: &Z3) -> Bool {
-        true
+        z3_add(self, other).value == z3_add(other, self).value
     }
 }
 
@@ -3403,94 +3404,85 @@ implement PartialEq for Pow2 {
 
 implement Lattice for Pow2 {
     fn meet(&self, other: &Pow2) -> Pow2 {
-        Pow2 {
-            has_zero: self.has_zero && other.has_zero,
-            has_one: self.has_one && other.has_one,
-        }
+        pow2_meet(self, other)
     }
 
     fn join(&self, other: &Pow2) -> Pow2 {
-        Pow2 {
-            has_zero: self.has_zero || other.has_zero,
-            has_one: self.has_one || other.has_one,
-        }
+        pow2_join(self, other)
     }
 
     fn meet_associativity(&self, b: &Pow2, c: &Pow2) -> Bool {
-        true
+        self.meet(b).meet(c).eq(&self.meet(&b.meet(c)))
     }
 
     fn join_associativity(&self, b: &Pow2, c: &Pow2) -> Bool {
-        true
+        self.join(b).join(c).eq(&self.join(&b.join(c)))
     }
 
     fn meet_commutativity(&self, other: &Pow2) -> Bool {
-        true
+        self.meet(other).eq(&other.meet(self))
     }
 
     fn join_commutativity(&self, other: &Pow2) -> Bool {
-        true
+        self.join(other).eq(&other.join(self))
     }
 
     fn absorption_meet_join(&self, other: &Pow2) -> Bool {
-        true
+        self.meet(&self.join(other)).eq(self)
     }
 
     fn absorption_join_meet(&self, other: &Pow2) -> Bool {
-        true
+        self.join(&self.meet(other)).eq(self)
     }
 
     fn meet_idempotent(&self) -> Bool {
-        true
+        self.meet(self).eq(self)
     }
 
     fn join_idempotent(&self) -> Bool {
-        true
+        self.join(self).eq(self)
     }
 }
 
 implement BoundedLattice for Pow2 {
     fn top() -> Pow2 {
-        Pow2 { has_zero: true, has_one: true }
+        pow2_full()
     }
 
     fn bottom() -> Pow2 {
-        Pow2 { has_zero: false, has_one: false }
+        pow2_empty()
     }
 
     fn meet_top(&self) -> Bool {
-        true
+        self.meet(&pow2_full()).eq(self)
     }
 
     fn join_bottom(&self) -> Bool {
-        true
+        self.join(&pow2_empty()).eq(self)
     }
 }
 
 implement DistributiveLattice for Pow2 {
     fn meet_distributes_over_join(&self, b: &Pow2, c: &Pow2) -> Bool {
-        true
+        self.meet(&b.join(c)).eq(&self.meet(b).join(&self.meet(c)))
     }
 
     fn join_distributes_over_meet(&self, b: &Pow2, c: &Pow2) -> Bool {
-        true
+        self.join(&b.meet(c)).eq(&self.join(b).meet(&self.join(c)))
     }
 }
 
 implement ComplementedLattice for Pow2 {
     fn complement(&self) -> Pow2 {
-        Pow2 {
-            has_zero: !self.has_zero,
-            has_one: !self.has_one,
-        }
+        pow2_complement(self)
     }
 
     fn complement_meet(&self) -> Bool {
-        true
+        self.meet(&self.complement()).eq(&pow2_empty())
     }
 
     fn complement_join(&self) -> Bool {
-        true
+        self.join(&self.complement()).eq(&pow2_full())
     }
 }
 
@@ -3511,99 +3503,115 @@ implement BooleanAlgebra for Pow2 {
 // Pow2 is also an orthomodular lattice via its Boolean structure.
 implement OrthomodularLattice for Pow2 {
     fn ortho(&self) -> Pow2 {
-        Pow2 {
-            has_zero: !self.has_zero,
-            has_one: !self.has_one,
-        }
+        pow2_complement(self)
     }
 
     fn involution(&self) -> Bool {
-        true
+        self.ortho().ortho().eq(self)
     }
 
     fn antitonicity(&self, other: &Pow2) -> Bool {
-        true
+        !pow2_subset(self, other) || pow2_subset(&other.ortho(), &self.ortho())
     }
 
     fn complement_laws(&self) -> Bool {
-        true
+        self.meet(&self.ortho()).eq(&pow2_empty()) && self.join(&self.ortho()).eq(&pow2_full())
     }
 
     fn orthomodular_law(&self, other: &Pow2) -> Bool {
-        true
+        !pow2_subset(self, other) || self.join(&self.ortho().meet(other)).eq(other)
     }
 }
 
 // =============================================================================
-// 11. Proven theorems for Z3 and Pow2
+// 11. Laws for Z3 and Pow2
 // =============================================================================
 
 /// Z/3Z addition identity: `0 + x = x`.
 theorem z3_left_identity(x: Z3)
+    ensures z3_add(&z3_zero(), &x).value == x.value
     proof by auto;
 
 /// Z/3Z addition identity: `x + 0 = x`.
 theorem z3_right_identity(x: Z3)
+    ensures z3_add(&x, &z3_zero()).value == x.value
     proof by auto;
 
 /// Z/3Z inverse: `x + (-x) = 0`.
 theorem z3_left_inverse(x: Z3)
+    ensures z3_eq(&z3_add(&x, &z3_neg(&x)), &z3_zero())
     proof by auto;
 
 /// Z/3Z inverse: `(-x) + x = 0`.
 theorem z3_right_inverse(x: Z3)
+    ensures z3_eq(&z3_add(&z3_neg(&x), &x), &z3_zero())
     proof by auto;
 
 /// Z/3Z is abelian: `x + y = y + x`.
 theorem z3_commutativity(x: Z3, y: Z3)
+    ensures z3_eq(&z3_add(&x, &y), &z3_add(&y, &x))
     proof by auto;
 
 /// Double negation in Z/3Z: `-(-x) = x`.
 theorem z3_double_negation(x: Z3)
+    ensures z3_eq(&z3_neg(&z3_neg(&x)), &x)
     proof by auto;
 
 /// Pow2 join is idempotent: `x ∨ x = x`.
 theorem pow2_join_idempotent(x: Pow2)
+    ensures pow2_join(&x, &x).eq(&x)
     proof by auto;
 
 /// Pow2 meet is idempotent: `x ∧ x = x`.
 theorem pow2_meet_idempotent(x: Pow2)
+    ensures pow2_meet(&x, &x).eq(&x)
     proof by auto;
 
 /// Pow2 join is commutative.
 theorem pow2_join_commutative(x: Pow2, y: Pow2)
+    ensures pow2_join(&x, &y).eq(&pow2_join(&y, &x))
     proof by auto;
 
 /// Pow2 meet is commutative.
 theorem pow2_meet_commutative(x: Pow2, y: Pow2)
+    ensures pow2_meet(&x, &y).eq(&pow2_meet(&y, &x))
     proof by auto;
 
 /// Pow2 absorption law: `x ∨ (x ∧ y) = x`.
 theorem pow2_absorption_join(x: Pow2, y: Pow2)
+    ensures pow2_join(&x, &pow2_meet(&x, &y)).eq(&x)
     proof by auto;
 
 /// Pow2 absorption law: `x ∧ (x ∨ y) = x`.
 theorem pow2_absorption_meet(x: Pow2, y: Pow2)
+    ensures pow2_meet(&x, &pow2_join(&x, &y)).eq(&x)
     proof by auto;
 
 /// Pow2 complement involution: `¬¬x = x`.
 theorem pow2_complement_involution(x: Pow2)
+    ensures pow2_complement(&pow2_complement(&x)).eq(&x)
     proof by auto;
 
 /// Pow2 De Morgan: `¬(x ∨ y) = ¬x ∧ ¬y`.
 theorem pow2_de_morgan_join(x: Pow2, y: Pow2)
+    ensures pow2_complement(&pow2_join(&x, &y))
+        .eq(&pow2_meet(&pow2_complement(&x), &pow2_complement(&y)))
     proof by auto;
 
 /// Pow2 De Morgan: `¬(x ∧ y) = ¬x ∨ ¬y`.
 theorem pow2_de_morgan_meet(x: Pow2, y: Pow2)
+    ensures pow2_complement(&pow2_meet(&x, &y))
+        .eq(&pow2_join(&pow2_complement(&x), &pow2_complement(&y)))
     proof by auto;
 
 /// Pow2 empty set is the bottom: `∅ ⊆ x`.
 theorem pow2_empty_is_bottom(x: Pow2)
+    ensures pow2_subset(&pow2_empty(), &x)
     proof by auto;
 
 /// Pow2 full set is the top: `x ⊆ {0, 1}`.
 theorem pow2_full_is_top(x: Pow2)
+    ensures pow2_subset(&x, &pow2_full())
     proof by auto;
 
 // =============================================================================
@@ -3837,137 +3845,148 @@ public fn nat4_double(x: &Nat4) -> Nat4 {
 
 implement Magma for Nat4 {
     fn op(&self, other: &Nat4) -> Nat4 {
-        let s = self.value + other.value;
-        if s >= 4 {
-            Nat4 { value: s - 4 }
-        } else {
-            Nat4 { value: s }
-        }
+        nat4_add(self, other)
     }
 }
 
 implement Semigroup for Nat4 {
     fn associativity_axiom(&self, b: &Nat4, c: &Nat4) -> Bool {
-        true
+        nat4_add(&nat4_add(self, b), c).value == nat4_add(self, &nat4_add(b, c)).value
     }
 }
 
 implement Monoid for Nat4 {
     fn identity() -> Nat4 {
-        Nat4 { value: 0 }
+        nat4_zero()
     }
 
     fn left_identity_axiom(&self) -> Bool {
-        true
+        nat4_add(&nat4_zero(), self).value == self.value
     }
 
     fn right_identity_axiom(&self) -> Bool {
-        true
+        nat4_add(self, &nat4_zero()).value == self.value
     }
 }
 
 implement Group for Nat4 {
     fn inverse(&self) -> Nat4 {
-        if self.value == 0 {
-            Nat4 { value: 0 }
-        } else {
-            Nat4 { value: 4 - self.value }
-        }
+        nat4_neg(self)
     }
 
     fn left_inverse_axiom(&self) -> Bool {
-        true
+        nat4_add(&nat4_neg(self), self).value == nat4_zero().value
     }
 
     fn right_inverse_axiom(&self) -> Bool {
-        true
+        nat4_add(self, &nat4_neg(self)).value == nat4_zero().value
     }
 }
 
 implement AbelianGroup for Nat4 {
     fn commutativity_axiom(&self, other: &Nat4) -> Bool {
-        true
+        nat4_add(self, other).value == nat4_add(other, self).value
     }
 }
 
 // =============================================================================
-// 14. Proven theorems for F2 and Nat4
+// 14. Laws for F2 and Nat4
 // =============================================================================
 
 /// F₂ additive identity: `0 + x = x`.
 theorem f2_add_left_identity(x: F2)
+    ensures f2_eq(&f2_add(&f2_zero(), &x), &x)
     proof by auto;
 
 /// F₂ additive identity: `x + 0 = x`.
 theorem f2_add_right_identity(x: F2)
+    ensures f2_eq(&f2_add(&x, &f2_zero()), &x)
     proof by auto;
 
 /// F₂ multiplicative identity: `1 * x = x`.
 theorem f2_mul_left_identity(x: F2)
+    ensures f2_eq(&f2_mul(&f2_one(), &x), &x)
     proof by auto;
 
 /// F₂ multiplicative identity: `x * 1 = x`.
 theorem f2_mul_right_identity(x: F2)
+    ensures f2_eq(&f2_mul(&x, &f2_one()), &x)
     proof by auto;
 
 /// F₂ multiplicative absorption: `0 * x = 0`.
 theorem f2_mul_left_zero(x: F2)
+    ensures f2_eq(&f2_mul(&f2_zero(), &x), &f2_zero())
     proof by auto;
 
 /// F₂ multiplicative absorption: `x * 0 = 0`.
 theorem f2_mul_right_zero(x: F2)
+    ensures f2_eq(&f2_mul(&x, &f2_zero()), &f2_zero())
     proof by auto;
 
 /// F₂ addition commutativity.
 theorem f2_add_commutative(x: F2, y: F2)
+    ensures f2_eq(&f2_add(&x, &y), &f2_add(&y, &x))
     proof by auto;
 
 /// F₂ multiplication commutativity.
 theorem f2_mul_commutative(x: F2, y: F2)
+    ensures f2_eq(&f2_mul(&x, &y), &f2_mul(&y, &x))
     proof by auto;
 
 /// F₂ characteristic: `x + x = 0`, i.e. every element has order ≤ 2.
 theorem f2_characteristic_two(x: F2)
+    ensures f2_eq(&f2_add(&x, &x), &f2_zero())
     proof by auto;
 
 /// F₂ distributivity: `x * (y + z) = (x * y) + (x * z)`.
 theorem f2_distributivity(x: F2, y: F2, z: F2)
+    ensures f2_eq(&f2_mul(&x, &f2_add(&y, &z)),
+                  &f2_add(&f2_mul(&x, &y), &f2_mul(&x, &z)))
     proof by auto;
 
 /// F₂ negation is involutive: `-(-x) = x` — trivially because `-x = x`.
 theorem f2_neg_involutive(x: F2)
+    ensures f2_eq(&f2_neg(&f2_neg(&x)), &x)
     proof by auto;
 
 /// F₂ self-inverse under addition: `x + (-x) = 0`.
 theorem f2_add_self_inverse(x: F2)
+    ensures f2_eq(&f2_add(&x, &f2_neg(&x)), &f2_zero())
     proof by auto;
 
 /// `Z/4Z` addition identity: `0 + x = x`.
 theorem nat4_left_identity(x: Nat4)
+    ensures nat4_add(&nat4_zero(), &x).value == x.value
     proof by auto;
 
 /// `Z/4Z` addition identity: `x + 0 = x`.
 theorem nat4_right_identity(x: Nat4)
+    ensures nat4_add(&x, &nat4_zero()).value == x.value
     proof by auto;
 
 /// `Z/4Z` addition commutativity.
 theorem nat4_commutative(x: Nat4, y: Nat4)
+    ensures nat4_add(&x, &y).value == nat4_add(&y, &x).value
     proof by auto;
 
 /// `Z/4Z` addition inverse: `x + (-x) = 0`.
 theorem nat4_add_inverse(x: Nat4)
+    ensures nat4_add(&x, &nat4_neg(&x)).value == nat4_zero().value
     proof by auto;
 
 /// `Z/4Z` double-negation: `-(-x) = x`.
 theorem nat4_neg_involutive(x: Nat4)
+    ensures nat4_neg(&nat4_neg(&x)).value == x.value
     proof by auto;
 
 /// `Z/4Z` element of order 2: `2 + 2 = 0`.
 theorem nat4_two_plus_two_is_zero()
+    ensures nat4_add(&nat4_two(), &nat4_two()).value == nat4_zero().value
     proof by auto;
 
-/// `Z/4Z` doubling is its own inverse: `double(double(x)) + double(double(x)) = 0`.
+/// `Z/4Z` doubling twice annihilates every element.
 theorem nat4_double_double_self_inverse(x: Nat4)
+    ensures nat4_double(&nat4_double(&x)).value == nat4_zero().value
     proof by auto;
 
 // =============================================================================
@@ -3976,9 +3995,8 @@ theorem nat4_double_double_self_inverse(x: Nat4)
 
 /// The **divisibility preorder** `(D, |)` on positive integers in the
 /// refined range `1..=12`: objects are the twelve smallest positive
-/// integers, and `a ≤ b` iff `a` divides `b`. This is a small poset
-/// (in fact, a bounded lattice under lcm/gcd) and the canonical
-/// first non-trivial preorder.
+/// integers, ordered by divisibility. The poset has bottom 1 and no top.
+/// For example, 5 and 12 have no common multiple in this range.
 ///
 
 /// Implemented as a refined integer so the type system enforces
@@ -3998,14 +4016,14 @@ public fn div12_six() -> Div12 {
     Div12 { value: 6 }
 }
 
-/// The top element `12 = 2² · 3` (maximum in the refined range).
+/// The numerically largest element 12 is maximal for divisibility.
 public fn div12_twelve() -> Div12 {
     Div12 { value: 12 }
 }
 
 /// Does `a` divide `b`? Returns `true` iff `b mod a == 0`.
 public fn div12_divides(a: &Div12, b: &Div12) -> Bool {
-    b.value % a.value == 0
+    a.value > 0 && b.value % a.value == 0
 }
 
 /// Equality on divisibility-preorder elements.
@@ -4022,21 +4040,10 @@ public fn div12_eq(a: &Div12, b: &Div12) -> Bool {
 /// `(count_a + count_b) mod 4`. It sends the monoid identity to
 /// zero and respects multiplication, modulo the target.
 public fn length_mod4(m: &TwoFreeMonoid) -> Nat4 {
-    let total = m.count_a + m.count_b;
-    if total >= 0 && total < 4 {
-        Nat4 { value: total }
-    } else if total >= 4 && total < 8 {
-        Nat4 { value: total - 4 }
-    } else if total >= 8 && total < 12 {
-        Nat4 { value: total - 8 }
-    } else if total >= 12 && total < 16 {
-        Nat4 { value: total - 12 }
-    } else {
-        // For |m| ≥ 16 just saturate at 0 — in practice m is built
-        // from constants so this branch is unreachable; it exists so
-        // the refinement solver sees a total function.
-        Nat4 { value: 0 }
-    }
+    // Reduce before addition so even two maximal counters cannot overflow.
+    // The sum of the two signed remainders lies in [-6, 6].
+    let residues = (m.count_a % 4) + (m.count_b % 4);
+    Nat4 { value: (residues + 8) % 4 }
 }
 
 /// The identity of `TwoFreeMonoid` maps to the identity of `Nat4`.
@@ -4050,28 +4057,33 @@ public fn length_mod4_identity_maps_to_zero() -> Nat4 {
 
 /// Reflexivity of divisibility: every number divides itself.
 theorem div12_reflexive(a: Div12)
+    ensures div12_divides(&a, &a)
     proof by auto;
 
 /// `1` divides every number in the range.
 theorem div12_one_divides_all(a: Div12)
+    ensures div12_divides(&div12_one(), &a)
     proof by auto;
 
-/// Every number divides `12` iff... no — concretely: 1, 2, 3, 4, 6, 12
-/// divide 12; others don't. The weaker property we can prove directly
-/// is antisymmetry: if a | b and b | a then a = b.
+/// Divisibility on strictly positive integers is antisymmetric.
 theorem div12_antisymmetric(a: Div12, b: Div12)
+    requires div12_divides(&a, &b) && div12_divides(&b, &a)
+    ensures div12_eq(&a, &b)
     proof by auto;
 
 /// `6` divides `12`.
 theorem div12_six_divides_twelve()
+    ensures div12_divides(&div12_six(), &div12_twelve())
     proof by auto;
 
 /// `1` divides `6`.
 theorem div12_one_divides_six()
+    ensures div12_divides(&div12_one(), &div12_six())
     proof by auto;
 
 /// Length homomorphism preserves identity.
 theorem length_mod4_preserves_identity()
+    ensures length_mod4(&two_free_monoid_identity()).value == nat4_zero().value
     proof by auto;
 
 // =============================================================================
@@ -4116,30 +4128,36 @@ public fn int_shift_compose(j: Int, k: Int, x: Int) -> Int {
 // 19. Theorems about the IntFunctor example
 // =============================================================================
 
-/// The successor functor increments by exactly 1.
+/// The identity on x maps to the identity on x + 1.
 theorem int_functor_increments(x: Int)
+    ensures int_functor_on_identity(x) == x + 1
     proof by auto;
 
 /// The iterated functor application obeys `S^n(x) = x + n`.
 theorem int_functor_power_formula(x: Int, n: Int{>= 0})
+    ensures int_functor_power(x, n) == x + n
     proof by auto;
 
 /// The identity of the functor power: `S^0(x) = x`.
 theorem int_functor_zero_power(x: Int)
+    ensures int_functor_power(x, 0) == x
     proof by auto;
 
 /// Shift functors compose to their sum on the shift parameter:
 /// `T_j ∘ T_k = T_{j+k}` as observed on every object.
 theorem int_shift_compose_is_sum(j: Int, k: Int, x: Int)
+    ensures int_shift_compose(j, k, x) == int_shift_functor(j + k, x)
     proof by auto;
 
 /// Identity shift: `T_0 = id` on every object.
 theorem int_shift_zero_is_identity(x: Int)
+    ensures int_shift_functor(0, x) == x
     proof by auto;
 
 /// Shift commutativity (because addition on integers is commutative):
 /// `T_j ∘ T_k = T_k ∘ T_j` on every object.
 theorem int_shift_commutative(j: Int, k: Int, x: Int)
+    ensures int_shift_compose(j, k, x) == int_shift_compose(k, j, x)
     proof by auto;
 
 // =============================================================================
@@ -4147,10 +4165,7 @@ theorem int_shift_commutative(j: Int, k: Int, x: Int)
 // =============================================================================
 //
 
-// The theorems above mostly lock in protocol inheritance. These
-// theorems state concrete computational properties of the reference
-// instances — facts the SMT backend must actually verify, not just
-// inherit.
+// These obligations exercise the same constructors and operations as callers.
 
 /// Integer shift by 1 increments by exactly 1.
 theorem int_shift_by_one_increments(x: Int)
@@ -4167,64 +4182,69 @@ theorem int_functor_is_successor(x: Int)
     ensures int_functor_on_object(x) == x + 1
     proof by auto;
 
-/// Z3 addition wraps around: `1 + 2 == 0 (mod 3)`. Witnessed at
-/// the refined-value level by the fact that both sides construct
-/// a `Z3` with value 0.
-theorem z3_wraparound_requires(a: Int{>= 0, <= 2}, b: Int{>= 0, <= 2})
-    requires a + b == 3
-    ensures (a + b) - 3 == 0
+/// Addition wraps to zero when the representatives sum to three.
+theorem z3_wraparound_requires(a: Z3, b: Z3)
+    requires a.value + b.value == 3
+    ensures z3_eq(&z3_add(&a, &b), &z3_zero())
     proof by auto;
 
-/// Z3 non-wraparound: if `a + b < 3` then the sum is just `a + b`.
-theorem z3_no_wraparound(a: Int{>= 0, <= 2}, b: Int{>= 0, <= 2})
-    requires a + b < 3
-    ensures a + b >= 0
+/// Representatives below the modulus add without wraparound.
+theorem z3_no_wraparound(a: Z3, b: Z3)
+    requires a.value + b.value < 3
+    ensures z3_add(&a, &b).value == a.value + b.value
     proof by auto;
 
 /// F₂ characteristic two: `1 + 1 == 0 (mod 2)`.
 theorem f2_characteristic_two_concrete()
-    ensures (1 + 1) - 2 == 0
+    ensures f2_eq(&f2_add(&f2_one(), &f2_one()), &f2_zero())
     proof by auto;
 
 /// `Nat4` order-2 element: `2 + 2 == 0 (mod 4)`.
 theorem nat4_order_two_concrete()
-    ensures (2 + 2) - 4 == 0
+    ensures nat4_two().value != nat4_zero().value && nat4_double(&nat4_two()).value == nat4_zero().value
     proof by auto;
 
 /// Div12 divisibility: 1 divides 12 and 12 % 1 == 0.
 theorem div12_one_divides_twelve_concrete()
-    ensures 12 % 1 == 0
+    ensures div12_divides(&div12_one(), &div12_twelve())
     proof by auto;
 
 /// Div12 divisibility: 6 divides 12.
 theorem div12_six_divides_twelve_concrete()
-    ensures 12 % 6 == 0
+    ensures div12_divides(&div12_six(), &div12_twelve())
     proof by auto;
 
 /// Div12 non-divisibility: 5 does not divide 12.
 theorem div12_five_does_not_divide_twelve()
-    ensures 12 % 5 != 0
+    ensures !div12_divides(&Div12 { value: 5 }, &div12_twelve())
     proof by auto;
 
 /// Pow2 meet of singletons is empty.
 theorem pow2_singletons_meet_empty_concrete()
-    ensures (true && false) == false
+    ensures pow2_meet(&pow2_just_zero(), &pow2_just_one()).eq(&pow2_empty())
     proof by auto;
 
 /// Pow2 join of singletons is full.
 theorem pow2_singletons_join_full_concrete()
-    ensures (true || false) == true
+    ensures pow2_join(&pow2_just_zero(), &pow2_just_one()).eq(&pow2_full())
     proof by auto;
 
 /// Bool2 top is not equal to bottom.
 theorem bool2_top_distinct_from_bottom()
-    ensures true != false
+    ensures bool2_top().value != bool2_bottom().value
     proof by auto;
 
-/// Chain3 has 6 total order pairs: (i, j) with 0 ≤ i ≤ j ≤ 2.
-/// Witnessed concretely: count = 1 + 2 + 3 = 6.
+/// Sum the sizes of the three incoming hom-sets at the given object.
+fn chain3_incoming(target: &Chain3) -> Int {
+    let from_zero = if chain3_has_morphism(&chain3_zero(), target) { 1 } else { 0 };
+    let from_one = if chain3_has_morphism(&chain3_one(), target) { 1 } else { 0 };
+    let from_two = if chain3_has_morphism(&chain3_two(), target) { 1 } else { 0 };
+    from_zero + from_one + from_two
+}
+
 theorem chain3_total_order_pair_count()
-    ensures 1 + 2 + 3 == 6
+    ensures chain3_incoming(&chain3_zero()) + chain3_incoming(&chain3_one())
+        + chain3_incoming(&chain3_two()) == 6
     proof by auto;
 
 // =============================================================================
@@ -4270,55 +4290,66 @@ theorem giry_dirac_integrates_to_one()
 
 // --- Epistemic Status Example ---
 
-/// The epistemic lattice: Theorem > Definition > Conditional > Hypothesis >
-/// Postulate > Interpretation > Retracted. Propagation downgrades
-/// dependents to the minimum of their dependencies.
+/// A claim cannot acquire a higher rank by depending on another claim.
 public fn epistemic_propagation_example() -> Bool {
-    // Claim A is Theorem (rank 6)
-    let a_rank: Int = 6;
-    // Claim B depends on A with status Conditional (rank 4)
-    let b_rank: Int = 4;
-    // Min of dependencies: A_rank = 6, B should not exceed it
-    let propagated = if b_rank > a_rank { a_rank } else { b_rank };
-    propagated == 4
+    let dependency = EpistemicClaim { id: 0, rank: EpistemicStatus.Definition.rank(), deps: [] };
+    let result_claim = EpistemicClaim { id: 1, rank: EpistemicStatus.Theorem.rank(), deps: [0] };
+    let claims: List<EpistemicClaim> = [dependency, result_claim];
+    let rank = propagated_rank(claims.as_slice(), 1);
+    rank == dependency.rank && rank < result_claim.rank
 }
 
 theorem epistemic_propagation_monotone()
-    ensures 4 <= 6
+    ensures epistemic_propagation_example()
     proof by auto;
 
 // --- Cohesive Structure Example ---
 
-/// In a cohesive ∞-topos, the shape modality Π applied twice is
-/// idempotent: Π(Π(X)) ≃ Π(X). This is the "shape is a reflective
-/// localization" property.
+/// Check idempotence on a one-component discrete space.
 public fn cohesive_shape_idempotent_example() -> Bool {
-    // Shape of a point is a point (contractible)
-    let shape_of_point: Int = 0;
-    let shape_of_shape: Int = 0;
-    shape_of_point == shape_of_shape
+    let point = disc(1);
+    let once = shape(&point);
+    shape(&once).components == once.components && once.components == point.components
 }
 
 theorem cohesive_shape_is_idempotent()
-    ensures 0 == 0
+    ensures cohesive_shape_idempotent_example()
     proof by auto;
 
 // --- Day Convolution Example ---
 
-/// Day convolution of two representable presheaves is representable:
-/// y(a) ⊗_Day y(b) ≅ y(a ⊗ b) (the Yoneda embedding is monoidal).
-public fn day_yoneda_monoidal_example() -> Bool {
-    // In a discrete 3-element monoid {0, 1, 2} with addition mod 3:
-    let a: Int = 1;
-    let b: Int = 2;
-    let tensor_ab: Int = (a + b) % 3; // = 0
-    // Convolution at object c=0: exactly 1 contributing pair (1, 2)
-    let convolution_count: Int = 1;
-    tensor_ab == 0 && convolution_count == 1
+/// In discrete Z/3 the only non-empty y(b)(j) is at j = b.
+/// For each i count the pairs (i, b) supported by y(a) over c.
+fn day_contribution(a: &Z3, b: &Z3, c: &Z3, i: &Z3) -> Int {
+    if z3_eq(i, a) && (i.value + b.value) % 3 == c.value { 1 } else { 0 }
 }
 
-theorem day_convolution_representable()
-    ensures (1 + 2) % 3 == 0
+fn day_convolution_size(a: &Z3, b: &Z3, c: &Z3) -> Int {
+    day_contribution(a, b, c, &z3_zero())
+        + day_contribution(a, b, c, &z3_one())
+        + day_contribution(a, b, c, &z3_two())
+}
+
+/// Compare with y(a + b) at every object, including empty fibres.
+fn day_representable_at(a: &Z3, b: &Z3, c: &Z3) -> Bool {
+    let expected = if z3_eq(&z3_add(a, b), c) { 1 } else { 0 };
+    day_convolution_size(a, b, c) == expected
+}
+
+public fn day_yoneda_monoidal_example() -> Bool {
+    let objects: List<Z3> = [z3_zero(), z3_one(), z3_two()];
+    for a in &objects {
+        for b in &objects {
+            for c in &objects {
+                if !day_representable_at(&a, &b, &c) { return false; }
+            }
+        }
+    }
+    true
+}
+
+theorem day_convolution_representable(a: Z3, b: Z3, c: Z3)
+    ensures day_representable_at(&a, &b, &c)
     proof by auto;
 
 // =============================================================================
@@ -4394,8 +4425,8 @@ public fn propagated_rank(claims: &[EpistemicClaim], i: Int) -> Int {
     lowest
 }
 
-/// Build the five-claim theory and verify joint faithfulness.
-public fn epistemic_site_example() -> Bool {
+/// Build the five-claim theory before any retraction.
+fn example_site() -> EpistemicTheorySite {
     // Claim 0 — Foundational axiom (Postulate, rank 2)
     let c0 = EpistemicClaim { id: 0, rank: EpistemicStatus.Postulate.rank(), deps: [] };
     // Claim 1 — Definition built on c0 (Definition, rank 4)
@@ -4415,39 +4446,43 @@ public fn epistemic_site_example() -> Bool {
     let c1_covers: Bool = c1.rank >= 2;
     let jointly_faithful: Bool = c0_covers && c1_covers;
 
-    let site = EpistemicTheorySite { claims: claims, is_faithful: jointly_faithful };
+    EpistemicTheorySite { claims: claims, is_faithful: jointly_faithful }
+}
+
+fn example_retraction_cascades() -> Bool {
+    let site = example_site();
+    let mut retracted = site.claims;
 
     // --- Status propagation: retract claim c0 (set rank to 0) ---
     // After retraction c0.rank = 0, which must cascade:
     //  c2 depends on c0 → c2 propagated rank = min(6, 0) = 0
     //  c3 depends on c2 → c3 propagated rank = min(5, 0) = 0
     //  c4 depends on c3 → c4 propagated rank = min(3, 0) = 0
-    // c1 depends only on c0 → c1 propagated rank = min(5, 0) = 0
-    let retracted: List<EpistemicClaim> = [
-        EpistemicClaim { id: 0, rank: EpistemicStatus.Retracted.rank(), deps: [] },
-        c1,
-        c2,
-        c3,
-        c4,
-    ];
+    // Check every dependent, including the indirect edge c4 → c3.
+    for index in 1..retracted.len() {
+        if propagated_rank(retracted.as_slice(), index) != EpistemicStatus.Postulate.rank() {
+            return false;
+        }
+    }
+    retracted[0] = EpistemicClaim { id: 0, rank: EpistemicStatus.Retracted.rank(), deps: [] };
+    for index in 1..retracted.len() {
+        if propagated_rank(retracted.as_slice(), index) != EpistemicStatus.Retracted.rank() {
+            return false;
+        }
+    }
+    true
+}
 
-    let c1_after = propagated_rank(retracted.as_slice(), 1); // min(4, 0) = 0
-    let c2_after = propagated_rank(retracted.as_slice(), 2); // min(6, 0, 0) = 0
-    let c3_after = propagated_rank(retracted.as_slice(), 3); // min(5, 0) = 0
-
-    // Theorem claims are properly downgraded: all become Retracted (0).
-    site.is_faithful && c1_after == 0 && c2_after == 0 && c3_after == 0
+public fn epistemic_site_example() -> Bool {
+    example_site().is_faithful && example_retraction_cascades()
 }
 
 theorem epistemic_retraction_cascades()
-    // Retracting a foundational claim (rank 0) forces all dependents to 0.
-    // Concretely: min(5, 0) = 0, min(6, 0) = 0, min(4, 0) = 0.
-    ensures 0 == 0
+    ensures example_retraction_cascades()
     proof by auto;
 
 theorem epistemic_joint_faithfulness_holds()
-    // A covering sieve {c0, c1} where both have rank >= 2 is jointly faithful.
-    ensures 2 >= 2 && 4 >= 2
+    ensures example_site().is_faithful
     proof by auto;
 
 // =============================================================================
@@ -4520,27 +4555,30 @@ public fn obstruction_count(morph: &PartialTheoryMorphism) -> Int {
     morph.source_count - morph.defined_on.len()
 }
 
-/// Full theory-translation worked example.
-public fn theory_translation_example() -> Bool {
+/// The order of rows deliberately differs from the order of source indices.
+fn example_translation() -> PartialTheoryMorphism {
     // Classical propositional logic has 6 formula classes (0..5).
     // Intuitionistic propositional logic has 4 formula classes (0..3).
     // (The intuitionistically valid fragment corresponds to classes 0-3.)
     let classical  = FiniteTheory { name: "ClassicalPL",       object_count: 6 };
-    let intuit     = FiniteTheory { name: "IntuitionisticPL",  object_count: 4 };
 
     // Partial morphism F: only formulas 0,1,2,3 have an intuitionistic image.
     // Classical formulas 4 (excluded middle) and 5 (Peirce's law) are
     // not provable intuitionistically — they are the obstruction.
-    let morph = PartialTheoryMorphism {
+    PartialTheoryMorphism {
         source_count: classical.object_count,
         defined_on: [2, 0, 3, 1],
         image:      [2, 0, 3, 1],
-    };
+    }
+}
+
+public fn theory_translation_example() -> Bool {
+    let morph = example_translation();
 
     // Left Kan extension at target 2: smallest source index with image <= 2.
-    let lan_at_2 = left_kan_at(&morph, 2);   // = 0 (first match)
+    let lan_at_2 = left_kan_at(&morph, 2);
     // Right Kan extension at target 2: largest source index with image <= 2.
-    let ran_at_2 = right_kan_at(&morph, 2);  // = 2 (last match)
+    let ran_at_2 = right_kan_at(&morph, 2);
 
     // Obstruction: 6 - 4 = 2 classical formulas not mapped.
     let obs = obstruction_count(&morph);     // = 2
@@ -4550,12 +4588,11 @@ public fn theory_translation_example() -> Bool {
 }
 
 theorem theory_translation_obstruction_is_two()
-    ensures 6 - 4 == 2
+    ensures obstruction_count(&example_translation()) == 2
     proof by auto;
 
-theorem left_kan_leq_right_kan()
-    // Left Kan extension value ≤ right Kan extension value at the same object.
-    ensures 0 <= 2
+theorem left_kan_leq_right_kan(t: Int)
+    ensures left_kan_at(&example_translation(), t) <= right_kan_at(&example_translation(), t)
     proof by auto;
 
 // =============================================================================
@@ -4645,8 +4682,7 @@ theorem coherent_triangle_is_coherent()
     proof by auto;
 
 theorem incoherent_triangle_detected()
-    // The violation index 1 is non-negative, confirming detection.
-    ensures 1 >= 0
+    ensures incoherent_triangle_example()
     proof by auto;
 
 // =============================================================================
@@ -4916,11 +4952,11 @@ theorem comm_operad_action_is_trivial()
     proof by auto;
 
 theorem assoc_algebra_sum_is_six()
-    ensures 1 + 2 + 3 == 6
+    ensures IntAddMonoidAlgebra.structure_map(&3, [1, 2, 3]) == 6
     proof by auto;
 
 theorem comm_algebra_is_symmetric()
-    ensures 3 + 5 == 5 + 3
+    ensures comm_algebra_symmetry_example()
     proof by auto;
 
 // =============================================================================
@@ -5049,30 +5085,23 @@ public fn flat_comonad_example() -> Bool {
     epsilon_delta_x.components == flat(&x).components
 }
 
-theorem flat_sharp_unit_is_identity()
-    // η_X: X → ♯X sends components to components unchanged.
-    ensures 3 == 3
+theorem flat_sharp_unit_is_identity(x: CohesiveSpace)
+    ensures sharp_unit(&x).components == x.components
     proof by auto;
 
-theorem flat_counit_is_identity()
-    // ε_X: ♭X → X sends components to components unchanged.
-    ensures 3 == 3
+theorem flat_counit_is_identity(x: CohesiveSpace)
+    ensures flat_counit(&x).components == x.components
     proof by auto;
 
-theorem shape_is_idempotent_extended()
-    // Π(Π(X)) = Π(X): shape applied twice equals shape applied once.
-    ensures 5 == 5
+theorem shape_is_idempotent_extended(x: CohesiveSpace)
+    ensures shape(&shape(&x)).components == shape(&x).components
     proof by auto;
 
-theorem flat_comonad_counit_after_comult_is_id()
-    // Comonad law: ε ∘ δ = id on component count.
-    ensures 7 == 7
+theorem flat_comonad_counit_after_comult_is_id(x: CohesiveSpace)
+    ensures flat_counit(&flat(&flat(&x))).components == flat(&x).components
     proof by auto;
 
-theorem flat_and_sharp_agree_on_discrete_spaces()
-    // In the discrete model ♭X.components = ♯X.components for all X.
-    // The discrete-modality identity is observable as 3 == 3 (the
-    // components count stays unchanged across the two modal images).
-    ensures 3 == 3
+theorem flat_and_sharp_agree_on_discrete_spaces(n: Int{>= 0})
+    ensures flat(&disc(n)).components == sharp(&disc(n)).components
     proof by auto;
 
