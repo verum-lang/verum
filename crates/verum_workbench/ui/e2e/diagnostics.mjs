@@ -527,6 +527,8 @@ try {
   assert.ok(await evaluate("findings().length === 1 && findings()[0] === fieldRow"));
   assert.equal(await evaluate("fieldRow.querySelector('.diagnostic-code-button').textContent"), 'E404');
   assert.equal(await evaluate("fieldRow.querySelector('.diagnostic-context').hidden"), true);
+  assert.equal(await evaluate("fieldRow.querySelector('.diagnostic-context').childElementCount"), 0);
+  assert.equal(await evaluate("fieldRow.querySelector('button[data-tooltip=\"Compiler details\"]').getAttribute('aria-controls') === fieldRow.querySelector('.diagnostic-context').id"), true);
   await evaluate("fieldRow.querySelector('button[data-tooltip=\"Compiler details\"]').click()");
   const review = "fieldRow.querySelector('.diagnostic-context:not([hidden]) button')";
   assert.equal(await evaluate(review + '.textContent'), title);

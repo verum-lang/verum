@@ -1,4 +1,4 @@
-import { m, t } from './i18n.ts';
+import { m, setText, t } from './i18n.ts';
 import { relativeVerumPath, type Receipt, type SourceMode } from './model.ts';
 import { fileName, parentPath, workspaceFilePath, workspacePath } from './project-tree.ts';
 
@@ -401,8 +401,15 @@ export function diagnosticContext(doc: Document, diagnostic: Diagnostic,
   if (!details.length) return null;
   const context = doc.createElement('dl');
   context.className = 'diagnostic-context';
+  fillDiagnosticContext(context, details, review);
+  return context;
+}
+
+export function fillDiagnosticContext(context: HTMLElement, details: ReturnType<typeof diagnosticDetails>,
+  review?: (fix: SuggestedEdit) => HTMLButtonElement) {
+  const doc = context.ownerDocument;
   for (const { title, lines, fixes } of details) {
-    const term = doc.createElement('dt'); term.textContent = t(title); context.append(term);
+    const term = doc.createElement('dt'); setText(term, title); context.append(term);
     for (const [index, message] of lines.entries()) {
       const detail = doc.createElement('dd');
       const fix = fixes?.[index];
@@ -414,7 +421,6 @@ export function diagnosticContext(doc: Document, diagnostic: Diagnostic,
       context.append(detail);
     }
   }
-  return context;
 }
 export type RecordMember = { name: string; selection_range: Range; annotation: { source: string; range: Range }; depends_on: number[] | null };
 export type ArchitectureAnnotation = {

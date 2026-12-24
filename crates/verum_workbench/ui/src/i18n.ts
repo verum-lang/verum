@@ -33,7 +33,7 @@ export const currentLocale = () => locale;
 export const t = (message: Content) => formatMessage(message, locale);
 export function setText(target: Node, content: Content) {
   // Bind the text leaf, never its container: labels may acquire inputs or buttons later.
-  const leaf = target.nodeType === Node.TEXT_NODE ? target : document.createTextNode('');
+  const leaf = target.nodeType === target.TEXT_NODE ? target : (target.ownerDocument ?? document).createTextNode('');
   if (leaf !== target) { target.textContent = ''; target.appendChild(leaf); }
   if (typeof content === 'string') textBindings.delete(leaf); else textBindings.set(leaf, content);
   leaf.textContent = t(content);

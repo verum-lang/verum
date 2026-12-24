@@ -1,5 +1,5 @@
 import { m, setAttribute, setText, t, type Content } from './i18n.ts';
-import { diagnosticDetails, formatRelatedLocation, type Diagnostic, type Position } from './language.ts';
+import { diagnosticDetails, fillDiagnosticContext, formatRelatedLocation, type Diagnostic, type Position, type SuggestedEdit } from './language.ts';
 import { workspaceFilePath } from './project-tree.ts';
 
 export const diagnosticLevels = ['Error', 'Warning', 'Information', 'Hint'] as const;
@@ -28,18 +28,37 @@ export function diagnosticFilter(query: string, level: number) {
 // Index once per analysis; filtering must not rebuild buttons or reorder findings.
 export function diagnosticRow(element: HTMLElement, entry: HTMLButtonElement, diagnostic: Diagnostic,
   path: string, local: boolean, workspaceRoot = '') {
+  const details = diagnosticDetails(diagnostic);
   const terms = [diagnosticPosition(diagnostic.range.start, path), diagnostic.code, diagnostic.message, diagnostic.source,
-    ...diagnosticDetails(diagnostic).flatMap(detail => detail.lines),
+    ...details.flatMap(detail => detail.lines),
     // Keep URI searches, but also match the decoded location displayed on the link.
     ...(diagnostic.relatedInformation ?? []).flatMap(({ message, location }) =>
       [message, location.uri, formatRelatedLocation(location.uri, location.range, path, workspaceRoot)])];
   // The editor treats missing severity as information.
   const severity = diagnostic.severity ?? 3;
   const level = diagnosticLevels[severity - 1] ? severity : 3;
-  return { element, entry, diagnostic, path, local, text: diagnosticText(terms), level, label: m(diagnosticLevels[level - 1]) };
+  return { element, entry, diagnostic, path, local, details, text: diagnosticText(terms), level, label: m(diagnosticLevels[level - 1]) };
 }
 
 type Row = ReturnType<typeof diagnosticRow>;
+
+// Keep a stable aria-controls target while collapsed. Only a checked user
+// action needs the DOM for compiler messages and suggested edits.
+export function diagnosticDisclosure(row: Row, review?: (fix: SuggestedEdit) => HTMLButtonElement) {
+  if (!row.details.length) return null;
+  const context = row.element.ownerDocument.createElement('dl');
+  context.className = 'diagnostic-context';
+  context.hidden = true;
+  return {
+    context,
+    toggle() {
+      if (!context.hasChildNodes()) fillDiagnosticContext(context, row.details, review);
+      context.hidden = !context.hidden;
+      return !context.hidden;
+    },
+  };
+}
+
 // Navigation may use the original URI. A clipboard location must instead be
 // relative to the workspace or disclose only its line and column.
 function reportPath(path: string, root: string): string {
@@ -63,7 +82,7 @@ export function diagnosticReport(row: Row, root: string): string {
   const { diagnostic, path, label } = row;
   return findingReport(path, root, {
     label, code: diagnostic.code, position: diagnostic.range.start, message: diagnostic.message,
-    details: diagnosticDetails(diagnostic), relatedInformation: diagnostic.relatedInformation,
+    details: row.details, relatedInformation: diagnostic.relatedInformation,
   });
 }
 

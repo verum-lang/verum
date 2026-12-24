@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { NodeFilter, parseHTML } from 'linkedom';
-import { diagnosticFilterControls, diagnosticRow, moduleDiagnosticFilters } from '../src/diagnostics.ts';
+import { diagnosticDisclosure, diagnosticFilterControls, diagnosticReport, diagnosticRow, moduleDiagnosticFilters } from '../src/diagnostics.ts';
 import { initializeLanguage, setAttribute, setLocale, t } from '../src/i18n.ts';
-import { diagnosticContext, diagnosticRelatedList, type Diagnostic } from '../src/language.ts';
+import { diagnosticRelatedList, type Diagnostic } from '../src/language.ts';
 
 const shell = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const range = { start: { line: 0, character: 1 }, end: { line: 0, character: 4 } };
@@ -45,15 +45,16 @@ function fixture() {
     entry.append(diagnostic.message);
     entry.addEventListener('click', () => navigated.push(path ?? 'src/main.vr'));
     element.append(entry);
-    const details = diagnosticContext(document, diagnostic);
     const owner = path ?? 'src/main.vr';
+    const item = diagnosticRow(element, entry, diagnostic, owner, path === undefined, '/root');
+    const disclosure = diagnosticDisclosure(item);
     const links = diagnosticRelatedList(document, diagnostic, {
       currentPath: owner, workspaceRoot: '/root', navigate: target => navigated.push(target.uri),
     });
-    if (details) element.append(details);
+    if (disclosure) element.append(disclosure.context);
     if (links) element.append(links);
     list.append(element);
-    return diagnosticRow(element, entry, diagnostic, owner, path === undefined, '/root');
+    return { ...item, disclosure };
   }
   const rows = [row(bad), row(warning), row(dependency, 'lib/dep.vr')];
   let current = true;
@@ -228,8 +229,64 @@ test('project search, severity and Escape cannot overwrite module filters or res
   assert.deepEqual(f.state.editor, []);
 });
 
+test('search and copy use collapsed evidence without building any hidden messages', () => {
+  const f = fixture();
+  assert.equal(f.rows[1].disclosure, null);
+  const issues = Array.from({ length: 200 }, (_, index) => f.row({
+    ...bad, data: { verum: { notes: ['expected Text'], help: ['use field ' + index] } },
+  }));
+  f.show(issues);
+  f.search('"use field 129" expected');
+  assert.equal(f.state.count, '1/200');
+  assert.deepEqual(f.state.editor, [issues[129].diagnostic]);
+  assert.match(diagnosticReport(issues[129], '/root'), /use field 129/);
+  assert.equal(f.list.querySelectorAll('dl[hidden]').length, 200);
+  assert.equal(f.list.querySelectorAll('dl *').length, 0);
+  assert.equal(issues[129].disclosure!.toggle(), true);
+  assert.equal(f.list.querySelectorAll('dd').length, 2);
+});
+
+test('a disclosure creates a local edit once and updates only labels when the language changes', () => {
+  const f = fixture();
+  const fix = { message: 'Try <b>x</b>', replacement: 'x', range };
+  const issue = { ...bad, data: { verum: { notes: ['Context'], suggestedFixes: [fix, { ...fix, uri: 'other.vr' }] } } };
+  const row = diagnosticRow(f.rows[0].element, f.rows[0].entry, issue, 'main.vr', true);
+  let created = 0;
+  const disclosure = diagnosticDisclosure(row, edit => {
+    assert.equal(edit, fix);
+    created++;
+    const button = document.createElement('button');
+    button.textContent = edit.message;
+    return button;
+  })!;
+  const { context } = disclosure;
+  row.element.append(context);
+  assert.equal(created, 0);
+  assert.ok(context.hidden);
+  try {
+    setLocale('ru');
+    assert.equal(disclosure.toggle(), true);
+    assert.equal(created, 1);
+    assert.equal(context.querySelector('dt')!.textContent, 'Контекст');
+    assert.equal(context.querySelector('dd')!.textContent, 'Context');
+    assert.equal(context.querySelector('b'), null);
+    const button = context.querySelector('button')!;
+    assert.equal(button.textContent, fix.message);
+    assert.equal(disclosure.toggle(), false);
+    assert.ok(context.hidden);
+    setLocale('en');
+    assert.equal(disclosure.toggle(), true);
+    assert.equal(context.querySelector('dt')!.textContent, 'Context');
+    assert.equal(context.querySelector('button'), button);
+    assert.equal(created, 1);
+  } finally {
+    setLocale('en');
+  }
+});
+
 test('filtering keeps expanded notes and related navigation with their parent and never parses markup', () => {
   const f = fixture();
+  f.rows[0].disclosure!.toggle();
   const details = f.list.querySelector('dl')!;
   const link = f.list.querySelector<HTMLButtonElement>('.diagnostic-related-item')!;
   f.search('.*');

@@ -9,9 +9,9 @@ import './style.css';
 import { historyRefresh, historyRows, visibleReceipts } from './receipt-history.ts';
 import './agent-reviews.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
-import { diagnosticCopyButton, diagnosticFilterControls, diagnosticLevels, diagnosticPosition, diagnosticRow, moduleDiagnosticFilters, visibleDiagnosticActions } from './diagnostics';
+import { diagnosticCopyButton, diagnosticDisclosure, diagnosticFilterControls, diagnosticLevels, diagnosticPosition, diagnosticRow, moduleDiagnosticFilters, visibleDiagnosticActions } from './diagnostics';
 import { lintCoverage, lintLevel, lintMessage, lintPage, lintReports, lintRow, type LintFile, type LintFinding, type LintReport } from './lint';
-import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, workspaceEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
+import { currentSuggestedAction, type CodeActionItem, type SuggestedEdit, diagnosticsAt, documentEditChanges, workspaceEditChanges, diagnosticCodeButton, stderrDiagnosticLinks, stderrSourceRange, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { inputAction, preconditionMessage, proofSourceRange } from './proof';
 import { proofInspector, proofReceiptsChanged, type ProofCard } from './proof-inspector';
 import { TacticDrafts } from './tactic-drafts';
@@ -1042,7 +1042,7 @@ function renderAnalysis(snapshot: Analysis) {
     setAttribute(marker, 'title', row.label);
     entry.append(marker, message, node('span', 'muted', diagnosticPosition(diagnostic.range.start, path)));
     const actionable = row.local && revision.path.endsWith('.vr');
-    const context = diagnosticContext(document, diagnostic, actionable ? fix =>
+    const disclosure = diagnosticDisclosure(row, actionable ? fix =>
       button(fix.message, checked(() => showCodeActions({ diagnostic, current, fix })), 'diagnostic-related') : undefined);
     const codeButton = diagnostic.code != null
       ? diagnosticCodeButton(document, diagnostic.code, checked(explainDiagnostic))
@@ -1057,11 +1057,11 @@ function renderAnalysis(snapshot: Analysis) {
       group.append(actions);
     }
     group.append(diagnosticCopyButton(row, workspaceRoot, { ...reportActions, current }));
-    if (context) {
-      context.id = `diagnostic-context-${contextIndex++}`; context.hidden = true;
+    if (disclosure) {
+      const { context } = disclosure;
+      context.id = `diagnostic-context-${contextIndex++}`;
       const toggle = iconButton('chevronRight', m('Compiler details'), checked(() => {
-        context.hidden = !context.hidden;
-        toggle.setAttribute('aria-expanded', String(!context.hidden));
+        toggle.setAttribute('aria-expanded', String(disclosure.toggle()));
       }));
       toggle.setAttribute('aria-controls', context.id); toggle.setAttribute('aria-expanded', 'false');
       setAttribute(toggle, 'aria-label', m('Compiler details for {message}', { message: diagnostic.message }));
