@@ -529,6 +529,7 @@ fn discover_source_files() -> List<PathBuf> {
         }
     }
 
+    sources.sort();
     sources
 }
 
@@ -550,6 +551,164 @@ fn collect_vr_files(dir: &PathBuf, out: &mut List<PathBuf>) {
 // Real verification via VerifyCommand (verification engine available)
 // ---------------------------------------------------------------------------
 
+/// Per-file outcome returned by `verify_file_proof_detailed` (T5972).
+struct FileProofOutcome {
+    outcome: std::result::Result<bool, String>,
+    status: &'static str,
+    elapsed: Duration,
+    error: Option<String>,
+    #[cfg(feature = "verification")]
+    report: Option<verum_compiler::verify_cmd::VerificationReportJson>,
+}
+
+/// Per-file entry in an aggregated multi-file project verification export (T5972).
+#[derive(Debug, Clone, serde::Serialize)]
+struct ProjectFileVerificationJson {
+    path: String,
+    status: String,
+    elapsed_secs: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[cfg(feature = "verification")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report: Option<verum_compiler::verify_cmd::VerificationReportJson>,
+}
+
+/// Aggregated multi-file project verification JSON report (T5972).
+/// Preserves every input file's individual verdict, elapsed time, error, and
+/// per-function report instead of letting each file overwrite the previous one.
+#[derive(Debug, Clone, serde::Serialize)]
+struct ProjectVerificationReportJson {
+    mode: String,
+    total_files: usize,
+    files_verified: usize,
+    files_failed: usize,
+    files_skipped: usize,
+    total_functions: usize,
+    proved: usize,
+    no_obligations: usize,
+    tactic_checked: usize,
+    assumed: usize,
+    admitted: usize,
+    failed: usize,
+    timeout: usize,
+    skipped: usize,
+    total_time_secs: f64,
+    files: Vec<ProjectFileVerificationJson>,
+}
+
+impl ProjectVerificationReportJson {
+    fn from_files(
+        mode: &str,
+        files: Vec<ProjectFileVerificationJson>,
+        total_time: Duration,
+    ) -> Self {
+        let mut total_functions = 0usize;
+        let mut proved = 0usize;
+        let mut no_obligations = 0usize;
+        let mut tactic_checked = 0usize;
+        let mut assumed = 0usize;
+        let mut admitted = 0usize;
+        let mut failed = 0usize;
+        let mut timeout = 0usize;
+        let mut skipped = 0usize;
+        let mut files_verified = 0usize;
+        let mut files_failed = 0usize;
+        let mut files_skipped = 0usize;
+
+        for entry in &files {
+            match entry.status.as_str() {
+                "verified" => files_verified += 1,
+                "skipped_budget" => files_skipped += 1,
+                _ => files_failed += 1,
+            }
+            #[cfg(feature = "verification")]
+            if let Some(ref rep) = entry.report {
+                total_functions += rep.total_functions;
+                proved += rep.proved;
+                no_obligations += rep.no_obligations;
+                tactic_checked += rep.tactic_checked;
+                assumed += rep.assumed;
+                admitted += rep.admitted;
+                failed += rep.failed;
+                timeout += rep.timeout;
+                skipped += rep.skipped;
+            }
+        }
+
+        Self {
+            mode: mode.to_string(),
+            total_files: files.len(),
+            files_verified,
+            files_failed,
+            files_skipped,
+            total_functions,
+            proved,
+            no_obligations,
+            tactic_checked,
+            assumed,
+            admitted,
+            failed,
+            timeout,
+            skipped,
+            total_time_secs: total_time.as_secs_f64(),
+            files,
+        }
+    }
+}
+
+fn validate_project_export_path(
+    export_path: &std::path::Path,
+    sources: &[PathBuf],
+) -> Result<()> {
+    if let Ok(target) = export_path.canonicalize() {
+        for source in sources {
+            if source.canonicalize().is_ok_and(|src| src == target) {
+                return Err(CliError::Custom(format!(
+                    "Choose an --export path different from source file {}",
+                    source.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_project_export_json(
+    export_path: &std::path::Path,
+    report: &ProjectVerificationReportJson,
+) -> Result<()> {
+    use std::io::Write;
+    let json_str = serde_json::to_string_pretty(report)
+        .map_err(|e| CliError::Custom(format!("Failed to serialize verification report: {e}")))?;
+    let parent = export_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+        CliError::Custom(format!(
+            "Failed to create temporary file for {}: {e}",
+            export_path.display()
+        ))
+    })?;
+    file.write_all(json_str.as_bytes()).map_err(|e| {
+        CliError::Custom(format!("Failed to write {}: {e}", export_path.display()))
+    })?;
+    file.persist(export_path).map_err(|e| {
+        CliError::Custom(format!(
+            "Failed to publish {}: {}",
+            export_path.display(),
+            e.error
+        ))
+    })?;
+    println!(
+        "Exported project verification report ({} file(s)) to: {}",
+        report.total_files,
+        export_path.display()
+    );
+    Ok(())
+}
+
 /// Run verification on a single file using Verum's formal verification engine.
 ///
 /// Uses `verum_compiler::verify_cmd::VerifyCommand` which:
@@ -566,8 +725,14 @@ fn verify_file_proof(
     backend: SolverChoice,
     profile: &ProfileConfig,
     strategy: verum_compiler::VerifyStrategy,
-) -> std::result::Result<bool, String> {
+) -> FileProofOutcome {
     use verum_compiler::verify_cmd::VerifyCommand;
+
+    let mut obs = profile.observation_options();
+    // Multi-file project drivers aggregate all file reports into a single
+    // atomic JSON export instead of letting each file overwrite `export_path` (T5972).
+    obs.export_verification_json = false;
+    obs.verification_json_path = None;
 
     let options = CompilerOptions {
         input: path.clone(),
@@ -588,24 +753,51 @@ fn verify_file_proof(
         closure_cache_enabled: profile.closure_cache_enabled
             || profile.closure_cache_root.is_some(),
         closure_cache_root: profile.closure_cache_root.clone(),
-        ..profile.observation_options()
+        ..obs
     };
 
+    let started = Instant::now();
     let mut session = Session::new(options);
     let verify_cmd = VerifyCommand::new(&mut session);
+    let (report, run_result) = verify_cmd.run_with_report(None);
+    let elapsed = started.elapsed();
 
-    match verify_cmd.run(None) {
-        Ok(()) => Ok(true),
+    match run_result {
+        Ok(()) => FileProofOutcome {
+            outcome: Ok(true),
+            status: "verified",
+            elapsed,
+            error: None,
+            report,
+        },
         Err(e) => {
             let msg = e.to_string();
-            if msg.contains("Verification failed") {
+            let status = if msg.contains("timed out")
+                || report.as_ref().is_some_and(|r| r.timeout > 0)
+            {
+                "timeout"
+            } else if msg.contains("Verification failed") {
+                "failed"
+            } else if msg.contains("without a completed proof") {
+                "incomplete"
+            } else {
+                "error"
+            };
+            let outcome = if msg.contains("Verification failed") {
                 Ok(false)
             } else if msg.contains("budget exceeded") {
                 // Surface the budget violation as a hard failure so the shell
                 // exit code reflects it — CI pipelines depend on this.
                 Err(format!("verification budget exceeded: {}", msg))
             } else {
-                Err(msg)
+                Err(msg.clone())
+            };
+            FileProofOutcome {
+                outcome,
+                status,
+                elapsed,
+                error: Some(msg),
+                report,
             }
         }
     }
@@ -621,7 +813,7 @@ fn verify_file_proof(
     _backend: SolverChoice,
     _profile: &ProfileConfig,
     _strategy: verum_compiler::VerifyStrategy,
-) -> std::result::Result<bool, String> {
+) -> FileProofOutcome {
     // Without the verification feature, run type-checking only
     let options = CompilerOptions {
         input: path.clone(),
@@ -632,12 +824,26 @@ fn verify_file_proof(
         ..Default::default()
     };
 
+    let started = Instant::now();
     let mut session = Session::new(options);
     let mut pipeline = CompilationPipeline::new(&mut session);
 
     match pipeline.run_check_only() {
-        Ok(()) => Ok(true),
-        Err(e) => Err(e.to_string()),
+        Ok(()) => FileProofOutcome {
+            outcome: Ok(true),
+            status: "verified",
+            elapsed: started.elapsed(),
+            error: None,
+        },
+        Err(e) => {
+            let msg = e.to_string();
+            FileProofOutcome {
+                outcome: Err(msg.clone()),
+                status: "error",
+                elapsed: started.elapsed(),
+                error: Some(msg),
+            }
+        }
     }
 }
 
@@ -686,8 +892,16 @@ fn execute_proof_mode(
     ui::step("Scanning project for source files");
 
     let sources = discover_source_files();
+    if let Some(ref export_path) = profile.export_path {
+        validate_project_export_path(export_path, &sources)?;
+    }
     if sources.is_empty() {
         ui::warn("No .vr source files found in project");
+        if let Some(ref export_path) = profile.export_path {
+            let aggregated =
+                ProjectVerificationReportJson::from_files("proof", Vec::new(), Duration::ZERO);
+            write_project_export_json(export_path, &aggregated)?;
+        }
         return Ok(VerificationStats::default());
     }
 
@@ -695,6 +909,7 @@ fn execute_proof_mode(
     println!();
 
     let mut stats = VerificationStats::default();
+    let mut file_reports: Vec<ProjectFileVerificationJson> = Vec::with_capacity(sources.len());
     let overall_start = Instant::now();
 
     // Per-project budget accounting (spec §1.2 / §1.4): if the user passed
@@ -704,7 +919,7 @@ fn execute_proof_mode(
     let project_budget = profile.budget;
     let mut stopped_on_budget = false;
 
-    for source in &sources {
+    for (idx, source) in sources.iter().enumerate() {
         // Per-file budget: shrink the compiler-side budget to whatever
         // remains in the project budget, so even a single file can't blow
         // past the total.
@@ -717,8 +932,18 @@ fn execute_proof_mode(
                     "Verification budget exhausted after {:.2}s — skipping remaining \
                      {} file(s).",
                     elapsed.as_secs_f64(),
-                    sources.len() - stats.total_files,
+                    sources.len() - idx,
                 ));
+                for remaining in sources.iter().skip(idx) {
+                    file_reports.push(ProjectFileVerificationJson {
+                        path: remaining.display().to_string(),
+                        status: "skipped_budget".to_string(),
+                        elapsed_secs: 0.0,
+                        error: Some("skipped: project verification budget exhausted".to_string()),
+                        #[cfg(feature = "verification")]
+                        report: None,
+                    });
+                }
                 break;
             }
             per_file_profile.budget = Some(budget - elapsed);
@@ -727,17 +952,17 @@ fn execute_proof_mode(
         let display_path = source.display().to_string();
         stats.total_files += 1;
 
-        let file_start = Instant::now();
-        match verify_file_proof(
+        let file_result = verify_file_proof(
             source,
             timeout,
             show_cost,
             backend,
             &per_file_profile,
             strategy,
-        ) {
+        );
+        let elapsed = file_result.elapsed;
+        match &file_result.outcome {
             Ok(true) => {
-                let elapsed = file_start.elapsed();
                 stats.files_verified += 1;
                 println!(
                     "  {} {} {:.2}s",
@@ -747,7 +972,6 @@ fn execute_proof_mode(
                 );
             }
             Ok(false) => {
-                let elapsed = file_start.elapsed();
                 stats.files_failed += 1;
                 println!(
                     "  {} {} {:.2}s",
@@ -759,16 +983,31 @@ fn execute_proof_mode(
             Err(e) => {
                 stats.files_failed += 1;
                 println!(
-                    "  {} {} {}",
+                    "  {} {} {:.2}s {}",
                     "✗".red().bold(),
                     display_path.bold(),
+                    elapsed.as_secs_f64(),
                     format!("({})", e).dimmed()
                 );
             }
         }
+        file_reports.push(ProjectFileVerificationJson {
+            path: display_path,
+            status: file_result.status.to_string(),
+            elapsed_secs: elapsed.as_secs_f64(),
+            error: file_result.error,
+            #[cfg(feature = "verification")]
+            report: file_result.report,
+        });
     }
 
     stats.total_time = overall_start.elapsed();
+
+    if let Some(ref export_path) = profile.export_path {
+        let aggregated =
+            ProjectVerificationReportJson::from_files("proof", file_reports, stats.total_time);
+        write_project_export_json(export_path, &aggregated)?;
+    }
 
     // Surface the budget overshoot to callers. `execute` already returns
     // CliError::verification_failed on any files_failed > 0, but an empty
@@ -794,14 +1033,23 @@ fn execute_compare_mode(
     ui::step("Comparing runtime vs proof verification modes");
 
     let sources = discover_source_files();
+    if let Some(ref export_path) = profile.export_path {
+        validate_project_export_path(export_path, &sources)?;
+    }
     if sources.is_empty() {
         ui::warn("No .vr source files found in project");
+        if let Some(ref export_path) = profile.export_path {
+            let aggregated =
+                ProjectVerificationReportJson::from_files("compare", Vec::new(), Duration::ZERO);
+            write_project_export_json(export_path, &aggregated)?;
+        }
         return Ok(VerificationStats::default());
     }
 
     ui::step(&format!("Found {} source file(s)", sources.len()));
 
     let mut stats = VerificationStats::default();
+    let mut file_reports: Vec<ProjectFileVerificationJson> = Vec::with_capacity(sources.len());
     let overall_start = Instant::now();
 
     println!();
@@ -813,8 +1061,7 @@ fn execute_compare_mode(
         stats.total_files += 1;
 
         // Measure proof mode time
-        let proof_start = Instant::now();
-        let proof_ok = verify_file_proof(
+        let file_result = verify_file_proof(
             source,
             timeout,
             show_cost,
@@ -822,14 +1069,14 @@ fn execute_compare_mode(
             profile,
             verum_compiler::VerifyStrategy::Proof,
         );
-        let proof_time = proof_start.elapsed();
+        let proof_time = file_result.elapsed;
 
         // Measure check-only (runtime) time
         let check_start = Instant::now();
         let check_ok = verify_file_check_only(source);
         let check_time = check_start.elapsed();
 
-        let proof_succeeded = proof_ok.as_ref().map_or(false, |ok| *ok);
+        let proof_succeeded = file_result.outcome.as_ref().map_or(false, |ok| *ok);
         let check_succeeded = check_ok.as_ref().map_or(false, |ok| *ok);
 
         if proof_succeeded {
@@ -837,6 +1084,15 @@ fn execute_compare_mode(
         } else {
             stats.files_failed += 1;
         }
+
+        file_reports.push(ProjectFileVerificationJson {
+            path: display_path.clone(),
+            status: file_result.status.to_string(),
+            elapsed_secs: proof_time.as_secs_f64(),
+            error: file_result.error,
+            #[cfg(feature = "verification")]
+            report: file_result.report,
+        });
 
         let status_symbol = if proof_succeeded {
             "✓".green().bold()
@@ -881,6 +1137,11 @@ fn execute_compare_mode(
     }
 
     stats.total_time = overall_start.elapsed();
+    if let Some(ref export_path) = profile.export_path {
+        let aggregated =
+            ProjectVerificationReportJson::from_files("compare", file_reports, stats.total_time);
+        write_project_export_json(export_path, &aggregated)?;
+    }
     Ok(stats)
 }
 
@@ -975,7 +1236,9 @@ fn execute_interactive_impl(timeout: u64) -> Result<()> {
             SolverChoice::Auto,
             &ProfileConfig::default(),
             verum_compiler::VerifyStrategy::Proof,
-        ) {
+        )
+        .outcome
+        {
             Ok(false) => {
                 problem_files.push((display_path, "Verification failed".to_string()));
             }
@@ -1092,7 +1355,9 @@ fn investigate_file(path: &str, timeout: u64) {
         SolverChoice::Auto,
         &ProfileConfig::default(),
         verum_compiler::VerifyStrategy::Proof,
-    ) {
+    )
+    .outcome
+    {
         Ok(true) => {
             let elapsed = start.elapsed();
             ui::success(&format!(
