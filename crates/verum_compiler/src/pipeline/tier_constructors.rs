@@ -101,10 +101,10 @@ impl<'s> CompilationPipeline<'s> {
         let file_id = self.phase_load_source()?;
 
         // Phase 2: Parse
-        let module = self.phase_parse(file_id)?;
+        let mut module = self.phase_parse(file_id)?;
 
         // Phase 3: Type check
-        self.phase_type_check(&module)?;
+        let siblings = self.check_codegen_unit(&mut module)?;
 
         // Phase 4: Refinement verification (if enabled)
         if self.session.options().verify_mode.use_smt() {
@@ -115,7 +115,7 @@ impl<'s> CompilationPipeline<'s> {
         self.phase_cbgr_analysis(&module)?;
 
         // Phase 6: Compile AST to VBC
-        let vbc_module = self.compile_ast_to_vbc(&module)?;
+        let vbc_module = self.compile_ast_to_vbc(&module, siblings)?;
 
         // Phase 6.5: Compilation path analysis
         let target_config = PathTargetConfig::cpu_only(); // CPU-only for now
@@ -168,10 +168,10 @@ impl<'s> CompilationPipeline<'s> {
         let file_id = self.phase_load_source()?;
 
         // Phase 2: Parse
-        let module = self.phase_parse(file_id)?;
+        let mut module = self.phase_parse(file_id)?;
 
         // Phase 3: Type check
-        self.phase_type_check(&module)?;
+        let siblings = self.check_codegen_unit(&mut module)?;
 
         // Phase 4: Refinement verification (if enabled)
         if self.session.options().verify_mode.use_smt() {
@@ -182,7 +182,7 @@ impl<'s> CompilationPipeline<'s> {
         self.phase_cbgr_analysis(&module)?;
 
         // Phase 6: Compile AST to VBC
-        let vbc_module = self.compile_ast_to_vbc(&module)?;
+        let vbc_module = self.compile_ast_to_vbc(&module, siblings)?;
 
         // Phase 6.5: Compilation path analysis
         let target_config = PathTargetConfig::cpu_only(); // CPU-only for now

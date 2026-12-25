@@ -31,7 +31,13 @@ use verum_common::{List, Map, Maybe, Text};
 use verum_vbc::codegen::{CodegenConfig, TierContext, VbcCodegen};
 use verum_vbc::module::VbcModule;
 
-use super::CompilationPipeline;
+use super::{CompilationPipeline, compile_orchestration::CheckedSiblings};
+
+enum CodegenInputs<'a> {
+    Project(CheckedSiblings),
+    // Test units re-admit the unmodified composite source and siblings together.
+    TestUnit(&'a Module),
+}
 
 struct CodegenSources {
     entry: Module,
@@ -71,7 +77,7 @@ impl<'s> CompilationPipeline<'s> {
     fn materialize_codegen_sources(
         &self,
         entry: &Module,
-        original_entry: Option<&Module>,
+        mut inputs: CodegenInputs<'_>,
     ) -> Result<CodegenSources> {
         use crate::meta::const_lowering::ConstLowering;
         let target = self.session.cfg_evaluator().config().clone();
@@ -85,10 +91,21 @@ impl<'s> CompilationPipeline<'s> {
         )];
         for (owner, module) in &self.project_modules {
             if module.file_id == entry.file_id { continue; }
+            let body = match &mut inputs {
+                CodegenInputs::Project(checked) => checked.take(owner, module)?,
+                CodegenInputs::TestUnit(_) => module.as_ref().clone(),
+            };
             let owner = crate::owned_source_semantics::declared_owner(module, owner.as_str());
             units.push((owner.to_string(), self.session.get_source(module.file_id)
-                .map(|source| source.name.to_string()).unwrap_or_else(|| owner.to_string()), module.as_ref().clone()));
+                .map(|source| source.name.to_string()).unwrap_or_else(|| owner.to_string()), body));
         }
+        let original_entry = match inputs {
+            CodegenInputs::Project(checked) => {
+                checked.finish()?;
+                None
+            }
+            CodegenInputs::TestUnit(parsed) => Some(parsed),
+        };
         let refs: Vec<_> = units.iter().map(|(owner, path, module)| (owner.as_str(), path.as_str(), module)).collect();
         let mut units = crate::owned_source_semantics::prepare_source_roster(&refs, &target, self.session.language_features().meta.derive)?;
         let staged = units.iter().any(|(_, _, module)| ConstLowering::required(module));
@@ -154,7 +171,7 @@ impl<'s> CompilationPipeline<'s> {
         self.check_parsed_module(&mut checked)?;
         self.apply_resolved_call_targets(&mut checked);
         let CodegenSources { entry, siblings, owners } =
-            self.materialize_codegen_sources(&checked, Some(&parsed))?;
+            self.materialize_codegen_sources(&checked, CodegenInputs::TestUnit(&parsed))?;
         crate::single_module::compile_unit_with_stdlib(
             &entry, &siblings, &owners, CodegenConfig::new("test")
                 .with_target(self.session.target_config().clone())
@@ -163,11 +180,15 @@ impl<'s> CompilationPipeline<'s> {
         ).map(Arc::new)
     }
 
-    pub(super) fn compile_ast_to_vbc(&self, module: &Module) -> Result<Arc<VbcModule>> {
+    pub(super) fn compile_ast_to_vbc(
+        &self,
+        module: &Module,
+        siblings: CheckedSiblings,
+    ) -> Result<Arc<VbcModule>> {
         // This path can be entered in runtime-only mode. A staged computation
         // still requires original-source admission before its body is erased.
         let CodegenSources { entry: materialized, siblings: sibling_modules, owners } =
-            self.materialize_codegen_sources(module, None)?;
+            self.materialize_codegen_sources(module, CodegenInputs::Project(siblings))?;
         let module = &materialized;
         // Phase 4.4: Dependent-type verification at module boundary.
         // The `DependentVerifier` orchestrator dispatches accumulated
@@ -1314,3 +1335,7 @@ pub(crate) fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/checked_codegen_sources.rs"]
+mod checked_codegen_sources;

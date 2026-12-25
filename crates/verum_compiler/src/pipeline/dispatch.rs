@@ -256,10 +256,7 @@ impl<'s> CompilationPipeline<'s> {
         }
 
         // Phase 3: Type checking
-        self.phase_type_check(&module)?;
-        // Apply typechecker-resolved call targets to the AST so the
-        // VBC fast path in `compile_method_call` picks them up.
-        self.apply_resolved_call_targets(&mut module);
+        let siblings = self.check_codegen_unit(&mut module)?;
 
         // Phase 3b: Dependency analysis
         self.phase_dependency_analysis(&module)?;
@@ -275,7 +272,7 @@ impl<'s> CompilationPipeline<'s> {
         self.diagnostic_gate()?;
 
         // Phase 6: Interpretation
-        self.phase_interpret(&module)?;
+        self.phase_interpret(&module, siblings)?;
 
         let elapsed = start.elapsed();
         info!("Compilation completed in {:.2}s", elapsed.as_secs_f64());
@@ -726,13 +723,14 @@ impl<'s> CompilationPipeline<'s> {
         if trace { eprintln!("[run_interpreter] phase_safety_gate: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0); }
 
         // Type check unless in runtime-only mode
-        // Runtime mode skips static analysis for faster iteration
-        if self.session.options().verify_mode != VerifyMode::Runtime {
+        // Runtime mode skips static analysis for the entry. Its siblings
+        // are still checked independently; no entry evidence is inherited.
+        let siblings = if self.session.options().verify_mode != VerifyMode::Runtime {
             let t = std::time::Instant::now();
             let entry_tc = self.phase_type_check(&module);
             let sibling_tc = self.check_loaded_project_siblings(&module);
             entry_tc?;
-            sibling_tc?;
+            let siblings = sibling_tc?;
             // #91/#95 — apply the typechecker's resolution side-table
             // to the AST so the VBC compile_method_call fast path
             // can pick up `Expr::resolved_call_target` directly.
@@ -755,9 +753,10 @@ impl<'s> CompilationPipeline<'s> {
             // CBGR analysis
             self.phase_cbgr_analysis(&module)?;
             if trace { eprintln!("[run_interpreter] phase_cbgr_analysis: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0); }
+            siblings
         } else {
-            self.check_loaded_project_siblings(&module)?;
-        }
+            self.check_loaded_project_siblings(&module)?
+        };
 
         if std::env::var("VERUM_FULL_STDLIB").is_err() {
             self.clear_non_compilable_stdlib_modules(Some(&module));
@@ -768,7 +767,7 @@ impl<'s> CompilationPipeline<'s> {
         // Interpret and execute the module
         info!("Executing program...");
         let t = std::time::Instant::now();
-        self.phase_interpret_with_args(&module, args)?;
+        self.phase_interpret_with_args(&module, args, siblings)?;
         if trace {
             eprintln!("[run_interpreter] phase_interpret_with_args: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
             eprintln!("[run_interpreter] TOTAL: {:.2}ms", t_total.elapsed().as_secs_f64() * 1000.0);

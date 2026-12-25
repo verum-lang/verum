@@ -33,11 +33,11 @@ use verum_common::{List, Text};
 use verum_vbc::interpreter::Interpreter as VbcInterpreter;
 use verum_vbc::module::{FunctionId as VbcFunctionId, VbcModule};
 
-use super::{CompilationPipeline, TestExecutionResult};
+use super::{CompilationPipeline, TestExecutionResult, compile_orchestration::CheckedSiblings};
 
 impl<'s> CompilationPipeline<'s> {
     /// VBC-first architecture: AST → VBC Codegen → VBC Interpreter
-    pub(super) fn phase_interpret(&mut self, module: &Module) -> Result<()> {
+    pub(super) fn phase_interpret(&mut self, module: &Module, siblings: CheckedSiblings) -> Result<()> {
         let _bc = verum_error::breadcrumb::enter(
             "compiler.phase.interpret",
             self.session.options().input.display().to_string(),
@@ -78,7 +78,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Step 1: Compile AST to VBC
         let entry_name = self.project_main_name(module)?;
-        let vbc_module = self.compile_ast_to_vbc(module)?;
+        let vbc_module = self.compile_ast_to_vbc(module, siblings)?;
         if trace {
             eprintln!(
                 "[phase_interpret] compile_ast_to_vbc TOTAL: {:.2}ms",
@@ -270,6 +270,7 @@ impl<'s> CompilationPipeline<'s> {
         &mut self,
         module: &Module,
         args: List<Text>,
+        siblings: CheckedSiblings,
     ) -> Result<()> {
         debug!(
             "Interpreting module with {} args via VBC-first architecture",
@@ -277,7 +278,7 @@ impl<'s> CompilationPipeline<'s> {
         );
 
         if args.is_empty() {
-            return self.phase_interpret(module);
+            return self.phase_interpret(module, siblings);
         }
 
         // Two-path parity: run the same validation phases the no-args
@@ -290,7 +291,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Step 1: Compile AST to VBC
         let entry_name = self.project_main_name(module)?;
-        let vbc_module = self.compile_ast_to_vbc(module)?;
+        let vbc_module = self.compile_ast_to_vbc(module, siblings)?;
 
         // Capture for the script-mode persistent cache. The CLI runner
         // pulls this back via `Session::take_compiled_vbc()` after a
@@ -511,7 +512,8 @@ impl<'s> CompilationPipeline<'s> {
             "Phase 5 starting (interpret_for_test): {:.2}s",
             start.elapsed().as_secs_f64()
         );
-        let result = self.phase_interpret_for_test(&module)?;
+        let siblings = self.check_loaded_project_siblings(&module)?;
+        let result = self.phase_interpret_for_test(&module, siblings)?;
 
         let elapsed = start.elapsed();
         debug!("Test execution completed in {:.2}s", elapsed.as_secs_f64());
@@ -533,6 +535,7 @@ impl<'s> CompilationPipeline<'s> {
     pub(super) fn phase_interpret_for_test(
         &mut self,
         module: &Module,
+        siblings: CheckedSiblings,
     ) -> Result<(String, String, i32)> {
         debug!("Interpreting module for test via VBC-first architecture");
 
@@ -550,7 +553,7 @@ impl<'s> CompilationPipeline<'s> {
         verum_vbc::reset_global_value_tables();
 
         // Step 1: Compile AST to VBC
-        let vbc_module = self.compile_ast_to_vbc(module)?;
+        let vbc_module = self.compile_ast_to_vbc(module, siblings)?;
 
         // Step 2: Create VBC interpreter with output capture enabled
         let mut interpreter = VbcInterpreter::new(vbc_module);
@@ -775,7 +778,7 @@ impl<'s> CompilationPipeline<'s> {
     #[cfg(feature = "aot")]
     fn compile_native_unit(
         &mut self,
-        module: Module,
+        mut module: Module,
         test_entry: Option<verum_ast::Span>,
         start: Instant,
     ) -> Result<PathBuf> {
@@ -845,10 +848,7 @@ impl<'s> CompilationPipeline<'s> {
         // Phase 3: Type check (uses self.modules for stdlib type/method registration)
         let _bc_tc = verum_error::breadcrumb::enter("compiler.phase.type_check", "");
         let t0 = Instant::now();
-        let entry_tc = self.phase_type_check(&module);
-        let sibling_tc = self.check_loaded_project_siblings(&module);
-        entry_tc?;
-        sibling_tc?;
+        let siblings = self.check_codegen_unit(&mut module)?;
         self.session
             .record_phase_metrics("Type Checking", t0.elapsed(), 0);
         drop(_bc_tc);
@@ -1064,7 +1064,7 @@ impl<'s> CompilationPipeline<'s> {
             self.session.options().input.display().to_string(),
         );
         let t0 = Instant::now();
-        let output_path = self.phase_generate_native(&module, test_entry)?;
+        let output_path = self.phase_generate_native(&module, test_entry, siblings)?;
         self.session
             .record_phase_metrics("Code Generation", t0.elapsed(), 0);
         drop(_bc_codegen);

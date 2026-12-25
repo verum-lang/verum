@@ -1,9 +1,11 @@
 use std::sync::Arc;
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering, target_settings::TargetSettings};
+use verum_common::List;
 use verum_fast_parser::Parser;
 use verum_llvm::{
     OptimizationLevel, context::Context, module::Linkage, passes::PassBuilderOptions,
 };
+use verum_types::TypeChecker;
 use verum_vbc::{
     codegen::VbcCodegen,
     interpreter::Interpreter,
@@ -64,7 +66,23 @@ fn source_queries_agree_in_vm_and_native_after_real_specialization() {
             && type_id<Tag<Word>>() != type_id<Tag<UInt64>>() { 73 } else { 19 } }
         fn feature_probe(name: Text) -> Bool { @intrinsic("target_has_feature", name) }
     "#;
-    let ast = Parser::new(source).parse_module().unwrap();
+    let mut ast = Parser::new(source).parse_module().unwrap();
+    // A parser-only image cannot supply the purity guarantees of either meta
+    // function. Check the original bodies and commit the resulting evidence
+    // to the same declarations that will be serialized and specialized.
+    let mut checker = TypeChecker::new();
+    checker.register_primitives();
+    checker.register_builtins();
+    let mut errors = List::new();
+    let declarations = checker.with_prepared_module(&ast, |checker| {
+        errors.extend(checker.check_prepared_module_bodies(&ast));
+    });
+    errors.extend(declarations);
+    errors.extend(checker.take_deferred_errors());
+    assert!(errors.is_empty(), "{errors:?}");
+    let diagnostics = checker.diagnostic_sources();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    checker.commit_resolved_call_targets(&mut ast);
     let original = VbcCodegen::new().compile_module(&ast).unwrap();
     let mut vbc = verum_vbc::deserialize::deserialize_module(
         &verum_vbc::serialize::serialize_module(&original).unwrap(),

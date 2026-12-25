@@ -124,6 +124,7 @@ impl<'s> CompilationPipeline<'s> {
         &mut self,
         module: &Module,
         test_entry: Option<verum_ast::Span>,
+        siblings: super::compile_orchestration::CheckedSiblings,
     ) -> Result<PathBuf> {
         info!("Generating native executable");
         let start = Instant::now();
@@ -233,7 +234,7 @@ impl<'s> CompilationPipeline<'s> {
         // This uses the same path as the interpreter, collecting stdlib imports
         // and resolving cross-module dependencies before compilation.
         let vbc_module = self
-            .compile_ast_to_vbc(module)
+            .compile_ast_to_vbc(module, siblings)
             .map_err(|e| anyhow::anyhow!("Failed to compile AST to VBC: {e:#}"))?;
 
         // Resolve the original declaration after module qualification.

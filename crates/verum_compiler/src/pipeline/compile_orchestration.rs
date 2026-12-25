@@ -38,6 +38,33 @@ use super::{
     CheckResult, CompilationMode, CompilationPipeline, CompilerPass,
 };
 
+/// A successful project check returns stamped copies for this lowering only.
+/// Never publish them in the session's parsed-source cache or use the entry
+/// checker's span tables on a sibling. The same path and file ID can name
+/// another revision by the time a consumer requests the body.
+#[derive(Default)]
+pub(super) struct CheckedSiblings {
+    bodies: Map<Text, (Arc<Module>, Module)>,
+}
+
+impl CheckedSiblings {
+    pub(super) fn take(&mut self, owner: &Text, parsed: &Arc<Module>) -> Result<Module> {
+        let Some((original, checked)) = self.bodies.remove(owner) else {
+            anyhow::bail!("missing checked sibling for {owner}");
+        };
+        anyhow::ensure!(
+            Arc::ptr_eq(&original, parsed),
+            "source changed after checking sibling {owner}"
+        );
+        Ok(checked)
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        anyhow::ensure!(self.bodies.is_empty(), "checked sibling missing from codegen inputs");
+        Ok(())
+    }
+}
+
 impl<'s> CompilationPipeline<'s> {
     /// Compile a string of source code (simple API)
     ///
@@ -57,7 +84,7 @@ impl<'s> CompilationPipeline<'s> {
             .context("Failed to load source string")?;
 
         // Parse
-        let module = self.phase_parse(file_id)?;
+        let mut module = self.phase_parse(file_id)?;
 
         let reachable = if std::env::var("VERUM_FULL_STDLIB").is_ok() {
             None
@@ -68,6 +95,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Type check
         self.phase_type_check(&module)?;
+        self.apply_resolved_call_targets(&mut module);
 
         // Dependency analysis (validates against target constraints)
         self.phase_dependency_analysis(&module)?;
@@ -83,7 +111,8 @@ impl<'s> CompilationPipeline<'s> {
         // Execution (if mode requires it)
         match self.mode {
             CompilationMode::Interpret => {
-                self.phase_interpret(&module)?;
+                let siblings = self.check_loaded_project_siblings(&module)?;
+                self.phase_interpret(&module, siblings)?;
             }
             CompilationMode::Check => {
                 info!("Check-only mode: skipping interpretation");
@@ -155,14 +184,13 @@ impl<'s> CompilationPipeline<'s> {
         }
         self.phase_safety_gate(&module)?;
         lap!(t, "safety gate");
-        self.phase_type_check(&module)?;
+        let siblings = self.check_codegen_unit(&mut module)?;
         lap!(t, "type check");
-        self.apply_resolved_call_targets(&mut module);
         self.phase_cbgr_analysis(&module)?;
         lap!(t, "cbgr analysis");
 
         // Codegen: AST → VBC with the embedded stdlib archive linked.
-        let vbc = self.compile_ast_to_vbc(&module)?;
+        let vbc = self.compile_ast_to_vbc(&module, siblings)?;
         lap!(t, "codegen + archive link");
         self.session.record_compiled_vbc(vbc.clone());
         Ok(vbc)
@@ -1562,6 +1590,17 @@ impl<'s> CompilationPipeline<'s> {
         Ok(result)
     }
 
+    /// Retain diagnostics from both entry and siblings, even if the entry
+    /// fails. Publish nothing until all the original source checks succeed.
+    pub(super) fn check_codegen_unit(&mut self, module: &mut Module) -> Result<CheckedSiblings> {
+        let entry = self.phase_type_check(module);
+        let siblings = self.check_loaded_project_siblings(module);
+        entry?;
+        let siblings = siblings?;
+        self.apply_resolved_call_targets(module);
+        Ok(siblings)
+    }
+
     /// Single-pass sibling typecheck for `run` / `run_interpreter` (T5583 / M3B-1).
     ///
     /// Replaces the duplicate throwaway `ensure_project_type_checked()` pre-pass
@@ -1574,9 +1613,10 @@ impl<'s> CompilationPipeline<'s> {
     ///
     /// Note: intentionally NOT named `phase_*` (see
     /// `scripts/ci/check_entry_points_agree_on_their_phases.py`).
-    pub(super) fn check_loaded_project_siblings(&mut self, entry: &Module) -> Result<()> {
+    pub(super) fn check_loaded_project_siblings(&mut self, entry: &Module) -> Result<CheckedSiblings> {
+        let mut checked = CheckedSiblings::default();
         if self.project_modules.is_empty() {
-            return Ok(());
+            return Ok(checked);
         }
 
         let mut siblings: Vec<(Text, Arc<Module>)> = self
@@ -1586,7 +1626,7 @@ impl<'s> CompilationPipeline<'s> {
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
         if siblings.is_empty() {
-            return Ok(());
+            return Ok(checked);
         }
         siblings.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
 
@@ -1835,13 +1875,20 @@ impl<'s> CompilationPipeline<'s> {
             }
             self.emit_checker_diagnostics(&mut checker);
             self.emit_deferred_type_errors(&mut checker);
+            if first_err.is_none() && !self.session.has_errors() {
+                // This checker still owns the table for exactly this AST.
+                // Keep the copy local until every sibling has succeeded.
+                let mut body = module.as_ref().clone();
+                checker.commit_resolved_call_targets(&mut body);
+                checked.bodies.insert(path.clone(), (Arc::clone(module), body));
+            }
         }
 
         if let Some(err) = first_err {
             return Err(err);
         }
         self.session.abort_if_errors()?;
-        Ok(())
+        Ok(checked)
     }
 }
 
