@@ -466,6 +466,47 @@ enum RedirectedMethod<'a> {
 }
 
 impl VbcCodegen {
+    /// Whether a simple scalar field can be emitted without a declaration
+    /// from the archive. This does not resolve a name or authorize a method
+    /// call. Explicit bindings retain their own members.
+    pub fn is_direct_numeric_field(owner: &str, member: &str) -> bool {
+        if type_names::is_pointer_width_integer_type(owner) {
+            return crate::type_layout::word_property(member).is_some();
+        }
+        type_names::is_numeric_type(owner)
+            && member.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+            && resolve_type_static_constant(owner, member)
+                .is_some_and(|value| (i64::MIN as i128..=u64::MAX as i128).contains(&value))
+    }
+
+    /// Distinguish an actual primitive owner from a coincidental spelling
+    /// before consulting unqualified constructor aliases or folding a count.
+    fn fixed_numeric_operand(
+        &self,
+        base: &Expr,
+        member: &str,
+        scope: Option<&str>,
+        inspect_runtime_bindings: bool,
+    ) -> Option<crate::types::TypeId> {
+        let ExprKind::Path(path) = &base.kind else { return None };
+        let owner = path.as_ident()?.as_str();
+        if type_names::is_pointer_width_integer_type(owner)
+            || !Self::is_direct_numeric_field(owner, member)
+            || (inspect_runtime_bindings && self.ctx.current_generic_param_ids.contains_key(owner))
+            || self.source_module_owners.is_module(
+                owner, scope.unwrap_or_default(), self.source_module_root(),
+            )
+        {
+            return None;
+        }
+        self.declaration_property_operand_in_scope(base, scope, inspect_runtime_bindings)?;
+        let id = crate::types::TypeId::from_well_known_scalar_name(
+            type_names::canonical_identity_name(owner),
+        )?;
+        let scope = scope.unwrap_or_else(|| self.lexical_type_scope());
+        (self.nominal_type_id_in_scope(owner, scope) == Some(id)).then_some(id)
+    }
+
     /// Writes a register to bytecode using variable-length encoding.
     /// Registers 0-127 use 1 byte, registers 128+ use 2 bytes.
     pub(crate) fn write_reg(output: &mut Vec<u8>, reg: u16) {
@@ -26350,14 +26391,13 @@ impl VbcCodegen {
                         Some(type_name),
                     );
                 }
-                // Fallback: try simple name for non-colliding variants.
-                // Same `!is_const` guard: the bare simple alias of a
-                // primitive const (`MIN`) is registered first-wins and must
-                // not be mistaken for a variant constructor.
-                if self
-                    .ctx
-                    .lookup_function_in_scope(field)
-                    .is_some_and(|fi| !fi.is_const)
+                // A bare variant called MIN must not capture Int.MIN when
+                // the optional archive alias for that constant is absent.
+                let numeric_owner = self.fixed_numeric_operand(
+                    base, field, self.current_count_module_scope(), true,
+                );
+                if numeric_owner.is_none()
+                    && self.ctx.lookup_function_in_scope(field).is_some_and(|fi| !fi.is_const)
                 {
                     return self.compile_variant_constructor_hinted(
                         field,
@@ -26368,6 +26408,7 @@ impl VbcCodegen {
                 // Before treating as variant, check if this is a type static constant
                 // (e.g., Duration.ZERO, Int.MAX where field is uppercase)
                 if is_type_name(type_name)
+                    && (numeric_owner.is_some() || !Self::is_direct_numeric_field(type_name, field))
                     && let Some(value) = resolve_type_static_constant(type_name, field)
                 {
                     // A folded scalar constant keeps its language declaration.
@@ -26388,9 +26429,7 @@ impl VbcCodegen {
                         self.ctx.declared_result_types.insert(span, Some(TypeRef::Concrete(declared)));
                     }
                     let result = self.ctx.alloc_temp();
-                    let is_float_type =
-                        matches!(type_name, "Float" | "Float32" | "Float64" | "f32" | "f64");
-                    if is_float_type && field != "BITS" {
+                    if type_names::is_float_type(type_name) && field != "BITS" {
                         let f = f64::from_bits(value as u64);
                         self.ctx.emit(Instruction::LoadF {
                             dst: result,
@@ -48258,7 +48297,24 @@ impl VbcCodegen {
             ExprKind::Path(_) | ExprKind::Field { .. } => {
                 let Some(name) = Self::constant_path(expr) else { return Ok(None) };
                 let Some(info) = self.scoped_constant_binding(&name, scope, bindings, inspect_runtime_bindings)
-                else { return Ok(None) };
+                else {
+                    // Int limits and bit counts in array extents and exported
+                    // constants remain evaluable without a baked declaration.
+                    // A float payload or an unsigned value outside i64 cannot
+                    // be reinterpreted as an integer count.
+                    if let ExprKind::Field { expr: base, field } = &expr.kind
+                        && let ExprKind::Path(path) = &base.kind
+                        && let Some(owner) = path.as_ident().map(|id| id.as_str())
+                        && let Some(id) = self.fixed_numeric_operand(
+                            base, field.as_str(), scope, inspect_runtime_bindings,
+                        )
+                        && (id.is_integer() || field.as_str() == "BITS")
+                    {
+                        return Ok(resolve_type_static_constant(owner, field.as_str())
+                            .and_then(|value| i64::try_from(value).ok()).map(Scalar::Int));
+                    }
+                    return Ok(None);
+                };
                 // Source initializers retain their scalar type and checked
                 // intermediates. A legacy inline integer carrier alone loses
                 // Bool and may have been extracted through an unsupported call.

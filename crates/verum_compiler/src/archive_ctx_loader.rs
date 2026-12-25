@@ -5666,6 +5666,9 @@ pub(crate) struct Harvest {
     /// Only free function calls in this lexical module are shadowed. A
     /// sibling module, selector or qualified call has independent ownership.
     local_functions: Option<verum_common::Shared<verum_common::Set<verum_common::Text>>>,
+    /// Explicit mounts can give a numeric spelling a different meaning.
+    /// Keep these references separate until all mounts are known.
+    numeric_uses: verum_common::Set<(verum_common::Text, Option<verum_common::Text>)>,
     /// Unqualified references and explicitly qualified paths.
     names: HashSet<String>,
     /// A binding shadows a value but never a selector on a receiver.
@@ -5714,6 +5717,20 @@ impl Harvest {
         HashSet<String>,
         verum_common::Set<verum_common::Text>,
     ) {
+        // A scalar-looking alias still activates the real provider. Check
+        // before expanding private mounts, regardless of source order.
+        for (owner, field) in self.numeric_uses {
+            if self.names.contains(owner.as_str())
+                || self.deferred_mounts.iter().any(|(binding, _)| binding == &owner)
+            {
+                if let Some(field) = field {
+                    self.names.insert(format!("{owner}.{field}"));
+                    self.names.insert(field.into_string());
+                } else {
+                    self.names.insert(owner.into_string());
+                }
+            }
+        }
         if !self.deferred_mounts.is_empty() {
             let eager = std::env::var_os("VERUM_EAGER_UNUSED_MOUNTS").is_some();
             if eager {
@@ -5907,6 +5924,7 @@ fn harvest_names_in_function(
     }
     out.names.extend(local.names.into_iter().filter(|name| !bound.contains(name)));
     out.selectors.extend(local.selectors);
+    out.numeric_uses.extend(local.numeric_uses);
     out.deferred_mounts.extend(local.deferred_mounts);
     out.glob_modules.extend(local.glob_modules);
 }
@@ -6524,26 +6542,18 @@ fn harvest_names_in_expr(
             }
         }
         ExprKind::Field { expr, field } => {
-            // These source declarations are lowered by the target layout
-            // resolver. Neither MIN/MAX/BITS nor the host archive's 64-bit
-            // constants implement a target word property.
-            if matches!(&expr.kind, ExprKind::Path(path)
-                if path.as_ident().is_some_and(|id| verum_common::well_known_types::type_names::is_pointer_width_integer_type(id.as_str())))
-                && verum_vbc::type_layout::word_property(field.name.as_str()).is_some()
+            // Do not turn Int.MIN into archive roots "Int.MIN" and "MIN".
+            // VBC emits the scalar directly. A real associated constant,
+            // qualified path or variant must still retain its provider.
+            if let ExprKind::Path(path) = &expr.kind
+                && let Some(owner) = path.as_ident()
+                && verum_vbc::codegen::VbcCodegen::is_direct_numeric_field(
+                    owner.as_str(), field.as_str(),
+                )
             {
+                out.numeric_uses.insert((owner.name.clone(), Some(field.name.clone())));
                 return;
             }
-            // Harvest `<base>.<field>` for associated-const access like
-            // `Int.MIN` — mirrors the MethodCall arm's `Type.method`
-            // harvest above. Without this, a `Type.CONST` field access is
-            // NEVER added to the lazy archive load's `wanted` set, so the
-            // const's archive entry is never fetched; the use site then
-            // falls through to the garbage-tag variant-ctor synthesis in
-            // `compile_field_access` (observed: `Int.MIN` resolving to the
-            // unrelated SQL-lexer `KwAll` variant, its tag shifting with
-            // the interned-string layout). Harvest both the qualified
-            // `Type.CONST` form and the bare `CONST` simple alias.
-            //
             // The chain is harvested as ONE dotted name rather than link
             // by link. Recursing used to file every link as a candidate
             // symbol name, so `core.time.Duration.from_secs(30)`
@@ -6854,12 +6864,17 @@ fn harvest_names_in_type(
 ) {
     use verum_ast::ty::TypeKind;
     match &ty.kind {
-        // Word types parse as paths, unlike Int. A bare signature or
-        // annotation is not a request to load all the scalar's methods.
-        TypeKind::Path(path) if path.as_ident().is_some_and(|id|
-            verum_common::well_known_types::type_names::is_pointer_width_integer_type(id.as_str())
-        ) => {}
-        TypeKind::Path(path) => harvest_names_in_path(path, out),
+        // Sized numeric types parse as paths, unlike Int and Float. A bare
+        // annotation does not request all their associated methods.
+        TypeKind::Path(path) => {
+            if let Some(owner) = path.as_ident()
+                && verum_common::well_known_types::type_names::is_numeric_type(owner.as_str())
+            {
+                out.numeric_uses.insert((owner.name.clone(), None));
+            } else {
+                harvest_names_in_path(path, out);
+            }
+        }
         TypeKind::Generic { base, args } => {
             harvest_names_in_type(base, out);
             for ga in args.iter() {

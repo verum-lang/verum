@@ -178,3 +178,29 @@ fn mount_core_glob_with_list_matches_precise_mount_budget() {
         "mount core.*; kept {f_glob} fns vs {f_prec} for precise mount"
     );
 }
+
+#[test]
+fn numeric_fields_do_not_seed_unrelated_archive_initializers() {
+    let Some(cache) = shared_runtime_cache() else {
+        return;
+    };
+    let demand = |source: &str| {
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("numeric_fields"));
+        cache.apply_lazy_with_types(&mut cg, &parse_module(source), &[]).unwrap()
+    };
+    for source in [
+        "public fn main() -> Int { Int.MIN }",
+        "fn upper() -> UInt64 { UInt64.MAX } fn width() -> Int { UInt32.BITS }",
+        "fn epsilon() -> Float32 { Float32.EPSILON } fn pi() -> Float { Float.PI }",
+        "fn edge() -> ISize { ISize.MIN } public fn main() -> Int { edge() as Int }",
+    ] {
+        assert_eq!(demand(source), (0, 0), "{source}");
+    }
+    for source in [
+        "fn probe() -> Int { core.base.primitives.Int.MIN }",
+        "mount core.base.primitives.Int64 as UInt32; fn probe() -> UInt32 { UInt32.MAX }",
+        "fn probe(x: UInt32) -> UInt32 { x.wrapping_add(x) }",
+    ] {
+        assert_ne!(demand(source), (0, 0), "{source}");
+    }
+}

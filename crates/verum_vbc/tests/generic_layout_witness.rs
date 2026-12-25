@@ -637,6 +637,8 @@ fn declaration_properties_remain_available_to_constant_layouts() {
         ("type Cell is { first: Int, second: Int }; type Shape is [Byte; Cell.size]; fn probe() -> Int { Shape.size }", 16),
         ("type Cell is { first: Int, second: Int }; const CAP: Int = Cell.size; type Shape is [Byte; CAP]; fn probe() -> Int { Shape.size }", 16),
         ("type Shape is [Byte; Int.size]; fn probe() -> Int { Shape.size }", 8),
+        ("const CAP: Int = UInt32.BITS; type Shape is [Byte; CAP]; fn probe() -> Int { Shape.size }", 32),
+        ("const CAP: Int = Float64.BITS; type Shape is [Byte; CAP]; fn probe() -> Int { Shape.size }", 64),
     ] {
         assert_eq!(run(roundtrip(&compile(source)), "probe"), expected, "{source}");
     }
@@ -644,12 +646,18 @@ fn declaration_properties_remain_available_to_constant_layouts() {
 
 #[test]
 fn primitive_spelling_value_binding_keeps_its_fields() {
-    for property in ["size", "name", "bits", "id", "is_signed"] {
+    for property in ["size", "name", "bits", "id", "is_signed", "MIN", "MAX", "BITS"] {
         let source = format!(
             "type Cell is {{ {property}: Int }}; fn probe()->Int {{ let Int=Cell{{{property}:37}}; Int.{property} }}"
         );
         assert_eq!(run(roundtrip(&compile(&source)), "probe"), 37, "{property}");
     }
+}
+
+#[test]
+fn fixed_numeric_fields_outrank_unrelated_bare_variants() {
+    let source = "type Tag is MIN | MAX; fn probe() -> Int { Int.MIN }";
+    assert_eq!(run(roundtrip(&compile(source)), "probe"), i64::MIN);
 }
 
 #[test]
