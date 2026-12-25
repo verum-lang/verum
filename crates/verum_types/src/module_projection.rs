@@ -81,29 +81,40 @@ fn visibility(public: bool) -> Visibility {
     }
 }
 
-fn selected_modules_from_reexports(
-    module_reexports: &OrderedMap<Text, List<(Text, Text, Text)>>,
-    scope: Option<&Set<Text>>,
-) -> Option<Set<Text>> {
-    let mut selected = scope?.clone();
-    // Finite closure: umbrellas and explicit dependencies, never descendants
-    // selected by string prefix. No fixed depth cap is necessary.
-    loop {
-        let previous = selected.len();
-        for module in selected.clone() {
-            let mut prefix = module.as_str();
-            while let Some(cut) = prefix.rfind('.') {
-                prefix = &prefix[..cut];
-                selected.insert(prefix.into());
-            }
-            if let Some(exports) = module_reexports.get(&module) {
-                selected.extend(exports.iter().map(|(_, _, source)| source.clone()));
-            }
+fn selected_modules_from_reexports<'a>(
+    module_reexports: &'a OrderedMap<Text, List<(Text, Text, Text)>>,
+    scope: Option<&'a Set<Text>>,
+) -> Option<Set<&'a str>> {
+    use std::ops::Bound::Included;
+
+    // Only roots, explicit sources and their ancestors can enter the worklist.
+    // Mark on insertion so even a cycle or diamond visits each path once.
+    let mut pending: List<_> = scope?.iter().map(Text::as_str).collect();
+    let mut selected: Set<_> = pending.iter().copied().collect();
+    while let Some(module) = pending.pop() {
+        // Visit one parent at a time, including parents without an export row.
+        if let Some((parent, _)) = module.rsplit_once('.')
+            && selected.insert(parent)
+        {
+            pending.push(parent);
         }
-        if selected.len() == previous {
-            return Some(selected);
+        // OrderedMap::get requires an owned Text key. An exact borrowed range
+        // also accepts parent slices without allocating strings for them.
+        let mut row = module_reexports.range::<str, _>((Included(module), Included(module)));
+        if let Some((_, exports)) = row.next() {
+            for (_, _, source) in exports {
+                if selected.insert(source.as_str()) {
+                    pending.push(source.as_str());
+                }
+            }
         }
     }
+    Some(selected)
+}
+
+fn in_projection(module: &Text, selected: Option<&Set<&str>>) -> bool {
+    let path = module.as_str();
+    !path.is_empty() && selected.is_none_or(|paths| paths.contains(&path))
 }
 
 pub(crate) fn compute_surfaces(
@@ -111,8 +122,7 @@ pub(crate) fn compute_surfaces(
     scope: Option<&Set<Text>>,
 ) -> ModuleResult<ProjectedSurfaces> {
     let selected = selected_modules_from_reexports(&metadata.module_reexports, scope);
-    let in_scope =
-        |module: &Text| !module.is_empty() && selected.as_ref().is_none_or(|s| s.contains(module));
+    let in_scope = |module: &Text| in_projection(module, selected.as_ref());
     let mut surfaces = Surfaces::new();
     // Bare and qualified map keys are lookup aliases, not extra declarations.
     for descriptor in metadata.types.values() {
@@ -381,9 +391,7 @@ pub fn project_modules_from_index(
     }
     let dir = index.directory().expect("sharded index has directory");
     let selected = selected_modules_from_reexports(&dir.module_reexports, scope);
-    let in_scope = |module: &Text| {
-        !module.is_empty() && selected.as_ref().is_none_or(|s| s.contains(module))
-    };
+    let in_scope = |module: &Text| in_projection(module, selected.as_ref());
     let mut surfaces = ProjectedSurfaces::new();
     for (module, exports) in &dir.module_exports {
         if !in_scope(module) {
