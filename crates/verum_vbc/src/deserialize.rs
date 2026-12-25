@@ -93,19 +93,36 @@ struct ExtensionsData {
 /// (archives shared across processes, network-loaded modules, files
 /// edited by hand).
 pub fn deserialize_module(data: &[u8]) -> VbcResult<VbcModule> {
+ Ok(decode(data)?.0)
+}
+
+/// The private constructor binds callable and source type declaration
+/// checks to this exact module and its string table.
+/// No mutable access or reusable validity flag escapes to a caller.
+pub(crate) struct DecodedModule(VbcModule);
+
+impl DecodedModule {
+ pub(crate) fn module(&self) -> &VbcModule {
+  &self.0
+ }
+}
+
+fn decode(data: &[u8]) -> VbcResult<DecodedModule> {
  let mut deserializer = Deserializer::new(data);
  let mut module = deserializer.deserialize()?;
+ crate::callable_identity::validate_module(&module)
+     .map_err(|message| VbcError::Deserialization(message.into_string()))?;
+ crate::declaration_bindings_codec::validate_module(&module)
+     .map_err(|message| VbcError::Deserialization(message.into_string()))?;
  // T0144: the carried-fact band-resolution map is serde(skip) — a
  // deserialized module (script cache, cog artifacts) recomputes it
  // here so Tier-0 dispatch and AOT lowering resolve band ids the
  // same way a freshly-assembled module does. Unresolved leftovers
  // stay band-encoded and surface through the existing loud paths.
- crate::callable_identity::validate_module(&module)
-     .map_err(|message| VbcError::Deserialization(message.into_string()))?;
- crate::declaration_bindings_codec::validate_module(&module)
-     .map_err(|message| VbcError::Deserialization(message.into_string()))?;
+ // Only resolved_band_map changes here. Neither declaration check reads it.
+ // The validator independently verifies that map against declarations.
  let _unresolved = module.resolve_external_bands();
- Ok(module)
+ Ok(DecodedModule(module))
 }
 
 /// Deserializes a VBC module from binary data **and** runs the
@@ -115,7 +132,7 @@ pub fn deserialize_module(data: &[u8]) -> VbcResult<VbcModule> {
 /// This is the architectural defense for loading bytecode that may
 /// not have come from a trusted source — it does, in order:
 ///
-/// 1. **Structural decode** via `deserialize_module`.
+/// 1. **Structural decode** as in [`deserialize_module`].
 /// 2. **Content-hash verification**: recompute `blake3(data[HEADER_SIZE..])`
 /// and compare its first 8 bytes to the header's
 /// `content_hash`. Pre-fix the field was COMPUTED at
@@ -153,10 +170,14 @@ pub fn deserialize_archive_member_validated(data: &[u8]) -> VbcResult<VbcModule>
 /// Structural decode and both inner fingerprints, shared by diagnostic
 /// inspection, archive loading and executable validation.
 pub(crate) fn deserialize_with_verified_hashes(data: &[u8]) -> VbcResult<VbcModule> {
- let module = deserialize_module(data)?;
- verify_content_hash(data, module.header.content_hash)?;
- verify_dependency_hash(&module)?;
- Ok(module)
+ Ok(decode_verified(data)?.0)
+}
+
+fn decode_verified(data: &[u8]) -> VbcResult<DecodedModule> {
+ let decoded = decode(data)?;
+ verify_content_hash(data, decoded.module().header.content_hash)?;
+ verify_dependency_hash(decoded.module())?;
+ Ok(decoded)
 }
 
 /// Variant of [`deserialize_module_validated`] that honors
@@ -181,15 +202,15 @@ pub fn deserialize_module_validated_with_options(
  data: &[u8],
  options: &crate::validate::ValidationOptions,
 ) -> VbcResult<VbcModule> {
- let module = if options.skip_hash_check {
- deserialize_module(data)?
+ let decoded = if options.skip_hash_check {
+  decode(data)?
  } else {
- deserialize_with_verified_hashes(data)?
+  decode_verified(data)?
  };
  if !options.skip_bytecode_validation {
- crate::validate::validate_module_with_options(&module, options)?;
+  crate::validate::validate_decoded_module(&decoded, options)?;
  }
- Ok(module)
+ Ok(decoded.0)
 }
 
 /// Verifies the content hash carried by the VBC header against a
@@ -463,6 +484,11 @@ impl<'a> Deserializer<'a> {
  ExtensionsData::default()
  };
 
+ let (global_ctors, global_dtors, context_names, field_id_to_name, type_field_layouts, user_function_start) =
+     extensions.module_tables.unwrap_or_default();
+ let (cfg_keys, function_variants, theorems, discharge_receipts) =
+     extensions.module_tables2.unwrap_or_default();
+
  Ok(VbcModule {
      type_identities: Default::default(),
  header,
@@ -490,62 +516,17 @@ impl<'a> Deserializer<'a> {
  distribution: extensions.distribution,
  autodiff_graph: extensions.autodiff_graph,
  mlir_hints: extensions.mlir_hints,
- global_ctors: extensions
-                .module_tables
-                .as_ref()
-                .map(|m| m.0.clone())
-                .unwrap_or_default(),
- global_dtors: extensions
-                .module_tables
-                .as_ref()
-                .map(|m| m.1.clone())
-                .unwrap_or_default(),
- context_names: extensions
-                .module_tables
-                .as_ref()
-                .map(|m| m.2.clone())
-                .unwrap_or_default(),
- field_id_to_name: extensions
-                .module_tables
-                .as_ref()
-                .map(|m| m.3.clone())
-                .unwrap_or_default(),
- type_field_layouts: extensions
-                .module_tables
-                .as_ref()
-                .map(|m| m.4.clone())
-                .unwrap_or_default(),
- user_function_start: extensions
-                .module_tables
-                .as_ref()
-                .map(|m| m.5)
-                .unwrap_or(0),
- // Phase 3 (precompile-stdlib epic) — empty by default; the
- // legacy binary deserializer doesn't yet read the new sections.
- // Phase 4/5 add a parallel `.vbca` deserializer that populates
- // these via a sectioned format. Until then, legacy `.vbc` files
- // round-trip as universal-only.
- cfg_keys: extensions
-                .module_tables2
-                .as_ref()
-                .map(|m| m.0.clone())
-                .unwrap_or_default(),
- function_variants: extensions
-                .module_tables2
-                .as_ref()
-                .map(|m| m.1.clone())
-                .unwrap_or_default(),
- theorems: extensions
-                .module_tables2
-                .as_ref()
-                .map(|m| m.2.clone())
-                .unwrap_or_default(),
+ global_ctors,
+ global_dtors,
+ context_names,
+ field_id_to_name,
+ type_field_layouts,
+ user_function_start,
+ cfg_keys,
+ function_variants,
+ theorems,
  framework_provenance: crate::module::FrameworkProvenance::default(),
- discharge_receipts: extensions
-                .module_tables2
-                .as_ref()
-                .map(|m| m.3.clone())
-                .unwrap_or_default(),
+ discharge_receipts,
  external_function_names: extensions.external_function_names,
  // Task #11 Phase 3 — populated from the optional trailing
  // mount_aliases record in the extensions region, or empty

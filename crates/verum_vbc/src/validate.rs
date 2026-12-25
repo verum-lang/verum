@@ -19,7 +19,7 @@ use crate::instruction::{CbgrSubOpcode, Instruction, Reg, RegRange};
 use crate::module::{Constant, ExternalTarget, FunctionDescriptor, VbcModule};
 use crate::types::{TypeDescriptor, TypeId, TypeRef};
 use std::collections::HashMap;
-use verum_common::Map;
+use verum_common::{List, Map};
 
 /// Validation options.
 #[derive(Debug, Clone, Default)]
@@ -68,14 +68,26 @@ pub fn validate_module_with_options(
     module: &VbcModule,
     options: &ValidationOptions,
 ) -> VbcResult<()> {
-    let mut validator = Validator::new(module, options, Unit::Executable);
-    validator.validate()
+    Validator::new(Input::Existing(module), options, Unit::Executable).validate()
+}
+
+/// Only the decoder can supply this immutable, identity-checked input.
+pub(crate) fn validate_decoded_module(
+    decoded: &crate::deserialize::DecodedModule,
+    options: &ValidationOptions,
+) -> VbcResult<()> {
+    Validator::new(Input::Decoded(decoded), options, Unit::Executable).validate()
 }
 
 /// Imports must have exactly one valid relocation record. Only the linker
 /// can bind them. Executable validation still requires concrete definitions.
 pub(crate) fn validate_archive_member(module: &VbcModule) -> VbcResult<()> {
-    Validator::new(module, &ValidationOptions::strict(), Unit::ArchiveMember).validate()
+    Validator::new(Input::Existing(module), &ValidationOptions::strict(), Unit::ArchiveMember).validate()
+}
+
+enum Input<'a> {
+    Existing(&'a VbcModule),
+    Decoded(&'a crate::deserialize::DecodedModule),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,10 +116,23 @@ fn verified_call_targets(module: &VbcModule, unit: Unit) -> Map<u32, ExternalTar
 /// VBC module validator.
 struct Validator<'a> {
     unit: Unit,
+    needs_declaration_checks: bool,
     call_targets: Map<u32, ExternalTarget>,
     module: &'a VbcModule,
     options: &'a ValidationOptions,
     errors: Vec<VbcError>,
+}
+
+/// Render a location only if an operand fails validation.
+struct InstructionSite {
+    function: u32,
+    offset: usize,
+}
+
+impl std::fmt::Display for InstructionSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "fn#{}@0x{:x}", self.function, self.offset)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -133,9 +158,14 @@ impl<'a> WitnessScope<'a> {
 
 impl<'a> Validator<'a> {
     /// Creates a new validator.
-    fn new(module: &'a VbcModule, options: &'a ValidationOptions, unit: Unit) -> Self {
+    fn new(input: Input<'a>, options: &'a ValidationOptions, unit: Unit) -> Self {
+        let (module, needs_declaration_checks) = match input {
+            Input::Existing(module) => (module, true),
+            Input::Decoded(decoded) => (decoded.module(), false),
+        };
         Self {
             module,
+            needs_declaration_checks,
             options,
             unit,
             call_targets: Map::new(),
@@ -256,7 +286,11 @@ impl<'a> Validator<'a> {
 
     /// Validates a single type descriptor.
     fn validate_type_descriptor(&mut self, desc: &TypeDescriptor, _index: usize) {
-        if let Err(reason) = crate::source_declaration_integrity::validate_type_descriptor(desc, &self.module.strings) {
+        // The decoder checked this exact descriptor and its string table.
+        // Module-wide references below still require independent validation.
+        if self.needs_declaration_checks
+            && let Err(reason) = crate::source_declaration_integrity::validate_type_descriptor(desc, &self.module.strings)
+        {
             self.errors.push(VbcError::Deserialization(reason.to_string()));
         }
         // Validate name reference
@@ -564,7 +598,9 @@ impl<'a> Validator<'a> {
 
     /// Validates all function descriptors.
     fn validate_functions(&mut self) {
-        if let Err(message) = crate::callable_identity::validate_module(self.module) {
+        if self.needs_declaration_checks
+            && let Err(message) = crate::callable_identity::validate_module(self.module)
+        {
             self.errors.push(VbcError::Deserialization(message.into_string()));
         }
         for (idx, func_desc) in self.module.functions.iter().enumerate() {
@@ -620,8 +656,9 @@ impl<'a> Validator<'a> {
         }
 
         // Validate bytecode bounds
-        let bytecode_end = desc.bytecode_offset as usize + desc.bytecode_length as usize;
-        if bytecode_end > self.module.bytecode.len() {
+        if desc.bytecode_offset.checked_add(desc.bytecode_length)
+            .is_none_or(|end| end as usize > self.module.bytecode.len())
+        {
             self.errors.push(VbcError::InvalidBytecodeOffset {
                 func: desc.id,
                 offset: desc.bytecode_offset,
@@ -746,15 +783,20 @@ impl<'a> Validator<'a> {
         // emitted a Panic / CallM / Assert with a non-trivial
         // message-string offset.
         let string_count = self.module.strings.serialized_size();
-        let type_count = self.module.types.len() as u32;
-
+        // Reuse capacity within one module, growing only for decoded entries.
+        // Never reserve memory from an unvalidated function length.
+        let mut instr_starts = List::new();
+        let mut pending_jumps = List::new();
         for func_desc in &self.module.functions {
+            instr_starts.clear();
+            pending_jumps.clear();
             self.validate_function_bytecode(
                 func_desc,
                 function_count,
                 constant_count,
                 string_count,
-                type_count,
+                &mut instr_starts,
+                &mut pending_jumps,
             );
         }
     }
@@ -767,34 +809,23 @@ impl<'a> Validator<'a> {
         function_count: u32,
         constant_count: u32,
         string_count: u32,
-        type_count: u32,
+        instr_starts: &mut List<u32>,
+        pending_jumps: &mut List<(u32, u32)>,
     ) {
         let func_start = func.bytecode_offset as usize;
-        let func_end = func_start + func.bytecode_length as usize;
 
         // The function-table validator (`validate_function_descriptor`)
         // already caught out-of-bounds `bytecode_offset + length`; skip
         // the walk for invalid descriptors so we don't double-report.
+        let Some(func_end_u32) = func.bytecode_offset.checked_add(func.bytecode_length) else {
+            return;
+        };
+        let func_end = func_end_u32 as usize;
         if func_end > self.module.bytecode.len() {
             return;
         }
 
         let max_reg = func.register_count;
-        // Track decoded instruction-start offsets so jump-target
-        // validation can verify the target lands ON an instruction
-        // boundary. Without this check, crafted bytecode could land a
-        // jump in the middle of a multi-byte instruction's operand
-        // stream and have the interpreter decode arbitrary opcodes
-        // from those operand bytes.
-        //
-
-        // Worst-case capacity is the function's bytecode-byte count
-        // (one-byte instructions); typical instructions average ~4-6
-        // bytes so this comfortably over-allocates.
-        let mut instr_starts: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-        // Pending jump targets we couldn't validate during the walk
-        // (forward jumps to instructions not yet decoded).
-        let mut pending_jumps: Vec<(u32, u32)> = Vec::new();
         let mut handler_edges = verum_common::Set::new();
         let mut dispositions = verum_common::Set::new();
         let mut cleanup_prefixes = verum_common::List::new();
@@ -809,10 +840,11 @@ impl<'a> Validator<'a> {
         let mut bound_call = None;
         while offset < func_end {
             let instr_start = offset;
-            // A receiver prefix and the call it annotates share one entry.
+            // Decoding advances in byte order, so the legal starts are already
+            // sorted. A receiver prefix and the call it annotates share one entry.
             let has_receiver = bound_call.take() == Some(offset);
             if !has_receiver {
-                instr_starts.insert(instr_start as u32);
+                instr_starts.push(instr_start as u32);
             }
 
             // Decode this instruction. Decoder failures surface as a
@@ -955,16 +987,10 @@ impl<'a> Validator<'a> {
                 function_count,
                 constant_count,
                 string_count,
-                type_count,
-                &mut pending_jumps,
+                pending_jumps,
             );
         }
 
-        // After the walk, instr_starts holds every legal instruction-
-        // boundary offset within the function. Validate every
-        // forward-jump target against the boundary set + the function
-        // bytecode range.
-        let func_end_u32 = func_end as u32;
         if !dispositions.is_empty() {
             let destinations: verum_common::Set<_> =
                 handler_edges.iter().map(|(_, target)| *target).collect();
@@ -977,7 +1003,7 @@ impl<'a> Validator<'a> {
                 }
             }
         }
-        for &(source_offset, target) in &pending_jumps {
+        for &(source_offset, target) in pending_jumps.iter() {
             let earlier = cleanup_prefixes.as_slice().partition_point(|(start, _)| *start < target);
             let inside_cleanup = cleanup_prefixes.as_slice()[..earlier].last()
                 .is_some_and(|(_, end)| target <= *end);
@@ -987,7 +1013,7 @@ impl<'a> Validator<'a> {
             }
             if (target as usize) < func_start
                 || target > func_end_u32
-                || (target < func_end_u32 && !instr_starts.contains(&target))
+                || (target < func_end_u32 && instr_starts.binary_search(&target).is_err())
             {
                 self.errors.push(VbcError::JumpOutOfBounds {
                     target: target as i32,
@@ -1014,11 +1040,9 @@ impl<'a> Validator<'a> {
         function_count: u32,
         constant_count: u32,
         string_count: u32,
-        _type_count: u32,
-        pending_jumps: &mut Vec<(u32, u32)>,
+        pending_jumps: &mut List<(u32, u32)>,
     ) {
-        // Helper closures to keep the per-variant arms tidy.
-        let func_name = format!("fn#{}@0x{:x}", func.id.0, instr_start);
+        let func_name = InstructionSite { function: func.id.0, offset: instr_start };
 
         match instr {
             Instruction::CubicalExtended { sub_op, dst, args } => {
@@ -2184,7 +2208,7 @@ impl<'a> Validator<'a> {
 
     /// Checks a single register reference against the function's
     /// `register_count`.
-    fn check_reg(&mut self, reg: Reg, max: u16, context: &str) {
+    fn check_reg(&mut self, reg: Reg, max: u16, context: &InstructionSite) {
         if reg.0 >= max {
             self.errors.push(VbcError::RegisterOutOfBounds {
                 reg: reg.0,
@@ -2228,7 +2252,7 @@ impl<'a> Validator<'a> {
     /// callee locals, missing args reading uninitialised slots).
     /// The codegen layer enforced arity, but only for compiler-
     /// emitted bytecode; this check covers any-source bytecode.
-    fn check_call_arity(&mut self, func_id: u32, arg_count: u32, context: &str) {
+    fn check_call_arity(&mut self, func_id: u32, arg_count: u32, context: &InstructionSite) {
         if let Some(target) = self.module.get_function(crate::FunctionId(func_id)) {
             let expected = target.params.len() as u32;
             if expected != arg_count {
@@ -2251,7 +2275,7 @@ impl<'a> Validator<'a> {
     /// `register_count`. `RegRange { start, count }` represents
     /// `[start, start + count)` — every reg in the range must be
     /// in-bounds.
-    fn check_reg_range(&mut self, range: RegRange, max: u16, context: &str) {
+    fn check_reg_range(&mut self, range: RegRange, max: u16, context: &InstructionSite) {
         if range.count == 0 {
             return;
         }
