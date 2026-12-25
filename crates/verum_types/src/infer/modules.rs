@@ -4729,37 +4729,37 @@ impl TypeChecker {
     ) -> Result<()> {
         // The export table already follows re-exports and preserves the
         // declared name. Bind this surface alias directly to that owner.
-        let declared_context = module_info.exports.get(&Text::from(item_name))
-            .and_then(|export| {
-                let source = registry.get(export.source_module)?;
-                let name = export.original_name.as_ref().unwrap_or(&export.name);
-                let owner = Text::from(source.path.to_string());
-                let declaration = self.find_context_declaration_in_module(&source.ast, name)
-                    .or_else(|| {
-                        // An archive projects the export surface without source items.
-                        // Its sidecar retains the defining context and method signatures.
-                        if !source.ast.items.is_empty() { return None; }
-                        let metadata = self.core_metadata.as_ref()?;
-                        if metadata.context_declaring_modules().get(name)? != &owner { return None; }
-                        let context = metadata.context_decl_nodes().get(name)?;
-                        (context.name.name == *name && context.visibility == verum_ast::Visibility::Public)
-                            .then(|| context.clone())
-                    })?;
-                Some((declaration, owner))
-            });
-        if let Some((declaration, owner)) = declared_context {
-            let identity = verum_common::qualified_name::qualify_module_name(&owner, &declaration.name.name);
-            let ty = self.with_source_signature_scope(&owner, |checker|
-                checker.build_context_type_from_decl(&declaration)
-            )?;
-            let binding: Text = register_name.into();
-            self.context_checker.register_context_binding(binding.clone(), identity, declaration.clone());
-            if let Some(signatures) = self.context_method_signatures.remove(&declaration.name.name) {
-                self.context_method_signatures.insert(binding.clone(), signatures);
+        if let Some(export) = module_info.exports.get(&Text::from(item_name))
+            && let Some(source) = registry.get(export.source_module)
+        {
+            let name = export.original_name.as_ref().unwrap_or(&export.name);
+            let owner = Text::from(source.path.to_string());
+            let identity = verum_common::qualified_name::qualify_module_name(&owner, name);
+            if let Some(declaration) = self.find_context_declaration_in_module(&source.ast, name) {
+                let ty = self.with_source_signature_scope(&owner, |checker| {
+                    checker.lower_context_record(&declaration)
+                })?;
+                // Never stage an alias under the original spelling: another
+                // context can already own that binding in the importing file.
+                let binding: Text = register_name.into();
+                self.register_context_method_source_in(binding.clone(), owner);
+                self.context_checker.register_context_binding(binding.clone(), identity, declaration.clone());
+                self.context_declarations.insert(binding.clone(), declaration);
+                self.context_resolver.register_context_type(binding, ty);
+                return Ok(());
             }
-            self.context_declarations.insert(binding.clone(), declaration);
-            self.context_resolver.register_context_type(binding, ty);
-            return Ok(());
+            // Projected modules carry the export but no source items. Retain
+            // the same owner and lazy projection as direct archive bindings.
+            if source.ast.items.is_empty()
+                && let Some(metadata) = self.core_metadata.as_ref()
+                && metadata.context_declaring_modules().get(name) == Some(&owner)
+                && let Some(declaration) = metadata.context_decl_nodes().get(name)
+                && declaration.name.name == *name
+                && declaration.visibility == verum_ast::Visibility::Public
+            {
+                self.bind_archived_context(register_name.into(), identity, owner, declaration.clone());
+                return Ok(());
+            }
         }
         if let Some((declaration, owner)) = self.find_type_declaration_with_source_module(
             &module_info.ast, item_name, resolved_module_path, registry,
@@ -4919,12 +4919,7 @@ impl TypeChecker {
                         // The archive-based registration has richer type info (Record with
                         // method names) than the fallback here (often Type::Named).
                         let ctx_key = verum_common::Text::from(register_name);
-                        let already_has_rich_type = self
-                            .context_resolver
-                            .get_context_type(&ctx_key)
-                            .map(|t| matches!(t, Type::Record(_)))
-                            .unwrap_or(false);
-                        if !already_has_rich_type {
+                        if !self.context_resolver.has_context_record(&ctx_key) {
                             self.context_resolver
                                 .register_context_type(ctx_key, context_type);
                         }
@@ -6508,6 +6503,13 @@ impl TypeChecker {
         ctx_decl: &verum_ast::decl::ContextDecl,
     ) -> Result<Type> {
         self.register_context_method_source(ctx_decl.name.name.clone());
+        self.lower_context_record(ctx_decl)
+    }
+
+    pub(super) fn lower_context_record(
+        &mut self,
+        ctx_decl: &verum_ast::decl::ContextDecl,
+    ) -> Result<Type> {
         use verum_ast::ty::GenericParamKind;
         let mut fields = indexmap::IndexMap::new();
 
@@ -16261,7 +16263,19 @@ impl TypeChecker {
             let mut current_ty = if let Some(resolved) = &namespace_first {
                 resolved.ty.clone()
             } else {
-                tc.synth_borrowed_operand(current_receiver)?.ty
+                match tc.synth_borrowed_operand(current_receiver) {
+                    Ok(receiver) => receiver.ty,
+                    // A context has no lexical value until it is required or
+                    // provided. Keep ordinary local and namespace lookup first.
+                    Err(TypeError::UnboundVariable { name, span })
+                        if matches!(&current_receiver.kind, ExprKind::Path(path)
+                            if path.as_ident().is_some_and(|ident| ident.name == name))
+                            && tc.context_use_is_undeclared(name.as_str()) =>
+                    {
+                        return Err(TypeError::MissingContext { context: name, span });
+                    }
+                    Err(error) => return Err(error),
+                }
             };
 
             // Step 2: Process each method call iteratively (in reverse order to apply from base)
@@ -17241,9 +17255,7 @@ impl TypeChecker {
                         span,
                     });
                 }
-                // Retrieve the context type (Record of method signatures)
-                // from the resolver. This was built during context
-                // registration from the ContextDecl AST node.
+                self.materialize_context_value(&context_name_text);
                 if let verum_common::Maybe::Some(ctx_type) =
                     self.context_resolver.get_context_type(&context_name_text)
                 {

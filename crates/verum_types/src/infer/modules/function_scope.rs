@@ -526,6 +526,7 @@ impl TypeChecker {
                 if user_type_shadows_context {
                     continue;
                 }
+                self.materialize_context_value(context_name);
                 if let Maybe::Some(context_type) =
                     self.context_resolver.get_context_type(context_name)
                 {

@@ -1108,8 +1108,7 @@ impl ProjectContext {
                 checker.register_stdlib_types_for_module(&info.ast);
                 for (name, declaration) in library.index().context_decl_nodes() {
                     control.check()?;
-                    checker.register_protocol_as_context(name.clone());
-                    checker.register_stdlib_context_full(name.clone(), declaration.clone());
+                    checker.register_archived_context(name.clone(), declaration.clone());
                 }
             }
             // The compiler checks user declarations under the selected prelude.

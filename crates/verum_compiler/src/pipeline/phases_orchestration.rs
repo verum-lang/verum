@@ -119,9 +119,9 @@ impl<'s> CompilationPipeline<'s> {
         loadcost::timed("tc_blanket_impls", || {
             self.seed_typechecker_protocols(checker)
         })?;
-        loadcost::timed("tc_stdlib_contexts_full", || {
+        loadcost::timed("tc_stdlib_context_headers", || {
             for (name, decl) in metadata.context_decl_nodes() {
-                checker.register_stdlib_context_full(name.clone(), decl.clone());
+                checker.register_archived_context(name.clone(), decl.clone());
             }
         });
         Ok(())

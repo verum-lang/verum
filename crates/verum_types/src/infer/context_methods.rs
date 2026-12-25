@@ -218,10 +218,14 @@ impl TypeChecker {
     }
 
     pub(super) fn register_context_method_source(&mut self, name: Text) {
+        self.register_context_method_source_in(name, self.current_module_path.clone());
+    }
+
+    pub(super) fn register_context_method_source_in(&mut self, name: Text, source: Text) {
         self.context_method_signatures.insert(
             name,
             ContextMethodSignatures {
-                source: self.current_module_path.clone(),
+                source,
                 methods: Map::new(),
                 protocol: None,
             },

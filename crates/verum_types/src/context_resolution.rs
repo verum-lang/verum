@@ -60,6 +60,14 @@ use crate::di::group::{ContextGroup, ContextGroupRegistry, GroupError};
 use crate::di::requirement::{ContextRef, ContextRequirement};
 use crate::{Result, Type, TypeError};
 
+// The declaration and its authority are available before a value is needed.
+// A single slot ensures a source binding replaces a pending archive projection.
+#[derive(Clone)]
+enum ContextValue {
+    Archived(Text),
+    Ready(Type),
+}
+
 /// Context resolution engine for type checking
 ///
 /// This integrates the DI module's ContextGroupRegistry with the type checker.
@@ -98,7 +106,7 @@ pub struct ContextResolver {
     /// Map of context names to their types (for type environment)
     /// This stores the actual Type for each context so we can add them
     /// to the type environment when a function uses them
-    context_types: Map<Text, Type>,
+    context_types: Map<Text, ContextValue>,
 
     /// Configuration environment for compile-time condition evaluation
     ///
@@ -207,7 +215,27 @@ impl ContextResolver {
     /// * `ty` - The type of the context (typically a Record with method fields)
     pub fn register_context_type(&mut self, name: Text, ty: Type) {
         self.defined_contexts.insert(name.clone());
-        self.context_types.insert(name, ty);
+        self.context_types.insert(name, ContextValue::Ready(ty));
+    }
+
+    pub(crate) fn defer_archived_value(&mut self, name: Text, owner: Text) {
+        self.context_types.insert(name, ContextValue::Archived(owner));
+    }
+
+    pub(crate) fn has_context_record(&self, name: &Text) -> bool {
+        matches!(self.context_types.get(name),
+            Some(ContextValue::Archived(_) | ContextValue::Ready(Type::Record(_))))
+    }
+
+    /// Consume before elaboration so a recursive lookup cannot start another projection.
+    pub(crate) fn take_archived_owner(&mut self, name: &Text) -> Option<Text> {
+        if !matches!(self.context_types.get(name), Some(ContextValue::Archived(_))) {
+            return None;
+        }
+        match self.context_types.remove(name) {
+            Some(ContextValue::Archived(owner)) => Some(owner),
+            _ => unreachable!(),
+        }
     }
 
     /// Register a protocol as a valid context type.
@@ -319,9 +347,12 @@ impl ContextResolver {
     ///
     /// # Returns
     ///
-    /// `Maybe::Some(Type)` if the context is registered, `Maybe::None` otherwise
+    /// A materialized value type. Use `is_context_defined` for name availability.
     pub fn get_context_type(&self, name: &Text) -> Maybe<&Type> {
-        self.context_types.get(name)
+        match self.context_types.get(name) {
+            Some(ContextValue::Ready(ty)) => Some(ty),
+            _ => None,
+        }
     }
 
     /// Register a context group from an AST declaration

@@ -9261,29 +9261,92 @@ impl TypeChecker {
             .register_context(name, verum_ast::decl::ContextDecl::synthetic());
     }
 
-    /// Register a stdlib context with full method signatures from
-    /// its parsed `ContextDecl` AST node. Replicates the full
-    /// registration path from `check_item(ItemKind::Context)`:
-    ///  1. Store in context_declarations map
-    ///  2. Build Record type from methods
-    ///  3. Register type in context resolver
-    ///  4. Register in context checker
-    /// This enables `ComputeDevice.device_type()` method calls
-    /// to type-check correctly even when the declaring module
-    /// hasn't been type-checked.
-    pub fn register_stdlib_context_full(&mut self, name: Text, decl: verum_ast::decl::ContextDecl) {
-        // Step 1: store declaration for method-level lookups
-        self.context_declarations.insert(name.clone(), decl.clone());
+    /// Keep the declaration, capability checks, and method contracts eager.
+    /// Only the structural record used to bind a value in a body is deferred.
+    pub fn register_archived_context(&mut self, name: Text, decl: verum_ast::decl::ContextDecl) {
+        let owner = self.core_metadata.as_ref()
+            .and_then(|index| index.context_declaring_modules().get(&name))
+            .cloned()
+            .unwrap_or_else(|| self.current_module_path.clone());
+        match self.declared_context_identity(&name) {
+            Ok(identity) => self.bind_archived_context(name, identity, owner, decl),
+            Err(error) => self.deferred_soundness_errors.push(error),
+        }
+    }
 
-        // Step 2+3: build context type and register with resolver.
-        // If full type building fails (unknown types in method
-        // sigs because the declaring module's types aren't
-        // registered yet), build a fallback Record with
-        // Type::Unknown return types. This enables method
-        // resolution to succeed (returning Unknown), which is
-        // correct for lenient stdlib mode — the actual types
-        // will be checked at VBC codegen time.
-        let context_type = match self.build_context_type_from_decl(&decl) {
+    pub(super) fn bind_archived_context(
+        &mut self,
+        name: Text,
+        identity: Text,
+        owner: Text,
+        decl: verum_ast::decl::ContextDecl,
+    ) {
+        self.register_context_method_source_in(name.clone(), owner.clone());
+        self.context_resolver.defer_archived_value(name.clone(), owner);
+        self.bind_context_declaration(name, identity, decl);
+    }
+
+    fn bind_context_declaration(&mut self, name: Text, identity: Text, decl: verum_ast::decl::ContextDecl) {
+        self.context_declarations.insert(name.clone(), decl.clone());
+        self.context_resolver.register_protocol_as_context(name.clone());
+        self.context_checker.register_context_binding(name, identity, decl);
+    }
+
+    /// Source declarations still elaborate their signatures during preparation.
+    pub(super) fn register_stdlib_context_full(&mut self, name: Text, decl: verum_ast::decl::ContextDecl) {
+        self.register_context_method_source(name.clone());
+        let ty = self.context_record_for_registration(&decl);
+        self.context_resolver.register_context_type(name.clone(), ty);
+        match self.declared_context_identity(&name) {
+            Ok(identity) => self.bind_context_declaration(name, identity, decl),
+            Err(error) => self.deferred_soundness_errors.push(error),
+        }
+    }
+
+    pub(super) fn materialize_context_value(&mut self, name: &Text) {
+        use verum_ast::ty::GenericParamKind;
+        let Some(owner) = self.context_resolver.take_archived_owner(name) else { return };
+        let decl = self.context_declarations.get(name).expect("bound archived context").clone();
+
+        // The consumer may already be inside a generic function. Preserve its
+        // type bindings without rolling back unrelated metadata admissions.
+        // Even with an empty declaration frame, source resolution also consults
+        // the flat table for type parameters. Hide caller binders so a cached
+        // record never captures a variable belonging to its first consumer.
+        let mut saved: Map<Text, Option<Type>> = self.ctx.all_types()
+            .filter(|(_, ty)| matches!(ty, Type::Var(_) | Type::TypeConstructor { .. }))
+            .map(|(name, ty)| (name.clone(), Some(ty.clone())))
+            .collect();
+        for param in decl.generics.iter().chain(decl.methods.iter().flat_map(|m| m.generics.iter())) {
+            if let GenericParamKind::Type { name, .. } | GenericParamKind::Meta { name, .. } = &param.kind {
+                saved.insert(name.name.clone(), self.ctx.type_defs.get(&name.name).cloned());
+            }
+        }
+        for key in saved.keys() {
+            self.ctx.remove_type(key);
+        }
+        let self_type = self.current_self_type.take();
+        self.ctx.env.push_scope();
+        self.push_decl_param_frame(indexmap::IndexMap::new());
+        let ty = self.with_source_signature_scope(&owner, |checker| {
+            checker.context_record_for_registration(&decl)
+        });
+        self.pop_decl_param_frame();
+        self.ctx.env.pop_scope();
+        self.current_self_type = self_type;
+        for (key, previous) in saved {
+            match previous {
+                Some(value) => self.ctx.define_type(key, value),
+                None => self.ctx.remove_type(&key),
+            }
+        }
+        self.context_resolver.register_context_type(name.clone(), ty);
+    }
+
+    // Unresolved sibling names during preliminary registration retain
+    // the existing record shape. Calls use the checked declaration scheme.
+    fn context_record_for_registration(&mut self, decl: &verum_ast::decl::ContextDecl) -> Type {
+        match self.lower_context_record(decl) {
             Ok(ty) => ty,
             Err(_) => {
                 // Fallback: Record with Unknown return types
@@ -9312,18 +9375,6 @@ impl TypeChecker {
                 }
                 Type::Record(fields)
             }
-        };
-        self.context_resolver
-            .register_context_type(name.clone(), context_type);
-
-        // Step 3b: register as protocol-as-context for resolver
-        self.context_resolver
-            .register_protocol_as_context(name.clone());
-
-        // Step 4: register in checker
-        match self.declared_context_identity(&name) {
-            Ok(identity) => self.context_checker.register_context_binding(name, identity, decl),
-            Err(error) => self.deferred_soundness_errors.push(error),
         }
     }
 
@@ -10798,6 +10849,7 @@ impl TypeChecker {
         }
         self.check_context_provider(context, provider, span)?;
         self.context_checker.provide_context(context.clone(), span)?;
+        self.materialize_context_value(context);
         if let Maybe::Some(ty) = self.context_resolver.get_context_type(context) {
             self.ctx
                 .env
