@@ -159,18 +159,39 @@ pub struct EnvSnapshot {
 
 impl EnvSnapshot {
     fn capture(config: &CrashReporterConfig) -> Self {
-        let argv: Vec<String> = std::env::args().collect();
+        // install() runs before the CLI can diagnose malformed arguments.
+        // Keep valid strings as-is and escape unrepresentable OS data only
+        // in the report, without modifying the process inputs.
+        let report_text = |value: std::ffi::OsString| {
+            value.into_string().unwrap_or_else(|raw| format!("{raw:?}"))
+        };
+        let argv = std::env::args_os().map(report_text).collect();
         let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
+            .map(|p| report_text(p.into_os_string()))
             .unwrap_or_else(|_| "<unknown>".into());
-        let env_vars: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, _)| should_keep_env(k, config.redact_sensitive_env))
-            .map(|(k, v)| {
-                if is_sensitive(&k) && config.redact_sensitive_env {
-                    (k, "<redacted>".into())
-                } else {
-                    (k, v)
+        let env_vars = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                if !config.redact_sensitive_env {
+                    return Some((report_text(key), report_text(value)));
                 }
+                // Never let an invalid key pass the allowlist via lossy
+                // conversion. Classify the name before touching the value.
+                let key = key.into_string().ok()?;
+                let folded = key
+                    .as_bytes()
+                    .iter()
+                    .any(u8::is_ascii_lowercase)
+                    .then(|| key.to_ascii_uppercase());
+                let upper = folded.as_deref().unwrap_or(&key);
+                if !should_keep_env(upper) {
+                    return None;
+                }
+                let value = if is_sensitive(upper) {
+                    "<redacted>".into()
+                } else {
+                    report_text(value)
+                };
+                Some((key, value))
             })
             .collect();
 
@@ -190,7 +211,9 @@ impl EnvSnapshot {
             cpu_cores: std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1),
-            rust_backtrace_env: std::env::var("RUST_BACKTRACE").unwrap_or_default(),
+            rust_backtrace_env: std::env::var_os("RUST_BACKTRACE")
+                .map(report_text)
+                .unwrap_or_default(),
             argv,
             cwd,
             pid: std::process::id(),
@@ -199,8 +222,7 @@ impl EnvSnapshot {
     }
 }
 
-fn is_sensitive(key: &str) -> bool {
-    let k = key.to_ascii_uppercase();
+fn is_sensitive(uppercase_key: &str) -> bool {
     const NEEDLES: &[&str] = &[
         "PASSWORD",
         "SECRET",
@@ -214,7 +236,7 @@ fn is_sensitive(key: &str) -> bool {
         "AUTH",
         "PASSPHRASE",
     ];
-    NEEDLES.iter().any(|n| k.contains(n))
+    NEEDLES.iter().any(|n| uppercase_key.contains(n))
 }
 
 /// Replace `$HOME` with `~` and the current username with `<user>` in a
@@ -236,12 +258,14 @@ pub fn scrub_paths(input: &str) -> String {
     out
 }
 
-fn should_keep_env(key: &str, redact: bool) -> bool {
+fn should_keep_env(uppercase_key: &str) -> bool {
     // Keep a curated subset of env vars most useful for reproducing a
     // build, plus anything starting with VERUM_. Skip noisy PATH-like
     // things unless redaction is disabled (dev mode).
-    let k = key.to_ascii_uppercase();
-    if k.starts_with("VERUM_") || k.starts_with("RUST") || k.starts_with("CARGO") {
+    if uppercase_key.starts_with("VERUM_")
+        || uppercase_key.starts_with("RUST")
+        || uppercase_key.starts_with("CARGO")
+    {
         return true;
     }
     const KEEP: &[&str] = &[
@@ -263,11 +287,7 @@ fn should_keep_env(key: &str, redact: bool) -> bool {
         "HOSTTYPE",
         "MACHTYPE",
     ];
-    if KEEP.contains(&k.as_str()) {
-        return true;
-    }
-    // Without redaction, keep everything.
-    !redact
+    KEEP.contains(&uppercase_key)
 }
 
 /// Per-invocation context attached to the crash report. Mutated as the
@@ -633,12 +653,12 @@ pub fn default_report_dir() -> PathBuf {
 fn dirs_home() -> Option<PathBuf> {
     // Avoid a dep on `dirs` here — `HOME` / `USERPROFILE` covers the
     // common platforms and keeps verum_error dep-light.
-    if let Ok(h) = std::env::var("HOME") {
+    if let Some(h) = std::env::var_os("HOME") {
         if !h.is_empty() {
             return Some(PathBuf::from(h));
         }
     }
-    if let Ok(h) = std::env::var("USERPROFILE") {
+    if let Some(h) = std::env::var_os("USERPROFILE") {
         if !h.is_empty() {
             return Some(PathBuf::from(h));
         }
@@ -663,8 +683,10 @@ pub fn install(config: CrashReporterConfig) {
     let _ = fs::create_dir_all(&report_dir);
 
     let env = EnvSnapshot::capture(&config);
+    #[cfg(any(unix, windows))]
+    let install_signal_handlers = config.install_signal_handlers;
     let state = Arc::new(ReporterState {
-        config: config.clone(),
+        config,
         env,
         report_dir,
         context: RwLock::new(CrashContext::default()),
@@ -678,7 +700,7 @@ pub fn install(config: CrashReporterConfig) {
 
     #[cfg(unix)]
     {
-        if config.install_signal_handlers {
+        if install_signal_handlers {
             unsafe {
                 install_signal_handlers_unix();
             }
@@ -687,7 +709,7 @@ pub fn install(config: CrashReporterConfig) {
 
     #[cfg(windows)]
     {
-        if config.install_signal_handlers {
+        if install_signal_handlers {
             unsafe {
                 install_unhandled_exception_filter_windows();
             }

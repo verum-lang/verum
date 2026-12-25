@@ -57,3 +57,8 @@ full = ["std", "anyhow-compat", "async-support"]
 name = "verum_error"
 path = "src/lib.rs"
 
+# libtest decodes its own argv before a #[test] can install the reporter.
+[[test]]
+name = "crash_non_unicode"
+harness = false
+
