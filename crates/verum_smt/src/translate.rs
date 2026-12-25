@@ -461,6 +461,17 @@ impl<'ctx> Translator<'ctx> {
         self.length_constants.borrow_mut().insert(name.to_string());
     }
 
+    fn real_is_nan_app(&self, val: &Real) -> Bool {
+        let decl = z3::FuncDecl::new(
+            "verum_ieee_is_nan",
+            &[&z3::Sort::real()],
+            &z3::Sort::bool(),
+        );
+        decl.apply(&[val])
+            .as_bool()
+            .expect("verum_ieee_is_nan FuncDecl returns Bool")
+    }
+
     /// Register a known user-function signature so the UF fallback
     /// in `translate_call` emits the correct Z3 `FuncDecl` sort
     /// signature. `param_sorts` and `ret_sort` are SMT-LIB sort
@@ -1409,6 +1420,34 @@ impl<'ctx> Translator<'ctx> {
                         "false" | "False" => {
                             let bool_val = Bool::from_bool(false);
                             return Ok(Dynamic::from_ast(&bool_val));
+                        }
+                        // IEEE-754 floating-point sentinels in Real mode:
+                        // `NAN` satisfies `is_nan(NAN)` (so `it != it` holds on
+                        // NaN returns, while contracts omitting `it != it`
+                        // still reject returning `NAN`). `INFINITY` and
+                        // `NEG_INFINITY` are non-NaN signed extremes.
+                        "NAN" => {
+                            let nan = Real::new_const("NAN");
+                            self.pending_axioms
+                                .borrow_mut()
+                                .push(self.real_is_nan_app(&nan));
+                            return Ok(Dynamic::from_ast(&nan));
+                        }
+                        "INFINITY" => {
+                            let inf = Real::new_const("INFINITY");
+                            let bound = Real::from_rational(1_000_000_000, 1);
+                            let mut axioms = self.pending_axioms.borrow_mut();
+                            axioms.push(inf.ge(&bound));
+                            axioms.push(self.real_is_nan_app(&inf).not());
+                            return Ok(Dynamic::from_ast(&inf));
+                        }
+                        "NEG_INFINITY" => {
+                            let ninf = Real::new_const("NEG_INFINITY");
+                            let bound = Real::from_rational(-1_000_000_000, 1);
+                            let mut axioms = self.pending_axioms.borrow_mut();
+                            axioms.push(ninf.le(&bound));
+                            axioms.push(self.real_is_nan_app(&ninf).not());
+                            return Ok(Dynamic::from_ast(&ninf));
                         }
                         _ => {}
                     }
@@ -2638,6 +2677,14 @@ impl<'ctx> Translator<'ctx> {
             }
         } else if let (Some(left_real), Some(right_real)) = (left_z3.as_real(), right_z3.as_real())
         {
+            // IEEE-754 NaN test idiom `x != x` / `it != it` on floats:
+            // under the Z3 Real abstraction, `r != r` would collapse to
+            // `false`, hiding NaN-allowing float refinements. Map reflexive
+            // `e != e` to the canonical `is_nan(e)` predicate shared with
+            // `is_nan(x)` calls and the `NAN` sentinel axiom.
+            if matches!(op, BinOp::Ne) && left_real == right_real {
+                return Ok(Dynamic::from_ast(&self.real_is_nan_app(&left_real)));
+            }
             // Real number operations (approximate float mode)
             self.translate_real_binop(op, &left_real, &right_real)
         } else if let (Some(left_bool), Some(right_bool)) = (left_z3.as_bool(), right_z3.as_bool())
@@ -3180,6 +3227,38 @@ impl<'ctx> Translator<'ctx> {
                 let func_name = ident.as_str();
 
                 match func_name {
+                    // IEEE-754 floating-point classifiers
+                    "is_nan" if args.len() == 1 => {
+                        let arg = self.translate_expr(&args[0])?;
+                        if let Some(real_val) = arg.as_real() {
+                            return Ok(Dynamic::from_ast(&self.real_is_nan_app(&real_val)));
+                        }
+                        if let Some(float_val) = arg.as_float() {
+                            return Ok(Dynamic::from_ast(&float_val.is_nan()));
+                        }
+                        Err(TranslationError::TypeMismatch(
+                            "is_nan requires numeric floating-point argument".to_text(),
+                        ))
+                    }
+
+                    "is_infinite" if args.len() == 1 => {
+                        let arg = self.translate_expr(&args[0])?;
+                        if let Some(real_val) = arg.as_real() {
+                            let decl = z3::FuncDecl::new(
+                                "verum_ieee_is_infinite",
+                                &[&z3::Sort::real()],
+                                &z3::Sort::bool(),
+                            );
+                            return Ok(decl.apply(&[&real_val]));
+                        }
+                        if let Some(float_val) = arg.as_float() {
+                            return Ok(Dynamic::from_ast(&float_val.is_infinite()));
+                        }
+                        Err(TranslationError::TypeMismatch(
+                            "is_infinite requires numeric floating-point argument".to_text(),
+                        ))
+                    }
+
                     // Mathematical functions
                     "abs" if args.len() == 1 => {
                         let arg = self.translate_expr(&args[0])?;

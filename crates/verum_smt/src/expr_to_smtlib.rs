@@ -1872,6 +1872,52 @@ pub fn substitute_ident_with_expr(expr: &Expr, name: &str, replacement: &Expr) -
             args: args.iter().map(&sub).collect(),
             type_args: type_args.clone(),
         },
+        // Binder-free `if` (no `if let` conditions, and only descending into
+        // statement-free branch blocks) cannot introduce or capture `name`.
+        ExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } if condition
+            .conditions
+            .iter()
+            .all(|c| matches!(c, verum_ast::expr::ConditionKind::Expr(_))) =>
+        {
+            let new_conds = condition
+                .conditions
+                .iter()
+                .map(|c| match c {
+                    verum_ast::expr::ConditionKind::Expr(ce) => {
+                        verum_ast::expr::ConditionKind::Expr(sub(ce))
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            let mut new_cond = (**condition).clone();
+            new_cond.conditions = new_conds;
+            let mut new_then = then_branch.clone();
+            if new_then.stmts.is_empty()
+                && let verum_common::Maybe::Some(ref te) = new_then.expr
+            {
+                new_then.expr = verum_common::Maybe::Some(verum_common::Heap::new(sub(te)));
+            }
+            let new_else = else_branch
+                .as_ref()
+                .map(|eb| verum_common::Heap::new(sub(eb)));
+            ExprKind::If {
+                condition: verum_common::Heap::new(new_cond),
+                then_branch: new_then,
+                else_branch: new_else,
+            }
+        }
+        // Statement-free block `{ expr }` introduces no bindings.
+        ExprKind::Block(blk) if blk.stmts.is_empty() => {
+            let mut new_blk = blk.clone();
+            if let verum_common::Maybe::Some(ref te) = new_blk.expr {
+                new_blk.expr = verum_common::Maybe::Some(verum_common::Heap::new(sub(te)));
+            }
+            ExprKind::Block(new_blk)
+        }
         // Everything else is STRUCTURAL: rebuild the node with each
         // child substituted.
         //

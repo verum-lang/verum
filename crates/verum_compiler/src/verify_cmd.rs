@@ -1439,6 +1439,68 @@ impl<'s> VerifyCommand<'s> {
                 mounted_fns.insert(local_name.clone(), (origin_mod, fd));
             }
         }
+        // Also index inherent methods of mounted types (e.g. `EpistemicStatus::rank`)
+        // under their declaring module so `source_words` can unfold them without
+        // colliding with top-level function identifiers.
+        for (mounted_type_name, mounted_td) in mounted.iter() {
+            let Some(owner_mod) = sibling_modules
+                .iter()
+                .map(|info| &info.ast)
+                .find(|m| {
+                    m.items.iter().any(|it| {
+                        matches!(
+                            &it.kind,
+                            ItemKind::Type(td)
+                                if td.name == mounted_td.name && td.span == mounted_td.span
+                        )
+                    })
+                })
+            else {
+                continue;
+            };
+            let mut per_method: std::collections::HashMap<
+                String,
+                Option<&verum_ast::FunctionDecl>,
+            > = std::collections::HashMap::new();
+            for it in &owner_mod.items {
+                let ItemKind::Impl(imp) = &it.kind else {
+                    continue;
+                };
+                if !imp.generics.is_empty()
+                    || imp.generic_where_clause.is_some()
+                    || imp.meta_where_clause.is_some()
+                {
+                    continue;
+                }
+                let target_ty = match &imp.kind {
+                    verum_ast::decl::ImplKind::Inherent(ty) => ty,
+                    verum_ast::decl::ImplKind::Protocol { for_type, .. } => for_type,
+                };
+                let matches_target = matches!(
+                    &target_ty.kind,
+                    verum_ast::ty::TypeKind::Path(p)
+                        if p.as_ident().is_some_and(|id| id.name == mounted_td.name.name)
+                );
+                if !matches_target {
+                    continue;
+                }
+                for ii in &imp.items {
+                    if let verum_ast::decl::ImplItemKind::Function(fd) = &ii.kind {
+                        let key = fd.name.as_str().to_string();
+                        per_method
+                            .entry(key)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(fd));
+                    }
+                }
+            }
+            for (method_name, fd_opt) in per_method {
+                if let Some(fd) = fd_opt {
+                    let key = Text::from(format!("{}::{}", mounted_type_name.as_str(), method_name));
+                    mounted_fns.insert(key, (owner_mod, fd));
+                }
+            }
+        }
 
         let variant_facts = crate::phases::proof_verification::ProofVariants::collect(module, mounted);
         let variant_registry = &variant_facts.types;
@@ -1505,6 +1567,9 @@ impl<'s> VerifyCommand<'s> {
             }
         }
         for (local_name, (_, fd)) in mounted_fns.iter() {
+            if local_name.as_str().contains("::") {
+                continue;
+            }
             if let Some(mut rf) =
                 verum_smt::expr_to_smtlib::try_reflect_function_with_env(fd, &reflection_env)
             {
@@ -2792,6 +2857,8 @@ impl<'s> VerifyCommand<'s> {
                     &implicit_return_ensures,
                     return_record_name.as_deref(),
                     verified_record_returners,
+                    alias_map,
+                    contract_table,
                     body_for_binding,
                     timeout,
                     reflection_registry,
@@ -3436,6 +3503,51 @@ impl<'s> VerifyCommand<'s> {
         translator: &mut Translator<'_>,
         requires: &[Expr],
     ) -> Result<(), VerifyError> {
+        // Under IEEE-754, every ordered comparison (`<`, `<=`, `>`, `>=`) is
+        // false on NaN. Whenever a requirement constrains a Real-sorted input
+        // variable via an ordered comparison (e.g. `x >= 1.0`), assert
+        // `!is_nan(x)` so unreachable `if is_nan(x) { return NAN; }` guards do
+        // not produce spurious counterexamples in Real mode.
+        let mut ordered_real_vars: Vec<z3::ast::Real> = Vec::new();
+        let mut stack: Vec<&Expr> = requires.iter().collect();
+        let mut steps = 0usize;
+        while let Some(e) = stack.pop() {
+            steps += 1;
+            if steps > 512 {
+                break;
+            }
+            match &e.kind {
+                verum_ast::ExprKind::Paren(inner) => stack.push(inner),
+                verum_ast::ExprKind::Binary {
+                    op: verum_ast::BinOp::And,
+                    left,
+                    right,
+                } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+                verum_ast::ExprKind::Binary {
+                    op:
+                        verum_ast::BinOp::Lt
+                        | verum_ast::BinOp::Le
+                        | verum_ast::BinOp::Gt
+                        | verum_ast::BinOp::Ge,
+                    left,
+                    right,
+                } => {
+                    for side in [left.as_ref(), right.as_ref()] {
+                        if let verum_ast::ExprKind::Path(p) = &side.kind
+                            && let Some(id) = p.as_ident()
+                            && let verum_common::Maybe::Some(bound) = translator.get(id.as_str())
+                            && let Some(r) = bound.as_real()
+                        {
+                            ordered_real_vars.push(r);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         for req in requires {
             let expr = translator.translate_expr(req).map_err(|e| {
                 VerifyError::Stopped(SolverStop::Unknown(e.to_string().into()), "requires".into())
@@ -3448,7 +3560,271 @@ impl<'s> VerifyCommand<'s> {
             };
             solver.assert(&predicate);
         }
+        if !ordered_real_vars.is_empty() {
+            let is_nan_decl = z3::FuncDecl::new(
+                "verum_ieee_is_nan",
+                &[&z3::Sort::real()],
+                &z3::Sort::bool(),
+            );
+            for r in ordered_real_vars {
+                if let Some(b) = is_nan_decl.apply(&[&r]).as_bool() {
+                    solver.assert(&b.not());
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Instantiate T6049-verified callee postconditions for direct calls
+    /// occurring in `tail_expr`: for each verified callee `f(args)` whose
+    /// preconditions and postconditions translate to Bool, assert
+    /// `(AND reqs[params := args]) => (AND ensures[params := args, result := f(args)])`.
+    fn assert_verified_callee_postconditions(
+        module: &Module,
+        tail_expr: &Expr,
+        alias_map: &std::collections::HashMap<Text, Vec<Expr>>,
+        contract_table: &verum_verification::SymbolTable,
+        translator: &mut Translator<'_>,
+        solver: &z3::Solver,
+    ) {
+        use verum_ast::decl::FunctionParamKind;
+        use verum_ast::pattern::PatternKind;
+        use verum_ast::{ExprKind, ItemKind, TypeKind};
+
+        let mut work: Vec<&Expr> = vec![tail_expr];
+        let mut calls: Vec<(&str, &Expr, &[Expr])> = Vec::new();
+        let mut visited = 0usize;
+        while let Some(e) = work.pop() {
+            visited += 1;
+            if visited > 2048 || calls.len() >= 32 {
+                break;
+            }
+            match &e.kind {
+                ExprKind::Call {
+                    func,
+                    type_args,
+                    args,
+                } => {
+                    if type_args.is_empty()
+                        && let ExprKind::Path(p) = &func.kind
+                        && let Some(id) = p.as_ident()
+                    {
+                        calls.push((id.as_str(), e, args.as_slice()));
+                    }
+                    for a in args.iter() {
+                        work.push(a);
+                    }
+                }
+                ExprKind::MethodCall { receiver, args, .. } => {
+                    work.push(receiver);
+                    for a in args.iter() {
+                        work.push(a);
+                    }
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    work.push(right);
+                    work.push(left);
+                }
+                ExprKind::Unary { expr: inner, .. }
+                | ExprKind::Paren(inner)
+                | ExprKind::Field { expr: inner, .. }
+                | ExprKind::TupleIndex { expr: inner, .. }
+                | ExprKind::Cast { expr: inner, .. } => work.push(inner),
+                ExprKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    for c in &condition.conditions {
+                        if let verum_ast::expr::ConditionKind::Expr(ce) = c {
+                            work.push(ce);
+                        }
+                    }
+                    if let verum_common::Maybe::Some(tb) = &then_branch.expr {
+                        work.push(tb);
+                    }
+                    if let verum_common::Maybe::Some(eb) = else_branch {
+                        work.push(eb);
+                    }
+                }
+                ExprKind::Block(blk) => {
+                    if let verum_common::Maybe::Some(te) = &blk.expr {
+                        work.push(te);
+                    }
+                }
+                ExprKind::Tuple(elems) => {
+                    for el in elems.iter() {
+                        work.push(el);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (callee_name, call_expr, args) in calls {
+            if !contract_table.is_postcondition_verified(callee_name) {
+                continue;
+            }
+            let dedup_key = format!(
+                "{callee_name}({})",
+                verum_ast::pretty::format_expr(call_expr)
+            );
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            let mut matches = module.items.iter().filter_map(|it| match &it.kind {
+                ItemKind::Function(fd) if fd.name.as_str() == callee_name => Some(fd),
+                _ => None,
+            });
+            let Some(callee_fd) = matches.next() else {
+                continue;
+            };
+            if matches.next().is_some()
+                || !callee_fd.generics.is_empty()
+                || callee_fd.params.len() != args.len()
+            {
+                continue;
+            }
+            let mut param_names: Vec<&str> = Vec::with_capacity(args.len());
+            let mut params_ok = true;
+            for p in callee_fd.params.iter() {
+                if let FunctionParamKind::Regular { pattern, .. } = &p.kind
+                    && let PatternKind::Ident { name, .. } = &pattern.kind
+                {
+                    param_names.push(name.as_str());
+                } else {
+                    params_ok = false;
+                    break;
+                }
+            }
+            if !params_ok {
+                continue;
+            }
+
+            let subst_params = |expr: &Expr| -> Expr {
+                let mut cur = expr.clone();
+                let mut tmps: Vec<(String, &Expr)> = Vec::with_capacity(param_names.len());
+                for (idx, pname) in param_names.iter().enumerate() {
+                    let tmp = format!("__t6141_callee_arg_{idx}__");
+                    let tmp_expr = Expr::new(
+                        ExprKind::Path(verum_ast::Path::single(verum_ast::Ident::new(
+                            tmp.as_str(),
+                            expr.span,
+                        ))),
+                        expr.span,
+                    );
+                    cur = verum_smt::expr_to_smtlib::substitute_ident_with_expr(
+                        &cur,
+                        pname,
+                        &tmp_expr,
+                    );
+                    tmps.push((tmp, &args[idx]));
+                }
+                for (tmp, arg) in tmps {
+                    cur = verum_smt::expr_to_smtlib::substitute_ident_with_expr(
+                        &cur,
+                        tmp.as_str(),
+                        arg,
+                    );
+                }
+                cur
+            };
+
+            let mut callee_reqs =
+                crate::phases::proof_verification::refinement_hypotheses_from_params(
+                    &callee_fd.params,
+                    alias_map,
+                );
+            callee_reqs.extend(callee_fd.requires.iter().cloned());
+
+            let mut callee_enss: Vec<Expr> = callee_fd.ensures.iter().cloned().collect();
+            let result_ident_expr = Expr::new(
+                ExprKind::Path(verum_ast::Path::single(verum_ast::Ident::new(
+                    "result",
+                    call_expr.span,
+                ))),
+                call_expr.span,
+            );
+            if let verum_common::Maybe::Some(ret_ty) = &callee_fd.return_type
+                && let TypeKind::Refined { predicate, .. } = &ret_ty.kind
+            {
+                let mut p_expr = predicate.expr.clone();
+                if let verum_common::Maybe::Some(ref binder) = predicate.binding {
+                    p_expr = verum_smt::expr_to_smtlib::substitute_ident_with_expr(
+                        &p_expr,
+                        binder.as_str(),
+                        &result_ident_expr,
+                    );
+                }
+                p_expr = verum_smt::expr_to_smtlib::substitute_ident_with_expr(
+                    &p_expr,
+                    "it",
+                    &result_ident_expr,
+                );
+                p_expr = verum_smt::expr_to_smtlib::substitute_ident_with_expr(
+                    &p_expr,
+                    "self",
+                    &result_ident_expr,
+                );
+                callee_enss.push(p_expr);
+            }
+            if callee_enss.is_empty() {
+                continue;
+            }
+
+            let mut req_bools: Vec<z3::ast::Bool> = Vec::new();
+            let mut req_ok = true;
+            for r in &callee_reqs {
+                let inst = subst_params(r);
+                match translator.translate_expr(&inst) {
+                    Ok(z) if z.as_bool().is_some() => req_bools.push(z.as_bool().unwrap()),
+                    _ => {
+                        req_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !req_ok {
+                continue;
+            }
+
+            // Substitute callee parameters FIRST, then replace `result` with
+            // `call_expr`, so caller variables inside `call_expr` that share a
+            // name with a callee parameter (e.g. `x` in `acosh(1.0 / x)`) are
+            // never doubly substituted.
+            let mut ens_bools: Vec<z3::ast::Bool> = Vec::new();
+            for q in &callee_enss {
+                let q_params = subst_params(q);
+                let inst = verum_smt::expr_to_smtlib::substitute_ident_with_expr(
+                    &q_params,
+                    "result",
+                    call_expr,
+                );
+                if let Ok(z) = translator.translate_expr(&inst)
+                    && let Some(b) = z.as_bool()
+                {
+                    ens_bools.push(b);
+                }
+            }
+            if ens_bools.is_empty() {
+                continue;
+            }
+
+            let ens_conj = if ens_bools.len() == 1 {
+                ens_bools.pop().unwrap()
+            } else {
+                let refs: Vec<&z3::ast::Bool> = ens_bools.iter().collect();
+                z3::ast::Bool::and(&refs)
+            };
+            if req_bools.is_empty() {
+                solver.assert(&ens_conj);
+            } else {
+                let refs: Vec<&z3::ast::Bool> = req_bools.iter().collect();
+                let req_conj = z3::ast::Bool::and(&refs);
+                solver.assert(&req_conj.implies(&ens_conj));
+            }
+        }
     }
 
     /// Verify postconditions hold given preconditions
@@ -3463,6 +3839,8 @@ impl<'s> VerifyCommand<'s> {
         implicit_return_ensures: &[Expr],
         return_record_name: Option<&str>,
         verified_record_returners: &std::collections::HashMap<Text, Text>,
+        alias_map: &std::collections::HashMap<Text, Vec<Expr>>,
+        contract_table: &verum_verification::SymbolTable,
         body: verum_common::Maybe<&verum_ast::decl::FunctionBody>,
         timeout: Duration,
         reflection_registry: &verum_smt::refinement_reflection::RefinementReflectionRegistry,
@@ -3872,6 +4250,17 @@ impl<'s> VerifyCommand<'s> {
                     "ensures".into(),
                 )
             })?;
+        }
+
+        if let Some(ref e) = bound_tail_expr {
+            Self::assert_verified_callee_postconditions(
+                module,
+                e,
+                alias_map,
+                contract_table,
+                translator,
+                &solver,
+            );
         }
 
         for axiom in translator.drain_stdlib_axioms() {

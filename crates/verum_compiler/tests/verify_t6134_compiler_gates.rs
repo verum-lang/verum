@@ -488,3 +488,284 @@ fn t6138_record_sorts_list_lengths_text_predicates_and_source_words_with_negativ
         assert_eq!(row.status.as_str(), "failed", "{name} must fail: {row:?}");
     }
 }
+
+#[test]
+fn t6141_ieee_nan_inf_callee_postconditions_and_source_words_with_negative_controls() {
+    let ok_src = r#"
+        @no_implicit_prelude
+        module test.t6141_ok;
+
+        public const NAN: Float = 0.0 / 0.0;
+        public const INFINITY: Float = 1.0 / 0.0;
+        public const NEG_INFINITY: Float = -1.0 / 0.0;
+
+        public fn is_nan(x: Float) -> Bool { x != x }
+        public fn is_infinite(x: Float) -> Bool { x == INFINITY || x == NEG_INFINITY }
+
+        fn raw_kernel(x: Float) -> Float { x * 0.5 }
+
+        // 1. IEEE-754 Float range with NaN sentinel + clamped finite path
+        public fn clamped_sin(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
+            if is_nan(x) || is_infinite(x) { return NAN; }
+            let raw = raw_kernel(x);
+            if raw < -1.0 { -1.0 } else if raw > 1.0 { 1.0 } else { raw }
+        }
+
+        // 2. Ordered Float precondition implies !is_nan(x), plus INFINITY >= 1.0
+        public fn clamped_acosh(x: Float{>= 1.0}) -> Float{>= 0.0} {
+            if is_nan(x) { return NAN; }
+            if is_infinite(x) && x > 0.0 { return INFINITY; }
+            let raw = raw_kernel(x);
+            if raw < 0.0 { 0.0 } else { raw }
+        }
+
+        // 3. T6049-verified callee postcondition propagation into Step 2
+        public fn verified_cosh(x: Float) -> Float{it >= 1.0 || it != it} {
+            if is_nan(x) { return NAN; }
+            if is_infinite(x) { return INFINITY; }
+            let raw = raw_kernel(x);
+            if raw < 1.0 { 1.0 } else { raw }
+        }
+
+        public fn verified_sech(x: Float) -> Float{(it >= 0.0 && it <= 1.0) || it != it} {
+            let c = verified_cosh(x);
+            if is_nan(c) { return NAN; }
+            1.0 / c
+        }
+
+        public fn verified_asech(x: Float{it > 0.0 && it <= 1.0}) -> Float{>= 0.0} {
+            clamped_acosh(1.0 / x)
+        }
+
+        // 4. Concrete Float theorem discharged via source_words
+        public fn float_trace_ok() -> Bool {
+            let a: Float = 1.0;
+            let b: Float = 0.0;
+            a + b == 1.0
+        }
+
+        public theorem ok_float_trace()
+            ensures float_trace_ok() == true
+            proof by auto;
+    "#;
+    let (ok, report) = run_verify(ok_src);
+    assert!(ok, "all T6141 positive obligations must pass: {report:?}");
+    for name in [
+        "clamped_sin",
+        "clamped_acosh",
+        "verified_cosh",
+        "verified_sech",
+        "verified_asech",
+    ] {
+        let row = report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}: {report:?}"));
+        assert_eq!(row.status.as_str(), "proved", "{name}: {row:?}");
+    }
+    let float_row = report
+        .results
+        .iter()
+        .find(|r| r.function.as_str() == "theorem ok_float_trace")
+        .unwrap_or_else(|| panic!("missing theorem ok_float_trace: {report:?}"));
+    assert_eq!(float_row.status.as_str(), "tactic_checked", "{float_row:?}");
+
+    // Semantic negative controls:
+    // 1. Out-of-range finite return `2.0` MUST fail even with `|| it != it`.
+    // 2. Returning `NAN` when contract omits `|| it != it` MUST fail.
+    // 3. Unverified callee postcondition MUST NOT discharge caller (T6049).
+    // 4. False float ground theorem MUST be refuted.
+    let bad_src = r#"
+        @no_implicit_prelude
+        module test.t6141_bad;
+
+        public const NAN: Float = 0.0 / 0.0;
+        public fn is_nan(x: Float) -> Bool { x != x }
+
+        public fn bad_sin_overshoot(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
+            if is_nan(x) { return NAN; }
+            x + 2.0
+        }
+
+        public fn bad_returns_nan(x: Float) -> Float{>= 0.0} {
+            NAN
+        }
+
+        public fn unverified_pos(x: Float) -> Float{>= 0.0} {
+            x - 1.0
+        }
+
+        public fn bad_uses_unverified(x: Float) -> Float{>= 0.0} {
+            unverified_pos(x)
+        }
+
+        public fn float_trace_bad() -> Bool {
+            let a: Float = 1.0;
+            let b: Float = 1.0;
+            a + b == 1.0
+        }
+
+        public theorem bad_float_trace()
+            ensures float_trace_bad() == true
+            proof by auto;
+    "#;
+    let (bad_ok, bad_report) = run_verify(bad_src);
+    assert!(!bad_ok, "negative controls must fail: {bad_report:?}");
+    for name in [
+        "bad_sin_overshoot",
+        "bad_returns_nan",
+        "unverified_pos",
+        "bad_uses_unverified",
+        "theorem bad_float_trace",
+    ] {
+        let row = bad_report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}: {bad_report:?}"));
+        assert_eq!(row.status.as_str(), "failed", "{name} must fail: {row:?}");
+    }
+}
+
+#[test]
+fn t6141_source_words_float_seq_loops_tuples_and_assoc_methods_with_negative_controls() {
+    use verum_ast::FileId;
+    use verum_fast_parser::VerumParser;
+    use verum_smt::Context;
+    use verum_smt::source_words::{
+        AutoCheck, MountedFunctions, MountedTypes, Refutation, check_auto_with_functions,
+    };
+
+    let src = r#"
+        public fn float_trace_ok() -> Bool {
+            let a: Float = 1.0;
+            let b: Float = 0.0;
+            a + b == 1.0
+        }
+
+        public type TinyMorph is {
+            label: Text,
+            rows: List<Int>,
+        };
+
+        fn extrema(m: &TinyMorph, t: Int) -> (Int, Int) {
+            let mut lo = -1;
+            let mut hi = -1;
+            for i in 0..m.rows.len() {
+                let v = m.rows[i];
+                if v <= t {
+                    if lo == -1 || v < lo { lo = v; }
+                    if v > hi { hi = v; }
+                }
+            }
+            (lo, hi)
+        }
+
+        fn sample_morph() -> TinyMorph {
+            TinyMorph { label: "sample", rows: [2, 0, 3, 1] }
+        }
+
+        fn stack_sum() -> Int {
+            let mut stack: List<Int> = [1, 2, 3];
+            let mut total = 0;
+            while let Maybe.Some(v) = stack.pop() {
+                total = total + v;
+            }
+            total
+        }
+
+        public type AddAlg is ();
+        public type CommAddAlg is AddAlg;
+
+        implement AddAlg {
+            fn sum_slice(arity: Int, xs: &[Int]) -> Int {
+                assert(arity == xs.len(), "arity mismatch");
+                let mut total: Int = 0;
+                for i in 0..xs.len() {
+                    total = total.wrapping_add(xs[i]);
+                }
+                total
+            }
+
+            public fn apply(op: &Int, args: List<Int>) -> Int {
+                Self.sum_slice(*op, args.as_slice())
+            }
+        }
+
+        theorem ok_float_trace()
+            ensures float_trace_ok() == true
+            proof by auto;
+
+        theorem ok_kan_order(t: Int)
+            ensures extrema(&sample_morph(), t).0 <= extrema(&sample_morph(), t).1
+            proof by auto;
+
+        theorem ok_stack_sum()
+            ensures stack_sum() == 6
+            proof by auto;
+
+        theorem ok_assoc_sum()
+            ensures CommAddAlg.apply(&3, [1, 2, 3]) == 6
+            proof by auto;
+
+        theorem bad_assoc_sum()
+            ensures CommAddAlg.apply(&3, [1, 2, 3]) == 7
+            proof by auto;
+
+        theorem bad_kan_strict(t: Int)
+            ensures extrema(&sample_morph(), t).0 < extrema(&sample_morph(), t).1
+            proof by auto;
+    "#;
+
+    let parser = VerumParser::new();
+    let module = parser
+        .parse_module_str(src, FileId::new(1))
+        .expect("parse t6141 fixture");
+    let ctx = Context::new();
+    let mounted = MountedTypes::new();
+    let mounted_fns = MountedFunctions::new();
+
+    let find_thm = |name: &str| {
+        module
+            .items
+            .iter()
+            .find_map(|it| match &it.kind {
+                verum_ast::ItemKind::Theorem(t) if t.name.as_str() == name => Some(t),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing theorem {name}"))
+    };
+
+    for ok_name in ["ok_float_trace", "ok_kan_order", "ok_stack_sum", "ok_assoc_sum"] {
+        let res = check_auto_with_functions(
+            &ctx,
+            &ctx,
+            find_thm(ok_name),
+            Some(&module),
+            &mounted,
+            &mounted_fns,
+        );
+        assert!(
+            matches!(res, Ok(AutoCheck::ExactLocalDischarge)),
+            "{ok_name} must discharge via source_words, got: {:?}",
+            res.err()
+        );
+    }
+
+    for bad_name in ["bad_assoc_sum", "bad_kan_strict"] {
+        let res = check_auto_with_functions(
+            &ctx,
+            &ctx,
+            find_thm(bad_name),
+            Some(&module),
+            &mounted,
+            &mounted_fns,
+        );
+        assert!(
+            matches!(res, Err(Refutation::Counterexample(_))),
+            "negative control {bad_name} MUST refute with Counterexample, got: {:?}",
+            res.err()
+        );
+    }
+}

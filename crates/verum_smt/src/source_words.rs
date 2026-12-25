@@ -18,13 +18,23 @@ use z3::ast::{self, Ast, BV, Bool};
 const MAX_DEPTH: usize = 48;
 const MAX_NODES: usize = 65536;
 const MAX_CONCRETE_WHILE_ITERS: usize = 256;
+const MAX_SEQ_LEN: usize = 64;
 
 type Bindings = BTreeMap<String, Value>;
+
+enum StmtFlow {
+    Continue,
+    Return(Value),
+}
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum Value {
     Word(BV),
+    SharedWord(BV),
     Unsigned(BV, u32),
+    // Exact IEEE-754 f64 bit pattern for concrete float literals & operations.
+    Float(u64),
+    Text(String),
     Truth(Bool),
     Record(String, Rc<Bindings>),
     // Keep immutable borrows distinct from values. Only projection and
@@ -33,6 +43,10 @@ enum Value {
     // Finite nullary-variant enum represented by its declaration-order tag in [0, N).
     Enum(String, BV),
     SharedEnum(String, BV),
+    // Bounded concrete list / slice value (`<= MAX_SEQ_LEN` elements).
+    Seq(Vec<Value>),
+    SharedSeq(Vec<Value>),
+    Tuple(Vec<Value>),
 }
 
 impl Value {
@@ -40,7 +54,15 @@ impl Value {
         match self {
             Self::Word(value) | Self::Unsigned(value, _) | Self::Enum(_, value) => Some(value),
             Self::Truth(value) => Some(value),
-            Self::Record(..) | Self::SharedRecord(..) | Self::SharedEnum(..) => None,
+            Self::SharedWord(..)
+            | Self::Float(..)
+            | Self::Text(..)
+            | Self::Record(..)
+            | Self::SharedRecord(..)
+            | Self::SharedEnum(..)
+            | Self::Seq(..)
+            | Self::SharedSeq(..)
+            | Self::Tuple(..) => None,
         }
     }
 
@@ -78,7 +100,27 @@ impl Value {
                 })
         };
         match (&ty.kind, self) {
-            (TypeKind::Int, Self::Word(_)) | (TypeKind::Bool, Self::Truth(_)) => true,
+            (TypeKind::Int, Self::Word(_))
+            | (TypeKind::Bool, Self::Truth(_))
+            | (TypeKind::Float, Self::Float(_))
+            | (TypeKind::Text, Self::Text(_)) => true,
+            (TypeKind::Path(p), Self::Text(_))
+                if p.as_ident().is_some_and(|id| id.as_str() == "Text") =>
+            {
+                true
+            }
+            (TypeKind::Path(p), Self::Float(_))
+                if p.as_ident().is_some_and(|id| id.as_str() == "Float") =>
+            {
+                true
+            }
+            (
+                TypeKind::Reference {
+                    mutable: false,
+                    inner,
+                },
+                Self::SharedWord(_),
+            ) if matches!(inner.kind, TypeKind::Int) => true,
             (_, Self::Unsigned(_, width)) => Self::unsigned_type_width(ty) == Some(*width),
             (TypeKind::Path(path), Self::Record(name, _))
             | (TypeKind::Path(path), Self::Enum(name, _)) => matches_record_path(path, name),
@@ -99,6 +141,49 @@ impl Value {
                 TypeKind::Path(path) => matches_record_path(path, name),
                 _ => false,
             },
+            (TypeKind::Generic { base, args }, Self::Seq(elems))
+                if args.len() == 1
+                    && matches!(
+                        &base.kind,
+                        TypeKind::Path(p) if p.as_ident().is_some_and(|id| id.as_str() == "List")
+                    ) =>
+            {
+                if let verum_ast::ty::GenericArg::Type(elem_ty) = &args[0] {
+                    elems.iter().all(|e| e.has_type_with_self(elem_ty, self_record))
+                } else {
+                    false
+                }
+            }
+            (
+                TypeKind::Reference {
+                    mutable: false,
+                    inner,
+                },
+                Self::SharedSeq(elems),
+            ) => match &inner.kind {
+                TypeKind::Slice(elem_ty) => {
+                    elems.iter().all(|e| e.has_type_with_self(elem_ty, self_record))
+                }
+                TypeKind::Generic { base, args }
+                    if args.len() == 1
+                        && matches!(
+                            &base.kind,
+                            TypeKind::Path(p)
+                                if p.as_ident().is_some_and(|id| id.as_str() == "List")
+                        ) =>
+                {
+                    if let verum_ast::ty::GenericArg::Type(elem_ty) = &args[0] {
+                        elems.iter().all(|e| e.has_type_with_self(elem_ty, self_record))
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
+            (TypeKind::Tuple(tys), Self::Tuple(vals)) if tys.len() == vals.len() => tys
+                .iter()
+                .zip(vals.iter())
+                .all(|(t, v)| v.has_type_with_self(t, self_record)),
             _ => false,
         }
     }
@@ -106,9 +191,12 @@ impl Value {
     fn conditional(guard: &Bool, yes: Self, no: Self) -> Maybe<Self> {
         match (yes, no) {
             (Self::Word(a), Self::Word(b)) => Some(Self::Word(guard.ite(&a, &b))),
+            (Self::SharedWord(a), Self::SharedWord(b)) => Some(Self::SharedWord(guard.ite(&a, &b))),
             (Self::Unsigned(a, wa), Self::Unsigned(b, wb)) if wa == wb => {
                 Some(Self::Unsigned(guard.ite(&a, &b), wa))
             }
+            (Self::Float(a), Self::Float(b)) if a == b => Some(Self::Float(a)),
+            (Self::Text(a), Self::Text(b)) if a == b => Some(Self::Text(a)),
             (Self::Truth(a), Self::Truth(b)) => Some(Self::Truth(guard.ite(&a, &b))),
             (Self::Enum(ta, a), Self::Enum(tb, b)) if ta == tb => {
                 Some(Self::Enum(ta, guard.ite(&a, &b)))
@@ -116,18 +204,24 @@ impl Value {
             (Self::SharedEnum(ta, a), Self::SharedEnum(tb, b)) if ta == tb => {
                 Some(Self::SharedEnum(ta, guard.ite(&a, &b)))
             }
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
+                let mut merged = Vec::with_capacity(a.len());
+                for (x, y) in a.into_iter().zip(b.into_iter()) {
+                    merged.push(Self::conditional(guard, x, y)?);
+                }
+                Some(Self::Tuple(merged))
+            }
+            (Self::Seq(a), Self::Seq(b)) if a.len() == b.len() => {
+                let mut merged = Vec::with_capacity(a.len());
+                for (x, y) in a.into_iter().zip(b.into_iter()) {
+                    merged.push(Self::conditional(guard, x, y)?);
+                }
+                Some(Self::Seq(merged))
+            }
             (Self::Record(ty, a), Self::Record(other, b)) if ty == other && a.len() == b.len() => {
                 let mut fields = Bindings::new();
                 for (name, left) in a.iter() {
-                    // Constructor support is limited to flat scalar records.
-                    let value = match (left, b.get(name)?) {
-                        (Self::Word(x), Self::Word(y)) => Self::Word(guard.ite(x, y)),
-                        (Self::Unsigned(x, wx), Self::Unsigned(y, wy)) if wx == wy => {
-                            Self::Unsigned(guard.ite(x, y), *wx)
-                        }
-                        (Self::Truth(x), Self::Truth(y)) => Self::Truth(guard.ite(x, y)),
-                        _ => return None,
-                    };
+                    let value = Self::conditional(guard, left.clone(), b.get(name)?.clone())?;
                     fields.insert(name.clone(), value);
                 }
                 Some(Self::Record(ty, Rc::new(fields)))
@@ -189,9 +283,15 @@ fn specialize(scope: &Bindings, hypotheses: &[Bool]) -> Bindings {
                         Value::Record(ty.clone(), Rc::new(narrowed(fields, known)))
                     }
                     Value::Truth(_)
+                    | Value::SharedWord(..)
+                    | Value::Float(..)
+                    | Value::Text(..)
                     | Value::SharedRecord(..)
                     | Value::Enum(..)
-                    | Value::SharedEnum(..) => value.clone(),
+                    | Value::SharedEnum(..)
+                    | Value::Seq(..)
+                    | Value::SharedSeq(..)
+                    | Value::Tuple(..) => value.clone(),
                 };
                 (name.clone(), value)
             })
@@ -360,6 +460,7 @@ struct Encoding<'a> {
     mounted: &'a MountedTypes<'a>,
     mounted_fns: &'a MountedFunctions<'a>,
     module: Option<&'a Module>,
+    self_type: Option<String>,
     inputs: Bindings,
     calls: HashMap<(String, Bindings), Value>,
     has_words: bool,
@@ -489,7 +590,6 @@ impl Encoding<'_> {
                 Some(expr) => self.value(expr, scope, depth)?,
                 None => scope.get(name)?.clone(),
             };
-            value.scalar_ast()?;
             self.check_value(&value, ty)?;
             values.insert(name.to_owned(), value);
         }
@@ -662,6 +762,23 @@ impl Encoding<'_> {
                 BinOp::Ne => a.iff(&b).not(),
                 _ => return None,
             },
+            (Value::Float(ab), Value::Float(bb)) => {
+                let fa = f64::from_bits(ab);
+                let fb = f64::from_bits(bb);
+                match op {
+                    BinOp::Add => return Some(Value::Float((fa + fb).to_bits())),
+                    BinOp::Sub => return Some(Value::Float((fa - fb).to_bits())),
+                    BinOp::Mul => return Some(Value::Float((fa * fb).to_bits())),
+                    BinOp::Div => return Some(Value::Float((fa / fb).to_bits())),
+                    BinOp::Eq => Bool::from_bool(fa == fb),
+                    BinOp::Ne => Bool::from_bool(fa != fb),
+                    BinOp::Lt => Bool::from_bool(fa < fb),
+                    BinOp::Le => Bool::from_bool(fa <= fb),
+                    BinOp::Gt => Bool::from_bool(fa > fb),
+                    BinOp::Ge => Bool::from_bool(fa >= fb),
+                    _ => return None,
+                }
+            }
             (Value::Enum(ta, a) | Value::SharedEnum(ta, a), Value::Enum(tb, b) | Value::SharedEnum(tb, b))
                 if ta == tb =>
             {
@@ -720,7 +837,61 @@ impl Encoding<'_> {
         })
     }
 
-    fn exec_stmt(&mut self, stmt: &verum_ast::Stmt, locals: &mut Bindings, depth: usize) -> Option<()> {
+    fn resolve_type_alias(&self, name: &str) -> String {
+        let mut cur = name.to_string();
+        for _ in 0..8 {
+            let Some(m) = self.module else { break };
+            let next = m.items.iter().find_map(|it| match &it.kind {
+                ItemKind::Type(td)
+                    if td.name.as_str() == cur && td.generics.is_empty() =>
+                {
+                    if let TypeDeclBody::Alias(ty) = &td.body
+                        && let TypeKind::Path(p) = &ty.kind
+                    {
+                        return p.as_ident().map(|id| id.as_str().to_string());
+                    }
+                    None
+                }
+                _ => None,
+            });
+            match next {
+                Some(t) if t != cur => cur = t,
+                _ => break,
+            }
+        }
+        cur
+    }
+
+    fn eval_concrete_range(
+        &mut self,
+        iter: &Expr,
+        locals: &Bindings,
+        depth: usize,
+    ) -> Option<(i64, i64)> {
+        let ExprKind::Range {
+            start: Some(s),
+            end: Some(e),
+            inclusive,
+        } = &iter.kind
+        else {
+            return None;
+        };
+        let Value::Word(sbv) = self.value(s, locals, depth)? else {
+            return None;
+        };
+        let Value::Word(ebv) = self.value(e, locals, depth)? else {
+            return None;
+        };
+        let sv = sbv.simplify().as_u64()? as i64;
+        let ev = ebv.simplify().as_u64()? as i64;
+        let hi = if *inclusive { ev.checked_add(1)? } else { ev };
+        if hi < sv || (hi - sv) as usize > MAX_CONCRETE_WHILE_ITERS {
+            return None;
+        }
+        Some((sv, hi))
+    }
+
+    fn exec_stmt(&mut self, stmt: &verum_ast::Stmt, locals: &mut Bindings, depth: usize) -> Option<StmtFlow> {
         match &stmt.kind {
             StmtKind::Let {
                 pattern,
@@ -729,11 +900,20 @@ impl Encoding<'_> {
             } => {
                 let name = binding_name(pattern)?;
                 let value = self.value(rhs, locals, depth)?;
-                if ty.as_ref().is_some_and(|ty| !value.has_type(ty)) {
+                if ty
+                    .as_ref()
+                    .is_some_and(|ty| !value.has_type_with_self(ty, self.self_type.as_deref()))
+                {
                     return None;
                 }
                 locals.insert(name.to_owned(), value);
-                Some(())
+                Some(StmtFlow::Continue)
+            }
+            StmtKind::Expr { expr, .. } if matches!(&expr.kind, ExprKind::Return(Some(_))) => {
+                let ExprKind::Return(Some(val)) = &expr.kind else {
+                    return None;
+                };
+                Some(StmtFlow::Return(self.value(val, locals, depth)?))
             }
             // `assert(cond, ...);` inside a pure helper is a mandatory
             // well-definedness obligation on the caller's arguments.
@@ -753,7 +933,32 @@ impl Encoding<'_> {
                     let cond = self.value(&args[0], locals, depth)?.truth()?;
                     self.obligations.push(cond);
                 }
-                Some(())
+                Some(StmtFlow::Continue)
+            }
+            // Concrete bounded `list.push(val)` statement.
+            StmtKind::Expr { expr, .. }
+                if matches!(
+                    &expr.kind,
+                    ExprKind::MethodCall { method, args, .. }
+                        if method.as_str() == "push" && args.len() == 1
+                ) =>
+            {
+                let ExprKind::MethodCall { receiver, args, .. } = &expr.kind else {
+                    return None;
+                };
+                let ExprKind::Path(p) = &receiver.kind else {
+                    return None;
+                };
+                let name = p.as_ident()?.as_str();
+                let item = self.value(&args[0], locals, depth)?;
+                let Some(Value::Seq(elems)) = locals.get_mut(name) else {
+                    return None;
+                };
+                if elems.len() >= MAX_SEQ_LEN {
+                    return None;
+                }
+                elems.push(item);
+                Some(StmtFlow::Continue)
             }
             StmtKind::Expr { expr, .. }
                 if matches!(
@@ -764,6 +969,33 @@ impl Encoding<'_> {
                 let ExprKind::Binary { op, left, right } = &expr.kind else {
                     return None;
                 };
+                if matches!(op, BinOp::Assign)
+                    && let ExprKind::Index {
+                        expr: arr_expr,
+                        index: idx_expr,
+                    } = &left.kind
+                    && let ExprKind::Path(arr_path) = &arr_expr.kind
+                    && let Some(arr_ident) = arr_path.as_ident()
+                {
+                    let arr_name = arr_ident.as_str();
+                    let Value::Word(idx_bv) = self.value(idx_expr, locals, depth)? else {
+                        return None;
+                    };
+                    let rhs = self.value(right, locals, depth)?;
+                    let Some(Value::Seq(elems)) = locals.get_mut(arr_name) else {
+                        return None;
+                    };
+                    let len_bv = BV::from_i64(elems.len() as i64, i64::BITS);
+                    let zero = BV::from_i64(0, i64::BITS);
+                    self.obligations
+                        .push(Bool::and(&[idx_bv.bvsge(&zero), idx_bv.bvslt(&len_bv)]));
+                    let concrete = idx_bv.simplify().as_u64()? as i64;
+                    if concrete < 0 || (concrete as usize) >= elems.len() {
+                        return None;
+                    }
+                    elems[concrete as usize] = rhs;
+                    return Some(StmtFlow::Continue);
+                }
                 let ExprKind::Path(path) = &left.kind else {
                     return None;
                 };
@@ -785,7 +1017,7 @@ impl Encoding<'_> {
                     _ => return None,
                 };
                 locals.insert(name.to_owned(), new_val);
-                Some(())
+                Some(StmtFlow::Continue)
             }
             StmtKind::Expr { expr, .. } if matches!(&expr.kind, ExprKind::If { .. }) => {
                 let ExprKind::If {
@@ -803,23 +1035,42 @@ impl Encoding<'_> {
                 if let Some(taken) = guard.simplify().as_bool() {
                     if taken {
                         for s in &then_branch.stmts {
-                            self.exec_stmt(s, locals, depth)?;
+                            if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
+                                return Some(StmtFlow::Return(v));
+                            }
+                        }
+                        if let Some(te) = &then_branch.expr
+                            && let ExprKind::Return(Some(val)) = &te.kind
+                        {
+                            return Some(StmtFlow::Return(self.value(val, locals, depth)?));
                         }
                     } else if let Some(el) = else_branch
                         && let ExprKind::Block(eb) = &el.kind
                     {
                         for s in &eb.stmts {
-                            self.exec_stmt(s, locals, depth)?;
+                            if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
+                                return Some(StmtFlow::Return(v));
+                            }
+                        }
+                        if let Some(te) = &eb.expr
+                            && let ExprKind::Return(Some(val)) = &te.kind
+                        {
+                            return Some(StmtFlow::Return(self.value(val, locals, depth)?));
                         }
                     } else if else_branch.is_some() {
                         return None;
                     }
-                    return Some(());
+                    return Some(StmtFlow::Continue);
                 }
                 let mut yes_locals = locals.clone();
                 let start = self.obligations.len();
                 for s in &then_branch.stmts {
-                    self.exec_stmt(s, &mut yes_locals, depth)?;
+                    if matches!(self.exec_stmt(s, &mut yes_locals, depth)?, StmtFlow::Return(_)) {
+                        return None;
+                    }
+                }
+                if then_branch.expr.is_some() {
+                    return None;
                 }
                 for check in &mut self.obligations.as_mut_slice()[start..] {
                     *check = guard.implies(&*check);
@@ -831,7 +1082,12 @@ impl Encoding<'_> {
                     };
                     let start = self.obligations.len();
                     for s in &eb.stmts {
-                        self.exec_stmt(s, &mut no_locals, depth)?;
+                        if matches!(self.exec_stmt(s, &mut no_locals, depth)?, StmtFlow::Return(_)) {
+                            return None;
+                        }
+                    }
+                    if eb.expr.is_some() {
+                        return None;
                     }
                     for check in &mut self.obligations.as_mut_slice()[start..] {
                         *check = guard.not().implies(&*check);
@@ -846,7 +1102,43 @@ impl Encoding<'_> {
                         *orig = y;
                     }
                 }
-                Some(())
+                Some(StmtFlow::Continue)
+            }
+            StmtKind::Expr { expr, .. } if matches!(&expr.kind, ExprKind::For { .. }) => {
+                let ExprKind::For {
+                    pattern,
+                    iter,
+                    body,
+                    ..
+                } = &expr.kind
+                else {
+                    return None;
+                };
+                let loop_var = binding_name(pattern)?;
+                let (sv, hi) = self.eval_concrete_range(iter, locals, depth)?;
+                let saved = locals.get(loop_var).cloned();
+                for i in sv..hi {
+                    locals.insert(loop_var.to_owned(), Value::Word(BV::from_i64(i, i64::BITS)));
+                    for s in &body.stmts {
+                        if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
+                            return Some(StmtFlow::Return(v));
+                        }
+                    }
+                    if let Some(te) = &body.expr
+                        && let ExprKind::Return(Some(val)) = &te.kind
+                    {
+                        return Some(StmtFlow::Return(self.value(val, locals, depth)?));
+                    }
+                }
+                match saved {
+                    Some(v) => {
+                        locals.insert(loop_var.to_owned(), v);
+                    }
+                    None => {
+                        locals.remove(loop_var);
+                    }
+                }
+                Some(StmtFlow::Continue)
             }
             StmtKind::Expr { expr, .. } if matches!(&expr.kind, ExprKind::While { .. }) => {
                 let ExprKind::While {
@@ -855,13 +1147,70 @@ impl Encoding<'_> {
                 else {
                     return None;
                 };
+                // Support `while let Maybe.Some(var) = stack.pop() { ... }`
+                if let ExprKind::Is {
+                    expr: scrutinee,
+                    pattern,
+                    negated: false,
+                } = &condition.kind
+                    && let ExprKind::MethodCall {
+                        receiver,
+                        method,
+                        args,
+                        ..
+                    } = &scrutinee.kind
+                    && method.as_str() == "pop"
+                    && args.is_empty()
+                    && let ExprKind::Path(recv_path) = &receiver.kind
+                    && let Some(recv_ident) = recv_path.as_ident()
+                    && let PatternKind::Variant {
+                        path: pat_path,
+                        data: Some(verum_ast::pattern::VariantPatternData::Tuple(subpats)),
+                    } = &pattern.kind
+                    && subpats.len() == 1
+                    && pat_path.segments.last().is_some_and(|seg| {
+                        matches!(seg, verum_ast::PathSegment::Name(id) if id.as_str() == "Some")
+                    })
+                {
+                    let bind = binding_name(&subpats[0])?;
+                    let recv_name = recv_ident.as_str();
+                    let saved = locals.get(bind).cloned();
+                    for _ in 0..MAX_CONCRETE_WHILE_ITERS {
+                        let popped = {
+                            let Some(Value::Seq(elems)) = locals.get_mut(recv_name) else {
+                                return None;
+                            };
+                            elems.pop()
+                        };
+                        let Some(item) = popped else {
+                            match saved {
+                                Some(v) => {
+                                    locals.insert(bind.to_owned(), v);
+                                }
+                                None => {
+                                    locals.remove(bind);
+                                }
+                            }
+                            return Some(StmtFlow::Continue);
+                        };
+                        locals.insert(bind.to_owned(), item);
+                        for s in &body.stmts {
+                            if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
+                                return Some(StmtFlow::Return(v));
+                            }
+                        }
+                    }
+                    return None;
+                }
                 for _ in 0..MAX_CONCRETE_WHILE_ITERS {
                     let cond_val = self.value(condition, locals, depth)?.truth()?.simplify();
                     match cond_val.as_bool() {
-                        Some(false) => return Some(()),
+                        Some(false) => return Some(StmtFlow::Continue),
                         Some(true) => {
                             for s in &body.stmts {
-                                self.exec_stmt(s, locals, depth)?;
+                                if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
+                                    return Some(StmtFlow::Return(v));
+                                }
                             }
                         }
                         None => return None,
@@ -879,7 +1228,9 @@ impl Encoding<'_> {
         }
         let mut locals = scope.clone();
         for stmt in &block.stmts {
-            self.exec_stmt(stmt, &mut locals, depth)?;
+            if let StmtFlow::Return(v) = self.exec_stmt(stmt, &mut locals, depth)? {
+                return Some(v);
+            }
         }
         self.value(block.expr.as_deref()?, &locals, depth)
     }
@@ -965,8 +1316,88 @@ impl Encoding<'_> {
                     }
                     _ => None,
                 },
+                LiteralKind::Float(f) => Some(Value::Float(f.value.to_bits())),
+                LiteralKind::Text(verum_ast::literal::StringLit::Regular(s)) => {
+                    Some(Value::Text(s.as_str().to_owned()))
+                }
                 _ => None,
             },
+            ExprKind::Array(verum_ast::expr::ArrayExpr::List(elems)) => {
+                if elems.len() > MAX_SEQ_LEN {
+                    return None;
+                }
+                let mut vals = Vec::with_capacity(elems.len());
+                for el in elems.iter() {
+                    vals.push(self.value(el, scope, next)?);
+                }
+                Some(Value::Seq(vals))
+            }
+            ExprKind::Comprehension { expr: body, clauses } => {
+                use verum_ast::expr::ComprehensionClauseKind;
+                if clauses.len() != 1 {
+                    return None;
+                }
+                let ComprehensionClauseKind::For { pattern, iter } = &clauses[0].kind else {
+                    return None;
+                };
+                let (sv, hi) = self.eval_concrete_range(iter, scope, next)?;
+                if (hi - sv) as usize > MAX_SEQ_LEN {
+                    return None;
+                }
+                let bind = match &pattern.kind {
+                    PatternKind::Wildcard => None,
+                    _ => Some(binding_name(pattern)?.to_owned()),
+                };
+                let mut local = scope.clone();
+                let mut vals = Vec::with_capacity((hi - sv) as usize);
+                for i in sv..hi {
+                    if let Some(ref name) = bind {
+                        local.insert(name.clone(), Value::Word(BV::from_i64(i, i64::BITS)));
+                    }
+                    vals.push(self.value(body, &local, next)?);
+                }
+                Some(Value::Seq(vals))
+            }
+            ExprKind::Tuple(elems) => {
+                let mut vals = Vec::with_capacity(elems.len());
+                for el in elems.iter() {
+                    vals.push(self.value(el, scope, next)?);
+                }
+                Some(Value::Tuple(vals))
+            }
+            ExprKind::TupleIndex { expr, index } => {
+                let Value::Tuple(vals) = self.value(expr, scope, next)? else {
+                    return None;
+                };
+                vals.get(*index as usize).cloned()
+            }
+            ExprKind::Index { expr, index } => {
+                let seq = self.value(expr, scope, next)?;
+                let elems = match &seq {
+                    Value::Seq(v) | Value::SharedSeq(v) => v,
+                    _ => return None,
+                };
+                let Value::Word(idx_bv) = self.value(index, scope, next)? else {
+                    return None;
+                };
+                let zero = BV::from_i64(0, i64::BITS);
+                let len_bv = BV::from_i64(elems.len() as i64, i64::BITS);
+                self.obligations
+                    .push(Bool::and(&[idx_bv.bvsge(&zero), idx_bv.bvslt(&len_bv)]));
+                if let Some(raw) = idx_bv.simplify().as_u64() {
+                    let i = raw as i64;
+                    if i < 0 || (i as usize) >= elems.len() {
+                        return None;
+                    }
+                    return Some(elems[i as usize].clone());
+                }
+                let mut acc = elems.last()?.clone();
+                for (pos, el) in elems.iter().enumerate().rev().skip(1) {
+                    let cond = idx_bv.eq(&BV::from_i64(pos as i64, i64::BITS));
+                    acc = Value::conditional(&cond, el.clone(), acc)?;
+                }
+                Some(acc)
+            }
             ExprKind::Path(path) => {
                 if path.segments.len() == 1
                     && matches!(path.segments[0], verum_ast::PathSegment::SelfValue)
@@ -1094,10 +1525,16 @@ impl Encoding<'_> {
                 self.binary(*op, lhs, rhs)
             }
             ExprKind::Unary { op, expr } => match (op, self.value(expr, scope, next)?) {
+                (UnOp::Ref, Value::Word(w)) => Some(Value::SharedWord(w)),
+                (UnOp::Deref, Value::SharedWord(w)) => Some(Value::Word(w)),
+                (UnOp::Ref, Value::Seq(v)) => Some(Value::SharedSeq(v)),
                 (UnOp::Ref, Value::Record(name, fields)) => Some(Value::SharedRecord(name, fields)),
                 (UnOp::Ref, Value::Enum(name, tag)) => Some(Value::SharedEnum(name, tag)),
                 (UnOp::Deref, Value::SharedEnum(name, tag)) => Some(Value::Enum(name, tag)),
                 (UnOp::Neg, Value::Word(x)) => Some(Value::Word(x.bvneg())),
+                (UnOp::Neg, Value::Float(bits)) => {
+                    Some(Value::Float((-f64::from_bits(bits)).to_bits()))
+                }
                 (UnOp::BitNot, Value::Word(x)) => Some(Value::Word(x.bvnot())),
                 (UnOp::Not, Value::Truth(x)) => Some(Value::Truth(x.not())),
                 _ => None,
@@ -1314,7 +1751,150 @@ impl Encoding<'_> {
                 type_args,
                 args,
             } if type_args.is_empty() => {
+                let method_name = method.as_str();
+                // Associated calls on a type name (`List.new()`, `List.with_capacity(n)`,
+                // `Type.method(args...)`, `Self.method(args...)`).
+                if let ExprKind::Path(p) = &receiver.kind
+                    && let Some(type_ident) = p.as_ident()
+                    && !scope.contains_key(type_ident.as_str())
+                {
+                    let head = type_ident.as_str();
+                    if head == "List" {
+                        if method_name == "new" && args.is_empty() {
+                            return Some(Value::Seq(Vec::new()));
+                        }
+                        if method_name == "with_capacity" && args.len() == 1 {
+                            let _ = self.value(&args[0], scope, next)?;
+                            return Some(Value::Seq(Vec::new()));
+                        }
+                    }
+                    let target_name = if head == "Self" {
+                        self.self_type.clone()?
+                    } else {
+                        self.resolve_type_alias(head)
+                    };
+                    let mut assoc_matches: Vec<(Option<&verum_ast::Module>, &verum_ast::FunctionDecl)> = Vec::new();
+                    if let Some(m) = self.module {
+                        for item in &m.items {
+                            let ItemKind::Impl(imp) = &item.kind else {
+                                continue;
+                            };
+                            if !imp.generics.is_empty()
+                                || imp.generic_where_clause.is_some()
+                                || imp.meta_where_clause.is_some()
+                            {
+                                continue;
+                            }
+                            let target_ty = match &imp.kind {
+                                verum_ast::decl::ImplKind::Inherent(ty) => ty,
+                                verum_ast::decl::ImplKind::Protocol { for_type, .. } => for_type,
+                            };
+                            let matches_target = matches!(
+                                &target_ty.kind,
+                                TypeKind::Path(tp) if tp.as_ident().is_some_and(|id| id.as_str() == target_name)
+                            );
+                            if !matches_target {
+                                continue;
+                            }
+                            for ii in &imp.items {
+                                if let verum_ast::decl::ImplItemKind::Function(f) = &ii.kind
+                                    && f.name.as_str() == method_name
+                                {
+                                    assoc_matches.push((Some(m), f));
+                                }
+                            }
+                        }
+                    }
+                    if assoc_matches.is_empty() {
+                        let key = format!("{target_name}::{method_name}");
+                        if let Some((owner_mod, f)) = self.mounted_fns.get_borrowed(key.as_str()) {
+                            assoc_matches.push((Some(*owner_mod), *f));
+                        }
+                    }
+                    if assoc_matches.len() != 1 {
+                        return None;
+                    }
+                    let (target_mod, f) = assoc_matches[0];
+                    if !f.generics.is_empty()
+                        || !f.attributes.is_empty()
+                        || f.is_meta
+                        || f.is_async
+                        || f.is_generator
+                        || f.is_cofix
+                        || f.is_unsafe
+                        || f.is_variadic
+                        || f.extern_abi.is_some()
+                        || f.std_attr.is_some()
+                        || !f.contexts.is_empty()
+                        || f.throws_clause.is_some()
+                        || !f.requires.is_empty()
+                        || f.generic_where_clause.is_some()
+                        || f.meta_where_clause.is_some()
+                        || f.params.len() != args.len()
+                    {
+                        return None;
+                    }
+                    let mut locals = Bindings::new();
+                    for (param, arg) in f.params.iter().zip(args) {
+                        let (pname, pty) = parameter(param)?;
+                        if !param.attributes.is_empty()
+                            || !matches!(
+                                param.kind,
+                                FunctionParamKind::Regular {
+                                    default_value: None,
+                                    ..
+                                }
+                            )
+                        {
+                            return None;
+                        }
+                        let val = self.value(arg, scope, next)?;
+                        if !val.has_type_with_self(pty, Some(target_name.as_str())) {
+                            return None;
+                        }
+                        if locals.insert(pname.to_owned(), val).is_some() {
+                            return None;
+                        }
+                    }
+                    let saved_mod = self.module;
+                    let saved_self = self.self_type.replace(target_name.clone());
+                    self.module = target_mod;
+                    let result = match f.body.as_ref() {
+                        Some(FunctionBody::Expr(e)) => self.value(e, &locals, next),
+                        Some(FunctionBody::Block(b)) => self.block(b, &locals, next),
+                        _ => None,
+                    };
+                    self.module = saved_mod;
+                    self.self_type = saved_self;
+                    let result = result?;
+                    if matches!(result, Value::SharedRecord(..) | Value::SharedEnum(..)) {
+                        return None;
+                    }
+                    if !result.has_type_with_self(f.return_type.as_ref()?, Some(target_name.as_str())) {
+                        return None;
+                    }
+                    self.expanded_call = true;
+                    return Some(result);
+                }
+
                 let recv_val = self.value(receiver, scope, next)?;
+                match (&recv_val, method_name) {
+                    (Value::Seq(elems) | Value::SharedSeq(elems), "len") if args.is_empty() => {
+                        self.has_words = true;
+                        return Some(Value::Word(BV::from_i64(elems.len() as i64, i64::BITS)));
+                    }
+                    (Value::Seq(elems) | Value::SharedSeq(elems), "as_slice") if args.is_empty() => {
+                        return Some(Value::SharedSeq(elems.clone()));
+                    }
+                    (Value::Word(lhs), "wrapping_add") if args.len() == 1 => {
+                        let Value::Word(rhs) = self.value(&args[0], scope, next)? else {
+                            return None;
+                        };
+                        self.has_words = true;
+                        return Some(Value::Word(lhs.bvadd(&rhs)));
+                    }
+                    _ => {}
+                }
                 let (record_name, self_ref_val, self_own_val) = match &recv_val {
                     Value::Record(n, f) | Value::SharedRecord(n, f) => (
                         n.clone(),
@@ -1328,42 +1908,50 @@ impl Encoding<'_> {
                     ),
                     _ => return None,
                 };
-                let method_name = method.as_str();
-                // Locate the unique matching non-generic impl method for `record_name`.
-                let mut matches = Vec::new();
-                for item in &self.module?.items {
-                    let ItemKind::Impl(imp) = &item.kind else {
-                        continue;
-                    };
-                    if !imp.generics.is_empty()
-                        || imp.generic_where_clause.is_some()
-                        || imp.meta_where_clause.is_some()
-                    {
-                        continue;
-                    }
-                    let target_ty = match &imp.kind {
-                        verum_ast::decl::ImplKind::Inherent(ty) => ty,
-                        verum_ast::decl::ImplKind::Protocol { for_type, .. } => for_type,
-                    };
-                    let matches_target = matches!(
-                        &target_ty.kind,
-                        TypeKind::Path(p) if p.as_ident().is_some_and(|id| id.as_str() == record_name)
-                    );
-                    if !matches_target {
-                        continue;
-                    }
-                    for ii in &imp.items {
-                        if let verum_ast::decl::ImplItemKind::Function(f) = &ii.kind
-                            && f.name.as_str() == method_name
+                // Locate the unique matching non-generic impl method for `record_name`
+                // (local module first, then mounted type's declaring module).
+                let mut matches: Vec<(Option<&verum_ast::Module>, &verum_ast::FunctionDecl)> = Vec::new();
+                if let Some(m) = self.module {
+                    for item in &m.items {
+                        let ItemKind::Impl(imp) = &item.kind else {
+                            continue;
+                        };
+                        if !imp.generics.is_empty()
+                            || imp.generic_where_clause.is_some()
+                            || imp.meta_where_clause.is_some()
                         {
-                            matches.push(f);
+                            continue;
                         }
+                        let target_ty = match &imp.kind {
+                            verum_ast::decl::ImplKind::Inherent(ty) => ty,
+                            verum_ast::decl::ImplKind::Protocol { for_type, .. } => for_type,
+                        };
+                        let matches_target = matches!(
+                            &target_ty.kind,
+                            TypeKind::Path(p) if p.as_ident().is_some_and(|id| id.as_str() == record_name)
+                        );
+                        if !matches_target {
+                            continue;
+                        }
+                        for ii in &imp.items {
+                            if let verum_ast::decl::ImplItemKind::Function(f) = &ii.kind
+                                && f.name.as_str() == method_name
+                            {
+                                matches.push((Some(m), f));
+                            }
+                        }
+                    }
+                }
+                if matches.is_empty() {
+                    let key = format!("{record_name}::{method_name}");
+                    if let Some((owner_mod, f)) = self.mounted_fns.get_borrowed(key.as_str()) {
+                        matches.push((Some(*owner_mod), *f));
                     }
                 }
                 if matches.len() != 1 {
                     return None;
                 }
-                let f = matches[0];
+                let (target_mod, f) = matches[0];
                 if !f.generics.is_empty()
                     || !f.attributes.is_empty()
                     || f.is_meta
@@ -1377,7 +1965,6 @@ impl Encoding<'_> {
                     || !f.contexts.is_empty()
                     || f.throws_clause.is_some()
                     || !f.requires.is_empty()
-                    || !f.ensures.is_empty()
                     || f.generic_where_clause.is_some()
                     || f.meta_where_clause.is_some()
                 {
@@ -1417,11 +2004,17 @@ impl Encoding<'_> {
                         return None;
                     }
                 }
-                let result = match f.body.as_ref()? {
-                    FunctionBody::Expr(e) => self.value(e, &locals, next)?,
-                    FunctionBody::Block(b) => self.block(b, &locals, next)?,
-                    _ => return None,
+                let saved_mod = self.module;
+                let saved_self = self.self_type.replace(record_name.clone());
+                self.module = target_mod;
+                let result = match f.body.as_ref() {
+                    Some(FunctionBody::Expr(e)) => self.value(e, &locals, next),
+                    Some(FunctionBody::Block(b)) => self.block(b, &locals, next),
+                    _ => None,
                 };
+                self.module = saved_mod;
+                self.self_type = saved_self;
+                let result = result?;
                 if matches!(result, Value::SharedRecord(..) | Value::SharedEnum(..)) {
                     return None;
                 }
@@ -1559,6 +2152,7 @@ fn check_source(
         module,
         mounted,
         mounted_fns,
+        self_type: None,
         inputs: Bindings::new(),
         calls: HashMap::new(),
         has_words: false,
@@ -1730,10 +2324,16 @@ fn check_source(
                         Value::Word(w) => (model.eval(w, true)?.as_u64()? as i64).to_string(),
                         Value::Unsigned(w, _) => model.eval(w, true)?.as_u64()?.to_string(),
                         Value::Truth(b) => model.eval(b, true)?.as_bool()?.to_string(),
-                        Value::Record(..)
+                        Value::SharedWord(..)
+                        | Value::Float(..)
+                        | Value::Text(..)
+                        | Value::Record(..)
                         | Value::SharedRecord(..)
                         | Value::Enum(..)
-                        | Value::SharedEnum(..) => return None,
+                        | Value::SharedEnum(..)
+                        | Value::Seq(..)
+                        | Value::SharedSeq(..)
+                        | Value::Tuple(..) => return None,
                     };
                     Some(format!("{name} = {text}"))
                 })

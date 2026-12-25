@@ -4922,6 +4922,9 @@ impl VCGenerator {
             } => {
                 let recv_smt = self.translate_expr(receiver);
                 if method.as_str() == "len" && args.is_empty() {
+                    if let Some(known) = self.known_array_length(receiver) {
+                        return known;
+                    }
                     return SmtExpr::UnOp(SmtUnOp::Len, verum_common::Heap::new(recv_smt));
                 }
                 if method.as_str() == "min" && args.len() == 1 {

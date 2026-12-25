@@ -998,3 +998,36 @@ fn bad_int_match_div(d: Int, flag: Bool) -> Int {
     let (_, bad_im) = discharge_body_obligations(src, "bad_int_match_div");
     assert!(bad_im.is_some(), "negative control: Int match `/` must still require denom != 0");
 }
+
+#[test]
+fn t6141_local_array_literal_len_matches_bounds_with_negative_control() {
+    let src = r#"
+fn ok_lanczos_loop(x: Float) -> Float {
+    let coeffs = [1.0, 2.0, 3.0, 4.0];
+    let mut ag = coeffs[0];
+    for i in 1..coeffs.len() {
+        ag = ag + coeffs[i] / (x + i as Float);
+    }
+    ag
+}
+
+fn bad_lanczos_oob(x: Float) -> Float {
+    let coeffs = [1.0, 2.0, 3.0, 4.0];
+    let mut ag = coeffs[0];
+    for i in 1..coeffs.len() + 1 {
+        ag = ag + coeffs[i] / (x + i as Float);
+    }
+    ag
+}
+"#;
+    let (_, ok) = discharge_body_obligations(src, "ok_lanczos_loop");
+    assert!(
+        ok.is_none(),
+        "for i in 1..coeffs.len() must resolve coeffs.len() to known literal length: {ok:?}"
+    );
+    let (_, bad) = discharge_body_obligations(src, "bad_lanczos_oob");
+    assert!(
+        bad.is_some(),
+        "negative control: off-by-one 1..coeffs.len() + 1 MUST fail bounds check"
+    );
+}
