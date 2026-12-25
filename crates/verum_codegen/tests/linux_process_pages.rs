@@ -1,9 +1,11 @@
 #![cfg(unix)]
 #[path = "support/linux_elf.rs"]
 mod linux_elf;
+#[path = "support/runtime_ir.rs"]
+mod runtime_ir;
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_fast_parser::Parser;
-use verum_llvm::{context::Context, memory_buffer::MemoryBuffer};
+use verum_llvm::{AddressSpace, context::Context, memory_buffer::MemoryBuffer, module::Linkage};
 use verum_vbc::codegen::VbcCodegen;
 
 #[test]
@@ -15,7 +17,10 @@ fn kernel_error_is_null_and_writable_pages_can_be_released() {
                 .unwrap(),
         )
         .unwrap();
-    for arch in ["x86_64", "aarch64"] {
+    for (arch, asm, mmap, munmap) in [
+        ("x86_64", "syscall", 9, 11),
+        ("aarch64", "svc #0", 222, 215),
+    ] {
         let context = Context::create();
         let mut lower = VbcToLlvmLowering::new(
             &context,
@@ -23,7 +28,9 @@ fn kernel_error_is_null_and_writable_pages_can_be_released() {
                 .with_debug_info(false)
                 .with_target(format!("{arch}-unknown-linux-gnu")),
         );
-        lower.lower_module(&vbc).unwrap();
+        // Install the caller before lowering. The runtime completes these
+        // declarations in place and internalizes the definitions. Linking a
+        // second module afterwards would introduce unrelated external imports.
         let module = lower.module();
         let probe = context
             .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
@@ -53,6 +60,36 @@ fn kernel_error_is_null_and_writable_pages_can_be_released() {
         probe.set_triple(&module.get_triple());
         probe.set_data_layout(&module.get_data_layout());
         module.link_in_module(probe).unwrap();
+        lower.lower_module(&vbc).unwrap();
+        let module = lower.module();
+        let ptr = context.ptr_type(AddressSpace::default());
+        let size = context.i64_type();
+        let alloc = runtime_ir::internal_definition(
+            module,
+            "verum_os_alloc",
+            ptr.fn_type(&[size.into()], false),
+        );
+        let free = runtime_ir::internal_definition(
+            module,
+            "verum_os_free",
+            context
+                .void_type()
+                .fn_type(&[ptr.into(), size.into()], false),
+        );
+        // mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+        runtime_ir::assert_linux_syscall(
+            alloc,
+            asm,
+            mmap,
+            &[(0, 0), (2, 3), (3, 0x22), (4, u64::MAX), (5, 0)],
+        );
+        runtime_ir::assert_linux_syscall(free, asm, munmap, &[]);
+
+        // Only the test entry needs to be reachable from the assembly _start.
+        module
+            .get_function("probe_pages")
+            .unwrap()
+            .set_linkage(Linkage::External);
         linux_elf::check(module, arch, "probe_pages", "pages", 73, b"");
     }
 }

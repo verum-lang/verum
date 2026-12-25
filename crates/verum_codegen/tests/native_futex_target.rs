@@ -10,17 +10,22 @@
 //! - Unsupported targets (Windows, WASI, unsupported Linux arch) emit ZERO
 //!   `__ulock_*` declarations and reject futex lowering at compile time.
 
+#[path = "support/runtime_ir.rs"]
+mod runtime_ir;
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_fast_parser::Parser;
-use verum_llvm::context::Context;
+use verum_llvm::{
+    context::Context,
+    module::Module,
+    values::{AnyValue, FunctionValue},
+};
 use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
 use verum_vbc::module::VbcModule;
 
-fn lower_empty_runtime_ir(triple: &str) -> String {
-    let context = Context::create();
+fn lower_runtime<'ctx>(context: &'ctx Context, triple: &str) -> Module<'ctx> {
     let mut config = LoweringConfig::debug("futex_target_probe").with_debug_info(false);
     config.target_triple = Some(triple.into());
-    let mut lowering = VbcToLlvmLowering::new(&context, config);
+    let mut lowering = VbcToLlvmLowering::new(context, config);
     lowering
         .lower_module(&VbcModule::new("futex_target_probe".into()))
         .unwrap_or_else(|e| panic!("empty runtime lowering failed for {triple}: {e}"));
@@ -28,7 +33,22 @@ fn lower_empty_runtime_ir(triple: &str) -> String {
         .module()
         .verify()
         .unwrap_or_else(|e| panic!("LLVM verify failed for {triple}: {e}"));
-    lowering.module().print_to_string().to_string()
+    lowering.into_module()
+}
+
+fn futex_pair<'ctx>(module: &Module<'ctx>) -> (FunctionValue<'ctx>, FunctionValue<'ctx>) {
+    let int = module.get_context().i64_type();
+    let wait = runtime_ir::internal_definition(
+        module,
+        "verum_futex_wait",
+        int.fn_type(&[int.into(); 3], false),
+    );
+    let wake = runtime_ir::internal_definition(
+        module,
+        "verum_futex_wake",
+        int.fn_type(&[int.into(); 2], false),
+    );
+    (wait, wake)
 }
 
 fn compile_futex_wait_module() -> VbcModule {
@@ -38,7 +58,9 @@ fn compile_futex_wait_module() -> VbcModule {
             @intrinsic("futex_wait", addr as &unsafe Byte, expected, timeout_ns as UInt64)
         }
     "#;
-    let ast = Parser::new(source).parse_module().expect("parse futex probe");
+    let ast = Parser::new(source)
+        .parse_module()
+        .expect("parse futex probe");
     VbcCodegen::with_config(CodegenConfig::new("app"))
         .compile_module(&ast)
         .expect("compile futex probe")
@@ -51,7 +73,9 @@ fn compile_futex_wake_module() -> VbcModule {
             @intrinsic("futex_wake", addr as &unsafe Byte, count)
         }
     "#;
-    let ast = Parser::new(source).parse_module().expect("parse futex wake probe");
+    let ast = Parser::new(source)
+        .parse_module()
+        .expect("parse futex wake probe");
     VbcCodegen::with_config(CodegenConfig::new("app"))
         .compile_module(&ast)
         .expect("compile futex wake probe")
@@ -59,56 +83,44 @@ fn compile_futex_wake_module() -> VbcModule {
 
 #[test]
 fn linux_targets_emit_sys_futex_without_darwin_ulock_symbols() {
-    for (triple, expected_asm, expected_nr) in [
-        ("x86_64-unknown-linux-gnu", "syscall", "i64 202"),
-        ("aarch64-unknown-linux-gnu", "svc #0", "i64 98"),
+    for (triple, asm, nr) in [
+        ("x86_64-unknown-linux-gnu", "syscall", 202),
+        ("aarch64-unknown-linux-gnu", "svc #0", 98),
     ] {
-        let ir = lower_empty_runtime_ir(triple);
-        assert!(
-            !ir.contains("__ulock_wait") && !ir.contains("__ulock_wake"),
-            "{triple} runtime IR must not declare Darwin __ulock_* symbols"
-        );
-        let wait_body = ir
-            .split("define i64 @verum_futex_wait(")
-            .nth(1)
-            .and_then(|s| s.split("\n}\n").next())
-            .expect("verum_futex_wait definition");
-        assert!(
-            wait_body.contains(expected_asm) && wait_body.contains(expected_nr),
-            "{triple} verum_futex_wait must invoke {expected_asm} with {expected_nr}:\n{wait_body}"
-        );
-        assert!(
-            wait_body.contains("i64 128"),
-            "{triple} verum_futex_wait must pass FUTEX_WAIT_PRIVATE (128):\n{wait_body}"
-        );
-
-        let wake_body = ir
-            .split("define i64 @verum_futex_wake(")
-            .nth(1)
-            .and_then(|s| s.split("\n}\n").next())
-            .expect("verum_futex_wake definition");
-        assert!(
-            wake_body.contains(expected_asm) && wake_body.contains(expected_nr),
-            "{triple} verum_futex_wake must invoke {expected_asm} with {expected_nr}:\n{wake_body}"
-        );
-        assert!(
-            wake_body.contains("i64 129"),
-            "{triple} verum_futex_wake must pass FUTEX_WAKE_PRIVATE (129):\n{wake_body}"
-        );
+        let context = Context::create();
+        let module = lower_runtime(&context, triple);
+        assert_no_ulock(&module, triple);
+        let (wait, wake) = futex_pair(&module);
+        // args[1] holds FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE.
+        runtime_ir::assert_linux_syscall(wait, asm, nr, &[(1, 128)]);
+        runtime_ir::assert_linux_syscall(wake, asm, nr, &[(1, 129)]);
     }
+}
+
+fn assert_no_ulock(module: &Module<'_>, triple: &str) {
+    assert!(
+        !module
+            .print_to_string()
+            .to_str()
+            .unwrap()
+            .contains("__ulock_"),
+        "{triple} runtime IR must not declare Darwin __ulock_* symbols"
+    );
 }
 
 #[test]
 fn darwin_target_emits_ulock_with_no_errno_and_ceil_timeout() {
-    let ir = lower_empty_runtime_ir("aarch64-apple-darwin");
-    assert!(ir.contains("@__ulock_wait("));
-    assert!(ir.contains("@__ulock_wake("));
-
-    let wait_body = ir
-        .split("define i64 @verum_futex_wait(")
-        .nth(1)
-        .and_then(|s| s.split("\n}\n").next())
-        .expect("verum_futex_wait definition");
+    let context = Context::create();
+    let module = lower_runtime(&context, "aarch64-apple-darwin");
+    let (wait, wake) = futex_pair(&module);
+    let wait_body = wait.print_to_string().to_string();
+    let wake_body = wake.print_to_string().to_string();
+    // ULF_WAKE_ALL adds 0x100 to UL_COMPARE_AND_WAIT | ULF_NO_ERRNO.
+    assert!(wait_body.contains("@__ulock_wait("), "{wait_body}");
+    assert!(
+        wake_body.contains("@__ulock_wake(") && wake_body.contains("16777473"),
+        "{wake_body}"
+    );
     // UL_COMPARE_AND_WAIT | ULF_NO_ERRNO = 0x0100_0001 = 16777217
     assert!(
         wait_body.contains("16777217"),
@@ -116,8 +128,13 @@ fn darwin_target_emits_ulock_with_no_errno_and_ceil_timeout() {
     );
     // Ceil microsecond rounding (+999 / 1000) and -ETIMEDOUT (-60 -> -110) mapping
     assert!(
-        wait_body.contains("999") && wait_body.contains("-60") && wait_body.contains("-110"),
-        "Darwin verum_futex_wait must ceil-round positive timeouts and map -60 -> -110:\n{wait_body}"
+        wait_body.contains("999")
+            && wait_body.contains("1000")
+            && wait_body.contains("-60")
+            && wait_body.contains("i64 -110,")
+            && wait_body.contains("-35")
+            && wait_body.contains("i64 -11,"),
+        "Darwin verum_futex_wait must ceil-round positive timeouts and map -60 -> -110 and -35 -> -11:\n{wait_body}"
     );
 }
 
@@ -127,11 +144,9 @@ fn unsupported_targets_omit_ulock_and_refuse_futex_lowering() {
     let wake_vbc = compile_futex_wake_module();
 
     for triple in ["x86_64-pc-windows-msvc", "wasm32-unknown-wasi"] {
-        let ir = lower_empty_runtime_ir(triple);
-        assert!(
-            !ir.contains("__ulock_wait") && !ir.contains("__ulock_wake"),
-            "{triple} runtime IR must not declare Darwin __ulock_* symbols"
-        );
+        let context = Context::create();
+        let module = lower_runtime(&context, triple);
+        assert_no_ulock(&module, triple);
 
         for (label, vbc) in [("wait", &wait_vbc), ("wake", &wake_vbc)] {
             let context = Context::create();
