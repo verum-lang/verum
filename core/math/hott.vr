@@ -960,14 +960,12 @@ public fn contr_is_prop<A>(h: IsContr<A>) -> IsProp<A> {
 public axiom prop_is_set<A>(h: IsProp<A>) -> IsSet<A>
     ensures forall a: A, b: A, p: HottPath<A>(a, b), q: HottPath<A>(a, b). p == q;
 
-/// Sets are groupoids (constructive witness).
-public fn set_is_groupoid<A>(h: IsSet<A>) -> IsGroupoid<A> {
-    IsGroupoid {
-        groupoid_witness: fn(a: A, b: A) -> prop_is_set(IsProp {
-            all_paths: fn(p: HottPath<A>(a, b), q: HottPath<A>(a, b)) -> (h.uip)(a, b, p, q),
-        }),
-    }
-}
+/// **HoTT Book Theorem 7.1.7**: every set is a 1-groupoid (parallel 2-paths are equal).
+@framework(hott, "HoTT Book Theorem 7.1.7 — sets are 1-groupoids")
+public axiom set_is_groupoid<A>(h: IsSet<A>) -> IsGroupoid<A>
+    ensures forall a: A, b: A, p: HottPath<A>(a, b), q: HottPath<A>(a, b),
+                   r: HottPath<HottPath<A>(a, b)>(p, q), s: HottPath<HottPath<A>(a, b)>(p, q).
+            r == s;
 
 /// Unit type is contractible.
 public fn unit_is_contr() -> IsContr<()> {

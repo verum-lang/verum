@@ -45,7 +45,8 @@
 )
 module core.verify.coherence;
 
-mount core.prelude.{Maybe};
+mount core.prelude.{Maybe, Result, Text};
+mount core.base.protocols.{Clone, PartialEq, Eq, Display, Debug, Formatter, FormatError};
 mount core.action.articulation.{Articulation};
 mount core.action.enactments.{Enactment};
 
@@ -92,9 +93,9 @@ public pure fn coherence_verdict_is_decidable(v: CoherenceVerdict) -> Bool {
 /// JSON / CLI output. Mirrors `audit-reports/coherent.json` schema.
 public pure fn coherence_verdict_tag(v: CoherenceVerdict) -> Text {
     match v {
-        CoherenceVerdict.Decidable => Text.from("Decidable"),
-        CoherenceVerdict.SemiDecidable { bound: _ } => Text.from("SemiDecidable"),
-        CoherenceVerdict.Undecidable { reason: _ } => Text.from("Undecidable"),
+        CoherenceVerdict.Decidable => "Decidable",
+        CoherenceVerdict.SemiDecidable { bound: _ } => "SemiDecidable",
+        CoherenceVerdict.Undecidable { reason: _ } => "Undecidable",
     }
 }
 
