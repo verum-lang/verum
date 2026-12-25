@@ -103,6 +103,47 @@ fn module(instructions: &[Instruction], registers: u16) -> VbcModule {
 }
 
 #[test]
+fn immediate_cleanup_clears_the_slot_invalidates_borrows_and_respects_work_limits() {
+    use verum_vbc::interpreter::{CbgrViolationKind, Interpreter, InterpreterError};
+
+    let run = |budget, check_after| {
+        let src = Reg(0);
+        let alias = Reg(1);
+        let body = [
+            Instruction::LoadI { dst: src, value: 42 },
+            Instruction::Ref { dst: alias, src },
+            Instruction::ChkRef { ref_reg: alias },
+            Instruction::DropTyped { src, type_ref: TypeRef::Concrete(TypeId::INT) },
+            if check_after {
+                Instruction::ChkRef { ref_reg: alias }
+            } else {
+                Instruction::Ret { value: src }
+            },
+            Instruction::RetV,
+        ];
+        let mut image = module(&body, 2);
+        image.functions[0].has_source_body = true;
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.state.config.typed_copy_limits.max_work = budget;
+        vm.state.config.cbgr_enabled = true;
+        vm.execute_function(FunctionId(0))
+    };
+    assert!(run(1, false).unwrap().is_unit());
+    let stale = run(1, true).unwrap_err();
+    assert!(
+        matches!(&stale, InterpreterError::CbgrPanic { failure, .. }
+            if matches!(failure.kind, CbgrViolationKind::GenerationMismatch)),
+        "{stale:?}"
+    );
+    let exhausted = run(0, false).unwrap_err();
+    assert!(
+        matches!(&exhausted, InterpreterError::InvalidOperand { message }
+            if message.contains("typed destruction exceeds")),
+        "{exhausted:?}"
+    );
+}
+
+#[test]
 fn destruction_specialization_substitutes_sparse_witnesses_without_erasing_borrows() {
     let original = declared_type();
     let module = module(

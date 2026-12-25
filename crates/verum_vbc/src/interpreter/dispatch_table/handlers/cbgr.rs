@@ -1439,7 +1439,13 @@ fn unchecked_generation_borrow<const MUTABLE: bool>(
 pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
     let src = read_reg(state)?;
     let ty = read_type_ref(state)?;
-    if matches!(ty, crate::types::TypeRef::Reference { .. }) {
+    // References cost no ownership work. An immediate owner's Ignore plan
+    // consumed one unit in each independent walk. Keep the zero-budget
+    // rejection on the checked path, before the slot is retired.
+    if crate::drop_plan::has_trivial_cleanup(&ty)
+        && (state.config.typed_copy_limits.max_work != 0
+            || matches!(ty, crate::types::TypeRef::Reference { .. }))
+    {
         retire_typed_slot(state, src);
         return Ok(DispatchResult::Continue);
     }
