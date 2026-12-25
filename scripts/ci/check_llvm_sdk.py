@@ -76,7 +76,7 @@ def elf_has_code(data, width, endian):
     return False
 
 
-def spirv_has_probe(data):
+def spirv_has_probe(data, symbol):
     if len(data) % 4 or not data.startswith(b"\x03\x02\x23\x07"):
         return False
     words = struct.unpack(f"<{len(data) // 4}I", data)
@@ -86,7 +86,7 @@ def spirv_has_probe(data):
         size, opcode = words[i] >> 16, words[i] & 0xffff
         if not size or i + size > len(words):
             return False
-        if opcode == 5 and size >= 3 and data[4*(i+2):4*(i+size)].rstrip(b"\0") == b"probe":
+        if opcode == 5 and size >= 3 and data[4*(i+2):4*(i+size)].rstrip(b"\0") == symbol:
             names.add(words[i + 1])  # OpName
         if opcode == 54 and size == 5:
             functions.add(words[i + 2])  # OpFunction
@@ -134,7 +134,7 @@ def macho_has_code(probe, data):
     return found and pos == end
 
 
-def wasm_has_code(data, memory64):
+def wasm_has_code(data, memory64, symbol):
     def u32(stream):
         # LLVM reserves five bytes for some sizes, so padded ULEB128 is valid.
         value = 0
@@ -163,7 +163,7 @@ def wasm_has_code(data, memory64):
         if tag == b"\0":  # custom section
             name = blob(part)
             if name == b"linking":
-                linking = u32(part) == 2 and b"probe" in part.read()
+                linking = u32(part) == 2 and symbol in part.read()
             elif name == b"target_features":
                 for _ in range(u32(part)):
                     prefix = part.read(1)
@@ -194,21 +194,22 @@ def wasm_has_code(data, memory64):
     return linking and code and uses64 == memory64
 
 
-def matches_target(probe, data):
+def matches_target(probe, data, *, symbol=b"probe"):
     kind = probe.kind
-    if len(data) < 64 or b"probe" not in data:
+    if len(data) < 64 or not symbol or symbol not in data:
         return False
     if kind == "ptx":
         return (b".target " + probe.cpu.encode() in data and b".address_size 64" in data
-                and re.search(rb"\.visible\s+\.func[^\n]*\bprobe\(", data) is not None
+                and re.search(rb"\.visible\s+\.func[^\n]*\b" + re.escape(symbol) + rb"\(", data) is not None
                 and b"ret;" in data)
     if kind == "xcore":
-        return b".cc_top probe.function,probe" in data and b"probe:" in data and b"retsp" in data
+        return (b".cc_top " + symbol + b".function," + symbol in data
+                and symbol + b":" in data and b"retsp" in data)
     if kind == "spirv":
-        return spirv_has_probe(data)
+        return spirv_has_probe(data, symbol)
     if kind in ("wasm32", "wasm64"):
         try:
-            return wasm_has_code(data, kind == "wasm64")
+            return wasm_has_code(data, kind == "wasm64", symbol)
         except ValueError:
             return False
     if kind in ("macho32", "macho64"):

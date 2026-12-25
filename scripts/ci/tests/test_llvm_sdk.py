@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from check_llvm_sdk import PROBES, check_coverage, matches_target
+from check_verum_targets import command
 
 
 def profile(triple):
@@ -14,6 +15,18 @@ def profile(triple):
 
 
 class TargetEmission(unittest.TestCase):
+    def test_verum_preserves_the_declared_machine_and_artifact_kind(self):
+        for p in PROBES:
+            with self.subTest(target=p):
+                args = command("verum", p, "input file.vr", "target output")
+                self.assertEqual(args[:5], ["verum", "build", "input file.vr", "--target", p.triple])
+                self.assertEqual(args[5], "--emit-asm" if p.kind in {"ptx", "xcore"} else "--emit-obj")
+                self.assertEqual(args[6:8], ["-o", "target output"])
+                flags = (["--target-cpu", p.cpu] if p.cpu else [])
+                if p.features:
+                    flags.append(f"--target-features={p.features}")
+                self.assertEqual(args[8:], flags)
+
     def test_no_partial_or_unexercised_backend_sets(self):
         configured = sorted({p.backend for p in PROBES})
         check_coverage(configured)
@@ -41,6 +54,11 @@ class TargetEmission(unittest.TestCase):
         data[132:136] = b"\x00\x00\x08\x95"
         data[136:141] = b"probe"
         self.assertTrue(matches_target(avr, data))
+        self.assertFalse(matches_target(avr, data, symbol=b"verum_main"))
+        application = data.replace(b"probe", b"verum_main")
+        self.assertTrue(matches_target(avr, application, symbol=b"verum_main"))
+        self.assertFalse(matches_target(avr, application))
+        self.assertFalse(matches_target(avr, application, symbol=b""))
         self.assertFalse(matches_target(profile("msp430-none-elf"), data))
         for offset, value in [(4, 2), (5, 2), (16, 2), (46, 0), (48, 5),
                               (96, 8), (100, 2), (108, 143), (112, 0), (136, 0)]:
