@@ -84,7 +84,23 @@ impl TargetSettings {
                 )));
             }
         }
-        super::target_triple::initialize_targets();
+        // Interpreter layout and capability queries need a real machine,
+        // but registering every backend touches unrelated code pages on
+        // the first invocation. Only an exact LLVM host triple qualifies.
+        // An explicit CPU or feature set still goes through validation below.
+        if self.triple.as_bytes() == TargetMachine::get_default_triple().as_str().to_bytes() {
+            static NATIVE: std::sync::OnceLock<std::result::Result<(), Text>> =
+                std::sync::OnceLock::new();
+            NATIVE
+                .get_or_init(|| {
+                    Target::initialize_native(&verum_llvm::targets::InitializationConfig::default())
+                        .map_err(Text::from)
+                })
+                .clone()
+                .map_err(LlvmLoweringError::internal)?;
+        } else {
+            super::target_triple::initialize_targets();
+        }
         let triple = TargetTriple::create(&self.triple);
         let target = Target::from_triple(&triple)
             .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
