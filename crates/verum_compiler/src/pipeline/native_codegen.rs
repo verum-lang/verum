@@ -65,26 +65,30 @@ struct TerminalArtifact {
     _staging: tempfile::TempDir,
     path: PathBuf,
     destination: PathBuf,
+    requested: PathBuf,
 }
 
 impl TerminalArtifact {
-    fn prepare(options: &crate::options::CompilerOptions) -> Result<Self> {
+    fn prepare(pipeline: &CompilationPipeline<'_>) -> Result<Self> {
+        let options = pipeline.session.options();
         let extension = options.emit_mode.meta().extension;
         let destination = options
             .emit_output
             .clone()
             .unwrap_or_else(|| options.input.with_extension(extension));
-        if destination.is_dir() || destination.file_name().is_none() {
+        let Some(name) = destination.file_name() else {
+            anyhow::bail!("Expected an output file, got {}", destination.display());
+        };
+        // file_name strips trailing separators and "/.". Do not silently
+        // turn a directory request into a file replacement when joining.
+        if !destination
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+        {
             anyhow::bail!("Expected an output file, got {}", destination.display());
         }
-        if destination == options.input
-            || destination.canonicalize().is_ok_and(|path| {
-                options
-                    .input
-                    .canonicalize()
-                    .is_ok_and(|input| input == path)
-            })
-        {
+        if destination == options.input {
             anyhow::bail!("Output would overwrite input {}", destination.display());
         }
         let parent = destination
@@ -93,28 +97,76 @@ impl TerminalArtifact {
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
+        // A missing component followed by ".." can resolve back to the
+        // input only after create_dir_all. Keep this resolved parent for
+        // both staging and publication, even through a directory symlink.
+        let parent = parent
+            .canonicalize()
+            .with_context(|| format!("Cannot resolve output directory {}", parent.display()))?;
+        let resolved = parent.join(name);
+        Self::check_destination(pipeline, &resolved)?;
         let staging = tempfile::Builder::new()
             .prefix(".verum-emit-")
-            .tempdir_in(parent)
+            .tempdir_in(&parent)
             .with_context(|| format!("Cannot stage output {}", destination.display()))?;
         let path = staging.path().join(format!("artifact.{extension}"));
         Ok(Self {
             _staging: staging,
             path,
-            destination,
+            destination: resolved,
+            requested: destination,
         })
     }
 
-    fn publish(self) -> Result<PathBuf> {
+    fn check_destination(pipeline: &CompilationPipeline<'_>, destination: &Path) -> Result<()> {
+        let metadata = match destination.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot inspect output {}", destination.display()));
+            }
+        };
+        let resolved = destination
+            .canonicalize()
+            .with_context(|| format!("Cannot resolve output {}", destination.display()))?;
+        if pipeline.session.has_source_path(&resolved) {
+            anyhow::bail!("Output would overwrite input {}", destination.display());
+        }
+        // rename replaces the link itself. Refuse to discard one, or to
+        // open a device or FIFO for the identity comparison below.
+        if !metadata.is_file() {
+            anyhow::bail!("Expected a regular output file, got {}", destination.display());
+        }
+        // A project input is a directory. Use the parser's actual entry
+        // and check file identity as canonical paths miss hard links.
+        let entry = pipeline.source_entry_path()?;
+        if CompilationPipeline::is_virtual_inline_path(&entry) {
+            return Ok(());
+        }
+        if entry.try_exists()? && same_file::is_same_file(&entry, destination)? {
+            anyhow::bail!("Output would overwrite input {}", destination.display());
+        }
+        if let Some(manifest) = CompilationPipeline::source_project_manifest(&entry)
+            && same_file::is_same_file(&manifest, destination)?
+        {
+            anyhow::bail!("Output would overwrite project manifest {}", manifest.display());
+        }
+        Ok(())
+    }
+
+    fn publish(self, pipeline: &CompilationPipeline<'_>) -> Result<PathBuf> {
         if self.path.metadata()?.len() == 0 {
             anyhow::bail!(
                 "LLVM emitted an empty artifact for {}",
                 self.destination.display()
             );
         }
+        // The destination may have appeared while LLVM was running.
+        Self::check_destination(pipeline, &self.destination)?;
         std::fs::rename(&self.path, &self.destination)
             .with_context(|| format!("Failed to publish {}", self.destination.display()))?;
-        Ok(self.destination)
+        Ok(self.requested)
     }
 }
 
@@ -148,7 +200,7 @@ impl<'s> CompilationPipeline<'s> {
         if !emit_only && self.session.options().emit_output.is_some() {
             anyhow::bail!("An explicit emit output requires object or assembly emission");
         }
-        let terminal = emit_only.then(|| TerminalArtifact::prepare(self.session.options())).transpose()?;
+        let terminal = emit_only.then(|| TerminalArtifact::prepare(self)).transpose()?;
         let mut linker_config = if emit_only && self.session.options().target_triple.is_some() {
             // Explicit terminal targets may have no linker ABI (e.g. assembly).
             LinkingConfig::default()
@@ -584,7 +636,7 @@ impl<'s> CompilationPipeline<'s> {
             {
                 verum_codegen::link::validate_embedded_object(triple_str, &terminal.path)?;
             }
-            let artifact = terminal.publish()?;
+            let artifact = terminal.publish(self)?;
             info!(
                 "Generated {} artifact: {} ({:.2}s)",
                 emit_mode.meta().name,

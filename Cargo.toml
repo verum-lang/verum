@@ -153,6 +153,9 @@ z3 = { version = "=0.25.1", features = ["vendored", "num"] }
 z3-sys = { version = "=0.14.2", features = ["vendored"] }
 cvc5-sys = { path = "crates/cvc5-sys" }
 
+# File identity for terminal compiler outputs
+same-file = "1.0.6"
+
 # Testing
 proptest = "1.12.0"
 quickcheck = "1.1.0"

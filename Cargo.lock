@@ -4750,6 +4750,7 @@ dependencies = [
  "quick-xml",
  "rayon",
  "regex",
+ "same-file",
  "serde",
  "serde_json",
  "smallvec",

@@ -63,6 +63,7 @@ hex = { workspace = true }
 # Content-addressed storage dependencies
 zstd = "0.14.6"
 tempfile = "3.27.0"
+same-file = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -83,7 +84,7 @@ blake3 = { workspace = true }
 
 [features]
 default = ["embed-stdlib-source", "aot", "smt-verification"]
-aot = ["dep:verum_codegen", "dep:verum_llvm_sys", "verum_vbc/mlir-jit"]
+aot = ["dep:same-file", "dep:verum_codegen", "dep:verum_llvm_sys", "verum_vbc/mlir-jit"]
 smt-verification = [
     "dep:verum_smt",
     "dep:verum_verification",

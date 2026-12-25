@@ -268,6 +268,50 @@ fn bare_metal_emit_is_atomic_and_needs_no_linker_or_board() {
 }
 
 #[test]
+fn terminal_outputs_cannot_alias_the_source_after_creating_directories() {
+    let (temp, input) = probe();
+    let original = fs::read(&input).unwrap();
+    let build = |mode: &str, path: &str| {
+        Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(temp.path())
+            .arg("build")
+            .arg(&input)
+            .args([mode, "-o", path])
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let refuse = |mode: &str, path: &str| {
+        let out = build(mode, path);
+        assert!(out.status.code().is_some() && !out.status.success(), "{out:?}");
+        let diagnostic = String::from_utf8_lossy(&out.stderr);
+        assert!(diagnostic.contains("Output would overwrite input"), "{out:?}");
+        assert_eq!(fs::read(&input).unwrap(), original);
+    };
+    refuse("--emit-obj", "missing/../pass_probe.vr");
+    fs::hard_link(&input, temp.path().join("alias")).unwrap();
+    refuse("--emit-asm", "alias");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".", temp.path().join("linked")).unwrap();
+        refuse("--emit-obj", "linked/new/../pass_probe.vr");
+        std::os::unix::fs::symlink(&input, temp.path().join("linked-input")).unwrap();
+        refuse("--emit-asm", "linked-input");
+    }
+
+    // The same shape is legal for a distinct output, including a rebuild.
+    let destination = temp.path().join("result.o");
+    let out = build("--emit-obj", "new-dir/../result.o");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!fs::read(&destination).unwrap().is_empty());
+    fs::write(&destination, b"previous").unwrap();
+    let out = build("--emit-obj", "another-dir/../result.o");
+    assert!(out.status.success(), "{out:?}");
+    assert_ne!(fs::read(&destination).unwrap(), b"previous");
+    assert_eq!(fs::read(&input).unwrap(), original);
+}
+
+#[test]
 fn a_cpu_alone_is_not_a_firmware_profile() {
     let (project, input) = probe();
     let output = Command::new(env!("CARGO_BIN_EXE_verum"))
@@ -350,6 +394,19 @@ fn object_help_and_project_outputs_match_single_file_semantics() {
     }
     assert!(!project.join("explicit.o").exists());
     assert!(!project.join("target/debug/probe").exists());
+
+    // options.input is the src directory here. Protect the selected entry,
+    // sibling source and manifest even when -o is relative to the caller.
+    fs::write(project.join("src/helper.vr"), "fn helper() -> Int { 7 }\n").unwrap();
+    for path in ["app/src/main.vr", "app/src/helper.vr", "app/Verum.toml"] {
+        let file = temp.path().join(path);
+        let bytes = fs::read(&file).unwrap();
+        let out = build(&["--output", path]);
+        assert!(out.status.code().is_some() && !out.status.success(), "{out:?}");
+        let diagnostic = String::from_utf8_lossy(&out.stderr);
+        assert!(diagnostic.contains("Output would overwrite"), "{path}: {out:?}");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -392,6 +449,13 @@ fn target_word_queries_do_not_pull_archive_startup_into_firmware() {
         "#,
         );
         assert!(out.status.success(), "{target}: {out:?}");
+        // Fixed-width constants must not acquire a dependency on unrelated
+        // archive initializers just because a member name also occurs there.
+        for expr in ["Int.MIN", "UInt32.BITS as Int", "UInt64.MAX as Int"] {
+            let program = format!("public fn main() -> Int {{ {expr} }}");
+            let constant = build(target, cpu, &program);
+            assert!(constant.status.success(), "{target} {expr}: {constant:?}");
+        }
         let original = fs::read(&object).unwrap();
         assert!(original.starts_with(b"\x7fELF"));
         let refusal = build(

@@ -1421,6 +1421,13 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         SyntaxSourceLookup(self.source_files.clone())
     }
 
+    /// The same canonical keys own entry, sibling and mounted source snapshots.
+    /// A virtual source needs no filesystem entry to remain in the registry.
+    #[cfg(feature = "aot")]
+    pub(crate) fn has_source_path(&self, canonical_path: &PathBuf) -> bool {
+        self.source_files.read().by_path.contains_key(canonical_path)
+    }
+
     /// Get source file by ID.
     pub fn get_source(&self, file_id: FileId) -> Option<Shared<SourceFile>> {
         self.source_files.read().by_id.get(&file_id).cloned()
