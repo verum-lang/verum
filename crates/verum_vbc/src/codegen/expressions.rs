@@ -10812,13 +10812,33 @@ impl VbcCodegen {
         self.type_by_id(base)?.is_glue_family().then(|| carrier.clone())
     }
 
+    /// Bare output calls lowered directly to VBC after checking lexical and
+    /// mounted bindings. The archive planner uses this same dispatch rule.
+    /// The stderr functions require a real library body.
+    pub fn is_direct_output_builtin(name: &str) -> bool {
+        matches!(name, "print" | "println" | "dbg")
+    }
+
     fn try_compile_builtin(
         &mut self,
         name: &str,
         args: &verum_common::List<Expr>,
     ) -> CodegenResult<Option<Option<Reg>>> {
         match name {
-            "print" | "println" => {
+            name if Self::is_direct_output_builtin(name) => {
+                // dbg returns its operand and transfers ownership to the caller.
+                if name == "dbg" {
+                    let result = if let Some(arg) = args.first() {
+                        let reg = self.compile_expr(arg)?.or_internal("dbg arg has no value")?;
+                        self.ctx.emit(Instruction::DebugPrint { value: reg });
+                        reg
+                    } else {
+                        let unit = self.ctx.alloc_temp();
+                        self.ctx.emit(Instruction::LoadUnit { dst: unit });
+                        unit
+                    };
+                    return Ok(Some(Some(result)));
+                }
                 if args.is_empty() {
                     // Empty println - print empty string
                     let empty = self.ctx.alloc_temp();
@@ -11152,22 +11172,6 @@ impl VbcCodegen {
                 });
                 self.ctx.free_temp(cond_reg);
                 Ok(Some(None))
-            }
-
-            "dbg" => {
-                // Debug print expression and return its value
-                if args.is_empty() {
-                    // Return unit if no args
-                    let result = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadUnit { dst: result });
-                    return Ok(Some(Some(result)));
-                }
-                let arg_reg = self
-                    .compile_expr(&args[0])?
-                    .or_internal("dbg arg has no value")?;
-                self.ctx.emit(Instruction::DebugPrint { value: arg_reg });
-                // Return the value (don't free it)
-                Ok(Some(Some(arg_reg)))
             }
 
             "todo" => {

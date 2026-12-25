@@ -306,14 +306,7 @@ fn param_is_mut_self_ref(
     param: &verum_vbc::module::ParamDescriptor,
     module: &verum_vbc::module::VbcModule,
 ) -> bool {
-    // `module.strings.iter()` yields `(&str, StringId)` — the `&str`
-    // binding is used directly (avoids the unstable
-    // `str_as_str`/`String::as_str` reborrow path).
-    let is_self = module
-        .strings
-        .iter()
-        .any(|(s, id)| id == param.name && s == "self");
-    if !is_self {
+    if module.strings.get(param.name) != Some("self") {
         return false;
     }
     matches!(
@@ -399,17 +392,8 @@ fn register_module(
     stats: &mut LoadStats,
     next_id: &mut u32,
 ) -> Result<(), CtxLoadError> {
-    // **Cold-start optimisation**: O(1) StringId → &str reverse index.
-    // See `register_module_filtered` for the full rationale; both
-    // paths share the same per-module string-table walk discipline.
-    let name_by_id: HashMap<verum_vbc::types::StringId, &str> = module
-        .strings
-        .iter()
-        .map(|(s, id)| (id, s))
-        .collect();
-    let lookup = |id: verum_vbc::types::StringId| -> Option<&str> {
-        name_by_id.get(&id).copied()
-    };
+    // Reuse the module's lazy reverse index across all registration passes.
+    let lookup = |id| module.strings.get(id);
     // Pass 1: parent_type_id → name.  Used by methods (functions
     // with `parent_type` set) to recover their carrier-type name for
     // the disambiguator.
@@ -1006,34 +990,14 @@ fn flatten_carried_param_name(s: &str) -> String {
 
 fn type_ref_simple_name(ty: &TypeRef, module: &VbcModule) -> Option<String> {
     match ty {
-        TypeRef::Concrete(tid) => {
-            // Primitive types are NOT in `module.types` (which only carries
-            // user-defined records / sum types). Their TypeIds are reserved
-            // in `verum_vbc::types::TypeId` constants and the canonical Verum
-            // name is fixed — look it up by id first, then fall through to
-            // the user-type scan.
+        TypeRef::Concrete(tid) | TypeRef::Instantiated { base: tid, .. } => {
             if let Some(name) = primitive_typeid_name(*tid) {
                 return Some(name.to_string());
             }
-            module
-                .types
-                .iter()
-                .find(|t| t.id == *tid)
-                .and_then(|t| module.strings.get(t.name).map(|s| s.to_string()))
+            // Preserve first-descriptor semantics for duplicate and sparse IDs.
+            let index = module.type_index_by_id(*tid)?;
+            module.strings.get(module.types.get(index)?.name).map(str::to_owned)
         }
-        TypeRef::Instantiated { base, .. } => {
-            if let Some(name) = primitive_typeid_name(*base) {
-                return Some(name.to_string());
-            }
-            module
-                .types
-                .iter()
-                .find(|t| t.id == *base)
-                .and_then(|t| module.strings.get(t.name).map(|s| s.to_string()))
-        }
-        // Reference TypeRef carries an `inner` type — recover the inner's
-        // simple name so `&Bucket` reads as `Bucket` for the disambiguator
-        // (matches the codegen-side `extract_type_name_from_ast` shape).
         TypeRef::Reference { inner, .. } => type_ref_simple_name(inner, module),
         TypeRef::Generic(_) | TypeRef::Function { .. } => None,
         // Other variants (Tuple, Pointer, etc.) — no nominal base.
@@ -2719,8 +2683,7 @@ impl<'a> ArchiveCtxCache<'a> {
         let archive = self.archive();
         let mut harvest = Harvest::default();
         harvest.collect_scope(&user_module.items);
-        let (mut wanted, _, glob_modules) = harvest.into_wanted();
-        expand_glob_mounts_on_demand(&glob_modules, archive, &mut wanted);
+        let (mut wanted, _) = harvest.into_wanted(Some(archive));
         // TEXT-DEBUG-STATIC-1 wanted-pair: the codegen rewrites a
         // statically-Text `format_debug(&x)` call (the `f"{x:?}"`
         // desugar) to the concrete `format_debug_text` twin — but that
@@ -2749,9 +2712,6 @@ impl<'a> ArchiveCtxCache<'a> {
                 dbg,
                 wanted.len()
             );
-        }
-        if wanted.is_empty() {
-            return Ok(());
         }
         // Module-name prefix gate: archive `index[i].name` is the
         // dotted module path (`core.io.stdio`).  A wanted qualified
@@ -2782,7 +2742,9 @@ impl<'a> ArchiveCtxCache<'a> {
         // BOUNDED to two ancestors and extended with well-known
         // stdlib type module paths — see [`build_wanted_module_prefixes`]
         // for the rationale.
-        expand_wanted_through_module_edges(archive, &mut wanted);
+        if !wanted.is_empty() {
+            expand_wanted_through_module_edges(archive, &mut wanted);
+        }
         // FORMAT-SITE-NAMES-FMT-1 (T1487). A format site names neither
         // `Display` nor `fmt`, so an archive `implement Display for X` is
         // rejected by every arm of the per-function filter and the
@@ -2830,6 +2792,9 @@ impl<'a> ArchiveCtxCache<'a> {
             && formatted_call_names_and_flag(user_module).1
         {
             seed_targeted_fmt_methods(&mut wanted);
+        }
+        if wanted.is_empty() {
+            return Ok(());
         }
         let mut wanted_module_prefixes = build_wanted_module_prefixes(&wanted);
         // T1468: a mounted TYPE has no call edges, so nothing
@@ -2912,23 +2877,24 @@ impl<'a> ArchiveCtxCache<'a> {
         let archive = self.archive();
         let mut harvest = Harvest::default();
         harvest.collect_scope(&user_module.items);
-        let (mut wanted, _, glob_modules) = harvest.into_wanted();
-        expand_glob_mounts_on_demand(&glob_modules, archive, &mut wanted);
-        if wanted.is_empty() {
-            return Ok(0);
-        }
+        let (mut wanted, _) = harvest.into_wanted(Some(archive));
         // Up to 2-hop ancestor walk (mirrors apply_lazy) — same
         // grandparent-bundling shape: e.g. `core/io/path.vr` declares
         // `module path;` and lands under archive entry `core.io`.
         // Well-known stdlib types (Text/List/Map/...) get explicit
         // module-path expansion via `build_wanted_module_prefixes`.
-        expand_wanted_through_module_edges(archive, &mut wanted);
+        if !wanted.is_empty() {
+            expand_wanted_through_module_edges(archive, &mut wanted);
+        }
         // FORMAT-SITE-NAMES-FMT-1 (T1487) — see `apply_lazy` for the
         // measurement; every path that builds a wanted set needs it.
         if std::env::var_os("VERUM_NO_FMT_SEED").is_none()
             && formatted_call_names_and_flag(user_module).1
         {
             seed_targeted_fmt_methods(&mut wanted);
+        }
+        if wanted.is_empty() {
+            return Ok(0);
         }
         let mut wanted_module_prefixes = build_wanted_module_prefixes(&wanted);
         // T1468: a mounted TYPE has no call edges, so nothing
@@ -2964,7 +2930,7 @@ impl<'a> ArchiveCtxCache<'a> {
             module: codegen.config().module_name.clone(),
             source: std::sync::Arc::new(source),
         })?;
-        let (wanted, bare_methods, _) = harvest.into_wanted();
+        let (wanted, bare_methods) = harvest.into_wanted(None);
         self.apply_supplemental_names(codegen, wanted, &bare_methods)
     }
 
@@ -3182,8 +3148,7 @@ impl<'a> ArchiveCtxCache<'a> {
         for sib in sibling_modules {
             harvest.collect_scope(&sib.items);
         }
-        let (mut wanted, bare_method_seeds, glob_modules) = harvest.into_wanted();
-        expand_glob_mounts_on_demand(&glob_modules, archive, &mut wanted);
+        let (mut wanted, bare_method_seeds) = harvest.into_wanted(Some(archive));
         // TEXT-DEBUG-STATIC-1 wanted-pair: the codegen rewrites a
         // statically-Text `format_debug(&x)` call (the `f"{x:?}"`
         // desugar) to the concrete `format_debug_text` twin — but that
@@ -3212,17 +3177,23 @@ impl<'a> ArchiveCtxCache<'a> {
             seeds.sort();
             eprintln!("[wanted] bare-method seeds ({}): {:?}", seeds.len(), seeds);
         }
+        if !wanted.is_empty() {
+            expand_wanted_through_module_edges(archive, &mut wanted);
+        }
+        // A sibling can be the sole consumer of Display. Resolve local
+        // variables separately per file and reuse the results below.
+        let (mut formatted, mut needs_fmt) = formatted_call_names_and_flag(user_module);
+        for sibling in sibling_modules {
+            let (names, flag) = formatted_call_names_and_flag(sibling);
+            formatted.extend(names);
+            needs_fmt |= flag;
+        }
+        if std::env::var_os("VERUM_NO_FMT_SEED").is_none() && needs_fmt {
+            seed_targeted_fmt_methods(&mut wanted);
+        }
         if wanted.is_empty() {
             loadcost::report("apply_lazy_with_types (empty wanted)", t_load.elapsed());
             return Ok((0, 0));
-        }
-        expand_wanted_through_module_edges(archive, &mut wanted);
-        // FORMAT-SITE-NAMES-FMT-1 (T1487) — see `apply_lazy` for the
-        // measurement; every path that builds a wanted set needs it.
-        if std::env::var_os("VERUM_NO_FMT_SEED").is_none()
-            && formatted_call_names_and_flag(user_module).1
-        {
-            seed_targeted_fmt_methods(&mut wanted);
         }
         let mut wanted_module_prefixes = build_wanted_module_prefixes(&wanted);
         // T1468: a mounted TYPE has no call edges, so nothing
@@ -3394,11 +3365,9 @@ impl<'a> ArchiveCtxCache<'a> {
         // reaches none of this. `VERUM_SEED_RESULT_TYPES=0` disables
         // the seeding, which is how the two numbers above were taken.
         let trace = std::env::var_os("VERUM_TRACE_CODEGEN_PATH").is_some();
-        let formatted = if std::env::var("VERUM_SEED_RESULT_TYPES").as_deref() == Ok("0") {
-            HashSet::new()
-        } else {
-            formatted_call_names(user_module)
-        };
+        if std::env::var("VERUM_SEED_RESULT_TYPES").as_deref() == Ok("0") {
+            formatted.clear();
+        }
         if trace {
             let mut names: Vec<&str> = formatted.iter().map(String::as_str).collect();
             names.sort_unstable();
@@ -3656,12 +3625,14 @@ impl<'a> ArchiveCtxCache<'a> {
         //
         // Preserve archive-local and named external glue ids until the
         // codegen merger translates them once, alongside the function bodies.
+        let t_types = std::time::Instant::now();
         for (_, module) in &decoded {
             if !module.types.is_empty() {
                 import_module_types(codegen, module)?;
                 type_modules += 1;
             }
         }
+        loadcost::record("types_import", t_types.elapsed());
         let module_by_name: std::collections::HashMap<&str, &VbcModule> = decoded
             .iter()
             .map(|(n, m)| (n.as_str(), m))
@@ -3740,7 +3711,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 .extend(collect_mount_alias_triples(module, entry_name, pruned_remap));
         }
         install_mount_alias_archive_names(&primary_alias_triples, codegen);
-        let t_types = std::time::Instant::now();
+        let t_aliases = std::time::Instant::now();
         for (entry_name, pruned_remap) in &pruned_remaps {
             let Some(module) = module_by_name.get(entry_name.as_str()).copied() else {
                 continue;
@@ -3761,7 +3732,7 @@ impl<'a> ArchiveCtxCache<'a> {
             // which the keep set includes by construction).
             replay_mount_aliases(module, entry_name, pruned_remap, codegen);
         }
-        loadcost::record("types_import", t_types.elapsed());
+        loadcost::record("mount_aliases", t_aliases.elapsed());
         // Phase 2: body merges now see every loaded archive's name
         // bindings in `archive_func_name_to_fid`, so cross-module
         // Calls inside A's bodies resolve to B's functions via
@@ -5669,6 +5640,9 @@ pub(crate) struct Harvest {
     /// Explicit mounts can give a numeric spelling a different meaning.
     /// Keep these references separate until all mounts are known.
     numeric_uses: verum_common::Set<(verum_common::Text, Option<verum_common::Text>)>,
+    /// A bare call to a VBC output builtin needs a body only if a mount
+    /// binds the spelling. Keep this use distinct from first-class values.
+    output_calls: verum_common::Set<verum_common::Text>,
     /// Unqualified references and explicitly qualified paths.
     names: HashSet<String>,
     /// A binding shadows a value but never a selector on a receiver.
@@ -5712,11 +5686,15 @@ impl Harvest {
     /// (or a dotted path rooted at it) is referenced by executable/type code.
     fn into_wanted(
         mut self,
-    ) -> (
-        HashSet<String>,
-        HashSet<String>,
-        verum_common::Set<verum_common::Text>,
-    ) {
+        archive: Option<&VbcArchive>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        // Resolve after collecting every source unit, including later aliases.
+        // Imported default bodies without source scope remain conservative.
+        for name in &self.output_calls {
+            if archive.is_none() || self.deferred_mounts.iter().any(|(local, _)| local == name) {
+                self.names.insert(name.to_string());
+            }
+        }
         // A scalar-looking alias still activates the real provider. Check
         // before expanding private mounts, regardless of source order.
         for (owner, field) in self.numeric_uses {
@@ -5762,7 +5740,12 @@ impl Harvest {
         }
         self.selectors.retain(|name| !self.names.contains(name));
         self.names.extend(self.selectors.iter().cloned());
-        (self.names, self.selectors, self.glob_modules)
+        if let Some(archive) = archive {
+            expand_glob_mounts_on_demand(
+                &self.glob_modules, archive, &mut self.names, &self.output_calls,
+            );
+        }
+        (self.names, self.selectors)
     }
 }
 
@@ -5923,6 +5906,7 @@ fn harvest_names_in_function(
         }
     }
     out.names.extend(local.names.into_iter().filter(|name| !bound.contains(name)));
+    out.output_calls.extend(local.output_calls);
     out.selectors.extend(local.selectors);
     out.numeric_uses.extend(local.numeric_uses);
     out.deferred_mounts.extend(local.deferred_mounts);
@@ -6481,10 +6465,18 @@ fn harvest_names_in_expr(
         }
         ExprKind::NamedArg { value, .. } => harvest_names_in_expr(value, out),
         ExprKind::Call { func, type_args, args } => {
-            let local = matches!(&func.kind, ExprKind::Path(path)
-                if path.as_ident().is_some_and(|name| out.local_functions.as_ref()
-                    .is_some_and(|functions| functions.contains(&name.name))));
-            if !local {
+            if let ExprKind::Path(path) = &func.kind
+                && let Some(name) = path.as_ident()
+                && let Some(functions) = &out.local_functions
+            {
+                if !functions.contains(&name.name) {
+                    if verum_vbc::codegen::VbcCodegen::is_direct_output_builtin(name.name.as_str()) {
+                        out.output_calls.insert(name.name.clone());
+                    } else {
+                        harvest_names_in_expr(func, out);
+                    }
+                }
+            } else {
                 harvest_names_in_expr(func, out);
             }
             for ga in type_args.iter() {
@@ -6936,8 +6928,9 @@ fn expand_glob_mounts_on_demand(
     glob_modules: &verum_common::Set<verum_common::Text>,
     archive: &VbcArchive,
     wanted: &mut HashSet<String>,
+    output_calls: &verum_common::Set<verum_common::Text>,
 ) {
-    if glob_modules.is_empty() || wanted.is_empty() {
+    if glob_modules.is_empty() || (wanted.is_empty() && output_calls.is_empty()) {
         return;
     }
 
@@ -6962,6 +6955,7 @@ fn expand_glob_mounts_on_demand(
             let first = name.split('.').next().unwrap_or(name.as_str());
             [name.clone(), first.to_string()]
         })
+        .chain(output_calls.iter().map(|name| name.to_string()))
         .collect();
     let dotted_refs: Vec<String> = wanted
         .iter()
@@ -6982,6 +6976,9 @@ fn expand_glob_mounts_on_demand(
                 resolved_via_index = true;
                 for (exported_name, owner_module, original_name) in reexports.iter() {
                     if used_roots.contains(exported_name.as_str()) {
+                        if output_calls.contains(exported_name) {
+                            additions.push(exported_name.to_string());
+                        }
                         additions.push(original_name.as_str().to_string());
                         if !owner_module.is_empty() && owner_module.as_str() != "core" {
                             additions.push(format!("{owner_module}.{original_name}"));
@@ -7002,6 +6999,9 @@ fn expand_glob_mounts_on_demand(
                 resolved_via_index = true;
                 for sym in mod_syms.public() {
                     if used_roots.contains(sym.name.as_str()) {
+                        if output_calls.contains_borrowed(sym.name.as_str()) {
+                            additions.push(sym.name.to_string());
+                        }
                         additions.push(format!("{glob_str}.{}", sym.name));
                         if let Some(stripped) = glob_str.strip_prefix("core.") {
                             additions.push(format!("{stripped}.{}", sym.name));
@@ -7042,6 +7042,10 @@ fn expand_glob_mounts_on_demand(
         //    embedded metadata/manifest): preserve wholesale-module loading for
         //    non-root globs (`mount my_cog.utils.*;`), while NEVER inserting
         //    bare `"core"`.
+        if !resolved_via_index {
+            // No export table to disprove a binding in a custom archive.
+            additions.extend(output_calls.iter().map(|name| name.to_string()));
+        }
         if !resolved_via_index && glob_str != "core" {
             additions.push(glob_str.to_string());
             if let Some(stripped) = glob_str.strip_prefix("core.") {
@@ -7205,22 +7209,8 @@ fn register_module_filtered(
     HashMap<u32, verum_vbc::module::FunctionId>,
     HashSet<u32>,
 ), CtxLoadError> {
-    // **Cold-start optimisation**: build a `StringId → &str` reverse
-    // index once per module call.  The default `module.strings.get(id)`
-    // is an O(N) linear scan of the IndexMap (it's keyed by string,
-    // not by id), so the per-call cost compounds: a typical stdlib
-    // module has ~1000 strings, and Pass 3 + Pass 4 perform tens of
-    // get calls per type/variant/function, producing ~10^6 string
-    // comparisons per archive load.  Pre-building the reverse map is
-    // O(N) once and then every subsequent lookup is O(1).
-    let name_by_id: HashMap<verum_vbc::types::StringId, &str> = module
-        .strings
-        .iter()
-        .map(|(s, id)| (id, s))
-        .collect();
-    let lookup = |id: verum_vbc::types::StringId| -> Option<&str> {
-        name_by_id.get(&id).copied()
-    };
+    // Reuse the module's lazy reverse index across all registration passes.
+    let lookup = |id| module.strings.get(id);
     let wanted_by_leaf = wanted_aliases_by_leaf(wanted);
     // T0706 — CANONICAL-SUFFIX acceptance for two-segment wanted names.
     // A supplemental wanted entry spells the DISPATCH form
@@ -8245,7 +8235,8 @@ impl FormattedCallHarvest {
     /// `f"{...}"`-only behaviour out of `print("...")` would be
     /// reading a coincidence.
     fn formats_its_arguments(name: &str) -> bool {
-        matches!(name, "print" | "eprint" | "panic" | "assert_msg")
+        verum_vbc::codegen::VbcCodegen::is_direct_output_builtin(name)
+            || matches!(name, "eprint" | "eprintln" | "panic" | "assert_msg")
     }
 
     /// The call names and variable reads an initialiser expression
@@ -8466,6 +8457,7 @@ impl verum_ast::visitor::Visitor for FormattedCallHarvest {
 /// Collect the simple names of every call whose result the module
 /// formats.  Empty for a program that prints only literals — which is
 /// the point: such a program pays nothing for this.
+#[cfg(test)]
 fn formatted_call_names(user_module: &verum_ast::Module) -> HashSet<String> {
     formatted_call_names_and_flag(user_module).0
 }

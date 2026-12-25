@@ -9,7 +9,7 @@ use verum_compiler::archive_ctx_loader::ArchiveCtxCache;
 use verum_compiler::embedded_stdlib_vbc::get_runtime_archive;
 use verum_fast_parser::VerumParser;
 use verum_lexer::Lexer;
-use verum_vbc::archive::VbcArchive;
+use verum_vbc::archive::{ArchiveBuilder, VbcArchive};
 use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
 
 fn shared_runtime_cache() -> Option<&'static ArchiveCtxCache<'static>> {
@@ -44,50 +44,149 @@ fn parse_module(src: &str) -> verum_ast::Module {
         .expect("valid Verum test source")
 }
 
+fn assert_no_imports(cache: &ArchiveCtxCache<'_>, source: &str) -> (VbcCodegen, verum_ast::Module) {
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("app"));
+    let app = parse_module(source);
+    let modules = cache
+        .apply_lazy_with_types(&mut cg, &app, &[])
+        .expect("load archive on demand");
+    // The returned pair counts function modules and type modules, not bodies.
+    assert_eq!(modules, (0, 0), "{source}");
+    assert_eq!(cg.function_count(), 0, "{source}");
+    (cg, app)
+}
+
 #[test]
 fn unused_private_mount_does_not_inflate_archive_load() {
     let Some(cache) = shared_runtime_cache() else {
         // Skip when compiled with VERUM_NO_AUTO_PRECOMPILE and no archive override.
         return;
     };
+    for source in [
+        "fn main() { print(\"hello\"); }",
+        "mount core.base.maybe.{Maybe}; mount core.collections.list.{List}; fn main() { print(\"hello\"); }",
+        "mount core.*; fn main() { print(\"hello\"); }",
+    ] {
+        assert_no_imports(cache, source);
+    }
+}
 
-    let no_mount = parse_module("fn main() { print(\"hello\"); }\n");
-    let unused_mount = parse_module(
-        "mount core.base.maybe.{Maybe};\nmount core.collections.list.{List};\nfn main() { print(\"hello\"); }\n",
-    );
-    let glob_unused = parse_module("mount core.*;\nfn main() { print(\"hello\"); }\n");
+// These names deliberately collide with direct VBC operations. Keep this
+// regression runnable even when the host has no baked runtime archive.
+fn output_archive() -> VbcArchive {
+    let mut builder = ArchiveBuilder::new();
+    for (owner, source) in [
+        (
+            "core.io.stdio",
+            r#"
+            public fn print(s: Text) {}
+            public fn println(s: Text) {}
+            public fn eprint(s: Text) {}
+            public fn eprintln(s: Text) {}
+            public fn dbg(n: Int) -> Int { n }
+            "#,
+        ),
+        (
+            "support",
+            r#"
+            public fn emit(s: Text) {}
+            public fn message() -> Text { "hello" }
+            public type Sink is ();
+            implement Sink { public fn print(&self) {} }
+            public fn sink() -> Sink { Sink }
+            "#,
+        ),
+        // Expose an exact selector requested by the formatting pass without
+        // requiring any of the other entries to depend on the formatter.
+        ("Formatter", "public fn fmt() {}"),
+    ] {
+        let module = VbcCodegen::with_config(CodegenConfig::new(owner))
+            .compile_module(&parse_module(source))
+            .expect("compile archive provider");
+        builder.add_module(owner, &module, &[]).unwrap();
+    }
+    builder.finish()
+}
 
-    let mut cg_none = VbcCodegen::with_config(CodegenConfig::new("t0753_none"));
-    let (entries_none, fns_none) = cache
-        .apply_lazy_with_types(&mut cg_none, &no_mount, &[])
-        .expect("apply_lazy_with_types (no mount)");
+#[test]
+fn direct_output_calls_emit_debug_print_without_importing_namesakes() {
+    let archive = output_archive();
+    let cache = ArchiveCtxCache::new(&archive);
+    for (source, expected) in [
+        ("fn main() { print(\"hello\"); }", 1),
+        ("fn main() { println(\"hello\"); }", 1),
+        ("fn main() -> Int { dbg(42) }", 1),
+        ("fn print() -> Int { 42 } fn main() -> Int { print() }", 0),
+    ] {
+        let (mut cg, app) = assert_no_imports(&cache, source);
+        cg.collect_unit_declarations(&[&app]).unwrap();
+        cg.resolve_pending_imports();
+        cg.compile_module_items(&app).unwrap();
+        let module = cg.finalize_module().unwrap();
+        let main = module
+            .get_function(module.find_function_by_name("app.main").unwrap())
+            .unwrap();
+        let start = main.bytecode_offset as usize;
+        let code = &module.bytecode[start..start + main.bytecode_length as usize];
+        let prints = verum_vbc::bytecode::decode_instructions(code)
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(op, verum_vbc::Instruction::DebugPrint { .. }))
+            .count();
+        assert_eq!(prints, expected, "{source}");
+    }
+}
 
-    let mut cg_unused = VbcCodegen::with_config(CodegenConfig::new("t0753_unused"));
-    let (entries_unused, fns_unused) = cache
-        .apply_lazy_with_types(&mut cg_unused, &unused_mount, &[])
-        .expect("apply_lazy_with_types (unused mount)");
+#[test]
+fn output_call_pruning_keeps_selected_bindings_and_argument_dependencies() {
+    let archive = output_archive();
+    let cache = ArchiveCtxCache::new(&archive);
+    for (source, required) in [
+        (r#"mount core.io.stdio.*; fn main() { print("x"); }"#, "core.io.stdio.print"),
+        (r#"mount core.io.stdio.{println}; fn main() { println("x"); }"#, "core.io.stdio.println"),
+        (r#"fn main() { print("x"); } mount support.emit as print;"#, "support.emit"),
+        (r#"fn main() { core.io.stdio.print("x"); }"#, "core.io.stdio.print"),
+        (r#"fn main() { let output = print; print("x"); }"#, "core.io.stdio.print"),
+        ("mount support.sink; fn main() { sink().print(); }", "support.Sink.print"),
+        (r#"fn main() { eprint("x"); }"#, "core.io.stdio.eprint"),
+        (r#"fn main() { eprintln("x"); }"#, "core.io.stdio.eprintln"),
+        ("mount support.message; fn main() { print(message()); }", "support.message"),
+        ("mount support.message; fn main() { dbg(message()); }", "support.message"),
+        (r#"mount support.message; fn main() { println(f"{message()}"); }"#, "support.message"),
+        (r#"fn main() { print(f"{1 + 2}"); }"#, "Formatter.fmt"),
+    ] {
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("app"));
+        let (entries, _) = cache
+            .apply_lazy_with_types(&mut cg, &parse_module(source), &[])
+            .expect("load selected archive bodies");
+        assert!(entries > 0 && cg.function_count() > 0, "{source}");
+        assert!(
+            cg.ctx_mut()
+                .lookup_qualified_function(required)
+                .is_some_and(|info| info.has_source_body),
+            "{source} lost {required}",
+        );
+    }
+}
 
-    let mut cg_glob = VbcCodegen::with_config(CodegenConfig::new("t0753_glob"));
-    let (entries_glob, fns_glob) = cache
-        .apply_lazy_with_types(&mut cg_glob, &glob_unused, &[])
-        .expect("apply_lazy_with_types (glob unused)");
-
-    assert_eq!(
-        entries_unused, entries_none,
-        "unused private mounts must decode the same archive entries as mount-free code (got {entries_unused} vs {entries_none})"
-    );
-    assert_eq!(
-        fns_unused, fns_none,
-        "unused private mounts must keep the same archive functions as mount-free code (got {fns_unused} vs {fns_none})"
-    );
-    assert_eq!(
-        entries_glob, entries_none,
-        "mount core.*; with no stdlib refs must decode the same archive entries as mount-free code (got {entries_glob} vs {entries_none})"
-    );
-    assert_eq!(
-        fns_glob, fns_none,
-        "mount core.*; with no stdlib refs must keep the same archive functions as mount-free code (got {fns_glob} vs {fns_none})"
-    );
+#[test]
+fn output_formatting_in_a_sibling_seeds_only_its_formatter() {
+    let archive = output_archive();
+    let cache = ArchiveCtxCache::new(&archive);
+    let app = parse_module("module app; fn main() {}");
+    let sibling = VerumParser::new()
+        .parse_module_str(
+            r#"module app.tools; public fn show() { print(f"{1 + 2}"); }"#,
+            FileId::new(2),
+        )
+        .unwrap();
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("app"));
+    let (entries, _) = cache
+        .apply_lazy_with_types(&mut cg, &app, &[sibling.into()])
+        .unwrap();
+    assert_eq!(entries, 1, "only the implicit formatter is required");
+    assert!(cg.ctx_mut().lookup_qualified_function("Formatter.fmt").is_some());
+    assert!(cg.ctx_mut().lookup_qualified_function("core.io.stdio.print").is_none());
 }
 
 #[test]

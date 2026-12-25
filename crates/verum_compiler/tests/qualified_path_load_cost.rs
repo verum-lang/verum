@@ -94,13 +94,20 @@ fn a_qualified_path_costs_the_same_order_as_a_mount() {
     );
 }
 
-fn print_archive() -> verum_vbc::module::VbcModule {
+fn mounted_print_archive() -> verum_vbc::module::VbcModule {
     use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
     let archive =
         verum_compiler::embedded_stdlib_vbc::get_runtime_archive().expect("fresh embedded runtime");
-    let source = Parser::new("fn main() { print(\"smoke\"); }\n")
-        .parse_module()
-        .unwrap();
+    // An ambient print emits DebugPrint. These checks need the actual stdio
+    // closure, without directly mounting the iterator or cleanup providers.
+    let source = Parser::new(
+        r#"
+        mount core.io.stdio.{print};
+        fn main() { let message = "smoke"; print(&message); }
+        "#,
+    )
+    .parse_module()
+    .unwrap();
     let mut config = CodegenConfig::new("main");
     config.strict_codegen = true;
     let mut codegen = VbcCodegen::with_config(config);
@@ -126,6 +133,21 @@ fn print_archive() -> verum_vbc::module::VbcModule {
     let mut module = codegen.finalize_module().expect("strict assembly");
     module.synthesize_intrinsic_band_wrappers();
     module.resolve_protocol_dispatch();
+    let main = module
+        .get_function(module.find_function_by_name("main").unwrap())
+        .unwrap();
+    let print = module.find_function_by_name("core.io.stdio.print").unwrap();
+    let start = main.bytecode_offset as usize;
+    let body = &module.bytecode[start..start + main.bytecode_length as usize];
+    let code = verum_vbc::bytecode::decode_instructions(body).unwrap();
+    assert!(
+        code.iter().any(|op| matches!(op,
+            verum_vbc::Instruction::Call { func_id, .. }
+            | verum_vbc::Instruction::TailCall { func_id, .. }
+            if module.resolved_function_id(*func_id) == print
+        )),
+        "the explicit mount must call the stdio declaration"
+    );
     module
 }
 
@@ -133,7 +155,7 @@ fn print_archive() -> verum_vbc::module::VbcModule {
 fn print_retains_the_static_implementation_for_chars_collect() {
     use verum_vbc::{Instruction, TypeId, TypeRef, mono::TypeSubstitution};
 
-    let mut module = print_archive();
+    let mut module = mounted_print_archive();
     let list = module.types.iter().find(|ty| {
         module.get_string(ty.name) == Some("List")
             && ty.origin_module.and_then(|id| module.get_string(id)) == Some("core.collections.list")
@@ -196,7 +218,7 @@ fn print_retains_the_static_implementation_for_chars_collect() {
 #[test]
 fn print_retains_checked_iterator_slots_without_publishing_a_sibling() {
     use verum_vbc::{FunctionId, TypeRef, types::TypeId};
-    let mut module = print_archive();
+    let mut module = mounted_print_archive();
     let next = module
         .strings
         .lookup("dyn:core.base.iterator.Iterator.next")
@@ -697,7 +719,7 @@ fn print_keeps_private_calls_of_supplemental_list_cleanup() {
             discover_call_instantiations, program_instantiations,
         },
     };
-    let module = print_archive();
+    let module = mounted_print_archive();
     let chain = ["drop", "clear", "free_buffer", "truncate"].map(|member| {
         let selector = format!("core.collections.list.List.{member}");
         let function = module.find_function_by_name(&selector).expect(&selector);
