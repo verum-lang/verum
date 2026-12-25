@@ -31,6 +31,13 @@ pub(super) fn transparent_carrier(
             TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
             _ => return Ok(Some(current)),
         };
+        // A specialized transparent payload can be a word witness with
+        // no descriptor. Its value uses the same slot as its integer carrier.
+        if let TypeRef::Concrete(id) = &current
+            && let Some(carrier) = id.word_carrier()
+        {
+            return Ok(Some(TypeRef::Concrete(carrier)));
+        }
         let Some(declaration) = module.get_type(owner) else {
             if owner.is_builtin() {
                 return Ok(Some(current));

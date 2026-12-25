@@ -1327,3 +1327,33 @@ fn t5300_readonly_returned_field_loads_object_handle_while_mut_preserves_slot() 
     "#,
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn specialized_word_comparison_borrows_both_original_field_cells() {
+    // The standard library supplies the underlying numeric implementations.
+    // Equal values occupy distinct cells, so comparing addresses would fail.
+    check_linked_probe(
+        r#"
+        type PartialEq is protocol { fn eq(&self, other: &Self) -> Bool; };
+        implement PartialEq for UInt64 {
+            fn eq(&self, other: &UInt64) -> Bool { *self == *other }
+        }
+        implement PartialEq for Int {
+            fn eq(&self, other: &Int) -> Bool { *self == *other }
+        }
+        type Entry is { count: USize, offset: ISize };
+        fn same<T: PartialEq>(left: &T, right: &T) -> Bool { left.eq(right) }
+        fn main() -> Int {
+            let a = Entry { count: 31 as USize, offset: (-4) as ISize };
+            let b = Entry { count: 31 as USize, offset: (-4) as ISize };
+            let c = Entry { count: 30 as USize, offset: 4 as ISize };
+            if !same<USize>(&a.count, &b.count) { return 1; }
+            if same<USize>(&a.count, &c.count) { return 2; }
+            if !same<ISize>(&a.offset, &b.offset) { return 3; }
+            if same<ISize>(&a.offset, &c.offset) { return 4; }
+            73
+        }
+    "#,
+    );
+}

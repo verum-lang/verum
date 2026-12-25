@@ -11140,11 +11140,8 @@ fn type_uses_cell_address(module: Option<&verum_vbc::VbcModule>, ty: &TypeRef) -
     match ty {
         TypeRef::Reference { inner, tier, .. } => {
             *tier == verum_vbc::types::CbgrTier::Tier2
-                || matches!(inner.as_ref(),
-                TypeRef::Concrete(tid) if matches!(*tid,
-                    TypeId::INT | TypeId::FLOAT | TypeId::BOOL | TypeId::U8 |
-                    TypeId::I8 | TypeId::U16 | TypeId::I16 | TypeId::U32 |
-                    TypeId::I32 | TypeId::U64 | TypeId::F32 | TypeId::PTR))
+                || matches!(inner.as_ref(), TypeRef::Concrete(TypeId::PTR))
+                || super::types::is_scalar_cell_payload(inner)
                 || module.is_some_and(|m| field_carrier::is_transparent_scalar_type_ref(m, inner))
         }
         _ => false,
@@ -20897,29 +20894,10 @@ fn param_is_ref_scalar(
     fd: &verum_vbc::module::FunctionDescriptor,
     index: usize,
 ) -> bool {
-    let check_ty = |ty: &verum_vbc::types::TypeRef| {
-        matches!(
-            ty,
-            verum_vbc::types::TypeRef::Reference { inner, .. }
-                if matches!(
-                    inner.as_ref(),
-                    verum_vbc::types::TypeRef::Concrete(tid)
-                        if matches!(
-                            *tid,
-                            verum_vbc::types::TypeId::INT
-                                | verum_vbc::types::TypeId::FLOAT
-                                | verum_vbc::types::TypeId::BOOL
-                                | verum_vbc::types::TypeId::U8
-                                | verum_vbc::types::TypeId::I8
-                                | verum_vbc::types::TypeId::U16
-                                | verum_vbc::types::TypeId::I16
-                                | verum_vbc::types::TypeId::U32
-                                | verum_vbc::types::TypeId::I32
-                                | verum_vbc::types::TypeId::U64
-                                | verum_vbc::types::TypeId::F32
-                        )
-                ) || field_carrier::is_transparent_scalar_type_ref(vbc, inner)
-        )
+    let check_ty = |ty: &TypeRef| {
+        matches!(ty, TypeRef::Reference { inner, .. }
+            if super::types::is_scalar_cell_payload(inner)
+                || field_carrier::is_transparent_scalar_type_ref(vbc, inner))
     };
     fd.params.get(index).is_some_and(|p| check_ty(&p.type_ref))
         || fd
@@ -39512,7 +39490,7 @@ fn mark_register_from_return_type<'ctx>(
                 ) {
                     mark_register_from_return_type(ctx, reg, &target);
                 }
-            } else if let Some(scalar_name) = match *tid {
+            } else if let Some(scalar_name) = match super::types::register_carrier(*tid) {
                 TypeId::U8 => Some("Byte"),
                 TypeId::I8 => Some("Int8"),
                 TypeId::I16 => Some("Int16"),

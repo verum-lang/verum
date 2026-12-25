@@ -431,6 +431,16 @@ impl<'s> CompilationPipeline<'s> {
         }
 
         let platform = verum_codegen::link::Platform::from_triple(triple_str);
+        // Reject a missing process ABI before runtime generation and before
+        // any cached executable object can skip lowering. Terminal artifacts
+        // already bypass both caches and must pass the freestanding checks.
+        if !emit_only && platform == Some(verum_codegen::link::Platform::Linux)
+            && !verum_codegen::llvm::syscall_registry::has_direct_linux_syscall_abi(triple_str)
+        {
+            anyhow::bail!(
+                "no direct Linux syscall ABI for {triple_str}. Use --emit-obj or --emit-asm for standalone code"
+            );
+        }
         let prebuilt_runtime = if self.session.options().emit_mode == crate::options::EmitMode::Binary
             && platform.is_some_and(|abi| abi.has_process_runtime())
             && !self.session.options().lto
@@ -805,6 +815,10 @@ impl<'s> CompilationPipeline<'s> {
             .with_futures_enabled(rt.futures)
             .with_nurseries_enabled(rt.nurseries)
             .with_shape_manifest(self.session.arch_shape_manifest_json());
+        lowering_config.terminal_machine_code = matches!(
+            self.session.options().emit_mode,
+            crate::options::EmitMode::Object | crate::options::EmitMode::Assembly
+        );
         lowering_config.target_cpu = target_settings.cpu.clone();
         lowering_config.target_features = target_settings.features.clone();
         if let Some(decls_bc) = external_runtime_decls_bc {

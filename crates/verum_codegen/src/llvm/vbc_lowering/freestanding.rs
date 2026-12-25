@@ -32,7 +32,7 @@ pub(super) fn check_startup(
 pub(super) fn verify<'ctx>(
     target: &str,
     module: &Module<'ctx>,
-    vbc: &VbcModule,
+    board_ffi: Maybe<&VbcModule>,
     entry: Maybe<FunctionValue<'ctx>>,
 ) -> Result<()> {
     if let Some(f) = entry
@@ -57,7 +57,7 @@ pub(super) fn verify<'ctx>(
             continue;
         }
         let name = f.get_name().to_string_lossy();
-        if vbc.find_ffi_symbol(&name).is_none() {
+        if board_ffi.and_then(|vbc| vbc.find_ffi_symbol(&name)).is_none() {
             return Err(LlvmLoweringError::unsupported(format!(
                 "freestanding target {target}: no target implementation for {name}"
             )));

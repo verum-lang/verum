@@ -12,6 +12,27 @@ use verum_vbc::types::{TypeId, TypeRef};
 
 use super::error::{LlvmLoweringError, Result};
 
+/// The Verum register ABI carries pointer-sized integers in extended i64
+/// slots. Only project at a representation boundary. Generic witnesses,
+/// target data layout and protocol selection still need the declared type.
+pub(super) fn register_carrier(id: TypeId) -> TypeId {
+    id.word_carrier().unwrap_or(id)
+}
+
+/// A borrowed primitive in one scalar slot passes its cell address. Caller
+/// and callee must agree even after substitution of a generic parameter.
+/// Raw pointers and unchecked references have separate handling at the call.
+pub(super) fn is_scalar_cell_payload(ty: &TypeRef) -> bool {
+    matches!(
+        ty,
+        TypeRef::Concrete(id) if matches!(
+            register_carrier(*id),
+            TypeId::INT | TypeId::FLOAT | TypeId::BOOL | TypeId::U8 | TypeId::I8
+                | TypeId::U16 | TypeId::I16 | TypeId::U32 | TypeId::I32 | TypeId::U64 | TypeId::F32
+        )
+    )
+}
+
 /// Type lowering context for VBC → LLVM type translation.
 pub struct TypeLowering<'ctx> {
     /// LLVM context reference.
@@ -106,7 +127,7 @@ impl<'ctx> TypeLowering<'ctx> {
     /// Lower a VBC TypeId to LLVM BasicTypeEnum.
     pub fn lower_type_id(&self, type_id: TypeId) -> Result<BasicTypeEnum<'ctx>> {
         // Handle built-in types
-        Ok(match type_id {
+        Ok(match register_carrier(type_id) {
             TypeId::UNIT => self.context.struct_type(&[], false).into(),
             TypeId::BOOL => self.i1_type.into(),
             // Note: INT and I64 are aliases (both TypeId(2)), as are FLOAT and F64 (both TypeId(3))

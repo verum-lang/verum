@@ -69,6 +69,76 @@ fn board_entry_is_defined_without_process_or_runtime_imports() {
 }
 
 #[test]
+fn retained_shape_manifest_survives_target_bitcode_and_object_emission() {
+    use verum_llvm::{AddressSpace, module::Linkage, passes::PassBuilderOptions};
+
+    let ast = Parser::new("public fn main() -> Int { 42 }")
+        .parse_module()
+        .unwrap();
+    let vbc = VbcCodegen::new().compile_module(&ast).unwrap();
+    for (target, cpu, space) in [
+        ("riscv32-unknown-elf", "generic-rv32", 0u16),
+        ("amdgpu9.00-amd-amdhsa", "gfx900", 1),
+        ("amdgpu13.10-amd-amdhsa", "gfx1310", 1),
+        ("spirv64-unknown-unknown", "", 1),
+    ] {
+        let settings = TargetSettings::resolve(Some(target), Some(cpu), None).unwrap();
+        let machine = settings.machine().unwrap();
+        let context = Context::create();
+        let mut config = LoweringConfig::new("manifest")
+            .with_target(target)
+            .with_shape_manifest("{}");
+        config.target_cpu = settings.cpu.clone();
+        config.target_features = settings.features.clone();
+        let mut lowering = VbcToLlvmLowering::new(&context, config);
+        lowering
+            .lower_module(&vbc)
+            .unwrap_or_else(|e| panic!("{target}: {e}"));
+        // In-memory verification alone accepted mismatched array elements.
+        lowering
+            .prepare_for_optimization(true)
+            .unwrap_or_else(|e| panic!("{target}: {e}"));
+        let module = lowering.module();
+        let manifest = module.get_global("verum_shape_manifest").unwrap();
+        let used = module.get_global("llvm.used").unwrap();
+        assert_eq!(used.get_linkage(), Linkage::Appending);
+        for global in [manifest, used] {
+            assert_eq!(
+                global.as_pointer_value().get_type().get_address_space(),
+                AddressSpace::from(space),
+                "{target}"
+            );
+        }
+        let list = used.get_initializer().unwrap().into_array_value().get_type();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list.get_element_type().into_pointer_type(),
+            context.ptr_type(AddressSpace::default()),
+            "{target}"
+        );
+        let ir = lowering.get_ir();
+        let keep = ir.as_str().lines().find(|s| s.starts_with("@llvm.used =")).unwrap();
+        assert!(keep.contains("@verum_shape_manifest"), "{target}: {keep}");
+        assert_eq!(keep.contains("addrspacecast"), space != 0, "{target}: {keep}");
+
+        module
+            .run_passes("default<O2>", &machine, PassBuilderOptions::create())
+            .unwrap_or_else(|e| panic!("{target}: {e}"));
+        module.verify().unwrap();
+        assert!(module.get_global("verum_shape_manifest").is_some(), "{target}");
+        let object = machine
+            .write_to_memory_buffer(module, FileType::Object)
+            .unwrap_or_else(|e| panic!("{target}: {e}"));
+        let magic = if target.starts_with("spirv") {
+            b"\x03\x02\x23\x07"
+        } else {
+            b"\x7fELF"
+        };
+        assert!(object.as_slice().starts_with(magic), "{target}");
+    }
+}
+
+#[test]
 fn wasm_without_process_support_emits_no_posix_startup() {
     let ast = Parser::new("fn main() {}").parse_module().unwrap();
     let vbc = VbcCodegen::new().compile_module(&ast).unwrap();

@@ -351,3 +351,164 @@ fn object_help_and_project_outputs_match_single_file_semantics() {
     assert!(!project.join("explicit.o").exists());
     assert!(!project.join("target/debug/probe").exists());
 }
+
+#[test]
+fn target_word_queries_do_not_pull_archive_startup_into_firmware() {
+    let (dir, source) = probe();
+    let object = dir.path().join("word.o");
+    let build = |target: &str, cpu: &str, program: &str| {
+        fs::write(&source, program).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(dir.path())
+            .arg("build")
+            .arg(&source)
+            .args([
+                "--release",
+                "--strict-codegen",
+                "--target",
+                target,
+                "--target-cpu",
+                cpu,
+                "--emit-obj",
+                "-o",
+            ])
+            .arg(&object)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    for (target, cpu) in [
+        ("avr-unknown-none", "atmega328p"),
+        ("thumbv7em-none-eabihf", "cortex-m4"),
+        ("riscv64-unknown-elf", "generic-rv64"),
+    ] {
+        // The name identity also occurs in the standard library.
+        let out = build(
+            target,
+            cpu,
+            r#"
+            fn identity(x: ISize) -> ISize { x }
+            public fn main() -> Int { identity(ISize.MIN) as Int }
+        "#,
+        );
+        assert!(out.status.success(), "{target}: {out:?}");
+        let original = fs::read(&object).unwrap();
+        assert!(original.starts_with(b"\x7fELF"));
+        let refusal = build(
+            target,
+            cpu,
+            r#"
+            static mut DEVICE_SLOT: Int = 12;
+            public fn main() -> Int { DEVICE_SLOT }
+        "#,
+        );
+        assert!(
+            refusal.status.code().is_some() && !refusal.status.success(),
+            "{refusal:?}"
+        );
+        let message = String::from_utf8_lossy(&refusal.stderr);
+        assert!(
+            message.contains("target startup") || message.contains("target TLS"),
+            "{message}"
+        );
+        assert_eq!(fs::read(&object).unwrap(), original);
+    }
+}
+
+#[test]
+fn linux_terminal_artifacts_do_not_borrow_a_host_process_abi() {
+    let (dir, source) = probe();
+    fs::write(
+        &source,
+        "fn identity(x: Int) -> Int { x }\nfn main() -> Int { identity(73) }\n",
+    )
+    .unwrap();
+    let build = |target: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(dir.path())
+            .arg("build")
+            .arg(&source)
+            .args(["--strict-codegen", "--target", target])
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env_remove("VERUM_USE_SYSTEM_LINKER")
+            .output()
+            .unwrap()
+    };
+    let object = dir.path().join("pure.o");
+    // Check the machine, class and byte order of every non-host Linux backend.
+    for (target, class, encoding, machine) in [
+        ("riscv64-unknown-linux-gnu", 2, 1, 243_u16),
+        ("powerpc64le-unknown-linux-gnu", 2, 1, 21),
+        ("loongarch64-unknown-linux-gnu", 2, 1, 258),
+        ("s390x-unknown-linux-gnu", 2, 2, 22),
+        ("sparcv9-unknown-linux-gnu", 2, 2, 43),
+        ("mipsel-unknown-linux-gnu", 1, 1, 8),
+        ("mips-unknown-linux-gnu", 1, 2, 8),
+        ("ve-unknown-linux-gnu", 2, 1, 251),
+    ] {
+        let out = build(target, &["--emit-obj", "-o", "pure.o"]);
+        assert!(out.status.success(), "{target}: {out:?}");
+        let data = fs::read(&object).unwrap();
+        assert_eq!(
+            &data[..6],
+            &[0x7f, b'E', b'L', b'F', class, encoding],
+            "{target}"
+        );
+        let word = |offset: usize| {
+            let bytes = [data[offset], data[offset + 1]];
+            if encoding == 1 {
+                u16::from_le_bytes(bytes)
+            } else {
+                u16::from_be_bytes(bytes)
+            }
+        };
+        assert_eq!((word(16), word(18)), (1, machine), "{target}");
+        assert!(data.windows(10).any(|s| s == b"verum_main"), "{target}");
+    }
+    let target = "riscv64-unknown-linux-gnu";
+    let assembly = dir.path().join("pure.s");
+    let out = build(target, &["--emit-asm", "-o", "pure.s"]);
+    assert!(out.status.success(), "{out:?}");
+    let listing = fs::read_to_string(&assembly).unwrap();
+    assert!(listing.contains("verum_main:"), "{listing}");
+    assert!(
+        !listing.lines().any(|line| line.trim() == "_start:") && !listing.contains("ecall"),
+        "{listing}"
+    );
+
+    // An earlier terminal artifact cannot authorize a process, with or
+    // without a request for intermediate LLVM IR.
+    for flags in [&[][..], &["--emit-llvm"][..]] {
+        let out = build(target, flags);
+        assert!(
+            out.status.code().is_some() && !out.status.success(),
+            "{out:?}"
+        );
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            message.contains("no direct Linux syscall ABI") && message.contains(target),
+            "{out:?}"
+        );
+    }
+    let good = fs::read(&object).unwrap();
+    for text in [
+        "fn main() { print(73); }",
+        r#"extern "C" { fn getpid() -> Int32; } fn main() -> Int32 { getpid() }"#,
+    ] {
+        fs::write(&source, text).unwrap();
+        for (mode, path) in [("--emit-obj", "pure.o"), ("--emit-asm", "pure.s")] {
+            let out = build(target, &[mode, "-o", path]);
+            assert!(
+                out.status.code().is_some() && !out.status.success(),
+                "{text}: {out:?}"
+            );
+            assert_eq!(fs::read(&object).unwrap(), good);
+            assert_eq!(fs::read_to_string(&assembly).unwrap(), listing);
+        }
+    }
+}

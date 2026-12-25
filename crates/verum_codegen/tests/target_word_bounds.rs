@@ -181,3 +181,23 @@ fn a_word_display_name_without_a_numeric_declaration_keeps_the_pointer_abi() {
             .is_pointer_type()
     );
 }
+
+#[test]
+fn specialized_word_values_use_integer_slots_without_retyping_addresses() {
+    use verum_codegen::llvm::{RegisterType, TypeLowering};
+    use verum_vbc::types::{CbgrTier, Mutability, TypeId, TypeRef};
+
+    let context = Context::create();
+    let types = TypeLowering::new(&context);
+    for id in [TypeId::WORD_SIGNED, TypeId::WORD_UNSIGNED] {
+        let word = TypeRef::Concrete(id);
+        assert!(matches!(RegisterType::from_type_ref(&word), RegisterType::Int));
+        assert_eq!(types.lower_type_ref(&word).unwrap(), context.i64_type().into());
+        for tier in [CbgrTier::Tier0, CbgrTier::Tier1, CbgrTier::Tier2] {
+            let address = TypeRef::reference(word.clone(), Mutability::Immutable, tier);
+            assert!(types.lower_type_ref(&address).unwrap().is_pointer_type());
+        }
+    }
+    assert!(matches!(RegisterType::from_type_id(TypeId::PTR), RegisterType::Pointer));
+    assert!(types.lower_type_id(TypeId::PTR).unwrap().is_pointer_type());
+}

@@ -484,7 +484,7 @@ impl RegisterType {
 
     /// Convert a concrete TypeId to RegisterType.
     pub fn from_type_id(id: TypeId) -> Self {
-        match id {
+        match super::types::register_carrier(id) {
             TypeId::UNIT => Self::Unit,
             TypeId::BOOL => Self::Bool,
             TypeId::INT

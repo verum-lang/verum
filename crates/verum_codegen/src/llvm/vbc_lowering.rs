@@ -293,6 +293,9 @@ pub struct LoweringConfig {
     /// inline runtime IR, and the caller links the prebuilt `rt_core.o` (+
     /// optional `rt_tensor.o` / `rt_metal.o`).
     pub external_runtime_decls_bc: Option<std::path::PathBuf>,
+    /// Only a terminal object or assembly request may omit an unavailable
+    /// Linux process ABI. Executables and their intermediate IR require it.
+    pub terminal_machine_code: bool,
 }
 
 impl Default for LoweringConfig {
@@ -319,6 +322,7 @@ impl Default for LoweringConfig {
             shape_manifest_json: Text::new(),
             nurseries_enabled: true,
             external_runtime_decls_bc: None,
+            terminal_machine_code: false,
         }
     }
 }
@@ -732,12 +736,7 @@ fn initialize_parameter_register<'ctx>(
     ctx.set_register(register, value);
     if let TypeRef::Reference { inner, tier, .. } = declared
         && *tier != verum_vbc::types::CbgrTier::Tier2
-        && let TypeRef::Concrete(id) = inner.as_ref()
-        && matches!(
-            *id,
-            TypeId::INT | TypeId::FLOAT | TypeId::BOOL | TypeId::U8 | TypeId::I8
-                | TypeId::U16 | TypeId::I16 | TypeId::U32 | TypeId::I32 | TypeId::U64 | TypeId::F32
-        )
+        && super::types::is_scalar_cell_payload(inner)
     {
         ctx.mark_ref_param_register(register);
     }
@@ -1210,8 +1209,15 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // A validated LLVM machine can support terminal emission without
         // having a Verum process ABI (e.g. an accelerator). Treat that as
         // freestanding too, never as the build host.
-        let bare = !crate::link::Platform::from_triple(&target)
-            .is_some_and(|p| p.has_process_runtime());
+        let platform = crate::link::Platform::from_triple(&target);
+        let standalone_linux = platform == Some(crate::link::Platform::Linux)
+            && !super::syscall_registry::has_direct_linux_syscall_abi(&target);
+        if standalone_linux && !self.config.terminal_machine_code {
+            return Err(LlvmLoweringError::unsupported(format!(
+                "no direct Linux syscall ABI for {target}"
+            )));
+        }
+        let bare = standalone_linux || !platform.is_some_and(|p| p.has_process_runtime());
         if bare {
             freestanding::check_startup(
                 &target, vbc_module, entry_index, !thread_statics.is_empty(),
@@ -1968,7 +1974,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 self.functions.get(&vbc_module.functions[index].id.0).copied()
                     .or_internal("missing freestanding entry")
             }).transpose()?;
-            freestanding::verify(&target, &self.module, vbc_module, entry)?;
+            // A board can supply explicitly declared peripheral imports.
+            // A pure Linux artifact has no board or process ABI to supply them.
+            let board_ffi = (!standalone_linux).then_some(vbc_module);
+            freestanding::verify(&target, &self.module, board_ffi, entry)?;
         }
 
         // Report the selected physical arguments and reference views, after
@@ -2029,14 +2038,20 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // and -dead_strip exist to remove, and the first e2e proved
         // it (magic absent from the linked binary while the lowering
         // demonstrably ran). llvm.used is the ONE sanctioned keep.
+        // Match LLVM's appendToUsed: the list stores generic pointers even
+        // when the target data layout places both globals in another space.
+        // Constant arrays do not convert their operands to the element type.
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
-        let used = self.module.add_global(
-            ptr_ty.const_array(&[global.as_pointer_value()]).get_type(),
-            None,
-            "llvm.used",
-        );
+        let address = global.as_pointer_value();
+        let retained = if address.get_type() == ptr_ty {
+            address
+        } else {
+            address.const_address_space_cast(ptr_ty)
+        };
+        let initializer = ptr_ty.const_array(&[retained]);
+        let used = self.module.add_global(initializer.get_type(), None, "llvm.used");
         used.set_linkage(verum_llvm::module::Linkage::Appending);
-        used.set_initializer(&ptr_ty.const_array(&[global.as_pointer_value()]));
+        used.set_initializer(&initializer);
         used.set_section(Some("llvm.metadata"));
     }
 

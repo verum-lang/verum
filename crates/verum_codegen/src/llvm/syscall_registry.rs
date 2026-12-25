@@ -753,6 +753,27 @@ pub(super) fn emit_named_linux_syscall<'ctx>(
     emit_linux_syscall_inline(builder, ctx, module, nr, args)
 }
 
+/// Process admission and inline assembly must recognize the same ABIs.
+/// An available LLVM target machine does not imply a Linux process runtime.
+pub fn has_direct_linux_syscall_abi(triple: &str) -> bool {
+    linux_syscall_template(triple).is_some()
+}
+
+fn linux_syscall_template(triple: &str) -> Option<(&'static str, &'static str)> {
+    if !super::target_triple::triple_str_is_linux(triple)
+        || triple.contains("x32") || triple.contains("ilp32")
+    {
+        return None;
+    }
+    match triple.split('-').next()? {
+        "aarch64" | "arm64" => Some(
+            ("svc #0", "={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5},~{memory}")),
+        "x86_64" => Some(
+            ("syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}")),
+        _ => None,
+    }
+}
+
 /// Emit a direct Linux syscall via inline-asm (`syscall` on x86_64,
 /// `svc #0` on aarch64).  Cross-compilation correct: reads
 /// `module.get_triple()`, never host `#[cfg(target_os)]`.
@@ -773,17 +794,9 @@ pub fn emit_linux_syscall_inline<'ctx>(
 
     let triple = module.get_triple();
     let triple_str = triple.as_str().to_string_lossy();
-    let arch = triple_str.split('-').next().unwrap_or_default();
-    let lp64_linux = triple_str.contains("linux")
-        && !triple_str.contains("x32") && !triple_str.contains("ilp32");
-    let (asm_str, constraints) = match (lp64_linux, arch) {
-        (true, "aarch64" | "arm64") =>
-            ("svc #0", "={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5},~{memory}"),
-        (true, "x86_64") =>
-            ("syscall", "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"),
-        _ => return Err(super::error::LlvmLoweringError::UnsupportedInstruction(
-            format!("no direct Linux syscall ABI for {triple_str}").into())),
-    };
+    let (asm_str, constraints) = linux_syscall_template(&triple_str).ok_or_else(|| {
+        LlvmLoweringError::unsupported(format!("no direct Linux syscall ABI for {triple_str}"))
+    })?;
 
     let fn_type = i64_type.fn_type(
         &[
