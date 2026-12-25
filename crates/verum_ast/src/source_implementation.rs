@@ -72,8 +72,8 @@ pub struct AssociatedImplementationSource {
     open_receiver: Option<(usize, Text)>,
     blanket_receiver: Option<(usize, Text)>,
     borrowed_receiver: Option<(usize, bool, Text)>,
-    /// Shared parsed AST cache populated lazily (or on construction) so clones
-    /// across modules never re-decode the same implementation.
+    /// Capture and JSON replay retain their checked tree. Binary archive
+    /// members populate this slot only when a consumer requests the AST.
     parsed: Arc<OnceLock<Arc<ImplDecl>>>,
 }
 
@@ -288,7 +288,8 @@ impl AssociatedImplementationSource {
     /// declaration evidence, not a conformance or proof certificate.
     pub fn new(origin_module: Text, declaration: &ImplDecl) -> Result<Self, Text> {
         let declaration = crate::source_signature::source_associated_implementation(declaration)?;
-        Self::from_retained(origin_module, &declaration)
+        Self::validate_origin(&origin_module)?;
+        Self::from_validated(origin_module, declaration)
     }
 
     pub fn new_with_items(
@@ -298,7 +299,8 @@ impl AssociatedImplementationSource {
     ) -> Result<Self, Text> {
         let retained =
             crate::source_signature::source_associated_implementation_items(declaration, items)?;
-        Self::from_retained(origin_module, &retained)
+        Self::validate_origin(&origin_module)?;
+        Self::from_validated(origin_module, retained)
     }
 
     fn validate_origin(origin_module: &Text) -> Result<(), Text> {
@@ -315,12 +317,7 @@ impl AssociatedImplementationSource {
         origin_module: Text,
         declaration: &ImplDecl,
         payload: Arc<[u8]>,
-        cached_ast: Option<ImplDecl>,
     ) -> Self {
-        let parsed = Arc::new(OnceLock::new());
-        if let Some(ast) = cached_ast {
-            let _ = parsed.set(Arc::new(ast));
-        }
         Self {
             origin_module,
             declaration: payload,
@@ -328,15 +325,18 @@ impl AssociatedImplementationSource {
             open_receiver: unconstrained_receiver(declaration).map(|(index, name)| (index, name.into())),
             blanket_receiver: blanket_receiver(declaration).map(|(index, name)| (index, name.into())),
             borrowed_receiver: borrowed_receiver(declaration),
-            parsed,
+            parsed: Arc::new(OnceLock::new()),
         }
     }
 
-    fn from_retained(origin_module: Text, declaration: &ImplDecl) -> Result<Self, Text> {
-        Self::validate_origin(&origin_module)?;
-        crate::source_signature::validate_source_associated_implementation(declaration)?;
-        let payload = encode_binary(declaration)?;
-        Ok(Self::from_parts(origin_module, declaration, payload, Some(declaration.clone())))
+    /// Both source capture and parse_json validate the retained declaration.
+    /// VBC inspects it immediately for version and pure-write evidence. Keep
+    /// the checked tree alongside the canonical bytes used for identity.
+    fn from_validated(origin_module: Text, declaration: ImplDecl) -> Result<Self, Text> {
+        let payload = encode_binary(&declaration)?;
+        let source = Self::from_parts(origin_module, &declaration, payload);
+        let _ = source.parsed.set(Arc::new(declaration));
+        Ok(source)
     }
 
     /// The receiver's ordinal and name in the implementation's type telescope
@@ -360,25 +360,23 @@ impl AssociatedImplementationSource {
         self.origin_module.as_str()
     }
 
-    /// Borrow the validated `ImplDecl` AST, decoding and caching it at most once
-    /// across all clones of this source authority.
-    pub fn declaration_ref(&self) -> Result<&ImplDecl, Text> {
+    fn shared_declaration(&self) -> Result<&Arc<ImplDecl>, Text> {
         if let Some(cached) = self.parsed.get() {
-            return Ok(cached.as_ref());
+            return Ok(cached);
         }
         let parsed = Arc::new(decode_binary(&self.declaration)?);
         let _ = self.parsed.set(parsed);
-        Ok(self.parsed.get().expect("initialized above").as_ref())
+        Ok(self.parsed.get().expect("initialized above"))
     }
 
-    /// Share the validated `ImplDecl` AST via `Arc`, decoding at most once.
+    /// Borrow the checked declaration shared across all clones of this source.
+    pub fn declaration_ref(&self) -> Result<&ImplDecl, Text> {
+        self.shared_declaration().map(Arc::as_ref)
+    }
+
+    /// Share the same checked declaration without cloning the tree.
     pub fn declaration_arc(&self) -> Result<Arc<ImplDecl>, Text> {
-        if let Some(cached) = self.parsed.get() {
-            return Ok(Arc::clone(cached));
-        }
-        let parsed = Arc::new(decode_binary(&self.declaration)?);
-        let _ = self.parsed.set(Arc::clone(&parsed));
-        Ok(self.parsed.get().map(Arc::clone).unwrap_or(parsed))
+        self.shared_declaration().map(Arc::clone)
     }
 
     pub fn declaration(&self) -> Result<ImplDecl, Text> {
@@ -499,8 +497,7 @@ impl<'de> Deserialize<'de> for AssociatedImplementationSource {
             let parsed = parse_json(declaration.as_str()).map_err(serde::de::Error::custom)?;
             // Canonical binary encoding normalizes any whitespace/key-order
             // differences without re-serializing or re-parsing JSON.
-            let canonical = encode_binary(&parsed).map_err(serde::de::Error::custom)?;
-            return Ok(Self::from_parts(origin_module, &parsed, canonical, None));
+            return Self::from_validated(origin_module, parsed).map_err(serde::de::Error::custom);
         }
 
         #[derive(Deserialize)]
@@ -516,6 +513,10 @@ impl<'de> Deserialize<'de> for AssociatedImplementationSource {
         let parsed = decode_binary(&declaration).map_err(serde::de::Error::custom)?;
         // Leave the AST cache lazy on decode so uninspected archive entries do
         // not retain AST memory unless queried.
-        Ok(Self::from_parts(origin_module, &parsed, Arc::from(declaration), None))
+        Ok(Self::from_parts(origin_module, &parsed, Arc::from(declaration)))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/source_implementation/retention.rs"]
+mod tests;
