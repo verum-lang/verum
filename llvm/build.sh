@@ -8,6 +8,7 @@
 #
 # Prerequisites:
 #   - CMake 3.20+
+#   - Python 3.11+ (SDK validation)
 #   - Ninja (recommended) or Make
 #   - C++ compiler (GCC 9+, Clang 12+, or MSVC 2019+)
 #   - ~50GB disk space for build
@@ -151,7 +152,7 @@ check_install() {
         return 1
     }
     check_targets "$config"
-    for name in llc opt llvm-link; do
+    for name in llc opt llvm-link llvm-nm; do
         tool="$INSTALL_DIR/bin/$name"
         [[ ! -f "$tool.exe" ]] || tool="$tool.exe"
         [[ -x "$tool" ]] || { log_error "Missing $tool"; return 1; }
@@ -176,7 +177,7 @@ check_install() {
             log_error "Missing static library $name in $INSTALL_DIR/lib"; return 1
         }
     done
-    for name in llvm-c/Core.h llvm/Config/llvm-config.h llvm/MC/TargetRegistry.h llvm/TableGen/Record.h \
+    for name in llvm-c/Core.h llvm-c/lto.h llvm/Config/llvm-config.h llvm/MC/TargetRegistry.h llvm/TableGen/Record.h \
         mlir/IR/OpBase.td mlir-c/IR.h mlir-c/RegisterEverything.h mlir-c/ExecutionEngine.h \
         mlir-c/Target/LLVMIR.h lld/Common/Driver.h lld/Common/Version.h lld/Common/Version.inc; do
         [[ -s "$INSTALL_DIR/include/$name" ]] || { log_error "Missing SDK header $name"; return 1; }
@@ -192,6 +193,7 @@ check_install() {
     [[ "$lld_version" == "$LLVM_VERSION" ]] || {
         log_error "Expected LLD $LLVM_VERSION, found $lld_version"; return 1
     }
+    python3 -B "$SCRIPT_DIR/../scripts/ci/check_llvm_sdk.py" --static-lto-only "$INSTALL_DIR"
     log_success "Verified $LLVM_TAG ($LLVM_COMMIT) and all configured targets"
 }
 
@@ -247,6 +249,24 @@ detect_jobs() {
     fi
 }
 
+# LLVM's tools/lto target builds a shared library, even with the monolithic
+# LLVM dylib disabled. LLVMLTO contains the C++ implementation, not the C API.
+# Build the upstream C API as a separate compiler-host archive in the same
+# CMake tree, with LLVM's own flags and generated headers. Leave the verified
+# checkout untouched and keep this recipe inside the SDK cache key.
+configure_lto_static() {
+    local project="$BUILD_DIR/verum-lto-src"
+    mkdir -p "$project"
+    cat > "$project/CMakeLists.txt" <<'CMAKE'
+add_library(LTOStatic STATIC
+  "${LLVM_MAIN_SRC_DIR}/tools/lto/lto.cpp"
+  "${LLVM_MAIN_SRC_DIR}/tools/lto/LTODisassembler.cpp")
+add_dependencies(LTOStatic intrinsics_gen)
+llvm_update_compile_flags(LTOStatic)
+install(TARGETS LTOStatic ARCHIVE DESTINATION "lib${LLVM_LIBDIR_SUFFIX}" COMPONENT LTOStatic)
+CMAKE
+}
+
 # Configure CMake
 configure() {
     log_info "Configuring LLVM build..."
@@ -258,6 +278,7 @@ configure() {
     log_info "Projects: $LLVM_PROJECTS"
     log_info "Targets: $LLVM_TARGETS"
     log_info "Build Type: $BUILD_TYPE"
+    configure_lto_static
 
     # CMake maps MinSizeRel to the selected compiler's native flags.
     # Keep caller-supplied SDK, architecture and toolchain flags intact.
@@ -265,6 +286,8 @@ configure() {
         -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
         -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR" \
         -DLLVM_ENABLE_PROJECTS="$LLVM_PROJECTS" \
+        -DLLVM_EXTERNAL_PROJECTS=verum_lto \
+        -DLLVM_EXTERNAL_VERUM_LTO_SOURCE_DIR="$BUILD_DIR/verum-lto-src" \
         -DLLVM_TARGETS_TO_BUILD="$LLVM_TARGETS" \
         \
         `# Static library configuration` \

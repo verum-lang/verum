@@ -14,8 +14,8 @@ fn main() {
     println!("cargo:rerun-if-changed=wrappers/subtarget.cpp");
     println!("cargo:rerun-if-changed=src/lld/linker.cpp");
     let (dir, config) = host_llvm::resolve(
-        &["llvm-c/Core.h", "llvm/MC/TargetRegistry.h"],
-        &["LLVMCore"],
+        &["llvm-c/Core.h", "llvm-c/lto.h", "llvm/MC/TargetRegistry.h"],
+        &["LLVMCore", "LTOStatic"],
     );
     let include = dir.join("include");
     let libs = dir.join("lib");
@@ -61,9 +61,10 @@ fn main() {
         }
     }
 
-    if host_llvm::archive(&libs, "LTO").is_file() {
-        println!("cargo:rustc-link-lib=static=LTO");
-    }
+    // LLVMLTO implements the C++ backend. The compiler host also uses
+    // llvm-c/lto.h, which upstream otherwise ships as a shared tool.
+    // A distinct archive name excludes the Windows import library.
+    println!("cargo:rustc-link-lib=static=LTOStatic");
     // MLIR C bindings own MLIR linkage. The LLVM C API has no MLIR dependency.
     host_llvm::link_llvm(&dir, &config, &[]);
     link_system_libraries();

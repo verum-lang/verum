@@ -40,7 +40,7 @@ env:
   # Used for staleness checks, archive trimming and the publish gate.
   # LLD dispatches on argv[0]. On Windows the four driver names can be
   # ordinary files, so preserving only lld* would drop three drivers.
-  REQUIRED_LLVM_TOOLS: llvm-config llc opt llvm-link ld.lld ld64.lld lld-link wasm-ld
+  REQUIRED_LLVM_TOOLS: llvm-config llvm-nm llc opt llvm-link ld.lld ld64.lld lld-link wasm-ld
 
 permissions:
   contents: write

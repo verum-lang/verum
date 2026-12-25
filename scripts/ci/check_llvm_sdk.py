@@ -1,4 +1,4 @@
-"""Check every configured LLVM backend before packaging the compiler SDK.
+"""Check the host's static LTO C API and each configured LLVM backend.
 
 These are code-emission probes. A valid object neither links a Verum program
 nor establishes that its runtime can boot on a board.
@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 import tomllib
 
@@ -234,7 +235,73 @@ def matches_target(probe, data, *, symbol=b"probe"):
             and elf_has_code(data, width, endian))
 
 
+def check_lto_archive(path: Path) -> None:
+    """Reject shared objects, thin archives and COFF short import members.
+
+    A Windows import library is also an ar archive, and llvm-nm can report
+    its callable stubs as T symbols. Check member headers before the symbol
+    table. A COFF bigobj has the same signature but a different version.
+    """
+    if not path.is_file():
+        raise ValueError(f"Missing static LTO C API archive: {path}")
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if stream.read(8) != b"!<arch>\n" or size == 8:
+            raise ValueError(f"Expected a nonempty static archive: {path}")
+        while stream.tell() < size:
+            header = stream.read(60)
+            if header[58:] != b"`\n" or not header[48:58].strip().isdigit():
+                raise ValueError(f"Invalid archive member header in {path}")
+            length = int(header[48:58])
+            end = stream.tell() + length + (length & 1)
+            if end > size:
+                raise ValueError(f"Truncated archive member in {path}")
+            # Spec: PE/COFF §Import Library Format, short import header.
+            if header[:16].strip() not in (b"/", b"//", b"/SYM64/") and length >= 20:
+                if stream.read(6) == b"\0\0\xff\xff\0\0":
+                    raise ValueError(f"COFF import object in {path}, expected static code")
+            stream.seek(end)
+
+
+def check_lto_symbols(output: bytes) -> None:
+    # Require real, external, defined code from both lto.cpp and
+    # LTODisassembler.cpp. Darwin and 32-bit x86 decorate C names with '_'.
+    required = {b"lto_codegen_create", b"thinlto_create_codegen", b"lto_initialize_disassembler"}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        symbol, kind = fields[:2]
+        if symbol.startswith((b"__imp_", b"_imp__", b"__IMPORT_DESCRIPTOR_", b"__NULL_IMPORT_DESCRIPTOR")):
+            raise ValueError("LTOStatic contains Windows import definitions")
+        if kind == b"T":
+            required.discard(symbol.removeprefix(b"_"))
+    if required:
+        missing = ", ".join(sorted(name.decode() for name in required))
+        raise ValueError(f"LTOStatic missing C API definitions: {missing}")
+
+
+def check_static_lto(sdk: Path) -> None:
+    archive = sdk / "lib" / ("LTOStatic.lib" if os.name == "nt" else "libLTOStatic.a")
+    check_lto_archive(archive)
+    header = sdk / "include/llvm-c/lto.h"
+    if not header.is_file() or not header.stat().st_size:
+        raise ValueError(f"Missing LTO C API header: {header}")
+    nm = sdk / "bin" / ("llvm-nm.exe" if os.name == "nt" else "llvm-nm")
+    result = subprocess.run(
+        [nm, "--format=posix", "--defined-only", "--extern-only", "--no-demangle",
+         "--no-llvm-bc", archive], timeout=90, capture_output=True,
+    )
+    if result.returncode or result.stderr:
+        diagnostic = result.stderr[:4096].decode(errors="replace").strip()
+        raise ValueError(f"{nm} could not verify {archive} (exit {result.returncode}): {diagnostic}")
+    check_lto_symbols(result.stdout)
+    print(f"Verified static LTO C API in {archive.name}")
+
+
 def check(sdk: Path, tmp: Path) -> None:
+    check_static_lto(sdk)
+
     def run(name, *args):
         program = sdk / "bin" / (name + (".exe" if os.name == "nt" else ""))
         result = subprocess.run([program, *args], cwd=tmp, timeout=90, capture_output=True)
@@ -278,6 +345,15 @@ def check(sdk: Path, tmp: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sdk", type=Path)
+    parser.add_argument("--static-lto-only", action="store_true",
+                        help="verify the host C API without running code generation probes")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="verum-llvm-") as temporary:
-        check(args.sdk.resolve(strict=True), Path(temporary))
+    try:
+        sdk = args.sdk.resolve(strict=True)
+        if args.static_lto_only:
+            check_static_lto(sdk)
+        else:
+            with tempfile.TemporaryDirectory(prefix="verum-llvm-") as temporary:
+                check(sdk, Path(temporary))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"SDK validation failed: {error}")

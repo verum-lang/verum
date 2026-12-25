@@ -28,7 +28,7 @@ class NativeSdk(unittest.TestCase):
                     "MLIRCAPIExecutionEngine", "MLIRCAPITarget", "lldCommon", "lldELF",
                     "lldCOFF", "lldMachO", "lldWasm"):
             (self.install / "lib" / f"lib{lib}.a").write_bytes(b"stub")
-        for header in ("llvm-c/Core.h", "llvm/MC/TargetRegistry.h", "llvm/TableGen/Record.h",
+        for header in ("llvm-c/Core.h", "llvm-c/lto.h", "llvm/MC/TargetRegistry.h", "llvm/TableGen/Record.h",
                        "mlir/IR/OpBase.td", "mlir-c/RegisterEverything.h", "mlir-c/ExecutionEngine.h",
                        "mlir-c/Target/LLVMIR.h", "mlir-c/IR.h", "lld/Common/Driver.h", "lld/Common/Version.h"):
             path = self.install / "include" / header
@@ -45,6 +45,19 @@ class NativeSdk(unittest.TestCase):
         (self.install / "verum-llvm.commit").write_text(CONFIG["commit"] + "\n")
         for tool in ("llc", "opt", "llvm-link"):
             self.tool(tool, f'echo "  LLVM version {VERSION}"')
+        self.lto = self.install / "lib/libLTOStatic.a"
+        self.lto.write_bytes(b"!<arch>\n" + b"lto.o/".ljust(48) + b"4         `\nstub")
+        self.tool("llvm-nm", f"""case "$1" in
+        --version) echo 'LLVM version {VERSION}' ;;
+        --format=posix)
+            test "$2" = --defined-only && test "$3" = --extern-only &&
+              test "$4" = --no-demangle && test "$5" = --no-llvm-bc &&
+              test -s "$6" || exit 2
+            echo 'lto_codegen_create T 0 0'
+            echo 'thinlto_create_codegen T 0 0'
+            echo 'lto_initialize_disassembler T 0 0' ;;
+        *) exit 2 ;;
+        esac""")
         self.config(VERSION, CONFIG["targets"])
 
     def tool(self, name, body):
@@ -100,8 +113,36 @@ class NativeSdk(unittest.TestCase):
         pin.write_text(text.replace('"AVR", ', ''))
         self.assertNotEqual(resolve()[0], release)
         pin.write_text(text)
-        (work / "llvm/build.sh").write_text("different configuration\n")
-        self.assertNotEqual(resolve()[0], release)
+        for name in ("llvm/build.sh", "scripts/ci/check_llvm_sdk.py", ".github/workflows/build-llvm.yml"):
+            with self.subTest(recipe_input=name):
+                path = work / name
+                path.write_text("different configuration\n")
+                self.assertNotEqual(resolve()[0], release)
+                path.write_text("fixture\n")
+
+    def test_static_lto_recipe_uses_the_upstream_sources_without_a_second_toolchain(self):
+        # Capture configure arguments without invoking a compiler or CMake.
+        result = subprocess.run(
+            ["bash", "-c", """
+                source "$1" --help
+                detect_generator() { echo Ninja; }
+                cmake() { printf '%s\\n' "$@"; }
+                configure
+            """, "inspect", ROOT / "llvm/build.sh"],
+            env=dict(os.environ, VERUM_LLVM_BUILD_ROOT=str(self.root)),
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        project = self.root / "build/verum-lto-src"
+        self.assertIn("-DLLVM_EXTERNAL_PROJECTS=verum_lto", result.stdout.splitlines())
+        self.assertIn(f"-DLLVM_EXTERNAL_VERUM_LTO_SOURCE_DIR={project}", result.stdout.splitlines())
+        cmake = (project / "CMakeLists.txt").read_text()
+        self.assertIn("add_library(LTOStatic STATIC", cmake)
+        for source in ("lto.cpp", "LTODisassembler.cpp"):
+            self.assertIn('"${LLVM_MAIN_SRC_DIR}/tools/lto/' + source + '"', cmake)
+        self.assertIn("add_dependencies(LTOStatic intrinsics_gen)", cmake)
+        self.assertIn("llvm_update_compile_flags(LTOStatic)", cmake)
+        self.assertIn("install(TARGETS LTOStatic ARCHIVE", cmake)
+        self.assertFalse((self.root / "llvm-project").exists())
 
     def test_reuse(self):
         for args in [(), ("--check",)]:
@@ -118,12 +159,29 @@ class NativeSdk(unittest.TestCase):
     def test_managed_sdk_rejects_missing_bindgen_and_codegen_inputs(self):
         for path in (self.clang, self.definitions, self.install / "lib/libLLVMTableGen.a",
                      self.install / "lib/libMLIRCAPIExecutionEngine.a",
+                     self.install / "include/llvm-c/lto.h", self.install / "bin/llvm-nm",
                      self.install / "include/mlir/IR/OpBase.td"):
             with self.subTest(path=path):
                 content = path.read_bytes()
                 path.unlink()
                 self.assertNotEqual(self.invoke("--check").returncode, 0)
                 path.write_bytes(content)
+
+    def test_llvm_lto_cpp_component_cannot_replace_the_c_api(self):
+        self.lto.rename(self.install / "lib/libLLVMLTO.a")
+        for args in ((), ("--check",), ("--package",)):
+            result = self.invoke(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("libLTOStatic.a", result.stderr)
+
+    def test_unresolved_lto_symbol_disallows_reuse(self):
+        self.tool("llvm-nm", f"""case "$1" in
+        --version) echo 'LLVM version {VERSION}' ;;
+        *) echo 'lto_codegen_create U 0 0' ;;
+        esac""")
+        result = self.invoke("--check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lto_codegen_create", result.stderr)
 
     def test_receipt_and_managed_solver_must_match_rust_selector(self):
         stamp = self.install / "verum-llvm.commit"

@@ -3,15 +3,59 @@
 from pathlib import Path
 import struct
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from check_llvm_sdk import PROBES, check_coverage, matches_target
+from check_llvm_sdk import PROBES, check_coverage, check_lto_archive, check_lto_symbols, matches_target
 from check_verum_targets import command
 
 
 def profile(triple):
     return next(p for p in PROBES if p.triple == triple)
+
+
+def ar_member(name, data):
+    header = name.ljust(48) + str(len(data)).encode().ljust(10) + b"`\n"
+    return header + data + (b"\n" if len(data) % 2 else b"")
+
+
+class StaticLto(unittest.TestCase):
+    api = [b"lto_codegen_create", b"thinlto_create_codegen", b"lto_initialize_disassembler"]
+
+    def test_llvm_nm_defined_external_text_on_elf_macho_and_coff(self):
+        for prefix in (b"", b"_"):
+            with self.subTest(prefix=prefix):
+                output = b"some path/libLTOStatic.a[lto.cpp.o]:\n" + b"".join(
+                    prefix + symbol + b" T 123 0\n" for symbol in self.api
+                )
+                check_lto_symbols(output)
+                for symbol in self.api:
+                    for kind in (b" U", b" t", b" D"):
+                        with self.assertRaisesRegex(ValueError, symbol.decode()):
+                            check_lto_symbols(output.replace(symbol + b" T", symbol + kind))
+
+    def test_import_thunk_is_not_a_static_definition(self):
+        stubs = b"".join(symbol + b" T 0 0\n" for symbol in self.api)
+        for imported in (b"__imp_lto_codegen_create", b"__IMPORT_DESCRIPTOR_LTO"):
+            with self.assertRaisesRegex(ValueError, "import definitions"):
+                check_lto_symbols(stubs + imported + b" D 0 0\r\n")
+
+    def test_short_import_and_truncated_archives_are_rejected(self):
+        with TemporaryDirectory() as root:
+            archive = Path(root) / "LTOStatic.lib"
+            # Preserve COFF symbol indices and a bigobj using version 2.
+            signature = b"\0\0\xff\xff"
+            prefix = b"!<arch>\n" + ar_member(b"/", bytes(21)) + ar_member(b"//", b"longname")
+            native = prefix + ar_member(b"/0", signature + b"\x02\0" + bytes(50))
+            archive.write_bytes(native)
+            check_lto_archive(archive)
+            imported = ar_member(b"LTO.dll/", signature + bytes(16) + b"lto_codegen_create\0LTO.dll\0")
+            for malformed in (b"!<thin>\n", b"MZ" + bytes(512), b"!<arch>\n",
+                              native[:-1], native + b"junk", native + imported):
+                with self.subTest(data=malformed[-16:]), self.assertRaises(ValueError):
+                    archive.write_bytes(malformed)
+                    check_lto_archive(archive)
 
 
 class TargetEmission(unittest.TestCase):
