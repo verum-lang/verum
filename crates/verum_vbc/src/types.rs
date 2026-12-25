@@ -396,14 +396,19 @@ impl TypeId {
         self.0 < Self::FIRST_USER
     }
 
+    /// Canonical VBC value identity, independent of the target's word layout.
+    /// A raw pointer is not evidence for either signedness. Retain word
+    /// witnesses in type arguments and project only at a value boundary.
+    pub(crate) fn builtin_scalar_identity(self) -> Option<Self> {
+        let scalar = self.word_carrier().unwrap_or(self);
+        (scalar.is_builtin() && scalar.well_known_name().is_some()).then_some(scalar)
+    }
+
     /// Built-in storage is established by the canonical identity, never by a
     /// same-spelled user declaration. Text's runtime representation must be
     /// inspected before copying; unrestricted values need not copy by identity.
     pub fn builtin_value_storage(self) -> Option<BuiltinValueStorage> {
-        if !self.is_builtin() || self.well_known_name().is_none() {
-            return None;
-        }
-        Some(if self == Self::TEXT {
+        Some(if self.builtin_scalar_identity()? == Self::TEXT {
             BuiltinValueStorage::Text
         } else {
             BuiltinValueStorage::Immediate

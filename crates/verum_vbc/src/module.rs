@@ -316,13 +316,39 @@ type ImplementationSyntax = Result<verum_common::Shared<verum_ast::decl::ImplDec
 struct TypeLookupIndex {
     by_id: HashMap<TypeId, usize>,
     by_name: Map<StringId, List<usize>>,
+    // A linked scalar carrier can contain rows from both word declarations.
+    word_rows: Map<TypeId, List<(usize, usize)>>,
     implementation_sources: Map<(TypeId, usize), std::sync::OnceLock<ImplementationSyntax>>,
     structural: HashMap<TypeKind, Vec<TypeId>>,
 }
 
 impl TypeLookupIndex {
+    fn declared_word(implementation: &crate::types::ProtocolImpl) -> Option<TypeId> {
+        use verum_common::well_known_types::type_names::{ISIZE, USIZE};
+        let decl = implementation.source_implementation.as_ref()?.declaration_ref().ok()?;
+        let verum_ast::decl::ImplKind::Protocol { for_type, .. } = &decl.kind else { return None };
+        let verum_ast::ty::TypeKind::Path(path) = &for_type.kind else { return None };
+        match path.as_ident()?.as_str() {
+            ISIZE => Some(TypeId::WORD_SIGNED),
+            USIZE => Some(TypeId::WORD_UNSIGNED),
+            _ => None,
+        }
+    }
+
     fn insert(&mut self, position: usize, descriptor: &TypeDescriptor) {
         self.by_name.entry(descriptor.name).or_default().push(position);
+        // Build this index before ID deduplication. Before finalization the
+        // signed and unsigned declarations can occupy separate descriptors.
+        if descriptor.id == TypeId::PTR
+            && descriptor.kind == TypeKind::Primitive
+            && descriptor.source_declaration.is_none()
+        {
+            for (row, implementation) in descriptor.protocols.iter().enumerate() {
+                if let Some(id) = Self::declared_word(implementation) {
+                    self.word_rows.entry(id).or_default().push((position, row));
+                }
+            }
+        }
         if let std::collections::hash_map::Entry::Vacant(entry) = self.by_id.entry(descriptor.id) {
             entry.insert(position);
             for (row, implementation) in descriptor.protocols.iter().enumerate() {
@@ -1351,6 +1377,8 @@ impl VbcModule {
             TypeId::I16 => "I16".into(),
             TypeId::I32 => "I32".into(),
             TypeId::F32 => "F32".into(),
+            TypeId::WORD_SIGNED => "ISize".into(),
+            TypeId::WORD_UNSIGNED => "USize".into(),
             TypeId::PTR => "Ptr".into(),
             TypeId::LIST => "List".into(),
             TypeId::MAP => "Map".into(),
@@ -2322,6 +2350,34 @@ impl VbcModule {
         })
     }
 
+    // A word is a layout witness, not an extra runtime primitive. Bind just
+    // the outer self slot to its declaration's numeric identity. Arguments of
+    // a generic receiver and method witnesses must keep their own layouts.
+    fn word_self(receiver: &TypeRef) -> Option<TypeRef> {
+        let TypeRef::Concrete(id) = receiver else { return None };
+        id.word_carrier().map(TypeRef::Concrete)
+    }
+
+    // Explicit word implementations override only the same protocol. Keep
+    // ordinary calls allocation-free and never look up a word through PTR.
+    fn protocol_rows(&self, receiver: TypeId) -> Option<impl Iterator<Item = &crate::types::ProtocolImpl>> {
+        let carrier = receiver.word_carrier();
+        let numeric = self.get_type(carrier.unwrap_or(receiver));
+        let entries = carrier.and_then(|_| self.types.lookup_index().word_rows.get(&receiver));
+        let own = entries.into_iter().flatten().filter_map(|&(position, row)| {
+            let descriptor = &self.types[position];
+            let name = self.get_string(descriptor.name)?;
+            (descriptor.canonical_scalar_type_id(name) == Some(TypeId::PTR))
+                .then(|| &descriptor.protocols[row])
+        });
+        if numeric.is_none() && own.clone().next().is_none() { return None; }
+        let explicit = own.clone();
+        let inherited = numeric.into_iter().flat_map(|ty| ty.protocols.iter());
+        Some(own.chain(inherited.filter(move |row| {
+            !explicit.clone().any(|declared| declared.protocol == row.protocol)
+        })))
+    }
+
     fn bound_protocol_candidate(
         &self,
         head: TypeId,
@@ -2337,6 +2393,8 @@ impl VbcModule {
         else {
             return Ok(None);
         };
+        let numeric = Self::word_self(receiver);
+        let receiver = numeric.as_ref().unwrap_or(receiver);
         let application_arguments = match applied {
             Some(TypeRef::Instantiated { base, args })
                 if parameterized && base.0 == protocol.0
@@ -2349,7 +2407,7 @@ impl VbcModule {
             return self.select_implementation_member(head, protocol, member, |row, target| {
                 let application = row.application.as_ref()?;
                 if row.source_implementation.is_none()
-                    || target.parent_type != Some(head)
+                    || target.parent_type != Some(head.word_carrier().unwrap_or(head))
                     || !target.has_source_body
                     || application.arguments.len() != args.len()
                     || target.source_definition?.implementation_scope != Some(application.scope)
@@ -2390,10 +2448,8 @@ impl VbcModule {
         // Legacy bytecode may have only a receiver. Once this implementation
         // declares an applied head, a qualified caller must select it.
         let requires_application = parameterized
-            && self.get_type(head).is_some_and(|ty| {
-                ty.protocols
-                    .iter()
-                    .any(|row| row.protocol == protocol && row.application.is_some())
+            && self.protocol_rows(head).is_some_and(|mut rows| {
+                rows.any(|row| row.protocol == protocol && row.application.is_some())
             });
         if applied.is_some() || !method_arguments.is_empty() || requires_application {
             return Err(format!(
@@ -2613,7 +2669,8 @@ impl VbcModule {
         let mut bindings = crate::mono::TypeSubstitution::empty();
         let pattern = function.source_receiver.as_ref()
             .ok_or_else(|| format!("static method `{selector}` has no declared receiver"))?;
-        if !crate::mono::unify_declared_types(pattern, receiver, &mut bindings) {
+        let numeric = Self::word_self(receiver);
+        if !crate::mono::unify_declared_types(pattern, numeric.as_ref().unwrap_or(receiver), &mut bindings) {
             return Err(format!("receiver {receiver:?} does not match static method `{selector}`"));
         }
         for (slot, actual) in function.explicit_type_param_ids.iter().zip(method_arguments) {
@@ -2675,7 +2732,8 @@ impl VbcModule {
         {
             return Err(format!("application {application:?} does not declare static member `{selector}`"));
         }
-        let bind = |owner: &TypeDescriptor, row: &crate::types::ProtocolImpl, target: &FunctionDescriptor| {
+        let numeric = Self::word_self(receiver);
+        let bind = |owner: Option<&TypeDescriptor>, row: &crate::types::ProtocolImpl, target: &FunctionDescriptor| {
             row.source_implementation.as_ref()?;
             let head = row.application.as_ref()?;
             if !target.has_source_body || head.arguments.len() != actual.len()
@@ -2684,12 +2742,17 @@ impl VbcModule {
                 || target.params.first().and_then(|p| self.get_string(p.name)) == Some("self")
                 || target.explicit_type_param_ids.len() != method_arguments.len()
                 || target.source_signature.as_ref().is_none_or(|signature| signature.name.as_str() != name)
-                || !self.implementation_owns_method_receiver(owner, row, target)
+                || !match owner {
+                    Some(owner) => self.implementation_owns_method_receiver(owner, row, target),
+                    None => numeric.as_ref().is_some_and(|ty| target.parent_type == ty.base_type_id()
+                        && target.source_receiver.as_ref() == Some(ty)),
+                }
             {
                 return None;
             }
             let mut binding = crate::mono::TypeSubstitution::empty();
-            if !crate::mono::unify_declared_types(target.source_receiver.as_ref()?, receiver, &mut binding)
+            let actual_self = if owner.is_none() { numeric.as_ref()? } else { receiver };
+            if !crate::mono::unify_declared_types(target.source_receiver.as_ref()?, actual_self, &mut binding)
                 || !head.arguments.iter().zip(actual).all(|(expected, actual)|
                     crate::mono::unify_declared_types(expected, actual, &mut binding))
                 || !target.explicit_type_param_ids.iter().zip(method_arguments).all(|(slot, actual)|
@@ -2700,12 +2763,13 @@ impl VbcModule {
             let parameters = target.type_params.iter().map(|p| binding.get(p.id).cloned()).collect::<Option<Vec<_>>>()?;
             Some((target.id, parameters))
         };
-        if let Some(owner) = receiver.base_type_id().and_then(|id| self.get_type(id))
-            && let Some(selected) = self.select_implementation_rows(protocol, name, owner.protocols.as_slice(), |row, target| bind(owner, row, target))?
+        if let Some(id) = receiver.base_type_id()
+            && let Some(rows) = self.protocol_rows(id)
+            && let Some(selected) = self.select_implementation_rows(protocol, name, rows, |row, target| bind(self.get_type(id), row, target))?
         {
             return Ok(Some(selected));
         }
-        self.select_implementation_rows(protocol, name, protocol.blanket_implementations.as_slice(), |row, target| bind(protocol, row, target))
+        self.select_implementation_rows(protocol, name, protocol.blanket_implementations.as_slice(), |row, target| bind(Some(protocol), row, target))
     }
 
     fn bind_instance_receiver(
@@ -2730,12 +2794,12 @@ impl VbcModule {
     pub(crate) fn protocol_member_owner(
         &self, receiver: TypeId, qualifiers: Option<&str>, method: &str, static_only: bool,
     ) -> Result<Option<(ProtocolId, bool)>, String> {
-        let owner = self.get_type(receiver).ok_or_else(|| {
+        let rows = self.protocol_rows(receiver).ok_or_else(|| {
             let selector = qualifiers.map_or_else(|| method.to_owned(), |q| format!("{q}.{method}"));
             format!("protocol call has unknown receiver {receiver:?} for `{selector}`")
         })?;
         let mut selected = None;
-        for implementation in &owner.protocols {
+        for implementation in rows {
             let protocol = self.get_type(TypeId(implementation.protocol.0))
                 .ok_or_else(|| "protocol implementation has no declaration".to_owned())?;
             if let Some(qualifiers) = qualifiers {
@@ -2779,7 +2843,7 @@ impl VbcModule {
         } else {
             (None, selector)
         };
-        if qualifier.is_none() && self.get_type(receiver).is_none() {
+        if qualifier.is_none() && self.protocol_rows(receiver).is_none() {
             return Ok(None);
         }
         let missing = || format!("no static implementation of `{selector}` for {receiver:?}");
@@ -2828,20 +2892,27 @@ impl VbcModule {
         &self, receiver: TypeId, protocol: ProtocolId, method: &str,
         candidate: impl Fn(&crate::types::ProtocolImpl, &FunctionDescriptor) -> Option<T>,
     ) -> Result<Option<T>, String> {
-        let Some(owner) = self.get_type(receiver) else { return Ok(None) };
+        let Some(rows) = self.protocol_rows(receiver) else { return Ok(None) };
         let Some(declaration) = self.get_type(crate::types::TypeId(protocol.0)) else { return Ok(None) };
-        self.select_implementation_rows(declaration, method, owner.protocols.as_slice(), candidate)
+        self.select_implementation_rows(declaration, method, rows, |row, target| {
+            if let Some(id) = receiver.word_carrier()
+                && (target.parent_type != Some(id) || target.source_receiver != Some(TypeRef::Concrete(id)))
+            {
+                return None;
+            }
+            candidate(row, target)
+        })
     }
 
-    fn select_implementation_rows<T: PartialEq>(
-        &self, declaration: &TypeDescriptor, method: &str, rows: &[crate::types::ProtocolImpl],
+    fn select_implementation_rows<'a, T: PartialEq>(
+        &self, declaration: &TypeDescriptor, method: &str, rows: impl IntoIterator<Item = &'a crate::types::ProtocolImpl>,
         candidate: impl Fn(&crate::types::ProtocolImpl, &FunctionDescriptor) -> Option<T>,
     ) -> Result<Option<T>, String> {
         let mut slots = declaration.variants.iter().filter(|member| self.get_string(member.name) == Some(method));
         let Some(member) = slots.next() else { return Ok(None) };
         if slots.next().is_some() { return Err(format!("protocol declares competing members named `{method}`")); }
         let mut selected = None;
-        for implementation in rows.iter().filter(|row| row.protocol.0 == declaration.id.0) {
+        for implementation in rows.into_iter().filter(|row| row.protocol.0 == declaration.id.0) {
             let Some(&raw) = implementation.methods.get(member.tag as usize) else { continue };
             if raw == u32::MAX { continue; }
             let id = FunctionId(raw);

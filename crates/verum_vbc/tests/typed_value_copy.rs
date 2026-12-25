@@ -265,6 +265,98 @@ fn packed_array_copies_preserve_their_encoding_and_own_their_bytes() {
 }
 
 #[test]
+fn word_witnesses_share_scalar_values_but_keep_machine_specific_layout() {
+    use verum_common::ResourceDiscipline;
+    use verum_vbc::{
+        VbcModule,
+        array_storage::PackedElement,
+        copy_plan::{self, CopyNode},
+        drop_plan::{self, DropPlan},
+        instruction::LayoutProperty,
+        target_layout::TargetLayout,
+        type_layout::query_for_target,
+    };
+
+    let module = VbcModule::new("word_storage".into());
+    for (word, carrier) in [
+        (TypeId::WORD_UNSIGNED, TypeId::U64),
+        (TypeId::WORD_SIGNED, TypeId::I64),
+    ] {
+        let value = TypeRef::Concrete(word);
+        let scalar = TypeRef::Concrete(carrier);
+        assert_eq!(module.resource_discipline(&value), ResourceDiscipline::Unrestricted);
+        assert!(matches!(copy_plan::build(&module, &value).unwrap().nodes[0], CopyNode::Identity));
+        assert!(matches!(drop_plan::build(&module, &value), Ok(DropPlan::Ignore)));
+        assert!(drop_plan::has_trivial_cleanup(&value));
+        assert_eq!(module.type_identity(&value).unwrap(), module.type_identity(&scalar).unwrap());
+        assert_eq!(module.heap_element_identity(&value).unwrap(), module.heap_element_identity(&scalar).unwrap());
+
+        let array = TypeRef::Array { element: Box::new(value), length: 2 };
+        let plan = copy_plan::build(&module, &array).unwrap();
+        let CopyNode::Array { element, fixed_length: Some(2), packed } = &plan.nodes[0] else {
+            panic!("expected a fixed array copy for {word:?}");
+        };
+        assert!(matches!(plan.nodes[element.0], CopyNode::Identity));
+        assert_eq!(*packed, Some(PackedElement { width: 8, float: false }));
+        for bytes in [2, 4, 8] {
+            let layout = TargetLayout::new((bytes, 2), (4, 2), [1, 2, 2, 2, 2], [2, 2], 1).unwrap();
+            assert_eq!(query_for_target(&module, &array, LayoutProperty::Size, &layout), Some(bytes * 2));
+        }
+    }
+    let signed = TypeRef::Concrete(TypeId::WORD_SIGNED);
+    let unsigned = TypeRef::Concrete(TypeId::WORD_UNSIGNED);
+    assert_ne!(module.type_identity(&signed).unwrap(), module.type_identity(&unsigned).unwrap());
+    assert_ne!(module.heap_element_identity(&signed).unwrap(), module.heap_element_identity(&unsigned).unwrap());
+
+    for invalid in [
+        TypeRef::Concrete(TypeId::PTR),
+        TypeRef::Concrete(TypeId::RESERVED),
+        TypeRef::Instantiated { base: TypeId::WORD_SIGNED, args: Default::default() },
+        TypeRef::Instantiated { base: TypeId::WORD_UNSIGNED, args: vec![signed] },
+    ] {
+        assert_eq!(module.resource_discipline(&invalid), ResourceDiscipline::Unknown);
+        assert!(copy_plan::build(&module, &invalid).is_err());
+        assert!(drop_plan::build(&module, &invalid).is_err());
+        assert!(module.type_identity(&invalid).is_err());
+        assert!(module.heap_element_identity(&invalid).is_err());
+        assert_eq!(PackedElement::for_element(&invalid), None);
+    }
+}
+
+#[test]
+fn generic_word_array_copies_preserve_the_packed_input_across_reload() {
+    let module = wire(r#"
+        fn snapshot<T>(input: &T) -> T {
+            let copied = *input;
+            copied
+        }
+        fn main() -> Int {
+            let sizes: [USize; 2] = [13, 21];
+            let offsets: [ISize; 2] = [-8, 5];
+            let mut a: [USize; 2] = snapshot<[USize; 2]>(&sizes);
+            let mut b: [ISize; 2] = snapshot<[ISize; 2]>(&offsets);
+            a[0] = 34;
+            b[1] = -1;
+            if sizes[0] != 13 || offsets[1] != 5 { return -1; }
+            if a[0] != 34 || a[1] != 21 || b[0] != -8 || b[1] != -1 { return -2; }
+            73
+        }
+    "#);
+    let body = decode_instructions(&module.bytecode).unwrap();
+    assert!(body.iter().any(|op| matches!(op, Instruction::CloneTyped { type_ref: TypeRef::Generic(_), .. })));
+    for word in [TypeId::WORD_UNSIGNED, TypeId::WORD_SIGNED] {
+        assert!(body.iter().any(|op| matches!(op,
+            Instruction::CallG { type_args, .. }
+                if matches!(type_args.as_slice(), [TypeRef::Array { element, length: 2 }]
+                    if element.as_ref() == &TypeRef::Concrete(word))
+        )), "missing array witness for {word:?}");
+    }
+    let entry = module.find_function_by_name("main").unwrap();
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+}
+
+#[test]
 fn dereferenced_arrays_copy_the_entire_borrowed_range() {
     let source = r#"
         type Leaf is { value: Int };

@@ -257,7 +257,9 @@ fn resolve_discipline(
     carrier: impl Fn(TypeId) -> Option<WellKnownType>,
     unrestricted_param: impl Fn(TypeParamId) -> bool,
 ) -> Result<ResolvedDiscipline, DisciplineError> {
-    if is_reference_or_callable(ty) || matches!(ty, TypeRef::Concrete(id) if has_builtin_discipline(*id)) {
+    if is_reference_or_callable(ty)
+        || matches!(ty, TypeRef::Concrete(id) if id.builtin_scalar_identity().is_some())
+    {
         return Ok(ResolvedDiscipline::Unrestricted);
     }
     if !bounded_type_shape(ty) {
@@ -299,9 +301,12 @@ fn resolve_discipline(
             _ => return Err(DisciplineError::UnresolvedType),
         };
         if let Some((id, args)) = nominal {
-            if has_builtin_discipline(id) {
+            if let Some(scalar) = id.builtin_scalar_identity() {
                 if !args.is_empty() {
                     return Err(DisciplineError::Arity(id, 0, args.len()));
+                }
+                if scalar != id && !matches!(ty, TypeRef::Concrete(_)) {
+                    return Err(DisciplineError::InvalidTypeShape);
                 }
             } else {
                 let descriptor = declarations.descriptor(id).ok_or(DisciplineError::MissingDeclaration(id))?;
@@ -434,10 +439,6 @@ fn resolve_discipline(
     } else {
         Err(DisciplineError::InlineCycle)
     }
-}
-
-fn has_builtin_discipline(id: TypeId) -> bool {
-    id.is_builtin() && id != TypeId::PTR && id != TypeId::RESERVED
 }
 
 fn is_reference_or_callable(ty: &TypeRef) -> bool {

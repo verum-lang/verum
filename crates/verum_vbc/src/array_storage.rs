@@ -24,6 +24,9 @@ impl PackedElement {
     /// An inline scalar has no nested ownership and uses a supported VBC width.
     pub fn for_element(element: &TypeRef) -> Maybe<Self> {
         let TypeRef::Concrete(id) = element else { return None; };
+        // Packed values use the VBC integer encoding even when T.size on
+        // the selected machine is smaller. The producer still proves width.
+        let id = id.builtin_scalar_identity()?;
         if !id.is_numeric() {
             return None;
         }
@@ -36,7 +39,7 @@ impl PackedElement {
         element: &TypeRef,
         lookup: impl FnMut(crate::TypeId) -> Option<&'a crate::types::TypeDescriptor>,
     ) -> Maybe<Self> {
-        if let TypeRef::Concrete(id) = element && id.is_builtin() {
+        if let TypeRef::Concrete(id) = element && (id.is_builtin() || id.word_carrier().is_some()) {
             return Self::for_element(element);
         }
         let expanded = element.clone().expand_aliases_while(lookup, |_| true)?;
