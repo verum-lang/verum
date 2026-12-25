@@ -930,14 +930,21 @@ impl<'s> CompilationPipeline<'s> {
     pub(crate) fn project_prefix_for(input_dir: &std::path::Path) -> String {
         Self::project_manifest_path(input_dir)
             .and_then(|manifest| crate::linker_config::ProjectConfig::load_from_file(manifest).ok())
+            // A linker-only manifest declares no cog prefix. The source root
+            // still applies, so src/probe.vr owns "probe" in every checkout.
             .map(|cfg| cfg.cog.name.replace('-', "_"))
-            .filter(|n| !n.is_empty())
             .unwrap_or_else(|| {
-                input_dir
+                // Loose mod.vr trees can use a directory name as their prefix.
+                // Never infer an empty module segment from a hidden directory.
+                let name = input_dir
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("project")
-                    .to_string()
+                    .unwrap_or("project");
+                if verum_common::qualified_name::has_empty_module_segment(name) {
+                    String::new()
+                } else {
+                    name.to_owned()
+                }
             })
     }
 

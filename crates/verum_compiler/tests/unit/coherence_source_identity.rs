@@ -61,6 +61,59 @@ fn coherence_messages(session: &Session) -> List<Text> {
 }
 
 #[test]
+fn linker_only_manifests_keep_owners_relative_to_the_source_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let plain = verum_fast_parser::Parser::new("fn main() {}")
+        .parse_module()
+        .unwrap();
+    let named = verum_fast_parser::Parser::new("module chosen.api;")
+        .parse_module()
+        .unwrap();
+    for directory in [".work", "work..copy", "checkout"] {
+        let root = temp.path().join(directory);
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        let manifest = root.join("Verum.toml");
+        let probe = root.join("pass_probe.vr");
+        let nested = root.join("src/nested/helper.vr");
+        std::fs::write(&manifest, "[linker]\nuse_lld = false\n").unwrap();
+        assert_eq!(CompilationPipeline::project_prefix_for(&root), "");
+        for (module, file, expected) in [
+            (&plain, &probe, "pass_probe"),
+            (&plain, &nested, "nested.helper"),
+            (&named, &nested, "chosen.api"),
+        ] {
+            let owner = CompilationPipeline::source_owner_for_path(module, file).unwrap();
+            assert_eq!(owner.as_str(), expected);
+            verum_vbc::module::declaration_origin(owner.as_str(), None, |_| None).unwrap();
+        }
+    }
+}
+
+#[test]
+fn only_inferred_directory_names_can_lose_invalid_segments() {
+    let temp = tempfile::tempdir().unwrap();
+    let hidden = temp.path().join(".work");
+    std::fs::create_dir(&hidden).unwrap();
+    assert_eq!(CompilationPipeline::project_prefix_for(&hidden), "");
+    assert_eq!(
+        CompilationPipeline::project_prefix_for(&temp.path().join("checkout")),
+        "checkout"
+    );
+    let manifest = hidden.join("Verum.toml");
+    std::fs::write(&manifest, "[cog]\nname = 'named-cog'\n").unwrap();
+    assert_eq!(CompilationPipeline::project_prefix_for(&hidden), "named_cog");
+
+    // A malformed explicit name must reach the strict metadata validator.
+    std::fs::write(&manifest, "[cog]\nname = '.broken'\n").unwrap();
+    let prefix = CompilationPipeline::project_prefix_for(&hidden);
+    assert_eq!(prefix, ".broken");
+    let owner =
+        CompilationPipeline::project_module_path_for(&hidden, &prefix, &hidden.join("main.vr"));
+    let err = verum_vbc::module::declaration_origin(&owner, None, |_| None).unwrap_err();
+    assert!(err.as_str().contains("malformed source module"), "{err}");
+}
+
+#[test]
 fn declared_owner_preserves_qualified_short_and_headerless_sources() {
     for (source, selected, expected) in [
         ("module actual.model;", "fixture.physical", "actual.model"),
