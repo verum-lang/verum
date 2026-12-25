@@ -43,6 +43,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use verum_common::List;
 
 use crate::deserialize::deserialize_with_verified_hashes;
 use crate::error::{VbcError, VbcResult};
@@ -443,20 +444,64 @@ pub fn member_hash(bytes: &[u8]) -> u64 {
 /// page or any of its external references. Swapping this entire value moves
 /// the cache with its bytes. The independently editable index is checked
 /// against the cached base on every access.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Default, Clone)]
 pub struct ArchiveFrames {
-    frames: verum_common::List<verum_common::List<u8>>,
+    // An embedded archive already has immutable backing storage. Only a
+    // caller dereferencing the full frame list needs independent copies.
+    views: List<&'static [u8]>,
+    owned: std::sync::OnceLock<List<List<u8>>>,
     #[cfg(feature = "compression")]
-    #[serde(skip)]
     cache: compact::PageCache,
 }
 
+impl ArchiveFrames {
+    /// Number of frames, without faulting in their payloads.
+    pub fn len(&self) -> usize {
+        self.owned.get().map_or_else(|| self.views.len(), |frames| frames.len())
+    }
+
+    /// Whether this archive has no stored modules.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn frame(&self, index: usize) -> Option<&[u8]> {
+        match self.owned.get() {
+            Some(frames) => frames.get(index).map(List::as_slice),
+            None => self.views.get(index).copied(),
+        }
+    }
+
+    fn materialize(&self) -> &List<List<u8>> {
+        self.owned.get_or_init(|| self.views.iter().map(|bytes| bytes.to_vec().into()).collect())
+    }
+}
+
+// Keep the transparent sequence encoding for both representations. Decoded
+// external data is always owned, never promoted to a static lifetime.
+impl Serialize for ArchiveFrames {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.owned.get() {
+            Some(frames) => frames.serialize(serializer),
+            None => self.views.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ArchiveFrames {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self {
+            owned: List::<List<u8>>::deserialize(deserializer)?.into(),
+            ..Self::default()
+        })
+    }
+}
+
 impl std::ops::Deref for ArchiveFrames {
-    type Target = verum_common::List<verum_common::List<u8>>;
+    type Target = List<List<u8>>;
 
     fn deref(&self) -> &Self::Target {
-        &self.frames
+        self.materialize()
     }
 }
 
@@ -464,7 +509,9 @@ impl std::ops::DerefMut for ArchiveFrames {
     fn deref_mut(&mut self) -> &mut Self::Target {
         #[cfg(feature = "compression")]
         self.cache.clear();
-        &mut self.frames
+        self.materialize();
+        self.views.clear();
+        self.owned.get_mut().expect("frame list was just initialized")
     }
 }
 
@@ -520,7 +567,7 @@ impl VbcArchive {
 
     /// Gets serialized module data by index
     pub fn get_module_data(&self, index: usize) -> Option<&[u8]> {
-        self.module_data.get(index).map(|v| v.as_slice())
+        self.module_data.frame(index)
     }
 
     /// Deserializes and returns a module by name.
@@ -931,7 +978,9 @@ pub fn write_archive<W: Write>(archive: &VbcArchive, mut writer: W) -> io::Resul
     writer.write_all(&encoded_index_size(&archive.index).to_le_bytes())?;
 
     // Write module data
-    for data in archive.module_data.iter() {
+    for index in 0..archive.module_data.len() {
+        let data = archive.module_data.frame(index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing archive frame"))?;
         writer.write_all(data)?;
     }
 
@@ -980,7 +1029,41 @@ const MAX_MODULE_DATA_BYTES: u64 = 1 << 30; // 1 GB
 /// claim out-of-range sizes are rejected before any allocation
 /// is performed (see the `MAX_*` consts above for the per-field
 /// upper bounds).
-pub fn read_archive<R: Read + Seek>(mut reader: R) -> io::Result<VbcArchive> {
+pub fn read_archive<R: Read + Seek>(reader: R) -> io::Result<VbcArchive> {
+    read_archive_with(reader, |reader, index| {
+        let mut frames = List::with_capacity(index.len());
+        for entry in index {
+            reader.seek(SeekFrom::Start(entry.data_offset))?;
+            let mut data = List::from_elem(0u8, entry.data_size as usize);
+            reader.read_exact(data.as_mut_slice())?;
+            frames.push(data);
+        }
+        Ok(ArchiveFrames { owned: frames.into(), ..Default::default() })
+    })
+}
+
+/// Open the executable's immutable archive in place. The shared parser checks
+/// the entire index up front. Only selecting a module reads its payload and
+/// performs the ordinary frame, identity and bytecode checks.
+pub fn read_embedded_archive(bytes: &'static [u8]) -> io::Result<VbcArchive> {
+    read_archive_with(io::Cursor::new(bytes), |_, index| {
+        let mut views = List::with_capacity(index.len());
+        for entry in index {
+            // Offsets were bounded by this slice's index offset, including
+            // the aggregate payload budget, before the platform-size casts.
+            let frame = bytes.get(entry.data_offset as usize..)
+                .and_then(|tail| tail.get(..entry.data_size as usize))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing archive frame"))?;
+            views.push(frame);
+        }
+        Ok(ArchiveFrames { views, ..Default::default() })
+    })
+}
+
+fn read_archive_with<R: Read + Seek>(
+    mut reader: R,
+    load_frames: impl FnOnce(&mut R, &[ModuleEntry]) -> io::Result<ArchiveFrames>,
+) -> io::Result<VbcArchive> {
     // Read header
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
@@ -1203,24 +1286,8 @@ pub fn read_archive<R: Read + Seek>(mut reader: R) -> io::Result<VbcArchive> {
         ));
     }
 
-    // Read module data. `module_count` and per-entry `data_size`
-    // already bounded above.
-    let mut frames = verum_common::List::with_capacity(module_count as usize);
-    for entry in &index {
-        reader.seek(SeekFrom::Start(entry.data_offset))?;
-        let mut data = vec![0u8; entry.data_size as usize];
-        reader.read_exact(&mut data)?;
-        frames.push(data.into());
-    }
-
-    Ok(VbcArchive {
-        header,
-        index,
-        module_data: ArchiveFrames {
-            frames,
-            ..Default::default()
-        },
-    })
+    let module_data = load_frames(&mut reader, &index)?;
+    Ok(VbcArchive { header, index, module_data })
 }
 
 /// Writes a VBC archive to a file.

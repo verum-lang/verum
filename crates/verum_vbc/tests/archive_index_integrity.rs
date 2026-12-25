@@ -1,7 +1,9 @@
 use std::io::{Cursor, ErrorKind};
 
 use verum_common::List;
-use verum_vbc::archive::{ArchiveBuilder, VbcArchive, read_archive, write_archive};
+use verum_vbc::archive::{
+    ArchiveBuilder, VbcArchive, read_archive, read_embedded_archive, write_archive,
+};
 use verum_vbc::module::VbcModule;
 
 fn library() -> VbcArchive {
@@ -19,9 +21,38 @@ fn encode(archive: &VbcArchive) -> Vec<u8> {
 }
 
 fn assert_refused(bytes: Vec<u8>, reason: &str) {
-    let error = read_archive(Cursor::new(bytes)).expect_err("invalid index accepted");
+    let error = read_archive(Cursor::new(&bytes)).expect_err("invalid index accepted");
+    let embedded = read_embedded_archive(bytes.leak()).expect_err("invalid embedded index accepted");
+    assert_eq!(embedded.kind(), error.kind());
+    assert_eq!(embedded.to_string(), error.to_string());
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert!(error.to_string().contains(reason), "{error}");
+}
+
+#[test]
+fn embedded_reads_borrow_exact_ranges_and_mutation_detaches_from_the_image() {
+    let original = library();
+    let bytes: &'static [u8] = encode(&original).leak();
+    let embedded = read_embedded_archive(bytes).unwrap();
+    assert_eq!(embedded.module_data.len(), original.index.len());
+    assert_eq!(encode(&embedded), bytes);
+    let wire = bincode::serialize(&embedded).unwrap();
+    assert_eq!(wire, bincode::serialize(&original).unwrap());
+    let restored: VbcArchive = bincode::deserialize(&wire).unwrap();
+    assert_eq!(encode(&restored), bytes);
+    for (i, entry) in original.index.iter().enumerate() {
+        let start = entry.data_offset as usize;
+        let end = start + entry.data_size as usize;
+        embedded.load_module_by_index(i).unwrap();
+        assert!(std::ptr::eq(embedded.get_module_data(i).unwrap(), &bytes[start..end]));
+    }
+    assert!(embedded.get_module_data(usize::MAX).is_none());
+    let mut copy = embedded.clone();
+    copy.module_data[0][0] ^= 1;
+    assert!(copy.load_module_by_index(0).is_err());
+    copy.load_module_by_index(1).unwrap();
+    embedded.load_module_by_index(0).unwrap();
+    assert_eq!(encode(&embedded), bytes);
 }
 
 #[test]

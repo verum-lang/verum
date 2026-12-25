@@ -2,9 +2,10 @@
 //! frame is independent. A page may borrow bytes only from a normal frame.
 //! References are never followed recursively.
 use super::{VbcArchive, decompress_data, member_hash};
-use std::collections::HashMap;
+use std::io::{self, ErrorKind};
 use std::ops::Range;
-use std::sync::{Arc, RwLock};
+use std::sync::{Mutex, OnceLock};
+use verum_common::List;
 
 struct DecodedBase {
     content_hash: u64,
@@ -17,13 +18,53 @@ struct DecodedPage {
     patches: Vec<u8>,
 }
 
-/// Thread-safe per-archive cache of verified decompressed base frames and
-/// compact patch pages. Eliminates decompressing the same 8 MiB zstd page
-/// once per member (up to 64x per archive walk).
+/// Only successful decodes are published. On an error the next caller must
+/// be able to retry, even when the first request was an invalid follower.
+struct DecodeSlot<T> {
+    value: OnceLock<Box<T>>,
+    loading: Mutex<()>,
+}
+
+type DecodeSlots<T> = OnceLock<Box<[DecodeSlot<T>]>>;
+
+/// Size the tables from the actual immutable frames, never an index from
+/// the wire. Hits borrow directly and independent misses decode in parallel.
+fn decode_once<T>(
+    slots: &DecodeSlots<T>,
+    frame_count: usize,
+    index: usize,
+    decode: impl FnOnce() -> io::Result<T>,
+) -> io::Result<&T> {
+    let slots = slots.get_or_init(|| {
+        (0..frame_count)
+            .map(|_| DecodeSlot {
+                value: OnceLock::new(),
+                loading: Mutex::new(()),
+            })
+            .collect()
+    });
+    let slot = slots
+        .get(index)
+        .ok_or_else(|| bad("missing archive payload"))?;
+    if let Some(value) = slot.value.get() {
+        return Ok(value);
+    }
+    // The lock protects only the attempt. A failed or panicking initializer
+    // cannot leave a partially constructed value in the OnceLock.
+    let _guard = slot.loading.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(value) = slot.value.get() {
+        return Ok(value);
+    }
+    let value = Box::new(decode()?);
+    Ok(slot.value.get_or_init(|| value))
+}
+
+/// A page can load a base, never the reverse. Distinct tables preserve
+/// that lock order even if a malformed page names itself as its anchor.
 #[derive(Default)]
 pub(super) struct PageCache {
-    bases: RwLock<HashMap<usize, Arc<DecodedBase>>>,
-    pages: RwLock<HashMap<usize, Arc<DecodedPage>>>,
+    bases: DecodeSlots<DecodedBase>,
+    pages: DecodeSlots<DecodedPage>,
 }
 
 impl std::fmt::Debug for PageCache {
@@ -40,12 +81,9 @@ impl Clone for PageCache {
 
 impl PageCache {
     pub(super) fn clear(&mut self) {
-        // Exclusive ownership also permits discarding poisoned cache entries.
         *self = Self::default();
     }
 }
-use std::io::{self, ErrorKind};
-use verum_common::List;
 
 const FRAME: u8 = 0;
 const PAGE: u8 = 1;
@@ -419,35 +457,31 @@ fn leader(a: &VbcArchive, index: usize) -> io::Result<usize> {
 
 /// Cache hits avoid decompression. Payload mutation invalidates all
 /// decoded data, but the public index can change independently.
-fn verified_base(a: &VbcArchive, anchor: usize) -> io::Result<Arc<DecodedBase>> {
+fn verified_base(a: &VbcArchive, anchor: usize) -> io::Result<&DecodedBase> {
     let expected = a
         .index
         .get(anchor)
         .ok_or_else(|| bad("missing frame index"))?
         .content_hash;
-    let bases = &a.module_data.cache.bases;
-    if let Some(base) = bases
-        .read()
-        .ok()
-        .and_then(|entries| entries.get(&anchor).cloned())
-    {
-        if base.content_hash != expected {
-            return Err(bad("incorrect archive frame fingerprint"));
-        }
-        return Ok(base);
-    }
-    let (FRAME, frame) = entry(a, anchor)? else {
-        return Err(bad("invalid archive base"));
-    };
-    if !(MIN_MATCH..=MAX_BASE).contains(&frame_size(frame)?) {
-        return Err(bad("archive base exceeds budget"));
-    }
-    let base = Arc::new(DecodedBase {
-        content_hash: expected,
-        bytes: checked_frame(a, anchor, frame)?,
-    });
-    if let Ok(mut entries) = bases.write() {
-        entries.insert(anchor, Arc::clone(&base));
+    let base = decode_once(
+        &a.module_data.cache.bases,
+        a.module_data.len(),
+        anchor,
+        || {
+            let (FRAME, frame) = entry(a, anchor)? else {
+                return Err(bad("invalid archive base"));
+            };
+            if !(MIN_MATCH..=MAX_BASE).contains(&frame_size(frame)?) {
+                return Err(bad("archive base exceeds budget"));
+            }
+            Ok(DecodedBase {
+                content_hash: expected,
+                bytes: checked_frame(a, anchor, frame)?,
+            })
+        },
+    )?;
+    if base.content_hash != expected {
+        return Err(bad("incorrect archive frame fingerprint"));
     }
     Ok(base)
 }
@@ -465,32 +499,18 @@ pub(super) fn decode(a: &VbcArchive, index: usize) -> io::Result<List<u8>> {
         FOLLOWER => leader(a, index)?,
         _ => return Err(bad("invalid page tag")),
     };
-    let cached = a
-        .module_data
-        .cache
-        .pages
-        .read()
-        .ok()
-        .and_then(|pages| pages.get(&page).cloned());
-    let (decoded, base) = match cached {
-        Some(decoded) => {
-            let base = verified_base(a, decoded.anchor)?;
-            (decoded, base)
-        }
-        None => {
-            let (decoded, base) = decode_page(a, page, index)?;
-            let decoded = Arc::new(decoded);
-            if let Ok(mut pages) = a.module_data.cache.pages.write() {
-                pages.insert(page, Arc::clone(&decoded));
-            }
-            (decoded, base)
-        }
-    };
+    let decoded = decode_once(
+        &a.module_data.cache.pages,
+        a.module_data.len(),
+        page,
+        || decode_page(a, page, index),
+    )?;
     let (size, range) = decoded
         .rows
         .get(index - page)
         .cloned()
-        .ok_or_else(|| bad("missing patch"))?;
+        .ok_or_else(|| bad("invalid page membership"))?;
+    let base = verified_base(a, decoded.anchor)?;
     apply(
         &base.bytes,
         &decoded.patches[range],
@@ -499,11 +519,7 @@ pub(super) fn decode(a: &VbcArchive, index: usize) -> io::Result<List<u8>> {
     )
 }
 
-fn decode_page(
-    a: &VbcArchive,
-    page: usize,
-    index: usize,
-) -> io::Result<(DecodedPage, Arc<DecodedBase>)> {
+fn decode_page(a: &VbcArchive, page: usize, index: usize) -> io::Result<DecodedPage> {
     let (PAGE, bytes) = entry(a, page)? else {
         return Err(bad("expected page owner"));
     };
@@ -542,17 +558,18 @@ fn decode_page(
         end = next;
     }
     // Check the declared anchor before allocating space for patch expansion.
-    let base = verified_base(a, anchor)?;
+    verified_base(a, anchor)?;
     let patches = zstd::bulk::decompress(payload, end)?;
     if patches.len() != end {
         return Err(bad("invalid page size"));
     }
-    Ok((
-        DecodedPage {
-            anchor,
-            rows,
-            patches,
-        },
-        base,
-    ))
+    Ok(DecodedPage {
+        anchor,
+        rows,
+        patches,
+    })
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/archive_decode_slots.rs"]
+mod tests;

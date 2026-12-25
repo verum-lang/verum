@@ -20,9 +20,8 @@ use verum_vbc::error::VbcResult;
 /// was available at build time.
 static EMBEDDED_RUNTIME_VBC: &[u8] = include_bytes!(env!("STDLIB_RUNTIME_VBC_PATH"));
 
-/// Lazily decoded archive. First reader pays the zstd-decompress + bincode-
-/// deserialise cost (~5-50 ms for ~10 MB archive); every subsequent reader
-/// gets a `&'static VbcArchive`.
+/// Parse the embedded index once. Compressed payloads stay in the
+/// executable's read-only mapping until the loader selects a member.
 static RUNTIME_ARCHIVE: OnceLock<Option<VbcArchive>> = OnceLock::new();
 
 /// The archive bytes are immutable for the lifetime of this executable.
@@ -205,12 +204,8 @@ pub fn embedded_size_bytes() -> usize {
     EMBEDDED_RUNTIME_VBC.len()
 }
 
-fn decode_archive(bytes: &[u8]) -> VbcResult<VbcArchive> {
-    // Reuse `read_archive_from_file` by writing to a tempfile? No —
-    // there's an in-memory variant. The existing `read_archive` takes
-    // a `Read`; wrap the byte slice in a `Cursor`.
-    let cursor = std::io::Cursor::new(bytes);
-    verum_vbc::archive::read_archive(cursor)
+fn decode_archive(bytes: &'static [u8]) -> VbcResult<VbcArchive> {
+    verum_vbc::archive::read_embedded_archive(bytes)
         .map_err(|e| verum_vbc::error::VbcError::ArchiveError(e.to_string()))
 }
 

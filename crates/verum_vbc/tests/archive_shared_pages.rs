@@ -134,6 +134,81 @@ fn shared_group(a: &VbcArchive) -> (usize, usize, usize) {
 }
 
 #[test]
+fn embedded_shared_frames_stay_borrowed_until_explicit_mutation() {
+    let mut packed = repeated();
+    assert!(packed.compact().unwrap());
+    let (base, page, follower) = shared_group(&packed);
+    let bytes: &'static [u8] = encode(&packed).as_slice().to_vec().leak();
+    let mut embedded = verum_vbc::archive::read_embedded_archive(bytes).unwrap();
+    assert_eq!(
+        embedded.member_bytes(follower).unwrap(),
+        packed.member_bytes(follower).unwrap()
+    );
+    for index in [base, page, follower] {
+        let entry = &packed.index[index];
+        let start = entry.data_offset as usize;
+        let end = start + entry.data_size as usize;
+        assert!(std::ptr::eq(
+            embedded.get_module_data(index).unwrap(),
+            &bytes[start..end]
+        ));
+    }
+    embedded.module_data[page][10] ^= 1;
+    assert!(embedded.member_bytes(follower).is_err());
+    embedded.module_data[page][10] ^= 1;
+    assert!(embedded.member_bytes(follower).is_ok());
+}
+
+#[test]
+fn cold_failures_do_not_poison_parallel_reads_of_shared_pages() {
+    let original = repeated();
+    let mut packed = original.clone();
+    assert!(packed.compact().unwrap());
+    let (base, page, follower) = shared_group(&packed);
+    let other = packed
+        .module_data
+        .iter()
+        .enumerate()
+        .find_map(|(i, data)| (i != page && data[0] == 1).then_some(i))
+        .unwrap();
+
+    // An extra reference points to a real page from outside its declared
+    // rows. Its first access must neither publish an error nor admit that row.
+    let outside = packed.index.len();
+    let reference = packed.module_data[follower].clone();
+    packed.module_data.push(reference);
+    packed.index.push(packed.index[follower].clone());
+    let reject_outside = |archive: &VbcArchive| {
+        let error = archive.member_bytes(outside).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid page membership"),
+            "{error}"
+        );
+    };
+    reject_outside(&packed);
+
+    // The frame owner stays put while the public index is corrected.
+    packed.index[base].content_hash ^= 1;
+    assert!(packed.member_bytes(follower).is_err());
+    packed.index[base].content_hash ^= 1;
+
+    let start = std::sync::Barrier::new(4);
+    let (packed, original, start) = (&packed, &original, &start);
+    std::thread::scope(|scope| {
+        for index in [page, follower, other, follower] {
+            scope.spawn(move || {
+                start.wait();
+                assert_eq!(
+                    packed.member_bytes(index).unwrap(),
+                    original.member_bytes(index).unwrap()
+                );
+            });
+        }
+    });
+    reject_outside(packed);
+}
+
+#[test]
 fn corrupt_references_and_resealed_page_headers_fail_closed() {
     let mut a = repeated();
     assert!(a.compact().unwrap());
