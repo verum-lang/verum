@@ -38,7 +38,19 @@ Link an unambiguous declaration in the same source file with `[visible name](#Sy
 
 For release CI, use `verum build -D missing_docs -D missing_param_docs -D doc_integrity`. A project can start with warnings and then deny each group independently. A stricter setting wins when a group appears at more than one severity. Keep the three effective levels in the check cache identity. Reusing a previous successful, less strict check would be a false acceptance. The compiler skips documentation policy during its own standard-library bootstrap. Qualify that source corpus separately.
 
-## One index and three readers
+## Auditing the standard library
+
+Run the inventory from the checkout root. Use a dedicated Cargo target directory and keep the report outside the source tree.
+
+```sh
+cargo run --locked --release -p verum_compiler --example stdlib_documentation > "$OUT/stdlib-documentation.json"
+```
+
+The report records the host configuration, each source hash, the public declaration and named parameter counts, and the location of every public finding. Locations use one-based line numbers and byte columns. The standard library uses conditional declarations. Compare reports with the same configuration and inspect changes to the list of files. The inventory includes every regular `.vr` file under `core`, including files outside the default runtime archive. It counts source declarations. Re-exports and the exact surface of an installed SDK require a separate export check.
+
+The command fails on incomplete inputs and public integrity findings. Append `-- --require-complete` before the redirect to reject missing descriptions and parameter tags as well. For either policy the report is flushed before the command reports a policy failure. Require a successful exit and a complete JSON document for a passing check. Coverage counts do not establish that an example runs or a theorem holds.
+
+## Shared index and readers
 
 1. The compiler supplies the parsed module, selected configuration and corresponding source. The lossless lexer identifies comment trivia. Source spans attach a block to a declaration. Ordinary comments, string literals, examples and function bodies cannot introduce extra declarations.
 2. The collector retains the name span and source spelling, owner, visibility, kind, signature, named inputs, Markdown and requested verification annotations. It builds a module-local table before checking links so forward references work. A public reference cannot name a private declaration. A duplicate cannot silently select the first item.
