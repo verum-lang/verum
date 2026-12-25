@@ -1,11 +1,6 @@
 //! T2306: the source policy imports its real level and agrees with compiler verdicts.
 use super::*;
-use verum_vbc::{
-    codegen::{CodegenConfig, CodegenErrorKind, ItemFailurePolicy, VbcCodegen},
-    interpreter::Interpreter,
-    types::TypeRef,
-};
-use verum_verification::level::{ProofAttempt, VerificationLevel, VerificationOutcome};
+use verum_vbc::codegen::{CodegenConfig, CodegenErrorKind, VbcCodegen};
 
 const ATTEMPT: &str = include_str!("../../../../core/verify/attempt.vr");
 const LEVEL: &str = include_str!("../../../../core/verify/level.vr");
@@ -93,7 +88,12 @@ fn a_global_same_named_level_does_not_replace_the_source_mount() {
     }
 }
 
+// Only the differential test needs the optional compiler verdict oracle.
+// Minimal hosts still check the source graph and the missing-mount rejection.
+#[cfg(feature = "smt-verification")]
 fn expected_outcome(level: &str, attempt: usize) -> (i64, Text) {
+    use verum_verification::level::{ProofAttempt, VerificationLevel, VerificationOutcome};
+
     let level = VerificationLevel::from_annotation(level).expect("actual compiler strategy projection");
     let attempt = match attempt {
         0 => ProofAttempt::Proven,
@@ -109,8 +109,11 @@ fn expected_outcome(level: &str, attempt: usize) -> (i64, Text) {
     }
 }
 
+#[cfg(feature = "smt-verification")]
 #[test]
 fn source_and_wire_policy_match_every_compiler_strategy_and_attempt() {
+    use verum_vbc::{codegen::ItemFailurePolicy, interpreter::Interpreter, types::TypeRef};
+
     let provider = policy_provider();
     let mut source = Text::from("module policy.client;
 mount core.verify.level.VerificationLevel;
