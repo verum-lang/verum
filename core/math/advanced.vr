@@ -1,43 +1,7 @@
-// =============================================================================
-// advanced.vr - Advanced Math API for Performance Optimization
-// =============================================================================
-// Layer: API (Progressive Disclosure Level 3)
-//
-
-// This module provides fine-grained control for performance-critical code:
-// - Explicit tiling and memory control
-// - Custom kernel registration
-// - Caller-supplied byte workspaces
-// - CBGR tier optimization
-// - Mixed precision training utilities
-//
-
-// # Design Philosophy
-//
-
-// - Full control: Expose all parameters for optimization
-// - Zero-cost abstractions: Nothing hidden from the user
-// - Performance predictability: Clear cost model for operations
-// - Expert-level: Requires understanding of hardware characteristics
-//
-
-// # Usage
-//
-
-// ```verum
-// mount core.math.advanced.*;
-//
-
-// fn projection(a: &DynTensor<Float>, b: &DynTensor<Float>) -> DynTensor<Float>
-//  using [ComputeDevice, PrecisionMode]
-// {
-//  matmul_tiled<Float>(a, b, 32, 32, 32)
-// }
-// ```
-//
-
-// Spec: math-spec.md §6.3 - Advanced API
-// =============================================================================
+//! CPU tensor kernels, writable host views and caller-owned workspaces.
+//! Matrix products check precision and device requirements before computing.
+//! Checkpoint tapes trade repeated evaluation for fewer saved activations.
+//! CPU batches advance only when a caller waits or synchronizes.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -141,6 +105,13 @@ fn matrix_precision() -> Precision using [PrecisionMode] {
 
 /// Multiply two CPU matrices in m/n/k tiles. The requested precision must
 /// match both operands. Reduction visits each inner index in ascending order.
+/// The result has shape (m, n). The CPU kernel checks the device, rank,
+/// element type and inner dimension before multiplying. Edge tiles are clipped.
+/// @param a Left matrix of shape (m, k).
+/// @param b Right matrix of shape (k, n), with the same precision.
+/// @param tile_m Positive row count per tile.
+/// @param tile_n Positive column count per tile.
+/// @param tile_k Positive reduction width per tile.
 public fn matmul_tiled<T: RealField>(
     a: &DynTensor<T>,
     b: &DynTensor<T>,
@@ -157,6 +128,9 @@ public fn matmul_tiled<T: RealField>(
 
 /// Multiply two CPU matrices with the selected precision and default tiles.
 /// No device transfer, element conversion or reduced precision fallback.
+/// The default tile extents are 32 on all three axes.
+/// @param a Left CPU matrix of shape (m, k).
+/// @param b Right CPU matrix of shape (k, n).
 public fn matmul_precise<T: RealField>(
     a: &DynTensor<T>,
     b: &DynTensor<T>,
@@ -169,6 +143,9 @@ public fn matmul_precise<T: RealField>(
 /// Replace the value of `output` with the matrix product on the selected device.
 /// The destination must already have the product's shape. The kernel allocates
 /// the product separately, so a failed check leaves the destination untouched.
+/// @param output Destination with the selected device and exact result shape.
+/// @param a Left operand on that device.
+/// @param b Right operand with the same contraction dimension.
 public fn matmul_into<T: RealField>(
     output: &mut DynTensor<T>,
     a: &DynTensor<T>,
@@ -188,17 +165,19 @@ public fn matmul_into<T: RealField>(
 // Custom Kernel Registration
 // =============================================================================
 
-// Kernel variant specification for hardware-specific implementations
+/// Describe the hardware requirements of a kernel. The callback registry
+/// accepts CPU variants only. Use [the CPU constructor](#KernelVariant.cpu)
+/// to avoid setting device-only fields.
 public type KernelVariant is {
-    // GPUBackend.None selects the CPU. A device launch is never implicit.
+    /// Select the CPU with `GPUBackend.None`.
     public backend: GPUBackend,
-    // CUDA compute capability (for GPU variants)
+    /// Optional CUDA capability pair. Leave absent for CPU callbacks.
     public compute_capability: Maybe<(USize, USize)>,
-    // SIMD level for CPU variants
+    /// Minimum CPU instruction set. An absent requirement accepts scalar code.
     public simd: Maybe<SimdLevel>,
-    // Thread block size (for GPU)
+    /// Optional device block dimensions. Leave absent for CPU callbacks.
     public block_size: Maybe<(USize, USize)>,
-    // Shared memory requirement in bytes
+    /// Bytes of shared device memory. CPU callbacks require zero.
     public shared_memory: USize,
 };
 
@@ -217,18 +196,27 @@ type KernelEntry<T: RealField> is {
     run: async fn(&[DynTensor<T>]) -> DynTensor<T>,
 };
 
+/// Registration or invocation failure for a named kernel.
 public type KernelError is
+    /// The exact key is empty or contains whitespace or control characters.
     | InvalidName
+    /// A callback with this case-sensitive name is already registered.
     | DuplicateName
+    /// No entry matches the requested name.
     | UnknownName
+    /// Registration declared zero inputs or the call supplied the wrong count.
     | InvalidArity
+    /// The target lacks a required feature or the variant requests device resources.
     | UnsupportedVariant
+    /// The element type or tensor storage is incompatible with this CPU registry.
     | UnsupportedTensor
+    /// The returned tensor disagrees with the shape callback in rank or extent.
     | ShapeMismatch;
 
 implement KernelVariant {
     /// The direct callback is a host function. Its SIMD level is a minimum
     /// requirement checked against enabled target features.
+    /// @param level Minimum target feature needed by the callback.
     public fn cpu(level: SimdLevel) -> KernelVariant {
         KernelVariant {
             backend: GPUBackend.None,
@@ -239,6 +227,8 @@ implement KernelVariant {
         }
     }
 
+    /// Check the variant against the compilation target's enabled features.
+    /// This check neither probes a device nor dispatches a kernel.
     public fn available(&self) -> Bool {
         if !(self.backend is GPUBackend.None) || self.shared_memory != 0
             || self.compute_capability is Maybe.Some(_) || self.block_size is Maybe.Some(_) {
@@ -273,6 +263,7 @@ fn kernel_tensor_supported<T: RealField>(value: &DynTensor<T>) -> Bool {
 }
 
 implement<T: RealField> KernelRegistry<T> {
+    /// Create an empty registry local to the caller.
     public fn new() -> KernelRegistry<T> {
         KernelRegistry { entries: List.new() }
     }
@@ -313,18 +304,29 @@ implement<T: RealField> KernelRegistry<T> {
     }
 }
 
-// SIMD instruction set levels
+/// Minimum instruction set a CPU callback requires from its compilation target.
 public type SimdLevel is
-    | Scalar      // No SIMD
-    | Sse42       // SSE4.2 (128-bit)
-    | Avx2        // AVX2 (256-bit)
-    | Avx512      // AVX-512 (512-bit)
-    | Neon;       // ARM NEON (128-bit)
+    /// Accept any CPU target without a vector feature requirement.
+    | Scalar
+    /// Require the x86 `sse4.2` feature.
+    | Sse42
+    /// Require the x86 `avx2` feature.
+    | Avx2
+    /// Require AVX-512 Foundation (`avx512f`). Additional subsets are unchecked.
+    | Avx512
+    /// Require the Arm `neon` feature.
+    | Neon;
 
 /// Return a new registry containing this kernel. The input registry stays
 /// unchanged. Names are case-sensitive and exclude whitespace and controls.
 /// At least one input is required. The shape callback runs before the kernel.
 /// Both callables may use ordinary tensor operations with inferred properties.
+/// @param registry Registry to extend without replacing its entries.
+/// @param name Unique exact key for subsequent calls.
+/// @param arity Positive number of inputs per invocation.
+/// @param variant CPU requirements checked at registration and invocation.
+/// @param output_shape Predict the result dimensions from the borrowed inputs.
+/// @param run Compute an owned CPU tensor whose dimensions match that prediction.
 public fn register_kernel<T: RealField>(
     @noescape registry: &KernelRegistry<T>, name: Text, arity: USize, variant: KernelVariant,
     output_shape: async fn(&[DynTensor<T>]) -> List<USize>,
@@ -359,6 +361,9 @@ public type affine HostTensorView<T: RealField + Copy> is {
 /// HostTensorView.at_offset with the index of the first logical element.
 /// Each active axis must span disjoint blocks. Dense, transposed and padded
 /// layouts qualify. Interleaving blocks and broadcast writes are rejected.
+/// @param buffer Writable storage borrowed for the lifetime of the view.
+/// @param shape Logical extent of every axis.
+/// @param strides Signed steps in elements, one per axis.
 public fn tensor_with_buffer<T: RealField + Copy>(
     buffer: &mut [T],
     @noescape shape: &[USize],
@@ -391,6 +396,11 @@ fn require_host_axes(@noescape shape: &[USize], @noescape strides: &[ISize]) {
 implement<T: RealField + Copy> HostTensorView<T> {
     /// Borrow starting at origin in buffer coordinates. Rank zero addresses
     /// one element. A zero-length axis permits an origin one past the end.
+    /// The bounds and disjoint-span checks reject invalid writable layouts.
+    /// @param buffer Writable elements including any padding.
+    /// @param shape Extents in logical axis order.
+    /// @param strides Signed element increments for each axis.
+    /// @param origin Index of logical coordinate zero in the supplied slice.
     public fn at_offset(
         buffer: &mut [T],
         @noescape shape: &[USize],
@@ -409,14 +419,19 @@ implement<T: RealField + Copy> HostTensorView<T> {
         HostTensorView { buffer, shape: dimensions, strides: steps, origin }
     }
 
+    /// Return the number of logical axes. A scalar has rank zero.
     public fn rank(&self) -> USize { self.shape.len() as USize }
 
+    /// Borrow the axis lengths in logical order, independent of storage layout.
     public fn shape(&self) -> &[USize] { self.shape.as_slice() }
 
+    /// Borrow signed element steps. A negative step traverses storage backwards.
     public fn strides(&self) -> &[ISize] { self.strides.as_slice() }
 
+    /// Count logical elements, excluding gaps. A scalar has one element.
     public fn numel(&self) -> USize { shape_element_count(self.shape.as_slice()) }
 
+    /// Return the storage type corresponding to the element type of this view.
     public fn dtype(&self) -> DType { dtype_of<T>() }
 
     fn position(&self, @noescape indices: &[USize]) -> USize {
@@ -432,12 +447,16 @@ implement<T: RealField + Copy> HostTensorView<T> {
         offset
     }
 
+    /// Copy one element. Invalid rank or an out-of-bounds index fails an assertion.
+    /// @param indices One zero-based coordinate per axis, empty for a scalar.
     public fn get(&self, @noescape indices: &[USize]) -> T {
         let index = self.position(indices);
         self.buffer[index]
     }
 
     /// Write through the loan and return it for the next access.
+    /// @param indices Coordinates checked as in [get](#HostTensorView.get).
+    /// @param value Element to store in the borrowed buffer.
     public fn write(self, @noescape indices: &[USize], value: T) -> Self {
         let index = self.position(indices);
         let place: &mut T = &mut self.buffer[index];
@@ -458,6 +477,10 @@ public type Workspace is {
 implement Workspace {
     /// Borrow the initialized range starting at first, spanning length bytes.
     /// A nonempty range requires contiguous bytes in the original allocation.
+    /// Return `None` for an invalid range or unsuitable nonempty storage.
+    /// @param buffer Byte list to borrow exclusively.
+    /// @param first Zero-based starting byte in the list.
+    /// @param length Capacity in bytes, possibly zero.
     public fn from_buffer(buffer: &mut List<Byte>, first: USize, length: USize) -> Maybe<Self> {
         let count = buffer.len() as USize;
         if first > count || length > count - first { return Maybe.None; }
@@ -472,14 +495,19 @@ implement Workspace {
         Maybe.Some(Workspace { buffer, first, capacity_bytes: length, base_address: address, offset: 0 })
     }
 
+    /// Return the length of the original borrowed region in bytes.
     public fn capacity(&self) -> USize { self.capacity_bytes }
 
+    /// Return bytes consumed so far, including alignment padding.
     public fn used(&self) -> USize { self.offset }
 
+    /// Return bytes left before padding for the next allocation.
     public fn remaining(&self) -> USize { self.capacity() - self.offset }
 
     /// Reserve exactly size bytes at a power-of-two address alignment.
     /// An empty request is valid. Failure leaves the previous offset intact.
+    /// @param size Requested payload length in bytes.
+    /// @param align Required address alignment in bytes. An addressless empty region accepts only 1.
     public fn alloc(&mut self, size: USize, align: USize) -> Maybe<&mut [Byte]> {
         if align == 0 { return Maybe.None; }
         // An empty allocation without an address can establish only byte alignment.
@@ -509,46 +537,17 @@ implement Workspace {
 // CBGR Tier Optimization
 // =============================================================================
 
-// Execute code block with Tier 1 (checked) references
-//
-
-// Tier 1 references have zero runtime overhead but require compiler proof
-// of safety. Use when you can prove aliasing/lifetime properties.
-//
-
-// # Example
-// ```verum
-// with_tier1(|| {
-//  // Compiler-proven safe references
-//  hot_loop(&checked tensor);
-// });
-// ```
+/// Invoke the callback once and return its result. The callback must use
+/// checked references explicitly. This wrapper does not change reference tiers.
+/// @param f Operation responsible for its own checked borrows.
 public fn with_tier1<T, F: fn() -> T>(f: F) -> T {
-    // VBC intrinsic: execute with CBGR Tier 1 (checked) references
     f()
 }
 
-// Execute code block with Tier 2 (unsafe) references
-//
-
-// Tier 2 references have zero overhead but NO safety guarantees.
-// Use only when you can manually prove safety and profiler shows
-// significant CBGR overhead (>10%).
-//
-
-// # Safety
-// Caller must ensure no aliasing violations or use-after-free.
-//
-
-// # Example
-// ```verum
-// // Only use after profiling shows CBGR bottleneck
-// with_tier2(|| {
-//  @unsafe { performance_critical_loop(tensor.raw_ptr()) }
-// });
-// ```
+/// Invoke the callback once. The wrapper grants no unsafe access and does
+/// not establish lifetime or aliasing guarantees for the callback.
+/// @param f Operation responsible for satisfying any unsafe preconditions.
 public fn with_tier2<T, F: fn() -> T>(f: F) -> T {
-    // VBC intrinsic: execute with CBGR Tier 2 (unsafe) references
     f()
 }
 
@@ -564,6 +563,7 @@ public fn cbgr_stats() -> CBGRStats {
     CBGRStats { managed, proven, manual }
 }
 
+/// Counts of managed, compiler-checked and manually checked reference creations.
 public type CBGRStats is {
     managed: U64,
     proven: U64,
@@ -588,7 +588,8 @@ implement CBGRStats {
 // Mixed Precision Training
 // =============================================================================
 
-// Mixed precision context for training with automatic loss scaling
+/// Track the scale used before backpropagation and adjust it after inspecting
+/// gradients. Use the same context for the loss and its gradients.
 public type MixedPrecisionContext is {
     // Current loss scale
     loss_scale: Float,
@@ -605,7 +606,8 @@ public type MixedPrecisionContext is {
 };
 
 implement MixedPrecisionContext {
-    // Create with default settings
+    /// Start at 65536. Double after 2000 consecutive finite steps and halve on
+    /// overflow, provided the new scale remains finite and positive.
     public fn new() -> Self {
         MixedPrecisionContext {
             loss_scale: 65536.0,  // 2^16 initial scale
@@ -617,7 +619,8 @@ implement MixedPrecisionContext {
         }
     }
 
-    // Create with custom settings
+    /// Start with a chosen loss scale and the default growth policy.
+    /// @param initial_scale Positive finite multiplier, checked on entry.
     public fn with_scale(initial_scale: Float) -> Self {
         assert(initial_scale > 0.0 && initial_scale.is_finite(), "loss scale must be positive and finite");
         MixedPrecisionContext {
@@ -626,16 +629,17 @@ implement MixedPrecisionContext {
         }
     }
 
-    // Apply the full loss scale before rounding to the tensor's storage precision.
+    /// Multiply the loss in `Float` precision and cast back to the input type.
+    /// @param loss Tensor to scale before computing gradients.
     public fn scale_loss<T: RealField>(&self, loss: &DynTensor<T>) -> DynTensor<T> {
         let wide = loss.cast<Float>();
         wide.mul_scalar(self.loss_scale).cast<T>()
     }
 
-    // Unscale gradients and check for overflow
-    //
-
-    // Returns `true` if gradients are valid (no overflow), `false` otherwise.
+    /// Unscale every gradient and check for nonfinite values after conversion.
+    /// On failure, return `false` and back off the scale. The gradients have
+    /// already been replaced. Skip the optimizer step for this batch.
+    /// @param grads Gradients computed from a loss scaled by this context.
     public fn unscale_and_check<T: RealField>(&mut self, grads: &mut List<DynTensor<T>>) -> Bool {
         let mut has_overflow = false;
         for index in 0..grads.len() {
@@ -663,19 +667,28 @@ implement MixedPrecisionContext {
     }
 }
 
-// Precision mode for compute operations
+/// Requested arithmetic format. CPU matrix products accept only Float64
+/// and Float32 and require matching tensor storage.
 public type Precision is
+    /// IEEE binary64 products and sums with `Float` elements.
     | Float64
+    /// IEEE binary32 products and sums rounded after each operation.
     | Float32
-    | TensorFloat32  // NVIDIA tensor core TF32
+    /// TensorFloat-32 request. Unsupported by the tiled CPU kernel.
+    | TensorFloat32
+    /// Binary16 request. Unsupported by the tiled CPU kernel.
     | Float16
+    /// Bfloat16 request. Unsupported by the tiled CPU kernel.
     | BFloat16;
 
-// Precision mode context (public so it's discoverable by the
-// embedded archive scanner for single-file check mode)
+/// Select arithmetic for a matrix product. CPU products assert that
+/// the requested policy uses gradual underflow and ties-to-even rounding.
 public context protocol PrecisionMode {
+    /// Choose the product and accumulator format.
     fn precision() -> Precision;
+    /// Return whether the requested arithmetic preserves subnormal values.
     fn allow_denormals() -> Bool;
+    /// Return the requested rounding direction.
     fn rounding_mode() -> RoundingMode;
 }
 
@@ -695,26 +708,38 @@ implement PrecisionMode for MatrixFloat32 {
     fn rounding_mode() -> RoundingMode { RoundingMode.RoundNearest }
 }
 
-// Rounding modes for floating-point operations
+/// Rounding policy requested through [PrecisionMode](#PrecisionMode).
+/// The CPU matrix kernels reject any policy other than round-to-nearest.
 public type RoundingMode is
-    | RoundNearest   // Round to nearest, ties to even (default)
-    | RoundToZero    // Truncate toward zero
-    | RoundUp        // Round toward +infinity
-    | RoundDown;     // Round toward -infinity
+    /// Choose the nearest representable value. Break ties toward the even significand.
+    | RoundNearest
+    /// Round toward zero, reducing the magnitude of an inexact result.
+    | RoundToZero
+    /// Round toward positive infinity, including for negative operands.
+    | RoundUp
+    /// Round toward negative infinity, including for positive operands.
+    | RoundDown;
 
 // =============================================================================
 // Gradient Checkpointing
 // =============================================================================
 
-// A segment supplies its forward value and the adjoint of that same computation.
-// The adjoint receives the replayed output and returns one gradient per input.
+/// A replayable forward computation and its pullback. Replaying the same
+/// inputs must reproduce the computation whose gradients are requested.
 public type CheckpointSegment<T: RealField> is protocol {
+    /// Evaluate the segment. Backpropagation can call this again.
+    /// @param inputs Ordered tensors supplied to this segment.
     fn forward(&self, inputs: &[DynTensor<T>]) -> DynTensor<T>;
+    /// Return one gradient per input in the original order, matching its shape and device.
+    /// @param inputs Tensors used for the replay.
+    /// @param output Result of the replayed forward computation.
+    /// @param seed Incoming gradient with the shape and device of the output.
     fn pullback(&self, inputs: &[DynTensor<T>], output: &DynTensor<T>,
                 seed: &DynTensor<T>) -> List<DynTensor<T>>;
 };
 
-// A reverse-mode tape owns its layers, initial tensors and block boundaries.
+/// A reverse-mode tape holding the result, original inputs and block boundaries.
+/// Intermediate activations within each block are recomputed during the pullback.
 public type GradientCheckpoint<T: RealField, S: CheckpointSegment<T>> is {
     primal: DynTensor<T>,
     inputs: List<DynTensor<T>>,
@@ -751,14 +776,19 @@ fn record_segments<T: RealField, S: CheckpointSegment<T>>(
     }
 }
 
-// Run a segment once and save the inputs that will be needed during backward.
+/// Run one segment and keep its inputs for reverse-mode differentiation.
+/// @param segment Forward computation with its corresponding pullback.
+/// @param inputs Tensors in the order expected by the segment.
 public fn checkpoint<T: RealField, S: CheckpointSegment<T>>(
     segment: S, inputs: List<DynTensor<T>>,
 ) -> GradientCheckpoint<T, S> {
     record_segments(List.of(segment), inputs, 1)
 }
 
-// Keep one activation per block of roughly sqrt(layer count) unary layers.
+/// Record a sequence of unary layers in blocks of roughly the square root
+/// of the layer count. An empty sequence returns a tape for the identity.
+/// @param layers Ordered operations, each consuming the preceding result.
+/// @param input Initial tensor for the first layer.
 public fn optimal_checkpoint<T: RealField, S: CheckpointSegment<T>>(
     layers: List<S>, input: DynTensor<T>,
 ) -> GradientCheckpoint<T, S> {
@@ -767,6 +797,7 @@ public fn optimal_checkpoint<T: RealField, S: CheckpointSegment<T>>(
 }
 
 implement<T: RealField, S: CheckpointSegment<T>> GradientCheckpoint<T, S> {
+    /// Borrow the final forward result without replaying any layers.
     public fn value(&self) -> &DynTensor<T> { &self.primal }
 
     // Borrow the original inputs, a saved boundary, or the preceding replayed output.
@@ -781,7 +812,10 @@ implement<T: RealField, S: CheckpointSegment<T>> GradientCheckpoint<T, S> {
         &replay.as_slice()[previous..previous + 1]
     }
 
-    // Recompute each block during backward, freeing its intermediates before the previous block.
+    /// Replay one block at a time in reverse block order and return gradients
+    /// for the original inputs. A gradient count, shape or device mismatch fails
+    /// an assertion. An empty tape returns the seed as its single gradient.
+    /// @param seed Gradient at the output, matching its device and shape.
     public fn pullback(&self, seed: DynTensor<T>) -> List<DynTensor<T>> {
         require_cotangent(&self.primal, &seed);
         let mut end = self.layers.len();
@@ -821,31 +855,20 @@ implement<T: RealField, S: CheckpointSegment<T>> GradientCheckpoint<T, S> {
 // Profiling
 // =============================================================================
 
-// Profile a code block
-//
-
-// # Parameters
-// - `label`: Profile label
-// - `f`: Function to profile
-//
-
-// # Returns
-// Function result with timing recorded
-//
-
-// # Example
-// ```verum
-// let result = profile("attention", || {
-//  flash_attention(&q, &k, &v)
-// });
-// ```
+/// Call the supplied operation and return its result. This helper currently
+/// records no timings. Use an external measurement for performance comparisons.
+/// @param label Reserved for a profiling label. Currently ignored.
+/// @param f Operation evaluated once.
 public fn profile<T, F: fn() -> T>(label: Text, f: F) -> T {
-    // VBC intrinsic: TIMER_NOW, PROFILER_RECORD
     let _ = label;
     f()
 }
 
-// Profile with CBGR tier tracking
+/// Evaluate the callback once. This function currently performs no sampling.
+/// Use [cbgr_stats](#cbgr_stats) before and after an operation to inspect counters.
+/// @param label Reserved label. Currently ignored.
+/// @param sample_rate Reserved sampling rate. Currently ignored.
+/// @param f Operation to evaluate.
 public fn profile_cbgr<T, F: fn() -> T>(label: Text, sample_rate: Float, f: F) -> T {
     let _ = label;
     let _ = sample_rate;
@@ -864,6 +887,8 @@ public fn profile_cbgr<T, F: fn() -> T>(label: Text, sample_rate: Float, f: F) -
 /// A synchronous transition over caller-selected state. A sum type can
 /// represent a heterogeneous sequence of commands in one owned batch.
 public type CpuTask<T> is protocol {
+    /// Compute the next state synchronously when the stream reaches this task.
+    /// @param input State left by the previous task or supplied at construction.
     fn run(@noescape &self, @noescape input: &T) -> T;
 };
 
@@ -888,13 +913,18 @@ public type CpuEvent is {
 implement<T, Q: CpuTask<T>> CpuStream<T, Q> {
     /// Submit an owned batch. No task runs until a wait, synchronization
     /// or call to with_stream. A non-CPU device fails before any work.
+    /// @param device CPU device identifier, checked before accepting the batch.
+    /// @param initial State seen by the first task.
+    /// @param tasks Owned tasks in execution order.
     public fn new(device: DeviceId, initial: T, tasks: List<Q>) -> Self {
         assert(device.raw() == 0, "CPU streams require the CPU device");
         CpuStream { owner: Shared.new(0), tasks, state: initial, completed: 0 }
     }
 
+    /// Return the length of the executed prefix. This query runs no tasks.
     public fn completed(&self) -> Int { self.completed }
 
+    /// Borrow the state at the current cursor without advancing the stream.
     public fn current(&self) -> &T { &self.state }
 
     fn drain(self, position: Int) -> Self {
@@ -913,12 +943,16 @@ implement<T, Q: CpuTask<T>> CpuStream<T, Q> {
 /// Drain the stream and pass its final state to a synchronous continuation.
 /// Nested calls select their own streams explicitly. An error in any task
 /// stops the batch before the continuation can run.
+/// @param stream Owned batch to finish in order.
+/// @param f Continuation receiving the final state by value.
 public fn with_stream<T, Q: CpuTask<T>, R>(stream: CpuStream<T, Q>, f: fn(T) -> R) -> R {
     let queue = stream_synchronize(stream);
     f(queue.state)
 }
 
 /// Mark the boundary after the first position tasks, including zero.
+/// @param stream Stream that will own the event.
+/// @param position Number of tasks in the prefix, bounded by the batch length.
 public fn record_event<T, Q: CpuTask<T>>(
     @noescape stream: &CpuStream<T, Q>, position: Int,
 ) -> CpuEvent {
@@ -928,6 +962,8 @@ public fn record_event<T, Q: CpuTask<T>>(
 
 /// Execute through the marked boundary. A previously reached event never
 /// replays work or rewinds the stream.
+/// @param stream Owned stream to advance.
+/// @param event Boundary recorded on this same stream. A foreign event fails an assertion.
 public fn wait_event<T, Q: CpuTask<T>>(
     stream: CpuStream<T, Q>, @noescape event: &CpuEvent,
 ) -> CpuStream<T, Q> {
@@ -936,57 +972,38 @@ public fn wait_event<T, Q: CpuTask<T>>(
 }
 
 /// Execute the remaining tasks in submission order.
+/// @param stream Batch to finish. The returned stream retains its final state.
 public fn stream_synchronize<T, Q: CpuTask<T>>(stream: CpuStream<T, Q>) -> CpuStream<T, Q> {
     let position = stream.tasks.len();
     stream.drain(position)
 }
 
-// =============================================================================
-// CUDA Graph Capture
-// =============================================================================
-
-// Capture a sequence of operations as a CUDA graph
-//
-
-// CUDA graphs reduce kernel launch overhead for repeated operations.
-//
-
-// # Example
-// ```verum
-// let graph = capture_graph(|| {
-//  let a = matmul(&x, &w1);
-//  let b = relu(&a);
-//  matmul(&b, &w2)
-// });
-//
-
-// // Execute graph multiple times (faster than individual calls)
-// for _ in 0..1000 {
-//  graph.execute();
-// }
-// ```
-// NOTE: capture_graph requires CudaGraph type from gpu.vr
-// public fn capture_graph<F: Fn()>(f: F) -> CudaGraph using [ComputeDevice] { ... }
-
-// =============================================================================
-// In-Place Operations
-// =============================================================================
-
-// In-place operations (VBC intrinsics)
-// These require VBC runtime and operate on tensor data directly.
-
+/// Replace a tensor with its scaled value. The operation may allocate new storage.
+/// @param t Tensor to read and replace.
+/// @param f Scalar multiplier.
 public fn scale_inplace<T: RealField>(t: &mut DynTensor<T>, f: T) {
     *t = mul_scalar(t, f);
 }
 
+/// Compute softmax along one axis and replace the destination tensor.
+/// The previous destination shape and storage are discarded.
+/// @param out Variable to receive the result.
+/// @param inp Source tensor.
+/// @param ax Axis to normalize. Negative indices count from the end.
 public fn softmax_into<T: RealField>(out: &mut DynTensor<T>, inp: &DynTensor<T>, ax: ISize) {
     *out = softmax(inp, ax);
 }
 
+/// Replace the left tensor with the broadcast sum. Both inputs must share a device.
+/// @param a Left operand and destination of the resulting shape.
+/// @param b Right operand with broadcast-compatible dimensions.
 public fn add_inplace<T: RealField>(a: &mut DynTensor<T>, b: &DynTensor<T>) {
     *a = add(a, b);
 }
 
+/// Replace the left tensor with the broadcast product. Both inputs must share a device.
+/// @param a Left operand and destination of the resulting shape.
+/// @param b Right operand with broadcast-compatible dimensions.
 public fn mul_inplace<T: RealField>(a: &mut DynTensor<T>, b: &DynTensor<T>) {
     *a = mul(a, b);
 }

@@ -93,6 +93,98 @@ fn traverse_appends_each_error_in_order() {
 }
 
 @test
+fn validate_all_keeps_an_invalid_item_without_diagnostics() {
+    let errors: List<Text> = List.new();
+    let items: List<Validated<Text, Int>> = [
+        Validated.valid(1),
+        Validated.invalid_all(errors),
+        Validated.valid(3),
+    ];
+    let result: Validated<Text, List<Int>> = Validated.validate_all(items);
+    match result {
+        Validated.Invalid(messages) => assert(messages.is_empty()),
+        _ => panic("an invalid item must not disappear from a successful list"),
+    }
+}
+
+@test
+fn sequence_distinguishes_no_items_from_one_invalid_item() {
+    let empty: List<Validated<Int, Int>> = [];
+    let none: Validated<Int, List<Int>> = Validated.sequence(empty);
+    match none {
+        Validated.Valid(values) => assert(values.is_empty()),
+        _ => panic("empty input should succeed"),
+    }
+
+    let lone: List<Validated<Int, Int>> = [Validated.Invalid([])];
+    let failed: Validated<Int, List<Int>> = Validated.sequence(lone);
+    match failed {
+        Validated.Invalid(errors) => assert(errors.is_empty()),
+        _ => panic("an empty error list still belongs to an invalid item"),
+    }
+}
+
+@test
+fn sequence_preserves_the_order_of_values_and_diagnostics() {
+    let accepted: List<Validated<Int, Int>> = [Validated.Valid(9), Validated.Valid(2)];
+    let ok: Validated<Int, List<Int>> = Validated.sequence(accepted);
+    match ok {
+        Validated.Valid(values) => assert(values.len() == 2 && values[0] == 9 && values[1] == 2),
+        _ => panic("expected both accepted values"),
+    }
+
+    let mixed: List<Validated<Int, Int>> = [
+        Validated.Invalid([8, 3]),
+        Validated.Invalid([]),
+        Validated.Valid(42),
+        Validated.Invalid([7]),
+    ];
+    let failed: Validated<Int, List<Int>> = Validated.sequence(mixed);
+    match failed {
+        Validated.Invalid(errors) => {
+            assert(errors.len() == 3);
+            assert(errors[0] == 8 && errors[1] == 3 && errors[2] == 7);
+        },
+        _ => panic("expected the diagnostics on both sides of the empty list"),
+    }
+}
+
+fn check_without_diagnostics(value: Int) -> Validated<Int, Int> {
+    unsafe { ORDER = ORDER * 10 + value; }
+    if value == 2 { Validated.Invalid([]) } else { Validated.Valid(value) }
+}
+
+@test
+fn traverse_visits_each_item_once_even_after_an_empty_failure() {
+    unsafe { ORDER = 0; }
+    let items: List<Int> = [1, 2, 3];
+    let result: Validated<Int, List<Int>> = Validated.traverse(items, check_without_diagnostics);
+    assert(unsafe { ORDER == 123 });
+    match result {
+        Validated.Invalid(errors) => assert(errors.is_empty()),
+        _ => panic("traverse lost a failed check"),
+    }
+}
+
+fn combine_values(a: Int, b: Int) -> Int {
+    unsafe { ORDER += 1; }
+    a + b
+}
+
+@test
+fn combinators_skip_value_callbacks_on_empty_failure() {
+    unsafe { ORDER = 0; }
+    let rejected: Validated<Int, Int> = Validated.Invalid([]);
+    let accepted: Validated<Int, Int> = Validated.Valid(5);
+    let chained: Validated<Int, Int> = rejected.and_then(check_without_diagnostics);
+    let combined: Validated<Int, Int> = accepted.zip_with(rejected, combine_values);
+    assert(chained.is_invalid() && chained.errors().is_empty());
+    assert(combined.is_invalid() && combined.errors().is_empty());
+    assert(rejected.and(accepted).is_invalid());
+    assert(unsafe { ORDER == 0 });
+}
+
+@test
 fn and_keeps_the_second_success_and_accumulates_errors_in_order() {
     unsafe { INPUT_DROPS = 0; }
     let first: Validated<Int, Ticket> = Validated.Valid(Ticket { code: 37 });
@@ -137,6 +229,11 @@ fn owning_cursor_drops_only_unclaimed_elements() {
 }
 
 fn main() {
+    validate_all_keeps_an_invalid_item_without_diagnostics();
+    sequence_distinguishes_no_items_from_one_invalid_item();
+    sequence_preserves_the_order_of_values_and_diagnostics();
+    traverse_visits_each_item_once_even_after_an_empty_failure();
+    combinators_skip_value_callbacks_on_empty_failure();
     and_keeps_the_second_success_and_accumulates_errors_in_order();
     map_consumes_affine_errors_in_source_order();
     map_preserves_valid_and_empty_variants();

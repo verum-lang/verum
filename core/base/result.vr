@@ -1,11 +1,6 @@
-// =============================================================================
-// result.vr - Success/failure result type
-// =============================================================================
-// Layer: 0 (Core)
-// Dependencies: maybe.vr, ordering.vr
-// =============================================================================
-
-// Import intrinsics as functions
+//! Use `Result` for recoverable errors and `Validated` to collect errors from
+//! independent checks. `Exit` distinguishes expected failures from unexpected
+//! defects, and `Cause` records how multiple failures relate to one another.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -25,16 +20,23 @@ mount core.base.protocols.{
 };
 mount core.base.iterator.{ConsumingIterator, IntoIterator, Iterator};
 
-/// Result of an operation: either Ok(value) or Err(error).
-/// The fundamental way to handle recoverable errors in Verum.
-public type Result<T, E> is Ok(T) | Err(E);
+/// The outcome of a fallible operation, carrying either a value or a recoverable error.
+///
+/// Use `?` to extract a success or return early on failure. When the enclosing function
+/// returns a `Result`, its error type must support `From` for the original error.
+/// Use [map_err](#Result.map_err) to translate the error explicitly.
+public type Result<T, E> is
+    /// The operation succeeded and produced a value of type `T`.
+    Ok(T)
+    /// The operation failed with an error of type `E`.
+    | Err(E);
 
 implement<T, E> Result<T, E> {
     // =========================================================================
     // Predicates
     // =========================================================================
 
-    /// Returns true if this is Ok.
+    /// Returns `true` for `Ok` without taking its value.
     @inline(always)
     public pure fn is_ok(&self) -> Bool {
         match self {
@@ -43,7 +45,7 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Returns true if this is Err.
+    /// Returns `true` for `Err` without taking its error.
     @inline(always)
     public pure fn is_err(&self) -> Bool {
         match self {
@@ -52,7 +54,9 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Returns true if Ok && the value satisfies the predicate.
+    /// Tests the borrowed success value. Returns `false` on `Err` without calling `f`.
+    ///
+    /// @param f Predicate called once on the value inside `Ok`.
     public fn is_ok_and<F: fn(&T) -> Bool>(&self, f: F) -> Bool {
         match self {
             Ok(ref v) => f(v),
@@ -60,7 +64,9 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Returns true if Err && the error satisfies the predicate.
+    /// Tests the borrowed error. Returns `false` on `Ok` without calling `f`.
+    ///
+    /// @param f Predicate called once on the error inside `Err`.
     public fn is_err_and<F: fn(&E) -> Bool>(&self, f: F) -> Bool {
         match self {
             Ok(_) => false,
@@ -72,7 +78,7 @@ implement<T, E> Result<T, E> {
     // Conversion to Maybe
     // =========================================================================
 
-    /// Convert to Maybe<T>, discarding the error.
+    /// Returns `Some(value)` for `Ok` and discards any error, returning `None`.
     @inline(always)
     public fn ok(self) -> Maybe<T> {
         match self {
@@ -81,7 +87,7 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Convert to Maybe<E>, discarding the success value.
+    /// Returns `Some(error)` for `Err` and discards any success, returning `None`.
     @inline(always)
     public fn err(self) -> Maybe<E> {
         match self {
@@ -94,7 +100,7 @@ implement<T, E> Result<T, E> {
     // Unwrapping
     // =========================================================================
 
-    /// Unwrap the Ok value, panicking if Err.
+    /// Extracts the success value. Panics with the error on `Err`.
     @inline(always)
     public fn unwrap(self) -> T
     where E: Debug {
@@ -104,7 +110,7 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Unwrap the Err value, panicking if Ok.
+    /// Extracts the error. Panics with the success value on `Ok`.
     @inline(always)
     public fn unwrap_err(self) -> E
     where T: Debug {
@@ -114,7 +120,9 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Unwrap with a custom panic message.
+    /// Extracts the success value. On `Err`, panics with `msg` followed by the error.
+    ///
+    /// @param msg Borrowed explanation of why the operation should have succeeded.
     @inline(always)
     public fn expect(self, @noescape msg: &Text) -> T
     where E: Debug {
@@ -124,7 +132,9 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Unwrap error with a custom panic message.
+    /// Extracts the error. On `Ok`, panics with `msg` followed by the success value.
+    ///
+    /// @param msg Borrowed explanation of why the operation should have failed.
     @inline(always)
     public fn expect_err(self, @noescape msg: &Text) -> E
     where T: Debug {
@@ -134,7 +144,10 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Return Ok value || a default.
+    /// Extracts the success value or discards the error and returns `default`.
+    /// Use [unwrap_or_else](#Result.unwrap_or_else) to compute a fallback only on failure.
+    ///
+    /// @param default Fallback value evaluated even when the result is `Ok`.
     @inline(always)
     public fn unwrap_or(self, default: T) -> T {
         match self {
@@ -143,7 +156,9 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Return Ok value || compute default from error.
+    /// Extracts the success value or computes a fallback from the error.
+    ///
+    /// @param f Receives the error by value, once and only on `Err`.
     @inline(always)
     public fn unwrap_or_else<F: fn(E) -> T>(self, f: F) -> T {
         match self {
@@ -152,7 +167,7 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Return the success value or construct the default for its type.
+    /// Extracts the success value or discards the error and calls `T.default()` on failure.
     @inline(always)
     public fn unwrap_or_default(self) -> T
     where T: Default {
@@ -166,7 +181,9 @@ implement<T, E> Result<T, E> {
     // Transformations
     // =========================================================================
 
-    /// Transform the Ok value.
+    /// Transforms `Ok` and propagates `Err` unchanged.
+    ///
+    /// @param f Takes the success payload by value and produces the new value.
     @inline(always)
     public fn map<U, F: fn(T) -> U>(self, f: F) -> Result<U, E> {
         match self {
@@ -175,7 +192,9 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Transform the Err value.
+    /// Transforms `Err` and propagates `Ok` unchanged.
+    ///
+    /// @param f Receives the error by value and produces the new error.
     @inline(always)
     public fn map_err<F, O: fn(E) -> F>(self, f: O) -> Result<T, F> {
         match self {
@@ -184,7 +203,10 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Transform with a function, providing default if Err.
+    /// Maps a success to `U` or discards the error and returns `default`.
+    ///
+    /// @param default Fallback evaluated even on success. Use `map_or_else` to defer it.
+    /// @param f Maps the success value to `U` only on `Ok`.
     public fn map_or<U, F: fn(T) -> U>(self, default: U, f: F) -> U {
         match self {
             Ok(v) => f(v),
@@ -192,7 +214,10 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Transform with a function, computing default from error.
+    /// Returns the output of exactly one callback, passing it the payload by value.
+    ///
+    /// @param default Computes the output from the error on `Err`.
+    /// @param f Computes the output from the value on `Ok`.
     public fn map_or_else<U, D: fn(E) -> U, F: fn(T) -> U>(self, default: D, f: F) -> U {
         match self {
             Ok(v) => f(v),
@@ -200,7 +225,10 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Chain with a function that returns Result (flatMap/bind).
+    /// Chains a fallible operation after success. A failure skips the next operation
+    /// and propagates the original error.
+    ///
+    /// @param f Takes the success value and returns the next result with the same error type.
     public fn and_then<U, F: fn(T) -> Result<U, E>>(self, f: F) -> Result<U, E> {
         match self {
             Ok(v) => f(v),
@@ -208,14 +236,17 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Monadic bind — alias for `and_then`. Mirrors `Maybe.flat_map`
-    /// so HKT-generic Monad-bounded code works identically for
-    /// Result and Maybe without spelling adjustments.
+    /// An alias for [and_then](#Result.and_then) that propagates `Err` unchanged.
+    ///
+    /// @param f Takes the success value and returns the next result without extra nesting.
     public fn flat_map<U, F: fn(T) -> Result<U, E>>(self, f: F) -> Result<U, E> {
         self.and_then(f)
     }
 
-    /// Chain with error recovery.
+    /// Attempts recovery on `Err`. The recovery may fail with a different error type.
+    /// An existing success passes through unchanged.
+    ///
+    /// @param f Takes the original error and returns the recovery result.
     public fn or_else<F, O: fn(E) -> Result<T, F>>(self, f: O) -> Result<T, F> {
         match self {
             Ok(v) => Ok(v),
@@ -227,7 +258,9 @@ implement<T, E> Result<T, E> {
     // Combinators
     // =========================================================================
 
-    /// Returns Err if self is Err, otherwise returns other.
+    /// Returns the first error if this result is `Err`, otherwise returns `other`.
+    ///
+    /// @param other Second result evaluated even on failure. Use `and_then` to defer it.
     public fn and<U>(self, other: Result<U, E>) -> Result<U, E> {
         match self {
             Ok(_) => other,
@@ -235,7 +268,9 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Returns self if Ok, otherwise returns other.
+    /// Keeps the first success or discards the first error and returns `other`.
+    ///
+    /// @param other Alternative evaluated even on success. Use `or_else` to defer it.
     public fn or<F>(self, other: Result<T, F>) -> Result<T, F> {
         match self {
             Ok(v) => Ok(v),
@@ -247,7 +282,7 @@ implement<T, E> Result<T, E> {
     // References
     // =========================================================================
 
-    /// Get reference to the result.
+    /// Borrows the payload of either variant, leaving the original result in place.
     @inline(always)
     public fn as_ref(&self) -> Result<&T, &E> {
         match self {
@@ -256,7 +291,7 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Get mutable reference.
+    /// Borrows the payload of either variant for mutation through the returned reference.
     @inline(always)
     public fn as_mut(&mut self) -> Result<&mut T, &mut E> {
         match self {
@@ -269,7 +304,9 @@ implement<T, E> Result<T, E> {
     // Inspection
     // =========================================================================
 
-    /// Call a function with the Ok value without consuming.
+    /// Observes a success through a shared reference and returns the original result.
+    ///
+    /// @param f Called once with the borrowed value on `Ok` and skipped on `Err`.
     public fn inspect<F: fn(&T)>(self, f: F) -> Self {
         if let Ok(ref v) = self {
             f(v);
@@ -277,7 +314,9 @@ implement<T, E> Result<T, E> {
         self
     }
 
-    /// Call a function with the Err value without consuming.
+    /// Observes an error through a shared reference and returns the original result.
+    ///
+    /// @param f Called once with the borrowed error on `Err` and skipped on `Ok`.
     public fn inspect_err<F: fn(&E)>(self, f: F) -> Self {
         if let Err(ref e) = self {
             f(e);
@@ -289,19 +328,20 @@ implement<T, E> Result<T, E> {
     // Iteration
     // =========================================================================
 
-    /// Create an iterator that yields 0 || 1 elements.
+    /// Yields a shared reference to the success value once, or nothing on `Err`.
     public fn iter(&self) -> ResultIter<&T> {
         ResultIter { inner: self.as_ref().ok() }
     }
 
-    /// Create a mutable iterator.
+    /// Yields a mutable reference to the success value once, or nothing on `Err`.
     public fn iter_mut(&mut self) -> ResultIter<&mut T> {
         ResultIter { inner: self.as_mut().ok() }
     }
 }
 
 implement<T, E> Result<Result<T, E>, E> {
-    /// Remove one result layer, preserving the first error.
+    /// Removes one layer from `Result<Result<T, E>, E>`. An outer error passes through,
+    /// and an outer success returns its inner result, including any inner error.
     public fn flatten(self) -> Result<T, E> {
         match self {
             Ok(inner) => inner,
@@ -314,7 +354,8 @@ implement<T, E> Result<Result<T, E>, E> {
 // Iterator for Result
 // =============================================================================
 
-/// Iterator over Result that yields 0 || 1 Ok values.
+/// A result iterator holding at most one item. `next` takes the item on the first call.
+/// Its size hint is exact, including after the item has been taken.
 public type ResultIter<T> is { inner: Maybe<T> };
 
 implement<T> Iterator for ResultIter<T> {
@@ -467,13 +508,15 @@ implement<T: Default, E> Default for Result<T, E> {
 // Standard error type
 // =============================================================================
 
-/// A simple text-based error type.
+/// An error whose message supplies both its display text and its equality comparison.
 public type Error is {
     message: Text,
 };
 
 implement Error {
-    /// Create a new error with the given message.
+    /// Creates an error that stores the supplied text.
+    ///
+    /// @param message Description shown when the error is formatted with `Display`.
     public fn new(message: Text) -> Error {
         Error { message: message }
     }
@@ -564,41 +607,25 @@ implement<T, E> Result<T, E> {
     // Tap Combinators (Side Effects)
     // =========================================================================
 
-    /// Execute side effect on Ok value, returning self unchanged.
+    /// Observes a success and returns the original result, as [inspect](#Result.inspect) does.
     ///
-
-    /// Alias for `inspect` - provided for consistency with other languages.
-    ///
-
-    /// # Example
-    /// ```verum
-    /// let result = fetch_user(id)
-    ///  .tap(|user| log(f"Fetched user: {user.name}"))
-    ///  .map(|user| user.profile);
-    /// ```
+    /// @param f Called with a shared reference to the value only on `Ok`.
     public fn tap<F: fn(&T)>(self, f: F) -> Self {
         self.inspect(f)
     }
 
-    /// Execute side effect on Err value, returning self unchanged.
+    /// Observes a failure and returns the original result, as [inspect_err](#Result.inspect_err) does.
     ///
-
-    /// Alias for `inspect_err` - provided for consistency.
+    /// @param f Called with a shared reference to the error only on `Err`.
     public fn tap_err<F: fn(&E)>(self, f: F) -> Self {
         self.inspect_err(f)
     }
 
-    /// Execute side effect regardless of Ok or Err.
+    /// Observes either outcome without replacing it. Only the matching callback runs,
+    /// and the original result passes to the next operation.
     ///
-
-    /// # Example
-    /// ```verum
-    /// fetch_data()
-    ///  .tap_both(
-    ///  |data| log(f"Got data: {data}"),
-    ///  |err| log(f"Error: {err}")
-    ///  )
-    /// ```
+    /// @param on_ok Receives a shared reference to the success value.
+    /// @param on_err Receives a shared reference to the error.
     public fn tap_both<F: fn(&T), G: fn(&E)>(self, on_ok: F, on_err: G) -> Self {
         match &self {
             Ok(ref v) => on_ok(v),
@@ -611,17 +638,10 @@ implement<T, E> Result<T, E> {
     // Recovery Combinators
     // =========================================================================
 
-    /// Recover from error with a default value.
+    /// Keeps `Ok` or replaces `Err` with `Ok(default)`. The result keeps the same error
+    /// type even though both branches now succeed.
     ///
-
-    /// Converts `Err(e)` to `Ok(default)`.
-    ///
-
-    /// # Example
-    /// ```verum
-    /// let config = load_config()
-    ///  .recover(default_config());
-    /// ```
+    /// @param default Fallback evaluated even on success. Use `recover_with` to defer it.
     public fn recover(self, default: T) -> Result<T, E> {
         match self {
             Ok(v) => Ok(v),
@@ -629,14 +649,10 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Recover from error using a function.
+    /// Recovers a failure as `Ok(f(error))` and passes an existing success through.
+    /// Use `or_else` if recovery can itself fail.
     ///
-
-    /// # Example
-    /// ```verum
-    /// let result = fetch_remote()
-    ///  .recover_with(|e| load_cached());
-    /// ```
+    /// @param f Computes the replacement value from the error only on `Err`.
     public fn recover_with<F: fn(E) -> T>(self, f: F) -> Result<T, E> {
         match self {
             Ok(v) => Ok(v),
@@ -648,7 +664,9 @@ implement<T, E> Result<T, E> {
     // Containment Checks
     // =========================================================================
 
-    /// Check if Result is Ok and contains the given value.
+    /// Tests the success value for equality with `value`. Returns `false` on `Err`.
+    ///
+    /// @param value Borrowed comparison value.
     public fn contains(&self, value: &T) -> Bool
     where T: PartialEq
     {
@@ -658,7 +676,9 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Check if Result is Err and contains the given error.
+    /// Tests the error for equality with `error`. Returns `false` on `Ok`.
+    ///
+    /// @param error Borrowed comparison error.
     public fn contains_err(&self, error: &E) -> Bool
     where E: PartialEq
     {
@@ -672,13 +692,8 @@ implement<T, E> Result<T, E> {
     // Flip/Swap
     // =========================================================================
 
-    /// Swap Ok and Err.
-    ///
-
-    /// # Example
-    /// ```verum
-    /// let flipped: Result<E, T> = result.flip();
-    /// ```
+    /// Swaps the branches. `Ok(value)` becomes `Err(value)` and `Err(error)` becomes
+    /// `Ok(error)`, preserving the payload in either case.
     public fn flip(self) -> Result<E, T> {
         match self {
             Ok(v) => Err(v),
@@ -690,17 +705,10 @@ implement<T, E> Result<T, E> {
     // Context/Wrapping
     // =========================================================================
 
-    /// Add context to an error.
+    /// Wraps a failure with one layer of context and retains the original typed error.
+    /// A success passes through unchanged.
     ///
-
-    /// Wraps the error with additional context information.
-    ///
-
-    /// # Example
-    /// ```verum
-    /// let result = parse_config(path)
-    ///  .context(f"Failed to parse config at {path}");
-    /// ```
+    /// @param ctx Description of the operation, evaluated even on success.
     public fn context(self, ctx: Text) -> Result<T, ResultContextError<E>> {
         match self {
             Ok(v) => Ok(v),
@@ -708,7 +716,10 @@ implement<T, E> Result<T, E> {
         }
     }
 
-    /// Add lazy context to an error.
+    /// Adds context to a failure while retaining the original typed error. A success
+    /// passes through without constructing a message.
+    ///
+    /// @param ctx_fn Builds the context message once on `Err`.
     public fn with_context<F: fn() -> Text>(self, ctx_fn: F) -> Result<T, ResultContextError<E>> {
         match self {
             Ok(v) => Ok(v),
@@ -720,16 +731,10 @@ implement<T, E> Result<T, E> {
     // Fold (Eliminate Result)
     // =========================================================================
 
-    /// Fold Result into a single value.
+    /// Reduces the result to one output by passing its payload to exactly one callback.
     ///
-
-    /// # Example
-    /// ```verum
-    /// let message = result.fold(
-    ///  |v| f"Success: {v}",
-    ///  |e| f"Error: {e}"
-    /// );
-    /// ```
+    /// @param on_ok Produces the output from the success value.
+    /// @param on_err Produces the output from the error.
     public fn fold<U, F: fn(T) -> U, G: fn(E) -> U>(self, on_ok: F, on_err: G) -> U {
         match self {
             Ok(v) => on_ok(v),
@@ -741,7 +746,8 @@ implement<T, E> Result<T, E> {
     // Into Iterator
     // =========================================================================
 
-    /// Convert to iterator consuming self.
+    /// Returns an iterator that yields the success value once. It discards any error
+    /// and yields no items in that case. Use [iter](#Result.iter) to borrow the value.
     public fn into_iter(self) -> ResultIter<T> {
         ResultIter { inner: self.ok() }
     }
@@ -753,10 +759,8 @@ implement<T, E> Result<T, E> {
 // Spec: improvements.md §16 - Cause<E> lossless error chain
 // =============================================================================
 
-/// Error wrapped with additional context.
-///
-
-/// Forms a chain of errors preserving the full error history.
+/// A context message paired with its typed source error. Successive calls to
+/// `Result.context` wrap the previous error, retaining each layer for inspection.
 public type ResultContextError<E> is {
     /// Human-readable context description.
     context: Text,
@@ -765,22 +769,25 @@ public type ResultContextError<E> is {
 };
 
 implement<E> ResultContextError<E> {
-    /// Create new context error.
+    /// Creates one layer of error context.
+    ///
+    /// @param context Description of the operation that failed.
+    /// @param source Original error retained by value, including any earlier context.
     public fn new(context: Text, source: E) -> ResultContextError<E> {
         ResultContextError { context: context, source: source }
     }
 
-    /// Get the context message.
+    /// Borrows the context message for this layer only.
     public fn message(&self) -> &Text {
         &self.context
     }
 
-    /// Get the source error.
+    /// Borrows the underlying error, including any nested context.
     public fn source(&self) -> &E {
         &self.source
     }
 
-    /// Unwrap to get the source error.
+    /// Discards this layer's message and returns the underlying error by value.
     public fn into_source(self) -> E {
         self.source
     }
@@ -816,22 +823,19 @@ implement<E: Clone> Clone for ResultContextError<E> {
 // Spec: improvements.md §16 - Exit<E, A> two-channel model
 // =============================================================================
 
-/// Two-channel exit result: Expected errors vs Defects (bugs).
-///
-
-/// Unlike Result which conflates all errors, Exit distinguishes:
-/// - `Success(A)`: Successful completion
-/// - `Failure(E)`: Expected/recoverable error
-/// - `Defect(Defect)`: Unexpected error (bug, panic, assertion failure)
-///
-
-/// This enables different handling strategies for recoverable vs fatal errors.
+/// The outcome of a computation with separate channels for expected errors and
+/// unexpected defects. `map_error` handles only expected errors. Use `fold` to
+/// handle all three outcomes explicitly.
 public type Exit<E, A> is
+    /// The computation completed with a value of type `A`.
     | Success(A)
+    /// The computation reported an expected error of type `E`.
     | Failure(E)
+    /// An unexpected fault described by `DefectInfo`.
     | Defect(DefectInfo);
 
-/// Information about a defect (unexpected error).
+/// A description of an unexpected fault, with optional location and backtrace.
+/// The constructors take a message and leave the backtrace empty.
 public type DefectInfo is {
     /// Description of the defect.
     message: Text,
@@ -842,7 +846,7 @@ public type DefectInfo is {
 };
 
 implement<E, A> Exit<E, A> {
-    /// Check if this is a success.
+    /// Returns `true` only for `Success`, borrowing the outcome.
     public fn is_success(&self) -> Bool {
         match self {
             Success(_) => true,
@@ -850,7 +854,7 @@ implement<E, A> Exit<E, A> {
         }
     }
 
-    /// Check if this is a failure (expected error).
+    /// Returns `true` for an expected `Failure`. A `Defect` returns `false`.
     public fn is_failure(&self) -> Bool {
         match self {
             Failure(_) => true,
@@ -858,7 +862,7 @@ implement<E, A> Exit<E, A> {
         }
     }
 
-    /// Check if this is a defect (unexpected error).
+    /// Returns `true` only for an unexpected `Defect`.
     public fn is_defect(&self) -> Bool {
         match self {
             Defect(_) => true,
@@ -866,7 +870,8 @@ implement<E, A> Exit<E, A> {
         }
     }
 
-    /// Convert to Result, treating defects as panics.
+    /// Converts `Success` to `Ok` and `Failure` to `Err`. A `Defect` triggers a panic
+    /// with its message. Use [fold](#Exit.fold) to handle a defect and retain its details.
     public fn to_result(self) -> Result<A, E> {
         match self {
             Success(a) => Ok(a),
@@ -875,7 +880,9 @@ implement<E, A> Exit<E, A> {
         }
     }
 
-    /// Map success value.
+    /// Transforms a successful exit. Failures and defects pass through unchanged.
+    ///
+    /// @param f Receives the success value and produces the new value.
     public fn map<B, F: fn(A) -> B>(self, f: F) -> Exit<E, B> {
         match self {
             Success(a) => Success(f(a)),
@@ -884,7 +891,9 @@ implement<E, A> Exit<E, A> {
         }
     }
 
-    /// Map failure error.
+    /// Changes the expected error type. Successes and defects pass through unchanged.
+    ///
+    /// @param f Transforms the error in `Failure`, skipping `Defect`.
     public fn map_error<F, O: fn(E) -> F>(self, f: O) -> Exit<F, A> {
         match self {
             Success(a) => Success(a),
@@ -893,7 +902,10 @@ implement<E, A> Exit<E, A> {
         }
     }
 
-    /// Chain on success.
+    /// Continues after success and returns the next exit directly. A failure or
+    /// defect skips the continuation and propagates unchanged.
+    ///
+    /// @param f Takes the success value and produces the next exit.
     public fn flat_map<B, F: fn(A) -> Exit<E, B>>(self, f: F) -> Exit<E, B> {
         match self {
             Success(a) => f(a),
@@ -902,7 +914,12 @@ implement<E, A> Exit<E, A> {
         }
     }
 
-    /// Fold Exit into a single value.
+    /// Passes the payload by value to the one handler matching the exit and returns
+    /// that handler's output. The defect handler can recover without panicking.
+    ///
+    /// @param on_success Handles the completed value.
+    /// @param on_failure Handles an expected error.
+    /// @param on_defect Handles the full defect record, including any location or backtrace.
     public fn fold<B>(
         self,
         on_success: fn(A) -> B,
@@ -916,17 +933,23 @@ implement<E, A> Exit<E, A> {
         }
     }
 
-    /// Create a success.
+    /// Records successful completion.
+    ///
+    /// @param value Output of the computation.
     public fn succeed(value: A) -> Exit<E, A> {
         Success(value)
     }
 
-    /// Create a failure.
+    /// Records an expected failure that `map_error` can transform.
+    ///
+    /// @param error Typed error reported by the computation.
     public fn fail(error: E) -> Exit<E, A> {
         Failure(error)
     }
 
-    /// Create a defect.
+    /// Returns a defect with only a message. Creating this value does not panic.
+    ///
+    /// @param message Description of the unexpected fault.
     public fn die(message: Text) -> Exit<E, A> {
         Defect(DefectInfo {
             message: message,
@@ -935,7 +958,10 @@ implement<E, A> Exit<E, A> {
         })
     }
 
-    /// Create a defect with location.
+    /// Returns a defect with a message and location. No backtrace is captured.
+    ///
+    /// @param message Description of the unexpected fault.
+    /// @param location Text identifying where the fault occurred.
     public fn die_at(message: Text, location: Text) -> Exit<E, A> {
         Defect(DefectInfo {
             message: message,
@@ -946,7 +972,9 @@ implement<E, A> Exit<E, A> {
 }
 
 implement DefectInfo {
-    /// Create new defect info.
+    /// Creates a defect record with no location or backtrace.
+    ///
+    /// @param message Description of the unexpected fault.
     public fn new(message: Text) -> DefectInfo {
         DefectInfo {
             message: message,
@@ -955,7 +983,10 @@ implement DefectInfo {
         }
     }
 
-    /// Add location to defect info.
+    /// Returns the record with the location set or replaced, preserving its message
+    /// and any existing backtrace.
+    ///
+    /// @param loc Text identifying where the fault occurred.
     public fn with_location(self, loc: Text) -> DefectInfo {
         DefectInfo {
             message: self.message,
@@ -992,35 +1023,37 @@ implement Clone for DefectInfo {
 // Spec: improvements.md §16 - Cause<E> lossless error chain
 // =============================================================================
 
-/// Lossless error chain preserving full error history.
-///
-
-/// Unlike simple error wrapping which loses information, Cause maintains
-/// the complete tree of errors that contributed to a failure.
+/// A tree of expected failures and unexpected defects. `Then` records a sequence
+/// and `Both` groups independent causes. Use `map_error` to preserve this structure
+/// when translating errors, or `failures` and `defects` to collect separate lists.
 public type Cause<E> is
-    /// Single error.
+    /// A single expected error of type `E`.
     | Fail(E)
-    /// Unexpected defect.
+    /// A single unexpected fault with its diagnostic details.
     | Die(DefectInfo)
-    /// Sequential errors - first error caused second.
+    /// Two causes in sequence, with the earlier cause on the left.
     | Then(Heap<Cause<E>>, Heap<Cause<E>>)
-    /// Parallel errors - multiple independent errors.
+    /// Two independent causes. Traversal visits the left child first.
     | Both(Heap<Cause<E>>, Heap<Cause<E>>)
-    /// Empty cause (for identity in composition).
+    /// Absence of a cause. Combining it with another cause leaves that cause unchanged.
     | Empty;
 
 implement<E> Cause<E> {
-    /// Create from a single error.
+    /// Creates a single `Fail` leaf.
+    ///
+    /// @param error Typed failure retained by the tree.
     public fn fail(error: E) -> Cause<E> {
         Fail(error)
     }
 
-    /// Create from a defect.
+    /// Creates a `Die` leaf without panicking or capturing a backtrace.
+    ///
+    /// @param message Description of the unexpected fault.
     public fn die(message: Text) -> Cause<E> {
         Die(DefectInfo.new(message))
     }
 
-    /// Check if this cause is empty.
+    /// Tests whether the root is `Empty` without examining any children.
     public pure fn is_empty(&self) -> Bool {
         match self {
             Empty => true,
@@ -1028,7 +1061,8 @@ implement<E> Cause<E> {
         }
     }
 
-    /// Get all errors in the cause (flattened).
+    /// Formats each `Fail` leaf as `Text` using `Display`, from left to right.
+    /// The returned list omits defects and is empty if the tree contains no `Fail`.
     public fn failures(&self) -> List<Text>
     where E: Display
     {
@@ -1056,7 +1090,8 @@ implement<E> Cause<E> {
         }
     }
 
-    /// Get all defects in the cause.
+    /// Clones each `Die` record into a list from left to right. The list omits expected
+    /// failures and is empty if the tree contains no `Die`.
     public fn defects(&self) -> List<DefectInfo> {
         let mut result = List.new();
         self.collect_defects(&mut result);
@@ -1080,14 +1115,20 @@ implement<E> Cause<E> {
         }
     }
 
-    /// Combine two causes sequentially (first caused second).
+    /// Records two causes in order as `Then`. If either cause is `Empty`, returns
+    /// the other cause directly.
+    ///
+    /// @param other Later cause, placed on the right.
     public fn then(self, other: Cause<E>) -> Cause<E> {
         if self.is_empty() { return other; }
         if other.is_empty() { return self; }
         Then(Heap.new(self), Heap.new(other))
     }
 
-    /// Combine two causes in parallel (independent errors).
+    /// Groups independent causes as `Both`. If either cause is `Empty`, returns the
+    /// other cause directly. Combining causes does not schedule work.
+    ///
+    /// @param other Independent cause, placed on the right.
     public fn both(self, other: Cause<E>) -> Cause<E> {
         if self.is_empty() { return other; }
         if other.is_empty() { return self; }
@@ -1100,7 +1141,10 @@ implement<E> Cause<E> {
         replace(slot, empty)
     }
 
-    /// Transform failures from left to right, preserving the shape of the cause.
+    /// Transforms expected failures from left to right while preserving the tree's
+    /// structure, defects and empty nodes.
+    ///
+    /// @param f Receives each `Fail` payload by value and produces its replacement.
     public fn map_error<F, O: fn(E) -> F>(self, f: O) -> Cause<F> {
         match self {
             Fail(error) => Cause.Fail(f(error)),
@@ -1145,27 +1189,17 @@ implement<E: Clone> Clone for Cause<E> {
 // Spec: improvements.md §16 - Validated<E, A>
 // =============================================================================
 
-/// Validated result that accumulates all errors instead of short-circuiting.
+/// A validation outcome that can report several errors for one input.
+/// Use [zip_with](#Validated.zip_with) to combine independent checks and collect
+/// both sets of errors. Use [and_then](#Validated.and_then) when a later check
+/// needs the value produced by an earlier one.
 ///
-
-/// Unlike Result which stops at first error, Validated collects ALL errors.
-/// Perfect for validation scenarios where you want to report all problems.
-///
-
-/// # Example
-/// ```verum
-/// let validated = Validated.validate_all([
-///  validate_name(form.name),
-///  validate_email(form.email),
-///  validate_age(form.age),
-/// ]);
-/// match validated {
-///  Valid(data) => save(data),
-///  Invalid(errors) => show_errors(errors),
-/// }
-/// ```
+/// A failed check may have no diagnostics. Use [is_invalid](#Validated.is_invalid)
+/// to test for failure even when the error list is empty.
 public type Validated<E, A> is
+    /// The value accepted by the check.
     | Valid(A)
+    /// A failed check with zero or more errors in reporting order.
     | Invalid(List<E>);
 
 fn map_owned<T, U, F: fn(T) -> U>(items: List<T>, f: F) -> List<U> {
@@ -1177,22 +1211,28 @@ fn map_owned<T, U, F: fn(T) -> U>(items: List<T>, f: F) -> List<U> {
 }
 
 implement<E, A> Validated<E, A> {
-    /// Create a valid result.
+    /// Records a successful validation.
+    ///
+    /// @param value Value accepted by the check.
     public fn valid(value: A) -> Validated<E, A> {
         Valid(value)
     }
 
-    /// Create an invalid result with single error.
+    /// Records a failed validation with a single error.
+    ///
+    /// @param error Reason the input failed validation.
     public fn invalid(error: E) -> Validated<E, A> {
         Invalid([error])
     }
 
-    /// Create an invalid result with multiple errors.
+    /// Records a failed validation with the supplied errors in their original order.
+    ///
+    /// @param errors Reasons for the failure. An empty list still produces `Invalid`.
     public fn invalid_all(errors: List<E>) -> Validated<E, A> {
         Invalid(errors)
     }
 
-    /// Check if valid.
+    /// Returns `true` when the check produced a `Valid` value.
     public fn is_valid(&self) -> Bool {
         match self {
             Valid(_) => true,
@@ -1200,12 +1240,13 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Check if invalid.
+    /// Tests for the `Invalid` variant without inspecting the error list.
     public fn is_invalid(&self) -> Bool {
         !self.is_valid()
     }
 
-    /// Get errors (empty list if valid).
+    /// Clones the list of errors on `Invalid` or returns an empty list on `Valid`.
+    /// Use `is_invalid` to check the outcome without cloning.
     public fn errors(&self) -> List<E>
     where E: Clone {
         match self {
@@ -1214,7 +1255,9 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Map the success value.
+    /// Transforms the accepted value, preserving all errors on failure.
+    ///
+    /// @param f Takes the payload by value only on `Valid`.
     public fn map<B, F: fn(A) -> B>(self, f: F) -> Validated<E, B> {
         match self {
             Valid(a) => Valid(f(a)),
@@ -1222,7 +1265,9 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Map the error type.
+    /// Transforms every error in order and leaves an accepted value unchanged.
+    ///
+    /// @param f Takes one error at a time and returns its replacement.
     public fn map_errors<F, O: fn(E) -> F>(self, f: O) -> Validated<F, A> {
         match self {
             Valid(a) => Valid(a),
@@ -1230,7 +1275,9 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Convert from Result.
+    /// Converts `Ok` to `Valid` and `Err` to `Invalid` with a single error.
+    ///
+    /// @param result Outcome of the fallible operation.
     public fn from_result(result: Result<A, E>) -> Validated<E, A> {
         match result {
             Ok(a) => Valid(a),
@@ -1238,7 +1285,7 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Convert to Result.
+    /// Returns the accepted value in `Ok` or the entire list of errors in `Err`.
     public fn to_result(self) -> Result<A, List<E>> {
         match self {
             Valid(a) => Ok(a),
@@ -1246,11 +1293,11 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Combine with another Validated using applicative semantics.
+    /// Combines the two values only if both checks succeed. Otherwise returns all
+    /// errors, with this check's errors first. Successful values are discarded on failure.
     ///
-
-    /// If both are valid, combines values with the function.
-    /// If either or both are invalid, accumulates all errors.
+    /// @param other Independent check whose errors follow those of the first check.
+    /// @param f Receives both accepted values in input order, once on joint success.
     public fn zip_with<B, C, F: fn(A, B) -> C>(
         self,
         other: Validated<E, B>,
@@ -1264,7 +1311,10 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Keep the second value when both are valid and accumulate errors in input order.
+    /// Keeps the second value when both checks succeed. Otherwise returns every
+    /// error from this check followed by every error from `other`.
+    ///
+    /// @param other Already evaluated second check, included even if the first failed.
     public fn and<B>(self, other: Validated<E, B>) -> Validated<E, B> {
         match self {
             Valid(_) => other,
@@ -1275,7 +1325,10 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Sequential validation - short-circuits on first invalid.
+    /// Runs a dependent check on success. The first `Invalid` skips the next check
+    /// and retains its full list of errors.
+    ///
+    /// @param f Takes the accepted value and returns the next validation outcome.
     public fn and_then<B, F: fn(A) -> Validated<E, B>>(self, f: F) -> Validated<E, B> {
         match self {
             Valid(a) => f(a),
@@ -1283,29 +1336,39 @@ implement<E, A> Validated<E, A> {
         }
     }
 
-    /// Validate all items, accumulating errors.
+    /// Collects all values in order if every check succeeds. Any `Invalid` discards
+    /// the successes and returns `Invalid` with all errors in input order, even if
+    /// there are no errors to report. Empty input succeeds with an empty list.
+    ///
+    /// @param items Independent validation outcomes in the desired reporting order.
     public fn validate_all(items: List<Validated<E, A>>) -> Validated<E, List<A>>
     where E: Clone, A: Clone {
         let mut values: List<A> = List.new();
         let mut all_errors: List<E> = List.new();
+        let mut saw_invalid = false;
 
         for item in items {
             match item {
                 Valid(a) => values.push(a),
                 Invalid(errors) => {
+                    saw_invalid = true;
                     for error in errors { all_errors.push(error); }
                 },
             }
         }
 
-        if all_errors.is_empty() {
-            Valid(values)
-        } else {
+        if saw_invalid {
             Invalid(all_errors)
+        } else {
+            Valid(values)
         }
     }
 
-    /// Traverse a list with a validating function.
+    /// Validates every item in order, continuing after failures. Returns all accepted
+    /// values if every check succeeds, or all errors in order if any check fails.
+    ///
+    /// @param items Inputs to check. An empty list succeeds with an empty list.
+    /// @param f Takes each item by value. Even an `Invalid` with no errors fails the traversal.
     public fn traverse<B, F: fn(A) -> Validated<E, B>>(
         items: List<A>,
         f: F
@@ -1314,7 +1377,11 @@ implement<E, A> Validated<E, A> {
         Validated.validate_all(map_owned(items, f))
     }
 
-    /// Sequence a list of Validated into Validated of list.
+    /// Combines checks in input order using [validate_all](#Validated.validate_all).
+    /// Returns all values on success. A failed check keeps the combined result
+    /// invalid even if no check supplies a diagnostic.
+    ///
+    /// @param items Outcomes whose values or errors are collected in order.
     public fn sequence(items: List<Validated<E, A>>) -> Validated<E, List<A>>
     where E: Clone, A: Clone {
         Validated.validate_all(items)
@@ -1323,7 +1390,7 @@ implement<E, A> Validated<E, A> {
 
 implement<E, A> Validated<E, A>
 where A: Default {
-    /// Get value or default.
+    /// Extracts the accepted value or discards all errors and calls `A.default()`.
     public fn value_or_default(self) -> A {
         match self {
             Valid(a) => a,
@@ -1363,23 +1430,20 @@ implement<E: Debug, A: Debug> Debug for Validated<E, A> {
 // Transposition Functions
 // =============================================================================
 
-/// Transpose Result<Maybe<T>, E> to Maybe<Result<T, E>>.
+/// Moves optionality outside the result. `Ok(None)` becomes `None`, while a
+/// present value or an error becomes `Some` containing the corresponding result.
+/// The inverse operation is [transpose_maybe](#transpose_maybe).
 ///
-
-/// This is a standalone function because Verum does not support
-/// specialized impl blocks (e.g., `implement<T, E> Result<Maybe<T>, E>`).
+/// @param result Fallible operation with an optional success value.
 ///
-
 /// # Example
 /// ```verum
 /// let x: Result<Maybe<Int>, Text> = Ok(Some(42));
 /// assert_eq(transpose_result(x), Some(Ok(42)));
 ///
-
 /// let y: Result<Maybe<Int>, Text> = Ok(None);
 /// assert_eq(transpose_result(y), None);
 ///
-
 /// let z: Result<Maybe<Int>, Text> = Err("error");
 /// assert_eq(transpose_result(z), Some(Err("error")));
 /// ```
@@ -1395,19 +1459,20 @@ public fn transpose_result<T, E>(result: Result<Maybe<T>, E>) -> Maybe<Result<T,
     }
 }
 
-/// Transpose Maybe<Result<T, E>> to Result<Maybe<T>, E>.
+/// Moves failure outside the optional value. `None` becomes `Ok(None)`, a present
+/// success becomes `Ok(Some(value))` and a present error becomes `Err(error)`.
+/// The inverse operation is [transpose_result](#transpose_result).
 ///
-
+/// @param maybe Optional outcome of a fallible operation.
+///
 /// # Example
 /// ```verum
 /// let x: Maybe<Result<Int, Text>> = Some(Ok(42));
 /// assert_eq(transpose_maybe(x), Ok(Some(42)));
 ///
-
 /// let y: Maybe<Result<Int, Text>> = None;
 /// assert_eq(transpose_maybe(y), Ok(None));
 ///
-
 /// let z: Maybe<Result<Int, Text>> = Some(Err("error"));
 /// assert_eq(transpose_maybe(z), Err("error"));
 /// ```
@@ -1427,9 +1492,13 @@ public fn transpose_maybe<T, E>(maybe: Maybe<Result<T, E>>) -> Result<Maybe<T>, 
 // Collection Utilities for Result
 // =============================================================================
 
-/// Collects the successful values in source order. Stops on the first error.
-/// The cursor transfers each result and the remaining cursor together.
+/// Collects successes in order. On the first error, discards earlier successes,
+/// drops the remaining cursor without requesting another item and returns that
+/// error. An empty cursor yields `Ok` with an empty list.
 ///
+/// @param iter Consuming iterator of results. Each step supplies the next cursor.
+///
+/// # Example
 /// ```verum
 /// let results: List<Result<Int, Text>> = [Ok(1), Ok(2), Ok(3)];
 /// assert_eq(collect_results(results.into_iter()), Ok([1, 2, 3]));
@@ -1455,8 +1524,12 @@ public fn collect_results<T, E, I: ConsumingIterator<Item = Result<T, E>>>(mut i
     Ok(collected)
 }
 
-/// Consumes the cursor and partitions its results in source order.
+/// Consumes every result and returns two lists, successes first and errors second.
+/// Each list retains its input order. The original interleaving is lost.
 ///
+/// @param iter Cursor to exhaust, including items after any error.
+///
+/// # Example
 /// ```verum
 /// let results: List<Result<Int, Text>> = [Ok(1), Err("a"), Ok(2), Err("b")];
 /// let (oks, errs) = partition_results(results.into_iter());
