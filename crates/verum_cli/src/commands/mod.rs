@@ -43,6 +43,7 @@ pub mod config;
 pub mod cubical;
 pub mod dap;
 pub mod deps;
+pub mod developer;
 pub mod arch;
 pub mod diagnose;
 pub mod diff_tiers;

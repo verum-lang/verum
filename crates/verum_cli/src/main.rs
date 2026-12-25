@@ -49,7 +49,14 @@ mod deferred_commands;
 #[path = "../tests/fixtures/test_worker_commands.rs"]
 mod test_worker_commands;
 
+use commands::developer::{DeveloperTool, PinnedRuntime};
 use error::{CliError, Result};
+
+/// Only the public launcher can identify the current process as the runtime.
+fn current_runtime() -> Result<PinnedRuntime> {
+    let path = std::env::current_exe().map_err(|e| CliError::Custom(e.to_string()))?;
+    Ok(PinnedRuntime::from_absolute(path)?)
+}
 
 #[derive(Parser)]
 #[clap(
@@ -3843,22 +3850,22 @@ fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()
             commands::file::repl(preload.as_ref().map(|s| s.as_str()), skip_verify)
         }
         Commands::Studio { workspace, host, port, public_origins, token, codex, agy, proof } => {
-            let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Custom(e.to_string()))?;
-            let verum = std::env::current_exe().map_err(|e| CliError::Custom(e.to_string()))?;
-            let options = verum_workbench::server::ServeOptions {
-                host: verum_common::Text::from(host),
+            DeveloperTool::Studio {
+                runtime: current_runtime()?,
+                workspace,
+                port,
+                codex,
+                agy,
+                proof,
+                host: Text::from(host),
                 public_origins: public_origins
                     .into_iter()
                     .filter(|s| !s.trim().is_empty())
-                    .map(verum_common::Text::from)
+                    .map(Text::from)
                     .collect(),
-                token: token
-                    .filter(|s| !s.trim().is_empty())
-                    .map(verum_common::Text::from),
-            };
-            runtime.block_on(verum_workbench::server::serve_with_options(verum_workbench::Config {
-                workspace, port, codex, proof, verum,
-            }, commands::lsp::release_library()?, agy, options)).map_err(|e| CliError::Custom(e.to_string()))
+                token: token.filter(|s| !s.trim().is_empty()).map(Text::from),
+            }
+            .run()
         },
         Commands::LocalVerbose(LocalVerboseCommands::Version { verbose }) => {
             commands::version::execute(verbose)
@@ -4147,7 +4154,7 @@ fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()
                     ));
                 }
             };
-            commands::dap::execute(transport_mode)
+            DeveloperTool::Dap(transport_mode).run()
         }
         Commands::Lsp {
             transport,
@@ -4172,7 +4179,11 @@ fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()
                     ));
                 }
             };
-            commands::lsp::execute(transport_mode)
+            DeveloperTool::Lsp {
+                transport: transport_mode,
+                runtime: None,
+            }
+            .run()
         }
         Commands::ProofDraft {
             theorem,

@@ -367,7 +367,17 @@ impl Session {
         library: Option<std::sync::Arc<verum_lsp::library_metadata::LibraryMetadata>>,
         formatter: Option<PathBuf>,
     ) -> Result<Self> {
-        let (service, socket) = verum_lsp::service::service_with_library(library);
+        // The installed CLI supplies a native absolute path. Keep it out of
+        // JSON, which cannot represent every OS path. Standalone embedders
+        // may still explicitly request a client-configured formatter.
+        let (runtime, formatter) = match formatter {
+            Some(path) if path.is_absolute() => (
+                Some(verum_lsp::lsp_config::PinnedRuntime::from_absolute(path)?),
+                None,
+            ),
+            other => (None, other),
+        };
+        let (service, socket) = verum_lsp::service::service_with_runtime(library, runtime);
         tokio::spawn(async move {
             let (mut incoming, mut outgoing) = socket.split();
             while let Some(request) = incoming.next().await {

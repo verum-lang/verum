@@ -12,8 +12,10 @@
 //! to work even when the client sends no init options.
 
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::Duration;
+use verum_common::Maybe;
 
 /// Validation mode requested by the client — caps per-call SMT latency.
 ///
@@ -201,18 +203,14 @@ pub struct LspConfig {
     pub lint_enabled: bool,
     /// Optional `--profile NAME` override forwarded to the linter.
     pub lint_profile: Option<String>,
-    /// Path to the `verum` binary. `None` resolves to PATH lookup.
+    /// Linter override for client-configured services. A pinned host supplies
+    /// its own absolute executable for the full session.
     pub lint_binary: Option<std::path::PathBuf>,
 
     // ── Format integration ──────────────────────────────────────────────
-    /// Whether `verum fmt` is the source of truth for
-    /// `textDocument/formatting`. Default is `true`; flip to
-    /// `false` to fall back to the in-LSP formatter.
+    /// Whether CLI formatting is enabled for this session.
     pub fmt_enabled: bool,
-    /// Path to the `verum` binary used for formatting. `None`
-    /// resolves to PATH lookup; a separate setting from
-    /// `lint_binary` lets one editor experiment with a custom
-    /// formatter while keeping the canonical linter.
+    /// Unpinned clients may select a formatter independently of the linter.
     pub fmt_binary: Option<std::path::PathBuf>,
 }
 
@@ -363,6 +361,33 @@ impl LspConfig {
     }
 }
 
+/// Runtime selected by the host, never by a workspace or JSON-RPC message.
+/// The host verifies the installation. This type preserves its native path
+/// and rejects names that could be resolved against PATH or the current dir.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinnedRuntime(PathBuf);
+
+impl PinnedRuntime {
+    pub fn from_absolute(path: PathBuf) -> std::io::Result<Self> {
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "The Verum runtime must have an absolute executable path",
+            ));
+        }
+        Ok(Self(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bind(&self, cfg: &mut LspConfig) {
+        cfg.fmt_binary = Some(self.0.clone());
+        cfg.lint_binary = Some(self.0.clone());
+    }
+}
+
 /// Thread-safe shared view for components that read the config.
 ///
 /// Uses `RwLock` so concurrent reads (every hover / validate call) are
@@ -371,11 +396,41 @@ impl LspConfig {
 #[derive(Debug, Default)]
 pub struct SharedLspConfig {
     inner: RwLock<LspConfig>,
+    runtime: Maybe<PinnedRuntime>,
 }
 
 impl SharedLspConfig {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Pin formatter and linter for the session without a global override.
+    pub fn for_runtime(runtime: PinnedRuntime) -> Self {
+        let mut config = LspConfig::default();
+        runtime.bind(&mut config);
+        Self {
+            inner: RwLock::new(config),
+            runtime: Some(runtime),
+        }
+    }
+
+    /// Project only the values needed to start a child. No lock is retained
+    /// across process I/O and no unrelated settings are copied.
+    pub fn fmt_settings(&self) -> crate::cli_format::FmtSettings {
+        let cfg = self.inner.read().expect("lsp config poisoned");
+        crate::cli_format::FmtSettings {
+            enabled: cfg.fmt_enabled,
+            binary: cfg.fmt_binary.clone(),
+        }
+    }
+
+    pub fn lint_settings(&self) -> crate::lint_diagnostics::LintSettings {
+        let cfg = self.inner.read().expect("lsp config poisoned");
+        crate::lint_diagnostics::LintSettings {
+            enabled: cfg.lint_enabled,
+            profile: cfg.lint_profile.clone(),
+            binary: cfg.lint_binary.clone(),
+        }
     }
 
     /// Snapshot the current config — cheap; clones once.
@@ -387,10 +442,16 @@ impl SharedLspConfig {
     pub fn apply_json(&self, opts: &serde_json::Value) {
         let mut guard = self.inner.write().expect("lsp config poisoned");
         guard.apply_json(opts);
+        if let Some(runtime) = &self.runtime {
+            runtime.bind(&mut guard);
+        }
     }
 
-    /// Replace the entire config (used by tests).
-    pub fn set(&self, cfg: LspConfig) {
+    /// Replace editor settings without replacing the host's choice of runtime.
+    pub fn set(&self, mut cfg: LspConfig) {
+        if let Some(runtime) = &self.runtime {
+            runtime.bind(&mut cfg);
+        }
         *self.inner.write().expect("lsp config poisoned") = cfg;
     }
 }

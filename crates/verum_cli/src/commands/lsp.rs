@@ -12,11 +12,18 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tower_lsp::Server;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-fn build_verum_service() -> Result<(
+use verum_lsp::lsp_config::PinnedRuntime;
+
+fn build_verum_service(
+    executable: Option<PinnedRuntime>,
+) -> Result<(
     tower_lsp::LspService<verum_lsp::Backend>,
     tower_lsp::ClientSocket,
 )> {
-    Ok(verum_lsp::service::service_with_library(release_library()?))
+    Ok(verum_lsp::service::service_with_runtime(
+        release_library()?,
+        executable,
+    ))
 }
 
 pub(crate) fn release_library()
@@ -43,9 +50,10 @@ pub(crate) fn release_library()
                 if bytes.is_empty() {
                     return Ok(library);
                 }
-                library.with_sources(verum_lsp::library_source::LibrarySources::new(bytes, |path| {
-                    get_embedded_stdlib()?.get_file(path)
-                }))
+                library.with_sources(verum_lsp::library_source::LibrarySources::new(
+                    bytes,
+                    |path| get_embedded_stdlib()?.get_file(path),
+                ))
             })
             .map(Some)
             .map_err(|error| error.to_string())
@@ -62,11 +70,8 @@ pub enum Transport {
     Pipe,
 }
 
-/// Execute LSP server command
-///
-/// This function starts the Verum Language Server using the specified transport.
-/// It delegates all LSP protocol handling to the `verum_lsp` crate.
-pub fn execute(transport: Transport) -> Result<()> {
+/// Start the selected transport with the host's runtime policy.
+pub(super) fn serve(transport: Transport, executable: Option<PinnedRuntime>) -> Result<()> {
     ui::info("Starting Verum Language Server");
 
     // Surface inert manifest [lsp] section. The CLI's LspConfig
@@ -110,35 +115,25 @@ pub fn execute(transport: Transport) -> Result<()> {
         }
     }
 
-    match transport {
-        Transport::Stdio => {
-            ui::debug("Using stdio transport");
-            run_stdio_server()
-        }
-        Transport::Socket(port) => {
-            ui::debug(&format!("Using TCP socket on port {}", port));
-            run_socket_server(port)
-        }
-        Transport::Pipe => {
-            ui::debug("Using named pipe transport");
-            run_pipe_server()
-        }
-    }
-}
-
-/// Run LSP server with stdio transport using the verum_lsp crate
-fn run_stdio_server() -> Result<()> {
-    // Initialize logging to a file for debugging (don't use stdout/stderr as they're used by LSP)
     init_logging();
-
-    // Create and run the async runtime
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| CliError::Custom(format!("Failed to create async runtime: {}", e)))?;
-
-    runtime.block_on(run_lsp_server())?;
-
+    match transport {
+        Transport::Stdio => {
+            ui::debug("Using stdio transport");
+            runtime.block_on(run_lsp_server(executable))?;
+        }
+        Transport::Socket(port) => {
+            ui::debug(&format!("Using TCP socket on port {}", port));
+            runtime.block_on(run_lsp_server_socket(port, executable));
+        }
+        Transport::Pipe => {
+            ui::debug("Using named pipe transport");
+            runtime.block_on(run_lsp_server_pipe(executable));
+        }
+    }
     ui::info("Verum Language Server stopped");
     Ok(())
 }
@@ -164,10 +159,10 @@ fn init_logging() {
 }
 
 /// Run the LSP server asynchronously
-async fn run_lsp_server() -> Result<()> {
+async fn run_lsp_server(executable: Option<PinnedRuntime>) -> Result<()> {
     tracing::info!("Starting Verum Language Server via CLI");
 
-    let (service, socket) = build_verum_service()?;
+    let (service, socket) = build_verum_service(executable)?;
 
     Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
         .serve(service)
@@ -177,27 +172,8 @@ async fn run_lsp_server() -> Result<()> {
     Ok(())
 }
 
-/// Run LSP server with TCP socket transport
-fn run_socket_server(port: u16) -> Result<()> {
-    // Initialize logging to a file for debugging
-    init_logging();
-
-    // Create and run the async runtime
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Custom(format!("Failed to create async runtime: {}", e)))?;
-
-    runtime.block_on(async {
-        run_lsp_server_socket(port).await;
-    });
-
-    ui::info("Verum Language Server stopped");
-    Ok(())
-}
-
 /// Run the LSP server asynchronously with TCP socket transport
-async fn run_lsp_server_socket(port: u16) {
+async fn run_lsp_server_socket(port: u16, executable: Option<PinnedRuntime>) {
     tracing::info!("Starting Verum Language Server on TCP port {}", port);
 
     // Bind to localhost
@@ -228,10 +204,11 @@ async fn run_lsp_server_socket(port: u16) {
         };
 
         // Handle each connection in a separate task
+        let host = executable.clone();
         tokio::spawn(async move {
             tracing::info!("Handling LSP client from {}", addr);
 
-            if let Err(e) = handle_lsp_connection(stream).await {
+            if let Err(e) = handle_lsp_connection(stream, host).await {
                 tracing::error!("Error handling connection from {}: {}", addr, e);
             }
 
@@ -241,42 +218,25 @@ async fn run_lsp_server_socket(port: u16) {
 }
 
 /// Handle a single LSP connection over a stream
-async fn handle_lsp_connection<S>(stream: S) -> std::io::Result<()>
+async fn handle_lsp_connection<S>(
+    stream: S,
+    executable: Option<PinnedRuntime>,
+) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (read, write) = tokio::io::split(stream);
 
-    let (service, socket) = build_verum_service().map_err(std::io::Error::other)?;
+    let (service, socket) = build_verum_service(executable).map_err(std::io::Error::other)?;
 
     Server::new(read, write, socket).serve(service).await;
 
     Ok(())
 }
 
-/// Run LSP server with named pipe transport
-#[cfg(unix)]
-fn run_pipe_server() -> Result<()> {
-    // Initialize logging to a file for debugging
-    init_logging();
-
-    // Create and run the async runtime
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Custom(format!("Failed to create async runtime: {}", e)))?;
-
-    runtime.block_on(async {
-        run_lsp_server_pipe().await;
-    });
-
-    ui::info("Verum Language Server stopped");
-    Ok(())
-}
-
 /// Run the LSP server asynchronously with Unix domain socket (named pipe) transport
 #[cfg(unix)]
-async fn run_lsp_server_pipe() {
+async fn run_lsp_server_pipe(executable: Option<PinnedRuntime>) {
     use std::fs;
     use tokio::net::UnixListener;
 
@@ -333,10 +293,11 @@ async fn run_lsp_server_pipe() {
         };
 
         // Handle each connection in a separate task
+        let host = executable.clone();
         tokio::spawn(async move {
             tracing::info!("Handling LSP client from {:?}", addr);
 
-            if let Err(e) = handle_lsp_pipe_connection(stream).await {
+            if let Err(e) = handle_lsp_connection(stream, host).await {
                 tracing::error!("Error handling connection from {:?}: {}", addr, e);
             }
 
@@ -345,43 +306,9 @@ async fn run_lsp_server_pipe() {
     }
 }
 
-/// Handle a single LSP connection over a Unix domain socket
-#[cfg(unix)]
-async fn handle_lsp_pipe_connection(stream: tokio::net::UnixStream) -> std::io::Result<()> {
-    let (read, write) = tokio::io::split(stream);
-
-    let (service, socket) = build_verum_service().map_err(std::io::Error::other)?;
-
-    Server::new(read, write, socket).serve(service).await;
-
-    Ok(())
-}
-
-/// Run LSP server with named pipe transport (Windows)
-#[cfg(windows)]
-fn run_pipe_server() -> Result<()> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    // Initialize logging to a file for debugging
-    init_logging();
-
-    // Create and run the async runtime
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::Custom(format!("Failed to create async runtime: {}", e)))?;
-
-    runtime.block_on(async {
-        run_lsp_server_pipe_windows().await;
-    });
-
-    ui::info("Verum Language Server stopped");
-    Ok(())
-}
-
 /// Run the LSP server asynchronously with Windows named pipe transport
 #[cfg(windows)]
-async fn run_lsp_server_pipe_windows() {
+async fn run_lsp_server_pipe(executable: Option<PinnedRuntime>) {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let pipe_name = r"\\.\pipe\verum-lsp";
@@ -415,26 +342,13 @@ async fn run_lsp_server_pipe_windows() {
         tracing::info!("Client connected to named pipe");
 
         // Handle the connection in a separate task
+        let host = executable.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_lsp_pipe_connection_windows(server).await {
+            if let Err(e) = handle_lsp_connection(server, host).await {
                 tracing::error!("Error handling named pipe connection: {}", e);
             }
 
             tracing::info!("Named pipe client disconnected");
         });
     }
-}
-
-/// Handle a single LSP connection over a Windows named pipe
-#[cfg(windows)]
-async fn handle_lsp_pipe_connection_windows(
-    stream: tokio::net::windows::named_pipe::NamedPipeServer,
-) -> std::io::Result<()> {
-    let (read, write) = tokio::io::split(stream);
-
-    let (service, socket) = build_verum_service().map_err(std::io::Error::other)?;
-
-    Server::new(read, write, socket).serve(service).await;
-
-    Ok(())
 }

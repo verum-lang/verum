@@ -261,7 +261,15 @@ impl Backend {
         client: Client,
         library: Option<Arc<crate::library_metadata::LibraryMetadata>>,
     ) -> Self {
-        let config = Arc::new(SharedLspConfig::new());
+        Self::with_config(client, library, SharedLspConfig::new())
+    }
+
+    pub(crate) fn with_config(
+        client: Client,
+        library: Option<Arc<crate::library_metadata::LibraryMetadata>>,
+        config: SharedLspConfig,
+    ) -> Self {
+        let config = Arc::new(config);
         let project = Arc::new(parking_lot::Mutex::new(
             crate::project_context::ProjectContext::with_library(library.clone()),
         ));
@@ -773,17 +781,6 @@ impl Backend {
             return Some(false);
         }
         None
-    }
-
-    /// Resolve the active formatter settings from the shared LSP
-    /// config. Used by the `textDocument/formatting` handler to
-    /// route through `verum fmt --stdin`.
-    fn fmt_settings(&self) -> crate::cli_format::FmtSettings {
-        let cfg = self.config.snapshot();
-        crate::cli_format::FmtSettings {
-            enabled: cfg.fmt_enabled,
-            binary: cfg.fmt_binary.clone(),
-        }
     }
 }
 
@@ -1465,7 +1462,7 @@ impl LanguageServer for Backend {
         };
         let filename = uri.to_file_path().ok().map(|p| p.display().to_string());
         let formatted =
-            crate::cli_format::format_via_cli(&text, &self.fmt_settings(), filename.as_deref())
+            crate::cli_format::format_via_cli(&text, &self.config.fmt_settings(), filename.as_deref())
                 .await
                 .map_err(|cause| {
                     let mut error = tower_lsp::jsonrpc::Error::internal_error();

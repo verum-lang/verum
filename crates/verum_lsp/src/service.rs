@@ -53,7 +53,21 @@ pub fn service() -> (LspService<Backend>, tower_lsp::ClientSocket) {
 pub fn service_with_library(
     library: Option<std::sync::Arc<crate::library_metadata::LibraryMetadata>>,
 ) -> (LspService<Backend>, tower_lsp::ClientSocket) {
-    LspService::build(move |client| Backend::with_library(client, library.clone()))
+    service_with_runtime(library, None)
+}
+
+/// Host-selected sessions use the supplied native executable even after
+/// client reconfiguration. None retains independently configured clients.
+pub fn service_with_runtime(
+    library: Option<std::sync::Arc<crate::library_metadata::LibraryMetadata>>,
+    runtime: Option<crate::lsp_config::PinnedRuntime>,
+) -> (LspService<Backend>, tower_lsp::ClientSocket) {
+    LspService::build(move |client| {
+        let config = runtime
+            .map(crate::lsp_config::SharedLspConfig::for_runtime)
+            .unwrap_or_default();
+        Backend::with_config(client, library, config)
+    })
         .custom_method("verum/stdlibSource", boxed_handler!(handle_stdlib_source, serde_json::Value))
         .custom_method(
             "verum/validateRefinement",

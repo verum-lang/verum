@@ -226,7 +226,7 @@ impl Checks {
         project: tokio::sync::OwnedMutexGuard<()>,
     ) {
         self.diagnostic_generation.send_replace(None);
-        let settings = self.lint_settings();
+        let settings = self.config.lint_settings();
         let mut pending = List::new();
         for uri in self.refresh_dependency_diagnostics() {
             if let Some(snapshot) = self.documents.diagnostic_snapshot(&uri) {
@@ -412,16 +412,6 @@ impl Checks {
             .is_ok_and(|text| text == snapshot.text)
     }
 
-    /// Resolve the active lint settings from the shared LSP config.
-    fn lint_settings(&self) -> LintSettings {
-        let cfg = self.config.snapshot();
-        LintSettings {
-            enabled: cfg.lint_enabled,
-            profile: cfg.lint_profile.clone(),
-            binary: cfg.lint_binary.clone(),
-        }
-    }
-
     /// Each invocation of `verum lint --inspect` covers a whole root. Group by
     /// the nearest manifest, including separate nested workspaces, and retain
     /// no report across publication generations.
@@ -507,7 +497,7 @@ impl Checks {
                 // No child or filesystem work under this lock. Check both the
                 // wave (settings, dependencies) and the editor's incarnation.
                 let project = self.project_gate.clone().lock_owned().await;
-                if obsolete() || self.lint_settings() != settings {
+                if obsolete() || self.config.lint_settings() != settings {
                     return;
                 }
                 if self.documents.is_current_snapshot(&uri, &snapshot) {
