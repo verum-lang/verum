@@ -1903,8 +1903,7 @@ impl<'s> CompilationPipeline<'s> {
         version_stamp: &(Option<Text>, Option<u64>),
     ) -> crate::meta::MetaContext {
         let mut ctx = crate::meta::MetaContext::new();
-        ctx.target_config = session.target_config().clone();
-        ctx.runtime_info.is_debug = ctx.target_config.debug_assertions;
+        ctx.set_session_target(session);
         ctx.syntax_sources = Some(crate::meta::SyntaxSources::Pipeline(session.syntax_sources()));
         ctx.project_info.git_revision = version_stamp.0.clone();
         ctx.project_info.build_time_unix_ms = version_stamp.1;

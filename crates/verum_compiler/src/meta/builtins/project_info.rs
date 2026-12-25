@@ -312,7 +312,8 @@ fn meta_project_target_os(
         });
     }
     let os = if ctx.project_info.target_os.is_empty() {
-        Text::from(std::env::consts::OS)
+        ctx.target_width()?;
+        ctx.target_config.target_os.clone()
     } else {
         ctx.project_info.target_os.clone()
     };
@@ -331,7 +332,8 @@ fn meta_project_target_arch(
         });
     }
     let arch = if ctx.project_info.target_arch.is_empty() {
-        Text::from(std::env::consts::ARCH)
+        ctx.target_width()?;
+        ctx.target_config.target_arch.clone()
     } else {
         ctx.project_info.target_arch.clone()
     };
@@ -667,7 +669,7 @@ mod tests {
     #[test]
     fn test_target_os_fallback() {
         let mut ctx = create_test_context();
-        // target_os is empty by default, should fall back to host OS
+        // target_os is empty by default, should use the context target
         ctx.project_info.target_os = Text::from("");
         let result = meta_project_target_os(&mut ctx, List::new()).unwrap();
         if let ConstValue::Text(os) = result {

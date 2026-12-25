@@ -288,84 +288,56 @@ pub fn register_builtins(map: &mut BuiltinRegistry) {
 // Target Information (compile-time constants)
 // ============================================================================
 
-/// Get target operating system
-fn meta_target_os(
-    _ctx: &mut MetaContext,
-    _args: List<ConstValue>,
-) -> Result<ConstValue, MetaError> {
-    // Use compile-time cfg to determine OS
-    #[cfg(target_os = "linux")]
-    let os = "linux";
-    #[cfg(target_os = "macos")]
-    let os = "macos";
-    #[cfg(target_os = "windows")]
-    let os = "windows";
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let os = "unknown";
-    Ok(ConstValue::Text(Text::from(os)))
+/// All zero-argument platform queries use the same resolved target layout.
+fn query_width(ctx: &MetaContext, args: &[ConstValue]) -> Result<u16, MetaError> {
+    if !args.is_empty() {
+        return Err(MetaError::ArityMismatch {
+            expected: 0,
+            got: args.len(),
+        });
+    }
+    ctx.target_width()
 }
 
-/// Get target architecture
+fn meta_target_os(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
+    query_width(ctx, &args)?;
+    Ok(ConstValue::Text(ctx.target_config.target_os.clone()))
+}
+
 fn meta_target_arch(
-    _ctx: &mut MetaContext,
-    _args: List<ConstValue>,
+    ctx: &mut MetaContext,
+    args: List<ConstValue>,
 ) -> Result<ConstValue, MetaError> {
-    #[cfg(target_arch = "x86_64")]
-    let arch = "x86_64";
-    #[cfg(target_arch = "aarch64")]
-    let arch = "aarch64";
-    #[cfg(target_arch = "x86")]
-    let arch = "x86";
-    #[cfg(target_arch = "arm")]
-    let arch = "arm";
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "x86",
-        target_arch = "arm"
-    )))]
-    let arch = "unknown";
-    Ok(ConstValue::Text(Text::from(arch)))
+    query_width(ctx, &args)?;
+    Ok(ConstValue::Text(ctx.target_config.target_arch.clone()))
 }
 
-/// Get full target triple
 fn meta_target_triple(
-    _ctx: &mut MetaContext,
-    _args: List<ConstValue>,
+    ctx: &mut MetaContext,
+    args: List<ConstValue>,
 ) -> Result<ConstValue, MetaError> {
-    // Construct a triple from available info
-    let triple = format!(
-        "{}-{}-{}",
-        std::env::consts::ARCH,
-        "unknown", // vendor
-        std::env::consts::OS
-    );
-    Ok(ConstValue::Text(Text::from(triple)))
+    query_width(ctx, &args)?;
+    Ok(ConstValue::Text(ctx.target_name()))
 }
 
-/// Get pointer width in bits
 fn meta_target_pointer_width(
-    _ctx: &mut MetaContext,
-    _args: List<ConstValue>,
+    ctx: &mut MetaContext,
+    args: List<ConstValue>,
 ) -> Result<ConstValue, MetaError> {
-    Ok(ConstValue::Int((std::mem::size_of::<usize>() * 8) as i128))
+    Ok(ConstValue::Int(i128::from(query_width(ctx, &args)?)))
 }
 
-/// Get target endianness
 fn meta_target_endian(
-    _ctx: &mut MetaContext,
-    _args: List<ConstValue>,
+    ctx: &mut MetaContext,
+    args: List<ConstValue>,
 ) -> Result<ConstValue, MetaError> {
-    #[cfg(target_endian = "little")]
-    let endian = "little";
-    #[cfg(target_endian = "big")]
-    let endian = "big";
-    Ok(ConstValue::Text(Text::from(endian)))
+    query_width(ctx, &args)?;
+    Ok(ConstValue::Text(ctx.target_config.target_endian.clone()))
 }
 
 /// Check if target has a specific feature
 fn meta_target_has_feature(
-    _ctx: &mut MetaContext,
+    ctx: &mut MetaContext,
     args: List<ConstValue>,
 ) -> Result<ConstValue, MetaError> {
     if args.len() != 1 {
@@ -377,15 +349,21 @@ fn meta_target_has_feature(
 
     match &args[0] {
         ConstValue::Text(feature) => {
-            // Mirrors meta_target_os / meta_target_arch: read the
-            // compile-time `target_feature` cfg of the compiler host.
-            // `cfg!(target_feature = ...)` requires a literal so the
-            // user's runtime string is matched against a known set.
-            // Unknown/unsupported features fall through to `false` —
-            // safer than over-claiming a feature the host doesn't
-            // actually have. Cross-compilation queries should consult
-            // ProjectInfoData.target_triple via a separate
-            // build-target-aware path (not yet plumbed).
+            // The backend has not yet validated requested CPU flags. Language
+            // cfg features are package switches, not evidence of ISA support.
+            ctx.target_width()?;
+            if !ctx.implicit_native_isa() {
+                #[cfg(feature = "aot")]
+                return ctx.machine_feature(feature.as_str()).map(ConstValue::Bool);
+                #[cfg(not(feature = "aot"))]
+                return Err(MetaError::MetaEvaluationFailed {
+                    message: format!(
+                        "target_has_feature('{feature}') requires verified CPU capabilities for '{}'",
+                        ctx.target_name()
+                    )
+                    .into(),
+                });
+            }
             Ok(ConstValue::Bool(detect_target_feature(feature.as_str())))
         }
         _ => Err(MetaError::TypeMismatch {
@@ -765,45 +743,27 @@ mod tests {
     fn test_target_os() {
         let mut ctx = MetaContext::new();
         let result = meta_target_os(&mut ctx, List::new()).unwrap();
-        // Should return one of the known OS values
-        if let ConstValue::Text(os) = result {
-            assert!(
-                os.as_str() == "linux"
-                    || os.as_str() == "macos"
-                    || os.as_str() == "windows"
-                    || os.as_str() == "unknown"
-            );
-        } else {
-            panic!("Expected Text");
-        }
+        assert_eq!(
+            result,
+            ConstValue::Text(ctx.target_config.target_os.clone())
+        );
     }
 
     #[test]
     fn test_target_arch() {
         let mut ctx = MetaContext::new();
         let result = meta_target_arch(&mut ctx, List::new()).unwrap();
-        if let ConstValue::Text(arch) = result {
-            assert!(
-                arch.as_str() == "x86_64"
-                    || arch.as_str() == "aarch64"
-                    || arch.as_str() == "x86"
-                    || arch.as_str() == "arm"
-                    || arch.as_str() == "unknown"
-            );
-        } else {
-            panic!("Expected Text");
-        }
+        assert_eq!(
+            result,
+            ConstValue::Text(ctx.target_config.target_arch.clone())
+        );
     }
 
     #[test]
     fn test_pointer_width() {
         let mut ctx = MetaContext::new();
         let result = meta_target_pointer_width(&mut ctx, List::new()).unwrap();
-        if let ConstValue::Int(width) = result {
-            assert!(width == 32 || width == 64);
-        } else {
-            panic!("Expected Int");
-        }
+        assert_eq!(result, ConstValue::Int(i128::from(usize::BITS)));
     }
 
     #[test]

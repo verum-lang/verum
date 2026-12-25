@@ -222,6 +222,17 @@ pub struct MetaContext {
     /// intentional capture but also allows accidental capture (M402).
     pub is_transparent: bool,
 
+    /// Normalized platform used by conditional compilation and meta intrinsics.
+    pub target_config: verum_ast::cfg::TargetConfig,
+    /// The original spelling carries details lost in the normalized axes,
+    /// such as deployment versions, ABI aliases and abbreviated triples.
+    session_triple: Maybe<Text>,
+    target_cpu: Maybe<Text>,
+    target_features: Maybe<Text>,
+    /// Materialize target capabilities only on the first ISA query.
+    #[cfg(feature = "aot")]
+    isa: Maybe<verum_common::Shared<verum_vbc::target::TargetCapabilities>>,
+
     // ======== Sandbox Gates ========
     /// `[meta] reflection = false` — hard-disable the reflection
     /// surface (`RequiredContext::MetaTypes`, `CompileDiag`)
@@ -235,9 +246,6 @@ pub struct MetaContext {
     /// reflection cannot be circumvented by individual function
     /// declarations.
     ///
-    /// Target configuration for target-aware compile-time platform intrinsics.
-    pub target_config: verum_ast::cfg::TargetConfig,
-
     /// Default `false` (reflection allowed). Wired through
     /// `MacroExpansionPhase::with_reflection_enabled(false)`.
     pub reflection_disabled: bool,
@@ -313,8 +321,116 @@ impl MetaContext {
             allowlist: AllowlistRegistry::new(),
             is_transparent: false,
             target_config: verum_ast::cfg::TargetConfig::host(),
+            session_triple: None,
+            target_cpu: None,
+            target_features: None,
+            #[cfg(feature = "aot")]
+            isa: None,
             reflection_disabled: false,
         }
+    }
+
+    /// Bind platform queries to the same target as the session's cfg evaluator.
+    pub fn set_session_target(&mut self, session: &crate::Session) {
+        let options = session.options();
+        self.target_config = session.target_config().clone();
+        self.runtime_info.is_debug = self.target_config.debug_assertions;
+        self.session_triple = options.target_triple.clone();
+        self.target_cpu = options.target_cpu.clone();
+        self.target_features = options.target_features.clone();
+        #[cfg(feature = "aot")]
+        {
+            self.isa = None;
+        }
+    }
+
+    /// A known generic pointer layout is independent of runtime availability.
+    /// Some valid triples (e.g. wasm32-unknown-unknown) intentionally lack an OS.
+    pub(super) fn target_width(&self) -> Result<u16, super::MetaError> {
+        let target = &self.target_config;
+        let width = target.target_pointer_width.parse::<u16>().ok();
+        if let Some(width) = width.filter(|width| *width > 0)
+            && matches!(target.target_endian.as_str(), "little" | "big")
+            && !matches!(target.target_arch.as_str(), "" | "unknown")
+        {
+            return Ok(width);
+        }
+        Err(super::MetaError::MetaEvaluationFailed {
+            message: format!(
+                "unresolved target layout for '{}' (arch={}, pointer width={}, endian={})",
+                self.target_name(),
+                target.target_arch,
+                target.target_pointer_width,
+                target.target_endian
+            )
+            .into(),
+        })
+    }
+
+    pub(super) fn target_name(&self) -> Text {
+        self.session_triple
+            .clone()
+            .unwrap_or_else(|| self.target_config.to_string().into())
+    }
+
+    pub(super) fn implicit_native_isa(&self) -> bool {
+        if self.session_triple.is_some()
+            || self.target_cpu.is_some()
+            || self.target_features.is_some()
+        {
+            return false;
+        }
+        self.matches_isa_target(&verum_ast::cfg::TargetConfig::host())
+    }
+
+    fn matches_isa_target(&self, selected: &verum_ast::cfg::TargetConfig) -> bool {
+        // A caller can also supply a TargetConfig directly, outside a Session.
+        // Language cfg features and optimization settings are independent of ISA.
+        let target = &self.target_config;
+        target.target_arch == selected.target_arch
+            && target.target_os == selected.target_os
+            && target.target_family == selected.target_family
+            && target.target_vendor == selected.target_vendor
+            && target.target_env == selected.target_env
+            && target.target_pointer_width == selected.target_pointer_width
+            && target.target_endian == selected.target_endian
+    }
+
+    /// A package feature cannot enable an instruction set. Only the selected
+    /// LLVM machine can interpret the CPU defaults, overrides and dependencies.
+    #[cfg(feature = "aot")]
+    pub(super) fn machine_feature(&mut self, feature: &str) -> Result<bool, super::MetaError> {
+        use verum_ast::cfg::TargetConfig;
+        use verum_codegen::llvm::target_settings::TargetSettings;
+        let selected = self
+            .session_triple
+            .as_deref()
+            .map_or_else(TargetConfig::host, TargetConfig::for_target);
+        let name = self.target_name();
+        let error = |reason: &str| super::MetaError::MetaEvaluationFailed {
+            message: format!("target_has_feature('{feature}') for '{name}': {reason}").into(),
+        };
+        if !self.matches_isa_target(&selected) {
+            return Err(error("target differs from the configured session"));
+        }
+        if let Some(facts) = &self.isa {
+            return Ok(facts.has_feature(feature));
+        }
+        let facts = TargetSettings::resolve(
+            self.session_triple.as_deref(),
+            self.target_cpu.as_deref(),
+            self.target_features.as_deref(),
+        )
+        .and_then(|settings| settings.capabilities())
+        .map_err(|cause| error(&cause.to_string()))?;
+        if facts.pointer_bits != u32::from(self.target_width()?) {
+            return Err(error(
+                "configured pointer width disagrees with the LLVM machine",
+            ));
+        }
+        let enabled = facts.has_feature(feature);
+        self.isa = Some(verum_common::Shared::new(facts));
+        Ok(enabled)
     }
 
     /// Create a context with all contexts enabled
