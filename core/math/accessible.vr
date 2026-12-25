@@ -291,5 +291,4 @@ public axiom kappa_accessible_lands_in_s_s_global<kappa: RegularCardinal>(
     requires cat.has_kappa_filtered_infinity_colimits()
           && cat.has_kappa_compact_dense_subcategory()
           && cat.n_F() >= -1
-    ensures  cat.has_kappa_filtered_infinity_colimits()
-          && cat.has_kappa_compact_dense_subcategory();
+    ensures  result;

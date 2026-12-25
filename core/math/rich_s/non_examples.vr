@@ -115,4 +115,4 @@ public axiom msfs_pa_non_standard_violates_r5(violated_index: Int) -> Bool
 @framework(msfs, "MSFS Proposition 3.2 (witnesses combined)")
 public axiom msfs_proposition_3_2_witnesses_combined(witness_index: Int) -> Bool
     requires witness_index >= 1 && witness_index <= 5
-    ensures  witness_index >= 1 && witness_index <= 5;
+    ensures  result;

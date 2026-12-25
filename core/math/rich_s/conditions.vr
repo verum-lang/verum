@@ -158,7 +158,7 @@ public type RichS is protocol {
 /// admission of `R-S` as a class.
 @framework(msfs, "MSFS Definition 3.1 — R-S class of Reasonable Rich-Metatheories")
 public axiom msfs_rich_s_class_definition() -> Bool
-    ensures true;
+    ensures result;
 
 /// MSFS §3.4 — every R-S has a well-defined `n_S` with its
 /// associated κ_S inaccessible. This axiom is the framework-level
@@ -173,4 +173,4 @@ public axiom msfs_n_S_well_defined<S: RichS>(s: &S) -> Bool
 /// witness theories live in `non_examples.vr`.
 @framework(msfs, "MSFS Proposition 3.2 — (R1)–(R5) pairwise independent")
 public axiom msfs_proposition_3_2_r_independence() -> Bool
-    ensures true;
+    ensures result;

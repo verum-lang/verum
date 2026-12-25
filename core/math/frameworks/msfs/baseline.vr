@@ -143,4 +143,4 @@ public axiom msfs_grothendieck_universes(
 /// for the categorical layer.
 @framework(msfs, "MSFS Convention 1.1 (categorical framework: Kelly / Lurie HTT+HA / Riehl–Verity / Adámek–Rosický)")
 public axiom msfs_categorical_machinery_baseline() -> Bool
-    ensures true;
+    ensures result;

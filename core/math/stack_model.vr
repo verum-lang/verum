@@ -150,14 +150,14 @@ public axiom meta_classify_stack<S: StackArticulation>(f: S) -> Bool
 @framework(diakrisis, "Lemma 131.L1 (universe ascent: κ_1 → κ_2)")
 public axiom meta_classify_stack_universe_ascent<S: StackArticulation>(f: S) -> Bool
     requires universe_eq(f.universe_level(), Kappa1)
-    ensures  true;
+    ensures  result;
 
 /// Internal-reflector closure at κ_2: subsequent applications of
 /// meta_classify_stack on κ_2-articulations stay at κ_2 (no κ_3).
 @framework(diakrisis, "Lemma 131.L3 (internal-reflector closure at κ_2 via Drake reflection)")
 public axiom meta_classify_stack_kappa_2_closure<S: StackArticulation>(f: S) -> Bool
     requires universe_eq(f.universe_level(), Kappa2)
-    ensures  true;
+    ensures  result;
 
 // =============================================================================
 // κ-tower colimit obstruction — Lemma 131.L2
@@ -204,7 +204,7 @@ public axiom stack_tower_colimit_not_representable(u: Universe) -> Bool
 @framework(diakrisis, "Theorem 131.T(г) (Cat-baseline ≃ truncate(stack_model))")
 public axiom cat_baseline_is_truncation_of_stack(truncation_level: Universe) -> Bool
     requires truncation_level == Universe.Truncated
-    ensures  truncation_level == Universe.Truncated;
+    ensures  result;
 
 // =============================================================================
 // Tight 2-inaccessibles bound — Theorem 134.T

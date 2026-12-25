@@ -162,12 +162,12 @@ public type True is Bool{== true};
 /// `StrictPos` precondition encoded in the argument type.
 @framework(msfs, "Strict bridge — Grothendieck (HTT 5.1.4) over StrictPos diagrams")
 public axiom kernel_grothendieck_construction_strict(num_fibres: StrictPos) -> Bool
-    ensures true;
+    ensures result;
 
 /// **STRICT — pointwise colimit in PSh(C) (HTT 5.1.2.3).**
 @framework(msfs, "Strict bridge — compute_colimit_in_psh (HTT 5.1.2.3) over StrictPos diagrams")
 public axiom kernel_compute_colimit_strict(num_objects: StrictPos) -> Bool
-    ensures true;
+    ensures result;
 
 /// **STRICT — (∞,1)-topos via Giraud axioms (HTT 6.1.0.4).**
 /// Each Giraud axiom is encoded as `True = Bool{== true}` — the kernel
@@ -179,7 +179,7 @@ public axiom kernel_infinity_topos_strict(
     disjoint_coprod: True,
     effective_grpd: True,
 ) -> Bool
-    ensures true;
+    ensures result;
 
 /// **STRICT — Whitehead promote (HTT 1.2.4.3 generalised).**
 /// `num_levels: StrictPos` ensures non-empty per-level iso witness;
@@ -191,19 +191,19 @@ public axiom kernel_whitehead_promote_strict(
     all_levels_iso: True,
     levels_complete: True,
 ) -> Bool
-    ensures true;
+    ensures result;
 
 /// **STRICT — id_X is (∞,n)-equivalence (Theorem 5.1 step 2).**
 /// The kernel ALWAYS witnesses identity-is-equivalence at every
 /// non-negative ordinal level (no `BridgeAudit`).
 @framework(msfs, "Strict bridge — identity_is_equivalence kernel rule")
 public axiom kernel_identity_is_equivalence_strict(level: NonNegInt) -> Bool
-    ensures true;
+    ensures result;
 
 /// **STRICT — n-truncation τ_{≤n} (HTT 5.5.6).**
 @framework(msfs, "Strict bridge — n-truncation τ_{≤n} (HTT 5.5.6) over NonNegInt level")
 public axiom kernel_truncate_to_level_strict(level: NonNegInt) -> Bool
-    ensures true;
+    ensures result;
 
 /// **STRICT — reflective AFT (HTT 5.2.7 + SAFT 5.5.2.9).**
 /// All four preconditions encoded as `True` refinement-typed Bool.
@@ -214,7 +214,7 @@ public axiom kernel_reflective_subcategory_aft_strict(
     tgt_presentable: True,
     preserves_limits_acc: True,
 ) -> Bool
-    ensures true;
+    ensures result;
 
 /// **STRICT — Pronk bicategory of fractions (Pronk 1996, BF1–BF5).**
 /// Each Pronk axiom is refinement-typed `True`; constructing the bridge
@@ -227,7 +227,7 @@ public axiom kernel_pronk_bicat_fractions_strict(
     bf4_ore_like: True,
     bf5_saturated: True,
 ) -> Bool
-    ensures true;
+    ensures result;
 
 /// **STRICT — SAFT adjunction (HTT 5.5.2.9).**
 /// Source/target presentability and colimit preservation are
@@ -239,7 +239,7 @@ public axiom kernel_saft_adjunction_strict(
     tgt_presentable: True,
     preserves_colim: True,
 ) -> Bool
-    ensures true;
+    ensures result;
 
 // =============================================================================
 // 1. Yoneda + ∞-Kan extensions (HTT 1.2.1 + HTT 4.3.3.7)
@@ -259,8 +259,7 @@ public axiom kernel_saft_adjunction_strict(
 /// fullness level certified at every level up to `c.level`.
 @framework(msfs, "Bridge — kernel yoneda.yoneda_embedding (HTT 1.2.1, fully-faithful)")
 public axiom kernel_yoneda_embedding() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 /// **Bridge: ∞-Kan extension `Lan_f(p)` (HTT 4.3.3.7).**
 ///
@@ -271,8 +270,7 @@ public axiom kernel_yoneda_embedding() -> Bool
 /// appropriate colimits.
 @framework(msfs, "Bridge — kernel yoneda.build_kan_extension (HTT 4.3.3.7)")
 public axiom kernel_kan_extension() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // 2. Cartesian fibrations + Straightening (HTT 3.1 + HTT 3.2.0.1)
@@ -290,8 +288,7 @@ public axiom kernel_kan_extension() -> Bool
 /// `verum_kernel.cartesian_fibration.build_straightening_equivalence(c)`.
 @framework(msfs, "Bridge — kernel cartesian_fibration.build_straightening_equivalence (HTT 3.2.0.1)")
 public axiom kernel_straightening_equivalence() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 /// **Bridge: Grothendieck construction = Unstraightening
 /// (HTT 5.1.4).**
@@ -306,8 +303,7 @@ public axiom kernel_straightening_equivalence() -> Bool
 /// `Maybe.Some(GrothendieckConstruction)` for every well-formed input.
 @framework(msfs, "Bridge — kernel grothendieck.build_grothendieck (HTT 5.1.4)")
 public axiom kernel_grothendieck_construction() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // 3. Adjoint Functor Theorem + Reflective subcategories (HTT 5.5.2.9 + HTT 5.2.7)
@@ -321,8 +317,7 @@ public axiom kernel_grothendieck_construction() -> Bool
 /// `verum_kernel.adjoint_functor.build_adjunction(...)`.
 @framework(msfs, "Bridge — kernel adjoint_functor.build_adjunction (HTT 5.5.2.9)")
 public axiom kernel_saft_adjunction() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 /// **Bridge: Reflective subcategory construction (HTT 5.2.7).**
 ///
@@ -336,8 +331,7 @@ public axiom kernel_saft_adjunction() -> Bool
 /// `verum_kernel.reflective_subcategory.build_reflective_subcategory(...)`.
 @framework(msfs, "Bridge — kernel reflective_subcategory.build_reflective_subcategory (HTT 5.2.7 + Lemma 10.3)")
 public axiom kernel_reflective_subcategory_aft() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // 4. Whitehead criterion (HTT 1.2.4.3 generalised)
@@ -357,8 +351,7 @@ public axiom kernel_reflective_subcategory_aft() -> Bool
 /// produces an `InfinityEquivalence` without touching `audit`.
 @framework(msfs, "Bridge — kernel whitehead.whitehead_promote (HTT 1.2.4.3, empty BridgeAudit)")
 public axiom kernel_whitehead_promote() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // 5. Limits & colimits in PSh(C) (HTT 1.2.13 + HTT 5.5.3 + HTT 4.4)
@@ -375,8 +368,7 @@ public axiom kernel_whitehead_promote() -> Bool
 /// `verum_kernel.limits_colimits.compute_colimit_in_psh(diagram)`.
 @framework(msfs, "Bridge — kernel limits_colimits.compute_colimit_in_psh (HTT 5.1.2.3)")
 public axiom kernel_compute_colimit() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 /// **Bridge: Pullback / Pushout / Equaliser / Coequaliser builders
 /// (HTT 4.4 specialised).**
@@ -387,8 +379,7 @@ public axiom kernel_compute_colimit() -> Bool
 /// build_equaliser, build_coequaliser}`.
 @framework(msfs, "Bridge — kernel limits_colimits specialised builders (HTT 4.4)")
 public axiom kernel_specialised_limits() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // 6. n-truncation operators (HTT 5.5.6)
@@ -406,8 +397,7 @@ public axiom kernel_specialised_limits() -> Bool
 /// `verum_kernel.truncation.truncate_to_level(x, c, n)`.
 @framework(msfs, "Bridge — kernel truncation.truncate_to_level (HTT 5.5.6)")
 public axiom kernel_truncate_to_level() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // 7. Factorisation systems (HTT 5.2.8)
@@ -423,8 +413,7 @@ public axiom kernel_truncate_to_level() -> Bool
 /// `verum_kernel.factorisation.build_epi_mono_factorisation(c)`.
 @framework(msfs, "Bridge — kernel factorisation.build_epi_mono_factorisation (HTT 5.2.8.4)")
 public axiom kernel_epi_mono_factorisation() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 /// **Bridge: n-truncation factorisation (HTT 5.2.8.16).**
 ///
@@ -437,8 +426,7 @@ public axiom kernel_epi_mono_factorisation() -> Bool
 /// `verum_kernel.factorisation.build_n_truncation_factorisation(c, n)`.
 @framework(msfs, "Bridge — kernel factorisation.build_n_truncation_factorisation (HTT 5.2.8.16)")
 public axiom kernel_n_truncation_factorisation() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // 8. Pronk bicategory of fractions (Pronk 1996)
@@ -456,8 +444,7 @@ public axiom kernel_n_truncation_factorisation() -> Bool
 /// `verum_kernel.pronk_fractions.build_bicat_of_fractions(c, w, axioms)`.
 @framework(diakrisis, "Bridge — kernel pronk_fractions.build_bicat_of_fractions (Pronk 1996, BF1–BF5)")
 public axiom kernel_pronk_bicat_fractions() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // 9. (∞,1)-topos (HTT 6.1)
@@ -475,8 +462,7 @@ public axiom kernel_pronk_bicat_fractions() -> Bool
 /// `verum_kernel.infinity_topos.build_infinity_topos(...)`.
 @framework(msfs, "Bridge — kernel infinity_topos.build_infinity_topos (HTT 6.1)")
 public axiom kernel_infinity_topos() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // 10. Foundation primitives (ZFC self-recognition + Gödel coding + tactics)
@@ -495,8 +481,7 @@ public axiom kernel_infinity_topos() -> Bool
 /// returns a `MetaTheoryRequirements` record.
 @framework(diakrisis, "Bridge — kernel zfc_self_recognition.required_meta_theory (VVA §16.5 Phase 5)")
 public axiom kernel_zfc_self_recognition() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 /// **Bridge: Recursive functions + Gödel coding.**
 ///
@@ -511,8 +496,7 @@ public axiom kernel_zfc_self_recognition() -> Bool
 /// MuRecursive.eval, GodelEncoding.encode}`.
 @framework(diakrisis, "Bridge — kernel godel_coding (Yanofsky 2003 / Gödel 1931)")
 public axiom kernel_godel_coding() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 /// **Bridge: Industrial-grade tactics.**
 ///
@@ -529,8 +513,7 @@ public axiom kernel_godel_coding() -> Bool
 /// tactic_induction, tactic_congruence, tactic_eauto}`.
 @framework(verum, "Bridge — kernel tactics_industrial (5 deterministic tactics)")
 public axiom kernel_tactics_industrial() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 /// **Bridge: Cross-format CI hard gate.**
 ///
@@ -544,8 +527,7 @@ public axiom kernel_tactics_industrial() -> Bool
 /// `verum_kernel.cross_format_gate.evaluate_gate(report)`.
 @framework(verum, "Bridge — kernel cross_format_gate.evaluate_gate (4-format CI)")
 public axiom kernel_cross_format_gate() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 /// **Bridge: Mechanisation roadmap.**
 ///
@@ -560,8 +542,7 @@ public axiom kernel_cross_format_gate() -> Bool
 /// adamek_rosicky_roadmap, CoverageReport.compute}`.
 @framework(verum, "Bridge — kernel mechanisation_roadmap (HTT + AR 1994 coverage)")
 public axiom kernel_mechanisation_roadmap() -> Bool
-    requires true
-    ensures  true;
+    ensures result;
 
 // =============================================================================
 // MSFS self-containment bridge (M-FINALIZATION 2026-04-29)
@@ -584,5 +565,4 @@ public axiom kernel_mechanisation_roadmap() -> Bool
 /// `apply` it.
 @framework(msfs, "Bridge — kernel msfs_self_contained (modulo ZFC + 2-inacc)")
 public axiom kernel_msfs_self_contained() -> Bool
-    requires true
-    ensures  true;
+    ensures result;

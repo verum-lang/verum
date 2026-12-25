@@ -122,7 +122,7 @@ public axiom msfs_rho_is_classification_functor(
 /// The axiom is a definitional identity at the framework layer.
 @framework(msfs, "MSFS Convention 1.2 (c) — gauge ≡ Morita on F")
 public axiom msfs_gauge_is_morita() -> Bool
-    ensures true;
+    ensures result;
 
 /// MSFS Convention 1.2 (d) — `M_stack := F / gauge` is the
 /// classifying 2-stack. The quotient identifies Morita-equivalent
@@ -153,4 +153,4 @@ public axiom msfs_S_int_is_2_category(s_int: &TwoCategory) -> Bool
 @framework(msfs, "MSFS Convention 1.2 (g) — Syn^(∞,n)(S) := τ_{≤n}(Syn(S))")
 public axiom msfs_Syn_truncation(syn_n: &InfinityNCat) -> Bool
     requires syn_n.n_level() >= 0
-    ensures  true;
+    ensures  result;
