@@ -279,9 +279,7 @@ impl Checks {
 
     pub(super) fn invalidate_project_documents(&self, error: &anyhow::Error) {
         self.project.lock().invalidate(&error.to_string());
-        let uris = self
-            .documents
-            .flat_collect_from_documents(|uri, _| vec![uri.clone()]);
+        let uris = self.documents.workspace_uris();
         for uri in uris {
             self.documents.with_document_mut(&uri, |doc| {
                 doc.analysis_revision = None;
@@ -308,7 +306,7 @@ impl Checks {
     /// owners as well, so repairing/removing an import clears its diagnostics.
     pub(super) fn refresh_dependency_diagnostics(&self) -> Set<Url> {
         let revision: Text = self.project.lock().revision().into();
-        let foreign = self.documents.flat_collect_from_documents(|uri, doc| {
+        let foreign = self.documents.flat_collect_workspace(|uri, doc| {
             if doc.analysis_revision.as_deref() != Some(revision.as_str()) {
                 return Vec::new();
             }
@@ -327,9 +325,7 @@ impl Checks {
                 .or_default()
                 .push(diagnostic);
         }
-        let mut uris: Set<_> = self
-            .documents
-            .flat_collect_from_documents(|uri, _| vec![uri.clone()])
+        let mut uris: Set<_> = self.documents.workspace_uris()
             .into_iter()
             .collect();
         {

@@ -3,6 +3,7 @@ use crate::{document::{DocumentStore, ProjectInput}, position_utils::ast_span_to
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::{Location, Url};
 use verum_ast::{FileId, ItemKind, Module};
@@ -23,6 +24,9 @@ pub struct ProjectBinding {
     /// Final SDK owner and spelling, independent of local re-export aliases.
     #[serde(skip)]
     pub(crate) sdk_export: Option<(Text, Text)>,
+    /// Compiler-resolved namespace, also retained for aliased workspace exports.
+    #[serde(skip)]
+    pub(crate) kind: verum_modules::ExportKind,
     #[serde(skip)]
     script_module: bool,
     pub name: Text,
@@ -95,6 +99,51 @@ struct CachedDiskFile {
     sha256: [u8; 32],
 }
 
+/// Capturing a revision must not copy the syntax of every open document.
+/// Unchanged text can borrow the previous generation even across reopen.
+struct EditorOverlay<'a> {
+    uri: Url,
+    text: Cow<'a, Text>,
+    version: i32,
+    file_id: FileId,
+    mode: SourceMode,
+}
+
+impl EditorOverlay<'_> {
+    /// A delayed read may only supply the exact revision captured earlier.
+    fn read<R>(
+        &self,
+        documents: &DocumentStore,
+        control: &crate::AnalysisControl,
+        f: impl FnOnce(&crate::DocumentState) -> R,
+    ) -> Result<R> {
+        control.check()?;
+        let result = documents.with_document(&self.uri, |doc| {
+            (doc.file_id == self.file_id
+                && doc.version == self.version
+                && doc.source_mode == self.mode
+                && doc.text.as_str() == self.text.as_ref().as_str())
+                .then(|| f(doc))
+        });
+        control.check()?;
+        Ok(result.flatten().ok_or(verum_types::TypeError::AnalysisCancelled)?)
+    }
+
+    fn syntax(
+        &self,
+        documents: &DocumentStore,
+        control: &crate::AnalysisControl,
+        copies: &mut u64,
+    ) -> Result<Option<Shared<Module>>> {
+        self.read(documents, control, |doc| {
+            doc.module.as_ref().map(|module| {
+                *copies += 1;
+                Shared::new(module.clone())
+            })
+        })
+    }
+}
+
 #[derive(Clone)]
 struct Source {
     source_mode: SourceMode,
@@ -102,9 +151,9 @@ struct Source {
     text: Text,
     sha256: [u8; 32],
     file_id: FileId,
-    ast: Option<Module>,
+    ast: Option<Shared<Module>>,
     // An editor's explicit entry policy must not change how peers import it.
-    module_ast: Option<Module>,
+    module_ast: Option<Shared<Module>>,
     version: Option<i32>,
     owner: ModulePath,
     module_id: Option<ModuleId>,
@@ -113,11 +162,45 @@ struct Source {
     interface_hash: Option<[u8; 32]>,
 }
 impl Source {
-    fn dependency_ast(&self) -> Option<&Module> {
+    fn dependency_ast(&self) -> Option<&Shared<Module>> {
         if self.source_mode == SourceMode::Script { self.module_ast.as_ref() }
         else { self.ast.as_ref() }
     }
 }
+
+/// Build the private tree for registry/prelude edits in one pass. Filtering
+/// already clones the retained items, including their complete subtrees.
+fn configured_module(module: &Module, cfg: &verum_ast::cfg::CfgEvaluator) -> Module {
+    Module::new_with_attrs(
+        cfg.filter_items(&module.items),
+        module.attributes.clone(),
+        module.file_id,
+        module.span,
+    )
+}
+
+/// The checker visits the stable compiler tree. Local lookup compares complete
+/// spans against the live editor tree, whose FileId changes on a reopen of the
+/// same source. Keep diagnostic and cross-module evidence in compiler space.
+fn project_editor_spans(doc: &mut crate::DocumentState, compiler_id: FileId) {
+    let editor_id = doc.file_id;
+    if compiler_id == editor_id {
+        return;
+    }
+    let project = |span: &mut verum_ast::Span| {
+        if span.file_id == compiler_id {
+            span.file_id = editor_id;
+        }
+    };
+    for (span, _) in &mut doc.expr_types {
+        project(span);
+    }
+    for binding in &mut doc.local_bindings {
+        project(&mut binding.def_span);
+        project(&mut binding.scope_span);
+    }
+}
+
 type InterfaceHashes = Map<ModuleId, [u8; 32]>;
 
 struct AnalysisReceipt {
@@ -203,6 +286,7 @@ pub struct ProjectContext {
     disk_cache: Map<PathBuf, CachedDiskFile>,
     disk_read_count: u64,
     refresh_count: u64,
+    editor_ast_copies: u64,
     interface_reuse_count: u64,
     source_limit: usize,
     /// Sticky failure marker for structural workspace limits (e.g. >4096 `.vr`
@@ -229,6 +313,10 @@ impl ProjectContext {
     }
     pub fn refresh_count(&self) -> u64 {
         self.refresh_count
+    }
+    #[cfg(test)]
+    pub(crate) fn editor_ast_copies(&self) -> u64 {
+        self.editor_ast_copies
     }
     pub fn interface_reuse_count(&self) -> u64 {
         self.interface_reuse_count
@@ -435,7 +523,7 @@ impl ProjectContext {
             control.check()?;
             let source = sources.get_mut(&path).unwrap();
             let cached_interface = source.interface_hash.take();
-            let Some(dep_ast) = source.dependency_ast().cloned() else {
+            let Some(dep_ast) = source.dependency_ast() else {
                 issues.push(format!("Cannot parse {}", source.path.display()).into());
                 continue;
             };
@@ -452,8 +540,8 @@ impl ProjectContext {
                 "Source module {} conflicts with an installed library module",
                 source.owner
             );
-            let mut ast = dep_ast;
-            ast.items = loader.cfg_evaluator().filter_items(&ast.items);
+            // Configuration and prelude injection mutate a private tree.
+            let mut ast = configured_module(dep_ast, loader.cfg_evaluator());
             // Match the compiler pipeline's implicit prelude on every project
             // module so imported sibling function signatures using prelude types
             // (List, Result, Maybe, Map) resolve cleanly across modules (T5597).
@@ -582,21 +670,21 @@ impl ProjectContext {
         for (name, path) in &self.library_roots {
             roots.push((name.clone(), path.canonicalize()?));
         }
-        let mut open = documents.flat_collect_from_documents(|uri, doc| {
-            // Stop copying open ASTs when an edit supersedes this check.
+        let previous_sources = &self.sources;
+        let mut open = documents.flat_collect_workspace(|uri, doc| {
             // The partial list never reaches dependency resolution.
             if control.is_cancelled() { return Default::default(); }
             uri.to_file_path()
                 .ok()
                 .map(|path| {
-                    vec![(
-                        path,
-                        doc.text.clone(),
-                        doc.version,
-                        doc.file_id,
-                        doc.module.clone(),
-                        doc.source_mode,
-                    )]
+                    let text = match previous_sources.get(&path) {
+                        Some(old) if old.text.as_str() == doc.text.as_str() => Cow::Borrowed(&old.text),
+                        _ => Cow::Owned(Text::from(doc.text.as_str())),
+                    };
+                    vec![(path, EditorOverlay {
+                        uri: uri.clone(), text, version: doc.version,
+                        file_id: doc.file_id, mode: doc.source_mode,
+                    })]
                 })
                 .unwrap_or_default()
         });
@@ -605,10 +693,10 @@ impl ProjectContext {
         // Resolve inline `// /// script` frontmatter path dependencies from open
         // standalone scripts so hover, go-to-definition, completion, and
         // diagnostics work across local path deps without a `verum.toml`.
-        for (doc_path, doc_text, ..) in &open {
+        for (doc_path, editor) in &open {
             control.check()?;
             if let Some(script_dir) = doc_path.parent() {
-                for (dep_name, dep_path) in extract_script_frontmatter_path_deps(doc_text.as_str()) {
+                for (dep_name, dep_path) in extract_script_frontmatter_path_deps(editor.text.as_ref().as_str()) {
                     let resolved_root = script_dir.join(&dep_path);
                     if let Ok(canonical_root) = resolved_root.canonicalize() {
                         let location = verum_modules::cog_resolver::CogLocation {
@@ -625,8 +713,9 @@ impl ProjectContext {
                 }
             }
         }
-        let open_paths: Set<PathBuf> = open.iter().map(|(p, ..)| p.clone()).collect();
-        let mut captured: Map<PathBuf, (Text, [u8; 32])> = Map::new();
+        let open_paths: Map<PathBuf, usize> = open.iter().enumerate()
+            .map(|(index, (path, _))| (path.clone(), index)).collect();
+        let mut captured: Map<PathBuf, (Cow<'_, Text>, [u8; 32])> = Map::new();
         let mut owners = Map::new();
         let mut bytes = 0;
         for (prefix, directory) in &roots {
@@ -660,7 +749,7 @@ impl ProjectContext {
                 );
             }
         }
-        for (path, text, ..) in &open {
+        for (path, editor) in &open {
             control.check()?;
             if !owners.contains_key(path) {
                 if path.starts_with(&source_root) {
@@ -674,13 +763,11 @@ impl ProjectContext {
                     continue;
                 }
             }
-            let sha256 = self
-                .sources
-                .get(path)
-                .filter(|old| old.text.as_str() == text.as_str())
-                .map(|old| old.sha256)
-                .unwrap_or_else(|| Sha256::digest(text.as_bytes()).into());
-            captured.insert(path.clone(), (Text::from(text.as_str()), sha256));
+            let sha256 = match &editor.text {
+                Cow::Borrowed(_) => self.sources.get(path).expect("borrowed source").sha256,
+                Cow::Owned(text) => Sha256::digest(text.as_bytes()).into(),
+            };
+            captured.insert(path.clone(), (Cow::Borrowed(editor.text.as_ref()), sha256));
         }
         if captured.len() > max_sources {
             let msg = "Project source limit exceeded";
@@ -717,7 +804,7 @@ impl ProjectContext {
             control.check()?;
             hash.update(path.to_string_lossy().as_bytes());
             hash.update([0]);
-            let mode = open.iter().find(|(p, ..)| p == path).map_or(SourceMode::Source, |entry| entry.5);
+            let mode = open_paths.get(path).map_or(SourceMode::Source, |i| open[*i].1.mode);
             hash.update(mode.as_str().as_bytes());
             hash.update([0]);
             hash.update(captured.get(path).unwrap().1);
@@ -727,22 +814,23 @@ impl ProjectContext {
         // tabs happen to be open. Document versions and incarnations remain
         // independently guarded by DocumentStore when publishing results.
         let revision: Text = hex::encode(hash.finalize()).into();
-        let pending = open.iter().any(|(path, ..)| {
-            captured.contains_key(path)
-                && Url::from_file_path(path).ok().is_some_and(|uri| {
-                    documents.with_document(&uri, |doc| {
-                        doc.analysis_revision.as_deref() != Some(revision.as_str())
-                    }).unwrap_or(false)
-                })
-        });
+        let mut pending = false;
+        for (path, editor) in &open {
+            if captured.contains_key(path) {
+                pending |= editor.read(documents, &control, |doc| {
+                    doc.analysis_revision.as_deref() != Some(revision.as_str())
+                })?;
+            }
+        }
         if revision == self.revision && !pending {
+            control.check()?;
             // Closing an unchanged editor leaves the source hash intact. Release
             // its read set even when there is no new analysis to publish.
-            self.analyses.retain(|path, _| open_paths.contains(path));
+            self.analyses.retain(|path, _| open_paths.contains_key(path));
             // Open/close and version-only changes still update source receipts.
             for identity in &mut self.identities {
                 let version = identity.uri.to_file_path().ok().and_then(|path| {
-                    open.iter().find(|(p, ..)| p == &path).map(|(_, _, version, ..)| *version)
+                    open_paths.get(&path).map(|i| open[*i].1.version)
                 });
                 if identity.version != version {
                     // Source receipts also carry editor incarnations. A cached
@@ -758,8 +846,9 @@ impl ProjectContext {
         for path in paths {
             control.check()?;
             let (text, sha256) = captured.remove(&path).unwrap();
-            let opened = open.iter().find(|(p, ..)| p == &path);
-            let source_mode = opened.map_or(SourceMode::Source, |entry| entry.5);
+            let text = text.into_owned();
+            let opened = open_paths.get(&path).map(|i| &open[*i].1);
+            let source_mode = opened.map_or(SourceMode::Source, |editor| editor.mode);
             // Compiler source identity is independent of an editor incarnation.
             // Reopening identical text must not rewrite every imported AST span.
             let (file_id, ast, version) = if let Some(old) = self
@@ -768,21 +857,22 @@ impl ProjectContext {
                 .filter(|old| old.text == text)
             {
                 let ast = if old.source_mode == source_mode { old.ast.clone() }
-                    else { crate::source_parsing::parse_with_mode(&text, old.file_id, source_mode).ok() };
-                (old.file_id, ast, opened.map(|(_, _, version, ..)| *version))
-            } else if let Some((_, _, version, id, ast, _)) = opened {
-                (*id, ast.clone(), Some(*version))
+                    else { crate::source_parsing::parse_with_mode(&text, old.file_id, source_mode).ok().map(Shared::new) };
+                (old.file_id, ast, opened.map(|editor| editor.version))
+            } else if let Some(editor) = opened {
+                let ast = editor.syntax(documents, &control, &mut self.editor_ast_copies)?;
+                (editor.file_id, ast, Some(editor.version))
             } else {
                 let uri = Url::from_file_path(&path).map_err(|_| anyhow::anyhow!("Source URI"))?;
                 let id = documents.get_file_id(&uri);
-                let ast = crate::source_parsing::parse(&text, id).ok();
+                let ast = crate::source_parsing::parse(&text, id).ok().map(Shared::new);
                 (id, ast, None)
             };
             let module_ast = if source_mode == SourceMode::Script {
                 self.sources.get(&path)
                     .filter(|old| old.text == text)
                     .map(|old| old.dependency_ast().cloned())
-                    .unwrap_or_else(|| crate::source_parsing::parse(&text, file_id).ok())
+                    .unwrap_or_else(|| crate::source_parsing::parse(&text, file_id).ok().map(Shared::new))
             } else { None };
             let cached_interface = self
                 .sources
@@ -810,6 +900,7 @@ impl ProjectContext {
                 },
             );
         }
+        drop(captured);
         let mut loader = ModuleLoader::new(&source_root);
         if !cog.is_empty() {
             loader.set_cog_name(cog.as_str());
@@ -879,12 +970,13 @@ impl ProjectContext {
             }).collect::<Result<Map<_, _>>>()?;
             (Shared::new(interfaces), Shared::new(diagnostics))
         };
-        for (path, text, version, file_id, parsed, source_mode) in open {
+        for (path, editor) in open {
             control.check()?;
             let Some(source) = sources.get(&path) else {
                 continue;
             };
-            let uri = Url::from_file_path(&path).map_err(|_| anyhow::anyhow!("Source URI"))?;
+            let (file_id, version, source_mode) = (editor.file_id, editor.version, editor.mode);
+            let uri = editor.uri.clone();
             if let Some(receipt) = self.analyses.get_mut(&path) {
                 let doc_matches = documents
                     .with_document(&uri, |doc| {
@@ -956,7 +1048,7 @@ impl ProjectContext {
             let (observed, reads) = base.observe_reads();
             let registry = SharedModuleRegistry::from_registry(observed);
             if source.source_mode == SourceMode::Script && source.module_ast.is_none() {
-                if let Some(ast) = &source.ast {
+                if let Some(ast) = source.ast.as_deref() {
                     let id = source.module_id.expect("source identity allocated");
                     match loader.load_module(&source.owner, id) {
                         Err(error) => issues.push(error.to_string().into()),
@@ -964,10 +1056,9 @@ impl ProjectContext {
                             issues.push(format!("Source module {} conflicts with an installed library module", source.owner).into());
                         }
                         Ok(_) => {
-                            let mut ast = ast.clone();
-                            ast.items = loader.cfg_evaluator().filter_items(&ast.items);
-                            let mut info = ModuleInfo::new(id, source.owner.clone(), ast.clone(), source.file_id, source.text.clone());
-                            info.exports = extract_exports_from_module(&ast, id, &source.owner)?;
+                            let ast = configured_module(ast, loader.cfg_evaluator());
+                            let mut info = ModuleInfo::new(id, source.owner.clone(), ast, source.file_id, source.text.clone());
+                            info.exports = extract_exports_from_module(&info.ast, id, &source.owner)?;
                             // Only this entry's checker sees the script AST. The shared
                             // dependency registry retains source-declared module rules.
                             // This local write conservatively disables read-set reuse.
@@ -1035,10 +1126,21 @@ impl ProjectContext {
             checker.set_current_module_path(info.path.to_string());
             control.check()?;
             let mut binding_targets: List<(ModuleId, Text)> = List::new();
-            let input = ProjectInput { text, version, file_id, source_mode, parsed: parsed.as_ref() };
+            // An unchanged file reopened in the editor keeps the compiler's
+            // previous identity, but its editor symbols need the new FileId.
+            let parsed = if source.file_id == file_id {
+                source.ast.clone()
+            } else {
+                editor.syntax(documents, &control, &mut self.editor_ast_copies)?
+            };
+            let input = ProjectInput {
+                text: editor.text.into_owned().into(), version, file_id, source_mode,
+                parsed: parsed.as_deref(),
+            };
             documents.analyse_project_document(&uri, input, &control, |doc| {
                 doc.diagnostic_sources = diagnostic_sources.clone();
                 doc.check_project(&mut checker, &checked_module, revision.clone())?;
+                project_editor_spans(doc, checked_module.file_id);
                 doc.library_metadata = self.library_identity().cloned();
                 let mut imports = ImportResolver::new();
                 {
@@ -1060,6 +1162,7 @@ impl ProjectContext {
                                     let name = Text::from(path.last_segment_name());
                                     doc.project_bindings.push(ProjectBinding {
                                         original_name: name.clone(), name, script_module: true,
+                                        kind: verum_modules::ExportKind::Module,
                                         source_module: owner.path.to_string().into(), type_display: "module".into(),
                                         definition: None, sdk_export: None,
                                     });
@@ -1103,6 +1206,7 @@ impl ProjectContext {
                                 binding_targets.push((binding.source_module, orig_name.clone()));
                                 doc.project_bindings.push(ProjectBinding {
                                     original_name: orig_name,
+                                    kind: binding.kind,
                                     name: binding.name,
                                     type_display,
                                     source_module: base
@@ -1146,7 +1250,7 @@ impl ProjectContext {
             })
             .collect();
         self.identities.sort_by(|a, b| a.uri.cmp(&b.uri));
-        self.analyses.retain(|path, _| open_paths.contains(path));
+        self.analyses.retain(|path, _| open_paths.contains_key(path));
         self.configuration = configuration;
         self.sources = sources;
         self.cfg = loader.cfg_evaluator().clone();
@@ -1382,11 +1486,11 @@ fn capture(
     root: &Path,
     prefix: &str,
     max_sources: usize,
-    open_paths: &Set<PathBuf>,
+    open_paths: &Map<PathBuf, usize>,
     disk_cache: &mut Map<PathBuf, CachedDiskFile>,
     disk_read_count: &mut u64,
     seen_disk_paths: &mut Set<PathBuf>,
-    sources: &mut Map<PathBuf, (Text, [u8; 32])>,
+    sources: &mut Map<PathBuf, (Cow<'_, Text>, [u8; 32])>,
     owners: &mut Map<PathBuf, ModulePath>,
     bytes: &mut usize,
     control: &crate::AnalysisControl,
@@ -1414,7 +1518,7 @@ fn capture(
             } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "vr") {
                 ensure!(sources.len() < max_sources, "Project source limit exceeded");
                 owners.insert(path.clone(), module_path(root, &path, prefix)?);
-                if open_paths.contains(&path) {
+                if open_paths.contains_key(&path) {
                     // Effective contents come from the open editor buffer; avoid disk I/O.
                     continue;
                 }
@@ -1450,7 +1554,7 @@ fn capture(
                 };
                 *bytes += text.len();
                 ensure!(*bytes <= 64 * 1024 * 1024, "Project byte limit exceeded");
-                sources.insert(path, (text, sha256));
+                sources.insert(path, (Cow::Owned(text), sha256));
             }
         }
     }

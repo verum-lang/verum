@@ -4,6 +4,7 @@ use crate::{DocumentState, library_metadata::LibraryMetadata, project_context::M
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 use tower_lsp::lsp_types::{Location, Position, Url};
+use verum_ast::mount_paths::{MountPathKind, mount_paths};
 use verum_ast::{ItemKind, Visibility};
 use verum_common::{List, Map, Text};
 use verum_modules::documentation::Documentation;
@@ -129,6 +130,22 @@ fn unique(values: impl IntoIterator<Item = Location>) -> Option<Location> {
     values.all(|other| other == first).then_some(first)
 }
 
+fn names_type(kind: ExportKind) -> bool {
+    matches!(kind, ExportKind::Type | ExportKind::Protocol)
+}
+
+/// A broken named import still indicates the intended declaration. Don't
+/// send the user to a same-spelled implicit export while they repair it.
+fn claims_name(mount: &verum_ast::MountDecl, name: &str) -> bool {
+    mount_paths(&mount.tree)
+        .filter_leaves(|path, kind, alias| {
+            kind == MountPathKind::Named
+                && alias.map_or_else(|| path.last_segment_name(), |id| id.as_str()) == name
+        })
+        .next()
+        .is_some()
+}
+
 impl LibraryMetadata {
     pub(crate) fn export_location(
         &self,
@@ -138,9 +155,7 @@ impl LibraryMetadata {
     ) -> Option<Location> {
         let info = self.registry.get_by_path(module)?;
         let export = info.exports.get(symbol)?;
-        if export.visibility != Visibility::Public
-            || (types_only && !matches!(export.kind, ExportKind::Type | ExportKind::Protocol))
-        {
+        if export.visibility != Visibility::Public || (types_only && !names_type(export.kind)) {
             return None;
         }
         let owner = self.registry.get(export.source_module)?;
@@ -157,7 +172,7 @@ impl LibraryMetadata {
         doc: &DocumentState,
         uri: &Url,
         name: &str,
-        at: Option<usize>,
+        selected: Option<&verum_ast::Item>,
         types_only: bool,
     ) -> Option<Location> {
         let module = self
@@ -176,31 +191,44 @@ impl LibraryMetadata {
             .unwrap_or(ModuleId::new(u32::MAX));
         let mut resolver = ImportResolver::new();
         let mut hits = List::new();
-        let items = &doc.module.as_ref()?.items;
-        let selected = at.and_then(|p| {
-            items.iter().find(|item| {
-                matches!(item.kind, ItemKind::Mount(_))
-                    && (item.span.start as usize..item.span.end as usize).contains(&p)
-            })
-        });
+        let standalone_cfg = OnceLock::new();
+        let items = match selected {
+            Some(item) => std::slice::from_ref(item),
+            None => doc.module.as_ref()?.items.as_slice(),
+        };
         for item in items {
-            if selected.is_some_and(|target| target.span != item.span) {
-                continue;
-            }
             let ItemKind::Mount(mount) = &item.kind else {
                 continue;
             };
-            if doc.mount_resolutions.contains_key(&item.span.start) {
+            if let Some(resolution) = doc.mount_resolutions.get(&item.span.start) {
+                if matches!(resolution, MountResolution::Unresolved { .. })
+                    && claims_name(mount, name)
+                {
+                    return None;
+                }
                 continue;
             }
-            let on_mount =
-                at.is_some_and(|p| (item.span.start as usize..item.span.end as usize).contains(&p));
+            // Project analysis records both resolved and failed written mounts.
+            // An absent entry in that generation can be a cfg exclusion. Never
+            // resurrect it by resolving the unfiltered editor AST against the SDK.
+            // Standalone buffers have no such projection and use the host cfg.
+            if doc.analysis_revision.is_some()
+                || (!item.attributes.is_empty()
+                    && !standalone_cfg
+                        .get_or_init(verum_ast::cfg::CfgEvaluator::new)
+                        .should_include_item(item))
+            {
+                continue;
+            }
             let Ok(import) = resolver.resolve_import_in_registry(mount, module, &self.registry)
             else {
+                if claims_name(mount, name) {
+                    return None;
+                }
                 continue;
             };
             for binding in import.items {
-                if binding.name == name || (on_mount && binding.original_name == name) {
+                if binding.name == name || (selected.is_some() && binding.original_name == name) {
                     let owner = self.registry.get(binding.source_module)?;
                     hits.push(self.export_location(
                         &owner.path.to_string(),
@@ -230,16 +258,18 @@ pub(crate) fn external(
         return library?.export_location(prefix, &Text::from(name), types_only);
     }
     let offset = position.and_then(|p| crate::position_utils::lsp_position_to_offset(p, &doc.text));
-    let bindings = if let Some(resolution) = doc
-        .module
-        .iter()
-        .flat_map(|m| m.items.iter())
-        .find_map(|item| {
-            let p = offset?;
-            (item.span.start as usize <= p && p < item.span.end as usize)
-                .then(|| doc.mount_resolutions.get(&item.span.start))
-                .flatten()
-        }) {
+    let selected = offset.and_then(|p| {
+        doc.module.as_ref()?.items.iter().find(|item| {
+            matches!(item.kind, ItemKind::Mount(_))
+                && (item.span.start as usize..item.span.end as usize).contains(&p)
+        })
+    });
+    let bindings = if let Some(item) = selected {
+        // An inactive import must not inherit a same-spelled binding from
+        // another import just because the cursor is on its declared name.
+        let Some(resolution) = doc.mount_resolutions.get(&item.span.start) else {
+            return library?.mounted(doc, uri, name, selected, types_only);
+        };
         let MountResolution::Resolved { bindings } = resolution else {
             return None;
         };
@@ -250,6 +280,9 @@ pub(crate) fn external(
     let mut hits = List::new();
     for binding in bindings.unwrap_or(doc.project_bindings.as_slice()) {
         if binding.name == name || (bindings.is_some() && binding.original_name == name) {
+            if types_only && !names_type(binding.kind) {
+                return None;
+            }
             let location = binding.definition.clone().or_else(|| {
                 let (module, original) = binding.sdk_export.as_ref()?;
                 library?.export_location(module, original, types_only)
@@ -263,5 +296,5 @@ pub(crate) fn external(
     if bindings.is_some() {
         return None;
     }
-    library?.mounted(doc, uri, name, offset, types_only)
+    library?.mounted(doc, uri, name, None, types_only)
 }

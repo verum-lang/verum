@@ -972,6 +972,7 @@ fn navigation_library() -> std::sync::Arc<crate::library_metadata::LibraryMetada
             |path| match path {
                 "io/file.vr" => Some("public fn read_to_string() -> Int { 1 }"),
                 "base/env.vr" => Some("public fn args() -> Int { 2 }"),
+                "prelude.vr" => Some("public fn marker() -> Int { 3 }"),
                 _ => None,
             },
         ))
@@ -1014,24 +1015,127 @@ async fn public_reexport_retains_the_declaring_sdk_symbol_through_both_aliases()
     );
 }
 
+async fn navigate(server: &Backend, uri: &Url, line: u32, column: u32) -> Option<Location> {
+    let result = server
+        .goto_definition(
+            serde_json::from_value(json!({
+                "textDocument":{"uri":uri},"position":{"line":line,"character":column}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()?;
+    let GotoDefinitionResponse::Scalar(location) = result else {
+        panic!("expected exactly one definition")
+    };
+    Some(location)
+}
+
+#[tokio::test]
+async fn workspace_definition_respects_the_type_namespace() {
+    let project = Project::new();
+    let dep = project.file("dep.vr", "public fn answer() -> Int { 42 }");
+    let main = project.open(
+        "main.vr",
+        "mount dep.{answer as count};\nfn read(x: count) -> Int { count() }",
+    );
+    let snapshot = project.snapshot(&main).await;
+    assert_eq!(snapshot["bindings"][0]["name"], "count", "{snapshot:#}");
+    let server = project.service.inner();
+    assert!(navigate(server, &main, 1, 12).await.is_none());
+    assert_eq!(navigate(server, &main, 1, 28).await.unwrap().uri, dep);
+}
+
+#[tokio::test]
+async fn broken_explicit_import_never_redirects_its_local_name_to_the_prelude() {
+    for (mount, implicit) in [
+        ("mount absent.marker;", false),
+        ("mount absent.{other as marker};", false),
+        ("mount absent.{marker as other};", true),
+        ("mount absent.other;", true),
+    ] {
+        let project = Project::with_library(Some(navigation_library()));
+        let main = project.open(
+            "main.vr",
+            &format!("{mount}\nfn read() -> Int {{ marker() }}"),
+        );
+        let server = project.service.inner();
+        server.virtual_sources.set(true).unwrap();
+        let snapshot = project.snapshot(&main).await;
+        assert_eq!(snapshot["parsed"], true, "{snapshot:#}");
+        let location = navigate(server, &main, 1, 20).await;
+        assert_eq!(
+            location.as_ref().map(|l| l.uri.path()),
+            implicit.then_some("/core/prelude.vr"),
+            "{mount} {snapshot:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inactive_mount_cannot_be_revived_by_the_embedded_source_resolver() {
+    let library = navigation_library();
+    for (path, name) in [
+        ("read_to_string", "read_to_string"),
+        ("{read_to_string as fetch}", "fetch"),
+        ("*", "read_to_string"),
+    ] {
+        for enabled in [false, true] {
+            let project = Project::with_library(Some(library.clone()));
+            let cfg = if enabled {
+                ""
+            } else {
+                r#"@cfg(feature = "disabled_in_test") "#
+            };
+            let main = project.open(
+                "main.vr",
+                &format!("{cfg}mount core.io.file.{path};\nfn read() -> Int {{ {name}() }}"),
+            );
+            let server = project.service.inner();
+            server.virtual_sources.set(true).unwrap();
+            let snapshot = project.snapshot(&main).await;
+            assert_eq!(snapshot["parsed"], true, "{snapshot:#}");
+            let target = navigate(server, &main, 1, 20).await;
+            assert_eq!(
+                target.as_ref().map(|loc| loc.uri.path()),
+                enabled.then_some("/core/io/file.vr"),
+                "{cfg}{path} {snapshot:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sdk_view_does_not_become_a_workspace_overlay_or_diagnostics_owner() {
+    let project = Project::with_library(Some(navigation_library()));
+    let main = project.open("main.vr", "fn read() -> Int { marker() }");
+    let server = project.service.inner();
+    server.virtual_sources.set(true).unwrap();
+    project.snapshot(&main).await;
+    let sdk = navigate(server, &main, 0, 20).await.unwrap().uri;
+    server.did_open(DidOpenTextDocumentParams {
+        text_document: TextDocumentItem {
+            uri: sdk.clone(),
+            language_id: "verum".into(),
+            version: 1,
+            text: "untrusted client text".into(),
+        },
+    }).await;
+    assert_eq!(server.open_document_count(), 2);
+    assert_eq!(
+        server.documents.get_text(&sdk).as_deref(),
+        Some("public fn marker() -> Int { 3 }")
+    );
+    let snapshot = server.handle_project_snapshot(Value::Null).await.unwrap();
+    let documents = snapshot["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0]["uri"], main.as_str());
+    assert!(!server.refresh_dependency_diagnostics().contains(&sdk));
+    assert_eq!(navigate(server, &main, 0, 20).await.unwrap().uri, sdk);
+}
+
 #[tokio::test]
 async fn script_imports_follow_compiler_demand_and_do_not_own_document_mount_ranges() {
-    async fn navigate(server: &Backend, uri: &Url, line: u32, column: u32) -> Option<Location> {
-        let result = server
-            .goto_definition(
-                serde_json::from_value(json!({
-                    "textDocument":{"uri":uri},"position":{"line":line,"character":column}
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap()?;
-        let GotoDefinitionResponse::Scalar(location) = result else {
-            panic!("expected exactly one definition")
-        };
-        Some(location)
-    }
-
     let project = Project::with_library(Some(navigation_library()));
     let uri = project.open(
         "entry.vr",
@@ -1803,4 +1907,116 @@ async fn lost_file_notifications_refresh_once_after_the_project_gate_opens() {
     drop(guard);
     rescan.await;
     assert_eq!(server.project_refresh_count(), 1);
+}
+
+#[tokio::test]
+async fn repeated_definition_and_hover_borrow_unchanged_editor_trees() {
+    use verum_common::source_mode::SourceMode;
+
+    let project = Project::new();
+    let server = project.service.inner();
+    let dependency = project.file("dependency.vr", "public fn answer() -> Int { 42 }");
+    let source = "mount dependency.answer;\nfn read() -> Int { answer() }";
+    let main = project.open("main.vr", source);
+    // Many real declarations and several KiB per editor. Use clone counts
+    // rather than a wall-clock threshold that depends on the CI host.
+    let mut buffer = verum_common::Text::new();
+    for index in 0..32 {
+        buffer.push_str(&format!(
+            "/// Independent function with a parameter and a local binding.\n\
+             public fn sample_{index}(arg: Int) -> Int {{ let value = arg; value }}\n"
+        ));
+    }
+    for index in 0..51 {
+        let tab = project.file(&format!("buffer_{index}.vr"), &buffer);
+        server.documents.open_with_source_mode_deferred(
+            tab, buffer.as_str().into(), 1, SourceMode::Source,
+        );
+    }
+    let copies = || server.project.lock().editor_ast_copies();
+    let cold = project.snapshot(&main).await;
+    assert!(errors(&cold).is_empty(), "{cold:#}");
+    assert_eq!(copies(), 52);
+    let reads = server.project_disk_read_count();
+    let params = json!({"textDocument":{"uri":main},"position":{"line":1,"character":20}});
+    for _ in 0..3 {
+        let target = server.goto_definition(serde_json::from_value(params.clone()).unwrap())
+            .await.unwrap().unwrap();
+        assert_eq!(target, GotoDefinitionResponse::Scalar(Location::new(
+            dependency.clone(), Range::new(Position::new(0, 10), Position::new(0, 16)),
+        )));
+        assert!(server.hover(serde_json::from_value(params.clone()).unwrap()).await.unwrap().is_some());
+    }
+    assert_eq!(copies(), 52, "warm reads copied editor trees");
+    assert_eq!(server.project_disk_read_count(), reads);
+
+    // Closed dependencies must still be refreshed, even for a body-only
+    // edit that keeps the interface but moves a declaration.
+    std::fs::write(
+        dependency.to_file_path().unwrap(),
+        "// revised\npublic fn answer() -> Int { 17 }",
+    ).unwrap();
+    let moved = server.goto_definition(serde_json::from_value(params).unwrap())
+        .await.unwrap().unwrap();
+    assert_eq!(moved, GotoDefinitionResponse::Scalar(Location::new(
+        dependency, Range::new(Position::new(1, 10), Position::new(1, 16)),
+    )));
+    assert_eq!(copies(), 52);
+    assert!(server.project_disk_read_count() > reads);
+
+    // Identical text with a new editor FileId must give local symbols the
+    // new incarnation, without reading any of the 51 unrelated trees.
+    let previous = server.documents.diagnostic_snapshot(&main).unwrap();
+    server.documents.close(&main);
+    let id = server.documents.open_with_source_mode_deferred(
+        main.clone(), source.into(), 1, SourceMode::Source,
+    );
+    let reopened = project.snapshot(&main).await;
+    assert!(errors(&reopened).is_empty(), "{reopened:#}");
+    assert!(!server.documents.is_current_snapshot(&main, &previous));
+    let symbol_id = server.documents.with_document(&main, |doc| {
+        doc.get_symbol("read").unwrap().def_span.file_id
+    });
+    assert_eq!(symbol_id, Some(id));
+    assert_eq!(copies(), 53);
+}
+
+#[tokio::test]
+async fn reopened_document_keeps_exact_receiver_and_binding_spans() {
+    use verum_common::source_mode::SourceMode;
+
+    let project = Project::new();
+    let server = project.service.inner();
+    let source = "type Other is { value: Bool };\n\
+                  type Sample is { value: Int };\n\
+                  fn make(seed: Int) -> Sample { Sample { value: seed } }\n\
+                  fn read(n: Int) -> Int { make(n).value }";
+    let uri = project.file("main.vr", source);
+    let field = source.lines().nth(1).unwrap().find("value").unwrap() as u32;
+    let use_site = source.lines().nth(3).unwrap().find("value").unwrap() as u32;
+    let params = json!({"textDocument":{"uri":uri},"position":{"line":3,"character":use_site}});
+    let mut previous = None;
+    for _ in 0..2 {
+        let id = server.documents.open_with_source_mode_deferred(
+            uri.clone(), source.into(), 1, SourceMode::Source,
+        );
+        assert_ne!(previous, Some(id));
+        let snapshot = project.snapshot(&uri).await;
+        assert!(errors(&snapshot).is_empty(), "{snapshot:#}");
+        let target = server.goto_definition(serde_json::from_value(params.clone()).unwrap())
+            .await.unwrap().unwrap();
+        assert_eq!(target, GotoDefinitionResponse::Scalar(Location::new(
+            uri.clone(), Range::new(Position::new(1, field), Position::new(1, field + 5)),
+        )));
+        server.documents.with_document(&uri, |doc| {
+            let binding = doc.local_bindings.iter().find(|b| b.name == "n").unwrap();
+            assert_eq!(binding.def_span.file_id, id);
+            assert_eq!(binding.scope_span.file_id, id);
+            assert!(doc.expr_types.iter().any(|(span, _)| {
+                span.file_id == id && &source[span.start as usize..span.end as usize] == "make(n)"
+            }));
+        }).unwrap();
+        previous = Some(id);
+        server.documents.close(&uri);
+    }
 }

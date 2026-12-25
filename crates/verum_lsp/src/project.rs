@@ -968,7 +968,7 @@ impl Backend {
         let _guard = self.project_gate.lock().await;
         self.refresh_project();
         let mut project = self.project.lock();
-        let mut documents = self.documents.flat_collect_from_documents(|uri, doc| {
+        let mut documents = self.documents.flat_collect_workspace(|uri, doc| {
             vec![DocumentSnapshot::from_document(uri, doc)]
         });
         documents.sort_by(|left, right| left.uri.cmp(&right.uri));

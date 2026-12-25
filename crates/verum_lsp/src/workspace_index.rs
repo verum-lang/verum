@@ -696,7 +696,7 @@ pub fn find_references_cross_file(
     if let Some((revision, Some(target))) = project.as_ref() {
         // An importer can have a different local spelling. Restrict AST
         // walks to names whose current binding selects this declaration.
-        let mut uses = document_store.flat_collect_from_documents(|file, doc| {
+        let mut uses = document_store.flat_collect_workspace(|file, doc| {
             if doc.analysis_revision.as_ref() != Some(revision) {
                 return Default::default();
             }
@@ -833,7 +833,7 @@ fn rename_imports(
 ) -> Option<()> {
     use crate::project_context::MountResolution;
     use verum_ast::mount_paths::{MountPathKind, mount_paths};
-    for file in documents.document_uris() {
+    for file in documents.workspace_uris() {
         documents.with_document(&file, |doc| {
             let mut matches = doc
                 .project_bindings

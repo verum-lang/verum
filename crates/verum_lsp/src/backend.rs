@@ -503,7 +503,7 @@ impl Backend {
 
     /// Number of currently open documents tracked in `DocumentStore`.
     pub fn open_document_count(&self) -> usize {
-        self.documents.document_uris().len()
+        self.documents.document_count()
     }
 
     /// Configure maximum `.vr` files scanned by `ProjectContext` before entering
@@ -1640,8 +1640,8 @@ impl LanguageServer for Backend {
 
         tracing::debug!("Workspace symbols requested: '{}'", query);
 
-        // Search across all open documents using the new iteration API
-        let all_symbols = self.documents.flat_collect_from_documents(|uri, doc| {
+        // Search open workspace documents, excluding immutable SDK views.
+        let all_symbols = self.documents.flat_collect_workspace(|uri, doc| {
             let mut symbols = Vec::new();
 
             // Search through all symbols in this document

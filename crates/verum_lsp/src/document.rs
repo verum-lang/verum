@@ -2919,16 +2919,21 @@ impl DocumentStore {
         results
     }
 
-    /// Flat-map results from all documents.
-    ///
-    /// Maps a function over all documents and flattens the results.
-    pub fn flat_collect_from_documents<F, R>(&self, mut f: F) -> Vec<R>
+    /// Immutable SDK views participate in document-local requests only.
+    /// Exclude them before taking any read locks or cloning open ASTs.
+    fn is_workspace_document(uri: &Url) -> bool {
+        uri.scheme() != crate::library_source::SCHEME
+    }
+
+    pub(crate) fn flat_collect_workspace<F, R>(&self, mut f: F) -> Vec<R>
     where
         F: FnMut(&Url, &DocumentState) -> Vec<R>,
     {
         let mut results = Vec::new();
         for entry in self.documents.iter() {
-            results.extend(f(entry.key(), &entry.value().read()));
+            if Self::is_workspace_document(entry.key()) {
+                results.extend(f(entry.key(), &entry.value().read()));
+            }
         }
         results
     }
@@ -2938,10 +2943,11 @@ impl DocumentStore {
         self.documents.len()
     }
 
-    /// Get all document URIs
-    pub fn document_uris(&self) -> Vec<Url> {
+    /// Open workspace URIs for edits and diagnostic publication.
+    pub(crate) fn workspace_uris(&self) -> verum_common::List<Url> {
         self.documents
             .iter()
+            .filter(|entry| Self::is_workspace_document(entry.key()))
             .map(|entry| entry.key().clone())
             .collect()
     }
