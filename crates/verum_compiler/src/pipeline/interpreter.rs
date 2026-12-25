@@ -834,13 +834,13 @@ impl<'s> CompilationPipeline<'s> {
         // silently ignored (the code compiles as CPU-only). This lets
         // projects disable GPU compilation without removing @device(gpu)
         // annotations from source.
-        let gpu_enabled = self.session.language_features().gpu_enabled();
-        if gpu_enabled && !self.session.options().is_no_gpu() {
-            let gpu_detected = Self::detect_gpu_kernels(&module);
-            if gpu_detected {
-                info!("Detected @device(gpu) annotations — GPU compilation path will be enabled");
-                self.session.options_mut().has_gpu_kernels = true;
-            }
+        let needs_gpu = self.session.language_features().gpu_enabled()
+            && !self.session.options().is_no_gpu()
+            && Self::detect_gpu_kernels(&module);
+        // Recompute on every build, including sessions reused for CPU-only input.
+        self.session.options_mut().has_gpu_kernels = needs_gpu;
+        if needs_gpu {
+            info!("Detected @device(gpu) annotations — GPU compilation path will be enabled");
         }
 
         // Phase 2.9: Safety gate (unsafe, @ffi) — always runs,
@@ -1074,37 +1074,6 @@ impl<'s> CompilationPipeline<'s> {
         self.session
             .record_phase_metrics("Code Generation", t0.elapsed(), 0);
         drop(_bc_codegen);
-
-        // Phase 6b: GPU compilation (MLIR path) — auto-triggered by
-        // `@device(gpu)` detection.  Runs alongside CPU compilation to
-        // produce GPU kernel binaries.
-        //
-
-        // Architectural invariant: when GPU compilation is requested
-        // (annotation present + target supports it), failure is FATAL.
-        // The previous fail-soft path ("CPU binary still valid") was
-        // silent miscompile: the CPU lowering of a `@device(gpu)`
-        // function references GPU-runtime symbols (`verum_gpu_launch`
-        // / kernel handles) that only Phase 6b populates — without
-        // GPU artifacts the binary links but segfaults at the first
-        // GPU call.  Fail-fast surfaces the issue at compile time.
-        if self.session.options().has_gpu_kernels {
-            info!("Auto-detected GPU kernels — running MLIR GPU compilation");
-            let t0 = Instant::now();
-            let gpu_binary = self.run_mlir_aot().map_err(|e| {
-                anyhow::anyhow!(
-                    "GPU compilation failed for @device(gpu) annotated code: {}. \
-                     The CPU binary alone would silently miscompile (missing GPU \
-                     runtime symbols at link time, or segfault at first GPU call). \
-                     Either fix the GPU lowering error, remove @device(gpu) \
-                     annotations, or pass --no-gpu to compile as CPU-only.",
-                    e
-                )
-            })?;
-            info!("GPU compilation produced: {}", gpu_binary.display());
-            self.session
-                .record_phase_metrics("GPU Compilation", t0.elapsed(), 0);
-        }
 
         // Save incremental compilation cache for next build.
         self.save_incremental_cache();

@@ -6,14 +6,11 @@ mod native_symbols;
 
 use std::fs;
 use verum_codegen::mlir::{
-    MlirContext,
+    MlirContext, PassConfig, PassPipeline,
     jit::{JitConfig, JitEngine},
 };
 use verum_llvm::memory_buffer::MemoryBuffer;
-use verum_mlir::{
-    ir::{Module, operation::OperationLike},
-    pass::{PassManager, conversion},
-};
+use verum_mlir::ir::{Module, operation::OperationLike};
 
 fn engine(cache: bool) -> JitEngine {
     let owner = MlirContext::new().unwrap();
@@ -45,9 +42,13 @@ module {
     }
     ir.push('}');
     let mut module = Module::parse(owner.context(), &ir).unwrap();
-    let pm = PassManager::new(owner.context());
-    pm.add_pass(conversion::create_to_llvm());
-    pm.run(&mut module).unwrap();
+    let config = PassConfig {
+        verify_after_each_pass: true,
+        ..PassConfig::no_opt()
+    };
+    PassPipeline::new(owner.context(), config)
+        .run(&mut module)
+        .unwrap();
     assert!(module.as_operation().verify());
     JitEngine::new(&module, JitConfig::new().enable_object_cache(cache)).unwrap()
 }

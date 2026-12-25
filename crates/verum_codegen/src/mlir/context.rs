@@ -18,7 +18,7 @@ use verum_mlir::{
     Context,
     dialect::DialectRegistry,
     ir::operation::OperationLike,
-    ir::{Location, Module, Type},
+    ir::{BlockLike, Location, Module, Type},
     utility::{register_all_llvm_translations, register_used_dialects},
 };
 use verum_types::TypeRegistry;
@@ -135,7 +135,7 @@ impl MlirConfig {
     /// Closes the inert-defense gap around `MlirConfig.shared_library_paths`:
     /// the field had a builder but no consumer in the AOT codegen path
     /// (which is GPU-targeted and runs through `optimize_gpu` /
-    /// `GpuBinaryEmitter`, neither of which load runtime libraries).
+    /// `gpu_binary_count`, neither of which load runtime libraries).
     /// Until a caller invokes this projection, the paths sit on the config
     /// inert; once invoked, they reach `engine::JitConfig` and propagate to
     /// `ExecutionEngine` symbol resolution at line ~646 of jit/engine.rs.
@@ -185,9 +185,7 @@ impl MlirContext {
         // Register LLVM translations for JIT compilation
         register_all_llvm_translations(&context);
 
-        Ok(Self {
-            context,
-        })
+        Ok(Self { context })
     }
 
     /// Get a reference to the underlying melior context.
@@ -251,6 +249,31 @@ pub struct SymbolEntry {
     pub is_mutable: bool,
 }
 
+/// The verified IR and all state derived from that specific lowering.
+/// The module owns its operations and borrows only the MLIR context.
+struct LoweredModule<'ctx> {
+    module: Module<'ctx>,
+    config: GpuLoweringConfig,
+    stats: GpuLoweringStats,
+    optimized: bool,
+}
+
+impl LoweredModule<'_> {
+    fn verify(&self) -> Result<()> {
+        if self.stats.functions_lowered != 0 && self.module.body().first_operation().is_none() {
+            return Err(MlirError::verification(format!(
+                "Empty MLIR module after lowering {} GPU function(s) for {}",
+                self.stats.functions_lowered,
+                self.config.target.as_str()
+            )));
+        }
+        if !self.module.as_operation().verify() {
+            return Err(MlirError::verification("Module verification failed"));
+        }
+        Ok(())
+    }
+}
+
 /// Main MLIR code generator for GPU path.
 ///
 /// This provides the GPU compilation path:
@@ -262,8 +285,8 @@ pub struct MlirCodegen<'ctx> {
     /// MLIR context.
     mlir_ctx: &'ctx MlirContext,
 
-    /// The MLIR module being generated.
-    module: Option<Module<'ctx>>,
+    /// Absent until successful lowering, or after a failed transformation.
+    lowered: Option<LoweredModule<'ctx>>,
 
     /// Symbol table for variables.
     symbols: IndexMap<Text, SymbolEntry>,
@@ -273,12 +296,6 @@ pub struct MlirCodegen<'ctx> {
 
     /// Type registry from verum_types (optional).
     type_registry: Option<TypeRegistry>,
-
-    /// GPU lowering statistics.
-    gpu_stats: Option<GpuLoweringStats>,
-
-    /// Whether optimization has been run.
-    optimized: bool,
 }
 
 /// Entry for a registered function.
@@ -303,14 +320,11 @@ pub struct FunctionEntry {
 impl<'ctx> MlirCodegen<'ctx> {
     /// Create a new MLIR codegen instance.
     pub fn new(mlir_ctx: &'ctx MlirContext, config: MlirConfig) -> Result<Self> {
-        let location = mlir_ctx.unknown_location();
-        let module = Module::new(location);
-
         if !config.shared_library_paths.is_empty() {
             tracing::debug!(
                 "MlirConfig.shared_library_paths has {} entries — these reach \
                  ExecutionEngine symbol resolution only via `to_jit_config()`. \
-                 The AOT GPU path (optimize_gpu / GpuBinaryEmitter) does not \
+                 The AOT GPU path (optimize_gpu / gpu_binary_count) does not \
                  load runtime libraries, so paths are ignored here.",
                 config.shared_library_paths.len()
             );
@@ -341,12 +355,10 @@ impl<'ctx> MlirCodegen<'ctx> {
         Ok(Self {
             config,
             mlir_ctx,
-            module: Some(module),
+            lowered: None,
             symbols: IndexMap::new(),
             functions: IndexMap::new(),
             type_registry: None,
-            gpu_stats: None,
-            optimized: false,
         })
     }
 
@@ -384,47 +396,58 @@ impl<'ctx> MlirCodegen<'ctx> {
         vbc_module: &VbcModule,
         gpu_target: GpuTarget,
     ) -> Result<()> {
-        let gpu_config = GpuLoweringConfig {
-            target: gpu_target,
-            opt_level: self.config.optimization_level,
-            enable_tensor_cores: true,
-            max_shared_memory: 48 * 1024, // 48KB default
-            default_block_size: [256, 1, 1],
-            enable_async_copy: true,
+        // A failed retry must never expose a previous program or its statistics.
+        self.lowered = None;
+        let config = GpuLoweringConfig {
+            opt_level: self.config.optimization_level.min(3),
             debug_info: self.config.debug_info,
+            ..GpuLoweringConfig::for_target(gpu_target)
         };
-
-        let _module = self
-            .module
-            .as_ref()
-            .or_internal("Module not initialized")?;
-
-        let mut lowering = VbcToMlirGpuLowering::new(self.mlir_ctx.context(), gpu_config);
-
-        // Lower the VBC module
-        lowering.lower_module(vbc_module).map_err(|e| {
-            MlirError::lowering(None, format!("VBC → MLIR lowering failed: {:?}", e))
+        let mut lowering = VbcToMlirGpuLowering::new(self.mlir_ctx.context(), config.clone());
+        let module = lowering.lower_module(vbc_module).map_err(|error| {
+            MlirError::lowering(
+                None,
+                format!("VBC → MLIR for {} failed: {error}", gpu_target.as_str()),
+            )
         })?;
-
-        // Store statistics
-        self.gpu_stats = Some(lowering.stats().clone());
-
-        // Verify the module
-        self.verify()?;
-
+        let lowered = LoweredModule {
+            module,
+            config,
+            stats: lowering.stats().clone(),
+            optimized: false,
+        };
+        lowered.verify()?;
+        self.lowered = Some(lowered);
         Ok(())
+    }
+
+    fn lowered(&self) -> Result<&LoweredModule<'ctx>> {
+        self.lowered
+            .as_ref()
+            .or_internal("No successfully lowered MLIR module")
+    }
+
+    // MLIR mutates the module in place. A failed pass can leave it partially
+    // transformed, so restore ownership only after verifying the result.
+    fn transform<T>(
+        &mut self,
+        run: impl FnOnce(&mut LoweredModule<'ctx>) -> Result<T>,
+    ) -> Result<T> {
+        let mut lowered = self
+            .lowered
+            .take()
+            .or_internal("No successfully lowered MLIR module")?;
+        let result = run(&mut lowered)?;
+        lowered.verify()?;
+        self.lowered = Some(lowered);
+        Ok(result)
     }
 
     /// Run optimization passes.
     pub fn optimize(&mut self) -> Result<()> {
-        if self.optimized {
+        if self.lowered()?.optimized {
             return Ok(());
         }
-
-        let module = self
-            .module
-            .as_mut()
-            .or_internal("Module not initialized")?;
 
         let pass_config = PassConfig {
             enable_cbgr_elimination: self.config.enable_cbgr_optimization,
@@ -441,76 +464,86 @@ impl<'ctx> MlirCodegen<'ctx> {
         };
 
         let pipeline = PassPipeline::new(self.mlir_ctx.context(), pass_config);
-        pipeline.run(module)?;
+        self.transform(|lowered| {
+            pipeline.run(&mut lowered.module)?;
+            lowered.optimized = true;
+            Ok(())
+        })
+    }
 
-        self.optimized = true;
-        self.verify()?;
-
+    /// Require a complete, non-empty device partition before JIT or AOT execution.
+    pub fn validate_gpu_partition(&self, gpu_target: GpuTarget) -> Result<()> {
+        let lowered = self.lowered()?;
+        let config = &lowered.config;
+        if config.target != gpu_target {
+            return Err(MlirError::aot(format!(
+                "GPU target mismatch: lowered for {}, requested {}",
+                config.target.as_str(),
+                gpu_target.as_str()
+            )));
+        }
+        // An empty GPU partition is legal for CPU-only VBC, but cannot
+        // satisfy an explicit request for GPU code generation.
+        if lowered.stats.functions_lowered == 0 {
+            return Err(MlirError::aot(format!(
+                "No GPU functions in the VBC partition for {}. Check @device(gpu) annotations and entry-point reachability",
+                gpu_target.as_str()
+            )));
+        }
+        if lowered.stats.unhandled_gpu_extended != 0 || lowered.stats.skipped_cpu_ops != 0 {
+            return Err(MlirError::aot(format!(
+                "Incomplete GPU lowering for {}: {} unhandled GPU instructions, {} skipped instructions inside GPU functions",
+                gpu_target.as_str(),
+                lowered.stats.unhandled_gpu_extended,
+                lowered.stats.skipped_cpu_ops
+            )));
+        }
         Ok(())
     }
 
-    /// Run the GPU pass pipeline (tensor → linalg → scf → gpu → target binary).
+    /// Run GPU passes for the target selected during lowering.
     pub fn optimize_gpu(&mut self, gpu_target: GpuTarget) -> Result<GpuPipelineResult> {
-        let module = self
-            .module
-            .as_mut()
-            .or_internal("Module not initialized")?;
-
+        self.validate_gpu_partition(gpu_target)?;
+        let config = &self.lowered()?.config;
         let gpu_config = GpuPassConfig {
-            target: gpu_target,
-            optimization_level: self.config.optimization_level.min(3),
+            target: config.target,
+            optimization_level: config.opt_level,
             enable_async: false,
-            enable_tensor_cores: true,
+            enable_tensor_cores: config.enable_tensor_cores,
             verbose: self.config.verbose,
             verify_after_each_phase: true,
         };
 
         let pipeline = GpuPassPipeline::new(self.mlir_ctx.context(), gpu_config);
-        let result = pipeline.run(module)?;
-        Ok(result)
+        self.transform(|lowered| pipeline.run(&mut lowered.module))
     }
 
     /// Verify the MLIR module.
     pub fn verify(&self) -> Result<()> {
-        let module = self
-            .module
-            .as_ref()
-            .or_internal("Module not initialized")?;
-
-        if !module.as_operation().verify() {
-            return Err(MlirError::verification("Module verification failed"));
-        }
-
-        Ok(())
+        self.lowered()?.verify()
     }
 
     /// Get the MLIR module as a string.
     pub fn get_mlir_string(&self) -> Result<Text> {
-        let module = self
-            .module
-            .as_ref()
-            .or_internal("Module not initialized")?;
-
-        Ok(Text::from(format!("{}", module.as_operation())))
+        Ok(Text::from(format!("{}", self.module()?.as_operation())))
     }
 
     /// Get GPU lowering statistics.
     pub fn gpu_stats(&self) -> Option<&GpuLoweringStats> {
-        self.gpu_stats.as_ref()
+        self.lowered.as_ref().map(|lowered| &lowered.stats)
     }
 
     /// Get a reference to the module.
     pub fn module(&self) -> Result<&Module<'ctx>> {
-        self.module
-            .as_ref()
-            .or_internal("Module not initialized")
+        Ok(&self.lowered()?.module)
     }
 
     /// Take ownership of the module (consumes the codegen).
-    pub fn into_module(mut self) -> Result<Module<'ctx>> {
-        self.module
-            .take()
-            .or_internal("Module already taken")
+    pub fn into_module(self) -> Result<Module<'ctx>> {
+        Ok(self
+            .lowered
+            .or_internal("No successfully lowered MLIR module")?
+            .module)
     }
 
     /// Get configuration.

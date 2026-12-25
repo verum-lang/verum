@@ -87,7 +87,7 @@ pub mod error;
 // VBC → MLIR lowering for GPU path (primary entry point)
 pub mod vbc_lowering;
 
-// GPU binary extraction and embedding
+// GPU binary pass postconditions
 pub mod gpu_binary;
 
 // Verum Dialect definitions
@@ -193,8 +193,8 @@ pub use vbc_lowering::{
     GpuLoweringConfig, GpuLoweringStats, GpuTarget, VbcMlirError, VbcToMlirGpuLowering,
 };
 
-// Re-export GPU binary emission
-pub use gpu_binary::{GpuBinaryEmitter, GpuBinaryOutput, GpuKernelBinary, GpuKernelInfo};
+// Re-export structural checks for the GPU binary pass.
+pub use gpu_binary::gpu_binary_count;
 
 /// Compiler version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

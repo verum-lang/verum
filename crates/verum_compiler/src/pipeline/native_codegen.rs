@@ -363,7 +363,9 @@ impl<'s> CompilationPipeline<'s> {
                     };
                     Some(
                         verum_codegen::llvm::runtime_archive::ensure_prebuilt_runtime(&spec)
-                            .map_err(|e| anyhow::anyhow!("Failed to prepare prebuilt runtime: {e}"))?,
+                            .map_err(|e| {
+                                anyhow::anyhow!("Failed to prepare prebuilt runtime: {e}")
+                            })?,
                     )
                 }
                 Err(error) => {
@@ -491,6 +493,24 @@ impl<'s> CompilationPipeline<'s> {
                 start.elapsed().as_secs_f64()
             );
             return Ok(artifact);
+        }
+
+        // Terminal object/assembly requests and LLVM IR sidecars above are real
+        // host artifacts. Before linking an executable, require GPU compilation
+        // even on a host-object cache hit.
+        // The source scan covers the entry file only. Imported kernels are
+        // discoverable in the final merged VBC even when the entry has none.
+        let gpu_required = self.session.language_features().gpu_enabled()
+            && !self.session.options().is_no_gpu()
+            && (self.session.options().has_gpu_kernels
+                || vbc_module.functions.iter().any(|func| func.is_gpu_only));
+        if gpu_required {
+            self.run_mlir_aot(&vbc_module, triple_str)
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "GPU compilation failed for @device(gpu) before native linking: {error:#}"
+                    )
+                })?;
         }
 
         // Runtime: ALL runtime functions are pure LLVM IR
@@ -1065,77 +1085,41 @@ impl<'s> CompilationPipeline<'s> {
         ))
     }
 
-    /// Link object files into executable.
-    ///
-    /// **Cross-compile gate**: when the configured target triple
-    /// differs from the host, `clang` / `gcc` on the host cannot
-    /// produce binaries for the target.  Pre-fix the linker step
-    /// blindly invoked the host's `clang` regardless of target,
-    /// producing `ld: unknown options: --gc-sections -z` errors when
-    /// macOS-host's ld saw Linux-target's flags.
-    ///
-    /// Post-fix: detect the cross-compile case and skip linking with
-    /// a clear status message.  The user gets the target-correct
-    /// `.o` files in `target/build/` and can finish linking with the
-    /// target's native toolchain (e.g. `aarch64-linux-gnu-gcc` on
-    /// the target machine, or via Docker).
-    ///
-    /// True cross-linking (lld with `-target` flag, or vendored
-    /// per-target ld) is a follow-up under #82 cross-compile matrix.
+    /// Link using the native compiler driver. Both native code generation and
+    /// direct VBC AOT use this entry point. Only the LLD route can cross-link.
     pub(super) fn link_executable(
         &self,
         object_files: &[PathBuf],
         output_path: &PathBuf,
         needs_metal: bool,
     ) -> Result<()> {
-        let linker = self.detect_c_compiler()?;
+        use verum_codegen::link::{NoLibcConfig, Platform};
+        use verum_codegen::llvm::verum_llvm::targets::TargetMachine;
 
-        debug!("Linking with {}: {}", linker, output_path.display());
-
-        // Detect cross-compile case via target-triple comparison.
-        let target_triple = self
+        let host = TargetMachine::get_default_triple();
+        let host = host.as_str().to_str().context("Invalid LLVM host triple")?;
+        let target = self
             .session
             .options()
             .target_triple
-            .clone()
-            .map(|t| t.as_str().to_string());
-        if let Some(tt) = &target_triple {
-            use verum_codegen::llvm::target_triple::triple_str_os_family;
-            use verum_codegen::llvm::verum_llvm::targets::TargetMachine;
-            let host_triple_owned = TargetMachine::get_default_triple()
-                .as_str()
-                .to_string_lossy()
-                .into_owned();
-            let host_os = triple_str_os_family(&host_triple_owned);
-            let target_os = triple_str_os_family(tt);
-            // Architecture comparison via leading triple component.
-            // `x86_64-apple-darwin` arch = "x86_64".
-            let host_arch = host_triple_owned.split('-').next().unwrap_or("");
-            let target_arch = tt.split('-').next().unwrap_or("");
-            // Cross-compile is detected on EITHER OS or arch mismatch.
-            // arm64-darwin host → x86_64-darwin target needs cross-link
-            // even though OS matches (host's `-arch arm64` ld can't
-            // consume x86_64 .o without an `-arch x86_64` invocation).
-            let cross_os = host_os != target_os;
-            let cross_arch = !target_arch.is_empty() && target_arch != host_arch;
-            if cross_os || cross_arch {
-                info!(
-                    "  Cross-compile: target {} != host {} (cross_os={}, cross_arch={}) — skipping link step",
-                    tt, host_triple_owned, cross_os, cross_arch
-                );
-                info!(
-                    "  Object file(s) produced for target.  Link with target-native toolchain:"
-                );
-                for obj in object_files {
-                    info!("    {}", obj.display());
-                }
-                // Don't error — the build successfully produced
-                // target-correct object files, which is the meaningful
-                // unit of work for cross-compile.  Skip linking.
-                return Ok(());
-            }
+            .as_deref()
+            .unwrap_or(host);
+        let platform = Platform::for_target(target)?;
+        // The driver receives no --target. Refuse before probing PATH, even
+        // when a previous build left an executable at the requested path.
+        if target != host
+            && (platform != Platform::for_target(host)? || !same_driver_abi(host, target)?)
+        {
+            anyhow::bail!(
+                "System linker cannot cross-link target {target} on host {host}. \
+                 No new executable was produced at {}. Use LLD for a supported target \
+                 ([linker] use_lld = true and unset VERUM_USE_SYSTEM_LINKER), \
+                 or link the target objects with its native toolchain.",
+                output_path.display()
+            );
         }
-
+        let linker = self.detect_c_compiler()?;
+        debug!("Linking with {}: {}", linker, output_path.display());
         let mut cmd = std::process::Command::new(&linker);
 
         // Add all object files
@@ -1163,35 +1147,8 @@ impl<'s> CompilationPipeline<'s> {
         // Exception: GPU targets may link Metal/CUDA/ROCm frameworks via MLIR path.
         // ==========================================================================
 
-        // **Target-aware linker flags** — driven by the session's
-        // configured target triple, NOT host `#[cfg(target_os)]`.
-        // Cross-compile correctness: a binary built on Linux for a
-        // macOS target must get Darwin linker flags (-framework
-        // Metal, etc.), not Linux flags (-Wl,--gc-sections).
-        //
-        // Session::options().target_triple is the configured target;
-        // when None, falls back to the build host's triple via
-        // `TargetMachine::get_default_triple()`.  We read it as a
-        // string and dispatch via substring match — same pattern as
-        // `target_triple::target_is_*(module)` in verum_codegen.
-        // **Target-triple dispatch** via canonical helpers from
-        // `verum_codegen::llvm::target_triple` — the single source of
-        // truth for "is this triple X?" checks across the codebase.
-        // (Avoids ad-hoc substring duplication; see #80 CI guard.)
-        let target_triple_string: String = match self.session.options().target_triple.clone() {
-            Some(t) => t.as_str().to_string(),
-            None => {
-                use verum_codegen::llvm::verum_llvm::targets::TargetMachine;
-                TargetMachine::get_default_triple()
-                    .as_str()
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        };
-        use verum_codegen::link::NoLibcConfig;
-        use verum_codegen::llvm::target_triple::{triple_str_is_darwin, triple_str_is_linux};
-        let target_is_darwin = triple_str_is_darwin(&target_triple_string);
-        let target_is_linux = triple_str_is_linux(&target_triple_string);
+        let target_is_darwin = platform == Platform::MacOS;
+        let target_is_linux = platform == Platform::Linux;
 
         // #28 NOSTDLIB-CC-DRIVER-1: opt-in full `-nostdlib` on the
         // cc-driver.  Default OFF preserves today's behaviour (driver
@@ -1263,9 +1220,7 @@ impl<'s> CompilationPipeline<'s> {
         // keeps the driver's own builtins); target-aware locate, and
         // inert when no builtin is referenced (the norm today — #28).
         if nostdlib_gate {
-            if let Some(archive) =
-                NoLibcConfig::compiler_rt_builtins_archive(&target_triple_string)
-            {
+            if let Some(archive) = NoLibcConfig::compiler_rt_builtins_archive(target) {
                 cmd.arg(archive);
             }
         }
@@ -1421,6 +1376,36 @@ impl<'s> CompilationPipeline<'s> {
 
         Ok(())
     }
+}
+
+/// Compare the ABI axes after LLVM normalization. Vendor names and OS
+/// deployment versions may differ on native builds. An explicit environment
+/// (for example musl vs GNU) must agree with the driver default.
+fn same_driver_abi(host: &str, target: &str) -> Result<bool> {
+    use verum_ast::cfg::TargetConfig;
+    use verum_codegen::llvm::verum_llvm::targets::{TargetMachine, TargetTriple};
+
+    let resolve = |triple: &str| -> Result<TargetConfig> {
+        let canonical = TargetMachine::normalize_triple(&TargetTriple::create(triple));
+        Ok(TargetConfig::for_target(canonical.as_str().to_str()?))
+    };
+    let host = resolve(host)?;
+    let target = resolve(target)?;
+    fn arch(name: &str) -> &str {
+        match name {
+            "arm64" => "aarch64",
+            "amd64" => "x86_64",
+            other => other,
+        }
+    }
+    Ok(
+        arch(host.target_arch.as_str()) == arch(target.target_arch.as_str())
+            && target.target_arch.as_str() != "unknown"
+            && host.target_os == target.target_os
+            && host.target_pointer_width == target.target_pointer_width
+            && host.target_endian == target.target_endian
+            && (target.target_env.is_empty() || target.target_env == host.target_env),
+    )
 }
 
 /// Bridge `CompilerOptions.strip_symbols` / `.strip_debug` into the

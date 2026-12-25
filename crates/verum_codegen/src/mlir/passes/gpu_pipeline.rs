@@ -48,7 +48,13 @@ use crate::mlir::vbc_lowering::GpuTarget;
 
 use std::time::Instant;
 use verum_common::Text;
-use verum_mlir::{Context, ir::Module, ir::operation::OperationLike, pass::PassManager};
+use verum_mlir::{
+    Context,
+    dialect::DialectRegistry,
+    ir::{BlockLike, Module, operation::OperationLike},
+    pass::PassManager,
+    utility::register_all_dialects,
+};
 
 /// Configuration for the GPU pass pipeline.
 #[derive(Debug, Clone)]
@@ -186,6 +192,9 @@ impl GpuPipelineStats {
 pub struct GpuPipelineResult {
     /// Whether the pipeline completed successfully.
     pub success: bool,
+    /// Number of gpu.binary operations with object tables after verification.
+    /// The device images still require selection, validation and linking.
+    pub binary_ops: usize,
     /// Pass phases that completed.
     pub completed_phases: Vec<Text>,
     /// Statistics.
@@ -228,6 +237,11 @@ impl<'c> GpuPassPipeline<'c> {
     /// phase if verification is enabled. Returns statistics about
     /// each phase's timing.
     pub fn run(&self, module: &mut Module<'c>) -> Result<GpuPipelineResult> {
+        if module.context() != *self.context {
+            return Err(MlirError::verification(
+                "MLIR module and pass manager have different contexts",
+            ));
+        }
         let total_start = Instant::now();
         let mut result = GpuPipelineResult::default();
         let mut stats = GpuPipelineStats::default();
@@ -303,14 +317,39 @@ impl<'c> GpuPassPipeline<'c> {
             &mut result,
             "gpu-mapping",
             |pm| {
-                use verum_mlir::pass::gpu;
+                use verum_mlir::pass::{conversion, gpu};
 
-                pm.add_pass(gpu::create_gpu_map_parallel_loops_pass());
-                pm.add_pass(gpu::create_gpu_kernel_outlining_pass());
+                // Mapping annotates scf.parallel. Only the conversion builds
+                // gpu.launch regions that can be outlined as device kernels.
+                pm.nested_under("func.func")
+                    .add_pass(gpu::create_gpu_map_parallel_loops_pass());
+                pm.add_pass(conversion::create_parallel_loop_to_gpu());
                 pm.add_pass(gpu::create_gpu_launch_sink_index_computations_pass());
+                pm.add_pass(gpu::create_gpu_kernel_outlining_pass());
             },
             |s, elapsed| s.gpu_mapping_time_us += elapsed,
         )?;
+
+        // The default registry loads only Verum dialects. Target serialization
+        // requires external models installed by mlirRegisterAllDialects. Extend
+        // this context only for an actual device module, without eagerly loading
+        // the extra dialects. A host function named "gpu.module" is not one.
+        let mut current = module.body().first_operation();
+        loop {
+            let operation = current.ok_or_else(|| {
+                MlirError::aot(format!(
+                    "No gpu.module after kernel outlining for {}. The input has no offloadable kernel",
+                    self.config.target.as_str()
+                ))
+            })?;
+            if operation.name().as_string_ref().as_str() == Ok("gpu.module") {
+                break;
+            }
+            current = operation.next_in_block();
+        }
+        let registry = DialectRegistry::new();
+        register_all_dialects(&registry);
+        self.context.append_dialect_registry(&registry);
 
         // Phase 6: GPU optimizations
         if self.config.optimization_level >= 1 {
@@ -323,10 +362,11 @@ impl<'c> GpuPassPipeline<'c> {
                     use verum_mlir::pass::gpu;
 
                     pm.add_pass(gpu::create_gpu_decompose_memrefs_pass());
-                    pm.add_pass(gpu::create_gpu_eliminate_barriers());
+                    let functions = pm.nested_under("func.func");
+                    functions.add_pass(gpu::create_gpu_eliminate_barriers());
 
                     if self.config.enable_async {
-                        pm.add_pass(gpu::create_gpu_async_region_pass());
+                        functions.add_pass(gpu::create_gpu_async_region_pass());
                     }
                 },
                 |s, elapsed| s.gpu_opts_time_us = elapsed,
@@ -345,7 +385,8 @@ impl<'c> GpuPassPipeline<'c> {
                 match self.config.target {
                     GpuTarget::Cuda => {
                         pm.add_pass(gpu::create_gpu_nvvm_attach_target());
-                        pm.add_pass(conversion::create_gpu_ops_to_nvvm_ops());
+                        pm.nested_under("gpu.module")
+                            .add_pass(conversion::create_gpu_ops_to_nvvm_ops());
                         // Honour `GpuPassConfig.enable_tensor_cores`:
                         // tensor-core utilization is NVIDIA-specific
                         // (mma.* PTX instructions on Volta+). The
@@ -367,7 +408,8 @@ impl<'c> GpuPassPipeline<'c> {
                     }
                     GpuTarget::Rocm => {
                         pm.add_pass(gpu::create_gpu_rocdl_attach_target());
-                        pm.add_pass(conversion::create_gpu_ops_to_rocdl_ops());
+                        pm.nested_under("gpu.module")
+                            .add_pass(conversion::create_gpu_ops_to_rocdl_ops());
                     }
                     GpuTarget::Vulkan => {
                         pm.add_pass(gpu::create_gpu_spirv_attach_target());
@@ -393,9 +435,10 @@ impl<'c> GpuPassPipeline<'c> {
                 use verum_mlir::pass::conversion;
 
                 pm.add_pass(conversion::create_scf_to_control_flow());
+                // gpu-to-llvm uses the conversion interfaces installed with
+                // the device models. lower-host-to-llvm emulates launches
+                // on the CPU and must not run on a device compilation path.
                 pm.add_pass(conversion::create_gpu_to_llvm());
-                pm.add_pass(conversion::create_lower_host_code_to_llvm());
-                pm.add_pass(conversion::create_to_llvm());
                 pm.add_pass(conversion::create_reconcile_unrealized_casts());
             },
             |s, elapsed| s.host_lowering_time_us = elapsed,
@@ -428,6 +471,9 @@ impl<'c> GpuPassPipeline<'c> {
             tracing::info!("{}", stats.summary());
         }
 
+        // A verifier also accepts an empty module or host-only IR.
+        // Neither fulfills the GPU pipeline's output contract.
+        result.binary_ops = crate::mlir::gpu_binary_count(module, self.config.target)?;
         result.success = true;
         result.stats = stats;
         Ok(result)

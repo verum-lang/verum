@@ -41,7 +41,7 @@ use verum_mlir::{
     Context,
     ir::Module,
     ir::operation::OperationLike,
-    pass::{PassManager, transform},
+    pass::{Pass, PassManager, conversion, transform},
 };
 
 /// Configuration for the pass pipeline.
@@ -305,6 +305,24 @@ pub struct PassPipeline<'c> {
     lowering_pass_manager: PassManager<'c>,
 }
 
+// The selective dialect registry does not install ConvertToLLVMPatternInterface
+// extensions. MLIR's generic convert-to-llvm pass can therefore report success
+// while leaving func.func and arith operations in the module. Use the dedicated
+// conversions and reconcile casts only after all producers have been lowered.
+const LLVM_LOWERING_PASSES: &[fn() -> Pass] = &[
+    conversion::create_scf_to_control_flow,
+    conversion::create_vector_to_llvm,
+    conversion::create_math_to_llvm,
+    conversion::create_index_to_llvm,
+    conversion::create_arith_to_llvm,
+    conversion::create_control_flow_to_llvm,
+    conversion::create_finalize_mem_ref_to_llvm,
+    conversion::create_func_to_llvm,
+    conversion::create_reconcile_unrealized_casts,
+    // A default SetLLVMModuleDataLayout pass unconditionally writes "".
+    // Preserve an input ABI for the target-machine checks in aot/emit.rs.
+];
+
 impl<'c> PassPipeline<'c> {
     /// Create a new pass pipeline.
     pub fn new(context: &'c Context, config: PassConfig) -> Self {
@@ -391,11 +409,13 @@ impl<'c> PassPipeline<'c> {
             };
 
         // Create lowering pass manager
-        let mut lowering_pass_manager = PassManager::new(context);
+        let lowering_pass_manager = PassManager::new(context);
         lowering_pass_manager.enable_verifier(config.verify_after_each_pass);
 
         // Configure lowering passes
-        Self::configure_lowering_passes(&mut lowering_pass_manager);
+        for create in LLVM_LOWERING_PASSES {
+            lowering_pass_manager.add_pass(create());
+        }
 
         Self {
             context,
@@ -409,58 +429,14 @@ impl<'c> PassPipeline<'c> {
         }
     }
 
-    /// Configure LLVM lowering passes.
-    ///
-    /// This configures the LLVM lowering pipeline using the comprehensive
-    /// `create_to_llvm()` pass which handles all dialect conversions in
-    /// the correct order with proper type converters.
-    ///
-    /// The comprehensive pass handles:
-    /// - arith, cf, func, index, math → LLVM
-    /// - memref → LLVM (with proper data layout)
-    /// - Unrealized cast reconciliation
-    fn configure_lowering_passes(pm: &mut PassManager<'c>) {
-        use verum_mlir::pass::conversion;
-
-        // Phase 1: Convert structured control flow to unstructured
-        // SCF dialect (if, for, while) → CF dialect (br, cond_br)
-        // This must happen BEFORE the comprehensive LLVM lowering
-        pm.add_pass(conversion::create_scf_to_control_flow());
-
-        // Phase 2: Vector dialect lowering for SIMD operations
-        // Verum SIMD: Portable vector types Vec<T,N> compile to platform-optimal
-        // instructions (SSE/AVX/NEON/SVE). VBC opcodes 0xC0-0xCF handle SIMD.
-        // The vector dialect provides portable SIMD abstractions that must
-        // be lowered to LLVM vector intrinsics before comprehensive lowering.
-        // This enables operations like:
-        // - vector.splat → LLVM vector splat
-        // - arith.addf on vectors → LLVM fadd on vector types
-        // - vector.reduction → LLVM vector reduction intrinsics
-        // - vector.load/store → LLVM aligned/unaligned vector loads/stores
-        pm.add_pass(conversion::create_vector_to_llvm());
-
-        // Phase 3: Comprehensive LLVM lowering
-        // This single pass handles ALL dialect conversions to LLVM:
-        // - arith → LLVM (arithmetic operations)
-        // - cf → LLVM (control flow)
-        // - func → LLVM (functions with proper calling convention)
-        // - index → LLVM (index operations)
-        // - math → LLVM (math library functions)
-        // - memref → LLVM (memory operations)
-        // It also handles unrealized cast reconciliation internally.
-        //
-
-        // Using the comprehensive pass ensures all type converters are
-        // properly configured and conversions happen in the correct order.
-        pm.add_pass(conversion::create_to_llvm());
-
-        // Phase 4: Set LLVM module data layout for target
-        // This is important for proper memory layout on the target platform
-        pm.add_pass(conversion::create_set_llvm_module_data_layout());
-    }
-
     /// Run the pass pipeline on a module.
     pub fn run(&self, module: &mut Module<'c>) -> Result<PipelineResult> {
+        if module.context() != *self.context {
+            return Err(MlirError::verification(
+                "MLIR module and pass manager have different contexts",
+            ));
+        }
+        let input_layout = module.as_operation().attribute("llvm.data_layout").ok();
         let total_start = Instant::now();
         let mut result = PipelineResult::default();
         let mut stats = PipelineStats::default();
@@ -588,7 +564,7 @@ impl<'c> PassPipeline<'c> {
                     message: Text::from("Late optimization passes failed"),
                 })?;
             mlir_time_us += start.elapsed().as_micros() as u64;
-            stats.passes_run += 4; // SCCP + LICM + Mem2Reg + DCE (+ optional Inliner)
+            stats.passes_run += 4 + usize::from(self.config.optimization_level >= 3);
 
             if self.config.debug_ir_printing {
                 tracing::debug!(
@@ -617,7 +593,7 @@ impl<'c> PassPipeline<'c> {
                     message: Text::from("LLVM lowering passes failed"),
                 })?;
             mlir_time_us += start.elapsed().as_micros() as u64;
-            stats.passes_run += 3; // SCF→CF + comprehensive LLVM lowering + data layout
+            stats.passes_run += LLVM_LOWERING_PASSES.len();
 
             if self.config.debug_ir_printing {
                 tracing::debug!(
@@ -629,6 +605,13 @@ impl<'c> PassPipeline<'c> {
             result.mlir_passes_run = true;
         }
 
+        if let Some(layout) = input_layout
+            && module.as_operation().attribute("llvm.data_layout").ok() != Some(layout)
+        {
+            return Err(MlirError::verification(
+                "LLVM lowering changed the declared target data layout",
+            ));
+        }
         // Verify module after all passes
         if !module.as_operation().verify() {
             return Err(MlirError::verification(
