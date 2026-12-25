@@ -95,6 +95,84 @@ fn one_image_executes_concrete_alias_generic_array_and_reference_queries_on_mult
 }
 
 #[test]
+fn pointer_sized_integers_retain_both_signedness_and_layout_across_generic_calls() {
+    // One witness must answer both questions. A raw pointer loses the sign,
+    // and a numeric Int64/UInt64 witness loses the target width.
+    let ast = Parser::new(
+        r#"
+        type Count is USize;
+        type Offset is ISize;
+        type Delta is Offset;
+        type Window is [Count; 3];
+        type Raw is &unsafe Int64;
+        type ManagedCount is &Count;
+
+        fn signed_width<T>() -> Int {
+            let width = T.bits;
+            if T.is_signed { -width } else { width }
+        }
+        fn forward<U>() -> Int { signed_width<U>() }
+        fn extent<T>() -> Int { T.size }
+        fn stride<T>() -> Int { T.stride }
+        fn alignment<T>() -> Int { T.alignment }
+
+        fn direct_unsigned() -> Int { USize.size }
+        fn direct_signed() -> Int { ISize.size }
+        fn explicit_unsigned() -> Int { signed_width<USize>() }
+        fn explicit_signed() -> Int { signed_width<ISize>() }
+        fn nested_unsigned() -> Int { forward<USize>() }
+        fn nested_signed() -> Int { forward<ISize>() }
+        fn alias_unsigned() -> Int { forward<Count>() }
+        fn alias_signed() -> Int { forward<Delta>() }
+        fn fixed_unsigned() -> Int { forward<UInt64>() }
+        fn fixed_signed() -> Int { forward<Int64>() }
+        fn unsigned_alignment() -> Int { alignment<USize>() }
+        fn signed_stride() -> Int { stride<Delta>() }
+        fn alias_array() -> Int { extent<Window>() }
+        fn explicit_array() -> Int { extent<[ISize; 3]>() }
+        fn fixed_array() -> Int { extent<[Int64; 3]>() }
+        fn raw_reference() -> Int { extent<Raw>() }
+        fn managed_reference() -> Int { extent<ManagedCount>() }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let image = VbcCodegen::new().compile_module(&ast).unwrap();
+    let loaded = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    // The second ABI distinguishes a two-byte store from a four-byte array slot.
+    for (layout, bytes, alignment, stride) in [
+        (machine((2, 1), (4, 2)), 2, 1, 2),
+        (machine((2, 4), (4, 8)), 2, 4, 4),
+        (machine((4, 4), (4, 4)), 4, 4, 4),
+        (TargetLayout::VBC, 8, 8, 8),
+    ] {
+        let bits = bytes * 8;
+        let checks = [
+            ("direct_unsigned", bytes),
+            ("direct_signed", bytes),
+            ("explicit_unsigned", bits),
+            ("explicit_signed", -bits),
+            ("nested_unsigned", bits),
+            ("nested_signed", -bits),
+            ("alias_unsigned", bits),
+            ("alias_signed", -bits),
+            ("fixed_unsigned", 64),
+            ("fixed_signed", -64),
+            ("unsigned_alignment", alignment),
+            ("signed_stride", stride),
+            ("alias_array", 3 * stride),
+            ("explicit_array", 3 * stride),
+            ("fixed_array", 24),
+            ("raw_reference", bytes),
+            ("managed_reference", 16),
+        ];
+        for module in [&image, &loaded] {
+            run(module, layout, &checks);
+        }
+    }
+}
+
+#[test]
 fn distinct_store_size_array_stride_and_slot_extent_are_not_interchangeable() {
     let abi = machine((2, 4), (4, 8));
     let module = VbcModule::default();

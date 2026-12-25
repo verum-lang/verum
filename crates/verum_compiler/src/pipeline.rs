@@ -1828,6 +1828,7 @@ impl<'s> CompilationPipeline<'s> {
                 // differential harness). Default engine unchanged.
                 if crate::meta::vbc_eval::vbc_meta_engine_selected() {
                     if crate::meta::vbc_eval::vbc_eval_meta_expr(
+                        &ctx,
                         &body_expr,
                         body_expr.span,
                         &vbc_context_items,

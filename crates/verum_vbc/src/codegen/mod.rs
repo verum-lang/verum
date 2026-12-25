@@ -17307,13 +17307,13 @@ impl VbcCodegen {
                 // Preserve scalar folding for imported array counts without
                 // suppressing an invalid initializer's original diagnostic.
                 let folded_integer = if func_info.return_type_name.as_deref() == Some("Int") {
-                    self.const_eval_i64_in_scope(
+                    self.const_eval_scalar_in_scope(
                         &expr, self.constant_initializers.get(&func_info.id)
                             .and_then(|(_, owner, _)| owner.as_ref().map(|owner| owner.as_str()))
                             .or(queued_source_module.as_deref()),
                         self.constant_initializers.get(&func_info.id).map(|(_, _, bindings)| bindings), false,
-                        &mut verum_common::Set::new(), &mut verum_common::Map::new(), 0,
-                    )?
+                        &mut verum_common::Set::new(), &mut verum_common::Map::new(), 0, None,
+                    )?.and_then(verum_ast::checked_const::Scalar::as_i64)
                 } else {
                     None
                 };

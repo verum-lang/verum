@@ -229,6 +229,11 @@ pub(crate) fn typed_refs_enabled() -> bool {
 
 /// Resolve primitive associated constants through the canonical numeric tables.
 fn resolve_type_static_constant(type_name: &str, method: &str) -> Option<i128> {
+    // The receiver must have been resolved by the declaration path. A
+    // shadowed word spelling is not a license to load the VM's limits.
+    if type_names::is_pointer_width_integer_type(type_name) {
+        return None;
+    }
     // Values come from the language's own numeric-limit tables in
     // `verum_common::well_known_types::type_names` — the single carrier
     // shared with the SMT translator, so a constant cannot mean one
@@ -10298,7 +10303,7 @@ impl VbcCodegen {
                     self.ctx.current_generic_param_ids.get(&name)
                         .map(|id| TypeRef::Generic(TypeParamId(*id)))
                 } else {
-                    self.resolve_query_type(ty).ok()
+                    self.resolve_query_type(ty).ok().map(|resolved| crate::type_layout::declaration_witness(resolved, ty))
                 }
             }
             _ => None,
@@ -14329,6 +14334,11 @@ impl VbcCodegen {
         receiver_is_borrowed: bool,
         redirected: Option<RedirectedMethod<'_>>,
     ) -> CodegenResult<Option<Reg>> {
+        if args.is_empty() && type_args.is_empty() && redirected.is_none() && resolved_target.is_none()
+            && let Some(reg) = self.compile_word_constant(receiver, method.as_str(), None)?
+        {
+            return Ok(Some(reg));
+        }
         self.constrain_open_list_receiver(receiver, method.as_str(), args, type_args)?;
         // ──────────────────────────────────────────────────────────
         // Resolve callback parameter types from the same owner used for
@@ -25854,6 +25864,12 @@ impl VbcCodegen {
             && let Some(ty) = self.declaration_property_operand(base)
         {
             return self.compile_type_property(&ty, &property);
+        }
+
+        // Even a linked stdlib may carry a literal for this associated
+        // constant. A primitive word instead queries its execution machine.
+        if let Some(reg) = self.compile_word_constant(base, field, Some(span))? {
+            return Ok(Some(reg));
         }
 
         if let Some(path) = Self::constant_path(base)
@@ -47545,6 +47561,58 @@ impl VbcCodegen {
 
     // ==================== Type Properties and Expressions ====================
 
+    /// Resolve primitive constants with the same lexical precedence as
+    /// lowercase properties. A type parameter, a value or a same-spelled
+    /// nominal owns its fields; neither its spelling nor PTR alone suffices.
+    fn word_static_property(
+        &self,
+        receiver: &Expr,
+        member: &str,
+        scope: Option<&str>,
+        inspect_runtime_bindings: bool,
+    ) -> Option<(verum_ast::Type, verum_ast::TypeProperty)> {
+        use verum_ast::TypeProperty;
+        let property = match member {
+            "MIN" | "min_value" => TypeProperty::Min,
+            "MAX" | "max_value" => TypeProperty::Max,
+            "BITS" => TypeProperty::Bits,
+            _ => return None,
+        };
+        let ty = self.declaration_property_operand_in_scope(receiver, scope, inspect_runtime_bindings)?;
+        let verum_ast::TypeKind::Path(path) = &ty.kind else { return None };
+        let name = path.as_ident()?.as_str();
+        if !type_names::is_pointer_width_integer_type(name)
+            || (inspect_runtime_bindings && self.ctx.current_generic_param_ids.contains_key(name))
+            || self.nominal_type_id_in_scope(name, scope.unwrap_or_else(|| self.lexical_type_scope()))
+                != Some(crate::types::TypeId::PTR)
+        {
+            return None;
+        }
+        Some((ty, property))
+    }
+
+    fn compile_word_constant(
+        &mut self,
+        receiver: &Expr,
+        member: &str,
+        span: Option<verum_ast::Span>,
+    ) -> CodegenResult<Option<Reg>> {
+        let Some((ty, property)) = self.word_static_property(
+            receiver, member, self.ctx.current_source_module.as_deref(), true,
+        ) else {
+            return Ok(None);
+        };
+        if let Some(span) = span.filter(|span| span.start < span.end) {
+            let result = if property == verum_ast::TypeProperty::Bits {
+                crate::types::TypeRef::Concrete(crate::types::TypeId::INT)
+            } else {
+                self.resolve_query_type(&ty)?
+            };
+            self.ctx.declared_result_types.insert(span, Some(result));
+        }
+        self.compile_type_property(&ty, &property)
+    }
+
     /// Compiles type property access: T.size, T.alignment, etc.
     fn compile_type_property(
         &mut self,
@@ -47595,7 +47663,7 @@ impl VbcCodegen {
                 },
             );
             if let Some(error) = count_error { return Err(error); }
-            let type_ref = type_ref?;
+            let type_ref = crate::type_layout::declaration_witness(type_ref?, ty);
             // A concrete impl's associated binding already has one resolver;
             // generic projections retain their exact base for later consumers.
             let type_ref = self.resolve_declared_associated_types(&type_ref).unwrap_or(type_ref);
@@ -47613,13 +47681,16 @@ impl VbcCodegen {
             return Ok(Some(dest));
         }
 
-        let type_ref = self.resolve_query_type(ty)?;
+        let type_ref = crate::type_layout::declaration_witness(self.resolve_query_type(ty)?, ty);
         let maximum = match property {
             TypeProperty::Min => false,
             TypeProperty::Max => true,
             _ => unreachable!("other properties resolved by declaration queries above"),
         };
-        if type_ref.is_generic() {
+        if type_ref.is_generic() || matches!(
+            crate::type_layout::scalar_witness_with(&type_ref, |id| self.type_by_id(id)),
+            Some(crate::types::TypeId::WORD_SIGNED | crate::types::TypeId::WORD_UNSIGNED)
+        ) {
             self.ctx.emit(Instruction::TypeInspect {
                 dst: dest, type_ref,
                 query: if maximum { crate::instruction::TypeInspection::Max } else { crate::instruction::TypeInspection::Min },
@@ -47977,7 +48048,7 @@ impl VbcCodegen {
                 && let Some((initializer, scope, bindings)) = self.constant_initializers.get(&info.id)
                 && let Some(value) = self.const_eval_scalar_in_scope(
                     initializer, scope.as_ref().map(|scope| scope.as_str()), Some(bindings), false,
-                    &mut verum_common::Set::new(), &mut cached, 0,
+                    &mut verum_common::Set::new(), &mut cached, 0, None,
                 )?
             {
                 cached.insert(info.id, value);
@@ -47995,6 +48066,7 @@ impl VbcCodegen {
         self.const_eval_scalar_in_scope(
             expr, self.current_count_module_scope(), None, true,
             &mut verum_common::Set::new(), &mut verum_common::Map::new(), 0,
+            self.config.target_layout.as_ref(),
         )
     }
 
@@ -48012,11 +48084,15 @@ impl VbcCodegen {
         cached: &mut verum_common::Map<crate::module::FunctionId, verum_ast::checked_const::Scalar>,
         depth: usize,
     ) -> CodegenResult<Option<i64>> {
-        Ok(self.const_eval_scalar_in_scope(expr, scope, bindings, inspect_runtime_bindings, active, cached, depth)?
-            .and_then(verum_ast::checked_const::Scalar::as_i64))
+        Ok(self.const_eval_scalar_in_scope(
+            expr, scope, bindings, inspect_runtime_bindings, active, cached, depth,
+            self.config.target_layout.as_ref(),
+        )?.and_then(verum_ast::checked_const::Scalar::as_i64))
     }
 
-    fn const_eval_scalar_in_scope(
+    /// A layout is available for target-owned extents. Initializers and
+    /// exported constants instead require a proof of target independence.
+    pub(super) fn const_eval_scalar_in_scope(
         &self,
         expr: &Expr,
         scope: Option<&str>,
@@ -48025,6 +48101,7 @@ impl VbcCodegen {
         active: &mut verum_common::Set<crate::module::FunctionId>,
         cached: &mut verum_common::Map<crate::module::FunctionId, verum_ast::checked_const::Scalar>,
         depth: usize,
+        machine: Option<&crate::target_layout::TargetLayout>,
     ) -> CodegenResult<Option<verum_ast::checked_const::Scalar>> {
         use verum_ast::{checked_const::{Scalar, EvalError}, expr::ExprKind};
         let invalid = || CodegenError::with_span(
@@ -48039,6 +48116,30 @@ impl VbcCodegen {
                     "constant integer dependency depth exceeds the evaluation limit".to_string(),
                 ), expr.span,
             ));
+        }
+
+        if let ExprKind::Field { expr: base, field } = &expr.kind
+            && let Some((ty, property)) = self.word_static_property(
+                base, field.as_str(), scope, inspect_runtime_bindings,
+            )
+        {
+            let Some(machine) = machine else { return Ok(None) };
+            if property == verum_ast::TypeProperty::Bits {
+                return Ok(Some(Scalar::Int(i64::from(machine.pointer_bits()))));
+            }
+            let witness = crate::type_layout::declaration_witness(
+                crate::types::TypeRef::Concrete(crate::types::TypeId::PTR), &ty,
+            );
+            let bound = crate::type_layout::numeric_bound_for_target_with(
+                &witness, property == verum_ast::TypeProperty::Max, machine, |id| self.type_by_id(id),
+            );
+            return Ok(match bound {
+                Some(crate::type_layout::NumericBound::Integer { raw, signed: true, .. }) =>
+                    i64::try_from(raw as i128).ok().map(Scalar::Int),
+                Some(crate::type_layout::NumericBound::Integer { raw, signed: false, .. }) =>
+                    i64::try_from(raw).ok().map(Scalar::Int),
+                _ => None,
+            });
         }
 
         let layout_operand = match &expr.kind {
@@ -48081,11 +48182,11 @@ impl VbcCodegen {
             } else {
                 &no_caller_generics
             };
-            let ty = self.resolve_type_ref_scoped_with_count(
+            let resolved = self.resolve_type_ref_scoped_with_count(
                 &ty, generic_params, true, scope, &mut |count| {
-                    match self.const_eval_i64_in_scope(
-                        count, scope, bindings, inspect_runtime_bindings, active, cached, depth + 1,
-                    ) {
+                    match self.const_eval_scalar_in_scope(
+                        count, scope, bindings, inspect_runtime_bindings, active, cached, depth + 1, machine,
+                    ).map(|value| value.and_then(Scalar::as_i64)) {
                         Ok(Some(value)) => match u64::try_from(value) {
                             Ok(value) => Some(value),
                             Err(_) => { failure = Some(invalid()); None }
@@ -48096,11 +48197,11 @@ impl VbcCodegen {
                 },
             );
             if let Some(error) = failure { return Err(error); }
-            let ty = ty?;
+            let ty = crate::type_layout::declaration_witness(resolved?, &ty);
             if missing { return Ok(None); }
             let ty = self.resolve_declared_associated_types(&ty).unwrap_or(ty);
             let lookup = |id| self.types.iter().find(|descriptor| descriptor.id == id);
-            let value = match &self.config.target_layout {
+            let value = match machine {
                 Some(layout) => crate::type_layout::query_for_target_with(&ty, query, layout, lookup),
                 None => crate::type_layout::foldable_with(&ty, query, lookup),
             };
@@ -48139,7 +48240,7 @@ impl VbcCodegen {
                         verum_common::Maybe::None => None,
                     };
                     let result = self.const_eval_scalar_in_scope(
-                        initializer, declaration_scope, Some(declaration_bindings), false, active, cached, depth + 1,
+                        initializer, declaration_scope, Some(declaration_bindings), false, active, cached, depth + 1, machine,
                     );
                     active.remove(&info.id);
                     if let Some(value) = result? {
@@ -48164,7 +48265,7 @@ impl VbcCodegen {
                 Ok(self.abi_field_offset(&ty, &field).map(Scalar::Int))
             }
             _ => match verum_ast::checked_const::evaluate(expr, depth, &mut |leaf, depth| {
-                self.const_eval_scalar_in_scope(leaf, scope, bindings, inspect_runtime_bindings, active, cached, depth)
+                self.const_eval_scalar_in_scope(leaf, scope, bindings, inspect_runtime_bindings, active, cached, depth, machine)
             }) {
                 Ok(value) => Ok(Some(value)),
                 Err(EvalError::Resolver(error)) => Err(error),

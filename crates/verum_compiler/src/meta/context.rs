@@ -40,6 +40,12 @@ use super::{
 /// MetaValue is the canonical type for compile-time values with AST support.
 pub type ConstValue = MetaValue;
 
+/// Immutable VM facts paired with their declaration layout.
+pub(super) struct MetaTarget {
+    pub layout: verum_vbc::target_layout::TargetLayout,
+    pub capabilities: Maybe<std::sync::Arc<verum_vbc::target::TargetCapabilities>>,
+}
+
 /// Execution context for meta functions
 ///
 /// Maintains variable bindings and provides operations on constant values
@@ -229,9 +235,9 @@ pub struct MetaContext {
     session_triple: Maybe<Text>,
     target_cpu: Maybe<Text>,
     target_features: Maybe<Text>,
-    /// Materialize target capabilities only on the first ISA query.
+    /// Share the verified machine across ISA queries and compile-time VBC.
     #[cfg(feature = "aot")]
-    isa: Maybe<verum_common::Shared<verum_vbc::target::TargetCapabilities>>,
+    machine: std::sync::OnceLock<std::sync::Arc<verum_vbc::target::TargetCapabilities>>,
 
     // ======== Sandbox Gates ========
     /// `[meta] reflection = false` — hard-disable the reflection
@@ -325,7 +331,7 @@ impl MetaContext {
             target_cpu: None,
             target_features: None,
             #[cfg(feature = "aot")]
-            isa: None,
+            machine: std::sync::OnceLock::new(),
             reflection_disabled: false,
         }
     }
@@ -340,7 +346,7 @@ impl MetaContext {
         self.target_features = options.target_features.clone();
         #[cfg(feature = "aot")]
         {
-            self.isa = None;
+            self.machine = std::sync::OnceLock::new();
         }
     }
 
@@ -399,7 +405,46 @@ impl MetaContext {
     /// A package feature cannot enable an instruction set. Only the selected
     /// LLVM machine can interpret the CPU defaults, overrides and dependencies.
     #[cfg(feature = "aot")]
-    pub(super) fn machine_feature(&mut self, feature: &str) -> Result<bool, super::MetaError> {
+    pub(super) fn machine_feature(&self, feature: &str) -> Result<bool, super::MetaError> {
+        let facts = self.selected_machine(&format!("target_has_feature('{feature}')"))?;
+        Ok(facts.has_feature(feature))
+    }
+
+    /// An explicitly selected ISA cannot use the standalone VM's layout.
+    /// The stdlib baker intentionally has no native backend or machine.
+    pub(super) fn execution_target(&self) -> Result<MetaTarget, super::MetaError> {
+        self.target_width()?;
+        #[cfg(feature = "aot")]
+        {
+            let machine = self.selected_machine("VBC meta evaluation")?;
+            Ok(MetaTarget {
+                layout: machine.layout,
+                capabilities: Some(machine),
+            })
+        }
+        #[cfg(not(feature = "aot"))]
+        {
+            if self.implicit_native_isa() {
+                return Ok(MetaTarget {
+                    layout: verum_vbc::target_layout::TargetLayout::VBC,
+                    capabilities: None,
+                });
+            }
+            Err(super::MetaError::MetaEvaluationFailed {
+                message: format!(
+                    "VBC meta evaluation for '{}' requires a verified machine layout (enable aot)",
+                    self.target_name()
+                )
+                .into(),
+            })
+        }
+    }
+
+    #[cfg(feature = "aot")]
+    fn selected_machine(
+        &self,
+        operation: &str,
+    ) -> Result<std::sync::Arc<verum_vbc::target::TargetCapabilities>, super::MetaError> {
         use verum_ast::cfg::TargetConfig;
         use verum_codegen::llvm::target_settings::TargetSettings;
         let selected = self
@@ -408,13 +453,13 @@ impl MetaContext {
             .map_or_else(TargetConfig::host, TargetConfig::for_target);
         let name = self.target_name();
         let error = |reason: &str| super::MetaError::MetaEvaluationFailed {
-            message: format!("target_has_feature('{feature}') for '{name}': {reason}").into(),
+            message: format!("{operation} for '{name}': {reason}").into(),
         };
         if !self.matches_isa_target(&selected) {
             return Err(error("target differs from the configured session"));
         }
-        if let Some(facts) = &self.isa {
-            return Ok(facts.has_feature(feature));
+        if let Some(facts) = self.machine.get() {
+            return Ok(facts.clone());
         }
         let facts = TargetSettings::resolve(
             self.session_triple.as_deref(),
@@ -428,9 +473,7 @@ impl MetaContext {
                 "configured pointer width disagrees with the LLVM machine",
             ));
         }
-        let enabled = facts.has_feature(feature);
-        self.isa = Some(verum_common::Shared::new(facts));
-        Ok(enabled)
+        Ok(self.machine.get_or_init(|| std::sync::Arc::new(facts)).clone())
     }
 
     /// Create a context with all contexts enabled

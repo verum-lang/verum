@@ -587,7 +587,7 @@ impl MetaAsyncExecutor {
         // type items at this surface — record-typed results fall
         // back until the async surface threads them.
         if crate::meta::vbc_eval::vbc_meta_engine_selected()
-            && let Ok(v) = crate::meta::vbc_eval::vbc_eval_meta_expr(expr, expr.span, &[])
+            && let Ok(v) = crate::meta::vbc_eval::vbc_eval_meta_expr(context, expr, expr.span, &[])
         {
             return Ok(v);
         }

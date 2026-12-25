@@ -41913,6 +41913,7 @@ fn lower_type_inspection<'ctx>(
             .map(|value| ctx.types().bool_type().const_int(u64::from(value), false).into()),
         TypeInspection::Min | TypeInspection::Max => verum_vbc::type_information::numeric_bound(
             module, ty, query == TypeInspection::Max,
+            ctx.target_layout.or_internal("numeric inspection requires the selected target ABI")?,
         ).map(|bound| match bound {
             verum_vbc::type_layout::NumericBound::Integer { raw, bits: 128, .. } => {
                 ctx.types().i128_type().const_int_arbitrary_precision(&[raw as u64, (raw >> 64) as u64]).into()

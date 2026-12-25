@@ -57,7 +57,7 @@ impl TargetCapabilities {
         for _ in 0..64 {
             match &ty {
                 TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => {
-                    if *id == TypeId::PTR {
+                    if *id == TypeId::PTR || id.word_carrier().is_some() {
                         return Ok(self.supports_atomic_width(self.layout.pointer_bits()));
                     }
                     if id.is_builtin() {
@@ -75,20 +75,8 @@ impl TargetCapabilities {
                     if declaration.kind != TypeKind::Alias {
                         return Ok(false);
                     }
-                    let arguments = match &ty {
-                        TypeRef::Instantiated { args, .. } => args.as_slice(),
-                        _ => &[],
-                    };
-                    if arguments.len() != declaration.type_params.len() {
-                        return Err("incomplete atomic alias arguments".into());
-                    }
-                    let target = declaration
-                        .alias_target
-                        .as_ref()
-                        .ok_or_else(|| Text::from("missing atomic alias target"))?;
-                    ty = crate::mono::TypeSubstitution::new(&declaration.type_params, arguments)
-                        .apply(target)
-                        .map_err(|error| Text::from(error.to_string()))?;
+                    ty = crate::type_layout::alias_target(&ty, declaration)
+                        .ok_or_else(|| Text::from("invalid atomic alias target or arguments"))?;
                 }
                 TypeRef::Generic(_)
                 | TypeRef::AssociatedProjection { .. }

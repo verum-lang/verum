@@ -157,6 +157,8 @@ pub struct RawExecution {
 pub struct VbcExecutor {
     /// Configuration for codegen.
     config: CodegenConfig,
+    /// The same machine supplies declaration offsets and dynamic VBC queries.
+    target: Maybe<Arc<verum_vbc::target::TargetCapabilities>>,
     /// Synthetic file ID for generated modules.
     synthetic_file_id: FileId,
     /// Cache of compiled modules (keyed by function signature).
@@ -164,22 +166,44 @@ pub struct VbcExecutor {
 }
 
 impl VbcExecutor {
-    /// Creates a new VBC executor.
+    /// Standalone staged evaluation uses the portable VBC ABI.
     pub fn new() -> Self {
         Self {
             config: CodegenConfig::default(),
+            target: None,
             synthetic_file_id: FileId::dummy(),
             module_cache: Map::new(),
         }
     }
 
-    /// Creates a VBC executor with custom configuration.
-    pub fn with_config(config: CodegenConfig) -> Self {
-        Self {
+    /// Bind the module cache to a single, verified target at construction.
+    pub(super) fn for_context(
+        owner: &str,
+        context: &super::MetaContext,
+    ) -> Result<Self, super::MetaError> {
+        let target = context.execution_target()?;
+        let config = CodegenConfig::new(owner)
+            .with_target(context.target_config.clone())
+            .with_target_layout(Some(target.layout));
+        Ok(Self {
             config,
+            target: target.capabilities,
             synthetic_file_id: FileId::dummy(),
             module_cache: Map::new(),
-        }
+        })
+    }
+
+    fn interpreter(
+        &self,
+        module: Arc<VbcModule>,
+        func_name: &Text,
+    ) -> VbcExecutionResult<Interpreter> {
+        let mut vm = Interpreter::try_new(module).map_err(|e| VbcExecutionError::ExecutionFailed {
+            function_name: func_name.clone(),
+            error: format!("{e:?}").into(),
+        })?;
+        vm.state.config.target_capabilities = self.target.clone();
+        Ok(vm)
     }
 
     /// Executes a meta function and returns the generated TokenStream.
@@ -312,7 +336,7 @@ impl VbcExecutor {
                 function_name: func_name.clone(),
             })?;
 
-        let mut interpreter = Interpreter::new(vbc_module);
+        let mut interpreter = self.interpreter(vbc_module, func_name)?;
         let result = interpreter.execute_function_with_args(entry_id, args);
 
         result
@@ -623,7 +647,7 @@ impl VbcExecutor {
         args: &[Value],
     ) -> VbcExecutionResult<(Value, Interpreter)> {
         // Create interpreter
-        let mut interpreter = Interpreter::new(vbc_module);
+        let mut interpreter = self.interpreter(vbc_module, func_name)?;
 
         // Find the main function (function 0 by convention)
         let main_id = FunctionId(0);

@@ -57,6 +57,12 @@ impl VbcCodegen {
                 CodegenError::internal("declaration query requires a type, not a runtime value")
             })?;
         let type_ref = self.resolve_query_type(&ty)?;
+        let type_ref = match strategy {
+            CodegenStrategy::TypeLayout(_) | CodegenStrategy::TargetHasAtomic => {
+                crate::type_layout::declaration_witness(type_ref, &ty)
+            }
+            _ => type_ref,
+        };
         let instruction = match strategy {
             CodegenStrategy::TypeLayout(property) => Instruction::TypeLayout {
                 dst,

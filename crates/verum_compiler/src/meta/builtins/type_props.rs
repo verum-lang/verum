@@ -64,7 +64,7 @@ pub fn register_builtins(map: &mut BuiltinRegistry) {
 }
 
 /// Get type size in bits
-fn meta_type_bits(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
+fn meta_type_bits(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
     if args.len() != 1 {
         return Err(MetaError::ArityMismatch {
             expected: 1,
@@ -73,10 +73,7 @@ fn meta_type_bits(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<Cons
     }
 
     match &args[0] {
-        ConstValue::Type(ty) => {
-            let size = compute_type_size(&ty.kind)?;
-            Ok(ConstValue::Int((size * 8).into()))
-        }
+        ConstValue::Type(ty) => ctx.eval_type_property(ty, verum_ast::TypeProperty::Bits),
         _ => Err(MetaError::TypeMismatch {
             expected: Text::from("Type"),
             found: args[0].type_name(),
@@ -85,7 +82,7 @@ fn meta_type_bits(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<Cons
 }
 
 /// Get minimum value for numeric types
-fn meta_type_min(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
+fn meta_type_min(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
     if args.len() != 1 {
         return Err(MetaError::ArityMismatch {
             expected: 1,
@@ -94,7 +91,7 @@ fn meta_type_min(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<Const
     }
 
     match &args[0] {
-        ConstValue::Type(ty) => compute_type_min(&ty.kind),
+        ConstValue::Type(ty) => ctx.eval_type_property(ty, verum_ast::TypeProperty::Min),
         _ => Err(MetaError::TypeMismatch {
             expected: Text::from("Type"),
             found: args[0].type_name(),
@@ -103,7 +100,7 @@ fn meta_type_min(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<Const
 }
 
 /// Get maximum value for numeric types
-fn meta_type_max(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
+fn meta_type_max(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstValue, MetaError> {
     if args.len() != 1 {
         return Err(MetaError::ArityMismatch {
             expected: 1,
@@ -112,7 +109,7 @@ fn meta_type_max(_ctx: &mut MetaContext, args: List<ConstValue>) -> Result<Const
     }
 
     match &args[0] {
-        ConstValue::Type(ty) => compute_type_max(&ty.kind),
+        ConstValue::Type(ty) => ctx.eval_type_property(ty, verum_ast::TypeProperty::Max),
         _ => Err(MetaError::TypeMismatch {
             expected: Text::from("Type"),
             found: args[0].type_name(),
@@ -431,110 +428,65 @@ pub fn compute_type_stride(ty: &TypeKind) -> Result<u64, MetaError> {
     Ok((size + align - 1) & !(align - 1))
 }
 
-/// Compute the minimum value for numeric types
+/// Minimum for a standalone, portable VBC declaration.
 pub fn compute_type_min(ty: &TypeKind) -> Result<ConstValue, MetaError> {
-    match ty {
-        // Default Int is 64-bit signed
-        TypeKind::Int => Ok(ConstValue::Int(i64::MIN as i128)),
-        // Float has negative infinity conceptually, but we use MIN
-        TypeKind::Float => Ok(ConstValue::Float(f64::MIN)),
-        TypeKind::Bool => Ok(ConstValue::Bool(false)),
-        TypeKind::Char => Ok(ConstValue::Char('\0')),
-
-        // Sized integer types (via Path)
-        TypeKind::Path(path) => {
-            let name = path.to_string();
-            match name.as_str() {
-                // Unsigned integers - min is always 0
-                "U8" | "UInt8" => Ok(ConstValue::Int(0)),
-                "U16" | "UInt16" => Ok(ConstValue::Int(0)),
-                "U32" | "UInt32" => Ok(ConstValue::Int(0)),
-                "U64" | "UInt64" => Ok(ConstValue::Int(0)),
-                "U128" | "UInt128" => Ok(ConstValue::Int(0)),
-                "USize" => Ok(ConstValue::Int(0)),
-
-                // Signed integers - min is -(2^(bits-1))
-                "I8" | "Int8" => Ok(ConstValue::Int(i8::MIN as i128)),
-                "I16" | "Int16" => Ok(ConstValue::Int(i16::MIN as i128)),
-                "I32" | "Int32" => Ok(ConstValue::Int(i32::MIN as i128)),
-                "I64" | "Int64" => Ok(ConstValue::Int(i64::MIN as i128)),
-                "I128" | "Int128" => Ok(ConstValue::Int(i128::MIN)),
-                "ISize" => Ok(ConstValue::Int(isize::MIN as i128)),
-
-                // Float types
-                "F32" | "Float32" => Ok(ConstValue::Float(f32::MIN as f64)),
-                "F64" | "Float64" => Ok(ConstValue::Float(f64::MIN)),
-
-                _ => Err(MetaError::Other(Text::from(format!(
-                    "Type {} does not have a minimum value",
-                    name
-                )))),
-            }
-        }
-
-        // Refined types (canonical) delegate to base
-        TypeKind::Refined { base, .. } => compute_type_min(&base.kind),
-        TypeKind::Bounded { base, .. } => compute_type_min(&base.kind),
-        TypeKind::CapabilityRestricted { base, .. } => compute_type_min(&base.kind),
-
-        _ => Err(MetaError::Other(Text::from(format!(
-            "Type {:?} does not have a minimum value",
-            ty
-        )))),
-    }
+    compute_type_bound(ty, false, None)
 }
 
-/// Compute the maximum value for numeric types
+/// Maximum for a standalone, portable VBC declaration.
 pub fn compute_type_max(ty: &TypeKind) -> Result<ConstValue, MetaError> {
-    match ty {
-        // Default Int is 64-bit signed
-        TypeKind::Int => Ok(ConstValue::Int(i64::MAX as i128)),
-        // Float has positive infinity conceptually, but we use MAX
-        TypeKind::Float => Ok(ConstValue::Float(f64::MAX)),
-        TypeKind::Bool => Ok(ConstValue::Bool(true)),
-        TypeKind::Char => Ok(ConstValue::Char(char::MAX)),
+    compute_type_bound(ty, true, None)
+}
 
-        // Sized integer types (via Path)
-        TypeKind::Path(path) => {
-            let name = path.to_string();
-            match name.as_str() {
-                // Unsigned integers - max is 2^bits - 1
-                "U8" | "UInt8" => Ok(ConstValue::Int(u8::MAX as i128)),
-                "U16" | "UInt16" => Ok(ConstValue::Int(u16::MAX as i128)),
-                "U32" | "UInt32" => Ok(ConstValue::Int(u32::MAX as i128)),
-                "U64" | "UInt64" => Ok(ConstValue::Int(u64::MAX as i128)),
-                "U128" | "UInt128" => Ok(ConstValue::Int(u128::MAX as i128)),
-                "USize" => Ok(ConstValue::Int(usize::MAX as i128)),
-
-                // Signed integers - max is 2^(bits-1) - 1
-                "I8" | "Int8" => Ok(ConstValue::Int(i8::MAX as i128)),
-                "I16" | "Int16" => Ok(ConstValue::Int(i16::MAX as i128)),
-                "I32" | "Int32" => Ok(ConstValue::Int(i32::MAX as i128)),
-                "I64" | "Int64" => Ok(ConstValue::Int(i64::MAX as i128)),
-                "I128" | "Int128" => Ok(ConstValue::Int(i128::MAX)),
-                "ISize" => Ok(ConstValue::Int(isize::MAX as i128)),
-
-                // Float types
-                "F32" | "Float32" => Ok(ConstValue::Float(f32::MAX as f64)),
-                "F64" | "Float64" => Ok(ConstValue::Float(f64::MAX)),
-
-                _ => Err(MetaError::Other(Text::from(format!(
-                    "Type {} does not have a maximum value",
-                    name
-                )))),
-            }
-        }
-
-        // Refined types (canonical) delegate to base
-        TypeKind::Refined { base, .. } => compute_type_max(&base.kind),
-        TypeKind::Bounded { base, .. } => compute_type_max(&base.kind),
-        TypeKind::CapabilityRestricted { base, .. } => compute_type_max(&base.kind),
-
-        _ => Err(MetaError::Other(Text::from(format!(
-            "Type {:?} does not have a maximum value",
-            ty
-        )))),
+/// Preserve the exact mathematical value before lowering to a runtime
+/// register. In particular, a 64-bit USize maximum is positive in meta code.
+pub(crate) fn compute_type_bound(
+    mut ty: &TypeKind,
+    maximum: bool,
+    context: Option<&MetaContext>,
+) -> Result<ConstValue, MetaError> {
+    use verum_common::well_known_types::type_names;
+    while let TypeKind::Refined { base, .. }
+    | TypeKind::Bounded { base, .. }
+    | TypeKind::CapabilityRestricted { base, .. } = ty
+    {
+        ty = &base.kind;
     }
+    let bound = if maximum { "maximum" } else { "minimum" };
+    let name = match ty {
+        TypeKind::Int => "Int",
+        TypeKind::Float => "Float",
+        TypeKind::Bool => return Ok(ConstValue::Bool(maximum)),
+        TypeKind::Char => return Ok(ConstValue::Char(if maximum { char::MAX } else { '\0' })),
+        TypeKind::Path(path) => {
+            let Some(ident) = path.as_ident() else {
+                return Err(MetaError::Other(format!("Type {path} does not have a {bound} value").into()));
+            };
+            ident.as_str()
+        }
+        _ => return Err(MetaError::Other(format!("Type {ty:?} does not have a {bound} value").into())),
+    };
+    let kind = if maximum { "MAX" } else { "MIN" };
+    if let Some(value) = type_names::float_constant(name, kind) {
+        return Ok(ConstValue::Float(value));
+    }
+    let integer = if type_names::is_pointer_width_integer_type(name)
+        && let Some(ctx) = context
+    {
+        let layout = ctx.execution_target()?.layout;
+        type_names::integer_limit_for_pointer_width(name, kind, layout.pointer_bits())
+    } else {
+        type_names::integer_limit(name, kind)
+    };
+    if let Some(value) = integer {
+        return Ok(ConstValue::Int(value));
+    }
+    if maximum && type_names::is_unsigned_integer_type(name)
+        && type_names::numeric_bit_width(name) == Some(128)
+    {
+        return Ok(ConstValue::UInt(u128::MAX));
+    }
+    Err(MetaError::Other(format!("Type {name} does not have a {bound} value").into()))
 }
 
 /// Get the name of a type as Text

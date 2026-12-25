@@ -86,7 +86,12 @@ pub fn needs_drop(module: &VbcModule, ty: &TypeRef) -> Result<bool, Text> {
 }
 
 /// Query the domain of the actual substituted scalar declaration.
-pub fn numeric_bound(module: &VbcModule, ty: &TypeRef, maximum: bool) -> Result<crate::type_layout::NumericBound, Text> {
-    crate::type_layout::numeric_bound_with(ty, maximum, |id| module.get_type(id))
+pub fn numeric_bound(
+    module: &VbcModule,
+    ty: &TypeRef,
+    maximum: bool,
+    machine: &crate::target_layout::TargetLayout,
+) -> Result<crate::type_layout::NumericBound, Text> {
+    crate::type_layout::numeric_bound_for_target_with(ty, maximum, machine, |id| module.get_type(id))
         .ok_or_else(|| format!("numeric bounds require a complete numeric scalar witness, got {ty:?}").into())
 }

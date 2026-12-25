@@ -51,8 +51,11 @@ pub fn foldable_with<'a>(
                 | TypeRef::Reference { tier: CbgrTier::Tier0 | CbgrTier::Tier1, .. }
         ) => {}
         LayoutProperty::Bits | LayoutProperty::Size => {
-            // The numeric scalar roster excludes pointer-sized integers.
-            scalar_identity_with(ty, &lookup)?;
+            // Integer dispatch uses the same carrier for USize and UInt64.
+            // Only the latter is independent of the eventual target.
+            if scalar_witness_with(ty, &lookup)?.word_carrier().is_some() {
+                return None;
+            }
         }
         LayoutProperty::Alignment | LayoutProperty::Stride => return None,
     }
@@ -128,6 +131,15 @@ fn scalar_identity_with<'a>(
     ty: &TypeRef,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
 ) -> Option<TypeId> {
+    let id = scalar_witness_with(ty, lookup)?;
+    Some(id.word_carrier().unwrap_or(id))
+}
+
+/// Resolve a declaration while preserving the selected machine's word width.
+pub fn scalar_witness_with<'a>(
+    ty: &TypeRef,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Option<TypeId> {
     let mut current = ty.clone();
     for _ in 0..64 {
         let id = match &current {
@@ -135,7 +147,7 @@ fn scalar_identity_with<'a>(
             TypeRef::Instantiated { base, .. } => *base,
             _ => return None,
         };
-        if id.is_numeric() || matches!(id, TypeId::BOOL | TypeId::CHAR) {
+        if id.is_numeric() || id.word_carrier().is_some() || matches!(id, TypeId::BOOL | TypeId::CHAR) {
             return matches!(current, TypeRef::Concrete(_)).then_some(id);
         }
         let descriptor = lookup(id)?;
@@ -293,7 +305,26 @@ pub fn numeric_bound_with<'a>(
     ty: &TypeRef, maximum: bool,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
 ) -> Option<NumericBound> {
-    match numeric_representation_with(ty, lookup)? {
+    numeric_bound_for_target_with(ty, maximum, &TargetLayout::VBC, lookup)
+}
+
+/// Resolve the declaration before reducing it to a numeric carrier. A target
+/// word and a fixed-width integer can share the same VM register.
+pub fn numeric_bound_for_target_with<'a>(
+    ty: &TypeRef,
+    maximum: bool,
+    machine: &TargetLayout,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Option<NumericBound> {
+    let scalar = scalar_witness_with(ty, &lookup)?;
+    let representation = match scalar {
+        TypeId::WORD_SIGNED | TypeId::WORD_UNSIGNED => NumericRepresentation::Integer {
+            bits: machine.pointer_bits(),
+            signed: scalar == TypeId::WORD_SIGNED,
+        },
+        _ => numeric_representation_with(&TypeRef::Concrete(scalar), lookup)?,
+    };
+    match representation {
         NumericRepresentation::Integer { bits, signed } => {
             if !(1..=128).contains(&bits) { return None; }
             // No shift by the carrier width, and no negation of signed MIN.
@@ -315,7 +346,48 @@ pub fn numeric_bound_with<'a>(
     }
 }
 
-fn alias_target(ty: &TypeRef, descriptor: &TypeDescriptor) -> Option<TypeRef> {
+/// Preserve the one distinction lost in numeric dispatch while the source and
+/// its resolved signature are still together. A generic binder, a nominal
+/// type with the same spelling, or a raw pointer never establishes signedness.
+/// Arrays inherit the element layout. Pointee types do not affect address size.
+pub(crate) fn declaration_witness(mut ty: TypeRef, source: &verum_ast::Type) -> TypeRef {
+    use verum_ast::ty::TypeKind as Ast;
+    use verum_common::well_known_types::type_names;
+
+    let mut slot = &mut ty;
+    let mut source = source;
+    loop {
+        match (&source.kind, slot) {
+            (Ast::Refined { base, .. }, current) => {
+                source = base;
+                slot = current;
+            }
+            (Ast::Array { element, .. }, TypeRef::Array { element: inner, .. }) => {
+                source = element;
+                slot = inner;
+            }
+            (Ast::Path(path), TypeRef::Concrete(id)) => {
+                if let Some(name) = path.as_ident()
+                    && type_names::is_pointer_width_integer_type(&name.name)
+                {
+                    let word = if type_names::is_signed_integer_type(&name.name) {
+                        TypeId::WORD_SIGNED
+                    } else {
+                        TypeId::WORD_UNSIGNED
+                    };
+                    if word.word_carrier() == Some(*id) || *id == TypeId::PTR {
+                        *id = word;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    ty
+}
+
+pub(crate) fn alias_target(ty: &TypeRef, descriptor: &TypeDescriptor) -> Option<TypeRef> {
     let args = match ty {
         TypeRef::Instantiated { args, .. } => args.as_slice(),
         _ => &[],
@@ -323,8 +395,16 @@ fn alias_target(ty: &TypeRef, descriptor: &TypeDescriptor) -> Option<TypeRef> {
     if args.len() != descriptor.type_params.len() {
         return None;
     }
-    crate::mono::TypeSubstitution::new(&descriptor.type_params, args)
-        .apply(descriptor.alias_storage_target()?).ok()
+    let target = descriptor.alias_storage_target()?;
+    let substitution = crate::mono::TypeSubstitution::new(&descriptor.type_params, args);
+    // Project before substitution. A binder called USize must not turn
+    // a concrete UInt64 supplied by a caller into a pointer-sized integer.
+    if let Some(source) = &descriptor.source_declaration
+        && let verum_ast::TypeDeclBody::Alias(ast) = &source.body
+    {
+        return substitution.apply(&declaration_witness(target.clone(), ast)).ok();
+    }
+    substitution.apply(target).ok()
 }
 
 fn signedness<'a>(
@@ -335,6 +415,9 @@ fn signedness<'a>(
     if depth >= 64 { return None; }
     match ty {
         TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => {
+            if let Some(carrier) = id.word_carrier() {
+                return Some(carrier == TypeId::I64);
+            }
             if let Some(name) = id.well_known_name() {
                 return Some(id.is_float() || verum_common::well_known_types::type_names::is_signed_integer_type(name));
             }
@@ -363,7 +446,7 @@ fn layout<'a>(
     }
     match ty {
         TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => {
-            if *id == TypeId::PTR {
+            if *id == TypeId::PTR || id.word_carrier().is_some() {
                 return Some(machine.data_pointer().extent());
             }
             if let Some(name) = id.well_known_name()
@@ -621,7 +704,7 @@ fn storage_init_layout_inner<'a>(
                             signed: false,
                         })));
                     }
-                    _ if id.is_integer() => {
+                    _ if id.is_integer() || id.word_carrier().is_some() => {
                         return Ok(Some(StorageInitLayout::Scalar(ZeroScalar::Int)));
                     }
                     _ if id.is_float() => {

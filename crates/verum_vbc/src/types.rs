@@ -278,6 +278,22 @@ impl TypeId {
     /// from stdlib record drop-glue dispatch.
     pub const TENSOR: TypeId = TypeId(530);
 
+    /// Declaration witnesses used by layout queries and by generic arguments.
+    /// The VM integer payload alone cannot distinguish ISize from Int64, or
+    /// USize from UInt64. Keep the distinction through linking and substitution.
+    pub const WORD_SIGNED: Self = Self(531);
+    /// Unsigned counterpart of [`Self::WORD_SIGNED`].
+    pub const WORD_UNSIGNED: Self = Self(532);
+
+    /// The numeric implementation used by a pointer-width declaration.
+    pub const fn word_carrier(self) -> Option<Self> {
+        match self {
+            Self::WORD_SIGNED => Some(Self::I64),
+            Self::WORD_UNSIGNED => Some(Self::U64),
+            _ => None,
+        }
+    }
+
     /// First semantic type ID (for range checks).
     pub const FIRST_SEMANTIC: u32 = 512;
 

@@ -2015,14 +2015,17 @@ impl MetaContext {
             TypeProperty::Id => return Err(MetaError::MetaEvaluationFailed {
                 message: "type identity requires the linked program's complete declaration witness; it cannot be materialized from standalone syntax".into(),
             }),
-            TypeProperty::Min => return super::builtins::type_props::compute_type_min(&ty.kind),
-            TypeProperty::Max => return super::builtins::type_props::compute_type_max(&ty.kind),
+            TypeProperty::Min | TypeProperty::Max => {
+                return super::builtins::type_props::compute_type_bound(
+                    &ty.kind, property == TypeProperty::Max, Some(self),
+                );
+            }
             _ => (),
         }
         let expression = Expr::new(ExprKind::TypeProperty { ty: ty.clone(), property }, ty.span);
         let items = self.source_constants.declaration_items.get(&self.current_module)
             .map(|items| items.as_slice()).unwrap_or(&[]);
-        super::vbc_eval::vbc_eval_declared_property(&expression, &self.current_module, items)
+        super::vbc_eval::vbc_eval_meta_expr(self, &expression, expression.span, items)
             .map_err(|message| MetaError::MetaEvaluationFailed { message: message.into() })
     }
 

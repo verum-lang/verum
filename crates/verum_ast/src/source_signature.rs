@@ -500,11 +500,31 @@ pub fn type_declaration_needs_semantic_carrier(declaration: &crate::TypeDecl) ->
         || matches!(&declaration.body, crate::TypeDeclBody::Protocol(_) | crate::TypeDeclBody::Coinductive(_)
             | crate::TypeDeclBody::Record(_) | crate::TypeDeclBody::Tuple(_) | crate::TypeDeclBody::Newtype(_) | crate::TypeDeclBody::Unit)
         || matches!(&declaration.body, crate::TypeDeclBody::Alias(target)
-            if crate::ty::CubicalTypePrimitive::of_target(target).is_some())
+            if crate::ty::CubicalTypePrimitive::of_target(target).is_some()
+                || alias_has_target_word(target))
         || declaration.has_application_bounds()
         || declaration.generics.iter().any(|param| matches!(&param.kind,
             GenericParamKind::Type { default: Some(_), .. }
             | GenericParamKind::Meta { .. } | GenericParamKind::Const { .. })))
+}
+
+// A numeric carrier does not encode whether a scalar or array element
+// follows the target pointer width. Keep the original type in this case,
+// just as for other declarations that cannot round-trip through ABI facts.
+fn alias_has_target_word(mut target: &crate::Type) -> bool {
+    use crate::ty::TypeKind;
+    loop {
+        match &target.kind {
+            TypeKind::Array { element, .. } => target = element,
+            TypeKind::Refined { base, .. } => target = base,
+            TypeKind::Path(path) => {
+                return path.as_ident().is_some_and(|name| {
+                    verum_common::well_known_types::type_names::is_pointer_width_integer_type(&name.name)
+                });
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Only a private alias can require this ownership proof. The attribute

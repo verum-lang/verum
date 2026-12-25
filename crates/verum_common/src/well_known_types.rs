@@ -2131,7 +2131,24 @@ pub mod type_names {
     /// unconstrained symbol will happily pick a negative model for it and
     /// report a proof failure on correct code.
     pub fn integer_limit(type_name: &str, konst: &str) -> Option<i128> {
-        let bits = numeric_bit_width(type_name)? as i128;
+        integer_limit_for_pointer_width(type_name, konst, (crate::layout::POINTER_SIZE * 8) as u32)
+    }
+
+    /// Reflect a selected machine's address-sized integer declarations. Keep
+    /// fixed-width scalars and the portable VM on the same limit arithmetic.
+    pub fn integer_limit_for_pointer_width(
+        type_name: &str,
+        konst: &str,
+        pointer_bits: u32,
+    ) -> Option<i128> {
+        let bits = if is_pointer_width_integer_type(type_name) {
+            if !(8..=128).contains(&pointer_bits) || !pointer_bits.is_power_of_two() {
+                return None;
+            }
+            i128::from(pointer_bits)
+        } else {
+            i128::from(numeric_bit_width(type_name)?)
+        };
         let is_signed = is_signed_integer_type(type_name);
         if !is_signed && !is_unsigned_integer_type(type_name) {
             return None;

@@ -38,29 +38,35 @@ pub fn vbc_meta_engine_selected() -> bool {
 /// hybrid never silently changes semantics; divergences surface in
 /// the differential harness instead).
 pub fn vbc_eval_meta_expr(
+    context: &super::MetaContext,
     expr: &Expr,
     span: Span,
     context_items: &[verum_ast::Item],
 ) -> Result<ConstValue, String> {
-    eval_scoped_expression(expr, span, "__synthetic", context_items)
-}
-
-/// Declaration properties use the ordinary VBC operation in their source scope.
-/// Errors stay errors; there is no name-table or tree-walk fallback.
-pub(crate) fn vbc_eval_declared_property(
-    expr: &Expr,
-    owner: &str,
-    context_items: &[verum_ast::Item],
-) -> Result<ConstValue, String> {
-    eval_scoped_expression(expr, expr.span, owner, context_items)
-}
-
-fn eval_scoped_expression(
-    expr: &Expr,
-    span: Span,
-    owner: &str,
-    context_items: &[verum_ast::Item],
-) -> Result<ConstValue, String> {
+    // A scalar VM register cannot tell UInt64.max from -1. Read a
+    // declaration's typed bound before narrowing to a runtime carrier.
+    use verum_ast::{ExprKind, TypeProperty};
+    match &expr.kind {
+        ExprKind::TypeProperty { ty, property: p @ (TypeProperty::Min | TypeProperty::Max) } => {
+            return context.eval_type_property(ty, *p).map_err(|e| e.to_string());
+        }
+        ExprKind::Field { expr: operand, field }
+            if matches!(operand.kind, ExprKind::Path(_) | ExprKind::TypeExpr(_)) =>
+        {
+            if let Some(p @ (TypeProperty::Min | TypeProperty::Max)) = TypeProperty::from_str(field.as_str())
+                && let Ok(super::MetaExpr::Literal(ConstValue::Type(ty))) = context.ast_expr_to_meta_expr(operand)
+            {
+                return context.eval_type_property(&ty, p).map_err(|e| e.to_string());
+            }
+        }
+        _ => {}
+    }
+    let owner = if context.current_module.is_empty() {
+        "__synthetic"
+    } else {
+        context.current_module.as_str()
+    };
+    let mut executor = VbcExecutor::for_context(owner, context).map_err(|e| e.to_string())?;
     let synthetic = MetaFunction {
         name: Text::from("__vbc_meta_eval"),
         module: Text::from(owner),
@@ -73,7 +79,6 @@ fn eval_scoped_expression(
         stage_level: 0,
         span,
     };
-    let mut executor = VbcExecutor::with_config(verum_vbc::codegen::CodegenConfig::new(owner));
     let raw = executor
         .execute_raw_with_items(&synthetic, context_items, &[])
         .map_err(|e| format!("vbc meta engine: {e:?}"))?;

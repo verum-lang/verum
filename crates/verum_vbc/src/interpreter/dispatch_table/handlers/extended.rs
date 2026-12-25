@@ -629,8 +629,11 @@ pub(in super::super) fn handle_extended(
                     crate::value::Value::from_bool(needs_drop)
                 }
                 TypeInspection::Min | TypeInspection::Max => {
-                    let bound = crate::type_information::numeric_bound(&state.module, &ty, query == TypeInspection::Max)
-                        .map_err(|message| InterpreterError::Panic { message: message.into() })?;
+                    let machine = state.config.target_capabilities.as_deref()
+                        .map_or(&crate::target_layout::TargetLayout::VBC, |facts| &facts.layout);
+                    let bound = crate::type_information::numeric_bound(
+                        &state.module, &ty, query == TypeInspection::Max, machine,
+                    ).map_err(|message| InterpreterError::Panic { message: message.into() })?;
                     match bound {
                         crate::type_layout::NumericBound::Integer { raw, bits, signed } if bits > 64 =>
                             crate::value::Value::from_i128_raw_signed(raw, signed),
