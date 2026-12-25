@@ -1,6 +1,7 @@
 //! One host SDK for the LLVM, LLD, MLIR and TableGen bindings.
 //! The in-tree C and C++ interfaces are tied to one exact release.
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -9,7 +10,7 @@ use std::{
 pub const RELEASE: &str = "23.1.8";
 pub const COMMIT: &str = "8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3";
 
-pub fn check_pin(config: &str, package: &str) -> Result<(), String> {
+pub fn check_pin(config: &str, package: &str) -> Result<BTreeSet<String>, String> {
     let file = config
         .parse::<toml::Table>()
         .map_err(|err| format!("invalid llvm.toml: {err}"))?;
@@ -30,6 +31,72 @@ pub fn check_pin(config: &str, package: &str) -> Result<(), String> {
         return Err(format!(
             "binding crate {package} does not match LLVM {RELEASE}"
         ));
+    }
+    let targets = llvm
+        .get("targets")
+        .and_then(toml::Value::as_array)
+        .ok_or("llvm.toml is missing [llvm].targets")?;
+    target_names(
+        "llvm.toml",
+        targets
+            .iter()
+            .map(|value| value.as_str().unwrap_or_default()),
+    )
+}
+
+fn target_names<'a>(
+    source: &str,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<BTreeSet<String>, String> {
+    let mut result = BTreeSet::new();
+    for name in names {
+        if !name.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            || !name
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+        {
+            return Err(format!("invalid LLVM backend {name:?} in {source}"));
+        }
+        if !result.insert(name.to_owned()) {
+            return Err(format!("duplicate LLVM backend {name} in {source}"));
+        }
+    }
+    if result.is_empty() {
+        return Err(format!("no LLVM backends in {source}"));
+    }
+    Ok(result)
+}
+
+/// LLVMInitializeAllTargets expands Targets.def at compile time. It must agree
+/// with the linked configuration even for an explicitly supplied custom SDK.
+pub fn check_targets(
+    required: Option<&BTreeSet<String>>,
+    header: &str,
+    reported: &str,
+) -> Result<(), String> {
+    let definitions = header
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("LLVM_TARGET"))
+        .map(|suffix| {
+            suffix
+                .trim_start()
+                .strip_prefix('(')
+                .and_then(|name| name.strip_suffix(')'))
+                .unwrap_or_default()
+                .trim()
+        });
+    let declared = target_names("Targets.def", definitions)?;
+    let built = target_names("llvm-config --targets-built", reported.split_whitespace())?;
+    for (source, expected) in [("Targets.def", Some(&declared)), ("llvm.toml", required)] {
+        if let Some(expected) = expected
+            && expected != &built
+        {
+            let missing: Vec<_> = expected.difference(&built).collect();
+            let extra: Vec<_> = built.difference(expected).collect();
+            return Err(format!(
+                "llvm-config --targets-built disagrees with {source}: missing {missing:?}, extra {extra:?}"
+            ));
+        }
     }
     Ok(())
 }
@@ -191,6 +258,8 @@ fn build_missing(source: &Path, build: &Path, local: &Path) {
 /// Resolve once and validate all host inputs before generating bindings.
 /// An explicit override is authoritative even when it is broken.
 pub fn resolve(headers: &[&str], libs: &[&str]) -> (PathBuf, PathBuf) {
+    // Restore other crates from a shared CI cache, but reselect the SDK when its recipe changes.
+    println!("cargo:rerun-if-env-changed=VERUM_LLVM_RECIPE");
     println!("cargo:rerun-if-env-changed=VERUM_LLVM_DIR");
     println!("cargo:rerun-if-env-changed=VERUM_LLVM_BUILD_ROOT");
     println!("cargo:rerun-if-changed=../host_llvm.rs");
@@ -198,7 +267,7 @@ pub fn resolve(headers: &[&str], libs: &[&str]) -> (PathBuf, PathBuf) {
     let root = manifest.ancestors().nth(3).unwrap().join("llvm");
     let pin = root.join("llvm.toml");
     require(&pin);
-    check_pin(
+    let pinned_targets = check_pin(
         &fs::read_to_string(&pin).expect("cannot read llvm.toml"),
         &env::var("CARGO_PKG_VERSION").unwrap(),
     )
@@ -260,6 +329,16 @@ pub fn resolve(headers: &[&str], libs: &[&str]) -> (PathBuf, PathBuf) {
         )
     });
     let include = dir.join("include");
+    let definitions = include.join("llvm/Config/Targets.def");
+    require(&definitions);
+    check_targets(
+        (managed || stamp.is_some()).then_some(&pinned_targets),
+        &fs::read_to_string(&definitions).expect("cannot read llvm/Config/Targets.def"),
+        &config(&executable, &["--targets-built"]),
+    ).unwrap_or_else(|err| panic!(
+        "{}: {err}. Rebuild the managed SDK in a fresh VERUM_LLVM_BUILD_ROOT or set VERUM_LLVM_DIR to a consistent LLVM {RELEASE} SDK",
+        dir.display()
+    ));
     let lib = dir.join("lib");
     for header in headers {
         require(&include.join(header));

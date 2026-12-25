@@ -31,6 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use verum_ast::cfg::TargetConfig;
 
 use crate::types::StringId;
 
@@ -38,7 +39,7 @@ use crate::types::StringId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetOs {
-    /// Apple platforms (macOS / iOS) — `target_os = "macos"`.
+    /// macOS — `target_os = "macos"`.
     Darwin,
     /// Linux — `target_os = "linux"`.
     Linux,
@@ -149,7 +150,7 @@ pub struct CfgKey {
 }
 
 impl CfgKey {
-    /// Construct a fully-resolved key for the given target triple.
+    /// Construct an active key. Unresolved axes never satisfy a concrete constraint.
     /// Used by the loader at archive-open time; runs once per process.
     ///
     /// String-pooled fields (`Other` arms, `features`) take the
@@ -157,13 +158,52 @@ impl CfgKey {
     /// archive's stored keys. The interner is the linker's own
     /// string-pool — see `crate::linker`.
     pub fn for_triple(triple: &str, intern: &mut dyn FnMut(&str) -> StringId) -> Self {
-        let lower = triple.to_ascii_lowercase();
-        let mut key = CfgKey::default();
-        key.os = Some(parse_os(&lower, intern));
-        key.arch = Some(parse_arch(&lower, intern));
-        key.ptr_width = Some(parse_ptr_width(&lower, key.arch));
-        key.endian = Some(parse_endian(&lower, key.arch));
-        key
+        let target = TargetConfig::for_target(triple);
+        Self {
+            os: match target.target_os.as_str() {
+                "macos" => Some(TargetOs::Darwin),
+                "linux" => Some(TargetOs::Linux),
+                "windows" => Some(TargetOs::Windows),
+                "freebsd" => Some(TargetOs::FreeBsd),
+                "openbsd" => Some(TargetOs::OpenBsd),
+                "netbsd" => Some(TargetOs::NetBsd),
+                "wasi" => Some(TargetOs::Wasi),
+                "none" => Some(TargetOs::None),
+                // Keep a stable, pool-independent key for known freestanding targets.
+                "unknown"
+                    if matches!(
+                        target.target_arch.as_str(),
+                        "wasm32"
+                            | "wasm64"
+                            | "bpfel"
+                            | "bpfeb"
+                            | "lanai"
+                            | "xcore"
+                            | "spirv32"
+                            | "spirv64"
+                    ) =>
+                {
+                    Some(TargetOs::None)
+                }
+                "unknown" => None,
+                other => Some(TargetOs::Other(intern(other))),
+            },
+            arch: match target.target_arch.as_str() {
+                "unknown" => None,
+                other => Some(archive_arch(other, intern)),
+            },
+            ptr_width: match target.target_pointer_width.as_str() {
+                "32" => Some(PtrWidth::Bits32),
+                "64" => Some(PtrWidth::Bits64),
+                width => width.parse().ok().map(PtrWidth::Custom),
+            },
+            endian: match target.target_endian.as_str() {
+                "little" => Some(Endian::Little),
+                "big" => Some(Endian::Big),
+                _ => None,
+            },
+            features: SmallVec::new(),
+        }
     }
 
     /// Source variant matches `active`?
@@ -206,45 +246,9 @@ fn match_axis<T: Eq>(constraint: Option<T>, active: Option<T>) -> AxisMatch {
     }
 }
 
-fn parse_os(triple: &str, intern: &mut dyn FnMut(&str) -> StringId) -> TargetOs {
-    if triple.contains("darwin") || triple.contains("macos") || triple.contains("ios") {
-        TargetOs::Darwin
-    } else if triple.contains("linux") || triple.contains("android") {
-        TargetOs::Linux
-    } else if triple.contains("windows") {
-        TargetOs::Windows
-    } else if triple.contains("freebsd") {
-        TargetOs::FreeBsd
-    } else if triple.contains("openbsd") {
-        TargetOs::OpenBsd
-    } else if triple.contains("netbsd") {
-        TargetOs::NetBsd
-    } else if triple.contains("wasi") {
-        TargetOs::Wasi
-    } else if triple.contains("none") || triple.contains("unknown") && triple.contains("eabi") {
-        TargetOs::None
-    } else {
-        // Pull the OS slot out of the triple — it's the third
-        // dash-separated token by convention (`arch-vendor-os-env`).
-        let token = triple.split('-').nth(2).unwrap_or(triple);
-        // Phase 7 (#precompile-stdlib epic): freestanding triples
-        // (`wasm32-unknown-unknown`, `bpfel-unknown-unknown`,
-        // `<arch>-unknown-none`, etc.) must resolve to the
-        // canonical `TargetOs::None` rather than the pool-local
-        // `TargetOs::Other(StringId)` — StringIds are interned per
-        // module/archive, so cross-archive cfg_key matching breaks
-        // unless freestanding triples land on the canonical None.
-        if token == "unknown" || token == "none" {
-            TargetOs::None
-        } else {
-            TargetOs::Other(intern(token))
-        }
-    }
-}
-
-fn parse_arch(triple: &str, intern: &mut dyn FnMut(&str) -> StringId) -> TargetArch {
-    let head = triple.split('-').next().unwrap_or(triple);
-    match head {
+// Preserve the existing compact archive tags for architecture families.
+fn archive_arch(arch: &str, intern: &mut dyn FnMut(&str) -> StringId) -> TargetArch {
+    match arch {
         "x86_64" | "amd64" => TargetArch::X86_64,
         "aarch64" | "arm64" => TargetArch::Aarch64,
         "arm" | "armv7" | "armv6" | "armv4t" => TargetArch::Arm,
@@ -256,39 +260,6 @@ fn parse_arch(triple: &str, intern: &mut dyn FnMut(&str) -> StringId) -> TargetA
         "bpfel" => TargetArch::Bpfel,
         "bpfeb" => TargetArch::Bpfeb,
         other => TargetArch::Other(intern(other)),
-    }
-}
-
-fn parse_ptr_width(triple: &str, arch: Option<TargetArch>) -> PtrWidth {
-    if let Some(a) = arch {
-        return match a {
-            TargetArch::X86_64
-            | TargetArch::Aarch64
-            | TargetArch::Riscv64
-            | TargetArch::PowerPc64
-            | TargetArch::S390x
-            | TargetArch::Wasm64 => PtrWidth::Bits64,
-            TargetArch::Arm | TargetArch::Wasm32 | TargetArch::Bpfel | TargetArch::Bpfeb => {
-                PtrWidth::Bits32
-            }
-            TargetArch::Other(_) => {
-                // Best-effort substring scan.
-                if triple.contains("64") {
-                    PtrWidth::Bits64
-                } else {
-                    PtrWidth::Bits32
-                }
-            }
-        };
-    }
-    PtrWidth::Bits64
-}
-
-fn parse_endian(triple: &str, arch: Option<TargetArch>) -> Endian {
-    match arch {
-        Some(TargetArch::PowerPc64) if !triple.contains("le") => Endian::Big,
-        Some(TargetArch::S390x) | Some(TargetArch::Bpfeb) => Endian::Big,
-        _ => Endian::Little,
     }
 }
 

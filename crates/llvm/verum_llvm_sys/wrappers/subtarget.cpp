@@ -6,6 +6,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include "llvm/TargetParser/Triple.h"
 
 // Validate against LLVM's own catalog before constructing a machine: some
@@ -15,7 +16,17 @@ extern "C" bool verum_llvm_validate_subtarget(
   if (!Target || !Triple || !CPU || !Features)
     return false;
   const auto *T = reinterpret_cast<const llvm::Target *>(Target);
-  std::unique_ptr<llvm::MCSubtargetInfo> Catalog(T->createMCSubtargetInfo(llvm::Triple(Triple), "", ""));
+  const llvm::Triple TT(Triple);
+  // LLVM 23 encodes the AMDGPU generation in the triple. A known processor
+  // may still belong to a different generation from the requested device.
+  if (TT.isAMDGCN()) {
+    const auto SubArch = TT.getSubArch();
+    if (SubArch == llvm::Triple::NoSubArch && TT.getArchName() != "amdgpu")
+      return false;
+    if (*CPU && !llvm::AMDGPU::isCPUValidForSubArch(SubArch, CPU))
+      return false;
+  }
+  std::unique_ptr<llvm::MCSubtargetInfo> Catalog(T->createMCSubtargetInfo(TT, "", ""));
   if (!Catalog || (*CPU && !Catalog->isCPUStringValid(CPU)))
     return false;
   llvm::StringRef Rest(Features);

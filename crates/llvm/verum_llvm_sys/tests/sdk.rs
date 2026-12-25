@@ -14,18 +14,62 @@ const HEADER: &str = r#"
 
 #[test]
 fn release_commit_and_binding_version_are_one_contract() {
-    let pin = format!("[llvm]\ntag = 'llvmorg-{RELEASE}'\ncommit = '{COMMIT}'\n");
+    let pin =
+        format!("[llvm]\ntag = 'llvmorg-{RELEASE}'\ncommit = '{COMMIT}'\ntargets = ['X86']\n");
     check_pin(&pin, RELEASE).unwrap();
     for drift in [
         pin.replace("23.1.8", "23.1.9"),
         pin.replace(COMMIT, &"0".repeat(40)),
         pin.replace("commit", "notes"),
+        pin.replace("targets", "notes"),
+        pin.replace("['X86']", "[]"),
+        pin.replace("['X86']", "['X86', 'X86']"),
+        pin.replace("['X86']", "['X86', 1]"),
         pin.replace("[llvm]", "[other]"),
         format!("{pin}tag = 'llvmorg-{RELEASE}'\n"),
     ] {
         assert!(check_pin(&drift, RELEASE).is_err(), "accepted {drift:?}");
     }
     assert!(check_pin(&pin, "23.1.7").is_err());
+}
+
+#[test]
+fn managed_and_external_sdk_target_sets_are_checked_independently() {
+    let required = check_pin(include_str!("../../../../llvm/llvm.toml"), RELEASE).unwrap();
+    assert_eq!(required.len(), 20);
+    let all = required
+        .iter()
+        .map(|name| format!("LLVM_TARGET({name})\r\n"))
+        .collect::<String>();
+    let report = required
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    check_targets(Some(&required), &all, &report).unwrap();
+    let small = "#ifndef LLVM_TARGET\r\n#endif\r\nLLVM_TARGET(X86)\r\nLLVM_TARGET(AVR)\r\n";
+    check_targets(None, small, "AVR\tX86\r\n").unwrap();
+    let error = check_targets(Some(&required), small, "AVR X86").unwrap_err();
+    assert!(error.contains("llvm.toml") && error.contains("AMDGPU"));
+    for bad in [
+        "",
+        "X86",
+        "AVR X86 X86",
+        "AVR x86",
+        "AVR X86 Mips",
+        "AVR X86!",
+    ] {
+        assert!(check_targets(None, small, bad).is_err(), "{bad:?}");
+    }
+    for bad in [
+        "",
+        "LLVM_TARGET(X86)",
+        "LLVM_TARGET(X86) trailing",
+        "LLVM_TARGET(X86)\nLLVM_TARGET(X86)",
+    ] {
+        assert!(check_targets(None, bad, "AVR X86").is_err(), "{bad:?}");
+    }
 }
 
 #[test]

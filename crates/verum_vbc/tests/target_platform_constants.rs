@@ -73,6 +73,14 @@ fn configured_target_constants_survive_vbc_serialization() {
         (TargetConfig::for_target("riscv64-unknown-freebsd"), 5, 3, 64, true),
         (TargetConfig::wasm32_wasi(), 4, 4, 32, true),
         (TargetConfig::for_target("powerpc-unknown-linux-gnu"), 1, 0, 32, false),
+        (TargetConfig::for_target("thumbv7em-none-eabihf"), 0, 5, 32, true),
+        (TargetConfig::for_target("thumbv8m.main-none-eabi"), 0, 5, 32, true),
+        (TargetConfig::for_target("arm64_32-apple-watchos8.0"), 0, 2, 32, true),
+        (TargetConfig::for_target("avr-unknown-none"), 0, 0, 16, true),
+        (TargetConfig::for_target("msp430-none-elf"), 0, 0, 16, true),
+        (TargetConfig::for_target("riscv32-unknown-elf"), 0, 0, 32, true),
+        (TargetConfig::for_target("riscv64gc-unknown-linux-gnu"), 1, 3, 64, true),
+        (TargetConfig::for_target("bpfeb"), 0, 0, 64, false),
         (TargetConfig::bare_metal("custom_arch", 24), 0, 0, 24, true),
     ] {
         for debug in [false, true] {

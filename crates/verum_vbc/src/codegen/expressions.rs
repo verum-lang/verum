@@ -44138,9 +44138,18 @@ impl VbcCodegen {
                 });
             }
             "target_arch" => {
+                // This intrinsic encodes the ISA family. Keep the exact profile
+                // (including Thumb and RISC-V extensions) for cfg and linking.
+                // Do not assign a different ISA to targets without a numeric ID.
                 let arch_code = match self.config.target_config.target_arch.as_str() {
-                    "x86_64" => 1, "aarch64" => 2, "riscv64" => 3,
-                    "wasm32" => 4, "arm" => 5, _ => 0,
+                    "x86_64" | "amd64" => 1,
+                    "aarch64" | "aarch64_be" | "arm64" | "arm64_32" | "arm64e" | "arm64ec" => 2,
+                    "riscv64" | "riscv64gc" | "riscv64imac" => 3,
+                    "wasm32" => 4,
+                    "arm" | "armv4t" | "armv5te" | "armv6" | "armv7" | "armv7a" | "armv7r"
+                    | "armv7s" | "armeb" | "armebv7r" | "thumbv6m" | "thumbv7m" | "thumbv7em"
+                    | "thumbv7neon" | "thumbv8m.base" | "thumbv8m.main" | "thumbv8.1m.main" => 5,
+                    _ => 0,
                 };
                 self.ctx.emit(Instruction::LoadI {
                     dst: dest,

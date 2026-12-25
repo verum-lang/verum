@@ -34,6 +34,11 @@ fn branch_opcodes_and_indirect_callees_keep_their_identity() {
     let branch = b.build_conditional_branch(cond, left, end).unwrap();
     assert!(branch.is_conditional());
     assert_eq!(branch.get_opcode(), InstructionOpcode::CondBr);
+    // LLVM 23 aligns the operand order with the true and false successors.
+    use verum_llvm::values::Operand;
+    assert_eq!(branch.get_operand(0), Some(Operand::Value(cond.into())));
+    assert_eq!(branch.get_operand(1), Some(Operand::Block(left)));
+    assert_eq!(branch.get_operand(2), Some(Operand::Block(end)));
     b.position_at_end(left);
     let call = b.build_indirect_call(callee_type, arg, &[], "").unwrap();
     assert_eq!(call.get_called_value(), arg);

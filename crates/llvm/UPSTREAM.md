@@ -149,3 +149,33 @@ Use the managed configuration for release packaging.
 
 These libraries run in the compiler. Verum operations use the VBC lowering
 and interpreter paths.
+
+## Validating target coverage
+
+The host running the compiler, the backend emitting code and the target
+runtime have separate requirements. A Linux host SDK can emit a Cortex-M
+object even if no board description is available.
+
+| Check | What it establishes |
+| --- | --- |
+| `bash llvm/build.sh --check` | The managed installation matches the pinned headers, libraries and set of backends. |
+| `python3 -B scripts/ci/check_llvm_sdk.py llvm/install` | LLVM can link, optimize and emit an artifact in the expected format for every [profile](../../llvm/emission-profiles.json). |
+| `cargo test --locked -p verum_codegen --test sdk_layouts` | The Verum target selector accepts each CPU and feature set. Its LLVM machine agrees with source conditions and VBC archive selection on byte order and the width of pointers in address space zero. |
+| `cargo test --locked -p verum_vbc --features codegen --test target_platform_constants` | Platform constants in a serialized VBC module report the selected target when interpreted. |
+
+The full matrix requires the complete SDK. An external development SDK
+may contain a subset if its headers and libraries agree. The managed SDK
+uses all non-experimental backends from the pinned LLVM release. Its
+prebuilt artifact key includes the recipe and probe definitions. Rerun
+the SDK workflow after changing either.
+
+An AVR ELF32 object has 16-bit data pointers. An AMDGPU private address
+space can have a different pointer width from the generic address space.
+The NVIDIA and XCore probes emit assembly. The SPIR-V probe emits an
+intermediate module. None of these checks runs a device kernel.
+
+Qualifying a firmware target also requires a board memory map, startup
+code, interrupt vectors where applicable, a linker script, a runtime and
+stdlib profile for the device, and an execution test on the board or a
+representative emulator. Audit imports and startup behavior on the linked
+image. Keep this evidence separate from the host compiler's OS dependencies.

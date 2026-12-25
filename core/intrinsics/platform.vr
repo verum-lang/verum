@@ -46,11 +46,12 @@ public meta fn is_release() -> Bool { @intrinsic("is_release") }
 /// Returns: 0=unknown, 1=linux, 2=macos, 3=windows, 4=wasm, 5=freebsd
 public meta fn target_os() -> UInt8 { @intrinsic("target_os") }
 
-/// Target architecture (compile-time constant)
+/// Target instruction set family (compile-time constant). Use @cfg for exact
+/// profiles and targets without a numeric code. ARM includes Thumb profiles.
 /// Returns: 0=unknown, 1=x86_64, 2=aarch64, 3=riscv64, 4=wasm32, 5=arm
 public meta fn target_arch() -> UInt8 { @intrinsic("target_arch") }
 
-/// Target pointer width in bits (32 or 64)
+/// Default data pointer width in bits, including 16 on AVR and MSP430.
 public meta fn target_pointer_width() -> UInt32 { @intrinsic("target_pointer_width") }
 
 /// Target endianness (true = little endian)

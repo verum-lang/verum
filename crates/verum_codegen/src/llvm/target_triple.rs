@@ -27,6 +27,7 @@
 //! нужна директива #[cfg(target_os=linux)] - разве это не помешает
 //! кросскомпиляции? убедись, что подобного нет в других местах."
 
+use verum_ast::cfg::TargetConfig;
 use verum_llvm::module::Module;
 
 /// Linking an existing object can be the first use of the LLVM registry.
@@ -43,28 +44,24 @@ pub fn initialize_targets() {
 /// libSystem / kernel32 paths.
 pub fn target_is_linux(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
-    triple.as_str().to_string_lossy().contains("linux")
+    let t = triple.as_str().to_string_lossy();
+    triple_str_is_linux(&t)
 }
 
 /// Returns `true` when the LLVM module's target triple denotes
 /// Darwin / Apple platforms (macOS, iOS, tvOS, watchOS — they all
 /// share the libSystem ABI and Darwin sockaddr layout).
 pub fn target_is_darwin(module: &Module<'_>) -> bool {
-    let s = module.get_triple();
-    let t = s.as_str().to_string_lossy();
-    t.contains("darwin")
-        || t.contains("apple")
-        || t.contains("macos")
-        || t.contains("ios")
-        || t.contains("tvos")
-        || t.contains("watchos")
+    let triple = module.get_triple();
+    let t = triple.as_str().to_string_lossy();
+    triple_str_is_darwin(&t)
 }
 
 /// Returns `true` when the LLVM module's target triple denotes Windows.
 pub fn target_is_windows(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
     let t = triple.as_str().to_string_lossy();
-    t.contains("windows") || t.contains("win32") || t.contains("msvc") || t.contains("mingw")
+    triple_str_is_windows(&t)
 }
 
 /// Returns `true` when the LLVM module's target triple denotes
@@ -73,7 +70,8 @@ pub fn target_is_windows(module: &Module<'_>) -> bool {
 /// to Linux).
 pub fn target_is_freebsd(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
-    triple.as_str().to_string_lossy().contains("freebsd")
+    let t = triple.as_str().to_string_lossy();
+    triple_str_is_freebsd(&t)
 }
 
 /// Returns `true` when the LLVM module's target triple denotes
@@ -90,28 +88,28 @@ pub fn target_is_freebsd(module: &Module<'_>) -> bool {
 pub fn target_is_bsd(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
     let t = triple.as_str().to_string_lossy();
-    t.contains("freebsd")
-        || t.contains("openbsd")
-        || t.contains("netbsd")
-        || t.contains("dragonfly")
+    triple_str_is_bsd(&t)
 }
 
 /// Returns `true` when the LLVM module's target triple denotes OpenBSD.
 pub fn target_is_openbsd(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
-    triple.as_str().to_string_lossy().contains("openbsd")
+    let t = triple.as_str().to_string_lossy();
+    triple_str_os_family(&t) == "openbsd"
 }
 
 /// Returns `true` when the LLVM module's target triple denotes NetBSD.
 pub fn target_is_netbsd(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
-    triple.as_str().to_string_lossy().contains("netbsd")
+    let t = triple.as_str().to_string_lossy();
+    triple_str_os_family(&t) == "netbsd"
 }
 
 /// Returns `true` when the LLVM module's target triple denotes DragonFlyBSD.
 pub fn target_is_dragonfly(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
-    triple.as_str().to_string_lossy().contains("dragonfly")
+    let t = triple.as_str().to_string_lossy();
+    triple_str_os_family(&t) == "dragonfly"
 }
 
 /// Returns `true` when the LLVM module's target triple denotes
@@ -123,7 +121,10 @@ pub fn target_is_dragonfly(module: &Module<'_>) -> bool {
 pub fn target_is_aarch64(module: &Module<'_>) -> bool {
     let triple = module.get_triple();
     let t = triple.as_str().to_string_lossy();
-    t.contains("aarch64") || t.contains("arm64")
+    matches!(
+        t.split('-').next(),
+        Some("aarch64" | "aarch64_be" | "aarch64_32" | "arm64" | "arm64_32" | "arm64e" | "arm64ec")
+    )
 }
 
 /// Returns `true` when the LLVM module's target triple denotes x86_64.
@@ -151,79 +152,68 @@ pub fn target_supports_native_futex(module: &Module<'_>) -> bool {
 /// Used by the linker-flag selection in
 /// `verum_compiler::pipeline::native_codegen` which decides flags
 /// before constructing the LLVM Module.  Same predicate as
-/// [`target_is_linux`], just substring-tested directly on the string.
+/// [`target_is_linux`], with the same OS and environment parsing.
 pub fn triple_str_is_linux(triple: &str) -> bool {
-    triple.contains("linux")
+    triple_str_os_family(triple) == "linux"
 }
 
 /// `target_is_darwin` for callers holding a raw triple string.
 pub fn triple_str_is_darwin(triple: &str) -> bool {
-    triple.contains("darwin")
-        || triple.contains("apple")
-        || triple.contains("macos")
-        || triple.contains("ios")
-        || triple.contains("tvos")
-        || triple.contains("watchos")
+    triple_str_os_family(triple) == "darwin"
 }
 
 /// `target_is_windows` for callers holding a raw triple string.
 pub fn triple_str_is_windows(triple: &str) -> bool {
-    triple.contains("windows")
-        || triple.contains("win32")
-        || triple.contains("msvc")
-        || triple.contains("mingw")
+    triple_str_os_family(triple) == "windows"
 }
 
 /// `target_is_bsd` for callers holding a raw triple string.
 /// True for FreeBSD, OpenBSD, NetBSD, DragonFlyBSD.
 pub fn triple_str_is_bsd(triple: &str) -> bool {
-    triple.contains("freebsd")
-        || triple.contains("openbsd")
-        || triple.contains("netbsd")
-        || triple.contains("dragonfly")
+    matches!(
+        triple_str_os_family(triple),
+        "freebsd" | "openbsd" | "netbsd" | "dragonfly"
+    )
 }
 
 /// `target_is_freebsd` for callers holding a raw triple string.
 pub fn triple_str_is_freebsd(triple: &str) -> bool {
-    triple.contains("freebsd")
+    triple_str_os_family(triple) == "freebsd"
 }
 
 /// Coarse OS family from a target triple — useful for host-vs-target
 /// equality checks without enumerating every variant.
 ///
-/// Returns one of: "darwin", "linux", "windows", "freebsd", "openbsd",
+/// Returns one of: "darwin", "linux", "android", "windows", "freebsd", "openbsd",
 /// "netbsd", "dragonfly", "wasi", "unknown".
 pub fn triple_str_os_family(triple: &str) -> &'static str {
-    if triple_str_is_darwin(triple) {
-        "darwin"
-    } else if triple_str_is_linux(triple) {
-        "linux"
-    } else if triple_str_is_windows(triple) {
-        "windows"
-    } else if triple.contains("freebsd") {
-        "freebsd"
-    } else if triple.contains("openbsd") {
-        "openbsd"
-    } else if triple.contains("netbsd") {
-        "netbsd"
-    } else if triple.contains("dragonfly") {
-        "dragonfly"
-    } else if triple.contains("wasi") {
-        "wasi"
-    } else {
-        "unknown"
+    match TargetConfig::os_for_target(triple) {
+        "macos" | "ios" | "tvos" | "watchos" | "xros" => "darwin",
+        "linux" => "linux",
+        "android" => "android",
+        "windows" => "windows",
+        "freebsd" => "freebsd",
+        "openbsd" => "openbsd",
+        "netbsd" => "netbsd",
+        "dragonfly" => "dragonfly",
+        "wasi" => "wasi",
+        _ => "unknown",
     }
 }
 
 /// Runtime heap floor for pointer-plausibility gates, by TARGET triple
 /// (never host cfg — HOST gates miscompile cross builds). Darwin user
-/// heaps live above 4 GiB, so small-magnitude 8-aligned scalars
+/// heaps on 64-bit targets live above 4 GiB, so small-magnitude 8-aligned scalars
 /// (1e9 = 0x3B9ACA00) must fail the gate there; elsewhere keep the
 /// conservative page floor. ONE authority for every word0/probe site
 /// (#48 canonical slice cell, dyn-dispatch guards, by-name header
 /// loads).
 pub fn heap_floor(module: &Module<'_>) -> u64 {
-    if target_is_darwin(module) {
+    let triple = module.get_triple();
+    let t = triple.as_str().to_string_lossy();
+    if triple_str_is_darwin(&t)
+        && TargetConfig::for_target(&t).target_pointer_width.as_str() == "64"
+    {
         0x1_0000_0000
     } else {
         0x1_0000

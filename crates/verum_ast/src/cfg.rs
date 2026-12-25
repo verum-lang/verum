@@ -32,8 +32,8 @@
 //! | `target_os` | linux, macos, windows, ios, android, freebsd, etc. | Operating system |
 //! | `target_arch` | x86, x86_64, arm, aarch64, wasm32, riscv64, etc. | CPU architecture |
 //! | `target_family` | unix, windows, wasm | OS family |
-//! | `target_pointer_width` | "32", "64" | Pointer size in bits |
-//! | `target_endian` | "little", "big" | Byte order |
+//! | `target_pointer_width` | "16", "32", "64", "unknown" | Pointer size in bits |
+//! | `target_endian` | "little", "big", "unknown" | Byte order |
 //! | `target_env` | gnu, musl, msvc, sgx | C runtime environment |
 //! | `target_vendor` | unknown, apple, pc, nvidia | Hardware vendor |
 //! | `feature` | user-defined | Cargo-style feature flags |
@@ -166,10 +166,10 @@ pub struct TargetConfig {
     /// OS family: "unix", "windows", "wasm"
     pub target_family: Text,
 
-    /// Pointer width: "32" or "64"
+    /// Pointer width in bits, or "unknown" when the ABI is unresolved.
     pub target_pointer_width: Text,
 
-    /// Byte order: "little" or "big"
+    /// Byte order: "little", "big" or "unknown"
     pub target_endian: Text,
 
     /// C runtime environment: "gnu", "musl", "msvc", "sgx"
@@ -229,11 +229,7 @@ impl TargetConfig {
             } else {
                 Text::from("unknown")
             },
-            target_pointer_width: if cfg!(target_pointer_width = "64") {
-                Text::from("64")
-            } else {
-                Text::from("32")
-            },
+            target_pointer_width: Text::from(usize::BITS.to_string()),
             target_endian: if cfg!(target_endian = "little") {
                 Text::from("little")
             } else {
@@ -256,93 +252,254 @@ impl TargetConfig {
         }
     }
 
-    fn arch_pointer_width(arch: &str) -> Maybe<&'static str> {
+    /// Resolve the data layout independently of source-profile and runtime support.
+    /// Width describes the LLVM generic data pointer (address space zero).
+    /// Neither the object class nor a GPU's private pointers determine it.
+    fn target_layout(arch: &str, env: &str) -> (&'static str, &'static str) {
         match arch {
-            "x86_64" | "aarch64" | "powerpc64" | "powerpc64le" | "s390x" | "riscv64" | "wasm64" => Some("64"),
-            "x86" | "arm" | "armv7" | "powerpc" | "riscv32" | "wasm32" | "mips" | "mipsel" => Some("32"),
-            _ => None,
+            "avr" | "msp430" => ("16", "little"),
+            "x86_64" | "amd64" | "x86_64h" if matches!(env, "gnux32" | "muslx32") => {
+                ("32", "little")
+            }
+            "aarch64" | "arm64" if env == "gnu_ilp32" => ("32", "little"),
+            "aarch64_be" if env == "gnu_ilp32" => ("32", "big"),
+            "mips64" if env == "gnuabin32" => ("32", "big"),
+            "mips64el" if env == "gnuabin32" => ("32", "little"),
+            "arm64_32" | "aarch64_32" | "loongarch32" | "xcore" | "nvptx" | "spirv32" | "r600" => {
+                ("32", "little")
+            }
+            "ve" | "spirv64" | "nvptx64" => ("64", "little"),
+            _ if Self::amdgpu_arch(arch) => ("64", "little"),
+            "x86" | "arm" | "armv4t" | "armv5te" | "armv6" | "armv7" | "armv7a" | "armv7r"
+            | "armv7s" | "thumbv6m" | "thumbv7m" | "thumbv7em" | "thumbv7neon"
+            | "thumbv8m.base" | "thumbv8m.main" | "thumbv8.1m.main" | "riscv32" | "riscv32e"
+            | "riscv32em" | "riscv32emc" | "riscv32i" | "riscv32im" | "riscv32imc"
+            | "riscv32imac" | "riscv32imafc" | "riscv32imafdc" | "riscv32gc" | "xtensa"
+            | "wasm32" | "mipsel" | "hexagon" => ("32", "little"),
+            "lanai" | "powerpc" | "sparc" | "mips" | "armeb" | "armebv7r" => ("32", "big"),
+            "x86_64" | "x86_64h" | "aarch64" | "arm64" | "arm64e" | "arm64ec" | "amd64"
+            | "powerpc64le" | "ppc64le" | "riscv64" | "riscv64gc" | "riscv64imac" | "wasm64"
+            | "mips64el" | "loongarch64" | "bpfel" => ("64", "little"),
+            "powerpc64" | "ppc64" | "s390x" | "mips64" | "sparc64" | "sparcv9" | "aarch64_be"
+            | "bpfeb" => ("64", "big"),
+            _ => ("unknown", "unknown"),
         }
     }
 
     /// Check a user-supplied source target before resolving conditional declarations.
-    /// A guessed pointer width or an unrecognised system can select the wrong bodies.
+    /// Knowing a layout is insufficient to enable a new stdlib source profile.
     pub fn check_source_target(triple: &str) -> Result<(), &'static str> {
-        let mut fields = triple.split('-');
-        if !(2..=4).contains(&fields.clone().count())
-            || fields.any(|field| {
-                field.is_empty() || !field.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            })
-        {
-            return Err("expected ARCH-OS or ARCH-VENDOR-OS[-ENV]");
-        }
-        let target = Self::for_target(triple);
-        if Self::arch_pointer_width(target.target_arch.as_str()).is_none() {
+        let (arch, vendor, raw_os, env) = Self::target_parts(triple)
+            .filter(|_| triple.contains('-'))
+            .ok_or("expected ARCH-OS or ARCH-VENDOR-OS[-ENV]")?;
+        let target = Self::from_target_parts(arch, vendor, raw_os, env);
+        if target.target_pointer_width.as_str() == "unknown" {
             return Err("unknown architecture for conditional compilation");
         }
-        if target.target_family.as_str() == "unknown"
-            && target.target_os.as_str() != "none"
-            && !(target.target_os.as_str() == "unknown"
-                && matches!(target.target_arch.as_str(), "wasm32" | "wasm64"))
+        let supported = match arch {
+            "x86_64" | "aarch64" => target.target_pointer_width.as_str() == "64",
+            "powerpc64" | "powerpc64le" | "s390x" | "riscv64" | "wasm64" | "x86" | "i386"
+            | "i486" | "i586" | "i686" | "arm" | "armv7" | "powerpc" | "riscv32" | "wasm32"
+            | "mips" | "mipsel" => true,
+            _ => false,
+        };
+        if !supported || env == "ilp32" {
+            return Err("unsupported stdlib source profile for this architecture or ABI");
+        }
+        // Linker aliases do not extend the accepted source-profile spellings.
+        let os = target.target_os.as_str();
+        if os == "watchos" {
+            return Err("unsupported stdlib source profile for this operating system");
+        }
+        if (raw_os != os && !matches!(raw_os, "darwin" | "win32"))
+            || (target.target_family.as_str() == "unknown" && os != "none")
         {
             return Err("unknown operating system for conditional compilation");
+        }
+        if os == "none" && !matches!(env, "" | "elf" | "eabi" | "eabihf") {
+            return Err("unsupported bare-metal ABI for conditional compilation");
         }
         Ok(())
     }
 
-    /// Create a configuration for a specific target triple.
+    /// Parse the LLVM 23 AMDGPU architecture spelling, including the optional
+    /// generation and revision. LLVM's target parser owns device availability
+    /// and compatibility with an explicit CPU. The source layer needs only the
+    /// common generic data layout and must preserve the exact device spelling.
+    fn amdgpu_arch(arch: &str) -> bool {
+        let Some(suffix) = arch.strip_prefix("amdgpu") else {
+            return false;
+        };
+        if suffix.is_empty() {
+            return true;
+        }
+        let (generation, revision) = suffix
+            .split_once('.')
+            .map_or((suffix, None), |(g, r)| (g, Some(r)));
+        matches!(
+            generation,
+            "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13"
+        ) && revision.is_none_or(
+            |r| matches!(r.as_bytes(), [b'0'..=b'9'] | [b'0'..=b'9', b'0'..=b'9' | b'a'..=b'f']),
+        )
+    }
+
+    /// Extract the four slots without allocating based on the number of separators.
+    fn target_parts(triple: &str) -> Maybe<(&str, &str, &str, &str)> {
+        let atom =
+            |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+        let mut fields = triple.split('-');
+        let arch = fields.next()?;
+        if !atom(arch)
+            && !matches!(arch, "thumbv8m.main" | "thumbv8m.base" | "thumbv8.1m.main")
+            && !Self::amdgpu_arch(arch)
+        {
+            return None;
+        }
+        let (vendor, os, env) = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (None, None, None, None) => ("unknown", "unknown", None),
+            (Some(os), None, None, None) => ("unknown", os, None),
+            (Some("none"), Some(env), None, None) => ("unknown", "none", Some(env)),
+            (Some(vendor), Some(os), env, None) => (vendor, os, env),
+            _ => return None,
+        };
+        if !atom(vendor)
+            || env.is_some_and(|token| !atom(token))
+            || Self::base_os(os).is_none()
+            || (os == "linux"
+                && env
+                    .is_some_and(|value| value.starts_with("android") && !Self::android_abi(value)))
+        {
+            return None;
+        }
+        Some((arch, vendor, os, env.unwrap_or("")))
+    }
+
+    // Android encodes an optional decimal API level after android or androideabi.
+    // Do not treat lookalike strings as Android or allow them to select Linux.
+    fn android_abi(token: &str) -> bool {
+        token
+            .strip_prefix("androideabi")
+            .or_else(|| token.strip_prefix("android"))
+            .is_some_and(|api| {
+                api.is_empty()
+                    || (api.bytes().all(|c| c.is_ascii_digit())
+                        && api.parse::<u32>().is_ok_and(|n| n > 0))
+            })
+    }
+
+    fn base_os(os: &str) -> Maybe<&str> {
+        if os.is_empty() {
+            return None;
+        }
+        if os.starts_with("android") {
+            return Self::android_abi(os).then_some("android");
+        }
+        match os.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') {
+            base @ ("macos" | "macosx" | "darwin" | "ios" | "watchos" | "tvos" | "xros"
+            | "dragonfly" | "freebsd" | "openbsd" | "netbsd") => {
+                let version = &os[base.len()..];
+                if !version.is_empty() && version.split('.').any(str::is_empty) {
+                    return None;
+                }
+                Some(base)
+            }
+            _ if os.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') => Some(os),
+            _ => None,
+        }
+    }
+
+    /// Return the exact target axes for both cfg evaluation and archive selection.
+    /// Only the absence of a target selects host values. Explicit unknown axes
+    /// stay unknown, including the OS on freestanding WebAssembly.
     #[must_use]
     pub fn for_target(target_triple: &str) -> Self {
-        let parts: Vec<&str> = target_triple.split('-').collect();
+        let (arch, vendor, os, env) =
+            Self::target_parts(target_triple).unwrap_or(("unknown", "unknown", "unknown", ""));
+        Self::from_target_parts(arch, vendor, os, env)
+    }
 
-        let (arch, vendor, os, env) = match parts.len() {
-            1 => (parts[0], "unknown", "unknown", ""),
-            2 => (parts[0], "unknown", parts[1], ""),
-            3 => {
-                // Distinguish arch-vendor-os (e.g., x86_64-apple-darwin)
-                // from arch-os-env (e.g., thumbv7em-none-eabihf)
-                if parts[1] == "none" {
-                    (parts[0], "unknown", parts[1], parts[2])
-                } else {
-                    // `unknown` is a vendor in arch-unknown-os triples.
-                    // Treating it as an OS discards Linux/FreeBSD/etc. and
-                    // changes both conditional compilation and target queries.
-                    (parts[0], parts[1], parts[2], "")
-                }
-            }
-            4 => (parts[0], parts[1], parts[2], parts[3]),
-            _ => ("unknown", "unknown", "unknown", ""),
+    /// The OS axis used by both source configuration and LLVM IR generation.
+    /// This path avoids allocating a full configuration for each emitted primitive.
+    pub fn os_for_target(triple: &str) -> &str {
+        let Some((arch, vendor, os, env)) = Self::target_parts(triple) else {
+            return "unknown";
         };
+        Self::normalized_parts(arch, vendor, os, env).2
+    }
 
+    fn normalized_parts<'a>(
+        arch: &'a str,
+        vendor: &'a str,
+        os: &'a str,
+        env: &'a str,
+    ) -> (&'a str, &'a str, &'a str, &'a str) {
+        // LLVM expands ARCH-linux-androidNN into ARCH-unknown-linux-androidNN
+        // and drops the explicit EABI spelling. Both forms describe Android.
+        let android_env = if matches!(arch, "arm" | "armv7" | "armv7a" | "thumbv7neon") {
+            "eabi"
+        } else {
+            ""
+        };
+        let (vendor, os, env) = match (vendor, Self::base_os(os).unwrap_or("unknown"), env) {
+            ("windows", abi @ ("msvc" | "gnu" | "gnullvm"), "") => ("unknown", "windows", abi),
+            (vendor, "mingw32" | "mingw", "") => (vendor, "windows", "gnu"),
+            ("linux", "android", "") => ("unknown", "android", android_env),
+            (vendor, "linux", abi) if Self::android_abi(abi) => (vendor, "android", android_env),
+            (vendor, "android", "") => (vendor, "android", android_env),
+            ("unknown", abi @ ("elf" | "eabi" | "eabihf"), "")
+            | ("unknown", "unknown", abi @ ("elf" | "eabi" | "eabihf")) => ("unknown", "none", abi),
+            (
+                "linux",
+                abi @ ("gnu" | "musl" | "gnueabi" | "gnueabihf" | "musleabi" | "musleabihf"
+                | "gnux32" | "muslx32" | "gnu_ilp32" | "gnuabin32"),
+                "",
+            ) => ("unknown", "linux", abi),
+            (wasi @ ("wasi" | "wasip1" | "wasip2"), "threads", "") => ("unknown", wasi, "threads"),
+            parts => parts,
+        };
         let arch = match arch {
             "i386" | "i486" | "i586" | "i686" => "x86",
-            other => other,
+            "rv32" => "riscv32",
+            "rv32i" => "riscv32i",
+            "rv32im" => "riscv32im",
+            "rv32imc" => "riscv32imc",
+            "rv32imac" => "riscv32imac",
+            "rv64" => "riscv64",
+            _ => arch,
         };
-
-        let family = match os {
-            "linux" | "macos" | "darwin" | "freebsd" | "openbsd" | "netbsd" | "dragonfly"
-            | "illumos" | "solaris" | "ios" | "android" => "unix",
-            "windows" | "win32" => "windows",
-            "wasm" | "wasi" | "wasm32" | "wasm64" => "wasm",
-            _ => "unknown",
-        };
-
-        let pointer_width = Self::arch_pointer_width(arch).unwrap_or("64");
-
-        let endian = match arch {
-            "powerpc" | "powerpc64" | "s390x" | "mips" => "big",
-            _ => "little",
-        };
-
-        // Normalize OS name
-        let normalized_os = match os {
-            "darwin" => "macos",
+        let os = match os {
+            "darwin" | "macosx" => "macos",
+            "wasip1" | "wasip2" if matches!(arch, "wasm32" | "wasm64") => "wasi",
             "win32" => "windows",
-            "wasi" => "wasi",
             _ => os,
         };
+        (arch, vendor, os, env)
+    }
 
+    fn from_target_parts(arch: &str, vendor: &str, os: &str, env: &str) -> Self {
+        let (arch, vendor, os, env) = Self::normalized_parts(arch, vendor, os, env);
+        let family = match os {
+            "unknown" | "none" | "wasi" | "wasm" | "wasm32" | "wasm64"
+                if matches!(arch, "wasm32" | "wasm64") =>
+            {
+                "wasm"
+            }
+            _ if matches!(arch, "wasm32" | "wasm64") => "unknown",
+            "linux" | "macos" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" | "illumos"
+            | "solaris" | "ios" | "watchos" | "android" => "unix",
+            "windows" => "windows",
+            _ => "unknown",
+        };
+        let (pointer_width, endian) = Self::target_layout(arch, env);
+        let desktop_abi = matches!(
+            (os, env, pointer_width),
+            ("linux", "" | "gnu" | "musl", "64")
+                | ("windows", "" | "msvc" | "gnu" | "gnullvm", "64")
+                | ("macos", "", "64")
+        );
         Self {
-            target_os: Text::from(normalized_os),
+            target_os: Text::from(os),
             target_arch: Text::from(arch),
             target_family: Text::from(family),
             target_pointer_width: Text::from(pointer_width),
@@ -352,7 +509,11 @@ impl TargetConfig {
             features: List::new(),
             test: false,
             debug_assertions: true,
-            custom: Self::target_defaults(normalized_os, arch),
+            custom: if desktop_abi {
+                Self::target_defaults(os, arch)
+            } else {
+                Map::new()
+            },
         }
     }
 
@@ -740,7 +901,8 @@ impl CfgEvaluator {
             };
             let mut active = true;
             for attribute in item.attributes.iter().chain(attributes) {
-                let (include, failures) = self.should_include_with_failures(std::slice::from_ref(attribute));
+                let (include, failures) =
+                    self.should_include_with_failures(std::slice::from_ref(attribute));
                 if !failures.is_empty() {
                     return Err(attribute.span);
                 }
@@ -771,19 +933,30 @@ pub struct SourceModuleSelection {
 
 impl SourceModuleSelection {
     pub fn unrestricted() -> Self {
-        Self { include: true, children: Map::new() }
+        Self {
+            include: true,
+            children: Map::new(),
+        }
     }
 
     pub fn includes_child(&self, name: &str) -> bool {
-        self.children.iter().all(|(child, active)| *active
-            || (name != child.as_str() && !name.strip_prefix(child.as_str()).is_some_and(|tail| tail.starts_with('.'))))
+        self.children.iter().all(|(child, active)| {
+            *active
+                || (name != child.as_str()
+                    && !name
+                        .strip_prefix(child.as_str())
+                        .is_some_and(|tail| tail.starts_with('.')))
+        })
     }
 
     /// An ancestor's restriction cannot be undone by a child's declaration.
     pub fn intersect(&mut self, inherited: Self) {
         self.include &= inherited.include;
         for (name, active) in inherited.children {
-            self.children.entry(name).and_modify(|own| *own &= active).or_insert(active);
+            self.children
+                .entry(name)
+                .and_modify(|own| *own &= active)
+                .or_insert(active);
         }
     }
 
@@ -791,8 +964,15 @@ impl SourceModuleSelection {
         let prefix = format!("{name}.");
         Self {
             include: self.include && self.includes_child(name),
-            children: self.children.iter().filter_map(|(child, active)|
-                child.strip_prefix(&prefix).map(|tail| (Text::from(tail), *active))).collect(),
+            children: self
+                .children
+                .iter()
+                .filter_map(|(child, active)| {
+                    child
+                        .strip_prefix(&prefix)
+                        .map(|tail| (Text::from(tail), *active))
+                })
+                .collect(),
         }
     }
 }
@@ -810,17 +990,26 @@ impl CfgEvaluator {
         selection.include = self.checked_attributes(&module.attributes)?;
         let header = module.file_header_index();
         for (index, item) in module.items.iter().enumerate() {
-            let crate::ItemKind::Module(declaration) = &item.kind else { continue };
-            if declaration.items.is_some() { continue; }
+            let crate::ItemKind::Module(declaration) = &item.kind else {
+                continue;
+            };
+            if declaration.items.is_some() {
+                continue;
+            }
             let selected = self.checked_attributes(&item.attributes)?;
             if Some(index) == header {
                 selection.include &= selected;
             } else {
                 let name = declaration.name.name.as_str();
-                let relative = name.strip_prefix(owner).and_then(|tail| tail.strip_prefix('.'))
+                let relative = name
+                    .strip_prefix(owner)
+                    .and_then(|tail| tail.strip_prefix('.'))
                     .unwrap_or(name);
-                selection.children.entry(Text::from(relative))
-                    .and_modify(|active| *active |= selected).or_insert(selected);
+                selection
+                    .children
+                    .entry(Text::from(relative))
+                    .and_modify(|active| *active |= selected)
+                    .or_insert(selected);
             }
         }
         Ok(selection)
@@ -882,9 +1071,13 @@ impl std::fmt::Display for TargetConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}-{}-{}-{}",
-            self.target_arch, self.target_vendor, self.target_os, self.target_env
-        )
+            "{}-{}-{}",
+            self.target_arch, self.target_vendor, self.target_os
+        )?;
+        if !self.target_env.is_empty() {
+            write!(f, "-{}", self.target_env)?;
+        }
+        Ok(())
     }
 }
 
@@ -971,34 +1164,16 @@ impl TargetConfig {
     /// Note: AVR uses 16-bit pointers despite being an 8-bit architecture
     pub fn avr_unknown() -> Self {
         Self {
-            target_arch: Text::from("avr"),
-            target_os: Text::from("none"),
-            target_vendor: Text::from("unknown"),
-            target_env: Text::from(""),
-            target_family: Text::from(""),
-            target_endian: Text::from("little"),
-            target_pointer_width: Text::from("16"), // AVR uses 16-bit pointers
-            features: List::new(),
-            test: false,
             debug_assertions: false,
-            custom: Map::new(),
+            ..Self::for_target("avr-unknown-none")
         }
     }
 
     /// MSP430 microcontrollers (16-bit, Texas Instruments)
     pub fn msp430_none_elf() -> Self {
         Self {
-            target_arch: Text::from("msp430"),
-            target_os: Text::from("none"),
-            target_vendor: Text::from("unknown"),
-            target_env: Text::from(""),
-            target_family: Text::from(""),
-            target_endian: Text::from("little"),
-            target_pointer_width: Text::from("16"),
-            features: List::new(),
-            test: false,
             debug_assertions: false,
-            custom: Map::new(),
+            ..Self::for_target("msp430-none-elf")
         }
     }
 
@@ -1020,24 +1195,15 @@ impl TargetConfig {
     /// Xtensa ESP32 (32-bit, Espressif)
     pub fn xtensa_esp32_none_elf() -> Self {
         Self {
-            target_arch: Text::from("xtensa"),
-            target_os: Text::from("none"),
-            target_vendor: Text::from("espressif"),
-            target_env: Text::from(""),
-            target_family: Text::from(""),
-            target_endian: Text::from("little"),
-            target_pointer_width: Text::from("32"),
-            features: List::new(),
-            test: false,
             debug_assertions: false,
-            custom: Map::new(),
+            ..Self::for_target("xtensa-espressif-none-elf")
         }
     }
 
     /// Generic bare-metal target (no OS) - for custom embedded platforms
     ///
     /// # Arguments
-    /// * `arch` - CPU architecture name
+    /// * `arch` - CPU architecture name. Custom architectures default to little-endian.
     /// * `pointer_width` - Pointer width in bits (8, 16, 24, 32, 64)
     pub fn bare_metal(arch: &str, pointer_width: u8) -> Self {
         Self {
@@ -1046,7 +1212,10 @@ impl TargetConfig {
             target_vendor: Text::from("unknown"),
             target_env: Text::from(""),
             target_family: Text::from(""),
-            target_endian: Text::from("little"),
+            target_endian: Text::from(match Self::target_layout(arch, "").1 {
+                "unknown" => "little",
+                endian => endian,
+            }),
             target_pointer_width: Text::from(pointer_width.to_string()),
             features: List::new(),
             test: false,

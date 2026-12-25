@@ -1676,7 +1676,7 @@ mod tests {
                 "bpfel-unknown-none",
                 TargetOs::None,
                 TargetArch::Bpfel,
-                PtrWidth::Bits32,
+                PtrWidth::Bits64,
                 Endian::Little,
             ),
         ];
