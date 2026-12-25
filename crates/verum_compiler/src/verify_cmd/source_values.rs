@@ -105,22 +105,43 @@ impl SourceValues {
         translator: &mut Translator<'_>,
         vcs: &mut [VerificationCondition],
     ) -> Result<(), VerifyError> {
-        let mut visitor = IterativeVisitor::new(Uses::default());
         let limit = |e: verum_ast::visitor::VisitLimit| unresolved(e.to_string());
+
+        // Track constants referenced directly in contract clauses separately
+        // from those appearing only inside an unmodeled function body (such as
+        // early-return `return NAN;` / `return INFINITY;` guards). Constants
+        // with exact scalar values are always bound; non-scalar constants only
+        // trigger an unresolved error when an obligation (contract or VC) reads them.
+        let mut contract_visitor = IterativeVisitor::new(Uses::default());
         for param in &func.params {
             if let verum_ast::FunctionParamKind::Regular { pattern, .. } = &param.kind {
-                visitor.traverse_pattern(pattern).map_err(limit)?;
+                contract_visitor.traverse_pattern(pattern).map_err(limit)?;
             }
         }
         for expression in contracts {
-            visitor.traverse_expr(expression).map_err(limit)?;
+            contract_visitor.traverse_expr(expression).map_err(limit)?;
         }
+        let contract_names = contract_visitor.into_inner();
+
+        let mut vc_free_names: Set<Text> = Set::new();
+        for vc in vcs.iter() {
+            for var in vc.formula.free_variables() {
+                if var.version.is_none() {
+                    vc_free_names.insert(var.name.clone());
+                }
+            }
+        }
+
+        let mut body_visitor = IterativeVisitor::new(Uses {
+            read: contract_names.read.clone(),
+            lexical: contract_names.lexical.clone(),
+        });
         match &func.body {
-            Some(FunctionBody::Expr(expr)) => visitor.traverse_expr(expr).map_err(limit)?,
-            Some(FunctionBody::Block(block)) => visitor.traverse_block(block).map_err(limit)?,
+            Some(FunctionBody::Expr(expr)) => body_visitor.traverse_expr(expr).map_err(limit)?,
+            Some(FunctionBody::Block(block)) => body_visitor.traverse_block(block).map_err(limit)?,
             None => {}
         }
-        let names = visitor.into_inner();
+        let names = body_visitor.into_inner();
         let mut bound = Map::new();
         for name in &names.read {
             if names.lexical.contains(name) {
@@ -129,13 +150,21 @@ impl SourceValues {
             let Some(value) = self.values.get(name) else {
                 continue;
             };
+            let required_by_obligation =
+                contract_names.read.contains(name) || vc_free_names.contains(name);
             let Some((_, value)) = value else {
-                return Err(unresolved(format!("ambiguous constant `{name}`")));
+                if required_by_obligation {
+                    return Err(unresolved(format!("ambiguous constant `{name}`")));
+                }
+                continue;
             };
             let Some(value) = value else {
-                return Err(unresolved(format!(
-                    "no exact scalar value for constant `{name}`"
-                )));
+                if required_by_obligation {
+                    return Err(unresolved(format!(
+                        "no exact scalar value for constant `{name}`"
+                    )));
+                }
+                continue;
             };
             use z3::ast::{Bool, Dynamic, Int};
             let term: Dynamic = match value {
@@ -144,7 +173,12 @@ impl SourceValues {
                 SmtExpr::RealConst(r) => verum_smt::translate::exact_real(*r)
                     .map_err(|e| unresolved(e.to_string()))?
                     .into(),
-                _ => return Err(unresolved(format!("unsupported constant `{name}`"))),
+                _ => {
+                    if required_by_obligation {
+                        return Err(unresolved(format!("unsupported constant `{name}`")));
+                    }
+                    continue;
+                }
             };
             translator.bind(name.clone(), term);
             bound.insert(name.clone(), value);

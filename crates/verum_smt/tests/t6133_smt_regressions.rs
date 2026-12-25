@@ -182,9 +182,10 @@ fn t6133_translate_deref_and_result_is_ok_positive_and_negative() {
             vec![expr(ExprKind::Tuple(List::new()))],
         ))),
     });
+    use z3::ast::Ast;
     let body_z3 = translator.translate_expr(&body_expr).expect("translate body");
-    let result_var = z3::ast::Int::new_const("result");
-    translator.bind(Text::from("result"), z3::ast::Dynamic::from_ast(&result_var));
+    let result_var = z3::ast::Dynamic::new_const("result", &body_z3.get_sort());
+    translator.bind(Text::from("result"), result_var.clone());
 
     let ok_ensures = bin(
         BinOp::Imply,
@@ -201,7 +202,7 @@ fn t6133_translate_deref_and_result_is_ok_positive_and_negative() {
     let axioms = translator.drain_stdlib_axioms();
 
     let solver = ctx.solver().expect("solver");
-    solver.assert(&result_var.eq(&body_z3.as_int().unwrap()));
+    solver.assert(&result_var.eq(&body_z3));
     for ax in &axioms {
         solver.assert(ax);
     }
@@ -309,4 +310,91 @@ fn t6133_instantiate_lemma_peels_negated_disjunction_implication() {
     assert_eq!(premises.len(), 1, "(!p(x)) || q(x) must peel into 1 premise");
     assert_eq!(verum_ast::pretty::format_expr(&premises[0]).as_str(), "p(a)");
     assert_eq!(verum_ast::pretty::format_expr(&conclusion).as_str(), "q(a)");
+}
+
+#[test]
+fn t6136_instantiate_lemma_substitutes_method_calls_fields_and_tuple_indices() {
+    let mut hints = HintsDatabase::new();
+    let lemma_expr = bin(
+        BinOp::Imply,
+        mcall(var("m"), "is_local", vec![]),
+        bin(
+            BinOp::And,
+            mcall(var("m"), "is_global", vec![]),
+            bin(BinOp::Ge, field(var("m"), "depth"), Expr::new(ExprKind::TupleIndex {
+                expr: Heap::new(var("m")),
+                index: 0,
+            }, sp())),
+        ),
+    );
+    hints.register_lemma(
+        Text::from("msfs_local_global"),
+        LemmaHint {
+            name: Text::from("msfs_local_global"),
+            params: List::from_iter([Text::from("m")]),
+            priority: 500,
+            lemma: Heap::new(lemma_expr),
+        },
+    );
+    let engine = ProofSearchEngine::with_hints(hints);
+    let (premises, conclusion) = engine
+        .instantiate_lemma(&Text::from("msfs_local_global"), &List::from_iter([var("w")]))
+        .expect("binder-free MethodCall/Field/TupleIndex must substitute cleanly");
+    assert_eq!(premises.len(), 1);
+    assert_eq!(
+        verum_ast::pretty::format_expr(&premises[0]).as_str(),
+        "w.is_local()"
+    );
+    assert!(
+        verum_ast::pretty::format_expr(&conclusion).contains("w.is_global()")
+            && verum_ast::pretty::format_expr(&conclusion).contains("w.depth"),
+        "expected substituted receiver `w`, got {}",
+        verum_ast::pretty::format_expr(&conclusion)
+    );
+}
+
+#[test]
+fn t6136_result_and_maybe_sorts_unify_across_create_var_and_ctors() {
+    use z3::ast::Ast;
+    let ctx = Context::new();
+    let translator = Translator::new(&ctx);
+    let result_ty = verum_ast::ty::Type::new(
+        verum_ast::ty::TypeKind::Generic {
+            base: Heap::new(verum_ast::ty::Type::new(
+                verum_ast::ty::TypeKind::Path(Path::from_ident(Ident::new("Result", sp()))),
+                sp(),
+            )),
+            args: List::new(),
+        },
+        sp(),
+    );
+    let maybe_ty = verum_ast::ty::Type::new(
+        verum_ast::ty::TypeKind::Generic {
+            base: Heap::new(verum_ast::ty::Type::new(
+                verum_ast::ty::TypeKind::Path(Path::from_ident(Ident::new("Maybe", sp()))),
+                sp(),
+            )),
+            args: List::new(),
+        },
+        sp(),
+    );
+    let res_var = translator.create_var("result", &result_ty).expect("Result var");
+    let ok_val = translator
+        .translate_expr(&mcall(var("Result"), "Ok", vec![int_lit(1)]))
+        .expect("Result.Ok");
+    assert_eq!(
+        res_var.get_sort(),
+        ok_val.get_sort(),
+        "Result<T, E> variable and Result.Ok(...) must share Verum!Result sort"
+    );
+
+    let maybe_var = translator.create_var("mres", &maybe_ty).expect("Maybe var");
+    let some_val = translator
+        .translate_expr(&mcall(var("Maybe"), "Some", vec![int_lit(1)]))
+        .expect("Maybe.Some");
+    let none_val = translator
+        .translate_expr(&field(var("Maybe"), "None"))
+        .expect("Maybe.None");
+    assert_eq!(maybe_var.get_sort(), some_val.get_sort());
+    assert_eq!(maybe_var.get_sort(), none_val.get_sort());
 }

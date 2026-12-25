@@ -1293,6 +1293,9 @@ impl<'ctx> Translator<'ctx> {
                         })
                         .collect();
                     let key = format!("path_{}", segs.join("."));
+                    if segs.len() == 2 && segs[0] == "Maybe" && segs[1] == "None" {
+                        return Ok(self.translate_maybe_none_ctor());
+                    }
                     if let Some(sort) = self.variant_path_sort(&segs) {
                         return Ok(z3::ast::Dynamic::new_const(key.as_str(), &sort));
                     }
@@ -1419,6 +1422,9 @@ impl<'ctx> Translator<'ctx> {
                             // depends on how it was parsed is two
                             // constants.
                             let key = format!("path_{}.{}", type_name, field_name);
+                            if type_name == "Maybe" && field_name == "None" {
+                                return Ok(self.translate_maybe_none_ctor());
+                            }
                             let segs = vec![type_name.clone(), field_name.to_string()];
                             if let Some(sort) = self.variant_path_sort(&segs) {
                                 return Ok(z3::ast::Dynamic::new_const(key.as_str(), &sort));
@@ -2896,21 +2902,28 @@ impl<'ctx> Translator<'ctx> {
     }
 
     /// Canonical SMT representation + discriminant axioms for `Result.Ok(x)`,
-    /// `Result.Err(x)`, and `Maybe.Some(x)`.
+    /// `Result.Err(x)`, and `Maybe.Some(x)`. Uses the same `Verum!Result` /
+    /// `Verum!Maybe` sort that `create_var` assigns to `Result<T, E>` / `Maybe<T>`.
     fn translate_result_or_maybe_ctor(&self, ctor: &str, payload: &Expr) -> Dynamic {
         let key = format!(
             "ctor_{}_{}",
             ctor,
             verum_ast::pretty::format_expr(strip_paren(payload))
         );
-        let val = Int::new_const(key.as_str());
-        let dyn_val = Dynamic::from_ast(&val);
-        let int_sort = Sort::int();
+        let sort_tag = match ctor {
+            "Ok" | "Err" => "Result",
+            "Some" => "Maybe",
+            _ => "Opaque",
+        };
+        let sort = Sort::uninterpreted(Symbol::String(crate::solver_symbols::opaque_sort(
+            sort_tag,
+        )));
+        let dyn_val = Dynamic::new_const(key.as_str(), &sort);
         let bool_sort = Sort::bool();
         match ctor {
             "Ok" => {
-                let ok_f = FuncDecl::new("is_ok", &[&int_sort], &bool_sort);
-                let err_f = FuncDecl::new("is_err", &[&int_sort], &bool_sort);
+                let ok_f = FuncDecl::new("is_ok", &[&sort], &bool_sort);
+                let err_f = FuncDecl::new("is_err", &[&sort], &bool_sort);
                 if let Some(b) = ok_f.apply(&[&dyn_val]).as_bool() {
                     self.pending_axioms.borrow_mut().push(b);
                 }
@@ -2919,8 +2932,8 @@ impl<'ctx> Translator<'ctx> {
                 }
             }
             "Err" => {
-                let ok_f = FuncDecl::new("is_ok", &[&int_sort], &bool_sort);
-                let err_f = FuncDecl::new("is_err", &[&int_sort], &bool_sort);
+                let ok_f = FuncDecl::new("is_ok", &[&sort], &bool_sort);
+                let err_f = FuncDecl::new("is_err", &[&sort], &bool_sort);
                 if let Some(b) = ok_f.apply(&[&dyn_val]).as_bool() {
                     self.pending_axioms.borrow_mut().push(b.not());
                 }
@@ -2929,8 +2942,8 @@ impl<'ctx> Translator<'ctx> {
                 }
             }
             "Some" => {
-                let some_f = FuncDecl::new("is_some", &[&int_sort], &bool_sort);
-                let none_f = FuncDecl::new("is_none", &[&int_sort], &bool_sort);
+                let some_f = FuncDecl::new("is_some", &[&sort], &bool_sort);
+                let none_f = FuncDecl::new("is_none", &[&sort], &bool_sort);
                 if let Some(b) = some_f.apply(&[&dyn_val]).as_bool() {
                     self.pending_axioms.borrow_mut().push(b);
                 }
@@ -2939,6 +2952,22 @@ impl<'ctx> Translator<'ctx> {
                 }
             }
             _ => {}
+        }
+        dyn_val
+    }
+
+    /// Canonical SMT representation + discriminant axioms for `Maybe.None`.
+    fn translate_maybe_none_ctor(&self) -> Dynamic {
+        let sort = Sort::uninterpreted(Symbol::String(crate::solver_symbols::opaque_sort("Maybe")));
+        let dyn_val = Dynamic::new_const("ctor_None", &sort);
+        let bool_sort = Sort::bool();
+        let some_f = FuncDecl::new("is_some", &[&sort], &bool_sort);
+        let none_f = FuncDecl::new("is_none", &[&sort], &bool_sort);
+        if let Some(b) = some_f.apply(&[&dyn_val]).as_bool() {
+            self.pending_axioms.borrow_mut().push(b.not());
+        }
+        if let Some(b) = none_f.apply(&[&dyn_val]).as_bool() {
+            self.pending_axioms.borrow_mut().push(b);
         }
         dyn_val
     }
@@ -4047,6 +4076,13 @@ impl<'ctx> Translator<'ctx> {
                 // Create variable for the base type
                 self.create_var(name, base)
             }
+
+            // Mirror `expr_to_smtlib::type_to_sort_and_name`: a generic
+            // instantiation (`Result<T, E>`, `Maybe<T>`, `List<T>`, ...)
+            // takes the opaque sort of its base type (`Verum!Result`,
+            // `Verum!Maybe`, `Verum!List`) so variables and constructors
+            // agree on sort identity.
+            TypeKind::Generic { base, .. } => self.create_var(name, base),
 
             // A reference carries its referent's facts: `p: &T` in a
             // theorem parameter or refinement binder is a value of T

@@ -1477,6 +1477,18 @@ pub struct SymbolTable {
     /// - Refinement types: List<T>{len(it) == N}
     /// - Runtime len() calls tracked through assignments
     pub array_lengths: Map<Text, SmtExpr>,
+    /// Inline refinement predicates on record-variant payload fields:
+    /// `(variant_name, field_name) -> [(binder_name, predicate_expr)]`.
+    /// Soundly assumed when pattern-matching a value of that variant constructor.
+    pub variant_field_refinements: Map<(Text, Text), List<(Text, Expr)>>,
+    /// Unambiguous module-wide method return sort: `Some(ty)` when every
+    /// declared protocol/impl method with that name in the module returns `ty`,
+    /// `None` on conflicting return sorts.
+    pub method_return_sorts: Map<Text, Maybe<VarType>>,
+    /// Declared record field AST types: `(record_name, field_name) -> field_ty`.
+    pub record_field_types: Map<(Text, Text), verum_ast::Type>,
+    /// Declared type parameter names for generic records: `record_name -> [T, ...]`.
+    pub record_type_params: Map<Text, List<Text>>,
 }
 
 /// Function signature for VC generation
@@ -1707,6 +1719,19 @@ pub struct VCGenerator {
     havoc_counter: std::cell::Cell<u64>,
     /// Current function being analyzed
     current_function: Maybe<Text>,
+    /// Enclosing `Self` type when verifying a method inside an `implement`
+    /// block or `protocol` declaration.
+    current_self_type: Maybe<verum_ast::Type>,
+    /// Generic parameters of the enclosing `implement<...>` / `protocol<...>`
+    /// scope (for field/function bounds such as `T: RealField`).
+    owner_generics: List<verum_ast::ty::GenericParam>,
+    /// Type parameters in the active function/owner scope whose algebraic
+    /// bounds denote real/field carriers (`RealField` / `Field`), so protocol
+    /// `/` on them is never confused with trapping integer `/`.
+    real_type_params: Set<Text>,
+    /// Declared AST types of parameters and `self` in the active function
+    /// (for accurate field/index/method float type recognition).
+    param_ast_types: Map<Text, verum_ast::Type>,
     /// Precondition of the function currently under VC generation.
     ///
     /// Hoare triple: `{P} body {Q}` says "if `P` holds before `body`,
@@ -1800,6 +1825,10 @@ impl VCGenerator {
             fresh_unknown: std::cell::Cell::new(0),
             havoc_counter: std::cell::Cell::new(0),
             current_function: Maybe::None,
+            current_self_type: Maybe::None,
+            owner_generics: List::new(),
+            real_type_params: Set::new(),
+            param_ast_types: Map::new(),
             current_precondition: Maybe::None,
             next_loop_id: 0,
             source_file: Text::from("<unknown>"),
@@ -1807,6 +1836,20 @@ impl VCGenerator {
             unverified_postcondition_calls: Set::new(),
             current_return_postcondition: Formula::True,
         }
+    }
+
+    /// Record the enclosing `Self` type when generating body obligations for
+    /// a method inside an `implement` block or `protocol` declaration.
+    pub fn with_self_type(mut self, self_ty: Option<&verum_ast::Type>) -> Self {
+        self.current_self_type = self_ty.cloned();
+        self
+    }
+
+    /// Record enclosing `implement<...>` / `protocol<...>` generic parameters
+    /// so method-body type inference sees enclosing trait/field bounds.
+    pub fn with_owner_generics(mut self, generics: &[verum_ast::ty::GenericParam]) -> Self {
+        self.owner_generics = generics.iter().cloned().collect();
+        self
     }
 
     /// Callees whose postconditions were withheld during VC generation because
@@ -1922,6 +1965,72 @@ impl VCGenerator {
     ) -> List<VerificationCondition> {
         let func_name = func.name.as_str();
         self.current_function = Maybe::Some(Text::from(func_name));
+        self.real_type_params.clear();
+        self.param_ast_types.clear();
+
+        // Collect type-parameter bounds from enclosing owner generics, function
+        // generics, and `where` clauses:
+        //  1) `T: RealField` / `T: Field` => non-integer field carrier (protocol `/`)
+        //  2) `F: fn(...) -> Float`       => callable parameter returning `VarType::Real`
+        let mut fn_type_param_returns: Map<Text, VarType> = Map::new();
+        let owner_generics_snapshot = self.owner_generics.clone();
+        let mut record_bounds = |param_name: &str, bounds: &[verum_ast::ty::TypeBound]| {
+            for bound in bounds {
+                match &bound.kind {
+                    verum_ast::ty::TypeBoundKind::Protocol(path) => {
+                        let last = path.segments.last().map(path_segment_to_str).unwrap_or("");
+                        if matches!(last, "RealField" | "Field") {
+                            self.real_type_params.insert(Text::from(param_name));
+                        }
+                    }
+                    verum_ast::ty::TypeBoundKind::GenericProtocol(ty)
+                    | verum_ast::ty::TypeBoundKind::Equality(ty)
+                    | verum_ast::ty::TypeBoundKind::Callable(ty) => {
+                        let fn_ret = match &ty.kind {
+                            verum_ast::ty::TypeKind::Function { return_type, .. } => {
+                                Some(return_type.as_ref())
+                            }
+                            _ => None,
+                        };
+                        if let Some(return_type) = fn_ret
+                            && matches!(self.translate_type(return_type), VarType::Real)
+                        {
+                            fn_type_param_returns.insert(Text::from(param_name), VarType::Real);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        for gp in owner_generics_snapshot.iter().chain(func.generics.iter()) {
+            if let verum_ast::ty::GenericParamKind::Type { name, bounds, .. } = &gp.kind {
+                record_bounds(name.as_str(), bounds.as_slice());
+            }
+        }
+        if let Maybe::Some(wc) = &func.generic_where_clause {
+            for pred in wc.predicates.iter() {
+                if let verum_ast::ty::WherePredicateKind::Type { ty, bounds } = &pred.kind
+                    && let verum_ast::ty::TypeKind::Path(p) = &ty.kind
+                    && let Some(id) = p.as_ident()
+                {
+                    record_bounds(id.as_str(), bounds.as_slice());
+                }
+            }
+        }
+        if let Maybe::Some(st) = self.current_self_type.clone() {
+            self.param_ast_types.insert(Text::from("self"), st.clone());
+            if let verum_ast::ty::TypeKind::Path(p) = &st.kind
+                && let Some(id) = p.as_ident()
+                && matches!(id.as_str(), "RealField" | "Field")
+            {
+                self.real_type_params.insert(Text::from("Self"));
+                self.real_type_params.insert(Text::from("self"));
+                self.symbol_table.add_variable("self", VarType::Real);
+            } else {
+                let st_var = self.translate_type(&st);
+                self.symbol_table.add_variable("self", st_var);
+            }
+        }
 
         // A slice length is symbolic, but is still a bound. Use the same
         // term as an explicit `s.len()` in a contract or a range.
@@ -1930,7 +2039,13 @@ impl VCGenerator {
             if let verum_ast::decl::FunctionParamKind::Regular { pattern, ty, .. } = &param.kind
                 && let PatternKind::Ident { name, .. } = &pattern.kind
             {
-                let var_ty = self.translate_type(ty);
+                self.param_ast_types.insert(name.name.clone(), ty.clone());
+                let is_real_param = self.is_real_ast_type(ty);
+                let var_ty = if is_real_param {
+                    VarType::Real
+                } else {
+                    self.translate_type(ty)
+                };
                 if slice_element(ty).is_some() {
                     let input = SmtExpr::Var(Variable::typed(name.as_str(), var_ty.clone()));
                     let length = SmtExpr::UnOp(SmtUnOp::Len, verum_common::Heap::new(input));
@@ -1938,6 +2053,31 @@ impl VCGenerator {
                     self.symbol_table.add_array_length(name.as_str(), length);
                 }
                 self.symbol_table.add_variable(name.as_str(), var_ty);
+
+                // Seed callable parameters returning Float (`f: F where F: fn(...) -> Float`
+                // or `f: fn(...) -> Float`) so `let y = f(x);` infers `VarType::Real`.
+                let callable_returns_real = match &ty.kind {
+                    verum_ast::ty::TypeKind::Function { return_type, .. } => {
+                        matches!(self.translate_type(return_type), VarType::Real)
+                            || self.is_real_ast_type(return_type)
+                    }
+                    verum_ast::ty::TypeKind::Path(p) => p
+                        .as_ident()
+                        .and_then(|id| fn_type_param_returns.get(&id.name))
+                        .is_some_and(|rt| matches!(rt, VarType::Real)),
+                    _ => false,
+                };
+                if callable_returns_real {
+                    self.symbol_table.add_function(
+                        name.name.clone(),
+                        FunctionSignature {
+                            params: List::new(),
+                            return_type: VarType::Real,
+                            precondition: Formula::True,
+                            postcondition: Formula::True,
+                        },
+                    );
+                }
 
                 // Extract array length from type if available
                 if let Some(length) = self.extract_type_length(ty) {
@@ -3007,27 +3147,233 @@ impl VCGenerator {
         }
     }
 
-    /// Bounded structural check for whether an AST expression has IEEE-754 Float type.
+    /// Whether a type AST denotes a floating-point / real-field carrier.
+    fn is_real_ast_type(&self, ty: &verum_ast::Type) -> bool {
+        use verum_ast::ty::TypeKind;
+        match &ty.kind {
+            TypeKind::Float => true,
+            TypeKind::Reference { inner, .. }
+            | TypeKind::CheckedReference { inner, .. }
+            | TypeKind::UnsafeReference { inner, .. }
+            | TypeKind::Refined { base: inner, .. } => self.is_real_ast_type(inner),
+            TypeKind::Path(p) => {
+                (matches!(p.segments.as_slice(), [verum_ast::PathSegment::SelfValue])
+                    && self.real_type_params.contains(&Text::from("Self")))
+                    || p.as_ident().is_some_and(|id| {
+                        verum_common::well_known_types::type_names::is_float_type(id.as_str())
+                            || self.real_type_params.contains(&id.name)
+                    })
+            }
+            TypeKind::Generic { base, args } => {
+                if let TypeKind::Path(p) = &base.kind
+                    && p.as_ident().is_some_and(|id| id.as_str() == "Complex")
+                    && let Some(verum_ast::ty::GenericArg::Type(elem)) = args.first()
+                {
+                    return self.is_real_ast_type(elem);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve a container/record expression's AST type when statically known
+    /// (for field/index float recognition such as `self.re` on `Complex<Float>`
+    /// or `decomposition.s.data[i]` on `Vector<T: RealField>`).
+    fn resolve_ast_expr_type(&self, expr: &Expr, depth: usize) -> Option<verum_ast::Type> {
+        if depth >= 16 {
+            return None;
+        }
+        use verum_ast::ty::{GenericArg, TypeKind};
+        match &expr.kind {
+            ExprKind::Paren(inner) | ExprKind::Unary { expr: inner, .. } => {
+                self.resolve_ast_expr_type(inner, depth + 1)
+            }
+            ExprKind::Path(p) if p.segments.len() == 1 => {
+                let name = path_segment_to_str(&p.segments[0]);
+                self.param_ast_types.get(&Text::from(name)).cloned()
+            }
+            ExprKind::Field { expr: base, field } => {
+                let base_ty = self.resolve_ast_expr_type(base, depth + 1)?;
+                let mut cur = &base_ty;
+                loop {
+                    match &cur.kind {
+                        TypeKind::Reference { inner, .. }
+                        | TypeKind::CheckedReference { inner, .. }
+                        | TypeKind::UnsafeReference { inner, .. }
+                        | TypeKind::Refined { base: inner, .. } => cur = inner,
+                        _ => break,
+                    }
+                }
+                let (rec_name, type_args): (Text, Vec<verum_ast::Type>) = match &cur.kind {
+                    TypeKind::Path(p) => (p.as_ident()?.name.clone(), Vec::new()),
+                    TypeKind::Generic { base, args } => {
+                        let TypeKind::Path(p) = &base.kind else {
+                            return None;
+                        };
+                        let tys = args
+                            .iter()
+                            .filter_map(|a| match a {
+                                GenericArg::Type(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        (p.as_ident()?.name.clone(), tys)
+                    }
+                    _ => return None,
+                };
+                let field_ty = self
+                    .symbol_table
+                    .record_field_types
+                    .get(&(rec_name.clone(), field.name.clone()))?
+                    .clone();
+                if type_args.is_empty() {
+                    return Some(field_ty);
+                }
+                if let Some(params) = self.symbol_table.record_type_params.get(&rec_name)
+                    && let TypeKind::Path(fp) = &field_ty.kind
+                    && let Some(fid) = fp.as_ident()
+                    && let Some(idx) = params.iter().position(|pn| pn == &fid.name)
+                    && let Some(concrete) = type_args.get(idx)
+                {
+                    return Some(concrete.clone());
+                }
+                Some(field_ty)
+            }
+            _ => None,
+        }
+    }
+
+    /// Bounded structural check for whether an AST expression has IEEE-754 Float
+    /// or real-field carrier type.
     fn is_real_ast_expr(&self, expr: &Expr, depth: usize) -> bool {
         if depth >= 32 {
             return false;
         }
         match &expr.kind {
             ExprKind::Literal(lit) => matches!(lit.kind, verum_ast::LiteralKind::Float(_)),
-            ExprKind::Cast { ty, .. } => matches!(self.translate_type(ty), VarType::Real),
+            ExprKind::Cast { ty, .. } => {
+                matches!(self.translate_type(ty), VarType::Real) || self.is_real_ast_type(ty)
+            }
             ExprKind::Path(p) if p.segments.len() == 1 => {
                 let name = path_segment_to_str(&p.segments[0]);
                 matches!(self.symbol_table.get_variable_type(name), Some(VarType::Real))
+                    || self.real_type_params.contains(&Text::from(name))
             }
-            ExprKind::Call { func, .. } => {
+            ExprKind::Field { expr: base, field } => {
+                if let Some(ft) = self.resolve_ast_expr_type(expr, 0)
+                    && self.is_real_ast_type(&ft)
+                {
+                    return true;
+                }
+                if let ExprKind::Path(p) = &base.kind
+                    && p.segments.len() == 1
+                {
+                    let head = path_segment_to_str(&p.segments[0]);
+                    if self.real_type_params.contains(&Text::from(head))
+                        || matches!(
+                            field.as_str(),
+                            "EPSILON" | "INFINITY" | "NEG_INFINITY" | "NAN" | "PI" | "E"
+                        )
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            ExprKind::Index { expr: arr, .. } => {
+                if let Some(arr_ty) = self.resolve_ast_expr_type(arr, 0) {
+                    use verum_ast::ty::{GenericArg, TypeKind};
+                    let mut cur = &arr_ty;
+                    loop {
+                        match &cur.kind {
+                            TypeKind::Reference { inner, .. }
+                            | TypeKind::CheckedReference { inner, .. }
+                            | TypeKind::UnsafeReference { inner, .. }
+                            | TypeKind::Refined { base: inner, .. } => cur = inner,
+                            _ => break,
+                        }
+                    }
+                    match &cur.kind {
+                        TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                            return self.is_real_ast_type(element);
+                        }
+                        TypeKind::Generic { base, args } => {
+                            if let TypeKind::Path(p) = &base.kind
+                                && p.as_ident().is_some_and(|id| {
+                                    matches!(id.as_str(), "List" | "Vector" | "Matrix" | "Slice")
+                                })
+                                && let Some(GenericArg::Type(elem)) = args.first()
+                            {
+                                return self.is_real_ast_type(elem);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let ExprKind::Path(p) = &arr.kind
+                    && p.segments.len() == 1
+                    && let Some(VarType::Array(_, elem)) =
+                        self.symbol_table.get_variable_type(path_segment_to_str(&p.segments[0]))
+                {
+                    return matches!(*elem, VarType::Real);
+                }
+                false
+            }
+            ExprKind::Call { func, args, .. } => {
                 if let ExprKind::Path(p) = &func.kind
                     && let Some(id) = p.as_ident()
-                    && let Maybe::Some(sig) = self.symbol_table.get_function(id.as_str())
                 {
-                    matches!(sig.return_type, VarType::Real)
-                } else {
-                    false
+                    if let Maybe::Some(sig) = self.symbol_table.get_function(id.as_str()) {
+                        return matches!(sig.return_type, VarType::Real);
+                    }
+                    // Imported elementary floating-point math functions called on Float
+                    // arguments return Float (IEEE-754 real), not integer.
+                    if matches!(
+                        id.as_str(),
+                        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "sinh"
+                            | "cosh" | "tanh" | "exp" | "exp2" | "expm1" | "log" | "log2"
+                            | "log10" | "ln" | "ln1p" | "sqrt" | "cbrt" | "hypot" | "floor"
+                            | "ceil" | "round" | "trunc" | "abs" | "copysign" | "pow" | "powf"
+                    ) && args.iter().any(|a| self.is_real_ast_expr(a, depth + 1))
+                    {
+                        return true;
+                    }
                 }
+                if let ExprKind::Field { expr: base, .. } = &func.kind
+                    && let ExprKind::Path(p) = &base.kind
+                    && p.segments.len() == 1
+                {
+                    let head = path_segment_to_str(&p.segments[0]);
+                    if self.real_type_params.contains(&Text::from(head)) {
+                        return true;
+                    }
+                }
+                false
+            }
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => {
+                let m = method.as_str();
+                if self
+                    .symbol_table
+                    .method_return_sorts
+                    .get(&Text::from(m))
+                    .is_some_and(|s| matches!(s, Maybe::Some(VarType::Real)))
+                {
+                    return true;
+                }
+                if self.is_real_ast_expr(receiver, depth + 1)
+                    && matches!(
+                        m,
+                        "zero" | "one" | "epsilon" | "abs" | "sqrt" | "hypot" | "norm_sq" | "min"
+                            | "max" | "floor" | "ceil" | "round" | "trunc" | "sin" | "cos"
+                            | "tan" | "exp" | "ln" | "log" | "powf" | "recip" | "mul_inverse"
+                    )
+                {
+                    return true;
+                }
+                false
             }
             ExprKind::Paren(inner) | ExprKind::Unary { expr: inner, .. } => {
                 self.is_real_ast_expr(inner, depth + 1)
@@ -3096,37 +3442,98 @@ impl VCGenerator {
         for stmt in block.stmts.iter() {
             match &stmt.kind {
                 StmtKind::Let { pattern, ty, value } => {
-                    if let PatternKind::Ident { name, .. } = &pattern.kind {
+                    if let PatternKind::Ident { name, mutable, .. } = &pattern.kind {
                         if let Some(ty) = ty {
                             if let Some(length) = self.extract_type_length(ty) {
                                 self.symbol_table.add_array_length(name.as_str(), length);
                             }
-                            let var_ty = self.translate_type(ty);
+                            self.param_ast_types.insert(name.name.clone(), ty.clone());
+                            let var_ty = if self.is_real_ast_type(ty) {
+                                VarType::Real
+                            } else {
+                                self.translate_type(ty)
+                            };
                             self.symbol_table.add_variable(name.as_str(), var_ty);
                         } else if let Some(val_expr) = value {
                             if let Some(var_ty) = Self::var_type_from_literal(val_expr) {
-                                // Un-annotated binding initialized by a
-                                // literal: the sort is evident from the
-                                // literal itself. Without it,
-                                // `let arr = [1, 2, 3]` leaves `arr` at
-                                // the Int default and every `arr[i]`
-                                // dies in translation ("Select requires
-                                // array").
                                 self.symbol_table.add_variable(name.as_str(), var_ty);
                             } else if self.is_real_ast_expr(val_expr, 0) {
-                                // Un-annotated binding initialized by a
-                                // float expression (e.g. `let d = x - y`
-                                // where `x: Float`): seed `VarType::Real`
-                                // so downstream `a / d` is recognized as
-                                // IEEE-754 Float division rather than
-                                // integer division.
                                 self.symbol_table.add_variable(name.as_str(), VarType::Real);
+                            } else if let Some(inferred_ty) = self.resolve_ast_expr_type(val_expr, 0) {
+                                self.param_ast_types.insert(name.name.clone(), inferred_ty);
+                            } else if let ExprKind::Call { func, .. } = &val_expr.kind
+                                && let ExprKind::Path(p) = &func.kind
+                                && let Some(id) = p.as_ident()
+                                && let Some(ret_ast) = self.symbol_table.record_field_types.get(&(
+                                    Text::from("__fn_ret__"),
+                                    id.name.clone(),
+                                ))
+                            {
+                                self.param_ast_types.insert(name.name.clone(), ret_ast.clone());
                             }
                         }
-                        if let Some(val_expr) = value {
-                            if let Some(length) = self.extract_array_literal_length(val_expr) {
-                                self.symbol_table.add_array_length(name.as_str(), length);
+                        // Do NOT pin a fixed literal length onto a mutable `List<T>`
+                        // binding (e.g. `let mut order: List<Int> = [start];`), since
+                        // `.push()` / `.pop()` grow and shrink it dynamically.
+                        let is_mutable_list = *mutable
+                            && ty.as_ref().is_some_and(|t| {
+                                matches!(
+                                    &t.kind,
+                                    verum_ast::ty::TypeKind::Generic { base, .. }
+                                        if matches!(
+                                            &base.kind,
+                                            verum_ast::ty::TypeKind::Path(p)
+                                                if p.as_ident().is_some_and(|id| id.as_str() == "List")
+                                        )
+                                )
+                            });
+                        if !is_mutable_list
+                            && let Some(val_expr) = value
+                            && let Some(length) = self.extract_array_literal_length(val_expr)
+                        {
+                            self.symbol_table.add_array_length(name.as_str(), length);
+                        }
+                    } else if let PatternKind::Tuple(pats) = &pattern.kind
+                        && let Some(val_expr) = value
+                    {
+                        let tuple_elem_is_real = |idx: usize| -> bool {
+                            let check_branch = |e: &Expr| -> bool {
+                                match &e.kind {
+                                    ExprKind::Tuple(elems) => elems
+                                        .get(idx)
+                                        .is_some_and(|el| self.is_real_ast_expr(el, 0)),
+                                    _ => false,
+                                }
+                            };
+                            match &val_expr.kind {
+                                ExprKind::Tuple(_) => check_branch(val_expr),
+                                ExprKind::If {
+                                    then_branch,
+                                    else_branch,
+                                    ..
+                                } => {
+                                    then_branch.expr.as_ref().is_some_and(|e| check_branch(e))
+                                        || else_branch.as_ref().is_some_and(|e| {
+                                            if let ExprKind::Block(b) = &e.kind {
+                                                b.expr.as_ref().is_some_and(|te| check_branch(te))
+                                            } else {
+                                                check_branch(e)
+                                            }
+                                        })
+                                }
+                                _ => false,
                             }
+                        };
+                        let mut real_tuple_names: Vec<Text> = Vec::new();
+                        for (idx, pat) in pats.iter().enumerate() {
+                            if let PatternKind::Ident { name, .. } = &pat.kind
+                                && tuple_elem_is_real(idx)
+                            {
+                                real_tuple_names.push(name.name.clone());
+                            }
+                        }
+                        for name in real_tuple_names {
+                            self.symbol_table.add_variable(name, VarType::Real);
                         }
                     }
                     if let Some(val_expr) = value {
@@ -4309,6 +4716,40 @@ impl VCGenerator {
                         );
                         conditions.push(self.pattern_match_condition(field, &field_val));
                     }
+                } else if let Some(verum_ast::pattern::VariantPatternData::Record {
+                    fields, ..
+                }) = data
+                {
+                    let variant_name = path
+                        .segments
+                        .last()
+                        .map(path_segment_to_str)
+                        .unwrap_or("");
+                    for fp in fields.iter() {
+                        let bound_name = match &fp.pattern {
+                            Maybe::Some(pat) => match &pat.kind {
+                                PatternKind::Ident { name, .. } => Some(name.as_str()),
+                                _ => None,
+                            },
+                            Maybe::None => Some(fp.name.as_str()),
+                        };
+                        if let Some(bound) = bound_name
+                            && let Some(preds) = self
+                                .symbol_table
+                                .variant_field_refinements
+                                .get(&(Text::from(variant_name), fp.name.name.clone()))
+                        {
+                            let bound_expr = SmtExpr::var(bound);
+                            for (binder, pred) in preds.iter() {
+                                let formula = self
+                                    .translate_expr_to_formula(pred)
+                                    .substitute(&Variable::new(binder.as_str()), &bound_expr)
+                                    .substitute(&Variable::new("it"), &bound_expr)
+                                    .substitute(&Variable::new("self"), &bound_expr);
+                                conditions.push(formula);
+                            }
+                        }
+                    }
                 }
                 Formula::and(conditions)
             }
@@ -4404,6 +4845,22 @@ impl VCGenerator {
                 let recv_smt = self.translate_expr(receiver);
                 if method.as_str() == "len" && args.is_empty() {
                     return SmtExpr::UnOp(SmtUnOp::Len, verum_common::Heap::new(recv_smt));
+                }
+                if method.as_str() == "min" && args.len() == 1 {
+                    let arg_smt = self.translate_expr(&args[0]);
+                    return SmtExpr::Ite(
+                        Box::new(Formula::le(recv_smt.clone(), arg_smt.clone())),
+                        Box::new(recv_smt),
+                        Box::new(arg_smt),
+                    );
+                }
+                if method.as_str() == "max" && args.len() == 1 {
+                    let arg_smt = self.translate_expr(&args[0]);
+                    return SmtExpr::Ite(
+                        Box::new(Formula::ge(recv_smt.clone(), arg_smt.clone())),
+                        Box::new(recv_smt),
+                        Box::new(arg_smt),
+                    );
                 }
                 let mut all_args = vec![recv_smt];
                 all_args.extend(args.iter().map(|a| self.translate_expr(a)));
@@ -5990,53 +6447,164 @@ impl VCGenerator {
     /// production path populated the table before that fix.
     pub fn register_module_contracts(&mut self, module: &verum_ast::Module) {
         for item in module.items.iter() {
-            if let verum_ast::ItemKind::Function(fd) = &item.kind {
-                let fn_name = Text::from(fd.name.as_str());
-                if self.symbol_table.functions.contains_key(&fn_name) {
-                    self.symbol_table.ambiguous_functions.insert(fn_name.clone());
-                    self.symbol_table.verified_postconditions.remove(&fn_name);
-                    self.symbol_table.clause_postconditions.remove(&fn_name);
-                    continue;
-                }
-                let mut params: List<(Text, VarType)> = List::new();
-                for param in fd.params.iter() {
-                    if let verum_ast::decl::FunctionParamKind::Regular { pattern, ty, .. } =
-                        &param.kind
-                    {
-                        // A wildcard or destructuring pattern consumes a
-                        // positional argument just like a named parameter.
-                        let slot = match &pattern.kind {
-                            PatternKind::Ident { name, .. } => name.name.clone(),
-                            _ => format!("{GENERATED_SYMBOL_PREFIX}pattern_slot!{}", params.len()).into(),
-                        };
-                        params.push((slot, self.translate_type(ty)));
+            match &item.kind {
+                verum_ast::ItemKind::Type(td) => {
+                    let type_params: List<Text> = td
+                        .generics
+                        .iter()
+                        .filter_map(|gp| match &gp.kind {
+                            verum_ast::ty::GenericParamKind::Type { name, .. } => {
+                                Some(name.name.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !type_params.is_empty() {
+                        self.symbol_table
+                            .record_type_params
+                            .insert(td.name.name.clone(), type_params);
+                    }
+                    match &td.body {
+                        verum_ast::decl::TypeDeclBody::Record(fields) => {
+                            for field in fields.iter() {
+                                self.symbol_table.record_field_types.insert(
+                                    (td.name.name.clone(), field.name.name.clone()),
+                                    field.ty.clone(),
+                                );
+                            }
+                        }
+                        verum_ast::decl::TypeDeclBody::Variant(variants) => {
+                            for variant in variants.iter() {
+                                if let Maybe::Some(verum_ast::decl::VariantData::Record(fields)) =
+                                    &variant.data
+                                {
+                                    for field in fields.iter() {
+                                        if let verum_ast::ty::TypeKind::Refined {
+                                            predicate, ..
+                                        } = &field.ty.kind
+                                        {
+                                            let key = (
+                                                variant.name.name.clone(),
+                                                field.name.name.clone(),
+                                            );
+                                            let binder = predicate
+                                                .binding
+                                                .as_ref()
+                                                .map(|b| b.name.clone())
+                                                .unwrap_or_else(|| Text::from("it"));
+                                            self.symbol_table
+                                                .variant_field_refinements
+                                                .entry(key)
+                                                .or_default()
+                                                .push((binder, predicate.expr.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        verum_ast::decl::TypeDeclBody::Protocol(p) => {
+                            for pi in p.items.iter() {
+                                if let verum_ast::decl::ProtocolItemKind::Function { decl, .. } =
+                                    &pi.kind
+                                {
+                                    let ret = decl
+                                        .return_type
+                                        .as_ref()
+                                        .map(|t| self.translate_type(t))
+                                        .unwrap_or(VarType::Int);
+                                    self.symbol_table
+                                        .method_return_sorts
+                                        .entry(decl.name.name.clone())
+                                        .and_modify(|slot| {
+                                            if slot.as_ref() != Some(&ret) {
+                                                *slot = Maybe::None;
+                                            }
+                                        })
+                                        .or_insert(Maybe::Some(ret));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                let return_type = match &fd.return_type {
-                    Maybe::Some(ty) => self.translate_type(ty),
-                    Maybe::None => VarType::Int,
-                };
-                let (precondition, postcondition) = self.extract_contract(fd);
-                let precondition = protect_contract_externals(precondition, fd, &params, false);
-                let postcondition = protect_contract_externals(postcondition, fd, &params, true);
-                let clause_post = protect_contract_externals(
-                    self.extract_clause_postcondition(fd),
-                    fd,
-                    &params,
-                    true,
-                );
-                self.symbol_table.add_function(
-                    fn_name.clone(),
-                    FunctionSignature {
-                        params,
-                        return_type,
-                        precondition,
-                        postcondition,
-                    },
-                );
-                if clause_post != Formula::True {
-                    self.symbol_table.clause_postconditions.insert(fn_name, clause_post);
+                verum_ast::ItemKind::Impl(imp) => {
+                    for ii in imp.items.iter() {
+                        if let verum_ast::decl::ImplItemKind::Function(decl) = &ii.kind {
+                            let ret = decl
+                                .return_type
+                                .as_ref()
+                                .map(|t| self.translate_type(t))
+                                .unwrap_or(VarType::Int);
+                            self.symbol_table
+                                .method_return_sorts
+                                .entry(decl.name.name.clone())
+                                .and_modify(|slot| {
+                                    if slot.as_ref() != Some(&ret) {
+                                        *slot = Maybe::None;
+                                    }
+                                })
+                                .or_insert(Maybe::Some(ret));
+                        }
+                    }
                 }
+                verum_ast::ItemKind::Function(fd) => {
+                    let fn_name = Text::from(fd.name.as_str());
+                    if let Maybe::Some(ret_ast) = &fd.return_type {
+                        self.symbol_table
+                            .record_field_types
+                            .insert((Text::from("__fn_ret__"), fn_name.clone()), ret_ast.clone());
+                    }
+                    if self.symbol_table.functions.contains_key(&fn_name) {
+                        self.symbol_table.ambiguous_functions.insert(fn_name.clone());
+                        self.symbol_table.verified_postconditions.remove(&fn_name);
+                        self.symbol_table.clause_postconditions.remove(&fn_name);
+                        continue;
+                    }
+                    let mut params: List<(Text, VarType)> = List::new();
+                    for param in fd.params.iter() {
+                        if let verum_ast::decl::FunctionParamKind::Regular { pattern, ty, .. } =
+                            &param.kind
+                        {
+                            // A wildcard or destructuring pattern consumes a
+                            // positional argument just like a named parameter.
+                            let slot = match &pattern.kind {
+                                PatternKind::Ident { name, .. } => name.name.clone(),
+                                _ => format!("{GENERATED_SYMBOL_PREFIX}pattern_slot!{}", params.len())
+                                    .into(),
+                            };
+                            params.push((slot, self.translate_type(ty)));
+                        }
+                    }
+                    let return_type = match &fd.return_type {
+                        Maybe::Some(ty) => self.translate_type(ty),
+                        Maybe::None => VarType::Int,
+                    };
+                    let (precondition, postcondition) = self.extract_contract(fd);
+                    let precondition = protect_contract_externals(precondition, fd, &params, false);
+                    let postcondition =
+                        protect_contract_externals(postcondition, fd, &params, true);
+                    let clause_post = protect_contract_externals(
+                        self.extract_clause_postcondition(fd),
+                        fd,
+                        &params,
+                        true,
+                    );
+                    self.symbol_table.add_function(
+                        fn_name.clone(),
+                        FunctionSignature {
+                            params,
+                            return_type,
+                            precondition,
+                            postcondition,
+                        },
+                    );
+                    if clause_post != Formula::True {
+                        self.symbol_table
+                            .clause_postconditions
+                            .insert(fn_name, clause_post);
+                    }
+                }
+                _ => {}
             }
         }
     }

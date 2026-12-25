@@ -782,3 +782,113 @@ fn int_ratio(x: Int, y: Int) -> Int {
     let (_, int_inv) = discharge_body_obligations(float_vs_int, "int_ratio");
     assert!(int_inv.is_some(), "negative control: unguarded Int `/` must fail");
 }
+
+#[test]
+fn t6136_variant_payload_refinements_bvand_min_and_real_field_with_negative_controls() {
+    // 1. Record-variant payload inline refinements flow into match arms (core_term.vr),
+    //    while unrefined variants still fail the same precondition.
+    let variant_src = r#"
+type CoreTerm is
+    | Var { index: Int{>= 0} }
+    | Raw { index: Int };
+
+fn require_nonneg(i: Int{>= 0}) -> Int { i }
+
+fn ok_match(t: &CoreTerm) -> Int {
+    match t {
+        CoreTerm.Var { index } => require_nonneg(index),
+        CoreTerm.Raw { index } => 0,
+    }
+}
+
+fn bad_match(t: &CoreTerm) -> Int {
+    match t {
+        CoreTerm.Var { index } => 0,
+        CoreTerm.Raw { index } => require_nonneg(index),
+    }
+}
+"#;
+    let (_, ok_inv) = discharge_body_obligations(variant_src, "ok_match");
+    assert!(ok_inv.is_none(), "refined variant payload must discharge require_nonneg: {ok_inv:?}");
+    let (_, bad_inv) = discharge_body_obligations(variant_src, "bad_match");
+    assert!(bad_inv.is_some(), "negative control: unrefined variant payload MUST fail");
+
+    // 2. Sound two's-complement bvand bounds (`r >= 0 => 0 <= (w & r) <= r`)
+    //    plus `.min()` semantics (`a > 0 && b > 0 => a.min(b) > 0`).
+    let bit_and_min_src = r#"
+fn need_nonneg(w: Int{>= 0}) -> Int { w }
+
+fn ok_bitand(w: Int) -> Int {
+    need_nonneg(w & 127)
+}
+
+fn bad_bitand(w: Int, mask: Int) -> Int {
+    need_nonneg(w & mask)
+}
+
+fn ok_min_div(rows: Int, workers: Int) -> Int
+    requires rows > 0 && workers > 0
+{
+    let w = workers.min(rows);
+    rows / w
+}
+
+fn bad_min_div(rows: Int, workers: Int) -> Int
+    requires rows > 0 && workers >= 0
+{
+    let w = workers.min(rows);
+    rows / w
+}
+"#;
+    let (_, ok_ba) = discharge_body_obligations(bit_and_min_src, "ok_bitand");
+    assert!(ok_ba.is_none(), "w & 127 >= 0 must discharge: {ok_ba:?}");
+    let (_, bad_ba) = discharge_body_obligations(bit_and_min_src, "bad_bitand");
+    assert!(bad_ba.is_some(), "negative control: arbitrary signed mask can be negative");
+    let (_, ok_md) = discharge_body_obligations(bit_and_min_src, "ok_min_div");
+    assert!(ok_md.is_none(), "positive .min() divisor must discharge: {ok_md:?}");
+    let (_, bad_md) = discharge_body_obligations(bit_and_min_src, "bad_min_div");
+    assert!(bad_md.is_some(), "negative control: workers >= 0 can make min == 0");
+
+    // 3. Generic RealField & callable `where F: fn(Float) -> Float` float division,
+    //    while `Int.abs()` divisor still requires integer non-zero proof.
+    let field_div_src = r#"
+fn ok_callable_div<F>(f: F, x: Float) -> Float
+where F: fn(Float) -> Float
+{
+    let fx = f(x);
+    let dfx = f(x + 1.0);
+    x - fx / dfx
+}
+
+fn ok_realfield_div<T: RealField>(a: T, b: T) -> T {
+    let r = a.hypot(b);
+    a / r
+}
+
+fn bad_int_abs_div(a: Int, b: Int) -> Int {
+    let d = b.abs();
+    a / d
+}
+"#;
+    let (_, ok_cb) = discharge_body_obligations(field_div_src, "ok_callable_div");
+    assert!(ok_cb.is_none(), "F: fn(Float)->Float `/` has no integer trap: {ok_cb:?}");
+    let (_, ok_rf) = discharge_body_obligations(field_div_src, "ok_realfield_div");
+    assert!(ok_rf.is_none(), "T: RealField `/` is protocol Div, not integer trap: {ok_rf:?}");
+    let (_, bad_ia) = discharge_body_obligations(field_div_src, "bad_int_abs_div");
+    assert!(bad_ia.is_some(), "negative control: Int.abs() divisor can still be 0");
+
+    // 4. Complex<Float> division uses componentwise IEEE-754 Float `/` (no integer trap),
+    //    whereas Complex<Int> division still carries an integer trap obligation.
+    let complex_div_src = r#"
+fn ok_complex_float_div(a: Complex<Float>, b: Complex<Float>) -> Complex<Float> {
+    a / b
+}
+fn bad_complex_int_div(a: Complex<Int>, b: Complex<Int>) -> Complex<Int> {
+    a / b
+}
+"#;
+    let (_, ok_cf) = discharge_body_obligations(complex_div_src, "ok_complex_float_div");
+    assert!(ok_cf.is_none(), "Complex<Float> `/` has no integer trap: {ok_cf:?}");
+    let (_, bad_ci) = discharge_body_obligations(complex_div_src, "bad_complex_int_div");
+    assert!(bad_ci.is_some(), "negative control: Complex<Int> `/` must still require divisor != 0");
+}

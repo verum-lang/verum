@@ -65,13 +65,18 @@ impl Value {
     }
 
     fn has_type_with_self(&self, ty: &Type, self_record: Option<&str>) -> bool {
+        let matches_record_path = |path: &verum_ast::Path, name: &str| {
+            (matches!(path.segments.as_slice(), [verum_ast::PathSegment::SelfValue])
+                && self_record.is_some_and(|s| s == name))
+                || path.as_ident().is_some_and(|id| {
+                    id.as_str() == name
+                        || (id.as_str() == "Self" && self_record.is_some_and(|s| s == name))
+                })
+        };
         match (&ty.kind, self) {
             (TypeKind::Int, Self::Word(_)) | (TypeKind::Bool, Self::Truth(_)) => true,
             (_, Self::Unsigned(_, width)) => Self::unsigned_type_width(ty) == Some(*width),
-            (TypeKind::Path(path), Self::Record(name, _)) => path.as_ident().is_some_and(|id| {
-                id.as_str() == name
-                    || (id.as_str() == "Self" && self_record.is_some_and(|s| s == name))
-            }),
+            (TypeKind::Path(path), Self::Record(name, _)) => matches_record_path(path, name),
             (
                 TypeKind::Reference {
                     mutable: false,
@@ -79,10 +84,7 @@ impl Value {
                 },
                 Self::SharedRecord(name, _),
             ) => match &inner.kind {
-                TypeKind::Path(path) => path.as_ident().is_some_and(|id| {
-                    id.as_str() == name
-                        || (id.as_str() == "Self" && self_record.is_some_and(|s| s == name))
-                }),
+                TypeKind::Path(path) => matches_record_path(path, name),
                 _ => false,
             },
             _ => false,
@@ -318,6 +320,12 @@ fn needs_word_check(theorem: &TheoremDecl, conclusion: &Expr, module: Option<&Mo
 /// The importer cannot supply declarations for unqualified types in a provider.
 pub type MountedTypes<'a> = verum_common::Map<verum_common::Text, &'a verum_ast::TypeDecl>;
 
+/// Explicit pure function imports keyed by the local spelling bound in the
+/// checked file, paired with their declaring module so bodies resolve strictly
+/// inside their own defining lexical scope.
+pub type MountedFunctions<'a> =
+    verum_common::Map<verum_common::Text, (&'a verum_ast::Module, &'a verum_ast::FunctionDecl)>;
+
 fn plain_record(decl: &verum_ast::TypeDecl) -> bool {
     decl.generics.is_empty()
         && decl.attributes.is_empty()
@@ -329,6 +337,7 @@ fn plain_record(decl: &verum_ast::TypeDecl) -> bool {
 
 struct Encoding<'a> {
     mounted: &'a MountedTypes<'a>,
+    mounted_fns: &'a MountedFunctions<'a>,
     module: Option<&'a Module>,
     inputs: Bindings,
     calls: HashMap<(String, Bindings), Value>,
@@ -519,7 +528,6 @@ impl Encoding<'_> {
                 if found.next().is_some() || !plain_record(decl) {
                     return None;
                 }
-                self.local_judgment &= local.is_some();
                 let TypeDeclBody::Record(fields) = &decl.body else {
                     return None;
                 };
@@ -671,20 +679,40 @@ impl Encoding<'_> {
         }
         let mut locals = scope.clone();
         for stmt in &block.stmts {
-            let StmtKind::Let {
-                pattern,
-                ty,
-                value: Some(rhs),
-            } = &stmt.kind
-            else {
-                return None;
-            };
-            let name = binding_name(pattern)?;
-            let value = self.value(rhs, &locals, depth)?;
-            if ty.as_ref().is_some_and(|ty| !value.has_type(ty)) {
-                return None;
+            match &stmt.kind {
+                StmtKind::Let {
+                    pattern,
+                    ty,
+                    value: Some(rhs),
+                } => {
+                    let name = binding_name(pattern)?;
+                    let value = self.value(rhs, &locals, depth)?;
+                    if ty.as_ref().is_some_and(|ty| !value.has_type(ty)) {
+                        return None;
+                    }
+                    locals.insert(name.to_owned(), value);
+                }
+                // `assert(cond, ...);` inside a pure helper is a mandatory
+                // well-definedness obligation on the caller's arguments.
+                StmtKind::Expr { expr, .. }
+                    if matches!(
+                        &expr.kind,
+                        ExprKind::Call { func, args, .. }
+                            if !args.is_empty()
+                                && matches!(
+                                    &func.kind,
+                                    ExprKind::Path(p)
+                                        if p.as_ident().is_some_and(|id| id.as_str() == "assert")
+                                )
+                    ) =>
+                {
+                    if let ExprKind::Call { args, .. } = &expr.kind {
+                        let cond = self.value(&args[0], &locals, depth)?.truth()?;
+                        self.obligations.push(cond);
+                    }
+                }
+                _ => return None,
             }
-            locals.insert(name.to_owned(), value);
         }
         self.value(block.expr.as_deref()?, &locals, depth)
     }
@@ -870,9 +898,18 @@ impl Encoding<'_> {
                         ItemKind::Function(f) if f.name.as_str() == name => Some((item, f)),
                         _ => None,
                     });
-                let (item, f) = found.next()?;
-                if found.next().is_some()
-                    || expr.resolved_call_target.is_some()
+                let (item_attrs, f, callee_module): (&[verum_ast::attr::Attribute], &verum_ast::FunctionDecl, Option<&verum_ast::Module>) =
+                    if let Some((item, f)) = found.next() {
+                        if found.next().is_some() {
+                            return None;
+                        }
+                        (item.attributes.as_slice(), f, self.module)
+                    } else if let Some((owner_mod, f)) = self.mounted_fns.get_borrowed(name) {
+                        (&[], *f, Some(*owner_mod))
+                    } else {
+                        return None;
+                    };
+                if expr.resolved_call_target.is_some()
                     || !f.generics.is_empty()
                     || f.is_meta
                     || f.is_async
@@ -894,8 +931,7 @@ impl Encoding<'_> {
                 }
                 // Exact total-bitvector semantics for bodyless `@intrinsic("llvm.ctpop.i64")`.
                 if f.body.is_none() {
-                    let is_ctpop_i64 = item
-                        .attributes
+                    let is_ctpop_i64 = item_attrs
                         .iter()
                         .chain(f.attributes.iter())
                         .any(|attr| {
@@ -933,7 +969,7 @@ impl Encoding<'_> {
                     }
                     return None;
                 }
-                if !item.attributes.is_empty() || !f.attributes.is_empty() {
+                if !item_attrs.is_empty() || !f.attributes.is_empty() {
                     return None;
                 }
                 let mut locals = Bindings::new();
@@ -963,11 +999,15 @@ impl Encoding<'_> {
                     return Some(result.clone());
                 }
                 let before = self.obligations.len();
-                let result = match f.body.as_ref()? {
-                    FunctionBody::Expr(e) => self.value(e, &key.1, next)?,
-                    FunctionBody::Block(b) => self.block(b, &key.1, next)?,
-                    _ => return None,
+                let saved_module = self.module;
+                self.module = callee_module;
+                let result = match f.body.as_ref() {
+                    Some(FunctionBody::Expr(e)) => self.value(e, &key.1, next),
+                    Some(FunctionBody::Block(b)) => self.block(b, &key.1, next),
+                    _ => None,
                 };
+                self.module = saved_module;
+                let result = result?;
                 if matches!(result, Value::SharedRecord(..)) {
                     return None;
                 }
@@ -1123,7 +1163,19 @@ pub fn refute(
     module: Option<&Module>,
     mounted: &MountedTypes<'_>,
 ) -> verum_common::Maybe<Refutation> {
-    check_source(ctx, None, theorem, conclusion, module, mounted).err()
+    let empty_fns = MountedFunctions::new();
+    check_source(ctx, None, theorem, conclusion, module, mounted, &empty_fns).err()
+}
+
+pub fn refute_with_functions(
+    ctx: &Context,
+    theorem: &TheoremDecl,
+    conclusion: &Expr,
+    module: Option<&Module>,
+    mounted: &MountedTypes<'_>,
+    mounted_fns: &MountedFunctions<'_>,
+) -> verum_common::Maybe<Refutation> {
+    check_source(ctx, None, theorem, conclusion, module, mounted, mounted_fns).err()
 }
 
 /// Outcome of checking an unhinted automatic tactic against a source judgment.
@@ -1142,8 +1194,7 @@ pub fn check_auto(
     module: Option<&Module>,
     mounted: &MountedTypes<'_>,
 ) -> Result<AutoCheck, Refutation> {
-    // Recompute from the declared conclusion itself. A reduced tactic
-    // subgoal or an expression produced by a caller is never authority.
+    let empty_fns = MountedFunctions::new();
     check_source(
         ctx,
         Some(statistics),
@@ -1151,6 +1202,26 @@ pub fn check_auto(
         &theorem.proposition,
         module,
         mounted,
+        &empty_fns,
+    )
+}
+
+pub fn check_auto_with_functions(
+    ctx: &Context,
+    statistics: &Context,
+    theorem: &TheoremDecl,
+    module: Option<&Module>,
+    mounted: &MountedTypes<'_>,
+    mounted_fns: &MountedFunctions<'_>,
+) -> Result<AutoCheck, Refutation> {
+    check_source(
+        ctx,
+        Some(statistics),
+        theorem,
+        &theorem.proposition,
+        module,
+        mounted,
+        mounted_fns,
     )
 }
 
@@ -1161,6 +1232,7 @@ fn check_source(
     conclusion: &Expr,
     module: Option<&Module>,
     mounted: &MountedTypes<'_>,
+    mounted_fns: &MountedFunctions<'_>,
 ) -> Result<AutoCheck, Refutation> {
     let start = std::time::Instant::now();
     let incomplete = |enc: &Encoding<'_>| {
@@ -1192,6 +1264,7 @@ fn check_source(
     let mut enc = Encoding {
         module,
         mounted,
+        mounted_fns,
         inputs: Bindings::new(),
         calls: HashMap::new(),
         has_words: false,

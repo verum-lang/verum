@@ -144,3 +144,189 @@ fn t6134_missing_lemma_stays_failed_not_inconclusive() {
         "explicit missing-lemma failure must NOT be overwritten to inconclusive: {row:?}"
     );
 }
+
+#[test]
+fn t6136_shorthand_and_branching_record_init_result_and_const_scoping() {
+    let ok_src = r#"
+        @no_implicit_prelude
+        module test.t6136_ok;
+
+        public const INF_VAL: Float = 1.0 / 0.0;
+
+        public type Z3 is {
+            value: Int{>= 0, < 3},
+        };
+
+        public type Wrap is {
+            width: Int{>= 1},
+        };
+
+        public fn make_wrap(width: Int{>= 1}) -> Wrap
+            ensures result.width == width
+        {
+            Wrap { width }
+        }
+
+        public fn z3_add(x: &Z3, y: &Z3) -> Z3 {
+            let s = x.value + y.value;
+            if s >= 3 {
+                Z3 { value: s - 3 }
+            } else {
+                Z3 { value: s }
+            }
+        }
+
+        public type Result<T, E> is Ok(T) | Err(E);
+        implement<T, E> Result<T, E> {
+            public fn is_ok(&self) -> Bool {
+                match self {
+                    Result.Ok(_) => true,
+                    Result.Err(_) => false,
+                }
+            }
+        }
+
+        public fn check_span(offset: Int, count: Int, limit: Int) -> Result<(), Int>
+            ensures result.is_ok() => (offset >= 0 && count >= 0 && offset + count <= limit)
+        {
+            if offset < 0 || count < 0 || offset + count > limit {
+                Result.Err(1)
+            } else {
+                Result.Ok(())
+            }
+        }
+
+        public fn unused_inf_in_body(x: Float, n: Int{> 0}) -> Int {
+            if x != x { let _ = INF_VAL; }
+            100 / n
+        }
+    "#;
+    let (ok, report) = run_verify(ok_src);
+    assert!(ok, "all T6136 positive functions must verify cleanly: {report:?}");
+    for name in ["make_wrap", "z3_add", "check_span", "unused_inf_in_body"] {
+        let row = report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(row.status.as_str(), "proved", "{name} expected proved: {row:?}");
+    }
+
+    // Negative controls:
+    // 1. Out-of-range record literal construction MUST fail.
+    // 2. Non-scalar constant referenced directly in a contract MUST remain inconclusive.
+    let bad_src = r#"
+        @no_implicit_prelude
+        module test.t6136_bad;
+
+        public const INF_VAL: Float = 1.0 / 0.0;
+
+        public type Z3 is {
+            value: Int{>= 0, < 3},
+        };
+
+        public fn bad_z3(x: &Z3, y: &Z3) -> Z3 {
+            Z3 { value: x.value + y.value }
+        }
+
+        public fn contract_reads_inf(x: Float) -> Float
+            ensures result == INF_VAL
+        {
+            x
+        }
+    "#;
+    let (bad_ok, bad_report) = run_verify(bad_src);
+    assert!(!bad_ok, "negative controls must fail verification");
+    let bad_z3 = bad_report
+        .results
+        .iter()
+        .find(|r| r.function.as_str() == "bad_z3")
+        .expect("missing bad_z3");
+    assert_eq!(bad_z3.status.as_str(), "failed", "bad_z3 must fail: {bad_z3:?}");
+    let bad_inf = bad_report
+        .results
+        .iter()
+        .find(|r| r.function.as_str() == "contract_reads_inf")
+        .expect("missing contract_reads_inf");
+    assert_eq!(
+        bad_inf.status.as_str(),
+        "inconclusive",
+        "contract mentioning non-scalar INF_VAL must be inconclusive: {bad_inf:?}"
+    );
+}
+
+#[test]
+fn t6136_pow2_self_type_and_path_trans_assert_with_negative_control() {
+    let ok_src = r#"
+        @no_implicit_prelude
+        module test.t6136_sw_ok;
+
+        public type PartialEq is protocol {
+            fn eq(&self, other: &Self) -> Bool;
+        };
+        public type Pow2 is {
+            has_zero: Bool,
+            has_one: Bool,
+        };
+        public fn pow2_join(x: &Pow2, y: &Pow2) -> Pow2 {
+            Pow2 { has_zero: x.has_zero || y.has_zero, has_one: x.has_one || y.has_one }
+        }
+        implement PartialEq for Pow2 {
+            fn eq(&self, other: &Self) -> Bool {
+                self.has_zero == other.has_zero && self.has_one == other.has_one
+            }
+        }
+        public type PathInt is {
+            lhs: Int,
+            rhs: Int,
+            proof_tag: Int,
+        };
+        public fn path_trans(p: PathInt, q: PathInt) -> PathInt {
+            assert(p.rhs == q.lhs, "endpoints must meet");
+            PathInt { lhs: p.lhs, rhs: q.rhs, proof_tag: p.proof_tag + q.proof_tag + 1 }
+        }
+
+        public theorem ok_pow2_idem(x: Pow2)
+            ensures pow2_join(&x, &x).eq(&x)
+            proof by auto;
+
+        public theorem ok_path_trans(p: PathInt, q: PathInt)
+            requires p.rhs == q.lhs
+            ensures path_trans(p, q).lhs == p.lhs
+            proof by auto;
+    "#;
+    let (ok, report) = run_verify(ok_src);
+    assert!(ok, "Pow2 &Self and guarded path_trans must discharge: {report:?}");
+    for name in ["theorem ok_pow2_idem", "theorem ok_path_trans"] {
+        let row = report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert_eq!(row.status.as_str(), "tactic_checked", "{name}: {row:?}");
+    }
+
+    let bad_src = r#"
+        @no_implicit_prelude
+        module test.t6136_sw_bad;
+
+        public type PathInt is {
+            lhs: Int,
+            rhs: Int,
+            proof_tag: Int,
+        };
+        public fn path_trans(p: PathInt, q: PathInt) -> PathInt {
+            assert(p.rhs == q.lhs, "endpoints must meet");
+            PathInt { lhs: p.lhs, rhs: q.rhs, proof_tag: p.proof_tag + q.proof_tag + 1 }
+        }
+
+        public theorem bad_path_trans(p: PathInt, q: PathInt)
+            ensures path_trans(p, q).lhs == p.lhs
+            proof by auto;
+    "#;
+    let (bad_ok, bad_report) = run_verify(bad_src);
+    assert!(
+        !bad_ok,
+        "negative control: unguarded call to path_trans MUST fail assert obligation: {bad_report:?}"
+    );
+}

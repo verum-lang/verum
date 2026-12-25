@@ -2868,6 +2868,76 @@ impl ProofSearchEngine {
                 Ok(())
             }
 
+            // Field projections - unify receiver when field names match
+            (
+                Field {
+                    expr: e1,
+                    field: f1,
+                },
+                Field {
+                    expr: e2,
+                    field: f2,
+                },
+            ) => {
+                if f1.as_str() != f2.as_str() {
+                    return Err(ProofError::UnificationFailed(
+                        format!("Field names don't match: {} vs {}", f1.as_str(), f2.as_str())
+                            .into(),
+                    ));
+                }
+                Self::unify_recursive(e1, e2, params, subst)
+            }
+
+            // Tuple projections - unify receiver when indices match
+            (
+                TupleIndex {
+                    expr: e1,
+                    index: i1,
+                },
+                TupleIndex {
+                    expr: e2,
+                    index: i2,
+                },
+            ) => {
+                if i1 != i2 {
+                    return Err(ProofError::UnificationFailed(
+                        format!("Tuple indices don't match: {} vs {}", i1, i2).into(),
+                    ));
+                }
+                Self::unify_recursive(e1, e2, params, subst)
+            }
+
+            // Method calls - unify receiver and arguments when method names match
+            (
+                MethodCall {
+                    receiver: r1,
+                    method: m1,
+                    type_args: t1,
+                    args: a1,
+                },
+                MethodCall {
+                    receiver: r2,
+                    method: m2,
+                    type_args: t2,
+                    args: a2,
+                },
+            ) => {
+                if m1.as_str() != m2.as_str()
+                    || !t1.is_empty()
+                    || !t2.is_empty()
+                    || a1.len() != a2.len()
+                {
+                    return Err(ProofError::UnificationFailed(
+                        "Method calls don't match".into(),
+                    ));
+                }
+                Self::unify_recursive(r1, r2, params, subst)?;
+                for (arg1, arg2) in a1.iter().zip(a2.iter()) {
+                    Self::unify_recursive(arg1, arg2, params, subst)?;
+                }
+                Ok(())
+            }
+
             // Paths must match exactly (if not variables)
             (Path(p1), Path(p2)) if Self::path_eq(p1, p2) => Ok(()),
 
@@ -2906,6 +2976,28 @@ impl ProofSearchEngine {
                 func: Heap::new(Self::substitute_expression(func, lookup)?),
                 type_args: type_args.clone(),
                 args: args.iter().map(|a| Self::substitute_expression(a, lookup)).collect::<Result<List<_>, _>>()?,
+            },
+            Field { expr: inner, field } => Field {
+                expr: Heap::new(Self::substitute_expression(inner, lookup)?),
+                field: field.clone(),
+            },
+            TupleIndex { expr: inner, index } => TupleIndex {
+                expr: Heap::new(Self::substitute_expression(inner, lookup)?),
+                index: *index,
+            },
+            MethodCall {
+                receiver,
+                method,
+                type_args,
+                args,
+            } if type_args.is_empty() => MethodCall {
+                receiver: Heap::new(Self::substitute_expression(receiver, lookup)?),
+                method: method.clone(),
+                type_args: type_args.clone(),
+                args: args
+                    .iter()
+                    .map(|a| Self::substitute_expression(a, lookup))
+                    .collect::<Result<List<_>, _>>()?,
             },
             Paren(inner) => Paren(Heap::new(Self::substitute_expression(inner, lookup)?)),
             _ => return Err(ProofError::TacticFailed(

@@ -296,6 +296,9 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
         // Collect free variables and declare them
         let var_decls = self.declare_free_variables(formula);
 
+        // Assert sound two's-complement bitwise AND non-negativity axioms when `bvand` appears.
+        Self::assert_bvand_axioms_if_needed(&solver, formula);
+
         // Translate formula to Z3
         let z3_formula = self.translate_formula(formula, &var_decls)?;
 
@@ -378,6 +381,8 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
             .map_err(|error| WPError::SmtError(format!("Z3 parameters: {error}").into()))?;
 
         let var_decls = self.declare_free_variables(formula);
+
+        Self::assert_bvand_axioms_if_needed(&solver, formula);
 
         let z3_formula = self.translate_formula(formula, &var_decls)?;
         solver.assert(z3_formula.not());
@@ -508,6 +513,120 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
                 let elem_sort = self.sort_to_z3(elem);
                 z3::Sort::array(&idx_sort, &elem_sort)
             }
+        }
+    }
+
+    /// Iteratively check whether `formula` mentions an `SmtExpr::Apply(target, _)`
+    /// (bounded explicit worklist; zero unbounded recursion).
+    fn formula_mentions_apply(formula: &Formula, target: &str) -> bool {
+        enum Node<'a> {
+            F(&'a Formula),
+            E(&'a SmtExpr),
+        }
+        let mut stack = vec![Node::F(formula)];
+        let mut steps = 0usize;
+        while let Some(node) = stack.pop() {
+            steps += 1;
+            if steps > 100_000 {
+                return false;
+            }
+            match node {
+                Node::F(f) => match f {
+                    Formula::True | Formula::False | Formula::Var(_) => {}
+                    Formula::Not(a)
+                    | Formula::Forall(_, a)
+                    | Formula::Exists(_, a)
+                    | Formula::Labeled(_, a) => stack.push(Node::F(a)),
+                    Formula::And(fs) | Formula::Or(fs) => {
+                        for sub in fs.iter() {
+                            stack.push(Node::F(sub));
+                        }
+                    }
+                    Formula::Implies(a, b) | Formula::Iff(a, b) => {
+                        stack.push(Node::F(a));
+                        stack.push(Node::F(b));
+                    }
+                    Formula::Eq(a, b)
+                    | Formula::Ne(a, b)
+                    | Formula::Lt(a, b)
+                    | Formula::Le(a, b)
+                    | Formula::Gt(a, b)
+                    | Formula::Ge(a, b) => {
+                        stack.push(Node::E(a));
+                        stack.push(Node::E(b));
+                    }
+                    Formula::Predicate(_, args) => {
+                        for a in args.iter() {
+                            stack.push(Node::E(a));
+                        }
+                    }
+                    Formula::Let(_, val, body) => {
+                        stack.push(Node::E(val));
+                        stack.push(Node::F(body));
+                    }
+                },
+                Node::E(e) => match e {
+                    SmtExpr::Var(_)
+                    | SmtExpr::IntConst(_)
+                    | SmtExpr::BoolConst(_)
+                    | SmtExpr::RealConst(_)
+                    | SmtExpr::BitVecConst(_, _) => {}
+                    SmtExpr::BinOp(_, a, b) | SmtExpr::Select(a, b) => {
+                        stack.push(Node::E(a));
+                        stack.push(Node::E(b));
+                    }
+                    SmtExpr::UnOp(_, a) => stack.push(Node::E(a)),
+                    SmtExpr::Apply(name, args) => {
+                        if name.as_str() == target {
+                            return true;
+                        }
+                        for a in args.iter() {
+                            stack.push(Node::E(a));
+                        }
+                    }
+                    SmtExpr::Store(a, b, c) => {
+                        stack.push(Node::E(a));
+                        stack.push(Node::E(b));
+                        stack.push(Node::E(c));
+                    }
+                    SmtExpr::Ite(c, t, f) => {
+                        stack.push(Node::F(c));
+                        stack.push(Node::E(t));
+                        stack.push(Node::E(f));
+                    }
+                    SmtExpr::Let(_, val, body) => {
+                        stack.push(Node::E(val));
+                        stack.push(Node::E(body));
+                    }
+                },
+            }
+        }
+        false
+    }
+
+    /// Assert sound signed two's-complement bounds for `bvand` over `Int`
+    /// whenever the VC references `bvand`: if either operand is `>= 0`, its
+    /// sign bit is 0 so `0 <= bvand(l, r) <= nonneg_operand`.
+    fn assert_bvand_axioms_if_needed(solver: &z3::Solver, formula: &Formula) {
+        if !Self::formula_mentions_apply(formula, "bvand") {
+            return;
+        }
+        let l = z3::ast::Int::new_const("__vc_bvand_l");
+        let r = z3::ast::Int::new_const("__vc_bvand_r");
+        let zero = z3::ast::Int::from_i64(0);
+        let int_sort = z3::Sort::int();
+        let bvand_decl = z3::FuncDecl::new("bvand", &[&int_sort, &int_sort], &int_sort);
+        if let Some(app) = bvand_decl.apply(&[&l, &r]).as_int() {
+            let r_nonneg = r
+                .ge(&zero)
+                .implies(&z3::ast::Bool::and(&[&app.ge(&zero), &app.le(&r)]));
+            let l_nonneg = l
+                .ge(&zero)
+                .implies(&z3::ast::Bool::and(&[&app.ge(&zero), &app.le(&l)]));
+            let body = z3::ast::Bool::and(&[&r_nonneg, &l_nonneg]);
+            let pat = z3::Pattern::new(&[&app]);
+            let axiom = z3::ast::forall_const(&[&l, &r], &[&pat], &body);
+            solver.assert(&axiom);
         }
     }
 
