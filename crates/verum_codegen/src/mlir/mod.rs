@@ -194,7 +194,7 @@ pub use vbc_lowering::{
 };
 
 // Re-export structural checks for the GPU binary pass.
-pub use gpu_binary::gpu_binary_count;
+pub use gpu_binary::{GpuBinary, gpu_binaries};
 
 /// Compiler version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

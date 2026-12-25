@@ -1,7 +1,7 @@
 //! Check the SSA owner after a register is rebound and the block has moved.
 use verum_codegen::mlir::{
     GpuLoweringConfig, GpuTarget, MlirCodegen, MlirConfig, MlirContext, VbcToMlirGpuLowering,
-    gpu_binary_count,
+    gpu_binaries,
 };
 use verum_mlir::ir::{
     BlockLike, Identifier, RegionLike,
@@ -174,7 +174,7 @@ fn codegen_keeps_the_lowered_module_through_passes_and_transfer() {
     let module = codegen.into_module().unwrap();
     check_return(&module, "gpu.binary", Some(-26));
     // Match the operation kind, never the spelling of a function symbol.
-    assert!(gpu_binary_count(&module, GpuTarget::Cuda).is_err());
+    assert!(gpu_binaries(&module, GpuTarget::Cuda).is_err());
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn an_empty_partition_cannot_satisfy_a_gpu_request() {
             error.contains("No GPU functions") && error.contains(target.as_str()),
             "{error}"
         );
-        let error = gpu_binary_count(codegen.module().unwrap(), target)
+        let error = gpu_binaries(codegen.module().unwrap(), target)
             .unwrap_err()
             .to_string();
         assert!(
@@ -418,4 +418,204 @@ fn invalid_frames_and_returns_cannot_become_zero_constants() {
         assert!(codegen.module().is_err());
         assert!(codegen.gpu_stats().is_none());
     }
+}
+
+fn device_context() -> MlirContext {
+    use verum_mlir::{dialect::DialectRegistry, utility::register_all_dialects};
+    let owner = MlirContext::new().unwrap();
+    let registry = DialectRegistry::new();
+    register_all_dialects(&registry);
+    owner.context().append_dialect_registry(&registry);
+    owner
+}
+
+#[test]
+fn gpu_object_views_preserve_binary_bytes_and_select_by_full_target() {
+    use verum_mlir::ir::{
+        Attribute, Module,
+        attribute::{GpuObjectAttribute, GpuObjectFormat},
+    };
+    let owner = device_context();
+    let ctx = owner.context();
+    // Deliberately short, non-executable fixtures test exactly the byte
+    // transport, including invalid UTF-8, a leading NUL and a trailing NUL.
+    let input = Module::parse(
+        ctx,
+        r#"
+        module {
+          gpu.binary @parallel [
+            #gpu.object<#nvvm.target<chip = "sm_80">, assembly = "intermediate">,
+            #gpu.object<#nvvm.target<chip = "sm_90">, bin = "\00\FF\80\00">,
+            #gpu.object<#nvvm.target<chip = "sm_80">, "A\00B">,
+            #gpu.object<#rocdl.target, offload = "bitcode">
+          ]
+        }"#,
+    )
+    .unwrap();
+    assert!(input.as_operation().verify());
+    let targets = gpu_binaries(&input, GpuTarget::Cuda).unwrap();
+    assert_eq!(targets.len(), 1);
+    let entry = &targets[0];
+    assert_eq!(entry.symbol, "parallel");
+    assert_eq!(entry.objects().len(), 3);
+    assert_eq!(entry.objects()[0].format(), Some(GpuObjectFormat::Assembly));
+    let sm90 = Attribute::parse(ctx, r#"#nvvm.target<chip = "sm_90">"#).unwrap();
+    let sm80 = Attribute::parse(ctx, r#"#nvvm.target<chip = "sm_80">"#).unwrap();
+    let sm70 = Attribute::parse(ctx, r#"#nvvm.target<chip = "sm_70">"#).unwrap();
+    let result = entry.device_object(sm90).unwrap();
+    assert_eq!(result.format(), Some(GpuObjectFormat::Binary));
+    assert_eq!(result.target(), sm90);
+    assert_eq!(result.bytes(), &[0, 255, 128, 0]);
+    let result = entry.device_object(sm80).unwrap();
+    assert_eq!(result.format(), Some(GpuObjectFormat::Fatbin));
+    assert_eq!(result.bytes(), b"A\0B");
+    assert!(entry.device_object(sm70).is_err());
+    let rocm = gpu_binaries(&input, GpuTarget::Rocm).unwrap();
+    assert_eq!(rocm[0].objects().len(), 1);
+    let intermediate = rocm[0].objects()[0];
+    assert_eq!(intermediate.format(), Some(GpuObjectFormat::Offload));
+    assert!(rocm[0].device_object(intermediate.target()).is_err());
+    assert!(GpuObjectAttribute::try_from(Attribute::unit(ctx)).is_err());
+    for target in [GpuTarget::Vulkan, GpuTarget::Metal] {
+        let message = gpu_binaries(&input, target).unwrap_err().to_string();
+        assert!(
+            message.contains("parallel") && message.contains(target.as_str()),
+            "{message}"
+        );
+    }
+    // The immutable attribute belongs to the context, not to its operation.
+    drop(input);
+    assert_eq!(result.bytes(), b"A\0B");
+}
+
+#[test]
+fn gpu_object_selection_rejects_ambiguous_and_partially_matched_tables() {
+    use verum_mlir::ir::Module;
+    let owner = device_context();
+    let ctx = owner.context();
+    let input = Module::parse(
+        ctx,
+        r#"
+        module {
+          gpu.binary @ambiguous [
+            #gpu.object<#nvvm.target, bin = "first">,
+            #gpu.object<#nvvm.target, bin = "second">
+          ]
+        }"#,
+    )
+    .unwrap();
+    let table = gpu_binaries(&input, GpuTarget::Cuda).unwrap();
+    let error = table[0]
+        .device_object(table[0].objects()[0].target())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Ambiguous") && error.contains("@ambiguous"),
+        "{error}"
+    );
+    let partial = Module::parse(
+        ctx,
+        r#"
+        module {
+          gpu.binary @first [#gpu.object<#nvvm.target, "cuda">]
+          gpu.binary @second [#gpu.object<#rocdl.target, "rocm">]
+        }"#,
+    )
+    .unwrap();
+    let error = gpu_binaries(&partial, GpuTarget::Cuda)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("@second") && error.contains("cuda"),
+        "{error}"
+    );
+    // The object attribute can represent an empty byte string even though
+    // there is nothing there for a device loader to consume.
+    let empty = Module::parse(
+        ctx,
+        r#"module { gpu.binary @empty [#gpu.object<#nvvm.target, bin = "">] }"#,
+    )
+    .unwrap();
+    let error = gpu_binaries(&empty, GpuTarget::Cuda)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("@empty[0]") && error.contains("payload"),
+        "{error}"
+    );
+}
+
+#[test]
+fn unrelated_binary_and_helper_only_module_cannot_pass_as_kernel_output() {
+    use verum_codegen::mlir::{GpuPassConfig, GpuPassPipeline};
+    use verum_mlir::ir::Module;
+    let owner = device_context();
+    let ctx = owner.context();
+    let pass = GpuPassPipeline::new(ctx, GpuPassConfig::cuda().with_optimization_level(0));
+    for (source, expected) in [
+        (
+            r#"module { gpu.binary @stale [#gpu.object<#nvvm.target, "unrelated">] }"#,
+            "Pre-existing gpu.binary",
+        ),
+        (
+            r#"module { gpu.module @empty { gpu.func @helper() { gpu.return } } }"#,
+            "No defined gpu.func kernel",
+        ),
+    ] {
+        let mut module = Module::parse(ctx, source).unwrap();
+        let error = pass.run(&mut module).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn mlir_serializes_a_real_outlined_kernel_to_ptx_without_a_cuda_driver() {
+    use verum_mlir::{
+        ir::{Module, attribute::GpuObjectFormat},
+        pass::{PassManager, conversion},
+        utility::{parse_pass_pipeline, register_all_passes},
+    };
+    verum_codegen::llvm::target_triple::initialize_targets();
+    register_all_passes();
+    let owner = device_context();
+    let ctx = owner.context();
+    let mut module = Module::parse(
+        ctx,
+        r#"
+        module {
+          gpu.module @device [#nvvm.target<chip = "sm_80">] {
+            gpu.func @verum_kernel() kernel {
+              gpu.return
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let lower = PassManager::new(ctx);
+    lower
+        .nested_under("gpu.module")
+        .add_pass(conversion::create_gpu_ops_to_nvvm_ops());
+    lower.run(&mut module).unwrap();
+    assert!(module.as_operation().verify());
+    let serialize = PassManager::new(ctx);
+    parse_pass_pipeline(
+        serialize.as_operation_pass_manager(),
+        "builtin.module(gpu-module-to-binary{format=assembly})",
+    )
+    .unwrap();
+    serialize.run(&mut module).unwrap();
+    assert!(module.as_operation().verify());
+    let binaries = gpu_binaries(&module, GpuTarget::Cuda).unwrap();
+    assert_eq!(binaries.len(), 1);
+    let binary = &binaries[0];
+    assert_eq!(binary.symbol, "device");
+    assert_eq!(binary.objects().len(), 1);
+    let object = binary.objects()[0];
+    assert_eq!(object.format(), Some(GpuObjectFormat::Assembly));
+    let ptx = std::str::from_utf8(object.bytes()).unwrap();
+    assert!(
+        ptx.contains(".target sm_80") && ptx.contains(".entry verum_kernel("),
+        "{ptx}"
+    );
+    assert!(binary.device_object(object.target()).is_err());
 }

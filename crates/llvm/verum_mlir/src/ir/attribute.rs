@@ -12,17 +12,27 @@ mod dictionary;
 mod distinct;
 mod flat_symbol_ref;
 mod float;
+mod gpu_object;
 mod integer;
 mod strided_layout;
 mod string;
 mod r#type;
 
 pub use self::{
-    array::ArrayAttribute, attribute_like::AttributeLike, bool::BoolAttribute,
-    dense_elements::DenseElementsAttribute, dense_i32_array::DenseI32ArrayAttribute,
-    dense_i64_array::DenseI64ArrayAttribute, dictionary::DictionaryAttribute,
-    flat_symbol_ref::FlatSymbolRefAttribute, float::FloatAttribute, integer::IntegerAttribute,
-    strided_layout::StridedLayoutAttribute, string::StringAttribute, r#type::TypeAttribute,
+    array::ArrayAttribute,
+    attribute_like::AttributeLike,
+    bool::BoolAttribute,
+    dense_elements::DenseElementsAttribute,
+    dense_i32_array::DenseI32ArrayAttribute,
+    dense_i64_array::DenseI64ArrayAttribute,
+    dictionary::DictionaryAttribute,
+    flat_symbol_ref::FlatSymbolRefAttribute,
+    float::FloatAttribute,
+    gpu_object::{GpuObjectAttribute, GpuObjectFormat},
+    integer::IntegerAttribute,
+    strided_layout::StridedLayoutAttribute,
+    string::StringAttribute,
+    r#type::TypeAttribute,
 };
 use crate::{context::Context, string_ref::StringRef, utility::print_callback};
 use distinct::DistinctAttribute;
@@ -144,6 +154,7 @@ from_subtypes!(
     DictionaryAttribute,
     FlatSymbolRefAttribute,
     FloatAttribute,
+    GpuObjectAttribute,
     IntegerAttribute,
     StridedLayoutAttribute,
     StringAttribute,

@@ -51,7 +51,7 @@ use verum_common::Text;
 use verum_mlir::{
     Context,
     dialect::DialectRegistry,
-    ir::{BlockLike, Module, operation::OperationLike},
+    ir::{Module, operation::OperationLike},
     pass::PassManager,
     utility::register_all_dialects,
 };
@@ -334,18 +334,11 @@ impl<'c> GpuPassPipeline<'c> {
         // requires external models installed by mlirRegisterAllDialects. Extend
         // this context only for an actual device module, without eagerly loading
         // the extra dialects. A host function named "gpu.module" is not one.
-        let mut current = module.body().first_operation();
-        loop {
-            let operation = current.ok_or_else(|| {
-                MlirError::aot(format!(
-                    "No gpu.module after kernel outlining for {}. The input has no offloadable kernel",
-                    self.config.target.as_str()
-                ))
-            })?;
-            if operation.name().as_string_ref().as_str() == Ok("gpu.module") {
-                break;
-            }
-            current = operation.next_in_block();
+        let outlined = crate::mlir::gpu_binary::outlined_modules(module, self.config.target)?;
+        if self.config.target == GpuTarget::Metal {
+            return Err(MlirError::aot(
+                "Metal device serialization requires an Apple GPU toolchain. A SPIR-V intermediate cannot be used as a Metal device image",
+            ));
         }
         let registry = DialectRegistry::new();
         register_all_dialects(&registry);
@@ -416,9 +409,7 @@ impl<'c> GpuPassPipeline<'c> {
                         pm.add_pass(conversion::create_gpu_to_spirv());
                     }
                     GpuTarget::Metal => {
-                        // Metal uses SPIRV as intermediate for now
-                        pm.add_pass(gpu::create_gpu_spirv_attach_target());
-                        pm.add_pass(conversion::create_gpu_to_spirv());
+                        unreachable!("unsupported target rejected before device passes")
                     }
                 }
             },
@@ -473,7 +464,8 @@ impl<'c> GpuPassPipeline<'c> {
 
         // A verifier also accepts an empty module or host-only IR.
         // Neither fulfills the GPU pipeline's output contract.
-        result.binary_ops = crate::mlir::gpu_binary_count(module, self.config.target)?;
+        result.binary_ops =
+            crate::mlir::gpu_binary::verify_emission(module, self.config.target, outlined)?;
         result.success = true;
         result.stats = stats;
         Ok(result)

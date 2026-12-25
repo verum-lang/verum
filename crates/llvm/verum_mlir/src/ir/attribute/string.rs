@@ -21,9 +21,14 @@ impl<'c> StringAttribute<'c> {
 
     /// Returns a value.
     pub fn value(&self) -> &'c str {
-        unsafe { StringRef::from_raw(mlirStringAttrGetValue(self.to_raw())) }
-            .as_str()
-            .unwrap()
+        self.try_value().unwrap()
+    }
+
+    /// Returns the UTF-8 value when the attribute contains text.
+    /// MLIR also permits byte strings such as escaped binary symbol names.
+    pub fn try_value(&self) -> Result<&'c str, std::str::Utf8Error> {
+        // SAFETY: the typed attribute and its string are owned by the context.
+        unsafe { StringRef::from_raw(mlirStringAttrGetValue(self.to_raw())) }.as_str()
     }
 }
 

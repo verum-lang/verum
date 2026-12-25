@@ -135,7 +135,7 @@ impl MlirConfig {
     /// Closes the inert-defense gap around `MlirConfig.shared_library_paths`:
     /// the field had a builder but no consumer in the AOT codegen path
     /// (which is GPU-targeted and runs through `optimize_gpu` /
-    /// `gpu_binary_count`, neither of which load runtime libraries).
+    /// `gpu_binaries`, neither of which load runtime libraries).
     /// Until a caller invokes this projection, the paths sit on the config
     /// inert; once invoked, they reach `engine::JitConfig` and propagate to
     /// `ExecutionEngine` symbol resolution at line ~646 of jit/engine.rs.
@@ -324,7 +324,7 @@ impl<'ctx> MlirCodegen<'ctx> {
             tracing::debug!(
                 "MlirConfig.shared_library_paths has {} entries — these reach \
                  ExecutionEngine symbol resolution only via `to_jit_config()`. \
-                 The AOT GPU path (optimize_gpu / gpu_binary_count) does not \
+                 The AOT GPU path (optimize_gpu / gpu_binaries) does not \
                  load runtime libraries, so paths are ignored here.",
                 config.shared_library_paths.len()
             );
