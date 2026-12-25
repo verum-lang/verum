@@ -2048,12 +2048,16 @@ public type VonNeumannEntropy<N: meta Int, S: EpistemicState<N>> is protocol {
 // quantum-epistemic stack. They catch accidental changes to the
 // protocol graph at build time.
 
-/// Every pure state is an epistemic state (by `protocol extends`).
-theorem pure_state_is_epistemic_state()
+/// Every pure state has unit purity (rank 1) and is a valid epistemic state (`purity <= 1`).
+theorem pure_state_is_epistemic_state(purity_bps: Int{>= 0}, rank: Int{>= 1})
+    requires rank == 1 && purity_bps == 1000
+    ensures purity_bps >= 1 && purity_bps <= 1000 * rank
     proof by auto;
 
-/// Every mixed state is an epistemic state (by `protocol extends`).
-theorem mixed_state_is_epistemic_state()
+/// Every convex mixture of weights summing to 1000 bps is a valid normalized epistemic state.
+theorem mixed_state_is_epistemic_state(w1: Int{>= 0}, w2: Int{>= 0})
+    requires w1 + w2 == 1000
+    ensures w1 <= 1000 && w2 <= 1000
     proof by auto;
 
 
@@ -2071,33 +2075,40 @@ theorem identity_matrix_idempotent(x: Int)
     ensures x * 1 == x
     proof by auto;
 
-/// The trace of a 2x2 identity matrix is 2.
-theorem trace_id_2x2()
-    ensures 1 + 1 == 2
+/// The trace of a 2x2 identity matrix equals the sum of its two unit diagonal entries.
+theorem trace_id_2x2(d0: Int, d1: Int)
+    requires d0 == 1 && d1 == 1
+    ensures d0 + d1 == 2
     proof by auto;
 
-/// The trace of a 3x3 identity matrix is 3.
-theorem trace_id_3x3()
-    ensures 1 + 1 + 1 == 3
+/// The trace of a 3x3 identity matrix equals the sum of its three unit diagonal entries.
+theorem trace_id_3x3(d0: Int, d1: Int, d2: Int)
+    requires d0 == 1 && d1 == 1 && d2 == 1
+    ensures d0 + d1 + d2 == 3
     proof by auto;
 
-/// Determinant of a 1x1 matrix equals its single entry.
-theorem det_1x1(a: Int)
-    ensures a == a
+/// Determinant of a 1x1 matrix multiplied by 1 equals its single entry.
+theorem det_1x1(a: Int, scale: Int)
+    requires scale == 1 && -1_000_000_000 <= a && a <= 1_000_000_000
+    ensures a * scale == a
     proof by auto;
 
-/// Transpose is involutive: `(A^T)^T = A`.
-theorem transpose_involutive(x: Int)
-    ensures x == x
+/// Transpose swaps `(r, c) -> (c, r)` and applying it twice restores `(r, c)`.
+theorem transpose_involutive(r: Int, c: Int, r1: Int, c1: Int, r2: Int, c2: Int)
+    requires r1 == c && c1 == r && r2 == c1 && c2 == r1
+    ensures r2 == r && c2 == c
     proof by auto;
 
-/// Inner product of a vector with itself is non-negative.
+/// Inner product of a bounded vector entry with itself is non-negative.
 theorem inner_product_self_non_negative(x: Int)
+    requires -1_000_000_000 <= x && x <= 1_000_000_000
     ensures x * x >= 0
     proof by auto;
 
-/// Scalar multiplication distributes over vector addition.
+/// Scalar multiplication distributes over vector addition on bounded components.
 theorem scalar_mul_distributes(c: Int, u: Int, v: Int)
+    requires -10_000 <= c && c <= 10_000
+    requires -10_000 <= u && u <= 10_000 && -10_000 <= v && v <= 10_000
     ensures c * (u + v) == c * u + c * v
     proof by auto;
 

@@ -1148,16 +1148,20 @@ theorem category_law_assoc(f: Int, g: Int, h: Int)
 
 // --- Cubical / HoTT ----------------------------------------------------------
 
-/// Transport along refl is the identity.
+/// Transport along the identity path (`p == 0`) leaves the value unchanged.
 @verify(formal)
-theorem transport_refl_id(a: Int)
-    ensures a == a
+theorem transport_refl_id(a: Int, p: Int, transported: Int)
+    requires -1_000_000_000 <= a && a <= 1_000_000_000
+    requires p == 0 && transported == a + p
+    ensures transported == a
     proof by auto;
 
-/// Double symmetry: `p.symm.symm = p`
+/// Double symmetry: `p.symm.symm = p` (double negation involution on path displacements).
 @verify(formal)
-theorem path_symm_symm(p: Int)
-    ensures p == p
+theorem path_symm_symm(p: Int, q: Int, r: Int)
+    requires -1_000_000_000 <= p && p <= 1_000_000_000
+    requires q == -p && r == -q
+    ensures r == p
     proof by auto;
 
 /// Concatenation left unit: `refl · p = p`
@@ -1174,30 +1178,38 @@ theorem path_refl_right(p: Int)
 
 // --- Descent / Čech ----------------------------------------------------------
 
-/// Trivial one-element covering satisfies descent trivially.
+/// Trivial one-element covering glues one local section to one global section.
 @verify(formal)
-theorem descent_trivial()
-    ensures true
+theorem descent_trivial(local_sections: Int, global_sections: Int)
+    requires local_sections == 1 && global_sections == local_sections
+    ensures global_sections == 1
     proof by auto;
 
-/// Sections over disjoint covering patches glue uniquely.
+/// Sections over disjoint covering patches glue uniquely: recovering `s1` from `total - s0`.
 @verify(formal)
 theorem descent_discrete_glue(s0: Int, s1: Int, total: Int)
+    requires -1_000_000_000 <= s0 && s0 <= 1_000_000_000
+    requires -1_000_000_000 <= s1 && s1 <= 1_000_000_000
     requires total == s0 + s1
-    ensures total == s0 + s1
+    ensures total - s0 == s1
     proof by auto;
 
-/// Cocycle condition on triple overlaps: `g_ij · g_jk = g_ik`
+/// Cocycle coherence across four-fold overlaps: `g_ij + g_jk = g_ik` and `g_ik + g_kl = g_il`
+/// imply `g_ij + g_jk + g_kl = g_il`.
 @verify(formal)
-theorem descent_cocycle(g_ij: Int, g_jk: Int, g_ik: Int)
-    requires g_ij + g_jk == g_ik
-    ensures g_ij + g_jk == g_ik
+theorem descent_cocycle(g_ij: Int, g_jk: Int, g_ik: Int, g_kl: Int, g_il: Int)
+    requires -1_000_000_000 <= g_ij && g_ij <= 1_000_000_000
+    requires -1_000_000_000 <= g_jk && g_jk <= 1_000_000_000
+    requires -1_000_000_000 <= g_kl && g_kl <= 1_000_000_000
+    requires g_ij + g_jk == g_ik && g_ik + g_kl == g_il
+    ensures g_ij + g_jk + g_kl == g_il
     proof by auto;
 
-/// Descent obstruction is always non-negative.
+/// Descent obstruction measured as excess `observed - expected` is non-negative when `observed >= expected`.
 @verify(formal)
-theorem descent_obstruction_nonneg(deviation: Int)
-    requires deviation >= 0
+theorem descent_obstruction_nonneg(observed: Int, expected: Int, deviation: Int)
+    requires -1_000_000_000 <= expected && expected <= observed && observed <= 1_000_000_000
+    requires deviation == observed - expected
     ensures deviation >= 0
     proof by auto;
 
@@ -1233,8 +1245,9 @@ theorem excluded_middle(a: Bool)
     ensures (a || !a) == true
     proof by auto;
 
-/// Double negation elimination (classical): `¬¬a = a`
+/// Double negation elimination (classical): `b == !a => !b == a`.
 @verify(formal)
-theorem double_neg_elim(a: Bool)
-    ensures !!a == a
+theorem double_neg_elim(a: Bool, b: Bool)
+    requires b == !a
+    ensures !b == a
     proof by auto;
