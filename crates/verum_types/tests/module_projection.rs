@@ -178,21 +178,64 @@ fn metadata_mount_fallbacks_preserve_declared_visibility() {
                     checker.set_current_module_path("consumer.main");
                     checker.register_builtins();
                     let errors = checker.prepare_module_declarations(&ast);
+                    let binding = if renamed { "Local" } else { "Entry" };
                     if public {
                         assert!(errors.is_empty(), "{kind}, renamed={renamed}: {errors:?}");
-                        let binding = if renamed { "Local" } else { "Entry" };
                         assert!(
                             checker.resolved_type(binding).is_some()
                                 || checker.ctx_env_lookup(binding).is_some(),
                             "unbound {kind} {binding}"
                         );
                     } else {
+                        let [error] = errors.as_slice() else {
+                            panic!(
+                                "expected one refusal for private {kind} as {binding}: {errors:?}"
+                            );
+                        };
+                        // The type descriptor carries an explicit visibility decision.
+                        // Private values without source signatures are absent from the
+                        // public export table, including its suggestion list.
+                        match (kind, error) {
+                            (
+                                "type",
+                                TypeError::VisibilityError {
+                                    name,
+                                    visibility,
+                                    module_path,
+                                    ..
+                                },
+                            ) => {
+                                assert_eq!(name, "Entry");
+                                assert_eq!(visibility, "private");
+                                assert_eq!(module_path, "portable.units");
+                            }
+                            (
+                                "function" | "constant",
+                                TypeError::ImportItemNotFound {
+                                    item_name,
+                                    module_path,
+                                    available_items,
+                                    ..
+                                },
+                            ) => {
+                                assert_eq!(item_name, "Entry");
+                                assert_eq!(module_path, "portable.units");
+                                assert!(available_items.is_empty());
+                            }
+                            _ => panic!(
+                                "unexpected refusal for private {kind} as {binding}: {error:?}"
+                            ),
+                        }
+                        let span = error.span();
+                        assert_eq!(span.file_id, FileId::new(1));
+                        assert_eq!(
+                            source.get(span.start as usize..span.end as usize),
+                            Some("Entry")
+                        );
                         assert!(
-                            errors.iter().any(|error| matches!(error,
-                                TypeError::ImportItemNotFound { item_name, module_path, .. }
-                                    if item_name == "Entry" && module_path == "portable.units"
-                            )),
-                            "private {kind}, renamed={renamed}: {errors:?}"
+                            checker.resolved_type(binding).is_none()
+                                && checker.ctx_env_lookup(binding).is_none(),
+                            "private {kind} leaked as {binding}"
                         );
                     }
                 }
