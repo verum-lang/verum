@@ -31,6 +31,7 @@ use crate::unify::Unifier;
 #[allow(unused_imports)]
 use crate::{Result, TypeError, TypeCheckMetrics};
 use super::helpers::parse_descriptor_type_string;
+use crate::core_metadata_index::TypeDescriptorRef;
 #[allow(unused_imports)]
 use super::{
     TypeChecker, FunctionContract, DeferredConstraint, DeferredVerificationGoal,
@@ -2618,16 +2619,22 @@ impl TypeChecker {
 
     /// Replay a carried declaration through the source checker in its owner's
     /// scope. Rendered runtime fields cannot substitute for this authority.
-    pub(super) fn load_metadata_source_type(
+    pub(super) fn load_metadata_source_type<'a>(
         &mut self,
-        descriptor: &crate::core_metadata::TypeDescriptor,
+        source: impl Into<TypeDescriptorRef<'a>>,
     ) -> Result<(Type, Text)> {
+        let source = source.into();
+        let descriptor = source.descriptor();
         let declaration = descriptor.source_declaration.as_ref().ok_or_else(|| TypeError::UniverseBinding {
             message: "missing metadata source type declaration".into(),
             span: Span::default(),
         })?;
-        verum_ast::source_signature::validate_source_type_declaration(declaration)
-            .map_err(|message| TypeError::UniverseBinding { message, span: declaration.span })?;
+        // Only the context-free source validation belongs to the shard.
+        // Ownership, registration and all use-site checks still run below.
+        if !source.source_checked_in(self.core_metadata.as_deref()) {
+            verum_ast::source_signature::validate_source_type_declaration(declaration)
+                .map_err(|message| TypeError::UniverseBinding { message, span: declaration.span })?;
+        }
         let key = Self::metadata_declaring_key(descriptor);
         let (owner, name) = key.rsplit_once('.').ok_or_else(|| TypeError::UniverseBinding {
             message: "metadata source type declaration requires its declaring module".into(),
@@ -2652,14 +2659,16 @@ impl TypeChecker {
             .map(|_| Self::metadata_declaring_key(descriptor))
     }
 
-    pub(super) fn register_metadata_source_type(
+    pub(super) fn register_metadata_source_type<'a>(
         &mut self,
         name: &Text,
-        descriptor: &crate::core_metadata::TypeDescriptor,
+        source: impl Into<TypeDescriptorRef<'a>>,
     ) -> Option<(Type, Text)> {
+        let source = source.into();
+        let descriptor = source.descriptor();
         let declaring_key = self.metadata_registration_key(name, descriptor);
         let name = declaring_key.as_ref().unwrap_or(name);
-        match self.load_metadata_source_type(descriptor) {
+        match self.load_metadata_source_type(source) {
             Ok((ty, key)) => {
                 if !self.current_module_declared_types.contains(name.as_str()) {
                     self.bind_source_type_import(
@@ -2691,10 +2700,17 @@ impl TypeChecker {
         metadata: &'a M,
         declaring_key: &Text,
     ) -> Maybe<&'a crate::core_metadata::TypeDescriptor> {
+        Self::lookup_declaring_type(declaring_key, |key| metadata.md_type(key).map(TypeDescriptorRef::from))
+            .map(TypeDescriptorRef::descriptor)
+    }
+
+    fn lookup_declaring_type<'a>(
+        declaring_key: &Text,
+        lookup: impl Fn(&str) -> Option<TypeDescriptorRef<'a>>,
+    ) -> Option<TypeDescriptorRef<'a>> {
         let exact = |key: &Text| {
-            metadata
-                .md_type(key.as_str())
-                .filter(|descriptor| Self::metadata_declaring_key(descriptor) == *declaring_key)
+            lookup(key.as_str())
+                .filter(|source| Self::metadata_declaring_key(source.descriptor()) == *declaring_key)
         };
         if let Some(descriptor) = exact(declaring_key) {
             return Some(descriptor);
@@ -3076,7 +3092,7 @@ impl TypeChecker {
         // `TypeDescriptor` — fields, variants, spans, texts — once per type in
         // the transitive closure, and `sample` put this function at the top of
         // the profile with its leaves in memmove/malloc.
-        let type_desc = match metadata.get_type(name.as_str()) {
+        let source = match metadata.type_for_replay(name.as_str()) {
             Some(td) => td,
             None => {
                 if crate::ctor_trace_enabled() {
@@ -3122,6 +3138,7 @@ impl TypeChecker {
         // A private declaration remains nameable inside its own declaring
         // module (and wherever its restricted visibility reaches): that is
         // where its inherent and protocol implementations are checked.
+        let type_desc = source.descriptor();
         let is_unconditionally_public =
             type_desc.declared_visibility() == verum_ast::Visibility::Public;
         let declared_here = !is_unconditionally_public && {
@@ -3136,8 +3153,8 @@ impl TypeChecker {
                     .check_archived_type_visibility(type_desc, &owner, &type_desc.name, Span::dummy())
                     .is_ok()
         };
-        let (descriptor_key, type_desc) = if is_unconditionally_public || declared_here {
-            (name.clone(), type_desc)
+        let (descriptor_key, source) = if is_unconditionally_public || declared_here {
+            (name.clone(), source)
         } else {
             match metadata.find_public_homonym(name.as_str()) {
                 Some((key, public_td)) => {
@@ -3148,7 +3165,7 @@ impl TypeChecker {
                             name, key
                         );
                     }
-                    (key, public_td)
+                    (key, TypeDescriptorRef::from(public_td))
                 }
                 None => {
                     if crate::ctor_trace_enabled() {
@@ -3158,11 +3175,12 @@ impl TypeChecker {
                 }
             }
         };
+        let type_desc = source.descriptor();
         let declaring_key = self.metadata_registration_key(name, type_desc);
         let name = declaring_key.as_ref().unwrap_or(name);
         self.register_metadata_resource_discipline(type_desc);
         if type_desc.source_declaration.is_some() {
-            if self.register_metadata_source_type(name, type_desc).is_some() {
+            if self.register_metadata_source_type(name, source).is_some() {
                 self.load_metadata_members(name, &descriptor_key, &metadata, pending);
             }
             if let crate::core_metadata::TypeDescriptorKind::Alias { target } = &type_desc.kind {
@@ -3723,11 +3741,12 @@ impl TypeChecker {
         // The local Arc keeps this precise index and its shards alive across
         // mutable checker calls. Borrow the selected declaration, including its
         // source and methods, even when a nested signature mounts it again.
-        let Some(desc) =
-            Self::metadata_type_with_declaring_key(metadata.as_ref(), &owning_key)
+        let Some(source) =
+            Self::lookup_declaring_type(&owning_key, |key| metadata.type_for_replay(key))
         else {
             return Ok(None);
         };
+        let desc = source.descriptor();
         if require_visible {
             self.check_archived_type_visibility(desc, &declared_module, &declared_name, span)?;
         }
@@ -3736,9 +3755,9 @@ impl TypeChecker {
             desc.declared_visibility() == verum_ast::Visibility::Public;
         if desc.source_declaration.is_some() {
             let loaded = if is_unconditionally_public {
-                self.register_metadata_source_type(&direct_key, desc)
+                self.register_metadata_source_type(&direct_key, source)
             } else {
-                match self.load_metadata_source_type(desc) {
+                match self.load_metadata_source_type(source) {
                     Ok(loaded) => Some(loaded),
                     Err(error) => {
                         self.deferred_soundness_errors.push(error);
@@ -4015,10 +4034,10 @@ impl TypeChecker {
         metadata: &crate::core_metadata_index::CoreMetadataIndex,
     ) {
         use crate::protocol::Protocol;
-        if let Some(descriptor) = metadata.get_type(name.as_str())
-            && descriptor.source_declaration.is_some()
+        if let Some(source) = metadata.type_for_replay(name.as_str())
+            && source.descriptor().source_declaration.is_some()
         {
-            self.register_metadata_source_type(name, descriptor);
+            self.register_metadata_source_type(name, source);
             return;
         }
         let protocol_desc = match metadata.get_protocol(name.as_str()) {
@@ -6691,3 +6710,7 @@ mod nominal_head_identity_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/metadata_record_shape_precedence.rs"]
 mod metadata_record_shape_precedence;
+
+#[cfg(test)]
+#[path = "../../tests/unit/sharded_type_replay.rs"]
+mod sharded_type_replay;

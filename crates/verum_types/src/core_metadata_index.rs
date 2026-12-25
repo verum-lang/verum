@@ -330,6 +330,31 @@ pub struct CoreMetadataIndex {
     full_cache: OnceLock<Result<Arc<CoreMetadata>, Text>>,
 }
 
+/// A borrowed descriptor and the immutable index that checked its source.
+/// Keep both fields private so a detached copy can never inherit admission.
+#[derive(Clone, Copy)]
+pub(crate) struct TypeDescriptorRef<'a> {
+    descriptor: &'a TypeDescriptor,
+    checked_in: Option<&'a CoreMetadataIndex>,
+}
+
+impl<'a> From<&'a TypeDescriptor> for TypeDescriptorRef<'a> {
+    fn from(descriptor: &'a TypeDescriptor) -> Self {
+        Self { descriptor, checked_in: None }
+    }
+}
+
+impl<'a> TypeDescriptorRef<'a> {
+    pub(crate) fn descriptor(self) -> &'a TypeDescriptor {
+        self.descriptor
+    }
+
+    pub(crate) fn source_checked_in(self, installed: Option<&CoreMetadataIndex>) -> bool {
+        matches!((self.checked_in, installed), (Some(origin), Some(current))
+            if std::ptr::eq(origin, current))
+    }
+}
+
 impl std::fmt::Debug for CoreMetadataIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CoreMetadataIndex")
@@ -1245,12 +1270,19 @@ impl CoreMetadataIndex {
     // ------------------------------------------------------------------------
 
     pub fn get_type(&self, key: &str) -> Option<&TypeDescriptor> {
+        self.type_for_replay(key).map(TypeDescriptorRef::descriptor)
+    }
+
+    pub(crate) fn type_for_replay(&self, key: &str) -> Option<TypeDescriptorRef<'_>> {
         if let Some(m) = self.as_in_memory() {
-            return m.types.get(&Text::from(key));
+            return m.types.get(&Text::from(key)).map(TypeDescriptorRef::from);
         }
         let entry = self.type_dir_entry(key)?;
         let shard = self.load_shard(entry.shard_id).ok()?;
-        shard.types.get(&Text::from(key))
+        // decode_shard_uncached validates every published source declaration
+        // before OnceLock can expose any member of this shard.
+        let descriptor = shard.types.get(&entry.key)?;
+        Some(TypeDescriptorRef { descriptor, checked_in: Some(self) })
     }
 
     pub fn get_protocol(&self, key: &str) -> Option<&ProtocolDescriptor> {
