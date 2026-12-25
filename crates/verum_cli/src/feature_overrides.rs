@@ -236,11 +236,9 @@ pub fn manifest_to_features(
     Ok(feats)
 }
 
-/// CLI-addressable language-feature overrides shared across commands.
-///
-/// Use `#[clap(flatten)]` to inject these into a subcommand's argument
-/// struct. The resulting values get applied to the loaded `Manifest`
-/// via [`apply_to`] before the compilation pipeline runs.
+// This flattened group is shared across commands. Clap treats a struct
+// doc comment as the parent command's help text when it builds deferred
+// arguments. Document the flags here and their precedence at module level.
 #[derive(Debug, Clone, Args, Default)]
 pub struct LanguageFeatureOverrides {
     // ------------------------------------------------------------------

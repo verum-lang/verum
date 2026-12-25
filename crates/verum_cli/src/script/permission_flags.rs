@@ -39,8 +39,7 @@ use crate::script::permissions::{
     ParseError, Permission, PermissionKind, PermissionScope, PermissionSet,
 };
 
-/// CLI surface — derived directly via clap so subcommands can splat
-/// `#[clap(flatten)]` and pick up every flag.
+// Flatten into the caller without overriding its clap command description.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct PermissionFlags {
     /// Additional permission scope to grant the script. Repeat for

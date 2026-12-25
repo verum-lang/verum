@@ -42,6 +42,10 @@ mod tier;
 mod ui;
 
 #[cfg(test)]
+#[path = "../tests/fixtures/deferred_commands.rs"]
+mod deferred_commands;
+
+#[cfg(test)]
 #[path = "../tests/fixtures/test_worker_commands.rs"]
 mod test_worker_commands;
 
@@ -120,7 +124,10 @@ struct Cli {
     vva_version: bool,
 }
 
+// Register the names and help text eagerly for script detection, then
+// let clap build the arguments of the selected command during parsing.
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum Commands {
 
     /// Create a new Verum project
@@ -590,39 +597,8 @@ enum Commands {
         allow_empty: bool,
     },
 
-    /// Format source code
-    #[command(display_order = 200)]
-    Fmt {
-        #[clap(long)]
-        check: bool,
-        #[clap(long)]
-        verbose: bool,
- /// Read source from stdin and write the formatted output to
- /// stdout. The standard editor format-on-save plumbing
- /// (rustfmt, gofmt, prettier, ruff format -). Mutually
- /// exclusive with `--check`.
-        #[clap(long)]
-        stdin: bool,
- /// Filename hint for stdin mode — used for diagnostics and
- /// future config resolution. The file at this path is *not*
- /// read.
-        #[clap(long, value_name = "PATH")]
-        stdin_filename: Option<Text>,
- /// Worker thread count for the parallel file scanner. `0`
- /// = sequential. Default uses `rayon::current_num_threads()`.
-        #[clap(long, value_name = "N")]
-        threads: Option<usize>,
- /// Behaviour when a file fails to parse:
- /// - `fallback` (default): silently apply whitespace
- /// normalisation; warn.
- /// - `skip`: leave the file untouched; warn.
- /// - `error`: leave the file untouched; fail the run.
-        #[clap(long, value_name = "MODE")]
-        on_parse_error: Option<Text>,
- /// Language-feature overrides (applied on top of verum.toml).
-        #[clap(flatten)]
-        feature_overrides: feature_overrides::LanguageFeatureOverrides,
-    },
+    #[command(flatten)]
+    LocalVerbose(LocalVerboseCommands),
 
     /// Static analysis suite
     #[command(display_order = 201)]
@@ -867,13 +843,6 @@ enum Commands {
         /// Isolated Verum source proof worker
         #[clap(long, default_value = "verum-source-replay")]
         proof: PathBuf,
-    },
-
-    /// Show version information
-    #[command(display_order = 604)]
-    Version {
-        #[clap(long)]
-        verbose: bool,
     },
 
     /// Inspect a VBC module header or search a VBC archive
@@ -2069,6 +2038,54 @@ enum Commands {
     },
 }
 
+// These two commands have a long-only --verbose that shadows the
+// global -v/--verbose. Clap propagates globals before invoking a deferred
+// argument builder, so their local definitions must exist at registration.
+#[derive(Subcommand)]
+#[command(defer = false)]
+enum LocalVerboseCommands {
+    /// Format source code
+    #[command(display_order = 200)]
+    Fmt {
+        #[clap(long)]
+        check: bool,
+        #[clap(long)]
+        verbose: bool,
+ /// Read source from stdin and write the formatted output to
+ /// stdout. The standard editor format-on-save plumbing
+ /// (rustfmt, gofmt, prettier, ruff format -). Mutually
+ /// exclusive with `--check`.
+        #[clap(long)]
+        stdin: bool,
+ /// Filename hint for stdin mode — used for diagnostics and
+ /// future config resolution. The file at this path is *not*
+ /// read.
+        #[clap(long, value_name = "PATH")]
+        stdin_filename: Option<Text>,
+ /// Worker thread count for the parallel file scanner. `0`
+ /// = sequential. Default uses `rayon::current_num_threads()`.
+        #[clap(long, value_name = "N")]
+        threads: Option<usize>,
+ /// Behaviour when a file fails to parse:
+ /// - `fallback` (default): silently apply whitespace
+ /// normalisation; warn.
+ /// - `skip`: leave the file untouched; warn.
+ /// - `error`: leave the file untouched; fail the run.
+        #[clap(long, value_name = "MODE")]
+        on_parse_error: Option<Text>,
+ /// Language-feature overrides (applied on top of verum.toml).
+        #[clap(flatten)]
+        feature_overrides: feature_overrides::LanguageFeatureOverrides,
+    },
+
+    /// Show version information
+    #[command(display_order = 604)]
+    Version {
+        #[clap(long)]
+        verbose: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum ArchCommands {
     /// Answer "what may the code at this path do?" — the inferred
@@ -2157,7 +2174,6 @@ enum ConfigCommands {
     },
 }
 
-/// `verum hooks <subcommand>` — manage git hooks for the project.
 #[derive(Subcommand)]
 enum CubicalSub {
  /// List every primitive with a one-line semantics summary.
@@ -3614,7 +3630,7 @@ fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()
             output_dir.as_ref().map(|s| s.as_str()),
             allow_empty,
         ),
-        Commands::Fmt {
+        Commands::LocalVerbose(LocalVerboseCommands::Fmt {
             check,
             verbose,
             stdin,
@@ -3622,7 +3638,7 @@ fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()
             threads,
             on_parse_error,
             feature_overrides,
-        } => {
+        }) => {
             feature_overrides::install(feature_overrides);
             let parse_policy = match on_parse_error {
                 Some(t) => Some(commands::fmt::OnParseError::parse(t.as_str()).ok_or_else(
@@ -3844,7 +3860,9 @@ fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()
                 workspace, port, codex, proof, verum,
             }, commands::lsp::release_library()?, agy, options)).map_err(|e| CliError::Custom(e.to_string()))
         },
-        Commands::Version { verbose } => commands::version::execute(verbose),
+        Commands::LocalVerbose(LocalVerboseCommands::Version { verbose }) => {
+            commands::version::execute(verbose)
+        }
         Commands::VbcVersion { archive, raw, dump_fn, string, find_strings } => match (dump_fn, string, find_strings) {
             (_, _, Some(text)) => commands::vbc_version::find_strings(&archive, &text),
             (_, Some(id), None) => commands::vbc_version::resolve_string(&archive, id),

@@ -71,7 +71,7 @@ impl RunRoute {
     }
 }
 
-/// Observers have no say in tier selection or cache eligibility.
+// Observers have no say in tier selection or cache eligibility.
 #[derive(Debug, Default, clap::Args)]
 pub struct RunObservation {
     /// Show timings and the actual execution route on stderr.
