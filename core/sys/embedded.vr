@@ -65,18 +65,32 @@ implement BumpAllocator {
     /// Allocate `size` bytes with the given alignment.
     ///
 
-    /// Returns the aligned pointer, or 0 if the allocator is exhausted.
-    /// Alignment must be a power of two.
+    /// Returns 0 without advancing the cursor if the request is empty,
+    /// misaligned, out of space, or outside the target data address space.
+    /// Alignment must be a positive power of two. Address zero signals failure.
     public fn alloc(&mut self, size: Int, align: Int) -> Int {
-        // Align the current offset up to the requested alignment
-        let mask = align - 1;
-        let aligned_offset = (self.offset + mask) & (~mask);
-        let new_offset = aligned_offset + size;
-        if new_offset > self.capacity {
-            return 0;  // Out of memory
+        if size <= 0 || align <= 0 || self.buffer_ptr <= 0 || self.offset < 0 {
+            return 0;
         }
-        self.offset = new_offset;
-        self.buffer_ptr + aligned_offset
+        let mask = align - 1;
+        if (align & mask) != 0 || self.offset >= self.capacity {
+            return 0;
+        }
+
+        // Validate the last byte. A buffer can end exactly at the top of
+        // memory, where the address one past its end is unrepresentable.
+        let limit: Int = if USize.BITS < Int.BITS { USize.MAX as Int } else { Int.MAX };
+        if self.buffer_ptr > limit || self.capacity - 1 > limit - self.buffer_ptr {
+            return 0;
+        }
+        let address = self.buffer_ptr + self.offset;
+        let padding = (-address) & mask;
+        let available = self.capacity - self.offset;
+        if padding > available || size > available - padding {
+            return 0;
+        }
+        self.offset = self.offset + padding + size;
+        address + padding
     }
 
     /// Reset the allocator, freeing all allocations at once.
