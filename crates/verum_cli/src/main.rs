@@ -76,7 +76,7 @@ QUICK START
     verum new my_project --profile application   Create a new project
     verum build                                  Build the current project
     verum run                                    Build and run the current project
-    verum run file.vr                            Run a single file (AOT by default)
+    verum run file.vr                            Run a single file (interpreter by default)
     verum run --interp file.vr                   Run via interpreter
     verum check file.vr                          Type-check without building
     verum studio .                              Open the graphical workspace
@@ -401,9 +401,8 @@ enum Commands {
         aot: bool,
         #[clap(short, long)]
         release: bool,
- /// Show compilation phase timings
-        #[clap(long)]
-        timings: bool,
+        #[clap(flatten)]
+        observation: tier::RunObservation,
         #[clap(last = true)]
         args: Vec<String>,
 
@@ -776,9 +775,8 @@ enum Commands {
         agent: bool,
     },
 
-    /// Judge tier identity: run a program under BOTH tiers
-    /// (interpreter and AOT) and refuse to call different answers
-    /// anything but a defect. Exit 3 on divergence.
+    /// Run the program twice (interpreter and AOT) and compare raw stdout.
+    /// Exit 3 if either execution fails or the outputs differ.
     #[command(name = "diff-tiers", display_order = 607)]
     DiffTiers {
         /// The `.vr` program to judge.
@@ -2855,8 +2853,11 @@ fn command_may_use_llvm(command: Option<&Commands>) -> bool {
             if *interp {
                 return false;
             }
-            if *aot || feature_overrides.tier.as_deref() == Some("aot") {
+            if *aot {
                 return true;
+            }
+            if let Some(selector) = feature_overrides.tier.as_deref() {
+                return selector == "aot";
             }
             // Single-file / eval / stdin runs default to Tier-0 interpreter;
             // only directory/project runs may resolve an AOT manifest tier.
@@ -2987,7 +2988,7 @@ fn main_inner() {
         stdin_filepath: None,
         interp: false,
         aot,
-        timings: false,
+        ref observation,
         ref args,
         ref feature_overrides,
         ref permission_flags,
@@ -2996,10 +2997,15 @@ fn main_inner() {
     }) = cli.command
         && path.as_str() != "-"
         && runtime_report.runtime_report.is_none()
-        && (aot || commands::file::script_frontmatter_requests_aot(path.as_str()))
+        && (aot || match feature_overrides.tier.as_deref() {
+            Some(selector) => selector == "aot",
+            None => commands::file::script_frontmatter_requests_aot(path.as_str()),
+        })
     {
         feature_overrides::install(feature_overrides.clone());
-        match commands::file::try_fast_exec_cached_aot(path.as_str(), args, permission_flags) {
+        match commands::file::try_fast_exec_cached_aot(
+            path.as_str(), args, permission_flags, observation,
+        ) {
             Ok(true) => process::exit(0),
             Ok(false) => {}
             Err(e) => {
@@ -3325,7 +3331,7 @@ fn run_command(cli: Cli) -> Result<()> {
             interp,
             aot,
             release,
-            timings,
+            observation,
             args,
             feature_overrides,
             permission_flags,
@@ -3382,7 +3388,7 @@ fn run_command(cli: Cli) -> Result<()> {
                         "eval",
                         source,
                         args_list,
-                        timings,
+                        &observation,
                         permission_flags.clone(),
                         report,
                     );
@@ -3398,7 +3404,7 @@ fn run_command(cli: Cli) -> Result<()> {
                     args_list,
                     false,
                     tier_num,
-                    timings,
+                    &observation,
                     permission_flags.clone(),
                     report,
                 );
@@ -3414,7 +3420,7 @@ fn run_command(cli: Cli) -> Result<()> {
                 if let Some(path) = stdin_filepath {
                     let report = runtime_report.request(buf.as_bytes(), false)?;
                     return commands::file::run_stdin_at(
-                        path, buf, args_list, timings, permission_flags, report,
+                        path, buf, args_list, &observation, permission_flags, report,
                         stdin_mode.unwrap_or(verum_common::source_mode::SourceMode::Script),
                     );
                 }
@@ -3427,7 +3433,7 @@ fn run_command(cli: Cli) -> Result<()> {
                         "stdin",
                         buf,
                         args_list,
-                        timings,
+                        &observation,
                         permission_flags.clone(),
                         report,
                     );
@@ -3443,7 +3449,7 @@ fn run_command(cli: Cli) -> Result<()> {
                     args_list,
                     false,
                     tier_num,
-                    timings,
+                    &observation,
                     permission_flags.clone(),
                     report,
                 );
@@ -3473,7 +3479,7 @@ fn run_command(cli: Cli) -> Result<()> {
                         args_list,
                         false,
                         tier_num,
-                        timings,
+                        &observation,
                         permission_flags,
                         report,
                     )
@@ -3484,7 +3490,7 @@ fn run_command(cli: Cli) -> Result<()> {
                             "Runtime diagnostics currently require a source file, stdin or expression".into(),
                         ));
                     }
-                    commands::run::execute(tier_num, None, release, None, None, args_list)
+                    commands::run::execute(tier_num, None, release, None, None, args_list, &observation)
                 }
             }
         }

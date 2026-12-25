@@ -217,6 +217,19 @@ impl From<serde_json::Error> for CliError {
 }
 
 impl CliError {
+    /// The interpreter driver also parses and checks the program. Preserve
+    /// compiler diagnostics at the CLI boundary, including on a cache miss.
+    pub(crate) fn interpreter_failure(
+        session: &verum_compiler::Session,
+        error: anyhow::Error,
+    ) -> Self {
+        if session.has_errors() {
+            Self::CompilationFailed(error.to_string())
+        } else {
+            Self::RuntimeError(error.to_string())
+        }
+    }
+
     pub fn custom(msg: impl Into<String>) -> Self {
         CliError::Custom(msg.into())
     }

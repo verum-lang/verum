@@ -11,6 +11,70 @@ use verum_vbc::{
     types::{TypeId, TypeRef},
 };
 
+// Both policies can compile this source. A hit under the opposite policy
+// would skip its safety gate. Two spellings of the same effective restriction
+// must share a key, while each distinct policy must get its own warm hit.
+#[test]
+fn interpreter_cache_separates_effective_language_features() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        root.path().join("feature.vr"),
+        "fn main() { print(\"hello\"); }\n",
+    )
+    .unwrap();
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_verum"))
+            .args(["run", "--interp"])
+            .args(flags)
+            .arg("feature.vr")
+            .current_dir(root.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let check = |flags: &[&str], hit: bool| {
+        let output = run(flags);
+        assert!(output.status.success(), "{flags:?}: {output:?}");
+        assert_eq!(std::str::from_utf8(&output.stdout).unwrap().trim(), "hello");
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        assert_eq!(stderr.contains("(cached VBC)"), hit, "{flags:?}: {output:?}");
+        assert_eq!(stderr.contains("(interpreter)"), !hit, "{flags:?}: {output:?}");
+    };
+    let permissive = ["-Z", "safety.unsafe_allowed=true"];
+    let strict = ["-Z", "safety.unsafe_allowed=false"];
+    check(&permissive, false);
+    check(&permissive, true);
+    check(&strict, false);
+    check(&["--no-unsafe"], true);
+    check(&permissive, true);
+    check(&strict, true);
+
+    // The same rejected declaration must still be rejected after another
+    // invocation compiled it successfully with a more permissive policy.
+    std::fs::write(
+        root.path().join("feature.vr"),
+        "unsafe fn gated() {} fn main() { print(\"hello\"); }\n",
+    )
+    .unwrap();
+    let rejected = || {
+        let output = run(&strict);
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(stderr.contains("safety gate rejected source"), "{output:?}");
+        assert!(stderr.contains("unsafe fn gated"), "{output:?}");
+        assert!(!stderr.contains("(cached VBC)"), "{output:?}");
+    };
+    rejected();
+    check(&permissive, false);
+    rejected();
+}
+
 // A well-formed current module with a new operation. Rewriting only the
 // minor revision leaves both hashes valid, isolating instruction validation.
 fn previous_revision_with_new_operation() -> verum_common::List<u8> {

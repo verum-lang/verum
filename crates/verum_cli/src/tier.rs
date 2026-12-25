@@ -13,6 +13,8 @@
 //! tier; file/eval/stdin default to interpretation, and `bench` to AOT.
 
 use crate::error::{CliError, Result};
+use std::path::PathBuf;
+use std::time::Instant;
 use verum_common::Text;
 
 /// Execution tier.
@@ -30,6 +32,95 @@ impl Tier {
             Tier::Interpret => "interpret",
             Tier::Aot => "aot",
         }
+    }
+}
+
+/// An observed execution boundary, independent of the requested selector.
+/// The native routes hand off to the executable. Only its exit status can
+/// establish that it ran successfully.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunRoute {
+    Interpreter,
+    CachedVbc,
+    CompiledAot,
+    CachedAot,
+    FastCachedAot,
+    ProjectInterpreter,
+    ProjectAot,
+}
+
+impl RunRoute {
+    pub fn tier(self) -> Tier {
+        match self {
+            Self::Interpreter | Self::CachedVbc | Self::ProjectInterpreter => Tier::Interpret,
+            Self::CompiledAot | Self::CachedAot | Self::FastCachedAot | Self::ProjectAot => {
+                Tier::Aot
+            }
+        }
+    }
+
+    fn scope(self) -> &'static str {
+        match self {
+            Self::FastCachedAot => "script lookup to native handoff, before LLVM initialization",
+            Self::CompiledAot | Self::CachedAot => "file preparation to native handoff",
+            Self::ProjectAot => "project preparation to native handoff",
+            Self::Interpreter | Self::CachedVbc => "script preparation through VM execution",
+            Self::ProjectInterpreter => "project preparation through VM execution",
+        }
+    }
+}
+
+/// Observers have no say in tier selection or cache eligibility.
+#[derive(Debug, Default, clap::Args)]
+pub struct RunObservation {
+    /// Show timings and the actual execution route on stderr.
+    #[arg(long)]
+    pub timings: bool,
+    /// Private, fresh channel for the diff-tiers parent. Keep both program
+    /// streams free of machine markers, even across an exec on Unix.
+    #[arg(long, hide = true)]
+    execution_receipt: Option<PathBuf>,
+}
+
+impl RunObservation {
+    pub fn with_timings(timings: bool) -> Self {
+        Self {
+            timings,
+            ..Self::default()
+        }
+    }
+
+    pub fn start(&self) -> RunClock<'_> {
+        RunClock {
+            observation: self,
+            start: self.timings.then(Instant::now),
+        }
+    }
+}
+
+pub struct RunClock<'a> {
+    observation: &'a RunObservation,
+    start: Option<Instant>,
+}
+
+impl RunClock<'_> {
+    pub fn finish(self, route: RunRoute) -> Result<()> {
+        if let Some(start) = self.start {
+            eprintln!(
+                "  Run route {route:?} ({}) {:.3} ms",
+                route.scope(),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        if let Some(path) = &self.observation.execution_receipt {
+            let file = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            serde_json::to_writer(file, &route)?;
+        }
+        Ok(())
     }
 }
 

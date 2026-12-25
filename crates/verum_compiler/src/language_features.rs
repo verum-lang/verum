@@ -16,6 +16,7 @@
 //! (e.g., refinement types require some form of verification) so invalid
 //! configurations are caught once, centrally, before any phase runs.
 
+use serde::Serialize;
 use verum_common::Text;
 
 /// Full set of language feature flags consumed by the compiler.
@@ -24,7 +25,7 @@ use verum_common::Text;
 /// [protocols] / [context] / [safety] / [test] / [debug]` sections of
 /// `verum.toml`. Changes here must be mirrored on the CLI side
 /// (`verum_cli::config`) and in the documentation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct LanguageFeatures {
     pub types: TypesFeatures,
     pub runtime: RuntimeFeatures,
@@ -38,7 +39,7 @@ pub struct LanguageFeatures {
 }
 
 /// Type-system feature flags (`[types]` section).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TypesFeatures {
     pub dependent: bool,
     pub refinement: bool,
@@ -52,7 +53,7 @@ pub struct TypesFeatures {
 }
 
 /// Runtime feature flags (`[runtime]` section).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RuntimeFeatures {
     pub cbgr_mode: Text,
     pub async_scheduler: Text,
@@ -65,7 +66,7 @@ pub struct RuntimeFeatures {
 }
 
 /// Codegen feature flags (`[codegen]` section).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CodegenFeatures {
     pub tier: Text,
     pub mlir_gpu: bool,
@@ -79,7 +80,7 @@ pub struct CodegenFeatures {
 }
 
 /// Metaprogramming feature flags (`[meta]` section).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MetaFeatures {
     pub compile_time_functions: bool,
     pub quote_syntax: bool,
@@ -90,7 +91,7 @@ pub struct MetaFeatures {
 }
 
 /// Protocol-system feature flags (`[protocols]` section).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ProtocolsFeatures {
     pub coherence: Text,
     pub resolution_strategy: Text,
@@ -101,7 +102,7 @@ pub struct ProtocolsFeatures {
 }
 
 /// Context-system / DI feature flags (`[context]` section).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ContextFeatures {
     pub enabled: bool,
     pub unresolved_policy: Text,
@@ -110,7 +111,7 @@ pub struct ContextFeatures {
 }
 
 /// Safety-constraint feature flags (`[safety]` section).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SafetyFeatures {
     pub unsafe_allowed: bool,
     pub ffi: bool,
@@ -121,7 +122,7 @@ pub struct SafetyFeatures {
 }
 
 /// Test-harness feature flags (`[test]` section).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TestFeatures {
     pub differential: bool,
     pub property_testing: bool,
@@ -134,7 +135,7 @@ pub struct TestFeatures {
 }
 
 /// Debug / DAP feature flags (`[debug]` section).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DebugFeatures {
     pub dap_enabled: bool,
     pub step_granularity: Text,
@@ -368,6 +369,17 @@ fn closest_match(provided: &str, allowed: &[&'static str]) -> Option<&'static st
 }
 
 impl LanguageFeatures {
+    /// Identity of the effective settings after applying manifest and CLI overrides.
+    /// The schema contains ordered structs of scalar fields only. Serialize directly
+    /// into the hash so new fields participate automatically, without a Debug string.
+    /// Any future unordered collection must supply a canonical serializer.
+    pub fn cache_digest(&self) -> serde_json::Result<blake3::Hash> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"verum-language-features-v1\0");
+        serde_json::to_writer(&mut hash, self)?;
+        Ok(hash.finalize())
+    }
+
     /// Validate consistency of feature flags. Errors surface the offending
     /// section and field, suitable for direct display to the user.
     ///

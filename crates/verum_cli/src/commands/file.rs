@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use verum_common::{List, Text};
 
 use crate::error::CliError;
+use crate::tier::{RunObservation, RunRoute};
 use crate::ui;
 
 use verum_compiler::{
@@ -265,7 +266,9 @@ pub fn run_with_tier_and_flags(
     timings: bool,
     permission_flags: crate::script::permission_flags::PermissionFlags,
 ) -> Result<(), CliError> {
-    run_with_observation(file, args, skip_verify, tier, timings, permission_flags, None)
+    run_with_observation(
+        file, args, skip_verify, tier, &RunObservation::with_timings(timings), permission_flags, None,
+    )
 }
 
 /// Execute an inline script (`verum -e` or `verum -` stdin) purely in-memory
@@ -276,7 +279,7 @@ pub fn run_inline_script(
     label: &str,
     source: String,
     args: List<Text>,
-    timings: bool,
+    observation: &RunObservation,
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
 ) -> Result<(), CliError> {
@@ -291,7 +294,7 @@ pub fn run_inline_script(
         &virtual_path,
         options,
         args,
-        timings,
+        observation,
         permission_flags,
         runtime_report,
         Some(source),
@@ -304,7 +307,7 @@ pub fn run_stdin_at(
     path: PathBuf,
     source: String,
     args: List<Text>,
-    timings: bool,
+    observation: &RunObservation,
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
     source_mode: verum_common::source_mode::SourceMode,
@@ -325,7 +328,7 @@ pub fn run_stdin_at(
         &input,
         options,
         args,
-        timings,
+        observation,
         permission_flags,
         runtime_report,
         Some(source),
@@ -370,45 +373,30 @@ pub fn try_fast_exec_cached_aot(
     file: &str,
     args: &[String],
     permission_flags: &crate::script::permission_flags::PermissionFlags,
+    observation: &RunObservation,
 ) -> Result<bool, CliError> {
+    let clock = observation.start();
     let input = PathBuf::from(file);
     if !input.is_file() || !is_script_shaped(&input) || is_ephemeral_temp_script(&input) {
         return Ok(false);
     }
     let profile = peek_script_profile(&input);
-    let verify_mode = match profile.as_ref().and_then(|p| p.verify.as_deref()) {
-        Some(v) => parse_verify_mode(v)?.0,
-        None => VerifyMode::Auto,
+    let (verify_mode, verify_strategy) = match profile.as_ref().and_then(|p| p.verify.as_deref()) {
+        Some(v) => parse_verify_mode(v)?,
+        None => (VerifyMode::Auto, VerifyStrategy::default()),
     };
     let opt_level = profile.as_ref().and_then(|p| p.opt_level).unwrap_or(2).min(3);
     let language_features = crate::feature_overrides::source_features(&input)?;
-    let canonical = input.canonicalize().or_else(|_| std::path::absolute(&input))?;
-    let manifest = CompilationPipeline::source_project_manifest(&canonical);
-    let mut aot_flags = aot_cache_flag_inputs(verify_mode, opt_level, &language_features);
-    aot_flags.push(format!(
-        "file-entry={}",
-        hex::encode(canonical.as_os_str().as_encoded_bytes())
-    ));
-    if let Some(path) = &manifest {
-        aot_flags.push(format!(
-            "project-manifest={}:{}",
-            hex::encode(path.as_os_str().as_encoded_bytes()),
-            crate::script::cache::dep_hash(&std::fs::read(path)?),
-        ));
-    }
-    aot_flags.push(format!(
-        "stdlib={}",
-        verum_compiler::embedded_stdlib_vbc::resolved_stdlib_identity()
-    ));
-    use crate::script::context::{ScriptContext, ScriptContextOptions};
-    let Ok(script_ctx) = ScriptContext::from_path(
+    let (context, _) = script_context_options(
         &input,
-        &ScriptContextOptions {
-            flags: permission_flags.clone(),
-            compiler_version: env!("CARGO_PKG_VERSION").to_string(),
-            extra_cache_flags: aot_flags,
-        },
-    ) else {
+        permission_flags,
+        ScriptCacheInput::Native,
+        verify_mode,
+        verify_strategy,
+        opt_level,
+        &language_features,
+    )?;
+    let Ok(script_ctx) = crate::script::context::ScriptContext::from_path(&input, &context) else {
         return Ok(false);
     };
     if let Some(fm) = script_ctx.frontmatter.as_ref() {
@@ -436,6 +424,7 @@ pub fn try_fast_exec_cached_aot(
         ui::status("Running", &format!("`{}` (cached AOT)", cached.display()));
     }
     let args_list: List<Text> = args.iter().map(|s| s.clone().into()).collect();
+    clock.finish(RunRoute::FastCachedAot)?;
     exec_native_binary(&cached, &args_list, true)?;
     Ok(true)
 }
@@ -445,7 +434,7 @@ pub fn run_with_observation(
     args: List<Text>,
     skip_verify: bool,
     tier: Option<u8>,
-    timings: bool,
+    observation: &RunObservation,
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
 ) -> Result<(), CliError> {
@@ -508,10 +497,11 @@ pub fn run_with_observation(
             };
 
             run_script_interpreted(
-                &input, options, args, timings, permission_flags, runtime_report, None,
+                &input, options, args, observation, permission_flags, runtime_report, None,
             )?;
         }
         1 => {
+            let clock = observation.start();
             // Tier 1: AOT compilation to native binary then execute.
             // Mode is content-driven (shebang or `// /// script` autodetect).
             let verify_mode = profile_verify_mode;
@@ -520,38 +510,17 @@ pub fn run_with_observation(
             // persistent native-binary cache (including transitive mounted
             // dependencies) BEFORE any network dependency resolution, and
             // on cache hit `exec()` directly into the cached binary.
-            let canonical = input.canonicalize().or_else(|_| std::path::absolute(&input))?;
-            let manifest = CompilationPipeline::source_project_manifest(&canonical);
-            let mut aot_flags =
-                aot_cache_flag_inputs(verify_mode, profile_opt_level, &language_features);
-            aot_flags.push(format!(
-                "file-entry={}",
-                hex::encode(canonical.as_os_str().as_encoded_bytes())
-            ));
-            if let Some(path) = &manifest {
-                aot_flags.push(format!(
-                    "project-manifest={}:{}",
-                    hex::encode(path.as_os_str().as_encoded_bytes()),
-                    crate::script::cache::dep_hash(&std::fs::read(path)?),
-                ));
-            }
-            aot_flags.push(format!(
-                "stdlib={}",
-                verum_compiler::embedded_stdlib_vbc::resolved_stdlib_identity()
-            ));
-
-            let script_ctx = {
-                use crate::script::context::{ScriptContext, ScriptContextOptions};
-                ScriptContext::from_path(
-                    &input,
-                    &ScriptContextOptions {
-                        flags: permission_flags.clone(),
-                        compiler_version: env!("CARGO_PKG_VERSION").to_string(),
-                        extra_cache_flags: aot_flags,
-                    },
-                )
-                .map_err(|e| CliError::Custom(format!("script context: {e}")))?
-            };
+            let (context, _) = script_context_options(
+                &input,
+                &permission_flags,
+                ScriptCacheInput::Native,
+                verify_mode,
+                profile_verify_strategy,
+                profile_opt_level,
+                &language_features,
+            )?;
+            let script_ctx = crate::script::context::ScriptContext::from_path(&input, &context)
+                .map_err(|e| CliError::Custom(format!("script context: {e}")))?;
             if let Some(fm) = script_ctx.frontmatter.as_ref() {
                 check_frontmatter_version(fm)?;
             }
@@ -573,6 +542,7 @@ pub fn run_with_observation(
                     if ui::is_verbose() {
                         ui::status("Running", &format!("`{}` (cached AOT)", cached.display()));
                     }
+                    clock.finish(RunRoute::CachedAot)?;
                     return exec_native_binary(&cached, &args, true);
                 }
                 Some(script_ctx.cache_key)
@@ -613,7 +583,7 @@ pub fn run_with_observation(
 
             match pipeline.run_native_compilation() {
                 Ok(executable) => {
-                    if timings {
+                    if observation.timings {
                         print_phase_timings(&session);
                     }
 
@@ -637,6 +607,7 @@ pub fn run_with_observation(
                         ui::status("Running", &format!("`{}`", executable.display()));
                     }
 
+                    clock.finish(RunRoute::CompiledAot)?;
                     exec_native_binary(&executable, &args, !is_temp_script)?;
                 }
                 Err(aot_err) => {
@@ -869,46 +840,28 @@ fn run_script_interpreted(
     input: &std::path::Path,
     mut options: CompilerOptions,
     args: List<Text>,
-    timings: bool,
+    observation: &RunObservation,
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
     stdin_source: Option<String>,
 ) -> Result<(), CliError> {
     use crate::script::cache::ScriptCache;
-    use crate::script::context::{ScriptContext, ScriptContextOptions};
+    use crate::script::context::ScriptContext;
 
-    // Stable cache-key contributors include the CLI permission
-    // flags so a `--allow-net` run doesn't reuse a `--deny-all` run's
-    // cached VBC. (Cache content is identical, but conservative —
-    // future codegen-emitted permission asserts will encode the
-    // resolved set into the bytecode.)
-    let mut extra_flags = cache_flag_inputs(&options);
-    // Byte-identical files can select different project declarations and
-    // different sibling bodies. Bind the key to the requested source and
-    // its manifest, including renames that leave every source byte intact.
+    let clock = observation.start();
     let in_memory = stdin_source.is_some();
-    let canonical = input.canonicalize().or_else(|_| std::path::absolute(input))?;
-    let manifest = CompilationPipeline::source_project_manifest(&canonical);
-    let kind = if in_memory { "stdin" } else { "file" };
-    extra_flags.push(format!(
-        "{kind}-entry={}",
-        hex::encode(canonical.as_os_str().as_encoded_bytes())
-    ));
-    if let Some(path) = &manifest {
-        extra_flags.push(format!(
-            "project-manifest={}:{}",
-            hex::encode(path.as_os_str().as_encoded_bytes()),
-            crate::script::cache::dep_hash(&std::fs::read(path)?),
-        ));
-    }
-    // T0523: the stdlib the script will execute against is a cache-key
-    // contributor — without it, editing core/ and rerunning the SAME
-    // script executed bytecode compiled against the OLD stdlib and
-    // reported green (the false-green A/B loop).
-    extra_flags.push(format!(
-        "stdlib={}",
-        verum_compiler::embedded_stdlib_vbc::resolved_stdlib_identity()
-    ));
+    let (ctx_opts, manifest) = script_context_options(
+        input,
+        &permission_flags,
+        ScriptCacheInput::Interpreted {
+            in_memory,
+            script_mode: options.script_mode,
+        },
+        options.verify_mode,
+        options.verify_strategy,
+        options.optimization_level,
+        &options.language_features,
+    )?;
     // Adjacent honesty (same finding): VERUM_CORE_PATH does NOT drive
     // `verum run` — the embedded archive stays authoritative unless
     // VERUM_STDLIB_PATH points at a core/ SOURCE tree. Say so instead of
@@ -922,11 +875,6 @@ fn run_script_interpreted(
     }
     // 1. Build the ScriptContext: read source, hash, extract+validate
     //  frontmatter, merge CLI permission flags, compute cache key.
-    let ctx_opts = ScriptContextOptions {
-        flags: permission_flags.clone(),
-        compiler_version: env!("CARGO_PKG_VERSION").to_string(),
-        extra_cache_flags: extra_flags,
-    };
     let ctx = match stdin_source {
         Some(source) => ScriptContext::from_source(input, source.into_bytes(), &ctx_opts),
         None => ScriptContext::from_path(input, &ctx_opts),
@@ -1046,8 +994,9 @@ fn run_script_interpreted(
             ui::status("Running", &format!("{} (cached VBC)", input.display()));
         }
         let exit_code = execute_cached_vbc(
-            session, args, module, project_file, timings, runtime_report,
+            session, args, module, project_file, observation.timings, runtime_report,
         )?;
+        clock.finish(RunRoute::CachedVbc)?;
         drop(_source_snapshots);
         if let Some(code) = exit_code {
             std::process::exit(code);
@@ -1068,10 +1017,11 @@ fn run_script_interpreted(
     if let Err(error) = &reported {
         ui::warn(&format!("Runtime report: {error}"));
     }
-    result.map_err(|e| CliError::RuntimeError(e.to_string()))?;
+    result.map_err(|e| CliError::interpreter_failure(&session, e))?;
     reported?;
+    clock.finish(RunRoute::Interpreter)?;
 
-    if timings {
+    if observation.timings {
         print_phase_timings(&session);
     }
 
@@ -1162,7 +1112,7 @@ fn execute_cached_vbc(
     if let Err(error) = &reported {
         ui::warn(&format!("Runtime report: {error}"));
     }
-    result.map_err(|e| CliError::RuntimeError(e.to_string()))?;
+    result.map_err(|e| CliError::interpreter_failure(&session, e))?;
     reported?;
     if timings {
         print_phase_timings(&session);
@@ -1975,26 +1925,73 @@ fn is_ephemeral_temp_script(path: &std::path::Path) -> bool {
         && path.parent().is_some_and(|p| p == std::env::temp_dir())
 }
 
-/// Cache-key contributors specific to the AOT script-binary cache.
-/// Identical `(source, compiler, flags, features)` tuples produce
-/// equivalent AOT binaries on the same target; any change in verify mode,
-/// optimization level, or `-Z` language features must produce a distinct key.
-fn aot_cache_flag_inputs(
+enum ScriptCacheInput {
+    Native,
+    Interpreted { in_memory: bool, script_mode: bool },
+}
+
+/// AOT preflight, native compilation and interpretation must bind the same
+/// effective settings. ScriptContext adds the source, toolchain and grants.
+/// Return the manifest used for identity so the VM selects the same project.
+fn script_context_options(
+    input: &std::path::Path,
+    permissions: &crate::script::permission_flags::PermissionFlags,
+    kind: ScriptCacheInput,
     verify_mode: VerifyMode,
+    verify_strategy: VerifyStrategy,
     opt_level: u8,
-    language_features: &verum_compiler::language_features::LanguageFeatures,
-) -> Vec<String> {
-    let features_digest = crate::script::cache::dep_hash(
-        format!("{language_features:?}").as_bytes(),
-    );
-    vec![
-        "aot=1".to_string(),
+    features: &verum_compiler::language_features::LanguageFeatures,
+) -> Result<(crate::script::context::ScriptContextOptions, Option<PathBuf>), CliError> {
+    let strategy = match verify_strategy {
+        VerifyStrategy::Proof => "proof",
+        VerifyStrategy::Thorough => "thorough",
+        VerifyStrategy::Certified => "certified",
+    };
+    let mut extra_cache_flags = vec![
+        format!("verify={}", verify_mode.as_str()),
+        format!("strategy={strategy}"),
+        format!("opt={opt_level}"),
+        format!("features={}", features.cache_digest()?),
         format!("target={}", std::env::consts::ARCH),
         format!("os={}", std::env::consts::OS),
-        format!("verify={verify_mode:?}"),
-        format!("opt={opt_level}"),
-        format!("features={features_digest}"),
-    ]
+    ];
+    let origin = match kind {
+        ScriptCacheInput::Native => {
+            extra_cache_flags.push("aot=1".to_owned());
+            "file"
+        }
+        ScriptCacheInput::Interpreted { in_memory, script_mode } => {
+            extra_cache_flags.push(format!("script_mode={script_mode}"));
+            if in_memory { "stdin" } else { "file" }
+        }
+    };
+
+    // Byte-identical files can select different project declarations and
+    // different sibling bodies, including after a rename.
+    let canonical = input.canonicalize().or_else(|_| std::path::absolute(input))?;
+    extra_cache_flags.push(format!(
+        "{origin}-entry={}",
+        hex::encode(canonical.as_os_str().as_encoded_bytes())
+    ));
+    let manifest = CompilationPipeline::source_project_manifest(&canonical);
+    if let Some(path) = &manifest {
+        extra_cache_flags.push(format!(
+            "project-manifest={}:{}",
+            hex::encode(path.as_os_str().as_encoded_bytes()),
+            crate::script::cache::dep_hash(&std::fs::read(path)?),
+        ));
+    }
+    // T0523: a script cached against a different stdlib must miss.
+    extra_cache_flags.push(format!(
+        "stdlib={}",
+        verum_compiler::embedded_stdlib_vbc::resolved_stdlib_identity()
+    ));
+    let options = crate::script::context::ScriptContextOptions {
+        flags: permissions.clone(),
+        compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
+        extra_cache_flags,
+    };
+    Ok((options, manifest))
 }
 
 /// Resolve the AOT script-binary cache root: `~/.verum/script-aot-cache/`.
@@ -2129,18 +2126,6 @@ fn exec_native_binary(
         std::process::exit(exit_code);
     }
     Ok(())
-}
-
-/// Stable cache-key contributors derived from CompilerOptions.
-/// Order matters — cache keys are deterministic over this slice. Any
-/// option that affects the produced VBC bytes must show up here, or
-/// runs with different settings will share a cache entry incorrectly.
-fn cache_flag_inputs(opts: &CompilerOptions) -> Vec<String> {
-    vec![
-        format!("verify={:?}", opts.verify_mode),
-        format!("opt={}", opts.optimization_level),
-        format!("script_mode={}", opts.script_mode),
-    ]
 }
 
 /// Print compilation phase timings from session metrics

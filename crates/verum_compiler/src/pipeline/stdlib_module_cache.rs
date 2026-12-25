@@ -272,9 +272,7 @@ pub(super) fn compute_snapshot_digest(
     hash_str(&mut h, validation_mode);
     hash_bool(&mut h, std::env::var_os("VERUM_NO_CANONICAL_WRITER").is_some());
     hash_opt_str(&mut h, std::env::var("VERUM_META_ENGINE").ok().as_deref());
-    // Language features (deterministic Debug formatting covers all bool/Text/u32 fields).
-    let features_repr = format!("{language_features:?}");
-    hash_str(&mut h, &features_repr);
+    hash_bytes(&mut h, language_features.cache_digest()?.as_bytes());
 
     // Declaration interfaces (already canonical archive-member serialization).
     hash_u64(&mut h, declaration_interfaces.len() as u64);

@@ -15,6 +15,7 @@ use verum_common::{List, Text};
 
 use crate::config::{CompilationTier, Manifest};
 use crate::error::{CliError, Result};
+use crate::tier::{RunClock, RunObservation, RunRoute};
 use crate::ui;
 
 /// Execute the `verum run` command
@@ -25,7 +26,9 @@ pub fn execute(
     example: Option<Text>,
     bin: Option<Text>,
     args: List<Text>,
+    observation: &RunObservation,
 ) -> Result<()> {
+    let clock = observation.start();
     // Install the embedded scripting-engine compiler hook up front — on the
     // main thread, before any interpreter is created or run — so a host
     // program's very first `script_engine_eval` can never race the lazy
@@ -93,7 +96,7 @@ pub fn execute(
     // Tier 1 (AOT) builds first then exec's the binary.
     match compilation_tier {
         CompilationTier::Interpreter => {
-            run_vbc_interpreted(&manifest_dir, &manifest, mode, &bin_name, &args)
+            run_vbc_interpreted(&manifest_dir, &manifest, mode, &bin_name, &args, clock)
         }
         CompilationTier::Aot => {
             // Build first (only the AOT path needs a binary on disk).
@@ -121,7 +124,7 @@ pub fn execute(
                 verum_compiler::lint::LintConfig::default(),
                 false,      // smt_stats
             )?;
-            run_native(&manifest_dir, mode, &bin_name, &args)
+            run_native(&manifest_dir, mode, &bin_name, &args, clock)
         }
     }
 }
@@ -148,6 +151,7 @@ fn run_vbc_interpreted(
     _mode: &str,
     _bin_name: &Text,
     args: &[Text],
+    clock: RunClock<'_>,
 ) -> Result<()> {
     use verum_compiler::options::{CompilerOptions, VerifyMode};
     use verum_compiler::pipeline::CompilationPipeline;
@@ -189,17 +193,16 @@ fn run_vbc_interpreted(
     let mut session = Session::new(options);
     let installed_sources =
         crate::registry::installed::register(&mut session, manifest_dir, manifest)?;
-    let mut pipeline = CompilationPipeline::new_interpreter(&mut session);
 
     // Forward CLI args (List<Text>) to main() if its signature accepts them;
     // pipeline.phase_interpret_with_args handles the no-args fallback when
     // main() takes 0 parameters.
     let args_list: List<Text> = args.iter().cloned().collect();
 
-    pipeline
-        .run_interpreter(args_list)
-        .map_err(|e| CliError::Custom(format!("Runtime error: {}", e)))?;
+    let result = CompilationPipeline::new_interpreter(&mut session).run_interpreter(args_list);
+    result.map_err(|error| CliError::interpreter_failure(&session, error))?;
 
+    clock.finish(RunRoute::ProjectInterpreter)?;
     let elapsed = start.elapsed();
     ui::note(&format!("executed in {}", ui::format_duration(elapsed)));
 
@@ -218,7 +221,13 @@ fn run_vbc_interpreted(
 }
 
 /// Run native executable (Tier 1: AOT)
-fn run_native(manifest_dir: &PathBuf, mode: &str, bin_name: &Text, args: &[Text]) -> Result<()> {
+fn run_native(
+    manifest_dir: &PathBuf,
+    mode: &str,
+    bin_name: &Text,
+    args: &[Text],
+    clock: RunClock<'_>,
+) -> Result<()> {
     let exe_path = manifest_dir
         .join("target")
         .join(mode)
@@ -243,6 +252,7 @@ fn run_native(manifest_dir: &PathBuf, mode: &str, bin_name: &Text, args: &[Text]
         cmd.arg(arg.as_str());
     }
 
+    clock.finish(RunRoute::ProjectAot)?;
     let status = cmd.status().map_err(|e| {
         CliError::Custom(format!("Failed to execute {}: {}", exe_path.display(), e))
     })?;

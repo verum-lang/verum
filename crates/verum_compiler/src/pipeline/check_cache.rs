@@ -115,7 +115,7 @@ pub(super) fn compute_check_cache_key(
     hasher.update(format!("target_cpu={:?}\0", opts.target_cpu).as_bytes());
     hasher.update(format!("target_features={:?}\0", opts.target_features).as_bytes());
     hasher.update(format!("cfg={:?}\0", session.cfg_evaluator().config()).as_bytes());
-    hasher.update(format!("features={:?}\0", opts.language_features).as_bytes());
+    hasher.update(opts.language_features.cache_digest().ok()?.as_bytes());
 
     // Manifest bytes if present.
     if let Some(manifest) = manifest_path {

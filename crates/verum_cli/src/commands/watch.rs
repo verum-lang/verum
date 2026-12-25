@@ -211,6 +211,7 @@ fn watch_project(command: &str, clear: bool) -> Result<()> {
                 None,
                 None,
                 List::new(),
+                &crate::tier::RunObservation::default(),
             ),
             _ => {
                 ui::warn(&format!("Unknown command: {}", command));
