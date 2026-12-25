@@ -106,7 +106,8 @@ foreign-types-shared = { version = "0.3.1", optional = true }
 
 [dev-dependencies]
 verum_modules = { workspace = true }
-verum_types = { workspace = true }
+# Type-check VBC fixtures without pulling a solver into minimal interpreter tests.
+verum_types = { path = "../verum_types", default-features = false }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }
