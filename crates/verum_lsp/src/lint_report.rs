@@ -1,6 +1,5 @@
 //! Saved-source lint inspection shared by language clients and Studio's agent tools.
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -9,62 +8,7 @@ use std::{
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, process::Command};
-use tower_lsp::lsp_types::{
-    Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range, TextEdit,
-};
-use verum_common::{Maybe, Text};
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LintReport {
-    pub schema_version: u32,
-    pub files: Vec<LintDocument>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LintDocument {
-    pub path: PathBuf,
-    pub source_hash: String,
-    pub parsed: bool,
-    pub findings: Vec<Finding>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Finding {
-    pub rule: String,
-    pub severity: DiagnosticSeverity,
-    pub message: String,
-    /// Guidance for the reader. Only the edits carry machine-applicable changes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggestion: Maybe<Text>,
-    pub position: Option<Position>,
-    pub edits: Vec<TextEdit>,
-}
-
-impl Finding {
-    /// Keep a rule's advice once, even if it is also the entire diagnostic.
-    pub fn distinct_suggestion<'a>(message: &str, suggestion: Maybe<&'a str>) -> Maybe<&'a str> {
-        suggestion
-            .map(str::trim)
-            .filter(|text| !text.is_empty() && *text != message.trim())
-    }
-
-    pub fn diagnostic(&self) -> Diagnostic {
-        let start = self.position.unwrap_or(Position::new(0, 0));
-        let mut message = self.message.clone();
-        if let Some(hint) = Self::distinct_suggestion(&message, self.suggestion.as_deref()) {
-            message.push('\n');
-            message.push_str(hint);
-        }
-        Diagnostic {
-            range: Range::new(start, start),
-            severity: Some(self.severity),
-            code: Some(NumberOrString::String(self.rule.clone())),
-            source: Some("verum-lint".into()),
-            message,
-            ..Default::default()
-        }
-    }
-}
+pub use verum_common::lint_report::{Finding, LintDocument, LintReport};
 
 async fn bounded(
     pipe: impl tokio::io::AsyncRead + Unpin,
@@ -149,7 +93,7 @@ async fn run(binary: &Path, root: &Path, profile: Option<&str>) -> Result<LintRe
     let report: LintReport =
         serde_json::from_slice(&output).context("Invalid workspace lint report")?;
     ensure!(
-        report.schema_version == 1,
+        report.schema_version == LintReport::SCHEMA_VERSION,
         "Unsupported workspace lint schema {}",
         report.schema_version
     );

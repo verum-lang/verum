@@ -5,7 +5,7 @@
 //!
 //! - Byte offsets → Line/column positions
 //! - `Span` → `LineColSpan`
-//! - Verum spans → LSP Range/Position (when tower_lsp feature enabled)
+//! - Verum spans → LSP Range/Position (with the `lsp` feature)
 //!
 //! # Design Principles
 //!
@@ -185,13 +185,13 @@ pub fn span_to_line_col_span(span: Span, text: &str, file_name: &str) -> LineCol
     }
 }
 
-// LSP-specific utilities (only available with tower_lsp)
+// LSP-specific utilities (only available with the lsp feature)
 #[cfg(feature = "lsp")]
 pub mod lsp {
     use super::*;
 
     // Re-export LSP types for convenience
-    pub use tower_lsp::lsp_types::{Position, Range};
+    pub use lsp_types::{Position, Range};
 
     /// Convert byte offset to LSP Position (0-indexed).
     ///

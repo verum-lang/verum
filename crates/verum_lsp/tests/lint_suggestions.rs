@@ -45,3 +45,46 @@ fn guidance_preserves_the_original_lint_identity_and_utf16_location_without_edit
     assert_eq!(diagnostic.range, Range::new(point, point));
     assert_eq!(serde_json::to_value(&issue).unwrap(), snapshot);
 }
+
+#[test]
+fn inspection_v1_is_shared_by_the_producer_and_language_clients() {
+    use verum_common::{lint_report::LintReport, span_utils::lsp::offset_to_lsp_position};
+
+    let source = "// 🛠 TODO\r\n";
+    let offset = source.find("TODO").unwrap();
+    let expected = json!({
+        "schema_version": 1,
+        "files": [{
+            "path": "sample.vr",
+            "source_hash": "b3c63368baee55d3161e48629d88d422b130b764e7b6c53c32799d8d41003ba7",
+            "parsed": true,
+            "findings": [{
+                "rule": "todo-in-code",
+                "severity": 2,
+                "message": "Pending work",
+                "suggestion": "Describe the remaining work",
+                "position": {"line": 0, "character": 6},
+                "edits": [{
+                    "range": {
+                        "start": {"line": 0, "character": 6},
+                        "end": {"line": 0, "character": 10}
+                    },
+                    "newText": "NOTE"
+                }]
+            }]
+        }]
+    });
+    let report: LintReport = serde_json::from_value(expected.clone()).unwrap();
+    assert_eq!(report.schema_version, LintReport::SCHEMA_VERSION);
+    let finding: &Finding = &report.files[0].findings[0];
+    let start = offset_to_lsp_position(offset, source);
+    let end = offset_to_lsp_position(offset + "TODO".len(), source);
+    assert_eq!(finding.edits[0].range, Range::new(start, end));
+    let diagnostic: tower_lsp::lsp_types::Diagnostic = finding.diagnostic();
+    assert_eq!(diagnostic.range, Range::new(start, start));
+    assert_eq!(
+        diagnostic.message,
+        "Pending work\nDescribe the remaining work"
+    );
+    assert_eq!(serde_json::to_value(&report).unwrap(), expected);
+}

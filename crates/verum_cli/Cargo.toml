@@ -90,7 +90,7 @@ verum_verification = { workspace = true }
 verum_kernel = { workspace = true }
 verum_lexer = { workspace = true }
 verum_ast = { workspace = true }
-verum_common = { workspace = true }
+verum_common = { workspace = true, features = ["lsp"] }
 verum_lsp = { workspace = true }
 verum_diagnostics = { workspace = true }
 verum_dap = { workspace = true }

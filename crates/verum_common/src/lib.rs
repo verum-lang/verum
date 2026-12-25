@@ -180,6 +180,8 @@ pub mod shared; // Thread-safe reference counting (Shared<T>, Weak<T>)
 pub mod span;
 pub mod source_mode;
 pub mod span_utils;
+#[cfg(feature = "lsp")]
+pub mod lint_report;
 pub mod text_utf8; // UTF-8-safe primitives (clamp, prefix, truncate, word-bounds)
 pub mod to_text; // ToText trait for converting to Text
 pub mod type_level; // Unified type-level computation traits

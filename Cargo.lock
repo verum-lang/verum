@@ -4723,9 +4723,9 @@ dependencies = [
  "anyhow",
  "backtrace",
  "criterion 0.8.2",
+ "lsp-types",
  "proptest",
  "serde",
- "tower-lsp",
 ]
 
 [[package]]

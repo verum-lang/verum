@@ -3,8 +3,9 @@ use crate::commands::lint_engine::{self, CorpusCtx, CorpusFile};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use tower_lsp::lsp_types::{DiagnosticSeverity, Position, Range, TextEdit};
-use verum_lsp::lint_report::{Finding, LintDocument, LintReport};
+use verum_common::lint_report::{
+    DiagnosticSeverity, Finding, LintDocument, LintReport, Position, Range, TextEdit,
+};
 
 /// An inspection describes findings, coverage and exact edits. A process error
 /// means the inspection itself failed. No baseline, cache or source is written.
@@ -137,7 +138,7 @@ fn inspect_at(root: &Path, profile: Option<&str>) -> Result<LintReport> {
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(LintReport {
-        schema_version: 1,
+        schema_version: LintReport::SCHEMA_VERSION,
         files,
     })
 }

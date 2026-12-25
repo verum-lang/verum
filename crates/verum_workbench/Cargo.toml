@@ -8,7 +8,7 @@ description = "Local graphical workspace for Verum programs and proof evidence"
 
 [dependencies]
 verum_ast.workspace = true
-verum_common.workspace = true
+verum_common = { workspace = true, features = ["lsp"] }
 verum_diagnostics.workspace = true
 verum_error.workspace = true
 verum_fast_parser.workspace = true
