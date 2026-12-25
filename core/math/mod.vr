@@ -172,7 +172,8 @@ public module linalg;       // Vectors, matrices, BLAS
 // Layer 3: Numerical Analysis
 public module calculus;     // Integration, differentiation, ODEs
 
-// Layer 3 (continued): Random Numbers
+// Layer 3 (continued): Random vector samplers
+public module random_vec;
 
 // Layer 4: Tensor System
 public module tensor;       // N-dimensional arrays, static/dynamic shape
@@ -695,8 +696,6 @@ public mount .tensor.{
     DType,
     scaled_dot_product_attention,
 
-    // Data types
-    DType,
     // Shape types
     // Core tensor types
     Tensor,

@@ -102,6 +102,7 @@ public module exporter;
 public module processor;
 public module span;
 public module tracer;
+public module provider;
 public module propagation;
 
 // =============================================================================

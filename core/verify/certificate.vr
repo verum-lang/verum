@@ -29,7 +29,7 @@
 )
 module core.verify.certificate;
 
-let CERTIFICATE_SCHEMA_VERSION_MAX: Int = 1;
+public const CERTIFICATE_SCHEMA_VERSION_MAX: Int = 1;
 
 // Summary view of an SMT certificate.
 //
@@ -40,16 +40,16 @@ let CERTIFICATE_SCHEMA_VERSION_MAX: Int = 1;
 // backend / obligation_hash) uses this view. Constructing a
 // full certificate requires calling the kernel directly —
 // that's intentional, so user code can't forge trace bytes.
-type CertificateSummary is {
-    schema_version: Int,
-    backend: Text,
-    backend_version: Text,
-    obligation_hash: Text,
-    verum_version: Text,
-    created_at: Text,
+public type CertificateSummary is {
+    public schema_version: Int,
+    public backend: Text,
+    public backend_version: Text,
+    public obligation_hash: Text,
+    public verum_version: Text,
+    public created_at: Text,
     // Metadata key/value pairs. Not inspected by the kernel;
     // carries diagnostic context end-to-end.
-    metadata: List<(Text, Text)>,
+    public metadata: List<(Text, Text)>,
 };
 
 // Check that a certificate's schema version is within the
@@ -59,7 +59,7 @@ type CertificateSummary is {
 // Matches `verum_kernel.SmtCertificate.validate_schema` —
 // user libraries should call this before trusting a
 // certificate loaded from disk / received over the wire.
-fn validate_schema(cert: CertificateSummary) -> Bool {
+public fn validate_schema(cert: CertificateSummary) -> Bool {
     cert.schema_version >= 0
         && cert.schema_version <= CERTIFICATE_SCHEMA_VERSION_MAX
 }
@@ -70,7 +70,7 @@ fn validate_schema(cert: CertificateSummary) -> Bool {
 // Returns `Maybe.None` if the key is not present. The order of
 // metadata pairs is preserved from construction; if the same
 // key appears twice, the first occurrence wins.
-fn get_metadata(cert: CertificateSummary, key: Text) -> Maybe<Text> {
+public fn get_metadata(cert: CertificateSummary, key: Text) -> Maybe<Text> {
     for (k, v) in &cert.metadata {
         if k == key {
             return Maybe.Some(v.clone());
@@ -80,6 +80,6 @@ fn get_metadata(cert: CertificateSummary, key: Text) -> Maybe<Text> {
 }
 
 // Number of metadata entries.
-fn metadata_count(cert: CertificateSummary) -> Int {
+public fn metadata_count(cert: CertificateSummary) -> Int {
     cert.metadata.len()
 }

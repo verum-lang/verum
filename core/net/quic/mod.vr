@@ -60,7 +60,7 @@
 module core.net.quic;
 
 public module error;
-pub(in core.net.quic) module runtime;
+public(in core.net.quic) module runtime;
 public module connection;
 public module stream;
 

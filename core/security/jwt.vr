@@ -336,6 +336,18 @@ implement VerifyOptions {
     public fn new(allowed_algorithms: List<JwtAlgorithm>, now_unix: Int, clock_skew_sec: Int) -> VerifyOptions {
         VerifyOptions { allowed_algorithms, expected_iss: Maybe.None, expected_aud: Maybe.None, now_unix, clock_skew_sec }
     }
+
+    /// Require the `iss` claim to equal `iss`.
+    public fn with_iss(mut self, iss: Text) -> VerifyOptions {
+        self.expected_iss = Maybe.Some(iss);
+        self
+    }
+
+    /// Require the `aud` claim to match `aud`.
+    public fn with_aud(mut self, aud: Text) -> VerifyOptions {
+        self.expected_aud = Maybe.Some(aud);
+        self
+    }
 }
 
 implement JwtPayload {

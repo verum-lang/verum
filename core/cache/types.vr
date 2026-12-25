@@ -164,11 +164,16 @@ public type CacheBackend is protocol {
 // Higher-level helpers
 // =============================================================================
 
-/// Fetch a value, decoding it as Text. Returns TypeMismatch if the
-/// underlying value is not Text.
+/// Fetch a value, decoding it as Text. Accepts both `TextValue` and UTF-8
+/// `Bytes` (returned by wire-level adapters such as `RedisCacheAdapter`),
+/// returning `Encoding` on invalid UTF-8 and `TypeMismatch` for other kinds.
 pub async fn get_text<C: CacheBackend>(c: &C, key: &Text) -> Result<Maybe<Text>, CacheError> {
     match c.get(key).await? {
         Maybe.Some(CacheValue.TextValue(t)) => Result.Ok(Maybe.Some(t)),
+        Maybe.Some(CacheValue.Bytes(b)) => match Text.from_utf8(b.as_slice()) {
+            Result.Ok(t)  => Result.Ok(Maybe.Some(t)),
+            Result.Err(_) => Result.Err(CacheError.Encoding("cached bytes are not valid UTF-8".to_text())),
+        },
         Maybe.Some(other) => Result.Err(CacheError.TypeMismatch {
             expected: "TextValue".to_text(),
             found:    cache_value_kind(&other),

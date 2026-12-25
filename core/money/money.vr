@@ -167,6 +167,9 @@ implement Money {
     /// Borrow the exact amount in the currency's minor-unit precision.
     public fn amount(&self) -> &BigDecimal { &self.amount }
 
+    /// Borrow the ISO 4217 currency descriptor attached to this amount.
+    public fn currency(&self) -> &Currency { &self.currency }
+
     // -------------------------------------------------------------------------
     // Predicates
     // -------------------------------------------------------------------------

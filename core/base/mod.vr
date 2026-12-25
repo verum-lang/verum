@@ -367,9 +367,6 @@ public mount core.collections.set.{Set};
 // From text - string type (via module re-export)
 public mount core.text.text.{Text};
 
-// TypeId for type identification (defined in protocols.vr)
-public mount .protocols.TypeId;
-
 // Byte alias for UInt8 (common type)
 public type Byte is UInt8;
 

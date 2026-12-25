@@ -211,6 +211,22 @@ public type CoseHeaders is {
     kid: Maybe<List<Byte>>,
 };
 
+implement CoseHeaders {
+    /// Construct protected headers with the given COSE algorithm and no key ID.
+    public fn new(alg: CoseAlg) -> CoseHeaders {
+        CoseHeaders { alg, kid: Maybe.None }
+    }
+
+    /// Attach a COSE key identifier (`kid`, header label 4).
+    public fn with_kid(mut self, kid: List<Byte>) -> CoseHeaders {
+        self.kid = Maybe.Some(kid);
+        self
+    }
+
+    public fn alg(&self) -> CoseAlg { self.alg }
+    public fn kid(&self) -> &Maybe<List<Byte>> { &self.kid }
+}
+
 fn protected_header_bstr(h: &CoseHeaders) -> List<Byte> {
     // {1: <alg_id>, [4: <kid>]} as CBOR, then serialised to bstr.
     let mut entries: List<(CborValue, CborValue)> = [];

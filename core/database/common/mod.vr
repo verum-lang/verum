@@ -62,5 +62,7 @@ public module pool_impl;
 public module pool_supervisor;
 public module into_response;
 public module schema;
+public module schema_diff;
+public module migrations;
 public module check_codegen;
 public module copy_metrics;

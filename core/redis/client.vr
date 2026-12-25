@@ -118,6 +118,20 @@ pub fn redis_config_default() -> RedisConfig {
     }
 }
 
+implement RedisConfig {
+    public fn with_address(mut self, address: Text) -> RedisConfig { self.address = address; self }
+    public fn with_username(mut self, username: Text) -> RedisConfig { self.username = Maybe.Some(username); self }
+    public fn with_password(mut self, password: Text) -> RedisConfig { self.password = Maybe.Some(password); self }
+    public fn with_db(mut self, db: Int { >= 0, <= 15 }) -> RedisConfig { self.db = db; self }
+    public fn with_pool_size(mut self, pool_size: Int { >= 1, <= 1024 }) -> RedisConfig { self.pool_size = pool_size; self }
+    public fn with_command_timeout_ms(mut self, ms: Int { >= 1 }) -> RedisConfig { self.command_timeout_ms = ms; self }
+    public fn with_connect_timeout_ms(mut self, ms: Int { >= 1 }) -> RedisConfig { self.connect_timeout_ms = ms; self }
+    public fn with_tls(mut self, enabled: Bool) -> RedisConfig { self.tls = enabled; self }
+    public fn with_cluster_mode(mut self, enabled: Bool) -> RedisConfig { self.cluster_mode = enabled; self }
+    public fn with_client_name(mut self, name: Text) -> RedisConfig { self.client_name = Maybe.Some(name); self }
+    public fn address(&self) -> &Text { &self.address }
+}
+
 // =============================================================================
 // Client
 // =============================================================================

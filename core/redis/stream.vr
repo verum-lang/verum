@@ -55,6 +55,11 @@ public type StreamEntry is {
     fields: List<(Text, List<Byte>)>,
 };
 
+implement StreamEntry {
+    public fn id(&self) -> &Text { &self.id }
+    public fn fields(&self) -> &List<(Text, List<Byte>)> { &self.fields }
+}
+
 // =============================================================================
 // XADD
 // =============================================================================

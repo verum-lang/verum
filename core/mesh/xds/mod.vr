@@ -43,6 +43,7 @@ public mount .error.XdsError;
 public mount .types.TypeUrl;
 public mount .types.ResourceName;
 public mount .types.XdsNode as Node;
+public mount .types.AdsAuth;
 public mount .types.AdsConfig;
 
 public mount .resources.XdsListener as Listener;
@@ -50,8 +51,10 @@ public mount .resources.Cluster;
 public mount .resources.RouteConfiguration;
 public mount .resources.ClusterLoadAssignment;
 public mount .resources.XdsResource;
+public mount .resources.ParsedResource;
 
 public mount .client.AdsClient;
 public mount .client.XdsSubscription as Subscription;
 public mount .client.DiscoveryResponse;
 public mount .client.DiscoveryDelta;
+public mount .client.DiscoveryEvent;

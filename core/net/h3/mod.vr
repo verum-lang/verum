@@ -52,6 +52,9 @@ public module connection;
 public module client;
 public module server;
 public module priority;
+public module push;
+public module streaming;
+public module webtransport;
 
 // Re-exports — frame layer
 public mount .frame.{

@@ -15,18 +15,15 @@
 // Verum programs can:
 //
 
-//  1. Invoke verification at value level — `assert_verified!(x
-//  > 0)` checks at compile-time under `@verify(proof)`
-//  semantics.
-//  2. Carry verification-status witnesses in types —
-//  `Verified<T>` / `Proven<P>` annotations encode "this
-//  value has been proved to satisfy P".
-//  3. Query the current verification level / strategy — library
-//  code that should behave differently at proof-level vs
-//  runtime-level can branch on it.
-//  4. Attach verification directives at value-position —
-//  `@verify(strategy)` / `@trigger(pattern)` / `@logic`
-//  attributes composable from user code.
+//  1. Represent and compare the 12 gradual verification levels
+//  (`VerificationLevel` in `core.verify.level`).
+//  2. Evaluate proof attempts against configured strategies
+//  (`ProofAttempt`, `VerificationOutcome`, `evaluate_attempt`
+//  in `core.verify.attempt`).
+//  3. Validate and inspect SMT certificate envelopes
+//  (`CertificateSummary`, `validate_schema` in `core.verify.certificate`).
+//  4. Check AC/OC coherence certificates (`CoherenceCert`,
+//  `CoherenceVerdict`, `RoundTripWitness` in `core.verify.coherence`).
 //
 
 // Dependencies
@@ -53,6 +50,7 @@ public module attempt;
 public module certificate;
 public module coherence;
 public module kernel_soundness;
+public module kernel_v0;
 public module kernel_self_soundness;
 public module codegen_soundness;
 public module separation_soundness;

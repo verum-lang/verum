@@ -227,12 +227,10 @@ public module prelude {
     public mount super.IoError;
     public mount super.IoResult;
 
-    // Protocols
+    // Protocols (AsyncRead / AsyncWrite live in core.async.io_protocols)
     public mount super.Read;
     public mount super.Write;
     public mount super.BufRead;
-    public mount super.AsyncRead;
-    public mount super.AsyncWrite;
 
     // Types
     public mount super.File;

@@ -68,6 +68,8 @@ public module composite_registry;
 public module composite_introspect;
 public module replication_tracker;
 public module typed_row;
+public module row;
+public module migrations;
 public module pg_stmt_cache;
 public module pg_prepared_session;
 

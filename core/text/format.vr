@@ -106,11 +106,11 @@ public type WriteErrorKind is
     | Encoding;       // Encoding error
 
 implement WriteError {
-    fn io() -> WriteError {
+    public fn io() -> WriteError {
         WriteError { kind: Io }
     }
 
-    fn buffer_full() -> WriteError {
+    public fn buffer_full() -> WriteError {
         WriteError { kind: BufferFull }
     }
 }

@@ -61,6 +61,7 @@ module core.security;
 public module kdf {
     public module hkdf;
     public module pbkdf2;
+    public module argon2;
 }
 
 // SPIFFE workload identity (SVID + Workload API client).

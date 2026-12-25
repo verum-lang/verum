@@ -87,6 +87,7 @@ public mount .spec.{
     Arity, CommandSettings, ColorChoice, ErrorFormat,
     TopicSeparator, InvocationStyle, InteractivePolicy,
     CompletionSource, Example, DeprecationNote,
+    HandlerRef, RefinementHandle,
 };
 
 public mount .types.{
@@ -110,5 +111,5 @@ public mount .builder.{
 };
 
 public mount .runtime.{
-    App, dispatch,
+    App, HandlerContext, dispatch,
 };

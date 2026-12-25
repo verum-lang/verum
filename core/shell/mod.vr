@@ -95,6 +95,8 @@ public mount .exec.{
     run_with_cancel, sh_with_cancel,
 };
 
+public mount .command.ShellCommand;
+
 public mount .executor.{ Executor, ShellRetryPolicy };
 
 public mount .jobs.{

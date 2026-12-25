@@ -107,6 +107,8 @@ module core.archive;
 mount collections.{List, Map};
 mount base.{Result, Maybe, Text};
 
+public module tar;
+
 // Re-export the tar adapter so callers `mount core.archive.*` and have
 // it in scope.
 public mount archive.tar.{
@@ -140,6 +142,14 @@ public type ArchiveEntry is {
     /// File contents (only for RegularFile entries).
     content: List<Byte>,
 };
+
+implement ArchiveEntry {
+    public fn path(&self) -> &Text { &self.path }
+    public fn mode(&self) -> Int { self.mode }
+    public fn mtime(&self) -> Int { self.mtime }
+    public fn kind(&self) -> &ArchiveEntryKind { &self.kind }
+    public fn content(&self) -> &List<Byte> { &self.content }
+}
 
 public type ArchiveEntryKind is
       ArchiveRegularFile

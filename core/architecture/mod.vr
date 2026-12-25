@@ -63,12 +63,34 @@
 )
 module core.architecture;
 
-mount .types.{
+public module types;
+public module capability_ontology;
+public module anti_patterns;
+public module mtac;
+public module counterfactual;
+public module adjunction;
+public module yoneda;
+public module composition;
+public module corpus;
+public module phase;
+public module parse;
+
+public mount .types.{
+    Capability,
+    Boundary,
     Lifecycle,
     Foundation,
+    Tier,
     MsfsStratum,
+    CveClosure,
+    ModuleShape,
+    CapabilitySchema,
 };
-mount .anti_patterns.{
+public mount .capability_ontology.{
+    CapabilityRegistration,
+    ATS_V_CANONICAL_CAPABILITIES,
+};
+public mount .anti_patterns.{
     AntiPatternCode,
     Severity,
     AntiPatternViolation,
@@ -100,7 +122,7 @@ mount .anti_patterns.{
     kernel_arch_anchoring_overextension_check,
     kernel_arch_self_reference_check,
 };
-mount .composition.{
+public mount .composition.{
     CompositionResult,
     composition_result_is_composed,
     composition_result_tag,
@@ -108,7 +130,7 @@ mount .composition.{
     kernel_arch_composition_engine,
     kernel_arch_composition_associative,
 };
-mount .corpus.{
+public mount .corpus.{
     CorpusInvariant,
     CorpusViolation,
     CorpusReport,
@@ -120,7 +142,7 @@ mount .corpus.{
     corpus_report_is_load_bearing,
     kernel_arch_corpus_verify,
 };
-mount .phase.{
+public mount .phase.{
     ModuleArchResult,
     ArchPhaseReport,
     CompositionStep,
@@ -134,13 +156,13 @@ mount .phase.{
     composition_verification_is_load_bearing,
     kernel_arch_phase_orchestrator,
 };
-mount .parse.{
+public mount .parse.{
     ArchParseError,
     arch_parse_error_tag,
     arch_module_canonical_fields,
     arch_module_field_count_invariant,
 };
-mount .mtac.{
+public mount .mtac.{
     TimePoint,
     Decision,
     DecisionOption,
@@ -168,7 +190,7 @@ mount .mtac.{
     adjunction_mirror_symmetry,
     kernel_arch_mtac_calculus,
 };
-mount .counterfactual.{
+public mount .counterfactual.{
     ArchMetric,
     MetricValue,
     InvariantStatus,
@@ -185,7 +207,7 @@ mount .counterfactual.{
     empty_invariants_unstable_pin,
     kernel_arch_counterfactual_engine,
 };
-mount .adjunction.{
+public mount .adjunction.{
     CanonicalAdjunction,
     RefactoringDirection,
     Refactoring,
@@ -206,7 +228,7 @@ mount .adjunction.{
     empty_chain_rejected_pin,
     kernel_arch_adjunction_analyzer,
 };
-mount .yoneda.{
+public mount .yoneda.{
     ShapeObservation,
     AgreementStatus,
     ObserverAgreement,

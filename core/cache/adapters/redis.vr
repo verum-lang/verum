@@ -56,6 +56,11 @@ mount core.redis.commands as cmd;
 @derive(Debug)
 public type RedisCacheAdapter is {
     inner: RedisClient,
+};
+
+implement RedisCacheAdapter {
+    /// Borrow the underlying Redis client for commands outside `CacheBackend`.
+    public fn client(&self) -> &RedisClient { &self.inner }
 }
 
 pub fn from_client(client: RedisClient) -> RedisCacheAdapter {

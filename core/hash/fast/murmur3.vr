@@ -117,6 +117,11 @@ public type Murmur3Hash128 is {
     low:  UInt64,
 };
 
+implement Murmur3Hash128 {
+    public fn high(&self) -> UInt64 { self.high }
+    public fn low(&self) -> UInt64 { self.low }
+}
+
 public fn murmur3_128(data: &[Byte], seed: UInt64) -> Murmur3Hash128 {
     let mut h1: UInt64 = seed;
     let mut h2: UInt64 = seed;
