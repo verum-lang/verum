@@ -387,11 +387,15 @@ public module accessible;            // Adámek-Rosický accessible categories
 public module concrete_accessible;   // Executable concrete category models
 public module diakrisis_primitive;   // Carrier protocol for Axi-0..9 + T-α / T-2f*
 public module dual_absolute_layer;   // MSFS §10 — Dual Absolute Layer (F̃_S, …)
+public module dual_absolute_layer_theorems; // MSFS §10 — Dual Absolute Layer theorems
+public module hott_theorems;         // HoTT cubical & PathInt theorems
 public module meta_cls;              // Meta_Cls + Meta_Cls^⊤ (M-PROOFS-E)
+public module meta_cls_theorems;     // MSFS §9 — Meta_Cls theorems
 public module open_question;         // MSFS open-question registry
 public module stack_model;           // (∞,2)-stack semantics + κ-universe tower
 public module strata;                // L_Fnd / L_Cls / L_Cls_top / L_Abs
-public module syn_mod;               // Syn(F) / Mod(F) bridge layer
+public module syn_mod_axioms;        // Syn(F) / Mod(F) carriers & framework axioms
+public module syn_mod;               // Syn(F) / Mod(F) bridge layer theorems
 
 // Sub-directory umbrellas (4 dirs, each with its own mod.vr)
 public module foundations;           // VVA foundational lemmas + structures

@@ -1,0 +1,248 @@
+// =============================================================================
+// hott_theorems.vr — Homotopy Type Theory Theorems (Cubical & PathInt)
+// =============================================================================
+//
+// Substantive transport, path-groupoid, and concrete PathInt theorems over
+// the primitives and axioms defined in `core.math.hott`.
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.hott_theorems;
+
+mount core.math.hott.{
+    HottPath,
+    refl,
+    transport,
+    sym,
+    trans,
+    ap,
+    PathInt,
+    refl_int,
+    path_trans,
+    path_inv,
+    path_is_refl,
+};
+
+// =============================================================================
+// §1. Transport Lemmas (Cubical Normalization)
+// =============================================================================
+
+/// Transport is functorial: transporting along a composite is composing transports.
+@verify(formal)
+public theorem transport_concat<A>(
+    a: A, b: A, c: A,
+    p: HottPath<A>(a, b),
+    q: HottPath<A>(b, c),
+    B: pure fn(A) -> Type,
+    x: B(a),
+)
+    ensures transport(ap(B, a, c, trans(a, b, c, p, q)), x)
+         == transport(ap(B, b, c, q), transport(ap(B, a, b, p), x))
+    proof by cubical;
+
+/// Transport along refl is the identity.
+@verify(formal)
+public theorem transport_refl<A>(
+    a: A,
+    B: pure fn(A) -> Type,
+    x: B(a),
+)
+    ensures transport(refl(a), x) == x
+    proof by cubical;
+
+/// Transport in a constant family is the identity.
+@verify(formal)
+public theorem transport_const<A, B>(
+    a1: A, a2: A,
+    p: HottPath<A>(a1, a2),
+    b: B,
+)
+    ensures transport(ap(|_: A| B, a1, a2, p), b) == b
+    proof by cubical;
+
+// =============================================================================
+// §2. Groupoid Structure of Types (Cubical Normalization)
+// =============================================================================
+
+/// Left identity: refl · p = p.
+@verify(formal)
+public theorem path_left_identity<A>(a: A, b: A, p: HottPath<A>(a, b))
+    ensures trans(a, a, b, refl(a), p) == p
+    proof by cubical;
+
+/// Right identity: p · refl = p.
+@verify(formal)
+public theorem path_right_identity<A>(a: A, b: A, p: HottPath<A>(a, b))
+    ensures trans(a, b, b, p, refl(b)) == p
+    proof by cubical;
+
+/// Left inverse: sym(p) · p = refl.
+@verify(formal)
+public theorem path_left_inverse<A>(a: A, b: A, p: HottPath<A>(a, b))
+    ensures trans(b, a, b, sym(a, b, p), p) == refl(b)
+    proof by cubical;
+
+/// Right inverse: p · sym(p) = refl.
+@verify(formal)
+public theorem path_right_inverse<A>(a: A, b: A, p: HottPath<A>(a, b))
+    ensures trans(a, b, a, p, sym(a, b, p)) == refl(a)
+    proof by cubical;
+
+/// Associativity: (p · q) · r = p · (q · r).
+@verify(formal)
+public theorem path_assoc<A>(
+    a: A, b: A, c: A, d: A,
+    p: HottPath<A>(a, b),
+    q: HottPath<A>(b, c),
+    r: HottPath<A>(c, d),
+)
+    ensures trans(a, c, d, trans(a, b, c, p, q), r)
+         == trans(a, b, d, p, trans(b, c, d, q, r))
+    proof by cubical;
+
+/// Double inversion: sym(sym(p)) = p.
+@verify(formal)
+public theorem path_sym_sym<A>(a: A, b: A, p: HottPath<A>(a, b))
+    ensures sym(b, a, sym(a, b, p)) == p
+    proof by cubical;
+
+/// Functoriality of ap: ap(f, p · q) = ap(f, p) · ap(f, q).
+@verify(formal)
+public theorem ap_concat<A, B>(
+    f: fn(A) -> B,
+    a: A, b: A, c: A,
+    p: HottPath<A>(a, b),
+    q: HottPath<A>(b, c),
+)
+    ensures ap(f, a, c, trans(a, b, c, p, q))
+         == trans(f(a), f(b), f(c), ap(f, a, b, p), ap(f, b, c, q))
+    proof by cubical;
+
+/// ap preserves inverses: ap(f, sym(p)) = sym(ap(f, p)).
+@verify(formal)
+public theorem ap_sym<A, B>(
+    f: fn(A) -> B,
+    a: A, b: A,
+    p: HottPath<A>(a, b),
+)
+    ensures ap(f, b, a, sym(a, b, p))
+         == sym(f(a), f(b), ap(f, a, b, p))
+    proof by cubical;
+
+/// ap of identity: ap(id, p) = p.
+@verify(formal)
+public theorem ap_id<A>(a: A, b: A, p: HottPath<A>(a, b))
+    ensures ap(|x: A| x, a, b, p) == p
+    proof by cubical;
+
+/// ap of composition: ap(g ∘ f, p) = ap(g, ap(f, p)).
+@verify(formal)
+public theorem ap_compose<A, B, C>(
+    f: fn(A) -> B,
+    g: fn(B) -> C,
+    a: A, b: A,
+    p: HottPath<A>(a, b),
+)
+    ensures ap(|x: A| g(f(x)), a, b, p)
+         == ap(g, f(a), f(b), ap(f, a, b, p))
+    proof by cubical;
+
+// =============================================================================
+// §3. Concrete PathInt & Equality Theorems (SMT-Discharged)
+// =============================================================================
+
+/// Reflexivity endpoints are equal.
+theorem path_refl_endpoints_equal(x: Int)
+    ensures refl_int(x).lhs == refl_int(x).rhs
+    proof by auto;
+
+/// Source of refl is the base point.
+theorem path_refl_source_is_base(x: Int)
+    ensures refl_int(x).lhs == x
+    proof by auto;
+
+/// Target of refl is the base point.
+theorem path_refl_target_is_base(x: Int)
+    ensures refl_int(x).rhs == x
+    proof by auto;
+
+/// Reflexivity paths satisfy path_is_refl.
+theorem refl_paths_are_refl(x: Int)
+    ensures path_is_refl(&refl_int(x))
+    proof by auto;
+
+/// Inversion source is original target.
+theorem path_inv_source_is_target(p: PathInt)
+    ensures path_inv(p).lhs == p.rhs
+    proof by auto;
+
+/// Inversion target is original source.
+theorem path_inv_target_is_source(p: PathInt)
+    ensures path_inv(p).rhs == p.lhs
+    proof by auto;
+
+/// Double inversion preserves source.
+theorem path_inv_inv_source(p: PathInt)
+    ensures path_inv(path_inv(p)).lhs == p.lhs
+    proof by auto;
+
+/// Double inversion preserves target.
+theorem path_inv_inv_target(p: PathInt)
+    ensures path_inv(path_inv(p)).rhs == p.rhs
+    proof by auto;
+
+/// Transitivity preserves outer source.
+theorem path_trans_source_is_left_source(p: PathInt, q: PathInt)
+    requires p.rhs == q.lhs
+    ensures path_trans(p, q).lhs == p.lhs
+    proof by auto;
+
+/// Transitivity preserves outer target.
+theorem path_trans_target_is_right_target(p: PathInt, q: PathInt)
+    requires p.rhs == q.lhs
+    ensures path_trans(p, q).rhs == q.rhs
+    proof by auto;
+
+/// Right unit for transitivity.
+theorem path_trans_refl_right_target(p: PathInt)
+    ensures path_trans(p, refl_int(p.rhs)).rhs == p.rhs
+    proof by auto;
+
+/// Left unit for transitivity.
+theorem path_trans_refl_left_source(p: PathInt)
+    ensures path_trans(refl_int(p.lhs), p).lhs == p.lhs
+    proof by auto;
+
+/// Symmetry of equality.
+theorem path_eq_symmetric(x: Int, y: Int)
+    requires x == y
+    ensures y == x
+    proof by auto;
+
+/// Transitivity of equality.
+theorem path_eq_transitive(x: Int, y: Int, z: Int)
+    requires x == y, y == z
+    ensures x == z
+    proof by auto;
+
+/// Congruence under successor.
+theorem path_eq_congruence_succ(x: Int, y: Int)
+    requires x == y
+    ensures x + 1 == y + 1
+    proof by auto;
+
+/// Injectivity of successor.
+theorem succ_injective(x: Int, y: Int)
+    requires x + 1 == y + 1
+    ensures x == y
+    proof by auto;
+
+/// Zero and successor are disjoint.
+theorem zero_neq_succ(x: Int)
+    requires x >= 0
+    ensures 0 != x + 1
+    proof by auto;

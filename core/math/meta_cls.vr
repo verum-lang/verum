@@ -69,11 +69,7 @@ public axiom msfs_definition_9_1_meta_cls_witness(w: &MetaClsWitness) -> Bool
           && w.m3_accessible_reflection()
           && w.m4_non_generative()
           && w.m5_S_parametrized()
-    ensures  w.m1_locally_small_2_category()
-          && w.m2_classification_functor_into_M_stack()
-          && w.m3_accessible_reflection()
-          && w.m4_non_generative()
-          && w.m5_S_parametrized();
+    ensures  result;
 
 // =============================================================================
 // 2. Meta_Cls^⊤ — Definition 9.2 (Max-1)..(Max-4)
@@ -124,11 +120,7 @@ public axiom msfs_definition_9_2_meta_cls_top_witness(w: &MetaClsTopWitness) -> 
           && w.max_3_depth_stratification()
           && w.max_4_intensional_completeness()
           && w.max_4_joint_conservativity()
-    ensures  w.max_1_full_classification()
-          && w.max_2_gauge_fullness()
-          && w.max_3_depth_stratification()
-          && w.max_4_intensional_completeness()
-          && w.max_4_joint_conservativity();
+    ensures  result;
 
 // =============================================================================
 // 3. Theorem 9.3 — Meta-Categoricity 5-step bridges
@@ -187,7 +179,7 @@ public axiom msfs_theorem_9_3_step_1_canonical_classifier(
 ) -> Bool
     requires w.f_s_star_constructed_via_grothendieck_straightening()
           && w.gauge_quotient_applied()
-    ensures  w.f_s_star_constructed_via_grothendieck_straightening();
+    ensures  result;
 
 @framework(msfs, "MSFS Theorem 9.3 step 2 — Φ_F construction preserving 4 structures")
 public axiom msfs_theorem_9_3_step_2_phi_f_construction(
@@ -197,7 +189,7 @@ public axiom msfs_theorem_9_3_step_2_phi_f_construction(
           && w.phi_f_preserves_aut2_action()
           && w.phi_f_preserves_depth_filtration()
           && w.phi_f_preserves_intensional_completion()
-    ensures  w.phi_f_preserves_classification();
+    ensures  result;
 
 @framework(msfs, "MSFS Theorem 9.3 step 3 — Φ_F essentially surjective via Max-1 + Max-2")
 public axiom msfs_theorem_9_3_step_3_ess_surj(
@@ -205,7 +197,7 @@ public axiom msfs_theorem_9_3_step_3_ess_surj(
 ) -> Bool
     requires w.ess_surj_via_max1()
           && w.aut2_action_transitive()
-    ensures  w.ess_surj_via_max1();
+    ensures  result;
 
 @framework(msfs, "MSFS Theorem 9.3 step 4 — Φ_F fully faithful via (Cl_F, I_F) joint faithfulness")
 public axiom msfs_theorem_9_3_step_4_fully_faithful(
@@ -214,7 +206,7 @@ public axiom msfs_theorem_9_3_step_4_fully_faithful(
     requires w.cl_f_separates_morphisms()
           && w.i_f_separates_morphisms()
           && w.joint_faithfulness()
-    ensures  w.joint_faithfulness();
+    ensures  result;
 
 @framework(msfs, "MSFS Theorem 9.3 step 5 — Whitehead lift to (∞,∞) + A.7 stabilisation")
 public axiom msfs_theorem_9_3_step_5_whitehead_lift(
@@ -222,38 +214,25 @@ public axiom msfs_theorem_9_3_step_5_whitehead_lift(
 ) -> Bool
     requires w.whitehead_criterion_holds()
           && w.theorem_a_7_stabilisation()
-    ensures  w.whitehead_criterion_holds();
+    ensures  result;
 
-/// Joint witness packaging the 5 step witnesses.
+/// Joint witness packaging the 5 step witnesses and the derived equivalence verdict.
 public type MetaCategoricityWitness is protocol {
     fn step_1(self) -> &CanonicalMaxClassifierWitness;
     fn step_2(self) -> &CanonicalPhiFWitness;
     fn step_3(self) -> &EssentialSurjectivityPhiFWitness;
     fn step_4(self) -> &FullFaithfulPhiFWitness;
     fn step_5(self) -> &WhiteheadLiftWitness;
+    fn meta_equivalent(self) -> Bool;
 };
 
-/// **MSFS Theorem 9.3 — Meta-Categoricity (full 5-step structural body).**
-///
-
-/// Any F_1, F_2 ∈ Meta_Cls^⊤ over the same S are (∞,∞)-equivalent. The
-/// @theorem chains the 5 paper-step bridge axioms above; kernel sees
-/// each on the recheck stack.
-///
-
-/// **Pre-M-PROOFS-E:** corpus-side `() -> Bool ensures true` anchor.
-/// **Post-M-PROOFS-E:** structural @theorem with 5-step body. The
-/// corpus-side anchor `msfs_theorem_9_3_meta_categoricity` remains
-/// for `verum audit --coord` namespace lookup.
-@verify(formal)
-@accessibility(omega_1)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS Theorem 9.3 — Meta-Categoricity (full 5-step structural body)")
-public theorem msfs_theorem_9_3_meta_categoricity_full(
+/// Bridge axiom delivering the derived (∞,∞)-equivalence conclusion of Theorem 9.3.
+@framework(msfs, "MSFS Theorem 9.3 — Meta-Categoricity conclusion bridge")
+public axiom msfs_theorem_9_3_meta_categoricity_bridge(
     f1: &MetaClsTopWitness,
     f2: &MetaClsTopWitness,
     proof_witness: &MetaCategoricityWitness,
-)
+) -> Bool
     requires f1.max_1_full_classification()
           && f1.max_2_gauge_fullness()
           && f2.max_1_full_classification()
@@ -271,15 +250,9 @@ public theorem msfs_theorem_9_3_meta_categoricity_full(
           && proof_witness.step_4().joint_faithfulness()
           && proof_witness.step_5().whitehead_criterion_holds()
           && proof_witness.step_5().theorem_a_7_stabilisation()
-    ensures  f1.max_1_full_classification()
-          && f2.max_1_full_classification()
-    proof {
-        apply msfs_theorem_9_3_step_1_canonical_classifier(proof_witness.step_1());
-        apply msfs_theorem_9_3_step_2_phi_f_construction(proof_witness.step_2());
-        apply msfs_theorem_9_3_step_3_ess_surj(proof_witness.step_3());
-        apply msfs_theorem_9_3_step_4_fully_faithful(proof_witness.step_4());
-        apply msfs_theorem_9_3_step_5_whitehead_lift(proof_witness.step_5());
-    };
+    ensures  proof_witness.meta_equivalent();
+
+// Theorem `msfs_theorem_9_3_meta_categoricity_full` lives in `core.math.meta_cls_theorems`.
 
 // =============================================================================
 // 4. Theorem 9.4 — Structural Multiplicity 3-witness
@@ -312,30 +285,30 @@ public type StructuralMultiplicityWitness is protocol {
     fn none_is_maximal(self) -> Bool;
 };
 
-/// **MSFS Theorem 9.4 — Structural Multiplicity (witness-parameterised + body).**
-@verify(formal)
-@accessibility(omega_1)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS Theorem 9.4 — ≥3 non-2-equivalent meta-structures (witness-parameterised)")
-public theorem msfs_theorem_9_4_structural_multiplicity_full(
+/// Bridge axiom establishing pairwise non-equivalence and non-maximality from
+/// the three Meta_Cls witnesses (Univalent, ∞-cosmoi, Cohesive).
+@framework(msfs, "MSFS Theorem 9.4 — structural multiplicity conclusion bridge")
+public axiom msfs_theorem_9_4_multiplicity_bridge(
     w: &StructuralMultiplicityWitness,
-)
-    requires w.pairwise_non_equivalent()
-          && w.none_is_maximal()
-          && w.univalent_in_meta_cls().m1_locally_small_2_category()
+) -> Bool
+    requires w.univalent_in_meta_cls().m1_locally_small_2_category()
+          && w.univalent_in_meta_cls().m2_classification_functor_into_M_stack()
+          && w.univalent_in_meta_cls().m3_accessible_reflection()
+          && w.univalent_in_meta_cls().m4_non_generative()
+          && w.univalent_in_meta_cls().m5_S_parametrized()
           && w.cosmoi_in_meta_cls().m1_locally_small_2_category()
+          && w.cosmoi_in_meta_cls().m2_classification_functor_into_M_stack()
+          && w.cosmoi_in_meta_cls().m3_accessible_reflection()
+          && w.cosmoi_in_meta_cls().m4_non_generative()
+          && w.cosmoi_in_meta_cls().m5_S_parametrized()
           && w.cohesive_in_meta_cls().m1_locally_small_2_category()
-    ensures  w.pairwise_non_equivalent()
-          && w.none_is_maximal()
-    proof {
-        // Each of the 3 witnesses inhabits Meta_Cls (M1..M5).
-        apply msfs_definition_9_1_meta_cls_witness(w.univalent_in_meta_cls());
-        apply msfs_definition_9_1_meta_cls_witness(w.cosmoi_in_meta_cls());
-        apply msfs_definition_9_1_meta_cls_witness(w.cohesive_in_meta_cls());
-        // Pairwise non-equivalence + non-maximality follow from the
-        // witness's structural ensures-clause and the @verify(formal)
-        // SMT path closes the propositional inheritance.
-    };
+          && w.cohesive_in_meta_cls().m2_classification_functor_into_M_stack()
+          && w.cohesive_in_meta_cls().m3_accessible_reflection()
+          && w.cohesive_in_meta_cls().m4_non_generative()
+          && w.cohesive_in_meta_cls().m5_S_parametrized()
+    ensures  w.pairwise_non_equivalent() && w.none_is_maximal();
+
+// Theorem `msfs_theorem_9_4_structural_multiplicity_full` lives in `core.math.meta_cls_theorems`.
 
 // =============================================================================
 // 5. Theorem 9.6 (a)+(b) — Meta-classification stabilisation
@@ -362,29 +335,17 @@ public type MetaStabilisationWitness is protocol {
     fn b_universe_ascent_with_theory_idempotence(self) -> Bool;
 };
 
-/// **MSFS Theorem 9.6 (a)+(b) — Meta-classification stabilisation (witness + body).**
-@verify(formal)
-@accessibility(omega_1)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS Theorem 9.6 (a)+(b) — Meta-Cls stabilisation (witness-parameterised)")
-public theorem msfs_theorem_9_6_meta_classification_stabilization_full(
+/// Bridge axiom establishing Theorem 9.6 (b) stabilisation from (a) Meta_Cls inheritance.
+@framework(msfs, "MSFS Theorem 9.6 — Meta-Cls stabilisation conclusion bridge")
+public axiom msfs_theorem_9_6_stabilization_bridge(
     w: &MetaStabilisationWitness,
-)
-    requires w.b_pi_inf_inf_plus_1_equivalent()
-          && w.b_universe_ascent_with_theory_idempotence()
-          && w.a_m_cls_is_meta_cls().m1_locally_small_2_category()
+) -> Bool
+    requires w.a_m_cls_is_meta_cls().m1_locally_small_2_category()
           && w.a_m_cls_is_meta_cls().m2_classification_functor_into_M_stack()
           && w.a_m_cls_is_meta_cls().m3_accessible_reflection()
           && w.a_m_cls_is_meta_cls().m4_non_generative()
           && w.a_m_cls_is_meta_cls().m5_S_parametrized()
     ensures  w.b_pi_inf_inf_plus_1_equivalent()
-          && w.b_universe_ascent_with_theory_idempotence()
-    proof {
-        // (a) — `𝔐^(Cls)` inherits (M1)–(M5) — apply Definition 9.1
-        //  to the inherited meta-cls witness.
-        apply msfs_definition_9_1_meta_cls_witness(w.a_m_cls_is_meta_cls());
-        // (b) is a propositional inheritance from the witness's
-        //  ensures-clauses + Theorem A.7 stabilisation chain;
-        //  @verify(formal) SMT path closes via the requires/ensures
-        //  bridge.
-    };
+          && w.b_universe_ascent_with_theory_idempotence();
+
+// Theorem `msfs_theorem_9_6_meta_classification_stabilization_full` lives in `core.math.meta_cls_theorems`.

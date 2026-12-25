@@ -1,0 +1,41 @@
+// =============================================================================
+// MSFS — Lemma 3.4 Axioms (S-Definability Framework Postulates)
+// =============================================================================
+//
+// Paper-cited MSFS §3.4 S-definability axioms separated from the kernel-checked
+// corollary theorem in `core.math.s_definable.lemma_3_4`.
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.s_definable.axioms;
+
+mount core.math.s_definable.class_s_s.{SSMembership, FormallySDefinable};
+
+/// **MSFS Lemma 3.4 — S-definability** (constructor form).
+///
+/// If `X` is formally S-definable then `X ∈ S_S^local ⊆ S_S^global ⊆ S_S`
+/// at closure depth >= 0.
+@accessibility(omega_1)
+@enact(epsilon = "ε_prove")
+@framework(msfs, "MSFS Lemma 3.4 — S-definability (CRITICAL: formally S-definable ⟹ X ∈ S_S^local ⊆ S_S, depth 0)")
+public axiom msfs_lemma_3_4_s_definability(
+    x: &FormallySDefinable,
+) -> &SSMembership
+    requires x.has_phi_x_witness()
+    ensures  result.is_in_s_s_local() && result.is_in_s_s_global() && result.closure_depth() >= 0;
+
+/// **Lemma 3.4 Steps 2+3** — Grothendieck construction over Mod(F) + closure O2
+/// (auxiliary constructive membership bridge retained for compatibility).
+@accessibility(omega_1)
+@enact(epsilon = "ε_prove")
+@framework(msfs, "MSFS auxiliary O2 construction (pre-audit Lemma 3.4 route, retained as a constructive membership result) — Syn(F) via Grothendieck/O2 ⟹ S_S_global, depth ≥ 1")
+public axiom msfs_lemma_3_4_grothendieck_o2_bridge(
+    x: &FormallySDefinable,
+    membership: &SSMembership,
+) -> Bool
+    requires x.has_phi_x_witness()
+    ensures  membership.is_in_s_s_global() && membership.closure_depth() >= 1;

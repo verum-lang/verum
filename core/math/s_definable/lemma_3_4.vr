@@ -2,51 +2,13 @@
 // MSFS — Lemma 3.4: S-definability lemma (CRITICAL)
 // =============================================================================
 //
-
-// Source: A. Sereda, MSFS preprint, §3.4 — Lemma 3.4. This is THE
-// pivotal technical lemma of MSFS — it makes Theorem 5.1 (AFN-T
-// α-part) into a one-paragraph proof.
+// Source: A. Sereda, MSFS preprint, §3.4 — Lemma 3.4.
 //
-
-// Statement (paper):
-//
-
-//  Let S ∈ R-S and let X be a mathematical object. If X is
-//  formally S-definable — i.e. there exists a formula φ_X in
-//  some sub-theory F ⊆ S that presents X as an object of
-//  Syn(F) — then X ∈ S_S<S>.
-//
-
-// Proof outline (paper §3.4, four steps):
-//
-
-//  1. φ_X presents X ∈ Ob(Syn(F)) for some F ⊆ S.
-//  2. By (R2) and (R5a), Syn(F) is the Grothendieck construction
-//  over Mod(F). [Lurie HTT 5.1.4 / Lurie HA + (R5b)]
-//  3. Hence Syn(F) ∈ S_S_global<S> by closure under O1–O6 of
-//  Definition 3.3 — specifically O2 (Grothendieck) on the
-//  Mod(F) ∈ S_S_local input.
-//  4. Therefore X ∈ Ob(Syn(F)) ⊆ S_S_global<S> ⊆ S_S<S>.
-//
-
-// All four steps cite results from outside Verum (R-S structure,
-// HTT 5.1.4, the closure operations of Definition 3.3). At the
-// Verum framework layer the lemma lands as a single axiom that
-// downstream proofs cite — the *machine* check is that every
-// theorem citing Lemma 3.4 has its full framework footprint
-// recorded by `verum audit --framework-axioms`.
-//
-
-// Three flagship downstream consumers:
-//
-
-//  • Theorem 5.1 (AFN-T α-part) — `theorems/msfs/05_afnt_alpha/`.
-//  • Theorem 6.1 (AFN-T β-part) — `theorems/msfs/06_afnt_beta/`.
-//  • Theorem 7.1 (horizontal axis) — `theorems/msfs/07_five_axis/`.
-//
-
-// Each cites Lemma 3.4 directly; the lemma's framework footprint
-// (msfs + lurie_htt + adamek_rosicky) propagates transitively.
+// Carrier `FormallySDefinable` is declared in `class_s_s` and re-exported here;
+// the framework axioms `msfs_lemma_3_4_s_definability` and
+// `msfs_lemma_3_4_grothendieck_o2_bridge` live in `core.math.s_definable.axioms`
+// and are re-exported here so existing mount spellings resolve without mixing
+// axioms and theorems in this strict verification target.
 // =============================================================================
 
 @arch_module(
@@ -64,165 +26,17 @@ mount core.math.syn_mod.{
     syn_mod_lemma_3_4_steps_2_3,
 };
 
-// =============================================================================
-// Carrier protocol — formal S-definability witness
-// =============================================================================
-//
-
-// `FormallySDefinable` is DECLARED in the sibling carrier module
-// `class_s_s` and re-exported here. It used to be declared in this
-// file, which put shared vocabulary inside a theorem file and closed
-// a dependency cycle the moment ATS-V could see it: this file's
-// Lemma 3.4 proof delegates to `core.math.syn_mod`, and syn_mod
-// needs `FormallySDefinable` — AP-003 DependencyCycle on both
-// modules. The carrier lives with its fellow carriers; every
-// existing `mount ...lemma_3_4.{FormallySDefinable}` keeps working
-// through this re-export.
 public mount core.math.s_definable.class_s_s.{FormallySDefinable};
+public mount core.math.s_definable.axioms.{
+    msfs_lemma_3_4_s_definability,
+    msfs_lemma_3_4_grothendieck_o2_bridge,
+};
 
-// =============================================================================
-// Lemma 3.4
-// =============================================================================
-
-/// **MSFS Lemma 3.4 — S-definability** (constructor form).
+/// **Lemma 3.4 operational corollary** (3-step structural proof body).
 ///
-
-/// If `X` is formally S-definable then `X ∈ S_S<S>` (i.e. `X` is
-/// in the global S-definable class). The lemma constructs a fresh
-/// `SSMembership` witness from the formal-S-definability premise.
-///
-
-/// This axiom is the CRITICAL technical lemma of MSFS; it is the
-/// one piece of structural machinery that makes Theorem 5.1
-/// (AFN-T α-part) a one-paragraph proof. Every theorem in §§5–7
-/// + §§9–10 cites it transitively.
-///
-
-/// **Architectural strengthening (M1.C).** Pre-M1.C the constructor
-/// returned `&SSMembership` without `ensures` — callers had to chain
-/// through `msfs_lemma_3_4_outputs_in_s_s_global` (operational
-/// corollary @theorem) to learn the constructed witness lived in
-/// `S_S_global` at depth ≥ 1. The four-step paper proof actually
-/// LANDS the constructed witness in S_S_global at depth ≥ 1 by step 3
-/// (O2 closure), so the constructor's ensures should reflect that
-/// directly. Now the constructor delivers the membership facts
-/// inline; the operational corollary `msfs_lemma_3_4_outputs_in_s_s_global`
-/// becomes a one-step apply that the kernel discharges trivially
-/// (it just asserts what the constructor already ensures). Theorem 5.1's
-/// proof body can drop the operational-corollary apply step.
-///
-
-/// Proof in paper (post-audit form; now reflected in ensures):
-///  1. By the Morita-reducibility clause of the paper's notation
-///  convention, X presented by φ_X *is* the pointed structure
-///  (Syn(S), [φ_X]) in StrCat_{S,n}.
-///  2. [φ_X] ∈ Ob(Syn(S)), so the pair lies in S_S^local by the
-///  FIRST clause of Definition 3.3 — no closure operation needed;
-///  closure_depth = 0.
-///  3. If φ_X is native to a proper sub-theory F ↪ S, the induced
-///  interpretation functor Syn(ι_F) : Syn(F) → Syn(S) carries
-///  [φ_X]_F to [φ_X]; the pointing may equivalently be taken over F.
-///  4. Therefore X ∈ S_S^local ⊆ S_S^global ⊆ S_S (the local base is
-///  stage 0 of the closure, so global membership holds a fortiori).
-/// (The pre-audit route through a "Grothendieck construction over
-/// Mod(F)" at depth ≥ 1 is retired: it was both unnecessary and
-/// imprecise. Membership is definitional.)
-@accessibility(omega_1)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS Lemma 3.4 — S-definability (CRITICAL: formally S-definable ⟹ X ∈ S_S^local ⊆ S_S, depth 0)")
-public axiom msfs_lemma_3_4_s_definability(
-    x: &FormallySDefinable,
-) -> &SSMembership
-    requires x.has_phi_x_witness()
-    ensures  result.is_in_s_s_local() && result.is_in_s_s_global() && result.closure_depth() >= 0;
-
-// =============================================================================
-// Step-2/3 intermediate axiom for Lemma 3.4's operational corollary
-// =============================================================================
-//
-
-// The paper §3.4 four-step argument decomposes:
-//
-
-//  Step 1 — propositional: `x.has_phi_x_witness()` ⟹ X ∈ Ob(Syn(F))
-//  for some F ⊆ S. Pure unfolding of the protocol witness.
-//  Step 2 — Lurie HTT 5.1.4: Syn(F) is the Grothendieck construction
-//  over Mod(F) under (R2) + (R5a). External authoritative
-//  citation; captured as the bridge axiom below.
-//  Step 3 — Definition 3.3 closure O2: Grothendieck construction over
-//  Mod(F) ∈ S_S_local lands Syn(F) ∈ S_S_global. Same external
-//  authoritative citation; the closure depth bumps by ≥ 1.
-//  Step 4 — propositional: X ∈ Ob(Syn(F)) ⊆ S_S_global ⊆ S_S. Pure
-//  inclusion unfolding.
-//
-
-// Steps 2+3 are the substantive content of Lemma 3.4 — they invoke
-// HTT 5.1.4 + the closure-O2 admission. M0.7 captures both as a
-// single bridge axiom (`msfs_lemma_3_4_grothendieck_o2_bridge`); the
-// operational corollary then becomes a @theorem applying it.
-
-/// **Lemma 3.4 Steps 2+3** — Grothendieck construction over Mod(F)
-/// + closure O2 (intermediate bridge axiom).
-///
-
-/// Given a FormallySDefinable witness `x` and any candidate
-/// SSMembership witness `membership`, `membership` lands in
-/// `S_S_global` with closure depth ≥ 1 because Lurie HTT 5.1.4
-/// presents Syn(F) as the Grothendieck construction over Mod(F),
-/// and Definition 3.3's O2 closure operation lands the result in
-/// S_S_global.
-///
-
-/// The bridge axiom is paper-cited (HTT 5.1.4 + Definition 3.3 O2).
-/// When kernel V3 (T0.1) lands the constructive HTT 5.1.4
-/// re-statement, this axiom is promoted to a @theorem.
-@accessibility(omega_1)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS auxiliary O2 construction (pre-audit Lemma 3.4 route, retained as a constructive membership result) — Syn(F) via Grothendieck/O2 ⟹ S_S_global, depth ≥ 1")
-public axiom msfs_lemma_3_4_grothendieck_o2_bridge(
-    x: &FormallySDefinable,
-    membership: &SSMembership,
-) -> Bool
-    requires x.has_phi_x_witness()
-    ensures  membership.is_in_s_s_global() && membership.closure_depth() >= 1;
-
-/// **Lemma 3.4 operational corollary** (now a @theorem with 3-step
-/// structural proof body, M-INFRA Phase 1 promotion).
-///
-
 /// Given a formally-S-definable witness and a candidate SSMembership
-/// witness, the membership lands in `S_S_global` with closure depth ≥ 1.
-/// This is Theorem 5.1's load-bearing input — the membership witness
-/// is precisely what id_X then violates against (Π_4) (per the
-/// `msfs_id_x_violates_pi_4` step-2 axiom in `core/math/absolute_layer.vr`).
-///
-
-/// **Architectural note (M-INFRA Phase 1, 2026-04-28).** Pre-M-INFRA the
-/// proof body delegated to a single tautological-shape bridge axiom
-/// `msfs_lemma_3_4_grothendieck_o2_bridge` whose ensures was identical to
-/// this @theorem's ensures (Steps 2+3 fused, no honest decomposition).
-/// Post-M-INFRA Phase 1 (this file + new `core/math/syn_mod.vr`) the
-/// proof body now invokes `syn_mod_lemma_3_4_steps_2_3` which itself
-/// has a 3-step body:
-///
-
-///  Step 1: formally_s_definable_to_inclusion(x) → SubTheoryInclusion
-///  Step 2: lurie_htt_5_1_4_syn_is_grothendieck(.) → GrothendieckOverMod
-///  Step 3: msfs_definition_3_3_o2_lands_in_global(...) → SSMembership lands in global
-///
-
-/// Each step is a witness-parameterised paper-citation axiom (HTT 5.1.4
-/// for Step 2; Definition 3.3 O2 for Step 3) — none is `() -> Bool ensures
-/// true`. The kernel-recheck stack now walks 3 named structural steps
-/// instead of 1 fused axiom citation.
-///
-
-/// **Promotion ladder (tracked task #6, M-PROOFS-C):**
-///  v1 (this commit): @theorem with 3-step body, axioms remain witness-typed.
-///  v2 (after M-INFRA MVP for n_F = 1): Step 2 axiom becomes @theorem
-///  built on constructive (∞,1)-categorical straightening for
-///  first-order R-S (covers ZFC, NBG, PA cases).
-///  v3 (after M-INFRA full): Step 2 generalizes to (∞, n_F) at all n_F.
+/// witness, the membership lands in `S_S_global` with closure depth >= 1
+/// by delegating to `syn_mod_lemma_3_4_steps_2_3`.
 @verify(formal)
 @accessibility(omega_1)
 @enact(epsilon = "ε_prove")
@@ -234,11 +48,5 @@ public theorem msfs_lemma_3_4_outputs_in_s_s_global(
     requires x.has_phi_x_witness()
     ensures  membership.is_in_s_s_global() && membership.closure_depth() >= 1
     proof {
-        // Delegate to the 3-step composed theorem in core.math.syn_mod —
-        // the composition itself runs Steps 1, 2, 3 each as a separate
-        // apply on the kernel-recheck stack. This reduces the operational
-        // corollary's proof body to a single apply (the composition is
-        // already structural), but the *kernel* observes 3 named axioms,
-        // not 1, in the framework-axiom audit.
         apply syn_mod_lemma_3_4_steps_2_3(x, membership);
     };

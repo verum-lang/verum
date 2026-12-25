@@ -1,0 +1,119 @@
+// =============================================================================
+// meta_cls_theorems.vr — MSFS §9 Meta-Classification Theorems
+// =============================================================================
+//
+// Kernel-checked theorem decompositions for MSFS Theorems 9.3, 9.4, and 9.6
+// over the carrier protocols and framework axioms in `core.math.meta_cls`.
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.meta_cls_theorems;
+
+mount core.math.meta_cls.{
+    MetaClsTopWitness,
+    MetaCategoricityWitness,
+    StructuralMultiplicityWitness,
+    MetaStabilisationWitness,
+    msfs_definition_9_1_meta_cls_witness,
+    msfs_theorem_9_3_step_1_canonical_classifier,
+    msfs_theorem_9_3_step_2_phi_f_construction,
+    msfs_theorem_9_3_step_3_ess_surj,
+    msfs_theorem_9_3_step_4_fully_faithful,
+    msfs_theorem_9_3_step_5_whitehead_lift,
+    msfs_theorem_9_3_meta_categoricity_bridge,
+    msfs_theorem_9_4_multiplicity_bridge,
+    msfs_theorem_9_6_stabilization_bridge,
+};
+
+/// **MSFS Theorem 9.3 — Meta-Categoricity (full 5-step structural body).**
+@verify(formal)
+@accessibility(omega_1)
+@enact(epsilon = "ε_prove")
+@framework(msfs, "MSFS Theorem 9.3 — Meta-Categoricity (full 5-step structural body)")
+public theorem msfs_theorem_9_3_meta_categoricity_full(
+    f1: &MetaClsTopWitness,
+    f2: &MetaClsTopWitness,
+    proof_witness: &MetaCategoricityWitness,
+)
+    requires f1.max_1_full_classification()
+          && f1.max_2_gauge_fullness()
+          && f2.max_1_full_classification()
+          && f2.max_2_gauge_fullness()
+          && proof_witness.step_1().f_s_star_constructed_via_grothendieck_straightening()
+          && proof_witness.step_1().gauge_quotient_applied()
+          && proof_witness.step_2().phi_f_preserves_classification()
+          && proof_witness.step_2().phi_f_preserves_aut2_action()
+          && proof_witness.step_2().phi_f_preserves_depth_filtration()
+          && proof_witness.step_2().phi_f_preserves_intensional_completion()
+          && proof_witness.step_3().ess_surj_via_max1()
+          && proof_witness.step_3().aut2_action_transitive()
+          && proof_witness.step_4().cl_f_separates_morphisms()
+          && proof_witness.step_4().i_f_separates_morphisms()
+          && proof_witness.step_4().joint_faithfulness()
+          && proof_witness.step_5().whitehead_criterion_holds()
+          && proof_witness.step_5().theorem_a_7_stabilisation()
+    ensures  proof_witness.meta_equivalent()
+    proof {
+        apply msfs_theorem_9_3_step_1_canonical_classifier(proof_witness.step_1());
+        apply msfs_theorem_9_3_step_2_phi_f_construction(proof_witness.step_2());
+        apply msfs_theorem_9_3_step_3_ess_surj(proof_witness.step_3());
+        apply msfs_theorem_9_3_step_4_fully_faithful(proof_witness.step_4());
+        apply msfs_theorem_9_3_step_5_whitehead_lift(proof_witness.step_5());
+        apply msfs_theorem_9_3_meta_categoricity_bridge(f1, f2, proof_witness);
+    };
+
+/// **MSFS Theorem 9.4 — Structural Multiplicity (witness-parameterised + body).**
+@verify(formal)
+@accessibility(omega_1)
+@enact(epsilon = "ε_prove")
+@framework(msfs, "MSFS Theorem 9.4 — ≥3 non-2-equivalent meta-structures (witness-parameterised)")
+public theorem msfs_theorem_9_4_structural_multiplicity_full(
+    w: &StructuralMultiplicityWitness,
+)
+    requires w.univalent_in_meta_cls().m1_locally_small_2_category()
+          && w.univalent_in_meta_cls().m2_classification_functor_into_M_stack()
+          && w.univalent_in_meta_cls().m3_accessible_reflection()
+          && w.univalent_in_meta_cls().m4_non_generative()
+          && w.univalent_in_meta_cls().m5_S_parametrized()
+          && w.cosmoi_in_meta_cls().m1_locally_small_2_category()
+          && w.cosmoi_in_meta_cls().m2_classification_functor_into_M_stack()
+          && w.cosmoi_in_meta_cls().m3_accessible_reflection()
+          && w.cosmoi_in_meta_cls().m4_non_generative()
+          && w.cosmoi_in_meta_cls().m5_S_parametrized()
+          && w.cohesive_in_meta_cls().m1_locally_small_2_category()
+          && w.cohesive_in_meta_cls().m2_classification_functor_into_M_stack()
+          && w.cohesive_in_meta_cls().m3_accessible_reflection()
+          && w.cohesive_in_meta_cls().m4_non_generative()
+          && w.cohesive_in_meta_cls().m5_S_parametrized()
+    ensures  w.pairwise_non_equivalent()
+          && w.none_is_maximal()
+    proof {
+        apply msfs_definition_9_1_meta_cls_witness(w.univalent_in_meta_cls());
+        apply msfs_definition_9_1_meta_cls_witness(w.cosmoi_in_meta_cls());
+        apply msfs_definition_9_1_meta_cls_witness(w.cohesive_in_meta_cls());
+        apply msfs_theorem_9_4_multiplicity_bridge(w);
+    };
+
+/// **MSFS Theorem 9.6 (a)+(b) — Meta-classification stabilisation (witness + body).**
+@verify(formal)
+@accessibility(omega_1)
+@enact(epsilon = "ε_prove")
+@framework(msfs, "MSFS Theorem 9.6 (a)+(b) — Meta-Cls stabilisation (witness-parameterised)")
+public theorem msfs_theorem_9_6_meta_classification_stabilization_full(
+    w: &MetaStabilisationWitness,
+)
+    requires w.a_m_cls_is_meta_cls().m1_locally_small_2_category()
+          && w.a_m_cls_is_meta_cls().m2_classification_functor_into_M_stack()
+          && w.a_m_cls_is_meta_cls().m3_accessible_reflection()
+          && w.a_m_cls_is_meta_cls().m4_non_generative()
+          && w.a_m_cls_is_meta_cls().m5_S_parametrized()
+    ensures  w.b_pi_inf_inf_plus_1_equivalent()
+          && w.b_universe_ascent_with_theory_idempotence()
+    proof {
+        apply msfs_definition_9_1_meta_cls_witness(w.a_m_cls_is_meta_cls());
+        apply msfs_theorem_9_6_stabilization_bridge(w);
+    };

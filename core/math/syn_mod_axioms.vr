@@ -1,0 +1,147 @@
+// =============================================================================
+// MSFS — Syn(F) / Mod(F) Bridge Layer Carriers & Framework Axioms
+// =============================================================================
+//
+// Source: A. Sereda, MSFS preprint, §3.1 (R5a / R5b — categorical
+// semantics) + §3.4 (Lemma 3.4 four-step argument) + Lurie HTT 5.1.4
+// (Grothendieck construction over Mod(F)).
+//
+// Carrier protocols and paper-cited framework axioms separated from the
+// kernel-checked theorems in `core.math.syn_mod`.
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.syn_mod_axioms;
+
+mount core.math.rich_s.conditions.{RichS, LambekScottAdjunction};
+mount core.math.frameworks.msfs.key_symbols.{InfinityNCat};
+mount core.math.s_definable.class_s_s.{SSMembership, FormallySDefinable};
+mount core.math.accessible.{
+    RegularCardinal,
+    KappaAccessibleInfCategory,
+    AccessibleInfCategory,
+};
+
+// =============================================================================
+// 1. SubTheory inclusion ι_F : F ↪ S
+// =============================================================================
+
+/// Witness of a sub-theory inclusion `ι_F : F ↪ S` (MSFS Definition 4.1 (F-1)).
+public type SubTheoryInclusion is protocol {
+    /// The sub-theory F as an R-S in its own right.
+    fn sub_theory(&self) -> &RichS;
+
+    /// Witness that F's formula set is a recursive subset of S's.
+    fn is_recursive_inclusion(&self) -> Bool;
+
+    /// (F-2) — induced model reduct ι_F^* : Mod(S) → Mod(F) exists and is functorial.
+    fn induces_model_reduct(&self) -> Bool;
+};
+
+// =============================================================================
+// 2. Mod(F) accessor and Lambek-Scott (R5b) unit + counit
+// =============================================================================
+
+/// **Mod(F) accessor.** Given a sub-theory inclusion witness, the
+/// model 2-category Mod(F) is recoverable as an `(∞, n_F)`-category
+/// at categorical level `n_F >= -1` (where `-1` encodes `∞`).
+@framework(msfs, "MSFS §3.1 (R5b) — Mod(F) is a κ_S-accessible (∞, n_F)-category, dual to Syn(F) under Lambek–Scott")
+public axiom mod_of_sub_theory(inclusion: &SubTheoryInclusion) -> &InfinityNCat
+    requires inclusion.is_recursive_inclusion()
+          && inclusion.induces_model_reduct()
+    ensures  result.n_level() >= -1;
+
+/// Witness of the Lambek-Scott UNIT `η : id_{Syn(F)} ⇒ Mod ∘ Syn(F)`.
+public type LambekScottUnit is protocol {
+    /// Witness that the unit is fully faithful at level n_F.
+    fn unit_fully_faithful(&self) -> Bool;
+
+    /// Witness that the unit lands in the initial S-structured (∞, n_F)-category.
+    fn unit_initial_S_structured(&self) -> Bool;
+};
+
+/// Witness of the Lambek-Scott COUNIT `ε : Syn(F) ∘ Mod(F) ⇒ id_Mod(F)`.
+public type LambekScottCounit is protocol {
+    /// Witness that the counit is the standard evaluation `ev_M : Syn(F) → M`.
+    fn counit_is_evaluation(&self) -> Bool;
+
+    /// Witness that the counit triangle identity holds.
+    fn counit_triangle_identity(&self) -> Bool;
+};
+
+/// **MSFS (R5b) — Lambek-Scott unit-counit pair (witness-parameterised).**
+@framework(lambek_scott, "Lambek-Scott 1986 §11.5 + Awodey-Warren + Kapulkin-Lumsdaine — (η, ε) adjunction pair")
+public axiom lambek_scott_unit_counit(
+    inclusion: &SubTheoryInclusion,
+) -> (&LambekScottUnit, &LambekScottCounit)
+    requires inclusion.is_recursive_inclusion()
+          && inclusion.induces_model_reduct()
+    ensures  result.0.unit_fully_faithful()
+          && result.0.unit_initial_S_structured()
+          && result.1.counit_is_evaluation()
+          && result.1.counit_triangle_identity();
+
+// =============================================================================
+// 3. Lurie HTT 5.1.4 — Syn(F) is Grothendieck construction over Mod(F)
+// =============================================================================
+
+/// Witness that `Syn(F)` realises as the Grothendieck construction
+/// `∫_{M ⊨ F} M` over `Mod(F)`.
+public type GrothendieckOverMod is protocol {
+    /// Witness that the underlying (∞, n_F)-category structure of Syn(F)
+    /// coincides with the Grothendieck construction over Mod(F).
+    fn realizes_grothendieck_construction(&self) -> Bool;
+
+    /// The categorical level n_F at which the realization holds.
+    fn n_F(&self) -> Int;
+
+    /// Witness that the realization is `κ_S`-accessible at level n_F.
+    fn is_kappa_S_accessible(&self) -> Bool;
+
+    /// Project the Grothendieck realization onto its underlying κ_S-accessible
+    /// (∞, n_F)-category from `core.math.accessible`.
+    fn as_kappa_accessible_view<kappa: RegularCardinal>(&self) -> &KappaAccessibleInfCategory<kappa>;
+};
+
+/// **Lurie HTT 5.1.4 (Grothendieck construction over Mod).**
+@framework(lurie_htt, "HTT 5.1.4 — Syn(F) is Grothendieck construction ∫_{M ⊨ F} M over Mod(F)")
+@kernel_discharge("kernel_grothendieck_construction_strict")
+public axiom lurie_htt_5_1_4_syn_is_grothendieck(
+    inclusion: &SubTheoryInclusion,
+) -> &GrothendieckOverMod
+    requires inclusion.is_recursive_inclusion()
+          && inclusion.induces_model_reduct()
+    ensures  result.realizes_grothendieck_construction()
+          && result.n_F() >= -1
+          && result.is_kappa_S_accessible();
+
+// =============================================================================
+// 4. MSFS Definition 3.3 closure O2 — Grothendieck preserves S_S^global
+// =============================================================================
+
+/// **MSFS Definition 3.3 closure O2 (Grothendieck-construction preservation).**
+@framework(msfs, "MSFS Definition 3.3 closure O2 — Grothendieck constructions over S_S^local-input land in S_S^global at depth ≥ 1")
+public axiom msfs_definition_3_3_o2_lands_in_global(
+    realization: &GrothendieckOverMod,
+    membership: &SSMembership,
+) -> Bool
+    requires realization.realizes_grothendieck_construction()
+          && realization.is_kappa_S_accessible()
+    ensures  membership.is_in_s_s_global() && membership.closure_depth() >= 1;
+
+// =============================================================================
+// 5. Bridge: FormallySDefinable → SubTheoryInclusion
+// =============================================================================
+
+/// Bridge axiom: a `&FormallySDefinable` witness recovers a `&SubTheoryInclusion`.
+@framework(msfs, "MSFS §3.4 Step 1 — FormallySDefinable witness → SubTheoryInclusion witness (shape translation)")
+public axiom formally_s_definable_to_inclusion(
+    x: &FormallySDefinable,
+) -> &SubTheoryInclusion
+    requires x.has_phi_x_witness()
+    ensures  result.is_recursive_inclusion()
+          && result.induces_model_reduct();

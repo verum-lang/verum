@@ -1,0 +1,60 @@
+// =============================================================================
+// MSFS §10 — Dual Absolute Layer Theorems
+// =============================================================================
+//
+// Kernel-checked theorem decompositions over the carrier protocols and
+// framework axioms declared in `core.math.dual_absolute_layer`.
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.dual_absolute_layer_theorems;
+
+mount core.math.dual_absolute_layer.{
+    DualLAbsCandidate,
+    AcOcMoritaDualityWitness,
+    msfs_theorem_10_4_step_a_eps_fully_faithful,
+    msfs_theorem_10_4_step_b_eps_essentially_surjective,
+    msfs_theorem_10_4_step_c_lift_to_infinity,
+    msfs_theorem_10_4_step_d_strata_correspondence,
+    msfs_theorem_10_4_ac_oc_morita_duality_witness,
+};
+
+/// **MSFS Theorem 10.4 (full 4-step structural body).**
+///
+/// Decomposes AC/OC Morita duality into four named structural steps
+/// (a)..(d) and discharges the AC-side projection via the compact
+/// duality bridge axiom.
+@verify(formal)
+@accessibility(omega_1)
+@enact(epsilon = "ε_prove")
+@framework(msfs, "MSFS Theorem 10.4 — AC/OC Morita Duality (full 4-step structural body)")
+public theorem msfs_theorem_10_4_ac_oc_morita_duality_full(
+    candidate: &DualLAbsCandidate,
+    duality_witness: &AcOcMoritaDualityWitness,
+)
+    requires candidate.cond_F_S_dual().has_phi_q()
+          && candidate.cond_Pi_4_dual().is_irreducible_in_s_s_E()
+          && candidate.cond_Pi_3_max_dual().is_maximally_generative_dual()
+          && duality_witness.step_a().hom_2_cat_equivalent()
+          && duality_witness.step_a().syn_2_functorial()
+          && duality_witness.step_b().reflector_counit_invertible()
+          && duality_witness.step_b().gauge_equivalent_to_identity()
+          && duality_witness.step_c().parametric_in_n()
+          && duality_witness.step_c().stabilises_via_theorem_a_7()
+          && duality_witness.step_d().cls_preserved()
+          && duality_witness.step_d().gen_preserved()
+          && duality_witness.step_d().strata_bijection()
+    ensures  candidate.articulation_view().cond_F_S().has_phi_X()
+          && candidate.articulation_view().cond_Pi_4().is_irreducible_in_s_s()
+          && candidate.articulation_view().cond_Pi_3_max().is_maximally_generative()
+    proof {
+        apply msfs_theorem_10_4_step_a_eps_fully_faithful(duality_witness.step_a());
+        apply msfs_theorem_10_4_step_b_eps_essentially_surjective(duality_witness.step_b());
+        apply msfs_theorem_10_4_step_c_lift_to_infinity(duality_witness.step_c());
+        apply msfs_theorem_10_4_step_d_strata_correspondence(duality_witness.step_d());
+        apply msfs_theorem_10_4_ac_oc_morita_duality_witness(candidate);
+    };

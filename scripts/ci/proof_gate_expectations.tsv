@@ -44,7 +44,7 @@ core/math/cubical.vr	unverifiable	0	0
 core/math/day_convolution.vr	failures	9	7
 core/math/diakrisis_primitive.vr	clean	7	0
 core/math/distributed.vr	clean	22	0
-core/math/dual_absolute_layer.vr	failures	0	1
+core/math/dual_absolute_layer_theorems.vr	failures	0	1
 core/math/elementary.vr	failures	59	3
 core/math/epistemic.vr	failures	8	10
 core/math/examples.vr	failures	246	7
@@ -53,7 +53,7 @@ core/math/frameworks/msfs/self_containment.vr	failures	1	1
 core/math/giry.vr	clean	27	0
 core/math/gpu.vr	clean	38	0
 core/math/guardrails.vr	unverifiable	0	0
-core/math/hott.vr	unverifiable	0	0
+core/math/hott_theorems.vr	unverifiable	0	0
 core/math/hyperbolic.vr	failures	14	5
 core/math/ieee754.vr	clean	39	0
 core/math/infinity_category.vr	clean	27	0
@@ -64,14 +64,14 @@ core/math/kan_extension.vr	failures	19	2
 core/math/libm.vr	clean	46	0
 core/math/linalg.vr	clean	45	0
 core/math/logic.vr	clean	28	0
-core/math/meta_cls.vr	failures	0	3
+core/math/meta_cls_theorems.vr	failures	0	3
 core/math/model_category.vr	clean	12	0
 core/math/nn.vr	clean	46	0
 core/math/number_theory.vr	clean	24	0
 core/math/open_question.vr	failures	8	1
 core/math/operad.vr	clean	13	0
 core/math/rag.vr	unverifiable	0	0
-core/math/s_definable/class_s_s.vr	failures	1	2
+core/math/s_definable/theorems.vr	failures	1	2
 core/math/s_definable/lemma_3_4.vr	failures	0	1
 core/math/simple.vr	clean	38	0
 core/math/simplicial.vr	clean	38	0

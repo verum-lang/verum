@@ -251,63 +251,10 @@ public axiom msfs_s_s_equals_global(m: &SSMembership) -> Bool
     requires m.is_in_s_s_local() || m.is_in_s_s_global()
     ensures  m.is_in_s_s_global();
 
-// =============================================================================
-// @theorem promotions — kernel-checked deductions from the closure axioms
-// =============================================================================
-//
-
-// M0.D-2 promotes structural facts about S_S membership from documentation
-// to kernel-rechecked @theorem deductions. Each @theorem below applies
-// one of the strengthened closure axioms; the kernel re-checks the
-// requires/ensures match.
-
-/// **MSFS §3 — local membership ⟹ global membership (@theorem).**
-///
-
-/// Operational corollary of `msfs_s_s_local_subset_global`: any
-/// `&SSMembership` witness in `S_S_local` is automatically in `S_S_global`.
-/// The kernel re-checks the deduction: requires-`is_in_s_s_local()` →
-/// `apply msfs_s_s_local_subset_global(m)` → `ensures-is_in_s_s_global()`.
-@verify(formal)
-@accessibility(omega_1)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS §3 — operational: S_S_local membership implies S_S_global membership")
-public theorem msfs_ss_local_implies_global(m: &SSMembership)
-    requires m.is_in_s_s_local()
-    ensures  m.is_in_s_s_global()
-    proof {
-        apply msfs_s_s_local_subset_global(m);
-    };
-
-/// **MSFS §3 — full S_S membership via either flag (@theorem).**
-///
-
-/// Operational corollary of `msfs_s_s_equals_global`: a witness with
-/// either local or global membership is in `S_S` (= `S_S_global`).
-/// Convenience deduction for downstream theorems that don't care which
-/// flag is set, only that the witness is in the full class.
-@verify(formal)
-@accessibility(omega_1)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS §3 — operational: either-flag membership implies S_S_global")
-public theorem msfs_ss_either_flag_implies_global(m: &SSMembership)
-    requires m.is_in_s_s_local() || m.is_in_s_s_global()
-    ensures  m.is_in_s_s_global()
-    proof {
-        apply msfs_s_s_equals_global(m);
-    };
-
-// =============================================================================
-// Refinement-typed witness — VVA §2.2 / §5
-// =============================================================================
-//
-
-// Companion to `RefinedLAbsWitness` (in `core/math/absolute_layer.vr`):
-// a record-shape SSMembership where the closure depth carries an inline
-// refinement `Int{>= 0}` enforced by K-Refine at construction time.
-// Any well-typed `RefinedSSMembership` value automatically satisfies the
-// non-negative-depth invariant — no run-time check, no obligation to
-// re-prove at call sites.
+// Operational theorems `msfs_ss_local_implies_global`,
+// `msfs_ss_either_flag_implies_global`, and `msfs_refined_ss_depth_nonneg`
+// live in `core.math.s_definable.theorems` so this carrier/axiom module stays
+// cleanly separated from strict theorem verification targets.
 
 /// Refinement-typed S_S-membership witness. The `closure_depth` field
 /// is inline-refined to `Int{>= 0}` (K-Refine-checked at construction).
@@ -318,17 +265,6 @@ public type RefinedSSMembership is {
     is_in_s_s_local: Bool,
     is_in_s_s_global: Bool,
 };
-
-/// Pure projection: `closure_depth` of a refinement-typed witness is
-/// non-negative by construction. The kernel knows this from the
-/// inline refinement on the field's type, so the `@theorem` body is
-/// unconditional.
-@verify(static)
-@accessibility(omega_0)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS §3 — refinement-typed: closure_depth >= 0 by construction (K-Refine)")
-public theorem msfs_refined_ss_depth_nonneg(m: &RefinedSSMembership)
-    ensures m.closure_depth >= 0;
 
 // =============================================================================
 // Carrier protocol — formal S-definability witness

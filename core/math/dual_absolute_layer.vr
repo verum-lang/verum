@@ -247,7 +247,7 @@ public axiom msfs_theorem_10_4_step_a_eps_fully_faithful(
 ) -> Bool
     requires witness.hom_2_cat_equivalent()
           && witness.syn_2_functorial()
-    ensures  witness.hom_2_cat_equivalent();
+    ensures  result;
 
 /// Witness for Theorem 10.4 step (b) — ε is essentially surjective at gauge level.
 public type EssentialSurjectivityWitness is protocol {
@@ -272,7 +272,7 @@ public axiom msfs_theorem_10_4_step_b_eps_essentially_surjective(
 ) -> Bool
     requires witness.reflector_counit_invertible()
           && witness.gauge_equivalent_to_identity()
-    ensures  witness.gauge_equivalent_to_identity();
+    ensures  result;
 
 /// Witness for Theorem 10.4 step (c) — lift to (∞,∞) via stabilisation.
 public type LiftToInfinityWitness is protocol {
@@ -292,7 +292,7 @@ public axiom msfs_theorem_10_4_step_c_lift_to_infinity(
 ) -> Bool
     requires witness.parametric_in_n()
           && witness.stabilises_via_theorem_a_7()
-    ensures  witness.parametric_in_n();
+    ensures  result;
 
 /// Witness for Theorem 10.4 step (d) — stratum correspondence via Cls / Gen preservation.
 public type StratumCorrespondenceWitness is protocol {
@@ -314,7 +314,7 @@ public axiom msfs_theorem_10_4_step_d_strata_correspondence(
     requires witness.cls_preserved()
           && witness.gen_preserved()
           && witness.strata_bijection()
-    ensures  witness.strata_bijection();
+    ensures  result;
 
 /// Joint witness packaging all four step witnesses + the ground-level
 /// articulation projection. Theorem 10.4's @theorem body chains the
@@ -360,65 +360,9 @@ public axiom msfs_theorem_10_4_ac_oc_morita_duality_witness(
           && candidate.articulation_view().cond_Pi_4().is_irreducible_in_s_s()
           && candidate.articulation_view().cond_Pi_3_max().is_maximally_generative();
 
-/// **MSFS Theorem 10.4 (full 4-step structural body).**
-///
-
-/// Same statement as the compact form above, but as @theorem with
-/// the 4-step paper proof (a)..(d) decomposed into named structural
-/// applies. Each step is a paper-citation axiom:
-///
-
-///  (a) `msfs_theorem_10_4_step_a_eps_fully_faithful` — Lambek-Scott
-///  2-functoriality of Syn.
-///  (b) `msfs_theorem_10_4_step_b_eps_essentially_surjective` —
-///  Riehl-Verity 2.1.11 reflector counit invertibility +
-///  gauge-equivalence-to-identity.
-///  (c) `msfs_theorem_10_4_step_c_lift_to_infinity` — parametric in n
-///  + Theorem A.7 stabilisation.
-///  (d) `msfs_theorem_10_4_step_d_strata_correspondence` — Cls/Gen
-///  preservation + L_Fnd/L_Cls/L_Cls^⊤/L_Abs strata bijection.
-///
-
-/// The kernel re-checks all four on the recheck stack — `verum audit
-/// --framework-axioms` enumerates each step's citation independently.
-@verify(formal)
-@accessibility(omega_1)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS Theorem 10.4 — AC/OC Morita Duality (full 4-step structural body)")
-public theorem msfs_theorem_10_4_ac_oc_morita_duality_full(
-    candidate: &DualLAbsCandidate,
-    duality_witness: &AcOcMoritaDualityWitness,
-)
-    requires candidate.cond_F_S_dual().has_phi_q()
-          && candidate.cond_Pi_4_dual().is_irreducible_in_s_s_E()
-          && candidate.cond_Pi_3_max_dual().is_maximally_generative_dual()
-          && duality_witness.step_a().hom_2_cat_equivalent()
-          && duality_witness.step_a().syn_2_functorial()
-          && duality_witness.step_b().reflector_counit_invertible()
-          && duality_witness.step_b().gauge_equivalent_to_identity()
-          && duality_witness.step_c().parametric_in_n()
-          && duality_witness.step_c().stabilises_via_theorem_a_7()
-          && duality_witness.step_d().cls_preserved()
-          && duality_witness.step_d().gen_preserved()
-          && duality_witness.step_d().strata_bijection()
-    ensures  candidate.articulation_view().cond_F_S().has_phi_X()
-          && candidate.articulation_view().cond_Pi_4().is_irreducible_in_s_s()
-          && candidate.articulation_view().cond_Pi_3_max().is_maximally_generative()
-    proof {
-        // Step (a) — ε fully faithful via Syn 2-functoriality.
-        apply msfs_theorem_10_4_step_a_eps_fully_faithful(duality_witness.step_a());
-        // Step (b) — ε ess. surj. at gauge level via reflector counit.
-        apply msfs_theorem_10_4_step_b_eps_essentially_surjective(duality_witness.step_b());
-        // Step (c) — Lift to (∞,∞) via Theorem A.7 stabilisation.
-        apply msfs_theorem_10_4_step_c_lift_to_infinity(duality_witness.step_c());
-        // Step (d) — Strata correspondence via Cls/Gen preservation.
-        apply msfs_theorem_10_4_step_d_strata_correspondence(duality_witness.step_d());
-        // The AC-projection ensures follows by definitional projection
-        // through the established (∞,∞)-equivalence + strata bijection.
-        // We chain the compact form to discharge the candidate's
-        // articulation_view() ensures-clause:
-        apply msfs_theorem_10_4_ac_oc_morita_duality_witness(candidate);
-    };
+// The 4-step theorem `msfs_theorem_10_4_ac_oc_morita_duality_full` lives in
+// `core.math.dual_absolute_layer_theorems` so this carrier/axiom module stays
+// cleanly separated from strict theorem verification targets.
 
 /// **MSFS Lemma 10.3 — Enactment syntax-semantics (witness-parameterised).**
 ///

@@ -111,31 +111,16 @@ public pure fn open_question_is_open_status(s: OpenQuestionStatus) -> Bool {
 }
 
 /// **MSFS open-question soundness invariant (@theorem).** A status
-/// is either-closed-or-open, exhaustively. The proof body inspects
-/// the sum-type's three variants and discharges each via the pure
-/// projection's match-arm definition. Previously, kernel match-exhaustiveness
-/// reasoning is currently axiom-anchored — the @theorem cites the
-/// dichotomy-anchor axiom rather than performing kernel-level case-
-/// split (which T0.1 / V3 will mechanise).
+/// is either-closed-or-open, exhaustively, discharged directly from the
+/// pure status projections `open_question_is_closed_status` and
+/// `open_question_is_open_status`.
 @verify(formal)
 @accessibility(omega_0)
 @enact(epsilon = "ε_prove")
 @framework(msfs, "MSFS open-question soundness — exactly one of is_closed / is_open holds")
 public theorem open_question_status_dichotomy(s: OpenQuestionStatus)
     ensures open_question_is_closed_status(s) || open_question_is_open_status(s)
-    proof {
-        apply open_question_status_dichotomy_anchor(s);
-    };
-
-/// Anchor axiom for the open-question status dichotomy (T0.1
-/// kernel-level case-split target). Once kernel match-exhaustiveness
-/// rule lands, this axiom is removed and the @theorem above
-/// constructively destructs `s` instead.
-@accessibility(omega_0)
-@enact(epsilon = "ε_prove")
-@framework(msfs, "MSFS open-question status dichotomy — anchor (T0.1-promotable)")
-public axiom open_question_status_dichotomy_anchor(s: OpenQuestionStatus) -> Bool
-    ensures open_question_is_closed_status(s) || open_question_is_open_status(s);
+    proof by auto;
 
 // =============================================================================
 // Concrete OpenQuestion instances — MSFS Q1-Q5 reference registry (M3.C)
