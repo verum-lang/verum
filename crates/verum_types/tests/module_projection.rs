@@ -59,6 +59,84 @@ fn module<'a>(modules: &'a [ModuleInfo], path: &str) -> &'a ModuleInfo {
 }
 
 #[test]
+fn empty_projected_owner_still_invalidates_observed_library_preparation() {
+    use std::sync::Arc;
+    use verum_modules::ModuleRegistry;
+    use verum_types::TypeChecker;
+
+    let mut metadata = CoreMetadata::default();
+    let owner = "portable.units";
+    metadata
+        .types
+        .insert("Measure".into(), ty("Measure", owner, None, true));
+    let modules = project(&metadata, None);
+    let projected = module(&modules, owner);
+    assert!(projected.ast.items.is_empty());
+    let library = [(Text::from(owner), Arc::new(projected.ast.clone()))];
+    let mut registry = ModuleRegistry::new();
+    for info in modules {
+        registry.register(info);
+    }
+    let (observed, reads) = registry.observe_snapshot();
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.set_current_module_path("consumer.main");
+    checker.set_module_registry_direct(observed);
+    checker.prepare_source_library_implementations(&library);
+    assert_eq!(checker.current_module_path().as_str(), "consumer.main");
+    assert!(reads.unchanged(&registry));
+    assert!(!reads.unchanged(&ModuleRegistry::new()));
+}
+
+#[test]
+fn imported_placeholders_do_not_hide_or_create_local_diagnostics() {
+    use verum_ast::{FileId, Span};
+    use verum_fast_parser::VerumParser;
+    use verum_types::{Type, TypeChecker, TypeError};
+
+    let parse = |source: &str| {
+        VerumParser::new()
+            .parse_module_str(source, FileId::new(1))
+            .unwrap()
+    };
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path("consumer.main");
+    checker.register_type_for_testing(
+        "Imported",
+        Type::Placeholder {
+            name: "Pending".into(),
+            span: Span::dummy(),
+        },
+    );
+    let script = parse("fn need() using [MissingConsumerContext] {} fn main() {}");
+    assert!(checker.prepare_module_types(&script).is_empty());
+    let issues = checker.prepare_module_values(&script);
+    assert!(
+        matches!(
+            issues.as_slice(),
+            [TypeError::UndefinedContext { name, .. }] if name == "MissingConsumerContext"
+        ),
+        "{issues:?}"
+    );
+    assert!(matches!(
+        checker.verify_no_placeholders().as_slice(),
+        [TypeError::UnresolvedPlaceholder { name, .. }] if name == "Pending"
+    ));
+
+    let broken = parse("type Local is { value: Missing };");
+    let issues = checker.prepare_module_types(&broken);
+    assert!(
+        issues.iter().any(|error| matches!(
+            error, TypeError::TypeNotFound { name, .. } if name == "Missing"
+        )),
+        "{issues:?}"
+    );
+    assert!(!issues.iter().any(|error| matches!(
+        error, TypeError::UnresolvedPlaceholder { name, .. } if name == "Pending"
+    )));
+}
+
+#[test]
 fn bare_metadata_index_requires_exact_declaration_owner_when_mounted() {
     use std::sync::Arc;
     use verum_ast::FileId;
@@ -608,6 +686,16 @@ fn short_archive_variant_and_mounted_owner_share_ordered_parameters() {
                 "valid",
                 r#"mount core.demo.bounds.Packet; fn ok() -> Packet<Int, Text> { Packet.Reply("ok") }"#,
                 true,
+            ),
+            (
+                "glob",
+                r#"mount core.demo.bounds.*; fn ok() -> Packet<Int, Text> { Packet.Reply("ok") }"#,
+                true,
+            ),
+            (
+                "glob-payload",
+                "mount core.demo.bounds.*; fn wrong() -> Packet<Int, Text> { Packet.Reply(15) }",
+                false,
             ),
             (
                 "renamed",

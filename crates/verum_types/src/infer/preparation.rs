@@ -5,6 +5,21 @@ use crate::TypeError;
 use verum_ast::{ItemKind, Module};
 use verum_common::{List, Set, Shared, Text};
 
+// Nested detail only. The compiler already accounts for the entire declaration
+// phase. Keep both clock reads and formatting off the normal execution path.
+fn preparation_start() -> Option<std::time::Instant> {
+    crate::env_flag_set!("VERUM_TRACE_LOADCOST").then(std::time::Instant::now)
+}
+
+fn trace_preparation(start: Option<std::time::Instant>, stage: &str, count: usize) {
+    if let Some(start) = start {
+        eprintln!(
+            "[loadcost]     {stage:<23} {:>8.1} ms (inputs={count})",
+            start.elapsed().as_secs_f64() * 1e3
+        );
+    }
+}
+
 impl TypeChecker {
     /// Use the compilation target for item, implementation and body selection.
     pub fn set_cfg_target(&mut self, target: verum_ast::cfg::TargetConfig) {
@@ -91,6 +106,7 @@ impl TypeChecker {
         module: &Module,
         inline_parent_path: &str,
     ) -> List<TypeError> {
+        let start = preparation_start();
         let header = module.file_header_index();
         for (index, item) in module.items.iter().enumerate() {
             if Some(index) == header { continue; }
@@ -111,13 +127,17 @@ impl TypeChecker {
                 }
             }
         }
+        trace_preparation(start, "prep_imports", module.items.len());
         errors
     }
 
     /// Resolve forward types, contexts, protocols and implementations, in order.
     #[must_use]
     pub fn prepare_module_types(&mut self, module: &Module) -> List<TypeError> {
-        self.with_module_declarations(module, |checker| checker.prepare_module_types_in_source_scope(module))
+        let start = preparation_start();
+        let errors = self.with_module_declarations(module, |checker| checker.prepare_module_types_in_source_scope(module));
+        trace_preparation(start, "prep_types", module.items.len());
+        errors
     }
 
     /// Keep the exact source and its mounts authoritative while checking a
@@ -140,15 +160,23 @@ impl TypeChecker {
     }
 
     fn prepare_module_types_in_source_scope(&mut self, module: &Module) -> List<TypeError> {
-        let previous_placeholders: Set<Text> = self
-            .verify_no_placeholders()
-            .into_iter()
-            .filter_map(|error| match error {
-                TypeError::UnresolvedPlaceholder { name, .. } => Some(name),
-                _ => None,
-            })
-            .collect();
-        self.register_all_type_names(&module.items);
+        // Only type declarations write type_defs between the two placeholder
+        // walks. With none, their difference is empty even when imports left
+        // unresolved placeholders. Context and alias scopes are independent.
+        let previous_placeholders = if module.items.iter().any(|item| matches!(item.kind, ItemKind::Type(_))) {
+            let previous: Set<Text> = self
+                .verify_no_placeholders()
+                .into_iter()
+                .filter_map(|error| match error {
+                    TypeError::UnresolvedPlaceholder { name, .. } => Some(name),
+                    _ => None,
+                })
+                .collect();
+            self.register_all_type_names(&module.items);
+            Some(previous)
+        } else {
+            None
+        };
         // Protocol signatures may require contexts declared later in the file.
         // Establish only their declared identities here; full method contracts
         // are elaborated below after nominal type definitions are available.
@@ -159,18 +187,20 @@ impl TypeChecker {
         }
         self.set_alias_scope_from_items(&module.items);
         let mut errors = List::new();
-        let mut resolution_stack = List::new();
-        for item in &module.items {
-            if let ItemKind::Type(decl) = &item.kind {
-                if let Err(error) = self.resolve_type_definition(decl, &mut resolution_stack) {
-                    errors.push(error);
+        if let Some(previous_placeholders) = previous_placeholders {
+            let mut resolution_stack = List::new();
+            for item in &module.items {
+                if let ItemKind::Type(decl) = &item.kind {
+                    if let Err(error) = self.resolve_type_definition(decl, &mut resolution_stack) {
+                        errors.push(error);
+                    }
                 }
             }
+            errors.extend(self.verify_no_placeholders().into_iter().filter(|error| {
+                !matches!(error, TypeError::UnresolvedPlaceholder { name, .. }
+                    if previous_placeholders.contains(name))
+            }));
         }
-        errors.extend(self.verify_no_placeholders().into_iter().filter(|error| {
-            !matches!(error, TypeError::UnresolvedPlaceholder { name, .. }
-                if previous_placeholders.contains(name))
-        }));
         for item in &module.items {
             if let ItemKind::Context(decl) = &item.kind {
                 self.register_stdlib_context_full(decl.name.name.clone(), decl.clone());
@@ -199,7 +229,13 @@ impl TypeChecker {
         &mut self,
         modules: &[(Text, std::sync::Arc<Module>)],
     ) {
+        let start = preparation_start();
         for (owner, module) in modules {
+            // Projected archive modules have exports but no source items.
+            // An observing registry still records the defining scope lookup.
+            if module.items.is_empty() && !self.module_registry.read().has_observations() {
+                continue;
+            }
             self.with_source_signature_scope(owner, |checker| {
                 for item in &module.items {
                     if let ItemKind::Impl(declaration) = &item.kind
@@ -211,12 +247,16 @@ impl TypeChecker {
                 }
             });
         }
+        trace_preparation(start, "prep_library_impls", modules.len());
     }
 
     /// Register callable and module storage signatures before checking bodies.
     #[must_use]
     pub fn prepare_module_values(&mut self, module: &Module) -> List<TypeError> {
-        self.with_module_declarations(module, |checker| checker.prepare_module_values_in_source_scope(module))
+        let start = preparation_start();
+        let errors = self.with_module_declarations(module, |checker| checker.prepare_module_values_in_source_scope(module));
+        trace_preparation(start, "prep_values", module.items.len());
+        errors
     }
 
     /// The project and imported-file paths handle storage and externs separately.

@@ -3720,22 +3720,25 @@ impl TypeChecker {
             .reexport_source_module_for(canonical_module, name)
             .unwrap_or_else(|| (name.into(), canonical_module.into()));
         let owning_key: Text = format!("{declared_module}.{declared_name}").into();
+        // The local Arc keeps this precise index and its shards alive across
+        // mutable checker calls. Borrow the selected declaration, including its
+        // source and methods, even when a nested signature mounts it again.
         let Some(desc) =
-            Self::metadata_type_with_declaring_key(metadata.as_ref(), &owning_key).cloned()
+            Self::metadata_type_with_declaring_key(metadata.as_ref(), &owning_key)
         else {
             return Ok(None);
         };
         if require_visible {
-            self.check_archived_type_visibility(&desc, &declared_module, &declared_name, span)?;
+            self.check_archived_type_visibility(desc, &declared_module, &declared_name, span)?;
         }
-        self.register_metadata_resource_discipline(&desc);
+        self.register_metadata_resource_discipline(desc);
         let is_unconditionally_public =
             desc.declared_visibility() == verum_ast::Visibility::Public;
         if desc.source_declaration.is_some() {
             let loaded = if is_unconditionally_public {
-                self.register_metadata_source_type(&direct_key, &desc)
+                self.register_metadata_source_type(&direct_key, desc)
             } else {
-                match self.load_metadata_source_type(&desc) {
+                match self.load_metadata_source_type(desc) {
                     Ok(loaded) => Some(loaded),
                     Err(error) => {
                         self.deferred_soundness_errors.push(error);
@@ -3751,8 +3754,8 @@ impl TypeChecker {
             }
             return Ok(loaded);
         }
-        self.register_metadata_record_shape(&desc);
-        self.register_metadata_type_authority(&desc);
+        self.register_metadata_record_shape(desc);
+        self.register_metadata_type_authority(desc);
 
         // Run the standard SIMPLE-name lazy load only for unconditionally public
         // declarations. Private carriers must stay scoped to their canonical
@@ -3821,7 +3824,7 @@ impl TypeChecker {
         if is_unconditionally_public
             && !matches!(desc.kind, crate::core_metadata::TypeDescriptorKind::Alias { .. })
             && let Some(simple_desc) = metadata.get_type(name_text.as_str())
-            && Self::metadata_declaring_key(simple_desc) == Self::metadata_declaring_key(&desc)
+            && Self::metadata_declaring_key(simple_desc) == owning_key
             && std::mem::discriminant(&simple_desc.kind)
                 == std::mem::discriminant(&desc.kind)
         {
@@ -3834,8 +3837,7 @@ impl TypeChecker {
                     Type::Generic { name, .. } => Some(name.clone()),
                     _ => None,
                 };
-                let declaring_key = Self::metadata_declaring_key(&desc);
-                let nominal = declaring_key != name_text && matches!(
+                let nominal = owning_key != name_text && matches!(
                     desc.kind,
                     crate::core_metadata::TypeDescriptorKind::Record { .. }
                         | crate::core_metadata::TypeDescriptorKind::Variant { .. }
@@ -3845,24 +3847,24 @@ impl TypeChecker {
                     || existing_owner.as_ref().is_some_and(|name|
                         verum_common::well_known_types::type_names::is_primitive_value_type(name.as_str()));
                 if !(nominal && builtin) && existing_owner.is_none_or(|owner| {
-                    !owner.contains(".") || owner == declaring_key
+                    !owner.contains(".") || owner == owning_key
                 }) {
                     let ty = existing.clone();
-                    self.register_metadata_parameters(&name_text, &desc);
+                    self.register_metadata_parameters(&name_text, desc);
                     return Ok(Some((ty, name_text)));
                 }
             } else {
-                self.register_metadata_parameters(&name_text, &desc);
-                return Ok(Some((self.type_descriptor_to_type(&desc), name_text)));
+                self.register_metadata_parameters(&name_text, desc);
+                return Ok(Some((self.type_descriptor_to_type(desc), name_text)));
             }
         }
 
-        self.register_metadata_parameters(&owning_key, &desc);
+        self.register_metadata_parameters(&owning_key, desc);
         let ty = if let Some(existing) = self.ctx.lookup_type(owning_key.as_str()) {
             existing.clone()
         } else {
-            let ty = self.type_descriptor_to_type(&desc);
-            self.register_metadata_nominal_parameter_slots(&owning_key, &desc, &ty);
+            let ty = self.type_descriptor_to_type(desc);
+            self.register_metadata_nominal_parameter_slots(&owning_key, desc, &ty);
             self.ctx.define_type(owning_key.clone(), ty.clone());
             ty
         };
@@ -3873,28 +3875,28 @@ impl TypeChecker {
             && !desc.generic_params.is_empty()
             && self.ctx.lookup_type(&format!("__type_var_order_{owning_key}")).is_none()
         {
-            register_variant_signature_for_lazy(self, &owning_key, &desc, cases, &mut pending);
-            self.register_metadata_parameters(&owning_key, &desc);
+            register_variant_signature_for_lazy(self, &owning_key, desc, cases, &mut pending);
+            self.register_metadata_parameters(&owning_key, desc);
             self.ctx.lookup_type(owning_key.as_str()).cloned().unwrap_or(ty)
         } else {
             ty
         };
         if self.unifier.alias_binding(owning_key.as_str()).0.is_none()
-            && let Some(target) = self.register_metadata_alias(&owning_key, &desc)
+            && let Some(target) = self.register_metadata_alias(&owning_key, desc)
         {
             pending.push(target);
         }
         if owning_key != direct_key {
             // The re-export key names this exact same template. Preserve its
             // slots/defaults as well as the body when publishing that binding.
-            self.register_metadata_parameters(&direct_key, &desc);
-            self.register_metadata_nominal_parameter_slots(&direct_key, &desc, &ty);
+            self.register_metadata_parameters(&direct_key, desc);
+            self.register_metadata_nominal_parameter_slots(&direct_key, desc, &ty);
             if let Some(order) = self.ctx.lookup_type(&format!("__type_var_order_{owning_key}")).cloned() {
                 self.ctx.define_type(format!("__type_var_order_{direct_key}"), order);
             }
             self.ctx.define_type(direct_key.clone(), ty.clone());
             if self.unifier.alias_binding(direct_key.as_str()).0.is_none() {
-                self.register_metadata_alias(&direct_key, &desc);
+                self.register_metadata_alias(&direct_key, desc);
             }
         }
         // Dependencies discovered by the shared sum/alias registration obey
@@ -3926,7 +3928,7 @@ impl TypeChecker {
                 let field_ty = if f.ty.is_empty() {
                     Type::Var(crate::ty::TypeVar::fresh())
                 } else {
-                    super::helpers::parse_metadata_member_type(f.ty.as_str(), &desc, self.core_metadata.as_deref())
+                    super::helpers::parse_metadata_member_type(f.ty.as_str(), desc, self.core_metadata.as_deref())
                 };
                 field_map.insert(f.name.clone(), field_ty);
             }
