@@ -22,6 +22,8 @@ import { executionPreviewView, onlyLaunchStatus, operationLabel, permissionLabel
 import { makeEditor, type EditorSnapshot } from './editor';
 import { decodeInlayHints, decodeSemanticTokens, documentRange, type LspFoldingRange } from './semantic-tokens';
 import { StudioEventStream, type StudioPushEvent } from './events';
+import { definitionPath, definitionPeek, definitionSpan } from './definition';
+import { isLibrarySource, libraryPath } from './library-source';
 import { TabManager } from './tabs';
 import { computeLineDiff, renderUnifiedDiff } from './diff';
 import {
@@ -49,7 +51,7 @@ import { moduleNeighborhood, importDependencyPath, type ProjectAnalysis, type Im
 import { topologyCoverage } from './topology-coverage';
 import { fileName, parentPath, type GitChange } from './project-tree';
 import type { Pane } from './layout';
-import { analysisScopeLabel, languageRequest, positionAt, sameRevision, type LanguageReply, type DocumentRevision, type Analysis, type ArchitectureAnnotation, type SourceLocation, type Range } from './language';
+import { analysisScopeLabel, languageRequest, librarySource, positionAt, sameRevision, type LanguageReply, type DocumentRevision, type Analysis, type ArchitectureAnnotation, type SourceLocation, type Range } from './language';
 import { initializeLanguage, setLocale, currentLocale, m, t, setText, setAttribute, type Content, type Locale } from './i18n';
 import { api, initialToken, invalidateSession, isConnected, connectSession, onSessionChange, openEventStream } from './api';
 import { SessionAccessError, SessionChangedError } from './session';
@@ -114,6 +116,8 @@ let files: FileRecord[] = [];
 let explorer: ReturnType<typeof installExplorer> | null = null;
 let currentPath = 'experiment.vr';
 const sourceModes = new Map<string, SourceMode>();
+const libraryTab = () => isLibrarySource(currentPath);
+const projectSource = () => !libraryTab() && currentPath.endsWith('.vr');
 const sourceMode = (): SourceMode => sourceModes.get(currentPath) ?? 'source';
 let savedSource: string | null = null;
 let savedHash: string | null = null;
@@ -146,7 +150,7 @@ const editor = makeEditor($('editor'), STARTER, (source, mapPosition) => {
   cursorLine = line;
   setText($('cursor-position'), m('Ln {line}, Col {column}', { line, column }));
   if (!$('inspect-panel').hidden) scheduleInspectRefresh(180);
-  if (isConnected() && currentPath.endsWith('.vr')) {
+  if (isConnected() && projectSource()) {
     const head = editor.selection().head;
     const prev = head > 0 ? editor.source().charAt(head - 1) : '';
     if (prev === '(' || prev === ',') {
@@ -168,27 +172,31 @@ document.addEventListener('scroll', event => {
   target.dataset.scrolling = '';
   scrolling.set(target, window.setTimeout(() => { delete target.dataset.scrolling; scrolling.delete(target); }, 900));
 }, { capture: true, passive: true });
-function dirty() { return savedSource === null || editor.fileSource() !== savedSource; }
+function dirty() { return !libraryTab() && (savedSource === null || editor.fileSource() !== savedSource); }
 function updateDocumentState() {
   $('execution-plan').hidden = true;
-  setText($('current-path'), currentPath);
-  setText($('agent-context'), currentPath);
+  const library = libraryPath(currentPath);
+  setText($('current-path'), library ?? currentPath);
+  setText($('agent-context'), library ?? currentPath);
+  $('agent-context-info').hidden = !!library || !providers.get(selected.provider)?.capabilities?.workspaceContext;
   $('dirty-marker').hidden = !dirty();
   $<HTMLButtonElement>('save').disabled = isSaving || !dirty();
   $<HTMLButtonElement>('reload-source').disabled = savedHash === null || isSaving;
-  setText($('source-status'), currentHash ? m('{state} · {hash}', { state: m(dirty() ? 'Unsaved' : 'Saved'), hash: currentHash.slice(0, 10) }) : m('Calculating source revision…'));
+  setText($('source-status'), library ? m('Standard library · read-only') : currentHash ? m('{state} · {hash}', { state: m(dirty() ? 'Unsaved' : 'Saved'), hash: currentHash.slice(0, 10) }) : m('Calculating source revision…'));
   setAttribute($('source-status'), 'title', currentHash ? m('SHA-256 {hash}', { hash: currentHash }) : m('Source hashing in progress'));
   document.title = isConnected() ? `${dirty() ? '• ' : ''}${currentPath.split('/').pop()} · Verum Studio` : 'Verum Studio';
   tabs.setDirty(currentPath, dirty());
   renderTabs();
   explorer?.current(currentPath, dirty());
   updateNavigation();
-  const verum = currentPath.endsWith('.vr');
+  const verum = projectSource();
+  $<HTMLSelectElement>('source-mode').disabled = !!library;
+  $<HTMLButtonElement>('preview-run').disabled = !verum;
   for (const id of ['run', 'debug-run', 'check', 'prove']) $<HTMLButtonElement>(id).disabled = !verum || starting;
   $<HTMLButtonElement>('run-tests').disabled = starting;
   for (const id of ['run-settings', 'architecture-toggle', 'start-debugger', 'dbg-start']) $<HTMLButtonElement>(id).disabled = !verum;
-  setText($('document-kind'), verum ? 'vr' : '·');
-  setText($('document-language'), verum ? sourceMode() === 'script' ? m('Verum script') : 'Verum' : m('Plain text'));
+  setText($('document-kind'), library ? 'SDK' : verum ? 'vr' : '·');
+  setText($('document-language'), library ? 'Verum SDK' : verum ? sourceMode() === 'script' ? m('Verum script') : 'Verum' : m('Plain text'));
 }
 function scheduleHash() {
   const generation = ++hashGeneration;
@@ -210,10 +218,12 @@ function renderTabs() {
     tab.role = 'tab';
     tab.tabIndex = entry.path === currentPath ? 0 : -1;
     tab.setAttribute('aria-selected', String(entry.path === currentPath));
-    tab.title = entry.path;
+    const library = libraryPath(entry.path);
+    tab.title = library ? `${t(m('Standard library · read-only'))} · ${library}` : entry.path;
+    if (library) tab.append(node('span', 'library-badge', 'SDK'));
     const label = document.createElement('span');
     label.className = 'editor-tab-label';
-    label.textContent = entry.path.split('/').pop() || entry.path;
+    label.textContent = (library ?? entry.path).split('/').pop() || entry.path;
     tab.append(label);
     if (entry.dirty) {
       const dot = document.createElement('span');
@@ -249,7 +259,8 @@ function activateTab(path: string, snapshot: EditorSnapshot, saved: string | nul
   currentSourceRevision = sourceRevision(editor.source());
   scheduleHash(); scheduleAnalysis(); scheduleInspectRefresh(80); updateDocumentState();
   syncBreakpointsToEditor();
-  explorer?.reveal(path).catch(fail); setPane('editor'); sourceView(); editor.view.focus();
+  if (!libraryTab()) explorer?.reveal(path).catch(fail);
+  setPane('editor'); sourceView(); editor.view.focus();
 }
 async function closeTab(path: string) {
   const entry = tabs.get(path);
@@ -266,7 +277,7 @@ async function closeTab(path: string) {
     if (target?.snapshot) {
       activateTab(target.path, target.snapshot, target.savedSource, target.savedHash);
     } else if (target) {
-      const file = await api<SourceFile>('document.read', { path: target.path });
+      const file = await readEditorFile(target.path);
       loadDocument(file.path, file.source, file.hash);
     }
   } else {
@@ -281,11 +292,15 @@ function loadDocument(path: string, source: string, hash: string | null) {
     tabs.stashActive(editor.captureSnapshot(), dirty());
   }
   editVersion++;
-  currentPath = path; currentSourceRevision = sourceRevision(source); savedSource = hash === null ? null : source; savedHash = hash;
-  tacticDrafts.forget(tabs.open(path, savedSource, savedHash, hash === null));
+  currentPath = path;
+  savedSource = hash === null && !libraryTab() ? null : source; savedHash = hash;
+  tacticDrafts.forget(tabs.open(path, savedSource, savedHash, savedSource === null));
   $<HTMLSelectElement>('source-mode').value = sourceMode();
-  editor.document(path); editor.replace(source); scheduleHash(); scheduleAnalysis(); scheduleInspectRefresh(80); updateDocumentState();
-  explorer?.reveal(path).catch(fail); setPane('editor'); sourceView(); editor.view.focus();
+  editor.document(path); editor.replace(source);
+  currentSourceRevision = sourceRevision(editor.source());
+  scheduleHash(); scheduleAnalysis(); scheduleInspectRefresh(80); updateDocumentState();
+  if (!libraryTab()) explorer?.reveal(path).catch(fail);
+  setPane('editor'); sourceView(); editor.view.focus();
 }
 async function refreshFiles() {
   await explorer!.refresh();
@@ -360,22 +375,33 @@ async function mayReplace() {
 function sourceBookmark(): SourceBookmark {
   // Background hashing releases captured source while preserving failures for awaiters.
   void currentSourceRevision.digest().catch(fail);
-  return { path: currentPath, revision: currentSourceRevision, ...editor.selection() };
+  const viewport = { top: editor.view.scrollDOM.scrollTop, left: editor.view.scrollDOM.scrollLeft };
+  return { path: currentPath, revision: currentSourceRevision, ...editor.selection(), viewport };
 }
 function updateNavigation() {
   $<HTMLButtonElement>('navigate-back').disabled = navigatingHistory || switching || !navigation.back;
   $<HTMLButtonElement>('navigate-forward').disabled = navigatingHistory || switching || !navigation.forward;
 }
 function rememberNavigation(origin: SourceBookmark) { navigation.record(origin, sourceBookmark()); updateNavigation(); }
-async function openFile(path: string, track = true, ticket?: number): Promise<boolean> {
+async function readEditorFile(path: string) {
+  if (isLibrarySource(path)) return { path, source: await librarySource(path), hash: null };
+  return api<SourceFile>('document.read', { path });
+}
+type Arrival = { accept: (source: string) => boolean; preview?: DocumentRevision };
+async function openFile(path: string, track = true, ticket?: number, arrival?: Arrival): Promise<boolean> {
   const generation = ticket ?? navigationRequests.begin(switching || navigatingHistory);
   if (generation === null || !navigationRequests.current(generation)) return false;
-  if (path === currentPath && savedHash !== null) { setPane('editor'); return true; }
+  if (path === currentPath && (savedHash !== null || libraryTab())) { setPane('editor'); return true; }
   if (switching) return false;
   const origin = sourceBookmark(); switching = true; updateNavigation();
   try {
+    // Explicit navigation can leave the initial editor before the first
+    // workspace file has become a tab. Preserve that draft for Back, without
+    // making it a second tab on automatic workspace startup.
+    if (!tabs.active && currentPath !== path) tabs.open(currentPath, savedSource, savedHash, dirty());
     const existingTab = tabs.get(path);
     if (existingTab?.snapshot) {
+      if (arrival && !arrival.accept(existingTab.snapshot.state.doc.toString())) return false;
       tabs.stashActive(editor.captureSnapshot(), dirty());
       tabs.open(path, existingTab.savedSource, existingTab.savedHash, existingTab.dirty);
       activateTab(path, existingTab.snapshot, existingTab.savedSource, existingTab.savedHash);
@@ -383,8 +409,12 @@ async function openFile(path: string, track = true, ticket?: number): Promise<bo
       return true;
     }
     const result = await replaceDocument(async () => {
-      const file = await api<SourceFile>('document.read', { path });
-      return navigationRequests.current(generation) ? file : null;
+      // A versioned SDK source is immutable. Workspace files, by contrast,
+      // can change on disk while the preview is open and need a fresh read.
+      const file = arrival?.preview?.path === path && isLibrarySource(path)
+        ? { path, source: arrival.preview.source, hash: null } : await readEditorFile(path);
+      if (!navigationRequests.current(generation) || file.path !== path) return null;
+      return !arrival || arrival.accept(file.source.replace(/\r\n?/g, '\n')) ? file : null;
     });
     if (result !== 'applied' || !navigationRequests.current(generation)) return false;
     if (track) rememberNavigation(origin);
@@ -406,7 +436,7 @@ async function traverseNavigation(direction: -1 | 1) {
     sourceView(); setPane('editor');
     if (expected !== actual) {
       notice(m('The file changed since this location was recorded. Its current source is open; the old selection was not applied.'));
-    } else editor.restoreSelection(step.target.anchor, step.target.head);
+    } else editor.restoreSelection(step.target.anchor, step.target.head, step.target.viewport);
     navigation.complete(step, sourceBookmark());
   } finally { navigatingHistory = false; updateNavigation(); }
 }
@@ -480,17 +510,57 @@ function navigateEditor(action: () => unknown) {
 function showRange(range: Range, origin = sourceBookmark()) {
   navigationRequests.invalidate(); sourceView(); setPane('editor'); editor.select(range); rememberNavigation(origin);
 }
-async function navigateDefinition(location: { uri: string; range: Range }, expectedProject?: string, expectedSourceHash?: string) {
-  const relative = workspaceFilePath(location.uri, $('workspace-root').dataset.root || '');
+async function peekDefinition(locations: SourceLocation[], current: () => boolean) {
+  let chosen: { target: SourceLocation; preview: DocumentRevision } | undefined;
+  const peek = definitionPeek(document, locations, {
+    root: $('workspace-root').dataset.root || '',
+    async read(path) {
+      if (path === currentPath) return languageRevision();
+      const source = tabs.get(path)?.snapshot?.state.doc.toString()
+        ?? (await readEditorFile(path)).source.replace(/\r\n?/g, '\n');
+      return { path, source, source_mode: sourceModes.get(path) ?? 'source' };
+    },
+    async documentation(revision, position) {
+      const reply = await languageRequest<{contents: unknown} | null>(revision, 'textDocument/hover', position);
+      return reply.result?.contents;
+    },
+    open(target, preview) {
+      chosen = { target, preview };
+      $<HTMLDialogElement>('dialog').close('open');
+    },
+  });
+  try {
+    const choice = await dialog(locations.length > 1 ? m('Choose a definition') : m('Peek definition'),
+      peek.panel, [{ value: 'cancel', label: m('Close') }]);
+    if (!current()) return;
+    if (choice === 'open' && chosen) {
+      await navigateDefinition(chosen.target, undefined, undefined, { preview: chosen.preview, current });
+    } else editor.view.focus();
+  } finally { peek.dispose(); }
+}
+async function navigateDefinition(location: SourceLocation, expectedProject?: string, expectedSourceHash?: string,
+  lookup?: { preview?: DocumentRevision; current?: () => boolean }) {
+  const { preview, current } = lookup ?? {};
+  const relative = definitionPath(location.uri, $('workspace-root').dataset.root || '');
   if (relative === null) throw new Error(t(m('Definition is outside this workspace.')));
   const generation = navigationRequests.begin(switching || navigatingHistory);
   if (generation === null) return;
   const origin = sourceBookmark(), crossedFile = relative !== currentPath;
-  if (crossedFile && !(await openFile(relative, false, generation))) return;
+  const accept = (source: string) => {
+    if (current && !current()) return false;
+    if (preview && (preview.path !== relative || preview.source !== source)) {
+      throw new Error(t(m('The source changed. Request the definition again.')));
+    }
+    definitionSpan(source, location.range);
+    return true;
+  };
+  if (crossedFile) {
+    if (!(await openFile(relative, false, generation, { accept, preview }))) return;
+  } else if (!accept(editor.source())) return;
   if (!navigationRequests.current(generation) || relative !== currentPath) return;
   const arrival = sourceBookmark();
   if (crossedFile) rememberNavigation(origin);
-  if (expectedProject || expectedSourceHash) {
+  if (!libraryTab() && (expectedProject || expectedSourceHash)) {
     const revision = languageRevision();
     const reply = await languageRequest<Analysis>(revision);
     if (!navigationRequests.current(generation) || !sameRevision(revision, languageRevision())
@@ -531,7 +601,8 @@ editor.connectLanguage({
   revision: languageRevision,
   workspaceRoot: () => $('workspace-root').dataset.root || '',
   failure: fail,
-  navigate: navigateDefinition,
+  navigate: (location, current) => navigateDefinition(location, undefined, undefined, { current }),
+  peek: peekDefinition,
   explain: code => { void explainDiagnostic(code); },
 });
 bind('architecture-toggle', async () => {
@@ -595,7 +666,7 @@ function drawTopology() {
           detail.append(button(site.source, () => navigateDefinition(site.location, analysis.project_revision, site.origin.source_hash), 'topology-site'));
           for (const binding of site.names) {
             const target = binding.definition;
-            const entry = target && workspaceFilePath(target.uri, root) !== null
+            const entry = target && definitionPath(target.uri, root) !== null
               ? button(binding.name, () => navigateDefinition(target, analysis.project_revision), 'declaration-name')
               : node('code', '', binding.name);
             detail.append(entry);
@@ -612,7 +683,7 @@ function drawTopology() {
   lanes.append(lane(m('Imported by'), graph.incoming), lane(m('Imports from'), graph.outgoing));
   const boundary = topologyCoverage(graph.coverage, {
     indexed: graph.indexed, analyzed: graph.analyzed, chevron: icon('chevronRight'),
-    sourcePath: origin => workspaceFilePath(origin.uri, root),
+    sourcePath: origin => definitionPath(origin.uri, root),
     navigate: ({ origin, location }) => navigateDefinition(location ?? {
       uri: origin.uri, range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
     }, analysis.project_revision, origin.source_hash),
@@ -656,7 +727,7 @@ function drawTopology() {
   }
   function failureRow(site: ImportSite, reason?: string) {
     const row = node('div', 'topology-detail');
-    const entry = workspaceFilePath(site.location.uri, root) === null
+    const entry = definitionPath(site.location.uri, root) === null
       ? node('code', 'topology-site', site.source)
       : button(site.source, () => navigateDefinition(site.location, analysis.project_revision, site.origin.source_hash), 'topology-site');
     row.append(entry, node('span', 'muted', reason || m('Resolution unavailable')));
@@ -724,7 +795,7 @@ window.addEventListener('blur', event => { if (event.target === window) leftWind
 window.addEventListener('focus', event => {
   if (event.target !== window || !leftWindow) return;
   leftWindow = false;
-  if (isConnected() && currentPath.endsWith('.vr') && !analysisBusy && !analysisPending) void analyzeSource();
+  if (isConnected() && projectSource() && !analysisBusy && !analysisPending) void analyzeSource();
 });
 type ResultTab = 'operations' | 'diagnostics' | 'debug' | 'inspect' | 'search';
 const RESULT_TABS: readonly { id: ResultTab; tabId: string; panelId: string }[] = [
@@ -905,14 +976,16 @@ function scheduleAnalysis() {
   window.clearTimeout(analysisTimer);
   editor.clearDiagnostics();
   $('analysis-scope').replaceChildren();
-  if (!currentPath.endsWith('.vr')) {
+  if (!projectSource()) {
     analysisPending = false;
     editor.setInlayHints([]);
     editor.setSemanticTokens([]);
     editor.setFoldingRanges([]);
-    setText($('language-status'), m('Plain text · no Verum analysis'));
+    const status = libraryTab() ? m('Standard library · read-only') : m('Plain text · no Verum analysis');
+    if (libraryTab()) void refreshEditorDecorations(languageRevision(), analysisGeneration);
+    setText($('language-status'), status);
     updateFindingCount('0');
-    $('diagnostics-list').replaceChildren(node('p', 'muted', m('Plain text · no Verum analysis')));
+    $('diagnostics-list').replaceChildren(node('p', 'muted', status));
     closeSettings(); return;
   }
   setText($('language-status'), m('Analyzing…'));
@@ -922,7 +995,7 @@ function scheduleAnalysis() {
   analysisPending = true; analysisTimer = window.setTimeout(analyzeSource, 100);
 }
 async function analyzeSource() {
-  if (analysisBusy || !isConnected()) return;
+  if (analysisBusy || !isConnected() || !projectSource()) return;
   analysisBusy = true; analysisPending = false;
   const revision = languageRevision(), generation = analysisGeneration;
   try {
@@ -949,12 +1022,12 @@ async function analyzeSource() {
     }
   } finally { analysisBusy = false; if (analysisPending) analysisTimer = window.setTimeout(analyzeSource, 50); }
 }
-async function refreshEditorDecorations(revision: DocumentRevision, generation: number, analysis: LanguageReply<Analysis>) {
+async function refreshEditorDecorations(revision: DocumentRevision, generation: number, analysis?: LanguageReply<Analysis>) {
   if (!isConnected() || !revision.path.endsWith('.vr')) return;
   const snapshot = currentAnalysis;
   const current = (reply: LanguageReply<unknown>) => generation === analysisGeneration &&
-    snapshot === currentAnalysis && analysis.source_hash === reply.source_hash &&
-    analysis.version === reply.version && sameRevision(revision, languageRevision());
+    snapshot === currentAnalysis && sameRevision(revision, languageRevision()) &&
+    (analysis ? analysis.source_hash === reply.source_hash && analysis.version === reply.version : isLibrarySource(revision.path));
   // Start the fast requests first. Each result can arrive independently,
   // including after revalidation of a project with unchanged editor text.
   await Promise.allSettled([
@@ -964,7 +1037,7 @@ async function refreshEditorDecorations(revision: DocumentRevision, generation: 
     languageRequest<LspFoldingRange[] | null>(revision, 'textDocument/foldingRange').then(reply => {
       if (current(reply)) editor.setFoldingRanges(Array.isArray(reply.result) ? reply.result : []);
     }),
-    languageRequest<unknown>(revision, 'textDocument/inlayHint', { range: documentRange(revision.source) }).then(reply => {
+    analysis && languageRequest<unknown>(revision, 'textDocument/inlayHint', { range: documentRange(revision.source) }).then(reply => {
       if (current(reply)) editor.setInlayHints(decodeInlayHints(revision.source, reply.result));
     }),
   ]);
@@ -1301,7 +1374,7 @@ document.addEventListener('keydown', event => {
 window.addEventListener('beforeunload', event => { if (dirty()) { event.preventDefault(); event.returnValue = ''; } });
 
 function operationRequest(kind: Receipt['kind'], diagnostics = input('runtime-diagnostics').checked, testFilter?: string) {
-  if (kind !== 'test' && !currentPath.endsWith('.vr')) throw new Error(t(m('Select a Verum source file to run, check or prove.')));
+  if (kind !== 'test' && !projectSource()) throw new Error(t(m('Select a Verum source file to run, check or prove.')));
   const source = kind === 'test' ? '' : editor.source(), path = kind === 'test' ? '.' : currentPath;
   const seconds = Number(input('timeout').value);
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > 300) throw new Error(t(m('Choose a time budget between 1 and 300 seconds.')));
@@ -1323,6 +1396,7 @@ function operationRequest(kind: Receipt['kind'], diagnostics = input('runtime-di
   };
 }
 function selectSourceMode(mode: SourceMode) {
+  if (libraryTab()) return;
   if (mode !== sourceMode()) tacticDrafts.forget(tabs.get(currentPath));
   sourceModes.set(currentPath, mode);
   $<HTMLSelectElement>('source-mode').value = mode;
@@ -1807,7 +1881,7 @@ function agentState() {
   $('agent-controls').hidden = !session;
   $('agent-role').hidden = !caps?.reviewedTools;
   $('agent-model').hidden = !caps?.modelSelection;
-  $('agent-context-info').hidden = !caps?.workspaceContext;
+  $('agent-context-info').hidden = libraryTab() || !caps?.workspaceContext;
   $('agent-suggestion').hidden = !caps?.workspaceContext;
   const scopeSelect = $<HTMLSelectElement>('mailbox-scope');
   scopeSelect.options[0].disabled = !addressOf(selected);
@@ -1905,7 +1979,7 @@ async function sendMessage() {
   if (!text.trim() || c.busy) return;
   if (!session?.authenticated) throw new Error(t(m('Sign in to {provider}', {provider:providerName(c.provider)})));
   const connection = session.id;
-  const source = caps?.workspaceContext && c.role !== 'reviewer' ? editor.source() : '', path = currentPath, snapshotSavedHash = savedHash;
+  const source = !libraryTab() && caps?.workspaceContext && c.role !== 'reviewer' ? editor.source() : '', path = currentPath, snapshotSavedHash = savedHash;
   const live = () => conversations.has(c) && sessionFor(c) === session;
   c.sending = true; c.draft = ''; composer.value = ''; agentState();
   try {
@@ -1916,7 +1990,7 @@ async function sendMessage() {
       if (!id) throw new Error(t(m('The provider did not return a conversation ID.')));
       c.thread = id;
     }
-    const context = !caps?.workspaceContext ? text : c.role === 'reviewer'
+    const context = isLibrarySource(path) || !caps?.workspaceContext ? text : c.role === 'reviewer'
       ? `${text}\n\nSelected workspace path: ${path}\nSaved file SHA-256: ${snapshotSavedHash ?? '(unsaved file)'}`
       : `${text}\n\nCurrent Verum editor source (may contain unsaved edits):\nPath: ${path}\nSource SHA-256: ${await sha256(source)}\nSaved file SHA-256: ${snapshotSavedHash ?? '(new file; not saved)'}\n<verum_source>\n${source}\n</verum_source>`;
     if (!live()) return;
@@ -2471,7 +2545,7 @@ function editSession(currentFinding?: () => boolean) {
   return { revision, root, check, checkResponse, apply };
 }
 async function showCodeActions(finding?: { diagnostic: Analysis['diagnostics'][number]; current: () => boolean; fix?: SuggestedEdit }) {
-  if (!currentPath.endsWith('.vr')) return;
+  if (!projectSource()) return;
   const session = editSession(finding?.current), { revision } = session;
   const sel = editor.selection();
   const from = Math.min(sel.anchor, sel.head), to = Math.max(sel.anchor, sel.head);
@@ -2522,7 +2596,7 @@ async function showCodeActions(finding?: { diagnostic: Analysis['diagnostics'][n
   }
 }
 async function showReferences() {
-  if (!currentPath.endsWith('.vr')) return;
+  if (!projectSource()) return;
   const revision = languageRevision();
   const pos = positionAt(revision.source, editor.selection().head);
   const reply = await languageRequest<Array<{ uri: string; range: Range }> | null>(revision, 'textDocument/references', { position: pos, includeDeclaration: true });
@@ -2553,7 +2627,7 @@ async function showReferences() {
 }
 type HierarchyItem = { name: string; detail?: string; uri: string; range: Range; selectionRange: Range };
 async function showCallHierarchy() {
-  if (!currentPath.endsWith('.vr')) return;
+  if (!projectSource()) return;
   const revision = languageRevision();
   const pos = positionAt(revision.source, editor.selection().head);
   const prep = await languageRequest<HierarchyItem[] | null>(revision, 'textDocument/prepareCallHierarchy', pos);
@@ -2592,7 +2666,7 @@ async function showCallHierarchy() {
   if (res === 'go' && chosen) await navigateDefinition(chosen);
 }
 async function showTypeHierarchy() {
-  if (!currentPath.endsWith('.vr')) return;
+  if (!projectSource()) return;
   const revision = languageRevision();
   const pos = positionAt(revision.source, editor.selection().head);
   const prep = await languageRequest<HierarchyItem[] | null>(revision, 'textDocument/prepareTypeHierarchy', pos);
@@ -2631,7 +2705,7 @@ async function showTypeHierarchy() {
   if (res === 'go' && chosen) await navigateDefinition(chosen);
 }
 async function renameSymbol() {
-  if (!currentPath.endsWith('.vr')) return;
+  if (!projectSource()) return;
   const session = editSession(), { revision } = session;
   const pos = positionAt(revision.source, editor.selection().head);
   const box = node('div');
@@ -2715,7 +2789,7 @@ async function renameSymbol() {
   }));
 }
 async function inferRefinementAtCursor() {
-  if (!currentPath.endsWith('.vr')) return;
+  if (!projectSource()) return;
   const revision = languageRevision();
   const pos = positionAt(revision.source, editor.selection().head);
   const reply = await languageRequest<{ refinement?: string; predicate?: string; message?: string } | null>(revision, 'verum/inferRefinement', { position: pos });
@@ -2781,7 +2855,7 @@ async function runFilteredTests() {
   await startOperation('test', false, field.value.trim() || undefined);
 }
 async function inspectCbgrEscapeAnalysis() {
-  if (!currentPath.endsWith('.vr')) return;
+  if (!projectSource()) return;
   const revision = languageRevision();
   const pos = positionAt(revision.source, editor.selection().head);
   const reply = await languageRequest<{ markdown?: string; tier?: string; derefCostNs?: number; promotable?: boolean }>(revision, 'verum/getEscapeAnalysis', pos);
@@ -2986,7 +3060,7 @@ function renderVerdictCard(verdict: ProposalVerdict): HTMLElement {
   return card;
 }
 async function verifyCurrentFileHonesty() {
-  if (!currentPath.endsWith('.vr')) return;
+  if (!projectSource()) return;
   const verdict = await api<ProposalVerdict>('proposal.verify', {
     path: currentPath,
     source: editor.source(),
@@ -2995,7 +3069,7 @@ async function verifyCurrentFileHonesty() {
   await dialog(m('Honesty check · {path}', { path: currentPath }), renderVerdictCard(verdict), [{ value: 'close', label: m('Done'), primary: true }]);
 }
 async function createManualCheckpoint() {
-  if (!currentPath) return;
+  if (!currentPath || libraryTab()) return;
   const box = node('div');
   const label = node('label', '', m('Checkpoint label'));
   const field = document.createElement('input');
@@ -3005,7 +3079,7 @@ async function createManualCheckpoint() {
   if (await dialog(m('Create checkpoint'), box, [{ value: 'cancel', label: m('Cancel') }, { value: 'create', label: m('Create'), primary: true }]) !== 'create') return;
   const text = field.value.trim();
   if (!text) return;
-  const paths = tabs.list().map(entry => entry.path);
+  const paths = tabs.list().map(entry => entry.path).filter(path => !isLibrarySource(path));
   if (!paths.includes(currentPath)) paths.push(currentPath);
   await api('checkpoint.create', { label: text, paths });
   announce(m('Saved checkpoint: {label}', { label: text }));
@@ -3103,7 +3177,7 @@ function syncBreakpointsToEditor() {
 }
 
 async function toggleBreakpointAtLine(line: number) {
-  if (!currentPath.endsWith('.vr') || !isConnected()) return;
+  if (!projectSource() || !isConnected()) return;
   const next = toggleBreakpointLine(breakpointsByPath.get(currentPath) ?? [], line);
   breakpointsByPath.set(currentPath, next);
   editor.setBreakpoints(next);
@@ -3260,7 +3334,7 @@ async function evaluateDebugExpression() {
 }
 
 async function startDebugger() {
-  if (!currentPath.endsWith('.vr') || !isConnected()) return;
+  if (!projectSource() || !isConnected()) return;
   closeSettings();
   debugSelectedFrame = 0;
   const bps = breakpointsByPath.get(currentPath) ?? [];
@@ -3336,9 +3410,9 @@ function scheduleInspectRefresh(delayMs = 350) {
     $('cbgr-heatmap-body').replaceChildren();
     $<HTMLButtonElement>('cbgr-promote-all').disabled = true;
     setText($('inspect-count'), '0');
-    setText($('inspect-summary'), currentPath.endsWith('.vr') ? m('Waiting for current source analysis…') : '');
+    setText($('inspect-summary'), projectSource() ? m('Waiting for current source analysis…') : '');
   }
-  if (!isConnected() || !currentPath.endsWith('.vr')) {
+  if (!isConnected() || !projectSource()) {
     editor.setCbgrBadges([]);
     return;
   }
@@ -3351,7 +3425,7 @@ async function refreshInspectPanels() {
   // Opening or manually refreshing the inspector supersedes the pending
   // automatic refresh for this tab.
   window.clearTimeout(inspectTimer);
-  if (!isConnected() || !currentPath.endsWith('.vr')) {
+  if (!isConnected() || !projectSource()) {
     editor.setCbgrBadges([]);
     return;
   }
@@ -3679,9 +3753,9 @@ const commandRegistry = new CommandRegistry([
   control('prove', m('Check a declaration'), 'Alt+Shift+Enter', ['editor']),
   control('run-tests', m('Run test suite'), 'Alt+Shift+T'),
   command('test.filtered', m('Run filtered tests…'), '', runFilteredTests, everywhere, () => !starting),
-  command('run.cbgr', m('Run with runtime diagnostics'), '', () => startOperation('run', true), ['editor'], () => currentPath.endsWith('.vr') && !starting),
-  command('source.mode.source', m('Use source-declared parsing'), '', () => selectSourceMode('source'), ['editor'], () => currentPath.endsWith('.vr')),
-  command('source.mode.script', m('Use script entry parsing'), '', () => selectSourceMode('script'), ['editor'], () => currentPath.endsWith('.vr')),
+  command('run.cbgr', m('Run with runtime diagnostics'), '', () => startOperation('run', true), ['editor'], () => projectSource() && !starting),
+  command('source.mode.source', m('Use source-declared parsing'), '', () => selectSourceMode('source'), ['editor'], () => projectSource()),
+  command('source.mode.script', m('Use script entry parsing'), '', () => selectSourceMode('script'), ['editor'], () => projectSource()),
   control('run-settings', m('Execution options')), control('preview-run', m('Inspect run plan')),
   control('architecture-toggle', m('Source architecture')), control('project-refresh', m('Refresh project')),
   control('language-status', m('Show module diagnostics')), control('theme', m('Change color theme')),
@@ -3700,10 +3774,11 @@ const commandRegistry = new CommandRegistry([
   command('editor.nextDiagnostic', m('Next diagnostic'), 'F8', editorAction(() => navigateEditor(editor.actions.nextDiagnostic)), ['editor'], editor.hasDiagnostics),
   command('editor.previousDiagnostic', m('Previous diagnostic'), 'Shift+F8', editorAction(() => navigateEditor(editor.actions.previousDiagnostic)), ['editor'], editor.hasDiagnostics),
   command('editor.definition', m('Go to definition'), 'F12', editorAction(editor.definition), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.peekDefinition', m('Peek definition'), 'Alt+F12', editorAction(editor.peekDefinition), ['editor'], () => currentPath.endsWith('.vr')),
   command('editor.typeDefinition', m('Go to type definition'), '', editorAction(editor.typeDefinition), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.implementation', m('Go to implementation'), 'Alt+F12', editorAction(editor.implementation), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.callHierarchy', m('Show call hierarchy'), 'Alt+Shift+H', editorAction(showCallHierarchy), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.typeHierarchy', m('Show type hierarchy'), '', editorAction(showTypeHierarchy), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.implementation', m('Go to implementation'), 'Alt+Shift+F12', editorAction(editor.implementation), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.callHierarchy', m('Show call hierarchy'), 'Alt+Shift+H', editorAction(showCallHierarchy), ['editor'], () => projectSource()),
+  command('editor.typeHierarchy', m('Show type hierarchy'), '', editorAction(showTypeHierarchy), ['editor'], () => projectSource()),
   command('editor.fontIncrease', m('Editor: Increase font size'), '', () => {
     const next = editor.setTypography({ fontSize: editor.typography().fontSize + 1 });
     announce(m('Editor font size: {size}px', { size: next.fontSize }));
@@ -3717,20 +3792,20 @@ const commandRegistry = new CommandRegistry([
     announce(next.ligatures ? m('Editor font ligatures enabled') : m('Editor font ligatures disabled'));
   }),
   command('editor.hover', m('Show type and documentation'), 'Mod+Shift+Space', editorAction(editor.actions.hover), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.format', m('Format document'), 'Alt+Shift+F', editorAction(editor.format), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.format', m('Format document'), 'Alt+Shift+F', editorAction(editor.format), ['editor'], () => projectSource()),
   command('editor.find', m('Find in source'), 'Mod+F', editorAction(editor.actions.find), ['editor']),
   command('editor.line', m('Go to line'), 'Alt+G', editorAction(editor.actions.gotoLine), ['editor']),
-  command('editor.undo', m('Undo edit'), 'Mod+Z', editorAction(editor.actions.undo), ['editor']),
-  command('editor.redo', m('Redo edit'), /Mac|iPhone|iPad/.test(navigator.platform) ? 'Mod+Shift+Z' : 'Mod+Y', editorAction(editor.actions.redo), ['editor']),
-  command('editor.comment', m('Toggle comment'), 'Mod+Slash', editorAction(editor.actions.comment), ['editor']),
-  command('editor.complete', m('Show completions'), 'Ctrl+Space', editorAction(editor.actions.complete), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.codeAction', m('Quick fix / Code actions'), 'Mod+Period', editorAction(() => showCodeActions()), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.undo', m('Undo edit'), 'Mod+Z', editorAction(editor.actions.undo), ['editor'], () => !libraryTab()),
+  command('editor.redo', m('Redo edit'), /Mac|iPhone|iPad/.test(navigator.platform) ? 'Mod+Shift+Z' : 'Mod+Y', editorAction(editor.actions.redo), ['editor'], () => !libraryTab()),
+  command('editor.comment', m('Toggle comment'), 'Mod+Slash', editorAction(editor.actions.comment), ['editor'], () => !libraryTab()),
+  command('editor.complete', m('Show completions'), 'Ctrl+Space', editorAction(editor.actions.complete), ['editor'], () => projectSource()),
+  command('editor.codeAction', m('Quick fix / Code actions'), 'Mod+Period', editorAction(() => showCodeActions()), ['editor'], () => projectSource()),
   command('editor.documentSymbols', m('Go to symbol in document'), 'Mod+Shift+O', editorAction(showDocumentSymbols), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.references', m('Find all references'), 'Shift+F12', editorAction(showReferences), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.rename', m('Rename symbol'), 'F2', editorAction(renameSymbol), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.escapeAnalysis', m('Inspect CBGR escape analysis'), 'Alt+Shift+E', editorAction(inspectCbgrEscapeAnalysis), ['editor'], () => currentPath.endsWith('.vr')),
-  command('editor.inferRefinement', m('Infer refinement at cursor'), '', editorAction(inferRefinementAtCursor), ['editor'], () => currentPath.endsWith('.vr')),
-  command('workspace.symbols', m('Go to symbol in workspace'), 'Alt+Shift+O', showWorkspaceSymbols),
+  command('editor.references', m('Find all references'), 'Shift+F12', editorAction(showReferences), ['editor'], () => projectSource()),
+  command('editor.rename', m('Rename symbol'), 'F2', editorAction(renameSymbol), ['editor'], () => projectSource()),
+  command('editor.escapeAnalysis', m('Inspect CBGR escape analysis'), 'Alt+Shift+E', editorAction(inspectCbgrEscapeAnalysis), ['editor'], () => projectSource()),
+  command('editor.inferRefinement', m('Infer refinement at cursor'), '', editorAction(inferRefinementAtCursor), ['editor'], () => projectSource()),
+  command('workspace.symbols', m('Go to symbol in workspace'), 'Alt+Shift+O', showWorkspaceSymbols, everywhere, () => !libraryTab()),
   command('workspace.grep', m('Search text in workspace'), 'Mod+Shift+F', grepWorkspace),
   command('workspace.mkdir', m('New folder'), '', createFolder),
   command('workspace.rename', m('Rename current file'), '', renameCurrentFile, everywhere, () => savedHash !== null),
@@ -3739,21 +3814,21 @@ const commandRegistry = new CommandRegistry([
   command('tabs.next', m('Next editor tab'), 'F6', () => { const next = tabs.cycle(1); if (next) void openFile(next).catch(fail); }),
   command('tabs.previous', m('Previous editor tab'), 'Shift+F6', () => { const prev = tabs.cycle(-1); if (prev) void openFile(prev).catch(fail); }),
   command('tabs.close', m('Close current tab'), 'Alt+Shift+W', () => closeTab(currentPath)),
-  command('verify.honesty', m('Verify current file honesty (ARH-001..008)'), 'Alt+Shift+V', verifyCurrentFileHonesty, ['editor'], () => currentPath.endsWith('.vr')),
-  command('checkpoint.create', m('Checkpoints: Save snapshot'), '', createManualCheckpoint),
+  command('verify.honesty', m('Verify current file honesty (ARH-001..008)'), 'Alt+Shift+V', verifyCurrentFileHonesty, ['editor'], () => projectSource()),
+  command('checkpoint.create', m('Checkpoints: Save snapshot'), '', createManualCheckpoint, everywhere, () => !libraryTab()),
   command('checkpoint.restore', m('Checkpoints: Restore snapshot'), '', restoreCheckpointDialog),
-  command('debug.start', m('Debug: Start VBC debugger'), 'F5', () => { if (debugSnapshot?.status === 'stopped') void stepDebugger('continue').catch(fail); else void startDebugger().catch(fail); }, everywhere, () => currentPath.endsWith('.vr')),
+  command('debug.start', m('Debug: Start VBC debugger'), 'F5', () => { if (debugSnapshot?.status === 'stopped') void stepDebugger('continue').catch(fail); else void startDebugger().catch(fail); }, everywhere, () => projectSource()),
   command('debug.next', m('Debug: Step over'), 'F10', () => void stepDebugger('next').catch(fail), everywhere, () => debugSnapshot?.status === 'stopped'),
   command('debug.in', m('Debug: Step into'), 'F11', () => void stepDebugger('step_in').catch(fail), everywhere, () => debugSnapshot?.status === 'stopped'),
   command('debug.out', m('Debug: Step out'), 'Shift+F11', () => void stepDebugger('step_out').catch(fail), everywhere, () => debugSnapshot?.status === 'stopped'),
-  command('debug.breakpoint', m('Debug: Toggle breakpoint at cursor'), 'F9', () => void toggleBreakpointAtLine(cursorLine).catch(fail), ['editor'], () => currentPath.endsWith('.vr')),
+  command('debug.breakpoint', m('Debug: Toggle breakpoint at cursor'), 'F9', () => void toggleBreakpointAtLine(cursorLine).catch(fail), ['editor'], () => projectSource()),
   command('debug.stop', m('Debug: Stop session'), 'Shift+F5', () => void stopDebugger().catch(fail), everywhere, () => debugSnapshot !== null && debugSnapshot.status !== 'idle'),
-  command('inspect.open', m('Open Proof Infoview & CBGR Heatmap'), 'Alt+Shift+P', () => { showResultTab('inspect'); setPane('results'); }, everywhere, () => currentPath.endsWith('.vr')),
+  command('inspect.open', m('Open Proof Infoview & CBGR Heatmap'), 'Alt+Shift+P', () => { showResultTab('inspect'); setPane('results'); }, everywhere, () => projectSource()),
   command('cbgr.promoteAll', m('CBGR: Promote all safe references to &checked'), 'Alt+Shift+C', () => {
     void refreshInspectPanels().then(() => {
       if (latestCbgrReport) promoteCbgrEntries(latestCbgrReport.refs);
     }).catch(fail);
-  }, ['editor'], () => currentPath.endsWith('.vr')),
+  }, ['editor'], () => projectSource()),
 ]);
 const commands = installCommands(commandRegistry, fail, announce);
 let workspaceInitialized = false;

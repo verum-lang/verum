@@ -1070,6 +1070,58 @@ dialog:has(.change-review) h2 { font-size: 15px; overflow-wrap: anywhere; }
 .architecture-annotation details { margin-top: 8px; }
 .architecture-annotation pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .architecture-invalid { color: var(--danger); }
+.library-badge {
+  font: 600 10px/1.5 var(--font-code);
+  color: var(--accent-text);
+  letter-spacing: .04em;
+}
+.cm-content.definition-modifier .cm-line span:not(.cm-inlay-hint, .cm-foldPlaceholder):hover {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--accent);
+  text-underline-offset: .2em;
+}
+.definition-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); border-top: 1px solid var(--border); padding-top: var(--space-2); }
+dialog:has(.definition-peek) { max-width: min(780px, calc(100vw - 24px)); }
+.definition-peek { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+.definition-choices {
+  display: grid;
+  max-height: min(22dvh, 160px);
+  overflow: auto;
+  padding: 3px;
+}
+.definition-choices button {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  text-align: start;
+  color: var(--text);
+  padding: var(--space-2);
+  font: 12px/1.5 var(--font-code);
+  overflow-wrap: anywhere;
+}
+.definition-choices button:hover { background: var(--hover); }
+.definition-choices button[aria-pressed=true] { background: var(--line); border-color: var(--accent); }
+.definition-path { color: var(--muted); font: 12px/1.5 var(--font-code); overflow-wrap: anywhere; }
+.definition-content { min-height: 3em; }
+.definition-excerpt {
+  font: 13px/1.6 var(--font-code);
+  tab-size: 4;
+  background: var(--editor);
+  color: var(--text);
+  overflow: auto;
+  max-height: min(38dvh, 320px);
+  margin: 0;
+  padding-block: var(--space-2);
+  border-radius: 5px;
+  border: 1px solid var(--border);
+}
+.definition-excerpt > span { display: block; width: max-content; min-width: 100%; padding-inline-end: var(--space-3); }
+.definition-excerpt > span > span { display: inline-block; color: var(--muted); width: 6ch; text-align: right; margin-inline-end: 2ch; user-select: none; }
+.definition-current { background: var(--line); }
+.definition-current mark, .definition-excerpt mark { font: inherit; background: var(--selection); color: var(--text); outline: 1px solid var(--accent); border-radius: 2px; }
+.definition-peek > .button { justify-self: end; }
+.definition-content .language-hover { max-width: 100%; max-height: min(28dvh, 280px); }
 .language-hover { max-width: min(520px, 80vw); max-height: min(360px, 60vh); overflow: auto; padding: var(--space-3); font: var(--font-size-body)/1.5 var(--font-ui); overflow-wrap: anywhere; }
 .language-hover > * + * { margin-block-start: var(--space-2); }
 .language-hover pre, .language-hover code { font: inherit; font-family: var(--font-code); }

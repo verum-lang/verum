@@ -10,6 +10,8 @@ import { translations } from './translations.ts';
 import { currentLocale, m, t } from './i18n.ts';
 import { renderDiagnosticTooltip, languageRequest, sameRevision, positionAt, rangeOffsets, textEditChanges, type DocumentRevision, type Diagnostic, type Range } from './language.ts';
 import { editFileText } from './source.ts';
+import { definitionTargets, type DefinitionResult } from './definition.ts';
+import { isLibrarySource } from './library-source.ts';
 import { renderHoverContent } from './hover-content.ts';
 import type { CbgrGutterBadge } from './debug-view.ts';
 import {
@@ -298,7 +300,8 @@ type DiagnosticGuard = <Args extends unknown[]>(action: (...args: Args) => unkno
 type LanguageHooks = {
   revision: () => DocumentRevision;
   workspaceRoot?: () => string;
-  navigate: (location: Location) => Promise<void>;
+  navigate: (location: Location, current?: () => boolean) => Promise<void>;
+  peek: (locations: Location[], current: () => boolean) => Promise<void>;
   explain?: (code: string) => void;
   failure: (error: unknown) => void;
 };
@@ -404,6 +407,7 @@ export type EditorSnapshot = {
   originalSeparators: string | null;
   verumEnabled: boolean;
   scrollTop: number;
+  scrollLeft: number;
 };
 
 export function makeEditor(parent: HTMLElement, source: string, onChange: (source: string, mapPosition: (position: number, association: -1 | 1) => number) => void, onSelection: (line: number, column: number) => void) {
@@ -413,6 +417,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
   let verumEnabled = true;
   let currentTypography: EditorTypography = { fontSize: 13, ligatures: true };
   let hoverGeneration = 0, pendingHovers = 0;
+  let pendingDefinition: symbol | undefined;
   let pendingSignature: symbol | undefined;
   // CodeMirror documents are immutable. Reuse their serialized text across
   // selection, diagnostics and language requests until the document changes.
@@ -422,6 +427,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     return serialized.text;
   }
   function switchDocument() {
+    pendingDefinition = undefined;
     pendingSignature = undefined;
     hoverGeneration++;
     serialized = undefined;
@@ -459,32 +465,56 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
   };
   const managed = new Set([...Object.values(actions), nextDiagnostic, previousDiagnostic]);
   const editingKeys = [...completionKeymap, ...defaultKeymap, ...historyKeymap, ...searchKeymap].filter(binding => !binding.run || !managed.has(binding.run));
-  async function definition() {
+  async function lookup(method: string, peek = false, offset = view.state.selection.main.head) {
     if (!hooks || !verumEnabled) return;
-    const revision = hooks.revision(), selection = view.state.selection;
-    const reply = await languageRequest<Location | Location[] | null>(revision, 'textDocument/definition', positionAt(revision.source, selection.main.head));
-    if (!sameRevision(revision, hooks.revision()) || !selection.eq(view.state.selection)) return;
-    const location = Array.isArray(reply.result) ? reply.result[0] : reply.result;
-    if (location) await hooks.navigate(location);
+    const owner = hooks, ticket = pendingDefinition = Symbol();
+    const revision = owner.revision(), selection = view.state.selection;
+    const current = () => pendingDefinition === ticket && owner === hooks &&
+      sameRevision(revision, owner.revision()) && selection.eq(view.state.selection);
+    try {
+      const reply = await languageRequest<DefinitionResult>(revision, method, positionAt(revision.source, offset));
+      if (!current()) return;
+      const targets = definitionTargets(reply.result);
+      if (!targets.length) throw new Error(t(m('No matching declaration at this position.')));
+      if (peek || targets.length > 1) await owner.peek(targets, current);
+      else await owner.navigate(targets[0], current);
+    } catch (error) {
+      if (current()) owner.failure(error);
+    } finally {
+      if (pendingDefinition === ticket) pendingDefinition = undefined;
+    }
   }
-  async function typeDefinition() {
-    if (!hooks || !verumEnabled) return;
-    const revision = hooks.revision(), selection = view.state.selection;
-    const reply = await languageRequest<Location | Location[] | null>(revision, 'textDocument/typeDefinition', positionAt(revision.source, selection.main.head));
-    if (!sameRevision(revision, hooks.revision()) || !selection.eq(view.state.selection)) return;
-    const location = Array.isArray(reply.result) ? reply.result[0] : reply.result;
-    if (location) await hooks.navigate(location);
+  const definition = () => lookup('textDocument/definition');
+  const peekDefinition = () => lookup('textDocument/definition', true);
+  const typeDefinition = () => lookup('textDocument/typeDefinition');
+  const implementation = () => lookup('textDocument/implementation');
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+  const modified = (event: MouseEvent | KeyboardEvent) =>
+    !event.shiftKey && !event.altKey && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
+  function pointsAtSource(event: MouseEvent) {
+    return !!hooks && verumEnabled && event.button === 0 && modified(event)
+      && event.target instanceof Element && !!event.target.closest('.cm-line')
+      && !event.target.closest('.cm-inlay-hint, .cm-foldPlaceholder, button, a');
   }
-  async function implementation() {
-    if (!hooks || !verumEnabled) return;
-    const revision = hooks.revision(), selection = view.state.selection;
-    const reply = await languageRequest<Location | Location[] | null>(revision, 'textDocument/implementation', positionAt(revision.source, selection.main.head));
-    if (!sameRevision(revision, hooks.revision()) || !selection.eq(view.state.selection)) return;
-    const location = Array.isArray(reply.result) ? reply.result[0] : reply.result;
-    if (location) await hooks.navigate(location);
-  }
+  const definitionLinks = EditorView.domEventHandlers({
+    // Keep the original cursor and selection for Back. The actual lookup
+    // must use the clicked text position, not the current insertion point.
+    mousedown(event) { return pointsAtSource(event); },
+    click(event, editor) {
+      if (!pointsAtSource(event)) return false;
+      const offset = editor.posAtCoords({ x: event.clientX, y: event.clientY });
+      if (offset === null) return false;
+      editor.focus();
+      void lookup('textDocument/definition', false, offset);
+      return true;
+    },
+    mousemove(event, editor) { editor.contentDOM.classList.toggle('definition-modifier', verumEnabled && modified(event)); },
+    keydown(event, editor) { editor.contentDOM.classList.toggle('definition-modifier', verumEnabled && modified(event)); },
+    keyup(event, editor) { editor.contentDOM.classList.toggle('definition-modifier', verumEnabled && modified(event)); },
+    blur(_, editor) { editor.contentDOM.classList.remove('definition-modifier'); },
+  });
   async function format() {
-    if (!hooks || !verumEnabled) return;
+    if (!hooks || !verumEnabled || view.state.readOnly) return;
     const revision = hooks.revision(), document = view.state.doc;
     const reply = await languageRequest<unknown>(revision, 'textDocument/formatting', { tabSize: view.state.tabSize, insertSpaces: true });
     if (!sameRevision(revision, hooks.revision()) || document !== view.state.doc) throw new Error(t(m('The document changed while formatting. Run the command again.')));
@@ -502,6 +532,21 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
       if (!reply.result || generation !== hoverGeneration || !sameRevision(revision, hooks.revision())) return null;
       const dom = renderHoverContent(reply.result.contents, view.dom.ownerDocument);
       if (!dom) return null;
+      const links = dom.ownerDocument.createElement('div');
+      links.className = 'definition-actions';
+      for (const peek of [false, true]) {
+        const action = dom.ownerDocument.createElement('button');
+        action.type = 'button'; action.className = 'quiet-button';
+        action.textContent = t(m(peek ? 'Peek definition' : 'Go to definition'));
+        action.addEventListener('click', () => {
+          if (!hooks || generation !== hoverGeneration || !sameRevision(revision, hooks.revision())) return;
+          view.dispatch({ effects: closeHoverTooltips });
+          view.focus();
+          void lookup('textDocument/definition', peek, position);
+        });
+        links.append(action);
+      }
+      dom.append(links);
       const range = reply.result.range ? rangeOffsets(revision.source, reply.result.range) : null;
       return { pos: range?.from ?? position, end: range?.to, above: true, create: () => ({ dom }) };
     } catch { return null; }
@@ -513,7 +558,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     initialSpacer: () => bpMarker,
     domEventHandlers: {
       mousedown(v, line) {
-        if (!verumEnabled || !breakpointToggle) return false;
+        if (!verumEnabled || view.state.readOnly || !breakpointToggle) return false;
         const lineNo = v.state.doc.lineAt(line.from).number;
         breakpointToggle(lineNo);
         return true;
@@ -524,14 +569,25 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     class: 'cm-cbgr-gutter',
     markers: v => v.state.field(cbgrGutterField),
   });
+  const access = new Compartment();
+  let readOnly = false;
+  function permissions() {
+    return readOnly ? [
+      EditorState.readOnly.of(true), EditorView.editable.of(false),
+      EditorView.contentAttributes.of({ 'aria-readonly': 'true', tabindex: '0' }),
+      // CodeMirror's readOnly facet alone does not guard programmatic edits.
+      EditorState.transactionFilter.of(tr => tr.docChanged ? [] : tr),
+    ] : [];
+  }
   const stateFor = (source: string) => EditorState.create({ doc: source, extensions: [
+      access.of(permissions()), definitionLinks,
       breakpointField, cbgrGutterField, debugLineField, inlayHintField, semanticTokensField, lspFoldingField, signatureTooltipField, bpGutter, cbgrGutter,
       lineNumbers(), foldGutter(), verumFoldService, lintGutter(), highlightActiveLineGutter(), history(), drawSelection(), rectangularSelection(),
       highlightActiveLine(), highlightSelectionMatches(), bracketMatching(), indentOnInput(), syntax.of(verumEnabled ? verum : []),
       autocompletion({ defaultKeymap: false, override: [async context => {
         const word = context.matchBefore(/[\p{L}_][\p{L}\p{N}_]*/u);
         if (!word || (!context.explicit && word.from === word.to)) return null;
-        if (!hooks || !verumEnabled) return null;
+        if (!hooks || !verumEnabled || context.state.readOnly) return null;
         const revision = hooks.revision();
         try {
           const reply = await languageRequest<CompletionItem[] | { items: CompletionItem[] } | null>(revision, 'textDocument/completion', positionAt(revision.source, context.pos));
@@ -550,6 +606,10 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
         } catch { return null; }
       }] }),
       keymap.of([{ key: 'Escape', run: editor => {
+        if (pendingDefinition) {
+          pendingDefinition = undefined;
+          return true;
+        }
         if (pendingSignature || editor.state.field(signatureTooltipField)) {
           pendingSignature = undefined;
           editor.dispatch({ effects: setSignatureTooltipEffect.of(null) });
@@ -566,7 +626,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
       theme.of(editorTheme(document.documentElement.dataset.theme === 'dark')),
       typography.of(typographyExtension(currentTypography)),
       EditorView.updateListener.of(update => {
-        if (update.docChanged || update.selectionSet) pendingSignature = undefined;
+        if (update.docChanged || update.selectionSet) { pendingSignature = undefined; pendingDefinition = undefined; }
         if (update.docChanged) {
           if (originalSeparators !== null) {
             const edits: { from: number; to: number; insert: string }[] = [];
@@ -620,7 +680,7 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     },
     typography: () => ({ ...currentTypography }),
     async refreshSignatureHelp() {
-      if (!hooks || !verumEnabled) return;
+      if (!hooks || !verumEnabled || view.state.readOnly) return;
       const revision = hooks.revision();
       const head = view.state.selection.main.head;
       const request = pendingSignature = Symbol();
@@ -680,13 +740,16 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     document(path: string) {
       switchDocument();
       verumEnabled = path.endsWith('.vr');
+      readOnly = isLibrarySource(path);
       view.dispatch({ effects: [
         setSignatureTooltipEffect.of(null),
+        access.reconfigure(permissions()),
         syntax.reconfigure(verumEnabled ? verum : []),
         language.reconfigure(editorLanguage(verumEnabled)),
       ] });
     },
     definition,
+    peekDefinition,
     typeDefinition,
     implementation,
     format,
@@ -705,27 +768,33 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
         originalSeparators,
         verumEnabled,
         scrollTop: view.scrollDOM.scrollTop,
+        scrollLeft: view.scrollDOM.scrollLeft,
       };
     },
     restoreSnapshot(snapshot: EditorSnapshot) {
       switchDocument();
       originalSeparators = snapshot.originalSeparators;
       verumEnabled = snapshot.verumEnabled;
+      readOnly = snapshot.state.readOnly;
       // A tooltip belongs to the previous activation, even if the restored
       // tab has identical text and cursor coordinates.
       view.setState(snapshot.state.field(signatureTooltipField)
         ? snapshot.state.update({ effects: setSignatureTooltipEffect.of(null) }).state
         : snapshot.state);
       view.scrollDOM.scrollTop = snapshot.scrollTop;
+      view.scrollDOM.scrollLeft = snapshot.scrollLeft;
       const offset = view.state.selection.main.head;
       const line = view.state.doc.lineAt(offset);
       onSelection(line.number, offset - line.from + 1);
     },
     selection: () => ({ anchor: view.state.selection.main.anchor, head: view.state.selection.main.head }),
-    restoreSelection(anchor: number, head: number) {
+    restoreSelection(anchor: number, head: number, viewport?: {top: number; left: number}) {
       const end = view.state.doc.length;
       if (![anchor, head].every(position => Number.isInteger(position) && position >= 0 && position <= end)) return false;
-      view.dispatch({ selection: { anchor, head }, scrollIntoView: true }); view.focus(); return true;
+      view.dispatch({ selection: { anchor, head }, scrollIntoView: !viewport });
+      view.focus();
+      if (viewport) { view.scrollDOM.scrollTop = viewport.top; view.scrollDOM.scrollLeft = viewport.left; }
+      return true;
     },
     actions: Object.fromEntries(Object.entries(actions).map(([id, action]) => [id, () => { view.focus(); return action(view); }])) as Record<keyof typeof actions, () => boolean>,
     hasDiagnostics: () => diagnosticCount(view.state) > 0,

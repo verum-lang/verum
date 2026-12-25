@@ -1,3 +1,4 @@
+import { isLibrarySource, libraryPath } from './library-source.ts';
 import { m, setText, t } from './i18n.ts';
 import { relativeVerumPath, type Receipt, type SourceMode } from './model.ts';
 import { fileName, parentPath, workspaceFilePath, workspacePath } from './project-tree.ts';
@@ -28,7 +29,7 @@ export type DiagnosticExplanation = {
 export function formatRelatedLocation(uri: string, range: Range, currentPath = '', workspaceRoot = ''): string {
   const pos = `${range.start.line + 1}:${range.start.character + 1}`;
   if (!uri) return pos;
-  const relative = workspaceFilePath(uri, workspaceRoot);
+  const relative = libraryPath(uri) ?? workspaceFilePath(uri, workspaceRoot);
   if (relative !== null) {
     return relative === currentPath ? pos : `${relative}:${pos}`;
   }
@@ -617,6 +618,16 @@ export function diagnosticsAt(diagnostics: Diagnostic[], selection: Range) {
   });
 }
 
+export async function librarySource(uri: string) {
+  if (!isLibrarySource(uri)) throw new Error(t(m('Invalid standard library address.')));
+  const { api } = await import('./api');
+  const reply = await api<{ uri: string; text: string; languageId: string }>('language.source', { uri });
+  if (reply?.uri !== uri || reply.languageId !== 'verum' || typeof reply.text !== 'string') {
+    throw new Error(t(m('The language service returned a different standard library source.')));
+  }
+  return reply.text;
+}
+
 const TOP_LEVEL_METHODS = new Set([
   'textDocument/codeAction',
   'textDocument/references',
@@ -637,7 +648,10 @@ export async function languageRequest<T>(
   argument?: Position | FormattingOptions | Record<string, unknown>,
 ) {
   const { api } = await import('./api');
-  const payload: Record<string, unknown> = { ...revision, method };
+  // The installed SDK owns the content. Never send a virtual buffer as a
+  // mutable workspace overlay or pass its URI through a filesystem endpoint.
+  const payload: Record<string, unknown> = isLibrarySource(revision.path)
+    ? { path: revision.path, method } : { ...revision, method };
   if (argument) {
     if (method === 'textDocument/formatting') payload.options = argument;
     else if (TOP_LEVEL_METHODS.has(method)) Object.assign(payload, argument);

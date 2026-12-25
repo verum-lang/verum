@@ -12,9 +12,10 @@ function codeBlock(parent: HTMLElement, source: string, language = '') {
 }
 
 function safeLink(href: string | number | null): string | null {
-  if (typeof href !== 'string' || !href) return null;
+  if (typeof href !== 'string' || !/^(?:https?:\/\/|mailto:)/i.test(href) || /[\u0000-\u0020\u007f\\]/.test(href)) return null;
   try {
     const url = new URL(href);
+    if (url.username || url.password) return null;
     return ['https:', 'http:', 'mailto:'].includes(url.protocol) ? url.href : null;
   } catch { return null; }
 }

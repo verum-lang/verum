@@ -1,6 +1,6 @@
 /** Locations share a revision digest, never a retained source copy per history entry. */
 export type SourceRevision = { digest: () => Promise<string> };
-export type SourceBookmark = { path: string; revision: SourceRevision; anchor: number; head: number };
+export type SourceBookmark = { path: string; revision: SourceRevision; anchor: number; head: number; viewport?: {top: number; left: number} };
 export type NavigationStep = { readonly generation: number; readonly index: number; readonly origin: SourceBookmark; readonly target: SourceBookmark };
 const copy = (location: SourceBookmark): SourceBookmark => ({ ...location });
 const same = (left: SourceBookmark, right: SourceBookmark) => left.path === right.path && left.revision === right.revision && left.anchor === right.anchor && left.head === right.head;
@@ -50,6 +50,7 @@ export class NavigationHistory {
       const forward = entry.anchor < entry.head, cursor = entry.anchor === entry.head;
       entry.anchor = map(entry.anchor, forward ? -1 : 1);
       entry.head = map(entry.head, cursor || forward ? 1 : -1);
+      delete entry.viewport; // after edits, reveal the remapped cursor instead
       entry.revision = revision; changed = true;
     }
     if (changed) this.generation++;
