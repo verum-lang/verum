@@ -426,10 +426,23 @@ impl RegisterFile {
             .then(|| &mut self.registers[index as usize])
     }
 
-    #[inline]
+    // Most programs have no outstanding native scalar addresses. Keep the
+    // guard in the register operation and the map probes out of its body.
+    #[inline(always)]
     fn scalar_read(&self, index: usize, ordinary: Value) -> Value {
-        if self.native_scalars.is_empty() { return ordinary; }
-        self.native_scalars.get(&(index as u32)).map_or(ordinary, |cell| cell.read())
+        if self.native_scalars.is_empty() {
+            ordinary
+        } else {
+            self.read_with_native_scalars(index as u32, ordinary)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_with_native_scalars(&self, index: u32, ordinary: Value) -> Value {
+        self.native_scalars
+            .get(&index)
+            .map_or(ordinary, NativeScalarCell::read)
     }
 
     fn record_live_scalar_address(&mut self, addr: usize, kind: crate::module::CType, width: u8) {
@@ -455,15 +468,34 @@ impl RegisterFile {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn scalar_write(&mut self, index: usize, value: Value) {
-        if self.native_scalars.is_empty() { return; }
-        let index = index as u32;
+        if !self.native_scalars.is_empty() {
+            self.write_with_native_scalars(index as u32, value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_with_native_scalars(&mut self, index: u32, value: Value) {
         // A slot reused for a different language value ends the scalar's lifetime.
-        if self.native_scalars.get_mut(&index).is_some_and(|cell| !cell.write(value)) {
-            if let Some(cell) = self.native_scalars.remove(&index) {
-                self.retire_scalar_address(cell.address() as usize);
-            }
+        if self
+            .native_scalars
+            .get_mut(&index)
+            .is_some_and(|cell| !cell.write(value))
+            && let Some(cell) = self.native_scalars.remove(&index)
+        {
+            self.retire_scalar_address(cell.address() as usize);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn detach_native_scalar(&mut self, index: u32) {
+        if let Some(cell) = self.native_scalars.remove(&index) {
+            let addr = cell.address() as usize;
+            self.registers[index as usize] = cell.read();
+            self.retire_scalar_address(addr);
         }
     }
 
@@ -537,11 +569,7 @@ impl RegisterFile {
     #[inline(always)]
     pub fn bump_generation(&mut self, abs_index: u32) {
         if !self.native_scalars.is_empty() {
-            if let Some(cell) = self.native_scalars.remove(&abs_index) {
-                let addr = cell.address() as usize;
-                self.registers[abs_index as usize] = cell.read();
-                self.retire_scalar_address(addr);
-            }
+            self.detach_native_scalar(abs_index);
         }
         let idx = abs_index as usize;
         debug_assert!(
@@ -684,6 +712,10 @@ impl RegisterFile {
         (start..end).map(|logical| self.get_absolute(self.physical_slot(logical as u32)))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/register_native_scalars.rs"]
+mod native_scalar_tests;
 
 #[cfg(test)]
 mod tests {
