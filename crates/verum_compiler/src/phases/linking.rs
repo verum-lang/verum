@@ -190,6 +190,10 @@ pub struct LinkingConfig {
     /// Entry point symbol (for executables)
     pub entry_point: Option<Text>,
 
+    /// Explicit board memory map and reset code. Never inferred from the CPU.
+    pub linker_script: Option<PathBuf>,
+    pub startup_object: Option<PathBuf>,
+
     /// Enable debug info
     pub debug_info: bool,
 
@@ -230,6 +234,8 @@ impl Default for LinkingConfig {
             libraries: List::new(),
             exported_symbols: List::new(),
             entry_point: Some("main".into()),
+            linker_script: None,
+            startup_object: None,
             debug_info: true,
             target_triple: None,
             static_link: false,
@@ -321,6 +327,7 @@ impl LinkingConfig {
     /// Configure for embedded/bare-metal target (no OS).
     pub fn for_embedded(mut self) -> Self {
         self.no_libc_config = Some(NoLibcConfig::embedded());
+        self.entry_point = None;
         self.static_link = true;
         self
     }
@@ -335,11 +342,87 @@ impl LinkingConfig {
     /// Returns the platform-specific entry point for no-libc builds,
     /// or the configured entry point for standard builds.
     pub fn effective_entry_point(&self) -> Option<&str> {
-        if let Some(ref config) = self.no_libc_config {
-            Some(&config.entry_point)
-        } else {
-            self.entry_point.as_ref().map(|t| t.as_str())
+        self.no_libc_config
+            .as_ref()
+            .map(|cfg| cfg.entry_point.as_str())
+            .filter(|entry| !entry.is_empty())
+            .or_else(|| self.entry_point.as_ref().map(Text::as_str))
+    }
+
+    /// Validate public API callers as well as CLI-selected board targets before
+    /// any host linker, runtime or LTO driver can be selected.
+    pub(crate) fn embedded_target(&self) -> Result<Option<&str>> {
+        let runtime = self.no_libc_config.as_ref().map(|cfg| cfg.platform);
+        let board = self.startup_object.is_some() || self.linker_script.is_some();
+        let Some(triple) = self.target_triple.as_ref().map(Text::as_str) else {
+            if runtime == Some(Platform::Embedded) || board {
+                bail!("Board firmware requires an explicit bare-metal --target");
+            }
+            return Ok(None);
+        };
+        verum_codegen::link::linker_flavor_for_target(triple, runtime)?;
+        if Platform::from_triple(triple) != Some(Platform::Embedded) {
+            if board {
+                bail!("Board startup and linker script cannot be used for {triple}");
+            }
+            return Ok(None);
         }
+        if !self.use_llvm_linker || std::env::var_os("VERUM_USE_SYSTEM_LINKER").is_some() {
+            bail!(
+                "Bare-metal target {triple} requires in-process ELF LLD. Enable [linker].use_lld and unset VERUM_USE_SYSTEM_LINKER or use --emit-obj"
+            );
+        }
+        match self.output_kind {
+            OutputKind::Executable => {}
+            OutputKind::ObjectFile if !board => {}
+            _ => bail!(
+                "Bare-metal target {triple} requires firmware with board inputs or a relocatable object without them. Use --emit-obj to skip linking"
+            ),
+        }
+        if self.lto != LTOConfig::None
+            || self.strip
+            || !self.libraries.is_empty()
+            || !self.library_paths.is_empty()
+            || !self.exported_symbols.is_empty()
+            || !self.extra_flags.is_empty()
+        {
+            bail!(
+                "Bare-metal target {triple} requires native objects without LTO, full symbol stripping, libraries, exports or extra linker flags"
+            );
+        }
+        Ok(Some(triple))
+    }
+
+    fn link_embedded(&self, triple: &str, objects: &[ObjectFile]) -> Result<Binary> {
+        use verum_codegen::link::{LinkSession, OutputFormat};
+        let executable = self.output_kind == OutputKind::Executable;
+        let mut session = LinkSession::new()
+            .target(triple)
+            .output(&self.output_path)
+            .output_format(if executable {
+                OutputFormat::Executable
+            } else {
+                OutputFormat::Object
+            })
+            .add_objects(objects.iter().map(|object| &object.path));
+        if let Some(script) = &self.linker_script {
+            session = session.linker_script(script);
+        }
+        if let Some(startup) = &self.startup_object {
+            session = session.startup_object(startup);
+        }
+        if let Some(entry) = self.effective_entry_point().filter(|_| executable) {
+            session = session.entry_point(entry);
+        }
+        if self.strip_debug_only {
+            session = session.strip_debug_info();
+        }
+        let result = session.build()?.link()?;
+        Ok(Binary {
+            size: result.output_path.metadata()?.len() as usize,
+            path: result.output_path,
+            executable,
+        })
     }
 }
 
@@ -733,13 +816,12 @@ impl FinalLinker {
             self.target_tier, self.config.output_kind
         );
 
-        // Public callers can construct LinkingConfig without the manifest parser.
-        // Reject a target/runtime mismatch before any LTO or system linker work.
-        if let Some(triple) = &self.config.target_triple {
-            verum_codegen::link::linker_flavor_for_target(
-                triple.as_str(),
-                self.config.no_libc_config.as_ref().map(|cfg| cfg.platform),
-            )?;
+        // Bare-metal images and relocatables must never fall back to system
+        // cc/ld. LLD resolves their symbols against board objects exclusively.
+        if let Some(triple) = self.config.embedded_target()? {
+            let binary = self.config.link_embedded(triple, &object_files)?;
+            self.stats.total_link_time_ms = start.elapsed().as_millis() as u64;
+            return Ok(binary);
         }
 
         // Step 1: Collect and resolve symbols from all object files

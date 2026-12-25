@@ -52,20 +52,17 @@ fn parse_verify_mode(mode: &str) -> Result<(VerifyMode, VerifyStrategy), CliErro
 
 /// Build single file to executable.
 ///
-/// `target_triple` selects the cross-compile target (e.g.
-/// `aarch64-unknown-linux-gnu`).  When `None`, builds for the host.
-/// Pre-fix this function silently dropped the target — single-file
-/// `verum build --target T file.vr` produced a host binary regardless
-/// of `T` (#82).
+/// The single-file path uses the same explicit LLVM target selection as a
+/// project build, without inheriting project-specific manifest defaults.
 pub fn build(
     file: &str,
-    output: Option<&str>,
+    emit_output: Option<PathBuf>,
     opt_level: u8,
     verify_mode: &str,
     timeout: u64,
     show_costs: bool,
     emit_vbc: bool,
-    target_triple: Option<&str>,
+    target: crate::config::LlvmConfig,
     emit_mode: verum_compiler::options::EmitMode,
 ) -> Result<(), CliError> {
     let start = std::time::Instant::now();
@@ -75,23 +72,19 @@ pub fn build(
         return Err(CliError::FileNotFound(file.to_string()));
     }
 
-    let target_label = target_triple
+    let target_label = target.target_triple.as_deref()
         .map(|t| format!(" → {}", t))
         .unwrap_or_default();
     ui::status("Compiling", &format!("{} (AOT){}", file, target_label));
 
     let (verify_mode, verify_strategy) = parse_verify_mode(verify_mode)?;
 
-    // If no output specified, the pipeline will use target/<profile>/<name>
-    // If output is specified, use it as-is
-    let output_path = output.map(PathBuf::from).unwrap_or_default();
-
     // Inherit CLI feature overrides so single-file AOT build fires
     // the same gates as `verum build` / `verum run`.
     let language_features = crate::feature_overrides::source_features(&input)?;
-    let options = CompilerOptions {
+    let mut options = CompilerOptions {
         input: input.clone(),
-        output: output_path.clone(),
+        emit_output,
         verify_mode,
         verify_strategy,
         smt_timeout_secs: timeout,
@@ -101,9 +94,9 @@ pub fn build(
         emit_vbc,
         emit_mode,
         language_features,
-        target_triple: target_triple.map(|t| t.into()),
         ..Default::default()
     };
+    super::build::configure_target(&mut options, target, &crate::config::LlvmConfig::default())?;
 
     // If the single file is script-shaped (`#!` or `// /// script`), validate
     // frontmatter version constraints, resolve declared dependencies, and
@@ -166,7 +159,11 @@ pub fn build(
             .map(|m| ui::format_size(m.len()))
             .unwrap_or_else(|_| "unknown".to_string());
         ui::detail(
-            "Binary",
+            match emit_mode {
+                verum_compiler::options::EmitMode::Object => "Object",
+                verum_compiler::options::EmitMode::Assembly => "Assembly",
+                _ => "Binary",
+            },
             &format!("{} ({})", executable_path.display(), binary_size),
         );
     }

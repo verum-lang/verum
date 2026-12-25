@@ -102,7 +102,7 @@ pub fn execute(
                 None, // refs
                 None, // verify
                 release,
-                None,       // target
+                crate::config::LlvmConfig::default(),
                 None,       // jobs
                 false,      // keep_temps
                 false,      // all_features
@@ -113,9 +113,8 @@ pub fn execute(
                 false,      // static_link
                 false,      // strip
                 false,      // strip_debug
-                false,      // emit_asm
-                false,      // emit_llvm
-                false,      // emit_bc
+                verum_compiler::options::EmitMode::Binary,
+                None,       // emit_output
                 false,      // emit_types
                 false,      // emit_vbc
                 None,       // windows_subsystem_cli

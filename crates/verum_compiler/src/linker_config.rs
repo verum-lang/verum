@@ -118,9 +118,17 @@ pub struct LinkerSection {
     #[serde(default)]
     pub strip_debug_only: bool,
 
-    /// Entry point symbol name (for executables, default: "main")
+    /// Optional entry symbol. Board firmware defaults to the linker script ENTRY.
     #[serde(default)]
     pub entry_point: Option<String>,
+
+    /// Board memory map, relative to Verum.toml unless absolute.
+    #[serde(default)]
+    pub linker_script: Option<PathBuf>,
+
+    /// Target-native relocatable board reset code.
+    #[serde(default)]
+    pub startup_object: Option<PathBuf>,
 
     /// Target triple (e.g., "x86_64-unknown-linux-gnu", "native" for host)
     #[serde(default)]
@@ -131,7 +139,7 @@ pub struct LinkerSection {
     pub library_paths: Vec<String>,
 
     /// Libraries to link
-    #[serde(default = "default_libraries")]
+    #[serde(default)]
     pub libraries: Vec<String>,
 
     /// Symbols to export (for shared libraries)
@@ -199,27 +207,6 @@ fn default_debug_info() -> bool {
     true
 }
 
-fn default_libraries() -> Vec<String> {
-    // No-libc architecture (docs/architecture/no-libc-architecture.md):
-    // - Linux: NOTHING — all runtime functionality is direct syscalls
-    //   (no pthread/m/dl; math is LLVM intrinsics, threads are clone3).
-    // - macOS: libSystem only (Apple-required boundary).
-    // - Windows: kernel32 + ntdll ONLY — never msvcrt/ucrt (no C runtime).
-    // Users can add FFI libraries explicitly via `[link] libraries = [...]`.
-    #[cfg(target_os = "macos")]
-    {
-        vec!["System".to_string()]
-    }
-    #[cfg(target_os = "windows")]
-    {
-        vec!["kernel32".to_string(), "ntdll".to_string()]
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        vec![]
-    }
-}
-
 // =============================================================================
 // Default Implementations
 // =============================================================================
@@ -235,10 +222,13 @@ impl Default for LinkerSection {
             debug_info: default_debug_info(),
             static_link: false,
             strip_debug_only: false,
-            entry_point: Some("main".to_string()),
+            entry_point: None,
+            linker_script: None,
+            startup_object: None,
             target: None,
             library_paths: Vec::new(),
-            libraries: default_libraries(),
+            // Target ABI libraries are owned by NoLibcConfig, never by the host.
+            libraries: Vec::new(),
             exports: Vec::new(),
             extra_flags: Vec::new(),
             linux: None,
@@ -301,6 +291,20 @@ impl LinkerTomlConfig {
         let lto = parse_lto_config(&section.lto)?;
 
         // Parse target triple
+        if section.target.as_ref().is_some_and(|triple| triple.trim().is_empty()) {
+            anyhow::bail!("[linker].target must be a nonempty triple or 'native'");
+        }
+        for (field, value) in [
+            ("linker_script", section.linker_script.as_deref()),
+            ("startup_object", section.startup_object.as_deref()),
+        ] {
+            if value.is_some_and(|path| path.as_os_str().to_string_lossy().trim().is_empty()) {
+                anyhow::bail!("[linker].{field} must name a nonempty file path");
+            }
+        }
+        if section.entry_point.as_deref().is_some_and(|entry| entry.trim().is_empty()) {
+            anyhow::bail!("[linker].entry_point cannot be blank. Omit it to use the default entry");
+        }
         let target_triple = section.target.as_ref().and_then(|t| {
             if t == "native" {
                 None
@@ -309,19 +313,19 @@ impl LinkerTomlConfig {
             }
         });
 
-        // Parse entry point
-        let entry_point = match output_kind {
-            OutputKind::Executable => section
-                .entry_point
-                .as_ref()
-                .map(|s| Text::from(s.as_str()))
-                .or_else(|| Some(Text::from("main"))),
-            _ => None,
-        };
-
         let platform = match target_triple.as_ref() {
             Some(triple) => Platform::for_target(triple.as_str())?,
             None => Platform::host(),
+        };
+        if (section.startup_object.is_some() || section.linker_script.is_some())
+            && platform != Platform::Embedded
+        {
+            anyhow::bail!("Board inputs in [linker] require a bare-metal --target or [llvm].target_triple");
+        }
+        let entry_point = match output_kind {
+            OutputKind::Executable => section.entry_point.as_deref().map(Text::from)
+                .or_else(|| (platform != Platform::Embedded).then(|| Text::from("main"))),
+            _ => None,
         };
         let (library_paths, libraries, exports, extra_flags) =
             self.merge_platform_settings(section, platform);
@@ -338,6 +342,8 @@ impl LinkerTomlConfig {
             libraries,
             exported_symbols: exports,
             entry_point,
+            linker_script: section.linker_script.clone(),
+            startup_object: section.startup_object.clone(),
             debug_info: section.debug_info,
             target_triple,
             static_link: section.static_link,
@@ -631,6 +637,8 @@ fn merge_linker_sections(base: &LinkerSection, profile: &LinkerSection) -> Linke
             .entry_point
             .clone()
             .or_else(|| base.entry_point.clone()),
+        linker_script: profile.linker_script.clone().or_else(|| base.linker_script.clone()),
+        startup_object: profile.startup_object.clone().or_else(|| base.startup_object.clone()),
         target: profile.target.clone().or_else(|| base.target.clone()),
         library_paths,
         libraries,

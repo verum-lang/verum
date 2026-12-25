@@ -23,6 +23,44 @@ use crate::config::{Manifest, ReferenceMode, VerificationLevel};
 use crate::error::{CliError, Result};
 use crate::ui;
 
+/// Use one selection for single files, projects, cfg evaluation and emission.
+/// An explicit triple never inherits the host CPU or host feature set.
+pub(super) fn configure_target(
+    options: &mut NewCompilerOptions,
+    cli: crate::config::LlvmConfig,
+    defaults: &crate::config::LlvmConfig,
+) -> Result<()> {
+    options.target_triple = cli.target_triple.or_else(|| defaults.target_triple.clone());
+    options.target_cpu = cli.target_cpu.or_else(|| defaults.target_cpu.clone());
+    options.target_features = cli
+        .target_features
+        .or_else(|| defaults.target_features.clone());
+    for (flag, value) in [
+        ("--target", &options.target_triple),
+        ("--target-cpu", &options.target_cpu),
+        ("--target-features", &options.target_features),
+    ] {
+        if value.as_ref().is_some_and(|v| v.as_str().trim().is_empty()) {
+            return Err(CliError::InvalidArgument(format!(
+                "{flag} requires a nonempty value"
+            )));
+        }
+    }
+    if let Some(features) = &options.target_features
+        && features.as_str().split(',').any(|token| {
+            token.len() < 2
+                || !token.starts_with(['+', '-'])
+                || token.starts_with("--")
+                || token.chars().any(char::is_whitespace)
+        })
+    {
+        return Err(CliError::InvalidArgument(
+            "--target-features expects comma-separated +feature or -feature switches".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Execute the `verum build` command
 /// Compile the project using the specified profile, reference mode, and
 /// verification level. Supports tier 0 (interpreter) and tier 1 (AOT/LLVM).
@@ -31,7 +69,7 @@ pub fn execute(
     refs: Option<Text>,
     verify: Option<Text>,
     release: bool,
-    target: Option<Text>,
+    target: crate::config::LlvmConfig,
     jobs: Option<usize>,
     _keep_temps: bool, // Reserved: compiler backend doesn't support temp retention yet
     all_features: bool,
@@ -43,9 +81,8 @@ pub fn execute(
     static_link: bool,
     strip: bool,
     strip_debug: bool,
-    emit_asm: bool,
-    emit_llvm: bool,
-    emit_bc: bool,
+    emit_mode: EmitMode,
+    emit_output: Option<PathBuf>,
     emit_types: bool,
     emit_vbc: bool,
     // Windows PE subsystem override (`console` / `gui`). When
@@ -309,14 +346,12 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
     options.strip_symbols = strip;
     options.strip_debug = strip_debug;
 
-    // Emit mode (mutually exclusive, checked in order of priority)
-    if emit_asm {
-        options.emit_mode = EmitMode::Assembly;
-    } else if emit_llvm {
-        options.emit_mode = EmitMode::LlvmIr;
-    } else if emit_bc {
-        options.emit_mode = EmitMode::Bitcode;
-    }
+    options.emit_mode = emit_mode;
+    options.emit_output = emit_output.or_else(|| {
+        (emit_mode == EmitMode::Object).then(|| {
+            options.output.with_file_name(format!("{}.o", manifest.cog.name))
+        })
+    });
 
     // Emit type metadata (.vtyp)
     options.emit_types = emit_types;
@@ -324,18 +359,7 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
     // Emit VBC bytecode dump (.vbc.txt)
     options.emit_vbc = emit_vbc;
 
-    // Set target triple for cross-compilation / @cfg evaluation.
-    // Precedence: --target CLI flag > [llvm].target_triple in
-    // verum.toml > host default. Pre-fix the manifest's
-    // `[llvm]` block was parsed but never plumbed downstream —
-    // declaring `target_triple = "x86_64-unknown-linux-gnu"`
-    // in `verum.toml` had zero effect; users had to pass
-    // `--target` on every invocation.
-    if let Some(ref target) = target {
-        options.target_triple = Some(verum_common::Text::from(target.as_str()));
-    } else if let Some(ref triple) = manifest.llvm.target_triple {
-        options.target_triple = Some(triple.clone());
-    }
+    configure_target(&mut options, target, &manifest.llvm)?;
 
     // Windows subsystem resolution. Highest precedence first:
     //  1. CLI `--windows-subsystem` flag (this branch).
@@ -390,19 +414,6 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
             options.windows_subsystem = Some(verum_common::Text::from(sub));
         }
         // else: leave None — default (Console) applies at link time.
-    }
-
-    // Wire `[llvm].target_cpu` / `[llvm].target_features` from
-    // `verum.toml` into the AOT pipeline. CLI doesn't expose these
-    // directly today (only `--target` is available); the manifest is
-    // the user-facing knob. Fields default to `None`, in which case
-    // the AOT pipeline falls back to host-CPU detection (or
-    // `"generic"` / empty for WASM cross-builds).
-    if options.target_cpu.is_none() && manifest.llvm.target_cpu.is_some() {
-        options.target_cpu = manifest.llvm.target_cpu.clone();
-    }
-    if options.target_features.is_none() && manifest.llvm.target_features.is_some() {
-        options.target_features = manifest.llvm.target_features.clone();
     }
 
     // Pass features to compiler for @cfg(feature = "...") evaluation
@@ -467,7 +478,8 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
 
     if timings {
         ui::detail("Input", &format!("{}", options.input.display()));
-        ui::detail("Output", &format!("{}", options.output.display()));
+        let destination = options.emit_output.as_ref().unwrap_or(&options.output);
+        ui::detail("Output", &format!("{}", destination.display()));
         ui::detail("Opt level", &format!("{}", options.optimization_level));
         ui::detail("Jobs", &format!("{}", options.num_threads));
     }
@@ -496,7 +508,9 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
         .map_err(|e| CliError::CompilationFailed(e.to_string()))?;
     let output = match &run_result {
         verum_compiler::pipeline::RunResult::Built(p) => {
-            ui::status("Linking", &format!("{}", manifest.cog.name.as_str()));
+            if !matches!(emit_mode, EmitMode::Object | EmitMode::Assembly) {
+                ui::status("Linking", manifest.cog.name.as_str());
+            }
             p.clone()
         }
         verum_compiler::pipeline::RunResult::Checked => {
@@ -607,7 +621,11 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
             .map(|m| ui::format_size(m.len()))
             .unwrap_or_else(|_| "unknown".to_string());
         ui::detail(
-            "Binary",
+            match emit_mode {
+                EmitMode::Object => "Object",
+                EmitMode::Assembly => "Assembly",
+                _ => "Binary",
+            },
             &format!("{} ({})", result.output_path.display(), binary_size),
         );
     }

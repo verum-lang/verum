@@ -43,6 +43,9 @@ use tracing::{info, warn};
 pub use verum_llvm::lto::{LtoConfig, LtoMode, ThinLtoCache};
 pub use verum_llvm_sys::lld::{LinkerFlavor, LinkerResult};
 
+mod embedded;
+pub use embedded::{validate_board, validate_embedded_object};
+
 /// Link errors
 #[derive(Debug, Error)]
 pub enum LinkError {
@@ -112,7 +115,7 @@ pub enum Platform {
     /// FreeBSD (direct syscalls)
     FreeBSD,
     /// WebAssembly with WASI (WebAssembly System Interface)
-    /// Supports I/O, filesystem, clocks via WASI imports.
+    /// Selects the WebAssembly linker. Process services need WASI imports.
     WasmWasi,
     /// WebAssembly without WASI (pure embedded/browser)
     /// No system interface — host provides functionality via @wasm_import.
@@ -249,6 +252,15 @@ impl Platform {
         self.meta().is_embedded_or_freestanding
     }
 
+    /// Whether PlatformIR implements a process entry for this platform.
+    /// A linker for Wasm does not supply a WASI syscall implementation.
+    pub const fn has_process_runtime(&self) -> bool {
+        match self {
+            Self::Linux | Self::MacOS | Self::FreeBSD | Self::Windows => true,
+            Self::Embedded | Self::WasmEmbedded | Self::WasmWasi => false,
+        }
+    }
+
     /// Detect platform from host.
     pub fn host() -> Self {
         #[cfg(target_os = "linux")]
@@ -320,7 +332,9 @@ fn target_linkage(triple: &str) -> LinkResult<(LinkerFlavor, Option<Platform>)> 
         (_, "linux") => (Elf, Some(Platform::Linux)),
         (_, "freebsd") => (Elf, Some(Platform::FreeBSD)),
         (_, "openbsd" | "netbsd" | "dragonfly") => (Elf, None),
-        (_, "none") if version.is_empty() => (Elf, Some(Platform::Embedded)),
+        (_, "none") if version.is_empty() && matches!(env, "" | "elf" | "eabi" | "eabihf") => {
+            (Elf, Some(Platform::Embedded))
+        }
         (_, "unknown") if matches!(env, "elf" | "eabi" | "eabihf") => {
             (Elf, Some(Platform::Embedded))
         }
@@ -552,19 +566,15 @@ impl NoLibcConfig {
     /// Create embedded/bare-metal linking configuration.
     ///
     /// Embedded targets have no OS and no system libraries.
-    /// Entry point is typically Reset_Handler or platform-specific.
+    /// The board owns startup and the entry point. No CPU-specific default
+    /// and no C driver arguments are valid for a raw LLD invocation.
     pub fn embedded() -> Self {
         Self {
             platform: Platform::Embedded,
             builtins_archive: None,
-            entry_point: "Reset_Handler".to_string(),
+            entry_point: Default::default(),
             libraries: vec![],
-            flags: vec![
-                "-nostdlib".to_string(),
-                "-nostartfiles".to_string(),
-                "-ffreestanding".to_string(),
-                "--gc-sections".to_string(),
-            ],
+            flags: vec![],
         }
     }
 
@@ -1026,6 +1036,8 @@ pub struct LinkConfig {
     pub target_triple: Option<String>,
     /// Linker script
     pub linker_script: Option<PathBuf>,
+    /// Board startup containing the reset entry and a reference to verum_main.
+    pub startup_object: Option<PathBuf>,
     /// rpaths
     pub rpaths: Vec<PathBuf>,
     /// Extra linker arguments
@@ -1052,6 +1064,7 @@ impl Default for LinkConfig {
             lto: None,
             target_triple: None,
             linker_script: None,
+            startup_object: None,
             rpaths: Vec::new(),
             extra_args: Vec::new(),
             verbose: false,
@@ -1252,6 +1265,12 @@ impl LinkSession {
         self
     }
 
+    /// Supply board startup separately from the compiler-generated objects.
+    pub fn startup_object(mut self, path: impl AsRef<Path>) -> Self {
+        self.config.startup_object = Some(path.as_ref().to_path_buf());
+        self
+    }
+
     /// Add rpath
     pub fn rpath(mut self, path: impl AsRef<Path>) -> Self {
         self.config.rpaths.push(path.as_ref().to_path_buf());
@@ -1330,8 +1349,9 @@ impl LinkSession {
     /// Apply a custom no-libc configuration.
     pub fn apply_no_libc_config(mut self, config: NoLibcConfig) -> Self {
         self.runtime = Some(config.platform);
-        // Set entry point
-        self.config.entry_point = Some(config.entry_point);
+        if !config.entry_point.is_empty() && self.config.entry_point.is_none() {
+            self.config.entry_point = Some(config.entry_point);
+        }
 
         // Enable static linking (no runtime library resolution)
         self.config.static_link = true;
@@ -1352,7 +1372,7 @@ impl LinkSession {
                 Platform::FreeBSD => "x86_64-unknown-freebsd".to_string(),
                 Platform::WasmWasi => "wasm32-wasi".to_string(),
                 Platform::WasmEmbedded => "wasm32-unknown-unknown".to_string(),
-                Platform::Embedded => "arm-none-eabi".to_string(),
+                Platform::Embedded => return self, // Board targets are never inferred.
             });
         }
 
@@ -1371,6 +1391,11 @@ impl LinkSession {
 
         let flavor = match self.config.target_triple.as_deref() {
             Some(triple) => linker_flavor_for_target(triple, self.runtime)?,
+            None if self.runtime == Some(Platform::Embedded) => {
+                return Err(LinkError::InvalidConfig(
+                    "bare-metal linking requires an explicit target triple".into(),
+                ));
+            }
             None if self.config.output_format == OutputFormat::Wasm => LinkerFlavor::Wasm,
             None => LinkerFlavor::native(),
         };
@@ -1411,6 +1436,17 @@ impl PreparedLink {
             self.config.inputs.len(),
             self.config.output.display()
         );
+
+        if let Some(triple) = self.config.target_triple.as_deref()
+            && Platform::from_triple(triple) == Some(Platform::Embedded)
+        {
+            return embedded::link(&self.config, triple);
+        }
+        if self.config.startup_object.is_some() {
+            return Err(LinkError::InvalidConfig(
+                "a board startup object requires an explicit bare-metal target".into(),
+            ));
+        }
 
         if self.config.lto.is_some() {
             return self.link_with_lto();

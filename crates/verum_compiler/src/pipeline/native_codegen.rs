@@ -58,6 +58,66 @@ fn native_monomorphization_error(diagnostics: &[verum_diagnostics::Diagnostic]) 
 #[path = "../../tests/unit/native_mono_diagnostics.rs"]
 mod native_mono_diagnostics;
 
+/// LLVM opens its output for truncation. Stage in the destination directory so
+/// an emission failure (including a late verification failure) leaves the
+/// previous artifact intact, even when -o points into target/build.
+struct TerminalArtifact {
+    _staging: tempfile::TempDir,
+    path: PathBuf,
+    destination: PathBuf,
+}
+
+impl TerminalArtifact {
+    fn prepare(options: &crate::options::CompilerOptions) -> Result<Self> {
+        let extension = options.emit_mode.meta().extension;
+        let destination = options
+            .emit_output
+            .clone()
+            .unwrap_or_else(|| options.input.with_extension(extension));
+        if destination.is_dir() || destination.file_name().is_none() {
+            anyhow::bail!("Expected an output file, got {}", destination.display());
+        }
+        if destination == options.input
+            || destination.canonicalize().is_ok_and(|path| {
+                options
+                    .input
+                    .canonicalize()
+                    .is_ok_and(|input| input == path)
+            })
+        {
+            anyhow::bail!("Output would overwrite input {}", destination.display());
+        }
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+        let staging = tempfile::Builder::new()
+            .prefix(".verum-emit-")
+            .tempdir_in(parent)
+            .with_context(|| format!("Cannot stage output {}", destination.display()))?;
+        let path = staging.path().join(format!("artifact.{extension}"));
+        Ok(Self {
+            _staging: staging,
+            path,
+            destination,
+        })
+    }
+
+    fn publish(self) -> Result<PathBuf> {
+        if self.path.metadata()?.len() == 0 {
+            anyhow::bail!(
+                "LLVM emitted an empty artifact for {}",
+                self.destination.display()
+            );
+        }
+        std::fs::rename(&self.path, &self.destination)
+            .with_context(|| format!("Failed to publish {}", self.destination.display()))?;
+        Ok(self.destination)
+    }
+}
+
 impl<'s> CompilationPipeline<'s> {
     /// Phase 6: Generate native executable.
     pub(super) fn phase_generate_native(
@@ -84,11 +144,28 @@ impl<'s> CompilationPipeline<'s> {
         let emit_mode = self.session.options().emit_mode;
         let emit_only =
             emit_mode.meta().is_terminal && emit_mode != crate::options::EmitMode::Binary;
-        let mut linker_config = if emit_only {
+        if !emit_only && self.session.options().emit_output.is_some() {
+            anyhow::bail!("An explicit emit output requires object or assembly emission");
+        }
+        let terminal = emit_only.then(|| TerminalArtifact::prepare(self.session.options())).transpose()?;
+        let mut linker_config = if emit_only && self.session.options().target_triple.is_some() {
+            // Explicit terminal targets may have no linker ABI (e.g. assembly).
             LinkingConfig::default()
         } else {
+            // Never silently emit a host object for a linker-only cross target.
             self.load_linker_config(&project_root, profile)?
         };
+        if !emit_only
+            && let Some(triple) = linker_config.embedded_target()?
+            && linker_config.output_kind == crate::phases::linking::OutputKind::Executable
+        {
+            verum_codegen::link::validate_board(
+                triple,
+                linker_config.linker_script.as_deref(),
+                linker_config.startup_object.as_deref(),
+                linker_config.effective_entry_point(),
+            )?;
+        }
 
         // Create target directory structure
         let target_dir = project_root.join("target");
@@ -297,7 +374,10 @@ impl<'s> CompilationPipeline<'s> {
         // builds with non-embedded stdlib inputs.
         // ════════════════════════════════════════════════════════════
         let opt_level = self.session.options().optimization_level;
-        let obj_path = build_dir.join(format!("{}.o", module_name));
+        let obj_path = match &terminal {
+            Some(artifact) => artifact.path.clone(),
+            None => build_dir.join(format!("{}.o", module_name)),
+        };
 
         // The requested pipeline is part of the object cache identity. Reject
         // a malformed override instead of caching an object with other passes.
@@ -333,7 +413,9 @@ impl<'s> CompilationPipeline<'s> {
             target_settings.triple.as_str(), target_settings.cpu.as_str(), target_settings.features.as_str(),
         );
 
+        let platform = verum_codegen::link::Platform::from_triple(triple_str);
         let prebuilt_runtime = if self.session.options().emit_mode == crate::options::EmitMode::Binary
+            && platform.is_some_and(|abi| abi.has_process_runtime())
             && !self.session.options().lto
             && !self.session.options().emit_ir
             && std::env::var_os("VERUM_NO_RUNTIME_ARCHIVE").is_none()
@@ -468,24 +550,14 @@ impl<'s> CompilationPipeline<'s> {
             }
         };
 
-        // #45: terminal emit modes (asm / obj) REPLACE the executable as
-        // the final pipeline artifact — short-circuit before runtime-stub
-        // generation and linking (the EmitMode::meta().is_terminal
-        // contract; LlvmIr/Bitcode emit *alongside* the binary and fall
-        // through).  The .s was written next to the input inside
-        // `lower_optimize_and_emit_object`; the .o is copied from the
-        // build dir here.
-        if emit_only {
-            let artifact = self
-                .session
-                .options()
-                .input
-                .with_extension(emit_mode.meta().extension);
-            if emit_mode == crate::options::EmitMode::Object {
-                std::fs::copy(&obj_path, &artifact).with_context(|| {
-                    format!("Failed to copy object file to {}", artifact.display())
-                })?;
+        // Terminal outputs never pass through runtime or linker selection.
+        if let Some(terminal) = terminal {
+            if emit_mode == crate::options::EmitMode::Object
+                && platform == Some(verum_codegen::link::Platform::Embedded)
+            {
+                verum_codegen::link::validate_embedded_object(triple_str, &terminal.path)?;
             }
+            let artifact = terminal.publish()?;
             info!(
                 "Generated {} artifact: {} ({:.2}s)",
                 emit_mode.meta().name,
@@ -977,18 +1049,20 @@ impl<'s> CompilationPipeline<'s> {
             );
         }
 
+        // Request exactly one machine artifact. Some LLVM targets can emit
+        // assembly without an object writer, so never ask for both.
+        let mode = self.session.options().emit_mode;
+        let file_type = if mode == crate::options::EmitMode::Assembly {
+            FileType::Assembly
+        } else {
+            FileType::Object
+        };
         target_machine
-            .write_to_file(lowering.module(), FileType::Object, &obj_path)
-            .map_err(|e| anyhow::anyhow!("Failed to write object file: {}", e))?;
+            .write_to_file(lowering.module(), file_type, obj_path)
+            .map_err(|e| anyhow::anyhow!("Failed to emit {}: {e}", obj_path.display()))?;
 
-        // #45: consume `options.emit_mode` — the CLI parsed
-        // --emit-llvm/--emit-asm/--emit-bc into the enum but nothing in
-        // the pipeline ever read it, so every mode was silently dead.
-        // User-facing artifacts land NEXT TO THE INPUT (the emit_vbc
-        // convention), not in the build dir.  Runs on the live-module
-        // leg only; the object-cache bypass upstream guarantees non-
-        // Binary modes always reach here.
-        match self.session.options().emit_mode {
+        // LLVM IR and bitcode are sidecars, independent of the binary path.
+        match mode {
             crate::options::EmitMode::LlvmIr => {
                 // Same file-writer path as the VERUM_DUMP_IR diagnostic
                 // above — LLVMPrintModuleToFile tolerates skip-body /
@@ -1009,16 +1083,10 @@ impl<'s> CompilationPipeline<'s> {
                     warn!("Failed to write LLVM bitcode to {}", bc_path.display());
                 }
             }
-            crate::options::EmitMode::Assembly => {
-                let asm_path = self.session.options().input.with_extension("s");
-                target_machine
-                    .write_to_file(lowering.module(), FileType::Assembly, &asm_path)
-                    .map_err(|e| anyhow::anyhow!("Failed to write assembly: {}", e))?;
-                info!("  Wrote assembly: {}", asm_path.display());
+            crate::options::EmitMode::Assembly | crate::options::EmitMode::Object => {
+                return Ok((needs_metal, needs_tensor));
             }
-            // Object artifact is copied from the build dir by the caller's
-            // terminal short-circuit; Binary emits nothing extra.
-            crate::options::EmitMode::Object | crate::options::EmitMode::Binary => {}
+            crate::options::EmitMode::Binary => {}
         }
 
         // Emit LLVM bitcode when LTO is enabled for cross-module optimization
@@ -1051,8 +1119,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Walk up the directory tree looking for Verum.toml
         while let Some(dir) = current {
-            let manifest = dir.join("Verum.toml");
-            if manifest.exists() {
+            if dir.join("Verum.toml").exists() || dir.join("verum.toml").exists() {
                 return dir;
             }
             current = dir.parent().map(|p| p.to_path_buf());
@@ -1254,21 +1321,27 @@ impl<'s> CompilationPipeline<'s> {
         project_root: &Path,
         profile: &str,
     ) -> Result<LinkingConfig> {
-        let verum_toml = project_root.join("Verum.toml");
-
-        if verum_toml.exists() {
+        if let Some(verum_toml) = ["Verum.toml", "verum.toml"].iter()
+            .map(|name| project_root.join(name)).find(|path| path.exists())
+        {
             // Load full project configuration
             let project_config = ProjectConfig::load_from_file(&verum_toml)
                 .with_context(|| format!("Failed to load {}", verum_toml.display()))?;
 
-            project_config.linker_for_codegen(
+            let mut config = project_config.linker_for_codegen(
                 profile,
                 self.session
                     .options()
                     .target_triple
                     .as_ref()
                     .map(|t| t.as_str()),
-            )
+            )?;
+            for path in [&mut config.linker_script, &mut config.startup_object].into_iter().flatten() {
+                if path.is_relative() {
+                    *path = project_root.join(&*path);
+                }
+            }
+            Ok(config)
         } else {
             let mut config = LinkingConfig::default();
             apply_target_triple_to_linker_config(self.session.options(), &mut config)?;
@@ -1436,6 +1509,9 @@ fn apply_target_triple_to_linker_config(
         let platform = Platform::for_target(triple.as_str())?;
         linker_config.target_triple = Some(triple.clone());
         linker_config.no_libc_config = Some(NoLibcConfig::for_platform(platform));
+        if platform == Platform::Embedded {
+            linker_config.entry_point = None;
+        }
     }
     Ok(())
 }

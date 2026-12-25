@@ -374,3 +374,48 @@ fn unknown_linker_target_does_not_inherit_host_abi() {
     let err = config.to_linking_config("image".into()).err().unwrap();
     assert!(err.to_string().contains(bad));
 }
+
+#[test]
+fn bare_metal_board_fields_merge_without_a_host_library_or_entry() {
+    let project: ProjectConfig = toml::from_str(
+        r#"
+        [linker]
+        linker_script = "board.ld"
+        startup_object = "startup.o"
+        [profile.release.linker]
+        linker_script = "release.ld"
+        entry_point = "boot"
+    "#,
+    )
+    .unwrap();
+    let dev = project
+        .linker_for_codegen("dev", Some("riscv32-unknown-elf"))
+        .unwrap();
+    assert!(dev.libraries.is_empty());
+    assert!(dev.effective_entry_point().is_none());
+    assert_eq!(dev.linker_script.unwrap(), PathBuf::from("board.ld"));
+    let release = project
+        .linker_for_codegen("release", Some("thumbv7em-none-eabi"))
+        .unwrap();
+    assert_eq!(release.effective_entry_point(), Some("boot"));
+    assert_eq!(release.linker_script.unwrap(), PathBuf::from("release.ld"));
+    assert_eq!(release.startup_object.unwrap(), PathBuf::from("startup.o"));
+}
+
+#[test]
+fn an_incomplete_board_does_not_default_to_a_host_build() {
+    for (body, reason) in [
+        (
+            "linker_script='board.ld'\nstartup_object='reset.o'",
+            "--target",
+        ),
+        ("target=' '", "target"),
+        ("linker_script='  '", "linker_script"),
+        ("startup_object=''", "startup_object"),
+        ("entry_point=' '", "entry_point"),
+    ] {
+        let config = LinkerTomlConfig::from_str(&format!("[linker]\n{body}")).unwrap();
+        let error = config.to_linking_config("image".into()).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}

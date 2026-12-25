@@ -122,3 +122,193 @@ fn cross_target_objects_must_not_count_as_a_linked_executable() {
         assert_eq!(fs::read(&executable).unwrap(), b"previous build");
     }
 }
+
+#[test]
+fn terminal_emit_flags_are_exclusive_and_output_is_not_a_binary_override() {
+    let (project, input) = probe();
+    for flags in [
+        ["--emit-obj", "--emit-asm"],
+        ["--emit-obj", "--emit-llvm"],
+        ["--emit-obj", "--emit-bc"],
+        ["--emit-obj", "--emit-vbc"],
+        ["--output", "pass_probe.o"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(project.path())
+            .arg("build")
+            .arg(&input)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{flags:?}: {output:?}");
+        assert!(!input.with_extension("o").exists());
+    }
+}
+
+#[test]
+fn bare_metal_emit_is_atomic_and_needs_no_linker_or_board() {
+    let (project, input) = probe();
+    let path = project.path().join("out/app.o");
+    let build = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(project.path())
+            .arg("build")
+            .arg(&input)
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("VERUM_USE_SYSTEM_LINKER", "1")
+            .output()
+            .unwrap()
+    };
+    for (triple, cpu, machine) in [
+        ("thumbv7em-none-eabi", "cortex-m4", 40u16),
+        ("riscv32-unknown-elf", "generic-rv32", 243),
+    ] {
+        let output = build(&[
+            "--target",
+            triple,
+            "--target-cpu",
+            cpu,
+            "--emit-obj",
+            "-o",
+            "out/app.o",
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"\x7fELF\x01\x01"));
+        assert_eq!(&bytes[16..18], &1u16.to_le_bytes());
+        assert_eq!(&bytes[18..20], &machine.to_le_bytes());
+        assert!(!input.with_extension("o").exists());
+    }
+    let good = fs::read(&path).unwrap();
+    for (flag, value) in [
+        ("--target-cpu", "cpu-does-not-exist"),
+        ("--target-features", "+verum-unknown"),
+        ("--target-features", "m,c"),
+        ("--target-cpu", ""),
+        ("--target-features", " "),
+    ] {
+        let output = build(&[
+            "--target",
+            "riscv32-unknown-elf",
+            flag,
+            value,
+            "--emit-obj",
+            "--output",
+            "out/app.o",
+        ]);
+        assert!(
+            output.status.code().is_some() && !output.status.success(),
+            "{output:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), good);
+    }
+    let output = build(&[
+        "--target",
+        "notarget-unknown-none",
+        "--emit-obj",
+        "--output",
+        "out/app.o",
+    ]);
+    assert!(
+        output.status.code().is_some() && !output.status.success(),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), good);
+    let source = fs::read(&input).unwrap();
+    let output = build(&["--emit-obj", "-o", "./pass_probe.vr"]);
+    assert!(
+        output.status.code().is_some() && !output.status.success(),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(&input).unwrap(), source);
+    let output = build(&["--emit-asm", "--output", "out/app.s"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(project.path().join("out/app.s").metadata().unwrap().len() > 0);
+    assert!(!input.with_extension("s").exists());
+}
+
+#[test]
+fn a_cpu_alone_is_not_a_firmware_profile() {
+    let (project, input) = probe();
+    let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+        .current_dir(project.path())
+        .arg("build")
+        .arg(&input)
+        .args(["--target", "riscv32-unknown-elf"])
+        .env_remove("VERUM_USE_SYSTEM_LINKER")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.code().is_some() && !output.status.success(),
+        "{output:?}"
+    );
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    for expected in [
+        "riscv32-unknown-elf",
+        "linker_script",
+        "startup_object",
+        "--emit-obj",
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+#[test]
+fn object_help_and_project_outputs_match_single_file_semantics() {
+    let help = Command::new(env!("CARGO_BIN_EXE_verum"))
+        .args(["build", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let text = String::from_utf8_lossy(&help.stdout);
+    for word in [
+        "--emit-obj",
+        "--emit-asm",
+        "-o, --output",
+        "--target-cpu",
+        "--target-features",
+        "relocatable",
+    ] {
+        assert!(text.contains(word), "{text}");
+    }
+    let (temp, input) = probe();
+    let project = temp.path().join("app");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::rename(input, project.join("src/main.vr")).unwrap();
+    fs::write(project.join("Verum.toml"), "[cog]\nname = 'probe'\nversion = '0.1.0'\n[llvm]\ntarget_triple = 'riscv32-unknown-elf'\ntarget_cpu = 'must-be-overridden'\ntarget_features = '+must-be-overridden'\n").unwrap();
+    let build = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(temp.path())
+            .args([
+                "build",
+                "app",
+                "--emit-obj",
+                "--target-cpu",
+                "generic-rv32",
+                "--target-features=+m,+c",
+            ])
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    for (args, path) in [
+        (&[][..], project.join("target/debug/probe.o")),
+        (
+            &["--output", "explicit.o"][..],
+            temp.path().join("explicit.o"),
+        ),
+    ] {
+        let output = build(args);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(&fs::read(path).unwrap()[18..20], &243u16.to_le_bytes());
+    }
+    assert!(!project.join("explicit.o").exists());
+    assert!(!project.join("target/debug/probe").exists());
+}

@@ -234,8 +234,15 @@ enum Commands {
         smt_stats: bool,
         #[clap(short, long)]
         release: bool,
-        #[clap(long)]
+        /// LLVM target triple, e.g. thumbv7em-none-eabi or riscv32-unknown-elf.
+        #[clap(long, value_name = "TRIPLE")]
         target: Option<Text>,
+        /// LLVM CPU for the selected target, e.g. cortex-m4 or atmega328p.
+        #[clap(long, value_name = "CPU")]
+        target_cpu: Option<Text>,
+        /// Comma-separated LLVM feature switches, e.g. --target-features=+m,+c.
+        #[clap(long, value_name = "FEATURES", allow_hyphen_values = true)]
+        target_features: Option<Text>,
         #[clap(short, long)]
         jobs: Option<usize>,
         #[clap(long)]
@@ -267,8 +274,19 @@ enum Commands {
         strip_debug: bool,
 
  /// Output assembly instead of binary
-        #[clap(long, help = "Emit assembly (.s) file")]
+        #[clap(long, group = "terminal_emit", help = "Emit assembly (.s) file")]
         emit_asm: bool,
+
+        /// Emit a relocatable object (.o) without startup code or linking.
+        #[clap(
+            long, group = "terminal_emit",
+            conflicts_with_all = ["emit_asm", "emit_llvm", "emit_bc", "emit_vbc"]
+        )]
+        emit_obj: bool,
+
+        /// Destination for --emit-obj or --emit-asm.
+        #[clap(short = 'o', long, value_name = "FILE", requires = "terminal_emit")]
+        output: Option<PathBuf>,
 
  /// Output LLVM IR instead of binary
         #[clap(long, help = "Emit LLVM IR (.ll) file")]
@@ -3162,6 +3180,8 @@ fn run_command(cli: Cli) -> Result<()> {
             smt_stats,
             release,
             target,
+            target_cpu,
+            target_features,
             jobs,
             keep_temps,
             all_features,
@@ -3173,6 +3193,8 @@ fn run_command(cli: Cli) -> Result<()> {
             strip,
             strip_debug,
             emit_asm,
+            emit_obj,
+            output,
             emit_llvm,
             emit_bc,
             emit_types,
@@ -3214,33 +3236,39 @@ fn run_command(cli: Cli) -> Result<()> {
             }
             feature_overrides::install(feature_overrides);
             verum_error::crash::set_command("build");
+            // A project path changes cwd. Resolve -o against the invocation
+            // directory just once, exactly as for a single-file build.
+            let output = output.map(std::path::absolute).transpose()?;
+            let target = config::LlvmConfig {
+                target_triple: target,
+                target_cpu,
+                target_features,
+            };
+            use verum_compiler::options::EmitMode;
+            let emit_mode = if emit_obj {
+                EmitMode::Object
+            } else if emit_asm {
+                EmitMode::Assembly
+            } else if emit_llvm {
+                EmitMode::LlvmIr
+            } else if emit_bc {
+                EmitMode::Bitcode
+            } else {
+                EmitMode::Binary
+            };
             match resolve_path(path.as_ref())? {
                 PathTarget::SingleFile(file_path) => {
                     verum_error::crash::set_input_file(file_path.as_str());
                     ui::status("Building", file_path.as_str());
-                    // #45: thread the emit mode through — pre-fix the
-                    // single-file path dropped --emit-asm/--emit-llvm/
-                    // --emit-bc entirely (only the manifest path passed
-                    // them), so the flags were silently dead for
-                    // `verum build file.vr`.
-                    let emit_mode = if emit_asm {
-                        verum_compiler::options::EmitMode::Assembly
-                    } else if emit_llvm {
-                        verum_compiler::options::EmitMode::LlvmIr
-                    } else if emit_bc {
-                        verum_compiler::options::EmitMode::Bitcode
-                    } else {
-                        verum_compiler::options::EmitMode::Binary
-                    };
                     return commands::file::build(
                         file_path.as_str(),
-                        None,
+                        output,
                         if release { 3 } else { 2 },
                         "auto",
                         30,
                         false,
                         emit_vbc,
-                        target.as_ref().map(|t| t.as_str()),
+                        target,
                         emit_mode,
                     );
                 }
@@ -3263,9 +3291,8 @@ fn run_command(cli: Cli) -> Result<()> {
                 static_link,
                 strip,
                 strip_debug,
-                emit_asm,
-                emit_llvm,
-                emit_bc,
+                emit_mode,
+                output,
                 emit_types,
                 emit_vbc,
                 windows_subsystem,

@@ -481,8 +481,12 @@ pub struct CompilerOptions {
     /// Output format for diagnostics
     pub output_format: OutputFormat,
 
-    /// Output emission mode (binary, asm, llvm-ir, bitcode)
+    /// Output emission mode.
     pub emit_mode: EmitMode,
+
+    /// Explicit terminal artifact path for assembly or object emission.
+    /// Distinct from `output` so callers can preserve their executable.
+    pub emit_output: Option<PathBuf>,
 
     /// Emit intermediate representations
     pub emit_ir: bool,
@@ -521,22 +525,12 @@ pub struct CompilerOptions {
     /// If None, uses the host target
     pub target_triple: Option<Text>,
 
-    /// Target CPU name (e.g., `"native"`, `"generic"`, `"znver3"`,
-    /// `"apple-m1"`). When `None`, the AOT pipeline falls back to
-    /// `TargetMachine::get_host_cpu_name()` for native builds and
-    /// `"generic"` for cross / WASM. Set via `[llvm].target_cpu`
-    /// in `verum.toml`. Only consulted on the AOT (LLVM) path; the
-    /// VBC interpreter ignores the field entirely.
+    /// LLVM CPU from `--target-cpu` or `[llvm].target_cpu`. Unspecified
+    /// explicit targets use LLVM defaults, never the compiler host CPU.
     pub target_cpu: Option<Text>,
 
-    /// Target feature string passed to LLVM's TargetMachine
-    /// (e.g., `"+avx2,+fma,-sse4.2"`). When `None`, the AOT pipeline
-    /// falls back to `TargetMachine::get_host_cpu_features()` for
-    /// native builds and the empty string for cross / WASM. Set via
-    /// `[llvm].target_features` in `verum.toml`. Comma-separated
-    /// list of `+feat` (enable) / `-feat` (disable) tokens; the
-    /// pipeline does not interpret the contents — the string is
-    /// forwarded verbatim to LLVM.
+    /// LLVM switches from `--target-features` or `[llvm].target_features`,
+    /// such as `+m,+c`. Host features apply only to a native host CPU.
     pub target_features: Option<Text>,
 
     /// Enabled cfg features (e.g., ["test", "feature_x"])
@@ -676,6 +670,7 @@ impl Default for CompilerOptions {
             check_only: false,
             output_format: OutputFormat::default(),
             emit_mode: EmitMode::default(),
+            emit_output: None,
             emit_ir: false,
             emit_ast: false,
             emit_types: false,
