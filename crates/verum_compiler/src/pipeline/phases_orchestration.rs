@@ -511,7 +511,7 @@ impl<'s> CompilationPipeline<'s> {
             && let Some(file_path) = &source.path
         {
             let entry = file_path.canonicalize().or_else(|_| std::path::absolute(file_path))?;
-            current_module_path_str = if let Some(owner) = Self::source_owner_for_path(module, &entry) {
+            current_module_path_str = if let Some(owner) = self.entry_owner_for_path(module, &entry) {
                 owner.to_string()
             } else if let Some(explicit) = verum_vbc::codegen::VbcCodegen::resolve_full_module_path(module, "") {
                 explicit

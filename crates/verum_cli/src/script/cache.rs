@@ -17,10 +17,11 @@
 //! Every field is part of the digest because a source file alone does NOT
 //! determine the compilation output:
 //!
-//!  * the **compiler identity** is the BLAKE3 digest of the executable's
-//!  bytes. Copying a binary preserves its identity; changing bytes invalidates
-//!  it even when length and timestamps are preserved. An unreadable or
-//!  concurrently changing executable refuses key creation;
+//!  * the **compiler identity** comes from verum_compiler::cache_identity.
+//!    It uses a recognized linker build ID and file length where available,
+//!    and hashes all bytes otherwise. Unreadable executables and observed
+//!    changes during reading prevent key creation.
+//!    This is a cache discriminator, not authentication of an executable.
 //!  * a different compiler **version** string may emit different VBC for
 //!  the same source (e.g. an intrinsic-name change, a codegen optimisation
 //!  pass that landed mid-release);
@@ -32,49 +33,25 @@
 //! Executables must remain immutable while running. Cache lookup also checks
 //! the source/dependency metadata; a key alone is not a validity certificate.
 //!
-//! # Atomicity
+//! # Publication and lookup
 //!
-//! `store()` writes through a per-entry tempdir (`<blake3>.tmp.<pid>`) and
-//! atomically renames it into place. A crash between writing the VBC and
-//! renaming leaves a `.tmp.<pid>` directory that the next prune sweep
-//! reaps; it never produces a partial cache hit. Concurrent stores of the
-//! same key are safe — the last writer wins, but every entry is
-//! immutable so the overwrite is byte-identical when both writers used
-//! the same key.
+//! A writer stages a complete entry under a unique temporary name. Replacing
+//! a directory can leave a brief miss. A reader validates the descriptor
+//! and dependencies before opening the payload and checks the bytes read
+//! against that descriptor. Mounted inputs can change between generations
+//! even if the key stays the same.
 //!
-//! # GC policy
-//!
-//! `gc_to_size(max_bytes)` evicts least-recently-accessed entries first
-//! until total disk usage falls under the budget. Access times are
-//! refreshed on every `lookup()`; this is best-effort (we update the
-//! `meta.toml` `last_accessed_at` field, which is one extra fsync per
-//! lookup) and can be disabled via `[cache] track_access = false` in
-//! the user config when latency-sensitive.
-//!
-//! # Performance
-//!
-//! - First `key_for` also streams the executable once per process.
-//! - Subsequent `key_for`: single-pass blake3 over `source ++ compiler_version ++
-//!  flags`, ~1 GB/s on modern CPUs. A 10 KB source = ~10 µs.
-//! - `lookup`: 2 fs reads + 1 TOML parse. Cold lookup ~200 µs on SSD;
-//!  warm (page cache) ~30 µs.
-//! - `store`: 2 fs writes + 1 atomic rename. ~500 µs on SSD.
-//! - `gc_to_size`: O(N) on the entry count, sorted by `last_accessed_at`.
+//! Access time uses the payload file timestamp. Touches are best effort
+//! and throttled. Listing and automatic pruning ignore in-progress writes.
+//! Operator-supplied budgets apply to the encoded payload and its descriptor.
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use serde::{Deserialize, Serialize};
-
-/// Process-wide tempdir-suffix counter. Concurrent stores in the same
-/// process are routed to distinct tempdir paths even when `pid + now_secs`
-/// would otherwise collide (multiple threads firing inside the same wall-
-/// clock second). Wraps at 2^64; collision probability is zero in practice.
-static TEMPDIR_NONCE: AtomicU64 = AtomicU64::new(0);
+use verum_common::{List, Text};
 
 /// 32-byte blake3 digest used as the cache key. Stored hex-encoded on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -205,7 +182,36 @@ mod identity_tests;
 
 /// Schema version for `meta.toml`. Bumped on incompatible layout changes
 /// so older cache entries are evicted automatically (see `lookup`).
-const META_SCHEMA_VERSION: u32 = 2; // 2: `deps` — the recorded mount closure (T1003).
+const META_SCHEMA_VERSION: u32 = 3;
+const MAX_CACHE_BLOB: u64 = 1 << 30;
+const MAX_CACHE_META: u64 = 8 << 20;
+
+/// The descriptor checks below cannot reject a FIFO until open returns.
+/// Set the flags at open time so a replacement cannot race a path check.
+fn open_cache_input(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY);
+    }
+    options.read(true).open(path)
+}
+
+fn read_cache_meta(path: &Path) -> io::Result<Text> {
+    let file = open_cache_input(path)?;
+    let metadata = file.metadata()?;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid script cache descriptor");
+    if !metadata.is_file() || metadata.len() > MAX_CACHE_META {
+        return Err(invalid());
+    }
+    let mut bytes = List::with_capacity(metadata.len() as usize);
+    io::copy(&mut file.take(MAX_CACHE_META + 1), &mut bytes)?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err(invalid());
+    }
+    Text::from_utf8(bytes.into()).map_err(|_| invalid())
+}
 
 /// One source file the compile read besides the entry itself. `hash` is
 /// the blake3 digest of the bytes that were COMPILED; `lookup` re-reads
@@ -219,6 +225,21 @@ pub struct CacheDep {
     pub len: u64,
     /// blake3 of the compile-time bytes, hex.
     pub hash: String,
+}
+
+impl CacheDep {
+    /// Re-read mounted inputs without allocating their entire contents.
+    pub(crate) fn matches_disk(&self) -> bool {
+        let Ok(file) = open_cache_input(Path::new(&self.path)) else {
+            return false;
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() == self.len) {
+            return false;
+        }
+        let mut hash = blake3::Hasher::new();
+        matches!(io::copy(&mut file.take(self.len.saturating_add(1)), &mut hash),
+            Ok(len) if len == self.len && hash.finalize().to_hex().as_str() == self.hash)
+    }
 }
 
 /// The single hashing authority for dependency bytes. Store and lookup
@@ -246,10 +267,19 @@ pub struct CacheMeta {
     /// Wall-clock seconds since UNIX epoch when the entry was created.
     pub created_at: u64,
     /// Wall-clock seconds since UNIX epoch when the entry was last
-    /// looked up (refreshed on every cache hit). Used by LRU GC.
+    /// looked up. The payload timestamp supplies subsequent LRU updates.
     pub last_accessed_at: u64,
-    /// Compiled VBC byte length. Authoritative; used by GC sizing.
+    /// Encoded payload length, checked against the opened file.
     pub vbc_len: u64,
+    /// Size before optional LZ4 compression. Equal lengths mean raw bytes.
+    #[serde(default)]
+    pub decoded_len: u64,
+    /// These two hashes detect corruption and torn reads, including an
+    /// incomplete dependency list. They do not authenticate a producer.
+    #[serde(default)]
+    pub payload_digest: [u8; 32],
+    #[serde(default)]
+    pub descriptor_digest: [u8; 32],
     /// Source files the compile read BEYOND the entry — the transitive
     /// mount closure. Empty for a single-file script.
     ///
@@ -269,6 +299,28 @@ pub struct CacheMeta {
 }
 
 impl CacheMeta {
+    /// Excludes mutable LRU data. Field lengths are explicit even for paths
+    /// and hashes so distinct descriptor boundaries cannot alias.
+    fn digest(&self, key: CacheKey) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"verum-script-descriptor-v3");
+        hash.update(&key.0);
+        hash.update(&self.schema_version.to_le_bytes());
+        hash.update(&self.source_len.to_le_bytes());
+        hash.update(&self.vbc_len.to_le_bytes());
+        hash.update(&self.decoded_len.to_le_bytes());
+        hash.update(&self.payload_digest);
+        hash.update(&(self.deps.len() as u64).to_le_bytes());
+        for dep in &self.deps {
+            hash.update(&dep.len.to_le_bytes());
+            for field in [&dep.path, &dep.hash] {
+                hash.update(&(field.len() as u64).to_le_bytes());
+                hash.update(field.as_bytes());
+            }
+        }
+        *hash.finalize().as_bytes()
+    }
+
     fn now_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -350,14 +402,7 @@ fn io_err<'a>(op: &'static str, path: &'a Path) -> impl FnOnce(io::Error) -> Cac
 
 pub type CacheResult<T> = Result<T, CacheError>;
 
-/// Magic prefix for whole-blob LZ4-framed cached VBC payloads (`cog.vbc`).
-/// Layout: `b"VBCZ"` (4 bytes) + `uncompressed_len: u32 LE` (4 bytes) + LZ4 block.
-/// Uncompressed legacy `b"VBC1"` payloads continue to decode transparently.
-const LZ4_CACHE_MAGIC: &[u8; 4] = b"VBCZ";
-
-/// Minimum age (seconds) before a cache hit updates `meta.toml`'s
-/// `last_accessed_at`. Avoids disk writes on hot repeated script runs while
-/// preserving LRU ordering across sessions and satisfying refresh checks.
+/// Minimum seconds between best-effort payload timestamp updates.
 const ACCESS_REFRESH_INTERVAL_SECS: u64 = 60;
 
 /// Default automatic LRU budget for `ScriptCache` (512 MiB). Overrideable via
@@ -372,34 +417,33 @@ fn auto_gc_max_bytes() -> Option<u64> {
     Some(DEFAULT_MAX_CACHE_BYTES)
 }
 
-fn encode_cache_blob(vbc: &[u8]) -> Vec<u8> {
-    if let Ok(orig_len) = u32::try_from(vbc.len())
-        && let Ok(Some((compressed, _))) = verum_vbc::compression::compress(
-            vbc,
-            &verum_vbc::compression::CompressionOptions::lz4(),
-        )
-        && compressed.len().saturating_add(8) < vbc.len()
+fn encode_cache_blob(vbc: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if let Ok(Some((compressed, _))) = verum_vbc::compression::compress(
+        vbc,
+        &verum_vbc::compression::CompressionOptions::lz4(),
+    ) && compressed.len() < vbc.len()
     {
-        let mut framed = Vec::with_capacity(8 + compressed.len());
-        framed.extend_from_slice(LZ4_CACHE_MAGIC);
-        framed.extend_from_slice(&orig_len.to_le_bytes());
-        framed.extend_from_slice(&compressed);
-        return framed;
+        return std::borrow::Cow::Owned(compressed);
     }
-    vbc.to_vec()
+    std::borrow::Cow::Borrowed(vbc)
 }
 
-fn decode_cache_blob(raw: Vec<u8>) -> Option<Vec<u8>> {
-    if raw.len() >= 8 && &raw[..4] == LZ4_CACHE_MAGIC {
-        let orig_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        return verum_vbc::compression::decompress(
-            &raw[8..],
-            verum_vbc::format::CompressionAlgorithm::Lz4,
-            orig_len,
-        )
-        .ok();
+fn decode_cache_blob(raw: List<u8>, decoded_len: u64) -> Option<List<u8>> {
+    if raw.len() as u64 == decoded_len {
+        return Some(raw);
     }
-    Some(raw)
+    // The codec allocates according to its own prefix. Check it first.
+    let declared = u32::from_le_bytes(raw.as_slice().get(..4)?.try_into().ok()?);
+    if u64::from(declared) != decoded_len || decoded_len > MAX_CACHE_BLOB {
+        return None;
+    }
+    verum_vbc::compression::decompress(
+        &raw,
+        verum_vbc::format::CompressionAlgorithm::Lz4,
+        declared,
+    )
+    .ok()
+    .map(Into::into)
 }
 
 /// Content-addressed cache rooted at a directory.
@@ -454,14 +498,23 @@ impl ScriptCache {
     /// I/O or schema-incompatibility failure (incompatible-schema entries
     /// are silently evicted and reported as miss).
     pub fn lookup(&self, key: CacheKey) -> CacheResult<Option<CacheEntry>> {
+        self.lookup_if(key, |_| true)
+    }
+
+    /// Stale dependencies count as misses before payload I/O and LRU updates.
+    pub(super) fn lookup_if(
+        &self,
+        key: CacheKey,
+        admit: impl FnOnce(&CacheMeta) -> bool,
+    ) -> CacheResult<Option<CacheEntry>> {
         let dir = self.entry_dir(key);
         let vbc_path = dir.join("cog.vbc");
         let meta_path = dir.join("meta.toml");
-        if !vbc_path.is_file() || !meta_path.is_file() {
-            return Ok(None);
-        }
-        let meta_text =
-            fs::read_to_string(&meta_path).map_err(io_err("read meta.toml", &meta_path))?;
+        let meta_text = match read_cache_meta(&meta_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_err("read meta.toml", &meta_path)(e)),
+        };
         let mut meta: CacheMeta = match toml::from_str(&meta_text) {
             Ok(m) => m,
             Err(e) => {
@@ -480,27 +533,46 @@ impl ScriptCache {
             let _ = fs::remove_dir_all(&dir);
             return Ok(None);
         }
-        let raw_vbc = fs::read(&vbc_path).map_err(io_err("read cog.vbc", &vbc_path))?;
-        let Some(vbc) = decode_cache_blob(raw_vbc) else {
-            let _ = fs::remove_dir_all(&dir);
+        if meta.vbc_len > meta.decoded_len
+            || meta.decoded_len > MAX_CACHE_BLOB
+            || meta.descriptor_digest != meta.digest(key)
+            || !admit(&meta)
+        {
+            return Ok(None);
+        }
+        // A writer can publish another generation during dependency checks.
+        // Bind the exact file read to the admitted descriptor.
+        let file = match open_payload(&vbc_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_err("open cog.vbc", &vbc_path)(e)),
+        };
+        let payload_metadata = file.metadata().map_err(io_err("stat cog.vbc", &vbc_path))?;
+        if !payload_metadata.is_file() || payload_metadata.len() != meta.vbc_len {
+            return Ok(None);
+        }
+        let mut raw_vbc = List::with_capacity(meta.vbc_len as usize);
+        io::copy(&mut (&file).take(meta.vbc_len + 1), &mut raw_vbc)
+            .map_err(io_err("read cog.vbc", &vbc_path))?;
+        if raw_vbc.len() as u64 != meta.vbc_len
+            || blake3::hash(&raw_vbc).as_bytes() != &meta.payload_digest
+        {
+            return Ok(None);
+        }
+        let Some(vbc) = decode_cache_blob(raw_vbc, meta.decoded_len) else {
             return Ok(None);
         };
-        // Throttled, non-fsync access-time refresh: hot repeated script runs
-        // perform zero disk writes while coarse LRU ordering is preserved.
-        let now = CacheMeta::now_secs();
-        if now.saturating_sub(meta.last_accessed_at) >= ACCESS_REFRESH_INTERVAL_SECS {
-            meta.last_accessed_at = now;
-            if let Ok(s) = toml::to_string(&meta) {
-                let _ = atomic_write_string_no_sync(&meta_path, &s);
-            }
+        // A new generation may have replaced the path while we read it.
+        // Only touch the descriptor that supplied this validated payload.
+        if let Ok(modified) = payload_metadata.modified() {
+            let accessed = refresh_access(&file, modified, SystemTime::now());
+            meta.last_accessed_at = access_seconds(accessed);
         }
-        Ok(Some(CacheEntry { vbc, meta }))
+        Ok(Some(CacheEntry { vbc: vbc.into(), meta }))
     }
 
-    /// Store an entry. Atomic: writes to a per-pid tempdir then renames
-    /// into place. Concurrent stores of the same key are safe (last
-    /// writer wins; both writers must produce identical bytes since the
-    /// key is content-addressed).
+    /// Publish a complete generation with one directory rename. A concurrent
+    /// lookup can miss during replacement. Every hit validates both files.
     pub fn store(
         &self,
         key: CacheKey,
@@ -510,25 +582,16 @@ impl ScriptCache {
         compiler_version: impl Into<String>,
         deps: Vec<CacheDep>,
     ) -> CacheResult<()> {
+        if vbc.len() as u64 > MAX_CACHE_BLOB {
+            return Err(CacheError::InvalidMeta {
+                path: self.entry_dir(key),
+                reason: "script exceeds the cache payload limit".into(),
+            });
+        }
         let dir = self.entry_dir(key);
-        let nonce = TEMPDIR_NONCE.fetch_add(1, Ordering::Relaxed);
-        let tmp = self.root.join(format!(
-            "{}.tmp.{}.{}.{}",
-            key.to_hex(),
-            std::process::id(),
-            CacheMeta::now_secs(),
-            nonce
-        ));
-        fs::create_dir_all(&tmp).map_err(io_err("mkdir tempdir", &tmp))?;
-        // Write bytecode first so meta is the last thing committed —
-        // lookup() validates both, and meta presence implies vbc presence
-        // for any non-truncated tempdir.
         let encoded = encode_cache_blob(vbc);
-        let vbc_path = tmp.join("cog.vbc");
-        atomic_write_bytes(&vbc_path, &encoded).map_err(io_err("write cog.vbc", &vbc_path))?;
-
         let now = CacheMeta::now_secs();
-        let meta = CacheMeta {
+        let mut meta = CacheMeta {
             schema_version: META_SCHEMA_VERSION,
             source_path: source_path.into(),
             source_len,
@@ -536,52 +599,68 @@ impl ScriptCache {
             created_at: now,
             last_accessed_at: now,
             vbc_len: encoded.len() as u64,
+            decoded_len: vbc.len() as u64,
+            payload_digest: *blake3::hash(&encoded).as_bytes(),
+            descriptor_digest: [0; 32],
             deps,
         };
-        let meta_str =
-            toml::to_string(&meta).expect("CacheMeta serialise — pure data, never fails");
-        let meta_path = tmp.join("meta.toml");
-        atomic_write_string(&meta_path, &meta_str)
-            .map_err(io_err("write meta.toml", &meta_path))?;
+        meta.descriptor_digest = meta.digest(key);
+        let meta_str = toml::to_string(&meta).map_err(|e| CacheError::InvalidMeta {
+            path: dir.join("meta.toml"),
+            reason: e.to_string(),
+        })?;
+        if meta_str.len() as u64 > MAX_CACHE_META {
+            return Err(CacheError::InvalidMeta {
+                path: dir,
+                reason: "script cache descriptor exceeds size limit".into(),
+            });
+        }
+
+        // Keep the staging directory on the cache filesystem. Its guard
+        // removes partial writes on failure. Close both files before publish.
+        // This cache is rebuildable: after a crash a missing or torn pair
+        // fails admission, so script exit need not wait for durable syncs.
+        let staging =
+            tempfile::tempdir_in(&self.root).map_err(io_err("mkdir tempdir", &self.root))?;
+        for (name, bytes) in [
+            ("cog.vbc", encoded.as_ref()),
+            ("meta.toml", meta_str.as_bytes()),
+        ] {
+            let path = staging.path().join(name);
+            fs::File::create_new(&path)
+                .and_then(|mut file| file.write_all(bytes))
+                .map_err(io_err("write cache file", &path))?;
+        }
 
         // If a previous entry for this key exists, remove it before the
         // rename — `fs::rename` over a populated directory is not atomic
         // on either Unix (ENOTEMPTY) or Windows. We hold an in-process
-        // mutex across cleanup+rename so concurrent same-key writers in
-        // the same process are serialised; cross-process races are
-        // benign (content-addressed: every winner's bytes match every
-        // loser's bytes), so the lock is intentionally process-local.
+        // mutex across cleanup and rename. Other processes may publish
+        // different generations for the same key. Readers validate the
+        // winning descriptor, dependency closure and payload together.
         let _guard = self.store_lock.lock().unwrap_or_else(|p| p.into_inner());
         let _ = fs::remove_dir_all(&dir);
-        let result = match fs::rename(&tmp, &dir) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_dir_all(&tmp);
-                // If a sibling writer populated `dir` between our
-                // remove_dir_all and rename, the entry is already
-                // present with identical bytes. Surface only true
-                // failures (no entry on disk after the race).
-                if dir.is_dir() {
-                    Ok(())
-                } else {
-                    Err(CacheError::Io {
-                        op: "rename tempdir into place",
-                        path: dir.clone(),
-                        source: e,
-                    })
-                }
+        match fs::rename(staging.path(), &dir) {
+            Ok(()) => {
+                // Never clean a staging path another writer can now reuse.
+                let _ = staging.keep();
             }
-        };
+            // A sibling writer may have published between removal and rename.
+            Err(_) if dir.is_dir() => {}
+            Err(source) => {
+                return Err(CacheError::Io {
+                    op: "rename tempdir into place",
+                    path: dir,
+                    source,
+                });
+            }
+        }
         drop(_guard);
         // Best-effort bounded LRU eviction on cold stores only (never on hot lookups).
-        if result.is_ok()
-            && let Some(max_bytes) = auto_gc_max_bytes()
-            && let Ok(total) = self.total_size()
-            && total > max_bytes
-        {
+        if let Some(max_bytes) = auto_gc_max_bytes() {
             let _ = self.gc_to_size(max_bytes);
         }
-        result
+        Ok(())
     }
 
     /// Evict a single entry by key.
@@ -598,94 +677,115 @@ impl ScriptCache {
         }
     }
 
-    /// Enumerate all entries (key + meta). Skipped: directories whose
-    /// name is not a valid 64-character blake3 hex digest, and entries
-    /// whose meta.toml fails to parse (those are silently evicted).
-    /// `.tmp.*` artefacts from interrupted stores are silently reaped.
-    pub fn list(&self) -> CacheResult<Vec<(CacheKey, CacheMeta)>> {
+    /// Walk only published entries. Staging directories can belong to a live
+    /// writer, even if their metadata and payload are already complete.
+    fn visit_entries(&self, mut visit: impl FnMut(&Path, DiskEntry)) -> CacheResult<()> {
         let read = match fs::read_dir(&self.root) {
             Ok(r) => r,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_err("read cache root", &self.root)(e)),
         };
-        let mut out = Vec::new();
-        for entry in read {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
+        for child in read.flatten() {
+            let name = child.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(key) = CacheKey::from_hex(name) else {
+                continue;
             };
-            let path = entry.path();
-            let name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n,
-                None => continue,
-            };
-            // Reap orphan tempdirs.
-            if name.contains(".tmp.") {
-                let _ = fs::remove_dir_all(&path);
+            // Only canonical names round-trip through entry_dir on all hosts.
+            if name.bytes().any(|b| b.is_ascii_uppercase())
+                || !child.file_type().is_ok_and(|kind| kind.is_dir())
+            {
                 continue;
             }
-            let key = match CacheKey::from_hex(name) {
-                Some(k) => k,
-                None => continue,
-            };
-            let meta_path = path.join("meta.toml");
-            let text = match fs::read_to_string(&meta_path) {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            let meta: CacheMeta = match toml::from_str(&text) {
-                Ok(m) => m,
-                Err(_) => {
-                    // Corrupt entry — evict.
-                    let _ = fs::remove_dir_all(&path);
-                    continue;
-                }
-            };
-            out.push((key, meta));
+            let path = child.path();
+            if let Some(entry) = DiskEntry::inspect(&path, key) {
+                visit(&path, entry);
+            }
         }
+        Ok(())
+    }
+
+    /// Inspection is read-only. Use the same access clock as eviction and
+    /// bound metadata reads even for damaged entries left by other processes.
+    pub fn list(&self) -> CacheResult<Vec<(CacheKey, CacheMeta)>> {
+        let mut out = Vec::new();
+        self.visit_entries(|path, entry| {
+            let Some(accessed) = entry.accessed() else {
+                return;
+            };
+            let Ok(text) = read_cache_meta(&path.join("meta.toml")) else {
+                return;
+            };
+            let Ok(mut meta) = toml::from_str::<CacheMeta>(text.as_str()) else {
+                return;
+            };
+            meta.last_accessed_at = access_seconds(accessed);
+            out.push((entry.key, meta));
+        })?;
         Ok(out)
     }
 
-    /// Total disk usage of the cache, in bytes (sum of vbc + meta sizes
-    /// per entry; intermediate directory overhead not counted).
+    /// Encoded payload and metadata lengths, excluding directory overhead.
     pub fn total_size(&self) -> CacheResult<u64> {
-        Ok(self
-            .list()?
-            .iter()
-            .map(|(_, m)| m.vbc_len + 256 /* meta budget */)
-            .sum())
+        let mut total = 0u64;
+        self.visit_entries(|_, entry| total = total.saturating_add(entry.bytes()))?;
+        Ok(total)
     }
 
-    /// Evict least-recently-accessed entries until total cache size is
-    /// at most `max_bytes`. Returns the count of entries evicted.
-    pub fn gc_to_size(&self, max_bytes: u64) -> CacheResult<usize> {
-        let mut entries = self.list()?;
-        if entries.is_empty() {
-            return Ok(0);
-        }
-        // Sort oldest-access first so we evict from the front.
-        entries.sort_by_key(|(_, m)| m.last_accessed_at);
-        let mut total: u64 = entries.iter().map(|(_, m)| m.vbc_len + 256).sum();
-        let mut evicted = 0usize;
-        for (key, meta) in entries {
+    /// Build a single snapshot without parsing TOML or trusting stored lengths.
+    /// Most stores stay under budget and need no sorting.
+    fn eviction_plan(&self, max_bytes: u64) -> CacheResult<EvictionPlan<'_>> {
+        let mut entries = List::new();
+        let mut total = 0u64;
+        self.visit_entries(|_, entry| {
+            total = total.saturating_add(entry.bytes());
+            entries.push(entry);
+        })?;
+        // A zero budget also removes empty, damaged pairs. Clear needs no sort.
+        if max_bytes != 0 {
             if total <= max_bytes {
-                break;
+                entries.clear();
+            } else {
+                entries.sort_unstable_by_key(|entry| (entry.accessed(), entry.key));
+                let mut count = 0;
+                for entry in &entries {
+                    if total <= max_bytes {
+                        break;
+                    }
+                    total = total.saturating_sub(entry.bytes());
+                    count += 1;
+                }
+                entries.truncate(count);
             }
-            self.evict(key)?;
-            total = total.saturating_sub(meta.vbc_len + 256);
-            evicted += 1;
         }
-        Ok(evicted)
+        Ok(EvictionPlan {
+            cache: self,
+            entries,
+        })
     }
 
-    /// Remove every entry in the cache.
+    pub(crate) fn gc_preview(&self, max_bytes: u64) -> CacheResult<(usize, u64)> {
+        let plan = self.eviction_plan(max_bytes)?;
+        let bytes = plan
+            .entries
+            .iter()
+            .fold(0u64, |sum, entry| sum.saturating_add(entry.bytes()));
+        Ok((plan.len(), bytes))
+    }
+
+    /// Best-effort eviction of the oldest entries over budget.
+    pub fn gc_to_size(&self, max_bytes: u64) -> CacheResult<usize> {
+        self.eviction_plan(max_bytes)?.execute()
+    }
+
+    /// Confirm and remove one snapshot, including malformed descriptors.
+    pub(crate) fn clear_plan(&self) -> CacheResult<EvictionPlan<'_>> {
+        self.eviction_plan(0)
+    }
+
+    /// Remove every published entry in the cache.
     pub fn clear(&self) -> CacheResult<usize> {
-        let entries = self.list()?;
-        let n = entries.len();
-        for (key, _) in entries {
-            self.evict(key)?;
-        }
-        Ok(n)
+        self.clear_plan()?.execute()
     }
 
     /// Cache root path — exposed for `verum cache` subcommand UX.
@@ -694,396 +794,130 @@ impl ScriptCache {
     }
 }
 
-/// Atomic file write: write to `<path>.tmp.<pid>`, fsync, rename to
-/// `<path>`. The rename is atomic on every filesystem we target (ext4,
-/// APFS, NTFS).
-fn atomic_write_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        CacheMeta::now_secs()
-    ));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(contents)?;
-        f.sync_all().ok(); // best-effort; some filesystems no-op
+pub(crate) struct EvictionPlan<'a> {
+    cache: &'a ScriptCache,
+    entries: List<DiskEntry>,
+}
+
+impl EvictionPlan<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e
-    })
+
+    /// Recheck only victims. Another process could have touched or replaced
+    /// a payload while the user considered the confirmation prompt.
+    pub(crate) fn execute(self) -> CacheResult<usize> {
+        let mut evicted = 0;
+        let cache = self.cache;
+        for entry in self.entries {
+            let _guard = cache.store_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let path = cache.entry_dir(entry.key);
+            if DiskEntry::inspect(&path, entry.key) == Some(entry) {
+                cache.evict(entry.key)?;
+                evicted += 1;
+            }
+        }
+        Ok(evicted)
+    }
 }
 
-fn atomic_write_string(path: &Path, contents: &str) -> io::Result<()> {
-    atomic_write_bytes(path, contents.as_bytes())
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CachePart {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
 }
 
-/// Atomic rename write without `fsync` — used for best-effort `last_accessed_at`
-/// refreshes where losing a timestamp update on sudden power loss is harmless.
-fn atomic_write_string_no_sync(path: &Path, contents: &str) -> io::Result<()> {
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        CacheMeta::now_secs()
-    ));
-    fs::write(&tmp, contents.as_bytes())?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e
-    })
+impl CachePart {
+    fn inspect(path: &Path) -> io::Result<Option<Self>> {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        if !meta.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(Some(Self {
+            modified: meta.modified()?,
+            len: meta.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&meta),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        }))
+    }
 }
 
-/// Open a file for read with platform-appropriate buffering. Used by
-/// callers that want streaming access; `lookup()` reads the whole VBC
-/// into memory because the interpreter loads it whole anyway.
-#[allow(dead_code)]
-fn open_buffered(path: &Path) -> io::Result<impl Read> {
-    use std::io::BufReader;
-    Ok(BufReader::new(fs::File::open(path)?))
+/// Track both halves independently. An incomplete published entry counts
+/// toward the budget, but a replacement should survive a pending clear.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DiskEntry {
+    key: CacheKey,
+    payload: Option<CachePart>,
+    descriptor: Option<CachePart>,
 }
 
-// =============================================================================
-// Tests
-// =============================================================================
+impl DiskEntry {
+    fn inspect(dir: &Path, key: CacheKey) -> Option<Self> {
+        let payload = CachePart::inspect(&dir.join("cog.vbc")).ok()?;
+        let descriptor = CachePart::inspect(&dir.join("meta.toml")).ok()?;
+        if payload.is_none() && descriptor.is_none() {
+            return None;
+        }
+        Some(Self { key, payload, descriptor })
+    }
+
+    fn bytes(&self) -> u64 {
+        self.payload.map_or(0, |part| part.len)
+            .saturating_add(self.descriptor.map_or(0, |part| part.len))
+    }
+
+    // Orphans sort before any usable pair, including one stamped at the epoch.
+    fn accessed(&self) -> Option<SystemTime> {
+        self.descriptor?;
+        Some(self.payload?.modified)
+    }
+}
+
+fn access_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn refresh_access(file: &fs::File, modified: SystemTime, now: SystemTime) -> SystemTime {
+    if now
+        .duration_since(modified)
+        .is_ok_and(|age| age.as_secs() >= ACCESS_REFRESH_INTERVAL_SECS)
+        && file.set_modified(now).is_ok()
+    {
+        now
+    } else {
+        modified
+    }
+}
+
+#[cfg(not(windows))]
+fn open_payload(path: &Path) -> io::Result<fs::File> {
+    open_cache_input(path)
+}
+
+#[cfg(windows)]
+fn open_payload(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // SetFileTime requires attribute access. A read-only cache still serves hits.
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    fs::File::options()
+        .access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES)
+        .open(path)
+        .or_else(|_| fs::File::open(path))
+}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SUFFIX: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_root(label: &str) -> PathBuf {
-        let n = SUFFIX.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "verum_script_cache_{}_{}_{}_{}",
-            label,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            n,
-        ))
-    }
-
-    // CacheKey hex round-trip ----------------------------------------------------------------
-
-    #[test]
-    fn cache_key_hex_round_trip() {
-        let k = key_for(b"hello", "0.6.0", &["tier=0"]).unwrap();
-        let s = k.to_hex();
-        assert_eq!(s.len(), 64, "hex length");
-        let k2 = CacheKey::from_hex(&s).expect("round-trip");
-        assert_eq!(k, k2);
-    }
-
-    #[test]
-    fn cache_key_from_hex_rejects_garbage() {
-        assert!(CacheKey::from_hex("").is_none());
-        assert!(CacheKey::from_hex("abc").is_none()); // wrong length
-        assert!(CacheKey::from_hex(&"z".repeat(64)).is_none()); // bad chars
-    }
-
-    #[test]
-    fn key_for_is_deterministic() {
-        let a = key_for(b"src", "0.6", &["a", "b"]).unwrap();
-        let b = key_for(b"src", "0.6", &["a", "b"]).unwrap();
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn key_for_distinguishes_compiler() {
-        let a = key_for(b"src", "0.6.0", &["tier=0"]).unwrap();
-        let b = key_for(b"src", "0.7.0", &["tier=0"]).unwrap();
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn key_for_distinguishes_flags() {
-        let a = key_for(b"src", "0.6", &["tier=0"]).unwrap();
-        let b = key_for(b"src", "0.6", &["tier=1"]).unwrap();
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn key_for_distinguishes_source() {
-        let a = key_for(b"a", "0.6", &[]).unwrap();
-        let b = key_for(b"b", "0.6", &[]).unwrap();
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn key_for_no_length_extension_collision() {
-        // ("ab", []) vs ("a", ["b"]) — without separators these would
-        // hash to the same digest. With null separators they don't.
-        let a = key_for(b"ab", "0.6", &[]).unwrap();
-        let b = key_for(b"a", "0.6", &["b"]).unwrap();
-        assert_ne!(a, b);
-    }
-
-    // Build-unique compiler identity (T0387) ------------------------------------------------
-
-    #[test]
-    fn key_distinguishes_compiler_identity() {
-        // The T0387 root: two builds that differ ONLY in codegen — same
-        // source, same compiler_version, same flags, same WIRE_SCHEMA_VERSION
-        // — carry different build-unique identities and so MUST NOT collide
-        // on the cache key. Before the fix the key was identical and the
-        // stale bytecode from build A was silently replayed under build B.
-        let a = key_with_identity(b"src", "0.6.0", &["tier=0"], b"build-A-content");
-        let b = key_with_identity(b"src", "0.6.0", &["tier=0"], b"build-B-content");
-        assert_ne!(a, b, "different compiler identity must change the key");
-        // Same identity + same inputs is still deterministic.
-        let a2 = key_with_identity(b"src", "0.6.0", &["tier=0"], b"build-A-content");
-        assert_eq!(a, a2, "same identity + inputs must be stable");
-    }
-
-    #[test]
-    fn compiler_identity_is_nonempty_and_process_stable() {
-        // The process identity must be discoverable (current_exe present
-        // under the test harness) and constant across calls within a run —
-        // otherwise the cache would never hit.
-        let a = verum_compiler::cache_identity::executable().unwrap();
-        let b = verum_compiler::cache_identity::executable().unwrap();
-        assert!(!a.as_bytes().is_empty(), "compiler identity must never be empty");
-        assert_eq!(a, b, "compiler identity is process-constant");
-    }
-
-    #[test]
-    fn key_for_folds_in_process_compiler_identity() {
-        // key_for must fold in compiler_identity(): it equals the explicit
-        // form fed the real process identity, and differs from one built
-        // with a deliberately different identity.
-        let via_public = key_for(b"src", "0.6.0", &["tier=0"]).unwrap();
-        let via_same = key_with_identity(b"src", "0.6.0", &["tier=0"], verum_compiler::cache_identity::executable().unwrap().as_bytes());
-        assert_eq!(
-            via_public, via_same,
-            "key_for must fold in compiler_identity()"
-        );
-        let via_other = key_with_identity(b"src", "0.6.0", &["tier=0"], b"a-different-binary");
-        assert_ne!(
-            via_public, via_other,
-            "a different binary identity must change key_for's output"
-        );
-    }
-
-    // ScriptCache CRUD -----------------------------------------------------------------------
-
-    #[test]
-    fn store_then_lookup_round_trip() {
-        let root = temp_root("rt");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        let key = key_for(b"fn main() {}", "0.6", &["tier=0"]).unwrap();
-        let bytecode = b"VBC\x00\x01\x02fake".as_ref();
-        cache
-            .store(key, bytecode, "/tmp/x.vr", 100, "0.6.0", vec![])
-            .unwrap();
-        let entry = cache.lookup(key).unwrap().expect("hit");
-        assert_eq!(entry.vbc, bytecode);
-        assert_eq!(entry.meta.source_path, "/tmp/x.vr");
-        assert_eq!(entry.meta.source_len, 100);
-        assert_eq!(entry.meta.compiler_version, "0.6.0");
-        assert_eq!(entry.meta.vbc_len as usize, bytecode.len());
-        assert_eq!(entry.meta.schema_version, META_SCHEMA_VERSION);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn lookup_miss_returns_none() {
-        let root = temp_root("miss");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        let key = key_for(b"never-stored", "0.6", &[]).unwrap();
-        assert!(cache.lookup(key).unwrap().is_none());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn store_overwrite_is_safe() {
-        let root = temp_root("overwrite");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        let key = key_for(b"src", "0.6", &[]).unwrap();
-        cache.store(key, b"first", "p", 1, "0.6.0", vec![]).unwrap();
-        cache.store(key, b"second", "p", 1, "0.6.0", vec![]).unwrap();
-        let e = cache.lookup(key).unwrap().expect("hit");
-        assert_eq!(e.vbc, b"second");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn evict_removes_entry() {
-        let root = temp_root("evict");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        let key = key_for(b"x", "0.6", &[]).unwrap();
-        cache.store(key, b"v", "p", 1, "0.6.0", vec![]).unwrap();
-        assert!(cache.lookup(key).unwrap().is_some());
-        cache.evict(key).unwrap();
-        assert!(cache.lookup(key).unwrap().is_none());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn evict_missing_is_idempotent() {
-        let root = temp_root("evict-miss");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        let key = key_for(b"never", "0.6", &[]).unwrap();
-        cache.evict(key).unwrap();
-        cache.evict(key).unwrap();
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn list_skips_non_blake3_dirs_and_reaps_tempdirs() {
-        let root = temp_root("list");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        // Stash a real entry, plus a junk dir, plus an orphan tempdir.
-        let key = key_for(b"x", "0.6", &[]).unwrap();
-        cache.store(key, b"v", "p", 1, "0.6.0", vec![]).unwrap();
-        fs::create_dir_all(root.join("not-a-key")).unwrap();
-        fs::create_dir_all(root.join("aaaa.tmp.99.123")).unwrap();
-        let listed = cache.list().unwrap();
-        assert_eq!(listed.len(), 1, "only the real entry");
-        assert_eq!(listed[0].0, key);
-        // Tempdir reaped.
-        assert!(!root.join("aaaa.tmp.99.123").exists());
-        // Junk dir untouched.
-        assert!(root.join("not-a-key").exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn lookup_evicts_corrupt_meta_and_surfaces_error() {
-        let root = temp_root("corrupt");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        let key = key_for(b"x", "0.6", &[]).unwrap();
-        cache.store(key, b"v", "p", 1, "0.6.0", vec![]).unwrap();
-        // Trash the meta.toml.
-        let meta_path = cache.entry_dir(key).join("meta.toml");
-        fs::write(&meta_path, "this is = not [valid] [[[[ TOML").unwrap();
-        let res = cache.lookup(key);
-        assert!(matches!(res, Err(CacheError::InvalidMeta { .. })));
-        // Entry was evicted — subsequent lookup is a clean miss.
-        assert!(cache.lookup(key).unwrap().is_none());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn schema_version_skew_evicts_silently() {
-        let root = temp_root("schema");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        let key = key_for(b"x", "0.6", &[]).unwrap();
-        cache.store(key, b"v", "p", 1, "0.6.0", vec![]).unwrap();
-        // Manually rewrite meta with a bumped schema version.
-        let meta_path = cache.entry_dir(key).join("meta.toml");
-        let text = fs::read_to_string(&meta_path).unwrap();
-        let bumped = text.replace(
-            &format!("schema_version = {META_SCHEMA_VERSION}"),
-            &format!("schema_version = {}", META_SCHEMA_VERSION + 99),
-        );
-        fs::write(&meta_path, bumped).unwrap();
-        // Lookup quietly evicts and returns miss.
-        assert!(cache.lookup(key).unwrap().is_none());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn gc_evicts_oldest_first_under_budget() {
-        let root = temp_root("gc");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        // Three entries; we'll backdate access timestamps to force order.
-        let k1 = key_for(b"1", "0.6", &[]).unwrap();
-        let k2 = key_for(b"2", "0.6", &[]).unwrap();
-        let k3 = key_for(b"3", "0.6", &[]).unwrap();
-        cache.store(k1, &vec![0xAA; 1024], "p", 1, "0.6.0", vec![]).unwrap();
-        cache.store(k2, &vec![0xBB; 1024], "p", 1, "0.6.0", vec![]).unwrap();
-        cache.store(k3, &vec![0xCC; 1024], "p", 1, "0.6.0", vec![]).unwrap();
-
-        // Backdate k1 to oldest, k2 to middle, k3 stays newest.
-        for (k, ts) in [(k1, 1u64), (k2, 100u64), (k3, CacheMeta::now_secs())] {
-            let meta_path = cache.entry_dir(k).join("meta.toml");
-            let text = fs::read_to_string(&meta_path).unwrap();
-            // Replace last_accessed_at line by structural rewrite — toml round-trip.
-            let mut meta: CacheMeta = toml::from_str(&text).unwrap();
-            meta.last_accessed_at = ts;
-            fs::write(&meta_path, toml::to_string(&meta).unwrap()).unwrap();
-        }
-
-        // Budget = 2 entries × (1024 + 256) overhead = ~2.5 KB.
-        let budget = 2 * (1024 + 256);
-        let evicted = cache.gc_to_size(budget).unwrap();
-        // k1 (oldest) must be gone; k2 may or may not depending on
-        // exact rounding — k3 (newest) MUST survive.
-        assert!(cache.lookup(k1).unwrap().is_none(), "oldest evicted");
-        assert!(cache.lookup(k3).unwrap().is_some(), "newest survives");
-        assert!(evicted >= 1);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn clear_removes_all_entries() {
-        let root = temp_root("clear");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        for i in 0u8..5 {
-            let key = key_for(&[i], "0.6", &[]).unwrap();
-            cache.store(key, b"v", "p", 1, "0.6.0", vec![]).unwrap();
-        }
-        assert_eq!(cache.list().unwrap().len(), 5);
-        let removed = cache.clear().unwrap();
-        assert_eq!(removed, 5);
-        assert_eq!(cache.list().unwrap().len(), 0);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn lookup_refreshes_last_accessed_at() {
-        let root = temp_root("touch");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        let key = key_for(b"x", "0.6", &[]).unwrap();
-        cache.store(key, b"v", "p", 1, "0.6.0", vec![]).unwrap();
-        // Manually backdate the last-access time.
-        let meta_path = cache.entry_dir(key).join("meta.toml");
-        let mut meta: CacheMeta = toml::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
-        let backdated = 1u64;
-        meta.last_accessed_at = backdated;
-        fs::write(&meta_path, toml::to_string(&meta).unwrap()).unwrap();
-        // Lookup must refresh.
-        let _ = cache.lookup(key).unwrap().expect("hit");
-        let after: CacheMeta = toml::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
-        assert!(
-            after.last_accessed_at > backdated,
-            "lookup should refresh last_accessed_at: {} -> {}",
-            backdated,
-            after.last_accessed_at
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    // Concurrency contract — last writer wins on identical key (content-addressed) ----------
-
-    #[test]
-    fn concurrent_store_same_key_yields_consistent_entry() {
-        use std::thread;
-        let root = temp_root("concurrent");
-        let cache = ScriptCache::at(root.clone()).unwrap();
-        let key = key_for(b"shared", "0.6", &[]).unwrap();
-        let bytecode = b"AAAA";
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let c = cache.clone();
-                thread::spawn(move || {
-                    c.store(key, bytecode, "p", 4, "0.6.0", vec![]).unwrap();
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-        // After all stores, exactly one entry exists with the expected bytes.
-        let entry = cache.lookup(key).unwrap().expect("hit");
-        assert_eq!(entry.vbc, bytecode);
-        // No orphan tempdirs.
-        let listing = cache.list().unwrap();
-        assert_eq!(listing.len(), 1);
-        let _ = fs::remove_dir_all(&root);
-    }
-}
+#[path = "../../tests/script_cache/storage.rs"]
+mod tests;

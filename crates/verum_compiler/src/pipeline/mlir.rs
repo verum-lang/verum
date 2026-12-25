@@ -50,7 +50,7 @@ impl<'s> CompilationPipeline<'s> {
     /// The packed entry ABI has no command-line arguments.
     pub fn run_mlir_jit(&mut self, args: List<Text>) -> Result<()> {
         use verum_codegen::llvm::target_settings::TargetSettings;
-        self.session.clear_runtime_report();
+        self.session.begin_execution();
         anyhow::ensure!(
             args.is_empty(),
             "MLIR JIT entry points do not accept arguments"

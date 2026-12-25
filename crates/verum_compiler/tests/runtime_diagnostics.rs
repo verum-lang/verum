@@ -71,7 +71,7 @@ fn runtime_capture_preserves_constructor_failures_with_and_without_arguments() {
             runtime_diagnostics: true,
             ..Default::default()
         });
-        let result = CompilationPipeline::new(&mut session).run_compiled_vbc(module(true), args, None);
+        let result = session.run_compiled_vbc(module(true), args, None);
         assert!(result.unwrap_err().to_string().contains("global_ctors"));
         let report = session.take_runtime_report().unwrap();
         assert!(!report.truncated);
@@ -95,7 +95,7 @@ fn new_requests_cannot_reuse_prior_observations() {
     });
     for count in [0, 2] {
         let args = (0..count).map(|_| Text::from("arg")).collect();
-        CompilationPipeline::new(&mut session)
+        session
             .run_compiled_vbc(module(false), args, None)
             .unwrap();
         assert_eq!(session.take_exit_code(), Some(42));
@@ -105,7 +105,7 @@ fn new_requests_cannot_reuse_prior_observations() {
     }
     // The shared application-entry contract requires zero parameters.
     // Rejection before dispatch must not retain a previous successful report.
-    CompilationPipeline::new(&mut session)
+    session
         .run_compiled_vbc(module(false), List::new(), None)
         .unwrap();
     let mut invalid_entry = Arc::unwrap_or_clone(module(false));
@@ -113,12 +113,13 @@ fn new_requests_cannot_reuse_prior_observations() {
         type_ref: TypeRef::Concrete(TypeId::LIST),
         ..Default::default()
     });
-    let error = CompilationPipeline::new(&mut session)
+    let error = session
         .run_compiled_vbc(Arc::new(invalid_entry), List::new(), None)
         .unwrap_err();
     assert!(error.to_string().contains("No main function"));
+    assert_eq!(session.take_exit_code(), None);
     assert!(session.take_runtime_report().is_none());
-    CompilationPipeline::new(&mut session)
+    session
         .run_compiled_vbc(module(false), List::new(), None)
         .unwrap();
     assert!(
@@ -126,8 +127,10 @@ fn new_requests_cannot_reuse_prior_observations() {
             .run_interpreter(List::new())
             .is_err()
     );
+    assert_eq!(session.take_exit_code(), None);
+    assert!(session.take_compiled_vbc().is_none());
     assert!(session.take_runtime_report().is_none());
-    CompilationPipeline::new(&mut session)
+    session
         .run_compiled_vbc(module(false), List::new(), None)
         .unwrap();
     assert!(
@@ -135,6 +138,8 @@ fn new_requests_cannot_reuse_prior_observations() {
             .run_for_test()
             .is_err()
     );
+    assert_eq!(session.take_exit_code(), None);
+    assert!(session.take_compiled_vbc().is_none());
     assert!(session.take_runtime_report().is_none());
 }
 
@@ -156,7 +161,7 @@ fn actual_entry_retains_a_detached_task_failure_in_the_same_measurement_capture(
         Instruction::Ret { value: Reg(0) },
     ]);
     let mut session = Session::new(CompilerOptions { runtime_diagnostics: true, ..Default::default() });
-    CompilationPipeline::new(&mut session).run_compiled_vbc(Arc::new(module), List::new(), None).unwrap();
+    session.run_compiled_vbc(Arc::new(module), List::new(), None).unwrap();
     assert_eq!(session.take_exit_code(), Some(0));
     let report = session.take_runtime_measurements().unwrap();
     assert!(report.async_tasks.validate());
@@ -188,7 +193,7 @@ fn cached_program_reads_the_invocation_from_its_zero_argument_entry() {
         ..Default::default()
     });
     let args = ["", "--", "file.vr"].map(Text::from).into_iter().collect();
-    CompilationPipeline::new(&mut session).run_compiled_vbc(Arc::new(wire), args, None).unwrap();
+    session.run_compiled_vbc(Arc::new(wire), args, None).unwrap();
     assert_eq!(session.take_exit_code(), Some(73));
 }
 
@@ -217,7 +222,7 @@ fn compiled_replay_uses_the_requested_snapshot_and_preserves_anonymous_ambiguity
         input: input.clone(),
         ..Default::default()
     });
-    let error = CompilationPipeline::new(&mut session)
+    let error = session
         .run_compiled_vbc(module.clone(), List::new(), None)
         .unwrap_err();
     assert!(
@@ -227,7 +232,7 @@ fn compiled_replay_uses_the_requested_snapshot_and_preserves_anonymous_ambiguity
     for (header, code) in [("", 17), ("module app.second;", 42)] {
         let source = format!("{header}\nfn main() -> Int {{ {code} }}");
         let file = session.load_source_string(&source, input.clone()).unwrap();
-        CompilationPipeline::new(&mut session)
+        session
             .run_compiled_vbc(module.clone(), List::new(), Some(file))
             .unwrap();
         assert_eq!(session.take_exit_code(), Some(code));
@@ -240,7 +245,7 @@ fn compiled_replay_uses_the_requested_snapshot_and_preserves_anonymous_ambiguity
         ),
     ] {
         let file = session.load_source_string(source, input.clone()).unwrap();
-        let error = CompilationPipeline::new(&mut session)
+        let error = session
             .run_compiled_vbc(module.clone(), List::new(), Some(file))
             .unwrap_err();
         assert!(error.to_string().contains(diagnostic), "{error}");
@@ -249,8 +254,68 @@ fn compiled_replay_uses_the_requested_snapshot_and_preserves_anonymous_ambiguity
     let other = session
         .load_source_string("fn main() {}", root.path().join("second.vr"))
         .unwrap();
-    let error = CompilationPipeline::new(&mut session)
+    let error = session
         .run_compiled_vbc(module, List::new(), Some(other))
         .unwrap_err();
     assert!(error.to_string().contains("requested source"), "{error}");
+}
+
+#[test]
+fn pre_cancelled_application_never_enters_even_a_short_constructor() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut session = Session::new(CompilerOptions {
+        runtime_diagnostics: true,
+        cancel_flag: Some(cancel.clone()),
+        ..Default::default()
+    });
+    // Leave the last successful observation and exit code unconsumed.
+    session.run_compiled_vbc(module(false), List::new(), None).unwrap();
+    cancel.store(true, Ordering::Relaxed);
+    let error = session.run_compiled_vbc(module(true), List::new(), None).unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    // CBGR issues a report only after dispatch. Even an empty report would
+    // mean an instruction ran or the previous observation survived.
+    assert!(session.take_runtime_measurements().is_none());
+    assert_eq!(session.take_exit_code(), None);
+    cancel.store(false, Ordering::Relaxed);
+    let error = session.run_compiled_vbc(module(true), List::new(), None).unwrap_err();
+    assert!(error.to_string().contains("global_ctors"), "{error}");
+    assert_eq!(session.take_runtime_report().unwrap().events.len(), 1);
+    session.run_compiled_vbc(module(false), List::new(), None).unwrap();
+    assert_eq!(session.take_exit_code(), Some(42));
+}
+
+#[test]
+#[cfg(feature = "aot")]
+fn cached_execution_rechecks_machine_selection_before_constructors() {
+    let mut session = Session::new(CompilerOptions {
+        runtime_diagnostics: true,
+        target_triple: Some("riscv32-unknown-elf".into()),
+        target_cpu: Some("generic-rv32".into()),
+        ..Default::default()
+    });
+    let original = session.execution_target().unwrap().unwrap();
+    let cached = module(true);
+    session.options_mut().target_cpu = Some("nonexistent-verum-cpu".into());
+    assert!(session.declaration_layout().is_err());
+    let error = session
+        .run_compiled_vbc(cached.clone(), List::new(), None)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("invalid CPU/features"),
+        "{error}"
+    );
+    assert!(session.take_runtime_report().is_none());
+    assert_eq!(session.take_exit_code(), None);
+
+    session.options_mut().target_cpu = Some("generic-rv32".into());
+    let error = session
+        .run_compiled_vbc(cached, List::new(), None)
+        .unwrap_err();
+    assert!(error.to_string().contains("global_ctors"), "{error}");
+    assert_eq!(session.take_runtime_report().unwrap().events.len(), 1);
+    let restored = session.execution_target().unwrap().unwrap();
+    assert!(!Arc::ptr_eq(&original, &restored));
+    assert_eq!(original.layout, restored.layout);
 }

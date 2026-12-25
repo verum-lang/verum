@@ -190,3 +190,41 @@ fn queries_preserve_project_overrides_and_require_declared_contexts() {
         })
     ));
 }
+
+#[test]
+#[cfg(feature = "aot")]
+fn a_bound_meta_context_keeps_the_original_machine_until_rebound() {
+    use std::sync::Arc;
+    let mut options = CompilerOptions::default().with_target("riscv32-unknown-elf");
+    options.target_cpu = Some("generic-rv32".into());
+    options.target_features = Some("+m".into());
+    let mut session = Session::new(options);
+    let mut ctx = MetaContext::with_using_clause(&["MetaRuntime".into()]);
+    ctx.set_session_target(&session);
+    let query_m = |ctx: &mut MetaContext| with_arg(ctx, "target_has_feature", "m");
+    assert_eq!(query_m(&mut ctx).unwrap(), MetaValue::Bool(true));
+
+    // Only the bound context can keep this exact allocation alive across
+    // options_mut. Equal answers from two independently resolved machines fail.
+    let original = Arc::downgrade(&session.execution_target().unwrap().unwrap());
+    session.options_mut().target_features = Some("-m".into());
+    assert!(original.upgrade().is_some());
+    assert!(
+        !session
+            .execution_target()
+            .unwrap()
+            .unwrap()
+            .has_feature("m")
+    );
+    assert_eq!(query_m(&mut ctx).unwrap(), MetaValue::Bool(true));
+    ctx.set_session_target(&session);
+    assert!(original.upgrade().is_none());
+    assert_eq!(query_m(&mut ctx).unwrap(), MetaValue::Bool(false));
+
+    // A warm ISA lookup cannot override a manually supplied, inconsistent cfg.
+    ctx.target_config.target_arch = "arm".into();
+    assert!(matches!(
+        query_m(&mut ctx),
+        Err(MetaError::MetaEvaluationFailed { .. })
+    ));
+}

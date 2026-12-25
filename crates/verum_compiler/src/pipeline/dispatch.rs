@@ -11,8 +11,6 @@
 //!  → verify → cbgr → interpret).
 //!  * `run_check_only` — type-check-only flow for IDEs / CI.
 //!  * `run_parse_only` — parse-only flow for VCS parse-pass tests.
-//!  * `run_compiled_vbc` — execute a pre-compiled VBC module
-//!  directly (script-mode persistent-cache hit path).
 //!  * `run_interpreter` — interpreter dispatch with args.
 
 use std::time::Instant;
@@ -567,48 +565,9 @@ impl<'s> CompilationPipeline<'s> {
         Ok(())
     }
 
-    /// Run interpreter mode
-    /// Execute a pre-compiled VBC module against the given args.
-    ///
-    /// A project cache hit parses only the requested source snapshot for
-    /// its declaration identity. Neither cache metadata nor sibling bytecode
-    /// selects that identity. Standalone bytecode keeps ordinary discovery.
-    pub fn run_compiled_vbc(
-        &mut self,
-        vbc_module: std::sync::Arc<verum_vbc::module::VbcModule>,
-        args: List<Text>,
-        project_file: Option<verum_ast::FileId>,
-    ) -> Result<()> {
-        self.session.clear_runtime_report();
-        // Re-record the captured VBC so a subsequent
-        // `take_compiled_vbc()` still surfaces something — useful
-        // when the runner wants to refresh metadata even on cache hits.
-        self.session.record_compiled_vbc(vbc_module.clone());
-
-        // Fingerprint the module as it arrives from the cache, so it can
-        // be compared against the one printed at compile time (T0737).
-        super::vbc_codegen::trace_module_fingerprint(&vbc_module, "from-cache");
-
-        let entry_name = if let Some(file) = project_file {
-            anyhow::ensure!(
-                self.phase_load_source()? == file,
-                "cached program does not belong to the requested source"
-            );
-            let entry = self.phase_parse(file)?;
-            let name = self.project_main_name(&entry)?;
-            anyhow::ensure!(
-                name.is_some() || entry.is_script(),
-                "no application entry selected for the requested project source"
-            );
-            name
-        } else {
-            None
-        };
-        self.interpret_vbc(vbc_module, args, entry_name.as_deref())
-    }
-
+    /// Run interpreter mode.
     pub fn run_interpreter(&mut self, args: List<Text>) -> Result<()> {
-        self.session.clear_runtime_report();
+        self.session.begin_execution();
         let trace = std::env::var("VERUM_TRACE_PHASES").is_ok();
         let t_total = std::time::Instant::now();
 

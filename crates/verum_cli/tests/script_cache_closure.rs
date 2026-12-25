@@ -157,3 +157,44 @@ fn an_entry_with_no_mounts_is_unaffected() {
          unrelated file's change must not invalidate it"
     );
 }
+
+#[test]
+fn a_stale_descriptor_skips_the_payload_and_preserves_the_entry() {
+    let f = Fixture::new();
+    let key = f.ctx().cache_key;
+    let dir = f._tmp.path().join("script-cache").join(key.to_hex());
+    // Cause a dependency miss before a failed open could reach the caller.
+    fs::write(&f.dep, DEP_SRC.replace('1', "2")).unwrap();
+    let meta = fs::read(dir.join("meta.toml")).unwrap();
+    fs::remove_file(dir.join("cog.vbc")).unwrap();
+    // A redirect loop produces an I/O error if the payload is opened.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("cog.vbc", dir.join("cog.vbc")).unwrap();
+    #[cfg(unix)]
+    assert!(f.cache.lookup(key).is_err());
+    assert!(!f.hits());
+    assert_eq!(fs::read(dir.join("meta.toml")).unwrap(), meta);
+}
+
+#[test]
+fn a_truncated_mount_list_never_authorizes_reuse() {
+    let f = Fixture::new();
+    let dir = f._tmp.path().join("script-cache").join(f.ctx().cache_key.to_hex());
+    let meta = fs::read_to_string(dir.join("meta.toml")).unwrap();
+    let (truncated, _) = meta.split_once("[[deps]]").expect("recorded dependency");
+    fs::write(dir.join("meta.toml"), truncated).unwrap();
+    fs::write(&f.dep, DEP_SRC.replace('1', "2")).unwrap();
+    assert!(!f.hits());
+}
+
+#[test]
+fn an_equal_length_payload_from_a_different_generation_is_a_miss() {
+    let f = Fixture::new();
+    let dir = f._tmp.path().join("script-cache").join(f.ctx().cache_key.to_hex());
+    let mut bytes = fs::read(dir.join("cog.vbc")).unwrap();
+    bytes[0] ^= 1;
+    fs::write(dir.join("cog.vbc"), bytes).unwrap();
+    assert!(!f.hits());
+    f.store(vec![dep_of(&f.dep)]);
+    assert!(f.hits());
+}

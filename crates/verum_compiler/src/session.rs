@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use verum_ast::{CfgEvaluator, FileId, Module, SourceFile, TargetConfig};
 use verum_common::{List, Map, Shared, Text};
+#[cfg(feature = "aot")]
+use verum_codegen::llvm::{error::Result as TargetResult, target_settings::TargetSettings};
 use verum_diagnostics::{Diagnostic, Emitter, EmitterConfig};
 use verum_modules::{ModuleId, ModuleLoader, ModuleRegistry};
 
@@ -21,6 +23,59 @@ use crate::compilation_metrics::CompilationProfileReport;
 use crate::options::{CompilerOptions, OutputFormat};
 use verum_cbgr::tier_analysis::TierAnalysisResult;
 use verum_cbgr::tier_types::TierStatistics;
+
+/// Backend facts for one choice of triple, CPU and feature overrides. Only
+/// owned data escapes the backend. Layout-only users never need subtarget
+/// metadata. Concurrent workers and meta contexts share the initialized facts.
+#[cfg(feature = "aot")]
+#[derive(Debug, Default)]
+pub(crate) struct MachineFacts {
+    layout: std::sync::OnceLock<verum_vbc::target_layout::TargetLayout>,
+    execution: std::sync::OnceLock<std::sync::Arc<verum_vbc::target::TargetCapabilities>>,
+    initializing: parking_lot::Mutex<()>,
+}
+
+#[cfg(feature = "aot")]
+impl MachineFacts {
+    /// Serialize the first fallible queries across both slots. The warm path
+    /// takes no lock and a failed backend call publishes no placeholder.
+    fn load<T: Clone>(
+        &self,
+        slot: &std::sync::OnceLock<T>,
+        resolve: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if let Some(value) = slot.get() {
+            return Ok(value.clone());
+        }
+        let _guard = self.initializing.lock();
+        if let Some(value) = slot.get() {
+            return Ok(value.clone());
+        }
+        let value = resolve()?;
+        Ok(slot.get_or_init(|| value).clone())
+    }
+
+    fn layout(
+        &self,
+        select: impl FnOnce() -> TargetResult<TargetSettings>,
+    ) -> Result<verum_vbc::target_layout::TargetLayout> {
+        self.load(&self.layout, || Ok(select()?.layout()?))
+    }
+
+    pub(crate) fn capabilities(
+        &self,
+        select: impl FnOnce() -> TargetResult<TargetSettings>,
+    ) -> Result<std::sync::Arc<verum_vbc::target::TargetCapabilities>> {
+        self.load(&self.execution, || {
+            let facts = select()?.capabilities()?;
+            anyhow::ensure!(
+                *self.layout.get_or_init(|| facts.layout) == facts.layout,
+                "declaration and execution target layouts disagree",
+            );
+            Ok(std::sync::Arc::new(facts))
+        })
+    }
+}
 
 /// Records consecutive, non-overlapping phase intervals, including early exits.
 /// Owns the shared metrics handle so it does not borrow the running pipeline.
@@ -114,6 +169,10 @@ impl std::fmt::Debug for ScriptPermissionPolicy {
 struct SessionSources {
     by_id: Map<FileId, Shared<SourceFile>>,
     by_path: Map<PathBuf, FileId>,
+    // Register physical inputs when admitted, before user code can remove
+    // them. Virtual editor buffers and compiler expansions are not disk reads.
+    disk_inputs: List<FileId>,
+    project_membership: Option<blake3::Hash>,
 }
 
 /// A read-only view of the inputs retained by this compiler session.
@@ -151,6 +210,28 @@ impl SessionSources {
     }
 }
 
+/// Result of the existing project discovery walk. A directory module can
+/// contribute competing declarations even when it has no package manifest.
+#[derive(Debug)]
+pub struct ScriptProjectInputs {
+    pub manifest: Option<PathBuf>,
+    pub membership: blake3::Hash,
+    pub has_siblings: bool,
+}
+
+impl ScriptProjectInputs {
+    pub fn requires_entry_check(&self) -> bool {
+        self.manifest.is_some() || self.has_siblings
+    }
+}
+
+#[derive(Debug)]
+struct EntrySnapshot {
+    identity: PathBuf,
+    file: FileId,
+    loose_project: bool,
+}
+
 /// Module structure: modules organize code into hierarchical namespaces,
 /// with file system mapping (lib.vr=root, foo.vr=module, foo/bar.vr=child).
 #[derive(Debug)]
@@ -160,6 +241,9 @@ pub struct Session {
 
     /// Source files indexed by FileId
     source_files: Shared<RwLock<SessionSources>>,
+
+    /// If the caller supplied an entry snapshot, never reopen the logical name.
+    entry_snapshot: Option<EntrySnapshot>,
 
     /// Parsed modules (cached)
     modules: Shared<RwLock<Map<FileId, Shared<Module>>>>,
@@ -233,7 +317,7 @@ pub struct Session {
 
     /// Immutable once selected, shared by declaration collection and workers.
     #[cfg(feature = "aot")]
-    declaration_layout: std::sync::OnceLock<verum_vbc::target_layout::TargetLayout>,
+    pub(crate) machine: std::sync::Arc<MachineFacts>,
 
     /// Cross-cog module resolver (loaded from Verum.lock or Verum.toml path dependencies).
     /// When set, ModuleLoaders created by this session will dispatch cross-cog imports.
@@ -368,6 +452,7 @@ impl Session {
         Self {
             options,
             source_files: Shared::new(RwLock::new(SessionSources::default())),
+            entry_snapshot: None,
             modules: Shared::new(RwLock::new(Map::new())),
             module_registry: Shared::new(RwLock::new(ModuleRegistry::new())),
             diagnostics_queue: Shared::new(crossbeam::queue::SegQueue::new()),
@@ -380,7 +465,7 @@ impl Session {
             tier_statistics: Shared::new(RwLock::new(TierStatistics::default())),
             cfg_evaluator,
             #[cfg(feature = "aot")]
-            declaration_layout: std::sync::OnceLock::new(),
+            machine: Default::default(),
             cog_resolver: None,
             #[cfg(feature = "smt-verification")]
             routing_stats: std::sync::Arc::new(verum_smt::routing_stats::RoutingStats::new()),
@@ -618,7 +703,9 @@ impl Session {
 
     /// Clear at each execution request, before compilation can fail. A previous
     /// successful run must never supply evidence for an unexecuted request.
-    pub fn clear_runtime_report(&self) {
+    pub(crate) fn begin_execution(&self) {
+        self.pending_exit_code.write().take();
+        self.last_compiled_vbc.write().take();
         self.runtime_report.write().take();
     }
 
@@ -1115,6 +1202,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         Self {
             options,
             source_files: Shared::new(RwLock::new(SessionSources::default())),
+            entry_snapshot: None,
             modules: Shared::new(RwLock::new(Map::new())),
             module_registry: Shared::new(RwLock::new(registry)),
             diagnostics_queue: Shared::new(crossbeam::queue::SegQueue::new()),
@@ -1127,7 +1215,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             tier_statistics: Shared::new(RwLock::new(TierStatistics::default())),
             cfg_evaluator,
             #[cfg(feature = "aot")]
-            declaration_layout: std::sync::OnceLock::new(),
+            machine: Default::default(),
             cog_resolver: None,
             #[cfg(feature = "smt-verification")]
             routing_stats: std::sync::Arc::new(verum_smt::routing_stats::RoutingStats::new()),
@@ -1191,7 +1279,10 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     /// Get mutable compiler options (for pipeline-detected flags like GPU kernels)
     pub fn options_mut(&mut self) -> &mut CompilerOptions {
         #[cfg(feature = "aot")]
-        let _ = self.declaration_layout.take();
+        {
+            // Previously bound meta contexts keep the original selection.
+            self.machine = Default::default();
+        }
         &mut self.options
     }
 
@@ -1222,13 +1313,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     /// A cross target without a machine cannot supply record offsets.
     pub fn declaration_layout(&self) -> Result<Option<verum_vbc::target_layout::TargetLayout>> {
         #[cfg(feature = "aot")]
-        let layout = match self.declaration_layout.get() {
-            Some(layout) => *layout,
-            None => {
-                let layout = self.target_settings()?.layout()?;
-                *self.declaration_layout.get_or_init(|| layout)
-            }
-        };
+        let layout = self.machine.layout(|| self.target_settings())?;
         #[cfg(not(feature = "aot"))]
         let layout = {
             if self.explicit_machine() {
@@ -1250,8 +1335,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         Ok(())
     }
 
-    #[cfg(not(feature = "aot"))]
-    fn explicit_machine(&self) -> bool {
+    pub(crate) fn explicit_machine(&self) -> bool {
         self.options.target_triple.is_some()
             || self.options.target_cpu.is_some()
             || self.options.target_features.is_some()
@@ -1262,13 +1346,9 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     pub fn execution_target(&self) -> Result<Option<std::sync::Arc<verum_vbc::target::TargetCapabilities>>> {
         #[cfg(feature = "aot")]
         {
-            let facts = self.target_settings()?.capabilities()?;
+            let facts = self.machine.capabilities(|| self.target_settings())?;
             self.validate_machine_layout(facts.layout)?;
-            anyhow::ensure!(
-                *self.declaration_layout.get_or_init(|| facts.layout) == facts.layout,
-                "declaration and execution target layouts disagree",
-            );
-            Ok(Some(std::sync::Arc::new(facts)))
+            Ok(Some(facts))
         }
         #[cfg(not(feature = "aot"))]
         {
@@ -1282,8 +1362,8 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
 
     /// Shared CPU/feature selection for VM queries and native code generation.
     #[cfg(feature = "aot")]
-    pub fn target_settings(&self) -> verum_codegen::llvm::error::Result<verum_codegen::llvm::target_settings::TargetSettings> {
-        verum_codegen::llvm::target_settings::TargetSettings::resolve(
+    pub fn target_settings(&self) -> TargetResult<TargetSettings> {
+        TargetSettings::resolve(
             self.options.target_triple.as_deref(), self.options.target_cpu.as_deref(),
             self.options.target_features.as_deref(),
         )
@@ -1316,11 +1396,58 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         verum_common::register_source_file(file_id, key.display().to_string(), source.source.as_str());
         sources.by_id.insert(file_id, Shared::new(source));
         sources.by_path.insert(key, file_id);
+        sources.disk_inputs.push(file_id);
         Ok(file_id)
+    }
+
+    /// Buffers may name a file which does not exist yet. Use the same
+    /// absolute spelling at admission, project lookup and cache publication.
+    pub fn entry_path_identity(input: &Path) -> io::Result<PathBuf> {
+        input.canonicalize().or_else(|_| std::path::absolute(input))
+    }
+
+    /// Bind the primary source exactly once, keeping the original spelling for
+    /// diagnostics and the captured physical path for the source registry.
+    pub fn load_entry_snapshot(
+        &mut self,
+        source_code: &str,
+        identity: &Path,
+        project: &ScriptProjectInputs,
+    ) -> Result<FileId> {
+        anyhow::ensure!(self.entry_snapshot.is_none(), "entry snapshot already registered");
+        let file = self.register_source_string(source_code, &self.options.input, identity.to_owned());
+        self.entry_snapshot = Some(EntrySnapshot {
+            identity: identity.to_owned(),
+            file,
+            loose_project: project.manifest.is_none() && project.has_siblings,
+        });
+        Ok(file)
+    }
+
+    pub(crate) fn is_loose_project_entry(&self, file: FileId) -> bool {
+        self.entry_snapshot.as_ref().is_some_and(|entry| entry.file == file && entry.loose_project)
+    }
+
+    pub(crate) fn entry_snapshot(&self) -> Result<Option<FileId>> {
+        let Some(entry) = &self.entry_snapshot else {
+            return Ok(None);
+        };
+        let input = &self.options.input;
+        anyhow::ensure!(
+            Self::entry_path_identity(input)? == entry.identity,
+            "source entry target changed during preparation: {}",
+            input.display()
+        );
+        Ok(Some(entry.file))
     }
 
     /// Load source code from a string (for testing and REPL)
     pub fn load_source_string(&self, source_code: &str, virtual_path: PathBuf) -> Result<FileId> {
+        let key = virtual_path.canonicalize().unwrap_or_else(|_| virtual_path.clone());
+        Ok(self.register_source_string(source_code, &virtual_path, key))
+    }
+
+    fn register_source_string(&self, source_code: &str, virtual_path: &Path, key: PathBuf) -> FileId {
         // Allocate new FileId
         let file_id = self.allocate_file_id();
 
@@ -1330,7 +1457,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             virtual_path.to_string_lossy().to_string(),
             source_code.to_string(),
         );
-        source_file.path = Some(virtual_path.clone());
+        source_file.path = Some(virtual_path.to_owned());
 
         // Register with global registry for error diagnostics
         verum_common::register_source_file(
@@ -1340,12 +1467,11 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         );
 
         // Editor revisions retain distinct FileIds, even at the same path.
-        let key = virtual_path.canonicalize().unwrap_or(virtual_path);
         let mut sources = self.source_files.write();
         sources.by_id.insert(file_id, Shared::new(source_file));
         sources.by_path.insert(key, file_id);
 
-        Ok(file_id)
+        file_id
     }
 
     /// Load a SYNTHETIC source string produced by macro / derive /
@@ -1685,6 +1811,27 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         // Use atomic fetch_add for lock-free file ID allocation
         let id = self.next_file_id.fetch_add(1, Ordering::Relaxed);
         FileId::new(id)
+    }
+
+    pub(crate) fn record_project_membership(&self, membership: Option<blake3::Hash>) {
+        self.source_files.write().project_membership = membership;
+    }
+
+    /// Disk-backed dependencies retained at admission. Do not publish under
+    /// the lookup key when discovery changed or a sibling was skipped.
+    pub fn script_dependencies(
+        &self,
+        expected_membership: blake3::Hash,
+    ) -> Option<List<Shared<SourceFile>>> {
+        let sources = self.source_files.read();
+        if sources.project_membership != Some(expected_membership) {
+            return None;
+        }
+        sources
+            .disk_inputs
+            .iter()
+            .map(|id| sources.by_id.get(id).cloned())
+            .collect()
     }
 
     /// Get all source files

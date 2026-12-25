@@ -139,6 +139,36 @@ fn generic_queries_rebind_to_the_execution_target_after_archive_roundtrip() {
 }
 
 #[test]
+fn execution_target_demand_covers_all_machine_query_encodings() {
+    use verum_vbc::{
+        bytecode::encode_instruction,
+        instruction::{Instruction, LayoutProperty, Reg, TimeSubOpcode, TypeInspection},
+        module::VbcModule,
+        target::may_query_machine,
+        types::{TypeId, TypeRef},
+    };
+    let mut image = VbcModule::new("image".into());
+    let dst = Reg(0);
+    encode_instruction(&Instruction::DebugPrint { value: dst }, &mut image.bytecode);
+    assert!(!may_query_machine(&image));
+    let type_ref = TypeRef::Concrete(TypeId::U32);
+    for instruction in [
+        Instruction::TargetHasAtomic { dst, type_ref: type_ref.clone() },
+        Instruction::TargetHasFeature { dst, feature: Reg(1) },
+        Instruction::TypeInspect { dst, query: TypeInspection::Min, type_ref: type_ref.clone() },
+        Instruction::TypeLayout { dst, property: LayoutProperty::Size, type_ref },
+        Instruction::TimeExtended {
+            sub_op: TimeSubOpcode::Rdtscp.to_byte(),
+            operands: vec![0],
+        },
+    ] {
+        let mut candidate = image.clone();
+        encode_instruction(&instruction, &mut candidate.bytecode);
+        assert!(may_query_machine(&candidate), "{instruction:?}");
+    }
+}
+
+#[test]
 fn missing_machine_is_not_a_portable_execution_request() {
     use verum_compiler::{CompilerOptions, Session};
     let bad = Session::new(CompilerOptions::default().with_target("mystery64-unknown-none"));
@@ -163,4 +193,76 @@ fn missing_machine_is_not_a_portable_execution_request() {
         assert_eq!(selected.pointer_bits(), 32);
         assert_eq!(selected, explicit.execution_target().unwrap().unwrap().layout);
     }
+}
+
+#[test]
+#[cfg(feature = "aot")]
+fn declaration_and_execution_share_verified_facts_only_within_the_same_session() {
+    use std::sync::Arc;
+    use verum_codegen::llvm::target_settings::TargetSettings;
+    use verum_compiler::{CompilerOptions, Session};
+
+    let host = TargetSettings::resolve(None, None, None).unwrap().triple;
+    for (triple, cpu, features) in [
+        (None, None, None),
+        (Some(host.as_str()), None, None),
+        (Some("avr-unknown-none"), Some("atmega328p"), None),
+        (
+            Some("riscv32-unknown-elf"),
+            Some("generic-rv32"),
+            Some("-a"),
+        ),
+        (
+            Some("riscv32-unknown-elf"),
+            Some("generic-rv32"),
+            Some("+a"),
+        ),
+    ] {
+        let expected = TargetSettings::resolve(triple, cpu, features)
+            .unwrap()
+            .capabilities()
+            .unwrap();
+        let options = || CompilerOptions {
+            target_triple: triple.map(Into::into),
+            target_cpu: cpu.map(Into::into),
+            target_features: features.map(Into::into),
+            ..Default::default()
+        };
+        let session = Session::new(options());
+        let first = session.execution_target().unwrap().unwrap();
+        assert_eq!(first.triple, expected.triple);
+        assert_eq!(first.features, expected.features);
+        assert_eq!(first.max_atomic_bits, expected.max_atomic_bits);
+        assert_eq!(first.layout, expected.layout);
+        assert_eq!(session.declaration_layout().unwrap(), Some(expected.layout));
+        assert!(Arc::ptr_eq(
+            &first,
+            &session.execution_target().unwrap().unwrap()
+        ));
+
+        let other = Session::with_registry(options(), verum_modules::ModuleRegistry::new());
+        assert_eq!(other.declaration_layout().unwrap(), Some(expected.layout));
+        let second = other.execution_target().unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.layout, expected.layout);
+        assert_eq!(second.features, expected.features);
+    }
+}
+
+#[test]
+#[cfg(feature = "aot")]
+fn simultaneous_consumers_observe_one_execution_target() {
+    use std::sync::{Arc, Barrier};
+    use verum_compiler::{CompilerOptions, Session};
+    let session = Session::new(CompilerOptions::default());
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let query = || {
+            start.wait();
+            session.execution_target().unwrap().unwrap()
+        };
+        let worker = scope.spawn(query);
+        let local = query();
+        assert!(Arc::ptr_eq(&local, &worker.join().unwrap()));
+    });
 }

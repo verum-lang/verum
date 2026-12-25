@@ -7,6 +7,28 @@ use crate::{
 };
 use verum_common::{OrderedMap, Text};
 
+/// Can executing this image observe a machine supplied to the interpreter?
+///
+/// Every such instruction starts with one of these two-byte headers. Scan
+/// the entire image, including constructors, closures and indirect callees.
+/// An operand can mimic a header and cause an unnecessary target lookup.
+/// Absence, however, proves there is no such instruction. This does not
+/// validate bytecode or authorize a user-supplied target.
+pub fn may_query_machine(module: &VbcModule) -> bool {
+    use crate::instruction::{ExtendedSubOpcode as Ext, Opcode, TimeSubOpcode};
+
+    module.bytecode.windows(2).any(|pair| {
+        if pair[0] == Opcode::Extended.to_byte() {
+            matches!(
+                Ext::from_byte(pair[1]),
+                Some(Ext::TargetHasAtomic | Ext::TargetHasFeature | Ext::TypeInspect | Ext::TypeLayout)
+            )
+        } else {
+            pair[0] == Opcode::TimeExtended.to_byte() && pair[1] == TimeSubOpcode::Rdtscp.to_byte()
+        }
+    })
+}
+
 /// The architecture component of a target triple selects x86_64 operations.
 /// Vendor, environment and OS names cannot confer an instruction set.
 pub fn is_x86_64_target(triple: &str) -> bool {

@@ -92,10 +92,17 @@ impl RunObservation {
     }
 
     pub fn start(&self) -> RunClock<'_> {
-        RunClock {
-            observation: self,
-            start: self.timings.then(Instant::now),
-        }
+        self.start_at(self.start_instant())
+    }
+
+    /// Carry only the timestamp across the main-to-worker handoff. Disabled
+    /// observations still avoid the timer and receipts are emitted once.
+    pub(crate) fn start_instant(&self) -> Option<Instant> {
+        self.timings.then(Instant::now)
+    }
+
+    pub(crate) fn start_at(&self, start: Option<Instant>) -> RunClock<'_> {
+        RunClock { observation: self, start }
     }
 }
 

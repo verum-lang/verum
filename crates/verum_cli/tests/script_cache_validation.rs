@@ -195,3 +195,35 @@ fn invalid_cache_recompiles_but_a_failure_after_start_does_not_replay() {
     assert!(!run(true, true));
     assert!(!run(false, true));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_standalone_vbc_hit_never_starts_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let git = root.join("git");
+    std::fs::write(&git, "#!/bin/sh\necho called >> \"$HOME/probe\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("standalone.vr"), "fn main() { print(42); }\n").unwrap();
+    let run = |expected: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_verum"))
+            .args(["run", "--interp"])
+            .arg(root.join("standalone.vr"))
+            .current_dir(root)
+            .env("PATH", root)
+            .env("HOME", root)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(std::str::from_utf8(&result.stderr).unwrap().contains(expected), "{result:?}");
+        assert_eq!(result.stdout, b"42\n");
+    };
+    run("(interpreter)");
+    let probe = root.join("probe");
+    assert!(probe.exists(), "the cold compiler did not observe the test probe");
+    std::fs::remove_file(&probe).unwrap();
+    run("(cached VBC)");
+    assert!(!probe.exists(), "the warm path queried repository metadata");
+}

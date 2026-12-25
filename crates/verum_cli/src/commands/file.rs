@@ -9,17 +9,20 @@
 use anyhow::Result;
 use colored::Colorize;
 use std::path::PathBuf;
+use std::time::Instant;
 use verum_common::{List, Text};
 
 use crate::error::CliError;
-use crate::tier::{RunObservation, RunRoute};
+use crate::script::context::{ScriptContext, ScriptSnapshot};
+use crate::script::permission_flags::PermissionFlags;
+use crate::tier::{RunObservation, RunRoute, Tier};
 use crate::ui;
 
 use verum_compiler::{
     options::{CompilerOptions, OutputFormat, VerifyMode, VerifyStrategy},
     pipeline::CompilationPipeline,
     repl::Repl,
-    session::Session,
+    session::{ScriptProjectInputs, Session},
     verify_cmd::VerifyCommand,
 };
 
@@ -283,22 +286,16 @@ pub fn run_inline_script(
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
 ) -> Result<(), CliError> {
+    let started_at = observation.start_instant();
     let virtual_path = PathBuf::from(format!("<{label}>"));
     let options = CompilerOptions {
-        input: virtual_path.clone(),
+        input: virtual_path,
         script_mode: true,
         language_features: crate::feature_overrides::scratch_features()?,
         ..Default::default()
     };
-    run_script_interpreted(
-        &virtual_path,
-        options,
-        args,
-        observation,
-        permission_flags,
-        runtime_report,
-        Some(source),
-    )
+    let run = FileRun::from_buffer(source, options, &permission_flags, started_at)?;
+    run_script_interpreted(run, args, observation, permission_flags, runtime_report)
 }
 
 /// Execute the supplied buffer at its logical project path. Only sibling
@@ -312,6 +309,7 @@ pub fn run_stdin_at(
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
     source_mode: verum_common::source_mode::SourceMode,
 ) -> Result<(), CliError> {
+    let started_at = observation.start_instant();
     let input = std::path::absolute(path)?;
     if input.file_name().is_none() || input.is_dir() {
         return Err(CliError::InvalidArgument(
@@ -319,43 +317,155 @@ pub fn run_stdin_at(
         ));
     }
     let options = CompilerOptions {
-        input: input.clone(),
-        script_mode: source_mode == verum_common::source_mode::SourceMode::Script,
         language_features: crate::feature_overrides::source_features(&input)?,
+        input,
+        script_mode: source_mode == verum_common::source_mode::SourceMode::Script,
         ..Default::default()
     };
-    run_script_interpreted(
-        &input,
-        options,
-        args,
-        observation,
-        permission_flags,
-        runtime_report,
-        Some(source),
-    )
+    let run = FileRun::from_buffer(source, options, &permission_flags, started_at)?;
+    run_script_interpreted(run, args, observation, permission_flags, runtime_report)
 }
 
-/// Fast frontmatter `[profile]` peek on a script path (reads only the leading
-/// 8 KiB so `main_inner` can decide LLVM init and fast-exec AOT cache lookup
-/// before reading/hashing the full file or spawning `verum-main`).
-fn peek_script_profile(path: &std::path::Path) -> Option<crate::script::frontmatter::ProfileOverrides> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = [0u8; 8192];
-    let n = f.read(&mut buf).ok()?;
-    let head = std::str::from_utf8(&buf[..n]).ok()?;
-    let extracted = crate::script::frontmatter::extract_lossy(head)?;
-    extracted.frontmatter.profile
+/// Owned preparation shared by cache lookup and the worker on a miss.
+/// The logical path is retained for project resolution and diagnostics.
+pub(crate) struct FileRun {
+    pub(crate) tier: Tier,
+    options: CompilerOptions,
+    ctx: ScriptContext,
+    project: ScriptProjectInputs,
+    in_memory: bool,
+    cached_native: Option<PathBuf>,
+    started_at: Option<Instant>,
 }
 
-/// Returns `true` when `file` is a script whose inline `// /// script`
-/// frontmatter requests `[profile] tier = 1` (AOT execution).
-pub fn script_frontmatter_requests_aot(file: &str) -> bool {
-    let path = PathBuf::from(file);
-    if !path.is_file() || !is_script_shaped(&path) {
-        return false;
+impl FileRun {
+    pub(crate) fn read(
+        file: &str,
+        skip_verify: bool,
+        tier: Option<u8>,
+        permissions: &PermissionFlags,
+        started_at: Option<Instant>,
+    ) -> Result<Self, CliError> {
+        let input = PathBuf::from(file);
+        let snapshot = ScriptSnapshot::read(&input).map_err(|error| match error {
+            crate::script::context::ScriptContextError::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                CliError::FileNotFound(file.to_owned())
+            }
+            other => CliError::Custom(format!("script context: {other}")),
+        })?;
+        let profile = snapshot.profile();
+        let tier = match tier.or_else(|| profile.and_then(|p| p.tier)) {
+            None | Some(0) => Tier::Interpret,
+            Some(1) => Tier::Aot,
+            Some(t) => {
+                return Err(CliError::InvalidArgument(format!(
+                    "Invalid tier '{t}'. Valid tiers: 0 (interpreter), 1 (aot)"
+                )));
+            }
+        };
+        let (verify_mode, verify_strategy) = if skip_verify {
+            (VerifyMode::Runtime, VerifyStrategy::default())
+        } else if let Some(verify) = profile.and_then(|p| p.verify.as_deref()) {
+            parse_verify_mode(verify)?
+        } else {
+            (VerifyMode::Auto, VerifyStrategy::default())
+        };
+        let mut options = CompilerOptions {
+            language_features: crate::feature_overrides::source_features(&input)?,
+            input,
+            verify_mode,
+            verify_strategy,
+            output_format: OutputFormat::Human,
+            ..Default::default()
+        };
+        if tier == Tier::Aot {
+            options.optimization_level = profile.and_then(|p| p.opt_level).unwrap_or(2).min(3);
+        }
+        Self::bind(snapshot, options, tier, permissions, false, started_at)
     }
-    peek_script_profile(&path).and_then(|p| p.tier) == Some(1)
+
+    fn from_buffer(
+        source: String,
+        options: CompilerOptions,
+        permissions: &PermissionFlags,
+        started_at: Option<Instant>,
+    ) -> Result<Self, CliError> {
+        // Named stdin and eval already have an explicit parsing mode. They
+        // never inherit native execution from a file at their logical path.
+        let snapshot = ScriptSnapshot::from_buffer(&options.input, source.into_bytes().into())
+            .map_err(|error| CliError::Custom(format!("script context: {error}")))?;
+        Self::bind(snapshot, options, Tier::Interpret, permissions, true, started_at)
+    }
+
+    fn bind(
+        snapshot: ScriptSnapshot,
+        options: CompilerOptions,
+        tier: Tier,
+        permissions: &PermissionFlags,
+        in_memory: bool,
+        started_at: Option<Instant>,
+    ) -> Result<Self, CliError> {
+        let kind = match tier {
+            Tier::Aot => ScriptCacheInput::Native,
+            Tier::Interpret => ScriptCacheInput::Interpreted {
+                in_memory,
+                script_mode: options.script_mode,
+            },
+        };
+        let (context, project) = script_context_options(
+            &options.input,
+            snapshot.source_path(),
+            permissions,
+            kind,
+            options.verify_mode,
+            options.verify_strategy,
+            options.optimization_level,
+            &options.language_features,
+        )?;
+        let ctx = ScriptContext::from_snapshot(snapshot, &context)
+            .map_err(|e| CliError::Custom(format!("script context: {e}")))?;
+        if let Some(fm) = ctx.frontmatter.as_ref() {
+            check_frontmatter_version(fm)?;
+        }
+        if !ctx.matches_entry(&options.input) {
+            return Err(CliError::Custom(format!(
+                "source entry target changed during preparation: {}",
+                options.input.display()
+            )));
+        }
+        let cached_native = if tier == Tier::Aot
+            && script_header(&ctx)
+            && !is_ephemeral_temp_script(&options.input)
+        {
+            lookup_aot_binary(ctx.cache_key, ctx.source.len() as u64)
+        } else {
+            None
+        };
+        Ok(Self {
+            tier,
+            options,
+            ctx,
+            project,
+            in_memory,
+            cached_native,
+            started_at,
+        })
+    }
+
+    pub(crate) fn source(&self) -> &[u8] {
+        &self.ctx.source
+    }
+}
+
+fn script_header(ctx: &ScriptContext) -> bool {
+    let bytes = ctx.source.as_slice();
+    ctx.frontmatter.is_some()
+        || bytes
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(bytes)
+            .starts_with(b"#!")
 }
 
 /// Fast-path pre-LLVM, pre-thread-spawn lookup for cached Tier-1 AOT scripts.
@@ -365,48 +475,21 @@ pub fn script_frontmatter_requests_aot(file: &str) -> bool {
 /// on-disk script. On a verified cache hit (entry bytes, compiler, flags,
 /// features, stdlib digest, and every transitive `CacheDep` all match),
 /// replaces the current process directly via Unix `execve` without touching
-/// LLVM or spawning `verum-main` — delivering ~20ms end-to-end startup.
+/// LLVM or spawning the compiler worker.
 ///
 /// Returns `Ok(false)` on cache miss (or any non-script / unsupported case)
 /// so the normal compiler pipeline runs seamlessly.
-pub fn try_fast_exec_cached_aot(
-    file: &str,
+pub(crate) fn try_fast_exec_cached_aot(
+    run: &FileRun,
     args: &[String],
-    permission_flags: &crate::script::permission_flags::PermissionFlags,
+    permission_flags: &PermissionFlags,
     observation: &RunObservation,
 ) -> Result<bool, CliError> {
-    let clock = observation.start();
-    let input = PathBuf::from(file);
-    if !input.is_file() || !is_script_shaped(&input) || is_ephemeral_temp_script(&input) {
-        return Ok(false);
-    }
-    let profile = peek_script_profile(&input);
-    let (verify_mode, verify_strategy) = match profile.as_ref().and_then(|p| p.verify.as_deref()) {
-        Some(v) => parse_verify_mode(v)?,
-        None => (VerifyMode::Auto, VerifyStrategy::default()),
-    };
-    let opt_level = profile.as_ref().and_then(|p| p.opt_level).unwrap_or(2).min(3);
-    let language_features = crate::feature_overrides::source_features(&input)?;
-    let (context, _) = script_context_options(
-        &input,
-        permission_flags,
-        ScriptCacheInput::Native,
-        verify_mode,
-        verify_strategy,
-        opt_level,
-        &language_features,
-    )?;
-    let Ok(script_ctx) = crate::script::context::ScriptContext::from_path(&input, &context) else {
+    let Some(cached) = &run.cached_native else {
         return Ok(false);
     };
-    if let Some(fm) = script_ctx.frontmatter.as_ref() {
-        check_frontmatter_version(fm)?;
-    }
-    let Some(cached) = lookup_aot_binary(script_ctx.cache_key, script_ctx.source.len() as u64)
-    else {
-        return Ok(false);
-    };
-    if build_aot_permission_policy(&script_ctx).is_some()
+    let script_ctx = &run.ctx;
+    if build_aot_permission_policy(script_ctx).is_some()
         && (!permission_flags.allow.is_empty()
             || permission_flags.allow_all
             || permission_flags.deny_all
@@ -424,8 +507,8 @@ pub fn try_fast_exec_cached_aot(
         ui::status("Running", &format!("`{}` (cached AOT)", cached.display()));
     }
     let args_list: List<Text> = args.iter().map(|s| s.clone().into()).collect();
-    clock.finish(RunRoute::FastCachedAot)?;
-    exec_native_binary(&cached, &args_list, true)?;
+    observation.start_at(run.started_at).finish(RunRoute::FastCachedAot)?;
+    exec_native_binary(cached, &args_list, true)?;
     Ok(true)
 }
 
@@ -438,92 +521,44 @@ pub fn run_with_observation(
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
 ) -> Result<(), CliError> {
-    let input = PathBuf::from(file);
-    if !input.exists() {
-        return Err(CliError::FileNotFound(file.to_string()));
-    }
+    let run = FileRun::read(
+        file,
+        skip_verify,
+        tier,
+        &permission_flags,
+        observation.start_instant(),
+    )?;
+    run_prepared(run, args, observation, permission_flags, runtime_report)
+}
 
-    // Honor inline `// /// script` `[profile]` (`tier`, `verify`, `opt-level`)
-    // when the caller did not supply an explicit CLI tier/skip-verify override.
-    let fm_profile = if is_script_shaped(&input) {
-        peek_script_profile(&input)
-    } else {
-        None
-    };
-    let effective_tier = tier.or_else(|| fm_profile.as_ref().and_then(|p| p.tier));
-    if runtime_report.is_some() && effective_tier.is_some_and(|t| t != 0) {
+pub(crate) fn run_prepared(
+    run: FileRun,
+    args: List<Text>,
+    observation: &RunObservation,
+    permission_flags: PermissionFlags,
+    runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
+) -> Result<(), CliError> {
+    if runtime_report.is_some() && run.tier == Tier::Aot {
         return Err(CliError::InvalidArgument(
             "Runtime diagnostics require interpreter execution".into(),
         ));
     }
-    let tier_num = match effective_tier {
-        Some(0) | None => 0,
-        Some(1) => 1,
-        Some(t) => {
-            return Err(CliError::InvalidArgument(format!(
-                "Invalid tier '{}'. Valid tiers: 0 (interpreter), 1 (aot)",
-                t
-            )));
+    match run.tier {
+        Tier::Interpret => {
+            run_script_interpreted(run, args, observation, permission_flags, runtime_report)?;
         }
-    };
-    let (profile_verify_mode, profile_verify_strategy) = if skip_verify {
-        (VerifyMode::Runtime, verum_compiler::VerifyStrategy::default())
-    } else if let Some(ref verify_str) = fm_profile.as_ref().and_then(|p| p.verify.clone()) {
-        parse_verify_mode(verify_str)?
-    } else {
-        (VerifyMode::Auto, verum_compiler::VerifyStrategy::default())
-    };
-    let profile_opt_level = fm_profile
-        .as_ref()
-        .and_then(|p| p.opt_level)
-        .unwrap_or(2)
-        .min(3);
-
-    // The source's owning project supplies policy; CLI overrides are then
-    // applied identically for interpreter and AOT execution.
-    let language_features = crate::feature_overrides::source_features(&input)?;
-
-    match tier_num {
-        0 => {
-            // All sources share script-context validation, explicit permission
-            // selection and the same source/compiler/policy cache identity.
-            let options = CompilerOptions {
-                input: input.clone(),
-                verify_mode: profile_verify_mode,
-                verify_strategy: profile_verify_strategy,
-                output_format: OutputFormat::Human,
-                language_features: language_features.clone(),
-                ..Default::default()
-            };
-
-            run_script_interpreted(
-                &input, options, args, observation, permission_flags, runtime_report, None,
-            )?;
-        }
-        1 => {
-            let clock = observation.start();
-            // Tier 1: AOT compilation to native binary then execute.
-            // Mode is content-driven (shebang or `// /// script` autodetect).
-            let verify_mode = profile_verify_mode;
-
-            // Script-shaped AOT path: validate frontmatter, check the
-            // persistent native-binary cache (including transitive mounted
-            // dependencies) BEFORE any network dependency resolution, and
-            // on cache hit `exec()` directly into the cached binary.
-            let (context, _) = script_context_options(
-                &input,
-                &permission_flags,
-                ScriptCacheInput::Native,
-                verify_mode,
-                profile_verify_strategy,
-                profile_opt_level,
-                &language_features,
-            )?;
-            let script_ctx = crate::script::context::ScriptContext::from_path(&input, &context)
-                .map_err(|e| CliError::Custom(format!("script context: {e}")))?;
-            if let Some(fm) = script_ctx.frontmatter.as_ref() {
-                check_frontmatter_version(fm)?;
-            }
+        Tier::Aot => {
+            let FileRun {
+                options,
+                ctx: script_ctx,
+                project,
+                cached_native,
+                started_at,
+                ..
+            } = run;
+            let input = options.input.clone();
+            let clock = observation.start_at(started_at);
+            let is_script = script_header(&script_ctx);
             let aot_permission_policy = build_aot_permission_policy(&script_ctx);
             if aot_permission_policy.is_some() {
                 ui::status(
@@ -535,10 +570,8 @@ pub fn run_with_observation(
                 );
             }
             let is_temp_script = is_ephemeral_temp_script(&input);
-            let aot_cache_key = if is_script_shaped(&input) && !is_temp_script {
-                if let Some(cached) =
-                    lookup_aot_binary(script_ctx.cache_key, script_ctx.source.len() as u64)
-                {
+            let aot_cache_key = if is_script && !is_temp_script {
+                if let Some(cached) = cached_native {
                     if ui::is_verbose() {
                         ui::status("Running", &format!("`{}` (cached AOT)", cached.display()));
                     }
@@ -563,16 +596,8 @@ pub fn run_with_observation(
                 _source_snapshots = resolved.sources;
             }
 
-            let options = CompilerOptions {
-                input: input.clone(),
-                verify_mode,
-                verify_strategy: profile_verify_strategy,
-                optimization_level: profile_opt_level,
-                output_format: OutputFormat::Human,
-                language_features: language_features.clone(),
-                ..Default::default()
-            };
             let mut session = Session::new(options);
+            register_script_source(&mut session, &script_ctx, &project)?;
             if let Some(policy) = aot_permission_policy {
                 session.set_aot_permission_policy(policy);
             }
@@ -590,8 +615,10 @@ pub fn run_with_observation(
                     // Persist the freshly-compiled AOT binary + transitive
                     // mount dependencies in the script cache so subsequent
                     // runs skip LLVM while still invalidating on sibling edits.
-                    if let Some(key) = aot_cache_key {
-                        let deps = script_cache_deps(&session, &script_ctx.source_path);
+                    if let Some(key) = aot_cache_key
+                        && script_ctx.matches_entry(&input)
+                        && let Some(deps) = script_cache_deps(&session, project.membership)
+                    {
                         if let Err(e) = store_aot_binary(
                             key,
                             &executable,
@@ -603,7 +630,7 @@ pub fn run_with_observation(
                     }
                     drop(_source_snapshots);
 
-                    if !is_script_shaped(&input) || ui::is_verbose() {
+                    if !is_script || ui::is_verbose() {
                         ui::status("Running", &format!("`{}`", executable.display()));
                     }
 
@@ -619,7 +646,6 @@ pub fn run_with_observation(
                 }
             }
         }
-        _ => unreachable!(),
     }
 
     Ok(())
@@ -697,24 +723,17 @@ fn is_script_shaped(path: &std::path::Path) -> bool {
         Ok(n) => n,
         Err(_) => return false,
     };
-    let head = &buf[..n];
-    // Shebang at byte 0 (with optional UTF-8 BOM).
-    if head.len() >= 2 && &head[..2] == b"#!" {
-        return true;
-    }
-    if head.len() >= 5 && &head[..3] == [0xEF, 0xBB, 0xBF] && &head[3..5] == b"#!" {
-        return true;
-    }
-    // Inline frontmatter marker. The line `// /// script` is the
-    // canonical opening of a PEP-723-style metadata block.
-    if let Ok(text) = std::str::from_utf8(head) {
-        for line in text.lines() {
-            if line.trim_start().starts_with("// /// script") {
-                return true;
-            }
-        }
-    }
-    false
+    has_script_header(&buf[..n])
+}
+
+/// Inspect a bounded prefix of the source used for this invocation. A
+/// multibyte character split at the limit cannot hide a complete marker.
+fn has_script_header(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    head.starts_with(b"#!") || head.split(|b| *b == b'\n').any(|line| {
+        line.trim_ascii_start().starts_with(b"// /// script")
+    })
 }
 
 /// Compare the running compiler's version against a script's
@@ -748,54 +767,26 @@ fn check_frontmatter_version(fm: &crate::script::frontmatter::Frontmatter) -> Re
     Ok(())
 }
 
-/// The transitive mount closure the compile actually read, hashed for
-/// `CacheMeta::deps`.
-///
-/// `Session::all_sources` IS the read set — every file the pipeline
-/// loaded, entry and mounted modules alike. Two filters apply:
-///
-/// * the entry itself is dropped: the cache key already digests its
-///   bytes, and `cache_lookup` re-checks its length;
-/// * a source whose path does not resolve on disk is dropped. `verum -e`,
-///   the embedded stdlib and desugar output carry virtual paths that a
-///   later lookup could never re-read, and a dependency that can never
-///   verify would turn every lookup into a permanent MISS — the cache
-///   would look present and never be used.
-///
-/// The digest is taken over the bytes the compiler HELD rather than a
-/// fresh read of the file: those are the bytes the bytecode was built
-/// from, so an edit landing between compile and store shows up as a miss
-/// on the next run instead of being blessed as current.
+/// Bind to the compiler's actual disk reads, excluding the independently
+/// supplied entry snapshot and virtual sources. A physical source that has
+/// disappeared cannot be downgraded to a virtual source at publication.
 fn script_cache_deps(
     session: &Session,
-    entry: &std::path::Path,
-) -> Vec<crate::script::cache::CacheDep> {
+    membership: blake3::Hash,
+) -> Option<List<crate::script::cache::CacheDep>> {
     use crate::script::cache::{CacheDep, dep_hash};
 
-    let entry_canon = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
-    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let mut deps: Vec<CacheDep> = Vec::new();
-
-    for src in session.all_sources() {
-        // Expansion output (macro / derive / monomorphisation) has no
-        // file behind it, and `path` is None for anything the session
-        // did not load from disk. Both are unverifiable on lookup.
-        if src.synthetic_origin.is_some() {
-            continue;
-        }
-        let Some(path) = src.path.as_ref() else {
-            continue;
-        };
-        let canon = match std::fs::canonicalize(path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        if canon == entry_canon || !seen.insert(canon.clone()) {
-            continue;
+    let mut deps = List::new();
+    for src in session.script_dependencies(membership)? {
+        let path = src.path.as_ref()?;
+        // Store exactly the lossless name retained at admission. Never
+        // substitute a replacement symlink target for an observed source.
+        if path.canonicalize().ok()?.as_path() != path.as_path() || !path.is_file() {
+            return None;
         }
         let bytes = src.source.as_bytes();
         deps.push(CacheDep {
-            path: canon.display().to_string(),
+            path: path.to_str()?.to_owned(),
             len: bytes.len() as u64,
             hash: dep_hash(bytes),
         });
@@ -809,59 +800,51 @@ fn script_cache_deps(
         eprintln!(
             "[script-deps] {} recorded for {}",
             deps.len(),
-            entry.display()
+            session.options().input.display()
         );
         for d in &deps {
             eprintln!("[script-deps]   {} ({} bytes)", d.path, d.len);
         }
     }
 
-    deps
+    Some(deps)
 }
 
-/// Script-mode interpreted run with full ScriptContext wiring:
-/// frontmatter version validation, CLI permission flag merge,
-/// persistent VBC cache lookup-and-store, and lockfile capture.
-///
-/// **Cache hit path** — validate the persisted VBC before deciding
-/// whether to skip compilation. A project still parses the entry source
-/// to select the requested declaration.
-///
-/// **Cache miss path** — run the full pipeline, capture the produced
-/// `VbcModule` from the session, serialise to the on-disk cache
-/// directory keyed by `(source_hash, compiler_version, extra_flags)`,
-/// then continue executing the same in-memory module.
-///
-/// Cache failures are non-fatal: a corrupt entry, locked directory,
-/// or schema mismatch downgrades to the cache-miss path with a
-/// warning. Script execution is the primary contract; caching is an
-/// optimisation that must never block a working run.
+/// Register the exact bytes used for this invocation before phase_load_source.
+/// The session's source registry then satisfies parser and diagnostic requests.
+fn register_script_source(
+    session: &mut Session,
+    ctx: &ScriptContext,
+    project: &ScriptProjectInputs,
+) -> Result<verum_ast::FileId, CliError> {
+    let source = std::str::from_utf8(&ctx.source)
+        .map_err(|error| CliError::Custom(format!("Script source is not UTF-8: {error}")))?;
+    session
+        .load_entry_snapshot(source, &ctx.source_path, project)
+        .map_err(|error| CliError::Custom(format!("Load script snapshot: {error}")))
+}
+
+/// Validate cached bytecode before dependency resolution. Only cold runs
+/// need the compiler, while project hits still parse their entry declaration.
 fn run_script_interpreted(
-    input: &std::path::Path,
-    mut options: CompilerOptions,
+    run: FileRun,
     args: List<Text>,
     observation: &RunObservation,
-    permission_flags: crate::script::permission_flags::PermissionFlags,
+    permission_flags: PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
-    stdin_source: Option<String>,
 ) -> Result<(), CliError> {
     use crate::script::cache::ScriptCache;
-    use crate::script::context::ScriptContext;
 
-    let clock = observation.start();
-    let in_memory = stdin_source.is_some();
-    let (ctx_opts, manifest) = script_context_options(
-        input,
-        &permission_flags,
-        ScriptCacheInput::Interpreted {
-            in_memory,
-            script_mode: options.script_mode,
-        },
-        options.verify_mode,
-        options.verify_strategy,
-        options.optimization_level,
-        &options.language_features,
-    )?;
+    let clock = observation.start_at(run.started_at);
+    let FileRun {
+        mut options,
+        ctx,
+        project,
+        in_memory,
+        ..
+    } = run;
+    let entry = options.input.clone();
+    let input = entry.as_path();
     // Adjacent honesty (same finding): VERUM_CORE_PATH does NOT drive
     // `verum run` — the embedded archive stays authoritative unless
     // VERUM_STDLIB_PATH points at a core/ SOURCE tree. Say so instead of
@@ -873,39 +856,27 @@ fn run_script_interpreted(
             "VERUM_CORE_PATH is inert for `verum run` (embedded stdlib stays              authoritative); use VERUM_STDLIB_PATH=<core dir> to override",
         );
     }
-    // 1. Build the ScriptContext: read source, hash, extract+validate
-    //  frontmatter, merge CLI permission flags, compute cache key.
-    let ctx = match stdin_source {
-        Some(source) => ScriptContext::from_source(input, source.into_bytes(), &ctx_opts),
-        None => ScriptContext::from_path(input, &ctx_opts),
-    }
-    .map_err(|e| CliError::Custom(format!("script context: {e}")))?;
     let mut runtime_report = runtime_report
         .map(|request| request.open(&ctx.source))
         .transpose()?;
     options.runtime_diagnostics = runtime_report.is_some();
 
-    // 2. Frontmatter version gate. Fail fast on version mismatch before any
-    //    cache lookup or dependency resolution.
-    if let Some(fm) = ctx.frontmatter.as_ref() {
-        check_frontmatter_version(fm)?;
-    }
-
-    // 3. Install the context's explicit policy, including empty grants.
+    // Install the context's explicit policy, including empty grants.
     //    Sources with neither permission declarations nor flags keep the legacy
     //    unrestricted mode.
+    let script_header = script_header(&ctx);
     let permission_policy = build_script_permission_policy(&ctx);
     let explicit_perm_cli = !permission_flags.allow.is_empty()
         || permission_flags.allow_all
         || permission_flags.deny_all;
-    if permission_policy.is_some() && (explicit_perm_cli || !is_script_shaped(input) || ui::is_verbose()) {
+    if permission_policy.is_some() && (explicit_perm_cli || !script_header || ui::is_verbose()) {
         ui::status(
             "Permissions",
             &format!("{} grants installed", ctx.permissions.len()),
         );
     }
 
-    // 4. Persistent VBC cache lookup BEFORE network/git dependency resolution!
+    // Persistent VBC cache lookup BEFORE network/git dependency resolution!
     //    On a warm hit (whose transitive CacheDep hashes all still match),
     //    skip registry HTTP / git checkout and lockfile writes completely.
     //    Ephemeral `-e` / stdin temp files bypass the on-disk cache so they
@@ -969,16 +940,13 @@ fn run_script_interpreted(
         _source_snapshots = resolved.sources;
     }
 
-    options.input = input.to_path_buf();
     let mut session = Session::new(options);
     // Both compilation and CBGR source locations use the snapshot that determined
     // the permissions and cache identity, including when running cached bytecode.
-    let project_file = if cached.is_none() || runtime_report.is_some() || manifest.is_some() {
-        let source = std::str::from_utf8(&ctx.source)
-            .map_err(|error| CliError::Custom(format!("Script source is not UTF-8: {error}")))?;
-        let file = session.load_source_string(source, input.to_path_buf())
-            .map_err(|error| CliError::Custom(format!("Load script snapshot: {error}")))?;
-        manifest.is_some().then_some(file)
+    let check_entry = project.requires_entry_check();
+    let project_file = if cached.is_none() || runtime_report.is_some() || check_entry {
+        let file = register_script_source(&mut session, &ctx, &project)?;
+        check_entry.then_some(file)
     } else {
         None
     };
@@ -988,7 +956,7 @@ fn run_script_interpreted(
     if let Some(resolver) = script_cog_resolver {
         session.set_cog_resolver(resolver);
     }
-    let quiet_script_banner = in_memory || is_temp_script || is_script_shaped(input);
+    let quiet_script_banner = in_memory || is_temp_script || script_header;
     if let Some(module) = cached {
         if !quiet_script_banner || ui::is_verbose() {
             ui::status("Running", &format!("{} (cached VBC)", input.display()));
@@ -1025,53 +993,33 @@ fn run_script_interpreted(
         print_phase_timings(&session);
     }
 
-    // 5. Cache store. Serialise the captured VBC module and persist.
-    //  Best-effort: a cache-write failure does not fail the run.
-    //
-    //  NEVER PERSIST A MODULE THE FORMAT CANNOT CARRY (T0737).
-    //
-    //  `verum_vbc::serialize` writes no slot for the module-level tables
-    //  below, and `deserialize` hardcodes them empty — the comment there
-    //  says so outright ("the legacy binary deserializer doesn't yet read
-    //  the new sections"). A script whose module has any of them therefore
-    //  behaved one way on its first run and another way on every run after
-    //  it, with no source change in between. Measured on
-    //  vcs/specs/L1-core/atomic_bool_rmw.vr: 62 global ctors at compile
-    //  time, 0 after the round trip, and the static initialisers those
-    //  ctors run never happened, so the second run failed an assertion the
-    //  first run passed.
-    //
-    //  Skipping the store keeps such scripts on the compile path, which is
-    //  correct but not free — those are exactly the scripts the cache would
-    //  help most. The real repair is a versioned section for these tables
-    //  (the format already extends that way: bump `VERSION_MINOR`, gate the
-    //  reader on it); this guard is what makes the defect unreachable in
-    //  the meantime, and it stays useful afterwards as the invariant that
-    //  a lossy artifact is never written.
-    if let (Some(c), Some(mut vbc)) = (cache.as_ref(), session.take_compiled_vbc()) {
-        // The VBC writer owns the boundary between compile-only data and
-        // the evidence needed to validate and dispatch a cached program.
+    // The cache compresses the whole artifact once, including code and tables.
+    // A failed write is diagnostic only. User code has already run.
+    let cache_start = observation.start_instant();
+    if let (Some(c), Some(mut vbc)) = (cache.as_ref(), session.take_compiled_vbc())
+        && ctx.matches_entry(input)
+        && let Some(deps) = script_cache_deps(&session, project.membership)
+    {
         std::sync::Arc::make_mut(&mut vbc).strip_compile_only_metadata();
-        {
-            match verum_vbc::serialize::serialize_module_compressed(
-                &vbc,
-                verum_vbc::compression::CompressionOptions::lz4(),
-            ) {
-                Ok(bytes) => {
-                    // Record what the compile READ, not just what it was
-                    // asked to compile — the key covers the entry alone
-                    // (T1003).
-                    let deps = script_cache_deps(&session, &ctx.source_path);
-                    if let Err(e) = ctx.cache_store(c, &bytes, deps) {
-                        ui::warn(&format!("script cache store failed: {e}"));
-                    }
+        match verum_vbc::serialize::serialize_module(&vbc) {
+            Ok(bytes) => {
+                let publish_start = observation.start_instant();
+                if let Err(e) = ctx.cache_store(c, &bytes, deps.into()) {
+                    ui::warn(&format!("script cache store failed: {e}"));
                 }
-                Err(e) => ui::warn(&format!("script VBC serialise failed: {e}")),
+                if let (Some(start), Some(publish)) = (cache_start, publish_start) {
+                    eprintln!(
+                        "  Script cache after execution: prepare {:.3} ms, publish and prune {:.3} ms",
+                        publish.duration_since(start).as_secs_f64() * 1000.0,
+                        publish.elapsed().as_secs_f64() * 1000.0,
+                    );
+                }
             }
+            Err(e) => ui::warn(&format!("script VBC serialise failed: {e}")),
         }
     }
 
-    // 6. Translate the script's recorded exit code to process exit.
+    // Translate the script's recorded exit code to process exit.
     //  The pipeline records via `Session::record_exit_code` instead
     //  of calling `process::exit` directly, so the cache-store step
     //  above runs first. `None` here means the script returned `()`
@@ -1084,11 +1032,7 @@ fn run_script_interpreted(
     Ok(())
 }
 
-/// Cache-hit fast-path: run the validated module via the
-/// pipeline's `run_compiled_vbc` entry, which skips type checking
-/// and code generation while retaining the requested project declaration. The interpreter still applies all runtime semantics —
-/// CBGR, refinement asserts, intrinsic dispatch — so a cached run is
-/// observationally identical to a fresh compile.
+/// Run validated bytecode without creating a compilation pipeline for standalone scripts.
 fn execute_cached_vbc(
     mut session: Session,
     args: List<Text>,
@@ -1101,10 +1045,7 @@ fn execute_cached_vbc(
     // remaining derived dispatch tables only after validation (T0737).
     let _ = vbc_module.synthesize_intrinsic_band_wrappers();
     let _ = vbc_module.resolve_protocol_dispatch();
-    let result = {
-        let mut pipeline = CompilationPipeline::new(&mut session);
-        pipeline.run_compiled_vbc(std::sync::Arc::new(vbc_module), args, project_file)
-    };
+    let result = session.run_compiled_vbc(std::sync::Arc::new(vbc_module), args, project_file);
     let reported = runtime_report
         .as_mut()
         .map(|report| report.finish(&session))
@@ -1932,16 +1873,17 @@ enum ScriptCacheInput {
 
 /// AOT preflight, native compilation and interpretation must bind the same
 /// effective settings. ScriptContext adds the source, toolchain and grants.
-/// Return the manifest used for identity so the VM selects the same project.
+/// Retain source membership as well as the manifest for entry selection.
 fn script_context_options(
     input: &std::path::Path,
+    canonical: &std::path::Path,
     permissions: &crate::script::permission_flags::PermissionFlags,
     kind: ScriptCacheInput,
     verify_mode: VerifyMode,
     verify_strategy: VerifyStrategy,
     opt_level: u8,
     features: &verum_compiler::language_features::LanguageFeatures,
-) -> Result<(crate::script::context::ScriptContextOptions, Option<PathBuf>), CliError> {
+) -> Result<(crate::script::context::ScriptContextOptions, ScriptProjectInputs), CliError> {
     let strategy = match verify_strategy {
         VerifyStrategy::Proof => "proof",
         VerifyStrategy::Thorough => "thorough",
@@ -1968,13 +1910,37 @@ fn script_context_options(
 
     // Byte-identical files can select different project declarations and
     // different sibling bodies, including after a rename.
-    let canonical = input.canonicalize().or_else(|_| std::path::absolute(input))?;
     extra_cache_flags.push(format!(
         "{origin}-entry={}",
         hex::encode(canonical.as_os_str().as_encoded_bytes())
     ));
-    let manifest = CompilationPipeline::source_project_manifest(&canonical);
-    if let Some(path) = &manifest {
+    // Declaration ownership follows the canonical file, just as in
+    // project_source_owner. A symlink can select a different invocation
+    // policy in source_features. Keep both inputs in the key.
+    let logical = std::path::absolute(input)?;
+    // Match sibling discovery on the invocation path. This captures additions
+    // and package-boundary changes, which cannot be learned from old hashes.
+    let mut project = CompilationPipeline::script_project_inputs(&logical)
+        .map_err(|error| CliError::Custom(format!("discover project sources: {error:#}")))?;
+    extra_cache_flags.push(format!("project-membership={}", project.membership));
+    if logical != canonical {
+        let manifest = CompilationPipeline::source_project_manifest(canonical);
+        extra_cache_flags.push(format!(
+            "logical-entry={}",
+            hex::encode(logical.as_os_str().as_encoded_bytes())
+        ));
+        if let Some(policy) = &project.manifest
+            && Some(policy) != manifest.as_ref()
+        {
+            extra_cache_flags.push(format!(
+                "policy-manifest={}:{}",
+                hex::encode(policy.as_os_str().as_encoded_bytes()),
+                crate::script::cache::dep_hash(&std::fs::read(policy)?),
+            ));
+        }
+        project.manifest = manifest;
+    }
+    if let Some(path) = &project.manifest {
         extra_cache_flags.push(format!(
             "project-manifest={}:{}",
             hex::encode(path.as_os_str().as_encoded_bytes()),
@@ -1991,7 +1957,7 @@ fn script_context_options(
         compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
         extra_cache_flags,
     };
-    Ok((options, manifest))
+    Ok((options, project))
 }
 
 /// Resolve the AOT script-binary cache root: `~/.verum/script-aot-cache/`.
@@ -2025,11 +1991,8 @@ fn lookup_aot_binary(
     if meta.schema_version != AOT_CACHE_SCHEMA_VERSION || meta.source_len != expected_source_len {
         return None;
     }
-    for dep in &meta.deps {
-        let bytes = std::fs::read(&dep.path).ok()?;
-        if bytes.len() as u64 != dep.len || crate::script::cache::dep_hash(&bytes) != dep.hash {
-            return None;
-        }
+    if !meta.deps.iter().all(crate::script::cache::CacheDep::matches_disk) {
+        return None;
     }
     Some(bin)
 }
@@ -2367,6 +2330,10 @@ mod script_dep_tests {
         assert!(s.chars().all(|c| c == 'a'));
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/file/script_dependencies.rs"]
+mod script_dependency_tests;
 
 #[cfg(test)]
 #[path = "../../tests/file/script_permission_policy.rs"]

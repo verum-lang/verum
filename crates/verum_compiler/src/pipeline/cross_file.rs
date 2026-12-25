@@ -1183,7 +1183,7 @@ impl<'s> CompilationPipeline<'s> {
     /// for a library directory with no main.vr.
     pub(super) fn source_entry_path(&self) -> Result<PathBuf> {
         let input = &self.session.options().input;
-        if !input.is_dir() {
+        if self.session.entry_snapshot()?.is_some() || !input.is_dir() {
             return Ok(input.clone());
         }
         let main = input.join("main.vr");
@@ -1200,6 +1200,9 @@ impl<'s> CompilationPipeline<'s> {
 
     /// Phase 1: Load the selected source file.
     pub fn phase_load_source(&mut self) -> Result<FileId> {
+        if let Some(file) = self.session.entry_snapshot()? {
+            return Ok(file);
+        }
         let actual_file = self.source_entry_path()?;
         debug!("Loading source: {}", actual_file.display());
 

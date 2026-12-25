@@ -30,7 +30,7 @@
 //! [`ScriptContext::cache_store`] / [`ScriptContext::lockfile_path`].
 
 use crate::script::cache::{
-    CacheDep, CacheEntry, CacheError, CacheKey, ScriptCache, dep_hash, key_for,
+    CacheDep, CacheEntry, CacheError, CacheKey, ScriptCache, key_for,
 };
 use crate::script::frontmatter::{self, Frontmatter, FrontmatterError};
 use crate::script::lockfile::ScriptLockfile;
@@ -41,13 +41,13 @@ use crate::script::permissions::PermissionSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use verum_compiler::session::Session;
 
 /// All script-mode state a runner needs to start executing.
 #[derive(Debug, Clone)]
 pub struct ScriptContext {
-    /// Canonical path to the script on disk. Best-effort canonical —
-    /// falls back to the input path if the OS canonicaliser refuses
-    /// (Windows long paths, missing intermediate symlinks, etc.).
+    /// Physical path selected before reading a disk entry, or an absolute
+    /// virtual path for buffers without a corresponding file.
     pub source_path: PathBuf,
 
     /// Raw source bytes. Held in memory because every downstream step
@@ -147,35 +147,87 @@ impl From<PermissionBuildError> for ScriptContextError {
     }
 }
 
-impl ScriptContext {
-    /// Build a context from a path on disk + caller options. Reads the
-    /// file, extracts and validates the frontmatter, computes the source
-    /// hash and cache key, and merges permission sources.
-    pub fn from_path(path: &Path, opts: &ScriptContextOptions) -> Result<Self, ScriptContextError> {
-        let source = fs::read(path).map_err(|source| ScriptContextError::Io {
+/// The same owned bytes feed profile selection, identity and compilation.
+/// Keep the validated header private so it cannot be paired with other bytes.
+pub(crate) struct ScriptSnapshot {
+    source_path: PathBuf,
+    source: verum_common::List<u8>,
+    frontmatter: Option<Frontmatter>,
+}
+
+impl ScriptSnapshot {
+    pub(crate) fn read(path: &Path) -> Result<Self, ScriptContextError> {
+        let read_error = |source| ScriptContextError::Io {
             path: path.to_path_buf(),
             source,
-        })?;
-        Self::from_source(path, source, opts)
+        };
+        // Resolve before opening: the alias may change during profile or
+        // feature resolution. Do not derive a second identity from it.
+        let source_path = fs::canonicalize(path).map_err(read_error)?;
+        let source = fs::read(&source_path).map_err(read_error)?;
+        Self::parse(source_path, source.into())
     }
 
-    /// Variant that takes already-read source bytes — useful for tests
-    /// and for callers that have a synthetic in-memory source (e.g.
-    /// `verum -e '<inline-program>'`).
+    pub(crate) fn from_buffer(
+        path: &Path,
+        source: verum_common::List<u8>,
+    ) -> Result<Self, ScriptContextError> {
+        let source_path = Session::entry_path_identity(path).map_err(|source| {
+            ScriptContextError::Io { path: path.to_path_buf(), source }
+        })?;
+        Self::parse(source_path, source)
+    }
+
+    pub(crate) fn source_path(&self) -> &Path {
+        &self.source_path
+    }
+
+    fn parse(
+        source_path: PathBuf,
+        source: verum_common::List<u8>,
+    ) -> Result<Self, ScriptContextError> {
+        let frontmatter = match std::str::from_utf8(&source) {
+            Ok(text) => frontmatter::extract_and_validate(text)?.map(|e| e.frontmatter),
+            // Preserve the diagnostic for invalid UTF-8 at source admission.
+            Err(_) => None,
+        };
+        Ok(Self {
+            source_path,
+            source,
+            frontmatter,
+        })
+    }
+
+    pub(crate) fn profile(&self) -> Option<&frontmatter::ProfileOverrides> {
+        self.frontmatter.as_ref()?.profile.as_ref()
+    }
+}
+
+impl ScriptContext {
+    /// Build a context from a path on disk and caller options.
+    pub fn from_path(path: &Path, opts: &ScriptContextOptions) -> Result<Self, ScriptContextError> {
+        Self::from_snapshot(ScriptSnapshot::read(path)?, opts)
+    }
+
+    /// Accept an already-read source, including in-memory scripts.
     pub fn from_source(
         path: &Path,
         source: Vec<u8>,
         opts: &ScriptContextOptions,
     ) -> Result<Self, ScriptContextError> {
-        let source_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Self::from_snapshot(ScriptSnapshot::from_buffer(path, source.into())?, opts)
+    }
+
+    pub(crate) fn from_snapshot(
+        snapshot: ScriptSnapshot,
+        opts: &ScriptContextOptions,
+    ) -> Result<Self, ScriptContextError> {
+        let ScriptSnapshot {
+            source_path,
+            source,
+            frontmatter,
+        } = snapshot;
         let source_hash = ScriptLockfile::hash_source(&source);
-        let frontmatter = match std::str::from_utf8(&source) {
-            Ok(text) => frontmatter::extract_and_validate(text)?.map(|e| e.frontmatter),
-            // Non-UTF-8 source can't have a frontmatter (line comments
-            // are required to be UTF-8). Skip rather than reject — the
-            // downstream lexer will diagnose as needed.
-            Err(_) => None,
-        };
         let permissions = build_permission_set(frontmatter.as_ref(), &opts.flags)?;
 
         let permission_policy_requested = opts.flags.allow_all
@@ -206,7 +258,7 @@ impl ScriptContext {
 
         Ok(Self {
             source_path,
-            source,
+            source: source.into(),
             source_hash,
             frontmatter,
             permissions,
@@ -214,6 +266,11 @@ impl ScriptContext {
             cache_key,
             compiler_version: opts.compiler_version.clone(),
         })
+    }
+
+    /// A retargeted alias no longer names the project used to build this entry.
+    pub(crate) fn matches_entry(&self, input: &Path) -> bool {
+        Session::entry_path_identity(input).is_ok_and(|path| path == self.source_path)
     }
 
     /// The one policy-selection boundary for interpreter and native execution.
@@ -233,79 +290,28 @@ impl ScriptContext {
     /// `Ok(Some(entry))` on hit, `Ok(None)` on miss, `Err(e)` on I/O
     /// failure or schema-incompatibility.
     pub fn cache_lookup(&self, cache: &ScriptCache) -> Result<Option<CacheEntry>, CacheError> {
-        let hit = cache.lookup(self.cache_key)?;
-        // A content-addressed cache must VERIFY that it got what it asked
-        // for. `CacheMeta::source_len` is documented as "quick
-        // stale-detection signal independent of the digest" and was
-        // written on store and never read on load — so a hit was accepted
-        // on the key alone.
-        //
-        // The cost of not checking is not a stale answer, it is the WRONG
-        // PROGRAM: a `verum run` on one file was measured executing
-        // another file's `main` (a two-day-old probe that is not mounted,
-        // not referenced, and lives elsewhere), stably, decided by the
-        // source bytes. Moving the cache aside fixed it; moving it back
-        // restored the fault.
-        //
-        // Treat a mismatch as a MISS, not an error: recompiling is always
-        // correct, and refusing to run would turn a corrupt cache entry
-        // into an unusable toolchain.
-        if let Some(entry) = &hit {
-            let actual = self.source.len() as u64;
-            if entry.meta.source_len != actual {
+        cache.lookup_if(self.cache_key, |meta| {
+            if meta.source_len != self.source.len() as u64 {
                 tracing::warn!(
-                    "script cache: entry for {} claims source_len={} but the source is \
-                     {} bytes — treating as a MISS and recompiling",
+                    "script cache: stale source length for {}",
                     self.source_path.display(),
-                    entry.meta.source_len,
-                    actual
                 );
-                return Ok(None);
+                return false;
             }
-        }
-
-        // Same argument as `source_len`, one level out. The key digests
-        // the ENTRY bytes, so a changed MOUNTED module leaves it
-        // untouched and the stale entry looks perfectly valid: editing
-        // a mounted file and re-running the entry was measured printing
-        // the pre-edit text, while editing the entry itself picked the
-        // change up (T1003). `CacheMeta::deps` records what the compile
-        // actually read; verify it before trusting the bytecode.
-        if let Some(entry) = &hit {
-            for dep in &entry.meta.deps {
-                let path = Path::new(&dep.path);
-                let stale = match fs::read(path) {
-                    Ok(bytes) => {
-                        bytes.len() as u64 != dep.len || dep_hash(&bytes) != dep.hash
-                    }
-                    // Unreadable NOW: deleted, moved, or permissions
-                    // changed. An entry whose closure cannot be
-                    // re-verified is not trustworthy, and recompiling
-                    // re-diagnoses the missing module properly instead
-                    // of running yesterday's bytecode for it.
-                    Err(_) => true,
-                };
-                if stale {
-                    // DEBUG, not warn. A changed dependency is the
-                    // ROUTINE path — every edit to a mounted module
-                    // takes it — unlike the `source_len` mismatch
-                    // above, which means the entry itself is corrupt.
-                    // Logging it at warn put the line into the stdout
-                    // of anything capturing both streams: the registry
-                    // showcase gate diffs `verum run` output, and the
-                    // first run after any legitimate chapter edit
-                    // failed on the warning rather than on the program.
+            // Changing a mount leaves the entry source unchanged. Recheck
+            // bytes even if file size and modification time stayed the same.
+            meta.deps.iter().all(|dep| {
+                let current = dep.matches_disk();
+                if !current {
                     tracing::debug!(
-                        "script cache: dependency {} of {} changed since the entry was \
-                         built — treating as a MISS and recompiling",
+                        "script cache: dependency {} of {} changed since compilation",
                         dep.path,
                         self.source_path.display(),
                     );
-                    return Ok(None);
                 }
-            }
-        }
-        Ok(hit)
+                current
+            })
+        })
     }
 
     /// Cache store for the compiled VBC produced from this context's

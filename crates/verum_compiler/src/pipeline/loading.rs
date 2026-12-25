@@ -46,6 +46,28 @@ use super::{
     BuildMode, CompilationPipeline, global_stdlib_registry_cache, should_parse_as_script,
 };
 
+/// The compiler and the script cache must agree on *which* files belong
+/// to the compilation, even when all previously loaded bytes still exist.
+#[derive(Default)]
+struct ProjectInputs {
+    root: PathBuf,
+    manifest: Option<PathBuf>,
+    files: List<PathBuf>,
+}
+
+impl ProjectInputs {
+    fn membership(&self) -> blake3::Hash {
+        let mut digest = blake3::Hasher::new();
+        digest.update(b"verum-project-membership-v1");
+        for path in &self.files {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            digest.update(&(bytes.len() as u64).to_le_bytes());
+            digest.update(bytes);
+        }
+        digest.finalize()
+    }
+}
+
 impl<'s> CompilationPipeline<'s> {
     // ========================================================================
     // STDLIB MODULE LOADING
@@ -521,7 +543,7 @@ impl<'s> CompilationPipeline<'s> {
         {
             let source_root = manifest_root.join("src");
             let root_mod = manifest_root.join("mod.vr");
-            if immediate_dir.starts_with(&source_root) && root_mod.is_file() {
+            if immediate_dir.starts_with(&source_root) && Self::regular_root_module(&root_mod)? {
                 return Ok(true);
             }
         }
@@ -534,15 +556,36 @@ impl<'s> CompilationPipeline<'s> {
             .any(|p| p.canonicalize().ok().as_ref() != Some(entry_path)))
     }
 
-    pub(super) fn load_project_modules(&mut self) -> Result<()> {
-        let input_path = self.source_entry_path()?;
-        if Self::is_virtual_inline_path(&input_path) {
-            return Ok(());
+    /// Match discover_source_files even when the root module is added
+    /// separately from the src tree. Never follow a symlink as a root marker.
+    fn regular_root_module(path: &Path) -> Result<bool> {
+        match path.symlink_metadata() {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("Inspect {}", path.display())),
+        }
+    }
+
+    /// Determine script project membership without constructing a pipeline,
+    /// loading sibling file bodies, or parsing any user source. A standalone
+    /// file has no project directory walk.
+    pub fn script_project_inputs(input: &Path) -> Result<crate::session::ScriptProjectInputs> {
+        let inputs = Self::project_inputs(input, true, false)?;
+        Ok(crate::session::ScriptProjectInputs {
+            membership: inputs.membership(),
+            has_siblings: !inputs.files.is_empty(),
+            manifest: inputs.manifest,
+        })
+    }
+
+    fn project_inputs(input_path: &Path, normal: bool, trace_load: bool) -> Result<ProjectInputs> {
+        if Self::is_virtual_inline_path(input_path) {
+            return Ok(ProjectInputs::default());
         }
         let immediate_dir = match input_path.parent() {
             Some(dir) if dir.as_os_str().is_empty() => std::env::current_dir()?,
             Some(dir) => dir.to_path_buf(),
-            None => return Ok(()),
+            None => return Ok(ProjectInputs::default()),
         };
 
         // Canonicalize for reliable path comparison
@@ -552,6 +595,12 @@ impl<'s> CompilationPipeline<'s> {
         let manifest_found =
             manifest_root.is_some_and(|root| Self::owns_source_dir(root, &immediate_dir));
         let input_dir = manifest_root.unwrap_or(&immediate_dir).to_path_buf();
+        let manifest = manifest_root.and_then(Self::project_manifest_path);
+        let mut inputs = ProjectInputs {
+            root: input_dir.clone(),
+            manifest: manifest.as_ref().filter(|_| manifest_found).cloned(),
+            files: List::new(),
+        };
 
         // The stdlib `core` cog must never be eager-loaded as a user
         // project.  In `Normal` mode `core` is provided by the embedded
@@ -570,27 +619,26 @@ impl<'s> CompilationPipeline<'s> {
         // on a file OUTSIDE the cog.  `StdlibBootstrap` (which PRODUCES the
         // archive from core's source) does not take this path, so it is
         // unaffected.
-        if matches!(self.build_mode, BuildMode::Normal) {
-            if let Some(manifest) = Self::project_manifest_path(&input_dir)
-                && let Ok(cfg) = crate::linker_config::ProjectConfig::load_from_file(&manifest)
+        if normal {
+            if let Some(manifest) = &manifest
+                && let Ok(cfg) = crate::linker_config::ProjectConfig::load_from_file(manifest)
                 && cfg.cog.name == "core"
             {
                 info!(
                     "Skipping eager project-load of the stdlib `core` cog at {} — served from the precompiled archive",
                     input_dir.display()
                 );
-                return Ok(());
+                return Ok(inputs);
             }
         }
 
-        // Only treat as a project if there's a mod.vr in the directory
         let mod_file = input_dir.join("mod.vr");
-        let trace_load = std::env::var_os("VERUM_TRACE_PROJECT_LOAD").is_some();
+        let has_root_module = Self::regular_root_module(&mod_file)?;
         if trace_load {
             eprintln!(
                 "[project-load] root={} mod.vr={}",
                 input_dir.display(),
-                mod_file.exists()
+                has_root_module
             );
         }
         // A MANIFEST is what makes a directory a project; `mod.vr` is one
@@ -605,14 +653,14 @@ impl<'s> CompilationPipeline<'s> {
         // input is, so the two commands disagreed about which modules
         // exist. A project can be green in an editor, in CI and under
         // `check`, and still not start.
-        if !manifest_found && !mod_file.exists() {
+        if !manifest_found && !has_root_module {
             if trace_load {
                 eprintln!(
                     "[project-load] EARLY RETURN: no verum.toml above the entry and no mod.vr at {}",
                     input_dir.display()
                 );
             }
-            return Ok(());
+            return Ok(inputs);
         }
 
         // WHERE to enumerate from, which is not the same question as where
@@ -637,7 +685,7 @@ impl<'s> CompilationPipeline<'s> {
         let uses_source_tree = manifest_found && immediate_dir.starts_with(&source_root);
         let enumerate_from = if uses_source_tree {
             source_root
-        } else if mod_file.exists() {
+        } else if has_root_module {
             input_dir.clone()
         } else {
             immediate_dir.clone()
@@ -647,6 +695,49 @@ impl<'s> CompilationPipeline<'s> {
                 "[project-load] enumerating from {}",
                 enumerate_from.display()
             );
+        }
+
+        // Discover all .vr files in the project directory (recursive)
+        let canonical_input = input_path.canonicalize().ok();
+        let project_files = &mut inputs.files;
+        Self::discover_source_files(
+            &enumerate_from, &input_dir, canonical_input.as_deref(), project_files,
+        )?;
+        if uses_source_tree && has_root_module {
+            // Retain declarations in the cog root without walking its siblings.
+            project_files.push(mod_file);
+            project_files.sort();
+        }
+
+        if trace_load {
+            eprintln!(
+                "[project-load] discovered {} file(s): {:?}",
+                project_files.len(),
+                project_files
+                    .iter()
+                    .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(inputs)
+    }
+
+    pub(super) fn load_project_modules(&mut self) -> Result<()> {
+        let trace_load = std::env::var_os("VERUM_TRACE_PROJECT_LOAD").is_some();
+        self.session.record_project_membership(None);
+        let inputs = Self::project_inputs(
+            &self.source_entry_path()?,
+            matches!(self.build_mode, BuildMode::Normal),
+            trace_load,
+        )?;
+        let membership = inputs.membership();
+        let ProjectInputs { root: input_dir, files: project_files, .. } = inputs;
+        if project_files.is_empty() {
+            self.session.record_project_membership(Some(membership));
+            if trace_load {
+                eprintln!("[project-load] EARLY RETURN: discovery found nothing");
+            }
+            return Ok(());
         }
 
         // The project's module root is its COG NAME, not its directory
@@ -675,35 +766,6 @@ impl<'s> CompilationPipeline<'s> {
             input_dir.display()
         );
 
-        // Discover all .vr files in the project directory (recursive)
-        let canonical_input = input_path.canonicalize().ok();
-        let mut project_files = List::new();
-        Self::discover_source_files(
-            &enumerate_from, &input_dir, canonical_input.as_deref(), &mut project_files,
-        )?;
-        if uses_source_tree && mod_file.is_file() {
-            // Retain declarations in the cog root without walking its siblings.
-            project_files.push(mod_file);
-            project_files.sort();
-        }
-
-        if trace_load {
-            eprintln!(
-                "[project-load] discovered {} file(s): {:?}",
-                project_files.len(),
-                project_files
-                    .iter()
-                    .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .collect::<Vec<_>>()
-            );
-        }
-        if project_files.is_empty() {
-            if trace_load {
-                eprintln!("[project-load] EARLY RETURN: discovery found nothing");
-            }
-            return Ok(());
-        }
-
         info!("Loading {} project module(s)", project_files.len());
 
         // Track which module_path_str each filesystem source produced so a
@@ -716,7 +778,9 @@ impl<'s> CompilationPipeline<'s> {
         let mut module_path_to_source: std::collections::BTreeMap<String, PathBuf> =
             std::collections::BTreeMap::new();
 
-        // Parse and register each project module
+        // A skipped or unreadable sibling must not silently disappear from
+        // the cache descriptor, even on a best-effort compilation path.
+        let mut loaded = 0;
         for file_path in &project_files {
             let stem = file_path
                 .file_stem()
@@ -775,6 +839,7 @@ impl<'s> CompilationPipeline<'s> {
             };
 
             let file_id = self.session.load_file_snapshot(file_path, Some(&source_text))?;
+            loaded += 1;
             match self.parse_project_module(&module_path_str, &source_text, file_id) {
                 Ok(module) => {
                     let module_path = ModulePath::from_str(module_path_str.as_str());
@@ -844,6 +909,10 @@ impl<'s> CompilationPipeline<'s> {
                     self.session.emit_diagnostic(diag);
                 }
             }
+        }
+
+        if loaded == project_files.len() {
+            self.session.record_project_membership(Some(membership));
         }
 
         // Resolve re-exports within project modules

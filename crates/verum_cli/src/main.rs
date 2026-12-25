@@ -2825,6 +2825,55 @@ fn main() {
     main_inner();
 }
 
+/// Read a disk script once, before deciding whether LLVM is needed. The
+/// worker receives the same bytes, profile and cache identity on a miss.
+fn prepare_file_run(command: Option<&Commands>) -> Result<Option<commands::file::FileRun>> {
+    let Some(Commands::Run {
+        file: Some(path),
+        eval: None,
+        stdin_filepath: None,
+        interp,
+        aot,
+        observation,
+        args,
+        feature_overrides,
+        permission_flags,
+        runtime_report,
+        ..
+    }) = command
+    else {
+        return Ok(None);
+    };
+    if path.as_str() == "-" || std::path::Path::new(path.as_str()).is_dir() {
+        return Ok(None);
+    }
+    let started_at = observation.start_instant();
+    let resolved = tier::resolve(
+        *interp,
+        *aot,
+        feature_overrides.tier.as_ref(),
+        tier::Tier::Interpret,
+    )?;
+    let explicit = resolved.explicit.then_some(match resolved.tier {
+        tier::Tier::Interpret => 0,
+        tier::Tier::Aot => 1,
+    });
+    feature_overrides::install(feature_overrides.clone());
+    let run = commands::file::FileRun::read(
+        path.as_str(),
+        false,
+        explicit,
+        permission_flags,
+        started_at,
+    )?;
+    if runtime_report.runtime_report.is_none()
+        && commands::file::try_fast_exec_cached_aot(&run, args, permission_flags, observation)?
+    {
+        process::exit(0);
+    }
+    Ok(Some(run))
+}
+
 /// True iff this CLI command may invoke LLVM native codegen (`VbcToLlvmLowering`).
 ///
 /// Skipping `Target::initialize_native` for non-LLVM commands (`--version`,
@@ -2832,7 +2881,13 @@ fn main() {
 /// and cached AOT execve hits) eliminates ~10-15ms of eager startup cost
 /// while still running LLVM init strictly on the main thread BEFORE spawning
 /// `verum-main`, rayon workers, or verification threads whenever LLVM is used.
-fn command_may_use_llvm(command: Option<&Commands>) -> bool {
+fn command_may_use_llvm(
+    command: Option<&Commands>,
+    prepared: Option<&commands::file::FileRun>,
+) -> bool {
+    if let Some(run) = prepared {
+        return run.tier == tier::Tier::Aot;
+    }
     match command {
         None => false,
         Some(Commands::Build { .. })
@@ -2866,10 +2921,7 @@ fn command_may_use_llvm(command: Option<&Commands>) -> bool {
             }
             match file.as_deref() {
                 Some("-") => false,
-                Some(path) => {
-                    std::path::Path::new(path).is_dir()
-                        || commands::file::script_frontmatter_requests_aot(path)
-                }
+                Some(path) => std::path::Path::new(path).is_dir(),
                 None => true,
             }
         }
@@ -2934,27 +2986,23 @@ fn prepare_eval_source(code: &str) -> String {
 }
 
 fn main_inner() {
-    // Derive known subcommand names dynamically from clap's `Cli` definition
-    // so new subcommands can never drift from pre-clap script dispatch.
-    let clap_cmd = <Cli as clap::CommandFactory>::command();
-    let subcommand_names: Vec<String> = clap_cmd
-        .get_subcommands()
-        .map(|s| s.get_name().to_string())
-        .collect();
-    let subcommand_refs: Vec<&str> = subcommand_names.iter().map(String::as_str).collect();
-
-    // Script-mode dispatch: rewrite `verum path/to/file.vr [args…]`,
-    // `verum -e <code_or_expr>`, and `verum -` into `verum run ...` BEFORE
-    // clap sees the argv.
-    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if let Some(msg) =
-        script::missing_shebang_advisory_with_subcommands(&argv, &subcommand_refs)
-    {
-        eprintln!("error: {}", msg);
-        process::exit(2);
-    }
-    let argv = script::rewrite_argv_for_script_mode_with_subcommands(argv, &subcommand_refs);
-    let cli = Cli::parse_from(argv);
+    // Use the same command tree for script detection and parsing. Drop
+    // argument storage before loading the compiler or the interpreter.
+    let cli = {
+        let command = Cli::command();
+        let argv = {
+            let names: List<&str> = command.get_subcommands().map(|s| s.get_name()).collect();
+            let argv: List<_> = std::env::args_os().collect();
+            if let Some(msg) = script::missing_shebang_advisory_with_subcommands(&argv, &names) {
+                eprintln!("error: {msg}");
+                process::exit(2);
+            }
+            script::rewrite_argv_for_script_mode_with_subcommands(argv.into(), &names)
+        };
+        let mut matches = command.get_matches_from(argv);
+        <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
+            .unwrap_or_else(|err| err.format(&mut Cli::command()).exit())
+    };
 
     if cli.vva_version {
         println!("{}", verum_kernel::VVA_VERSION);
@@ -2978,46 +3026,20 @@ fn main_inner() {
         std::env::set_var("VERUM_VERBOSE", verbose_level.to_string());
     }
 
-    // Ultra-fast cached AOT script path: on `verum run --aot script.vr` (or a
-    // script with frontmatter `[profile] tier = 1`) with a warm verified native
-    // binary in `~/.verum/script-aot-cache/`, execve right on the main thread
-    // without initializing LLVM or spawning `verum-main`.
-    if let Some(Commands::Run {
-        file: Some(ref path),
-        eval: None,
-        stdin_filepath: None,
-        interp: false,
-        aot,
-        ref observation,
-        ref args,
-        ref feature_overrides,
-        ref permission_flags,
-        ref runtime_report,
-        ..
-    }) = cli.command
-        && path.as_str() != "-"
-        && runtime_report.runtime_report.is_none()
-        && (aot || match feature_overrides.tier.as_deref() {
-            Some(selector) => selector == "aot",
-            None => commands::file::script_frontmatter_requests_aot(path.as_str()),
-        })
-    {
-        feature_overrides::install(feature_overrides.clone());
-        match commands::file::try_fast_exec_cached_aot(
-            path.as_str(), args, permission_flags, observation,
-        ) {
-            Ok(true) => process::exit(0),
-            Ok(false) => {}
-            Err(e) => {
-                eprintln!("{} {}", "error:".red().bold(), e);
-                process::exit(1);
+    let prepared = match prepare_file_run(cli.command.as_ref()) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            ui::error(&error.to_string());
+            if cli.verbose {
+                eprintln!("\n{}: {:?}", "Debug info".yellow(), error);
             }
+            process::exit(error.exit_code());
         }
-    }
+    };
 
     // Initialize LLVM native targets strictly on the main thread before any
     // worker/rayon/verification thread exists, ONLY for commands that use LLVM.
-    if command_may_use_llvm(cli.command.as_ref()) {
+    if command_may_use_llvm(cli.command.as_ref(), prepared.as_ref()) {
         let _ = verum_llvm::targets::Target::initialize_native(
             &verum_llvm::targets::InitializationConfig::default(),
         );
@@ -3030,7 +3052,7 @@ fn main_inner() {
  // conceal a recursion defect in either path.
     let spawned = match std::thread::Builder::new()
         .name("verum-main".into())
-        .spawn(move || run_command(cli))
+        .spawn(move || run_command(cli, prepared))
     {
         Ok(handle) => handle,
         Err(e) => {
@@ -3140,7 +3162,7 @@ fn resolve_path(path: Option<&Text>) -> Result<PathTarget> {
     }
 }
 
-fn run_command(cli: Cli) -> Result<()> {
+fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()> {
  // No subcommand → print top-level help and exit cleanly. Matches the
  // historical behaviour and avoids surfacing a confusing error for the
  // bare `verum` invocation.
@@ -3344,6 +3366,22 @@ fn run_command(cli: Cli) -> Result<()> {
             // variant (file / project / -e / stdin). Idempotent.
             verum_compiler::api::ensure_scripting_compiler_installed();
 
+            if let Some(run) = prepared {
+                verum_error::crash::set_command("run");
+                verum_error::crash::set_tier(run.tier.as_str());
+                if let Some(file) = &file {
+                    verum_error::crash::set_input_file(file.as_str());
+                }
+                let report = runtime_report.request(run.source(), false)?;
+                return commands::file::run_prepared(
+                    run,
+                    args.into_iter().map(Text::from).collect(),
+                    &observation,
+                    permission_flags,
+                    report,
+                );
+            }
+
             // Preserve whether a tier was actually requested: project runs
             // otherwise resolve their manifest, while file/eval/stdin retain
             // their interpreter default.
@@ -3458,32 +3496,9 @@ fn run_command(cli: Cli) -> Result<()> {
             }
 
             match resolve_path(file.as_ref())? {
-                PathTarget::SingleFile(file_path) => {
-                    let report = if runtime_report.runtime_report.is_some() {
-                        let source = std::fs::read(file_path.as_str()).map_err(|error| {
-                            CliError::Custom(format!("Read diagnostic source: {error}"))
-                        })?;
-                        runtime_report.request(&source, false)?
-                    } else {
-                        None
-                    };
-                    verum_error::crash::set_input_file(file_path.as_str());
- // The inner `run_script_interpreted` /
- // `run_native_compilation` paths print their own
- // `Running <file> (interpreter|cached VBC|aot)`
- // status with the cache-state-aware label.
- // Printing here too would emit a duplicate
- // `Running` line on every invocation.
-                    commands::file::run_with_observation(
-                        file_path.as_str(),
-                        args_list,
-                        false,
-                        tier_num,
-                        &observation,
-                        permission_flags,
-                        report,
-                    )
-                }
+                PathTarget::SingleFile(_) => Err(CliError::InvalidArgument(
+                    "Run target changed from a directory to a file during startup".into(),
+                )),
                 PathTarget::Project => {
                     if runtime_report.runtime_report.is_some() {
                         return Err(CliError::InvalidArgument(

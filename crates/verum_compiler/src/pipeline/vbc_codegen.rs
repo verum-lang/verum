@@ -63,8 +63,23 @@ impl<'s> CompilationPipeline<'s> {
         };
         let Some(path) = &source.path else { return Ok(None); };
         let absolute = path.canonicalize().or_else(|_| std::path::absolute(path))?;
-        Ok(Self::source_owner_for_path(entry, &absolute)
+        Ok(self.entry_owner_for_path(entry, &absolute)
             .or_else(|| VbcCodegen::resolve_full_module_path(entry, "").map(Text::from)))
+    }
+
+    pub(super) fn entry_owner_for_path(&self, entry: &Module, path: &std::path::Path) -> Maybe<Text> {
+        // A loose mod.vr project has no manifest prefix. Resolve its primary
+        // source the same way for type checking, runtime-only compilation
+        // and replay. Only walk path components here, never scan the tree.
+        if entry.is_script() || !self.session.is_loose_project_entry(entry.file_id) {
+            return Self::source_owner_for_path(entry, path);
+        }
+        let dir = path.parent()?;
+        let root = dir.ancestors()
+            .find(|p| p.file_name().is_some_and(|name| name == "src"))
+            .unwrap_or(dir);
+        let fallback = verum_modules::ModulePath::for_source_file(root, "", path).to_string();
+        Some(crate::owned_source_semantics::declared_owner(entry, &fallback))
     }
 
     pub(super) fn source_owner_for_path(entry: &Module, path: &std::path::Path) -> Maybe<Text> {
@@ -184,6 +199,32 @@ impl<'s> CompilationPipeline<'s> {
         &self,
         module: &Module,
         siblings: CheckedSiblings,
+    ) -> Result<Arc<VbcModule>> {
+        self.compile_vbc_with_layout(module, siblings, crate::Session::declaration_layout)
+    }
+
+    /// Immediate execution needs capabilities and the declaration layout.
+    /// Select them together at the usual layout query, after source checks.
+    pub(super) fn compile_interpreted_vbc(
+        &self,
+        module: &Module,
+        siblings: CheckedSiblings,
+    ) -> Result<Arc<VbcModule>> {
+        self.compile_vbc_with_layout(module, siblings, |session| {
+            #[cfg(feature = "aot")]
+            {
+                Ok(session.execution_target()?.map(|facts| facts.layout))
+            }
+            #[cfg(not(feature = "aot"))]
+            session.declaration_layout()
+        })
+    }
+
+    fn compile_vbc_with_layout(
+        &self,
+        module: &Module,
+        siblings: CheckedSiblings,
+        layout: fn(&crate::Session) -> Result<Maybe<verum_vbc::target_layout::TargetLayout>>,
     ) -> Result<Arc<VbcModule>> {
         // This path can be entered in runtime-only mode. A staged computation
         // still requires original-source admission before its body is erased.
@@ -364,7 +405,7 @@ impl<'s> CompilationPipeline<'s> {
             // Filled from `host()`, it WAS the host platform, so the
             // rule could not be obeyed by obeying it.
             target_config: self.session.cfg_evaluator().config().clone(),
-            target_layout: self.session.declaration_layout()?,
+            target_layout: layout(self.session)?,
             // V-LLSI profile configuration
             is_interpretable: profile.is_vbc_interpretable(),
             is_systems_profile: profile == crate::profile_system::Profile::Systems,

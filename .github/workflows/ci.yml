@@ -906,7 +906,7 @@ jobs:
             --test primitive_impls_survive_the_bake --test stdlib_validation_publication \
             --test implementation_telescope_archive --test metadata_schema \
             --test metadata_deref_owner --test task27_prelude_glob --test checked_layout_queries \
-            --test qualified_path_load_cost --test symbol_graph_reproducibility
+            --test qualified_path_load_cost --test archive_closure_budget --test symbol_graph_reproducibility
 
       # T1536/T1579/T1596/T1627: archive mounts, source shadows, explicit
       # generic slots and checked-count file scope keep declaration authority.
@@ -975,11 +975,17 @@ jobs:
         timeout-minutes: 10
         run: |
           python3 -B scripts/ci/tests/test_measure_script_runtime.py
+          python3 -B scripts/ci/tests/test_compare_script_hosts.py
           python3 -B scripts/ci/tests/test_qualify_macos_runtime.py
+          cargo test --locked --release -p verum_cli --lib -- \
+            script::cache:: script_dependency_tests --test-threads=1
           cargo test --locked --release -p verum_cli \
             --test script_cache_closure --test script_cache_cli --test tier_observation \
+            --test script_e2e --test stdin_source_mode \
             -- --test-threads=1
-          cargo test --locked --release -p verum_compiler --test runtime_diagnostics -- --test-threads=1
+          cargo test --locked --release -p verum_compiler \
+            --test runtime_diagnostics --test meta_target_cfg --test meta_target_layout \
+            -- --test-threads=1
 
       - name: Cancel and resume terminal input on a real pipe
         timeout-minutes: 5

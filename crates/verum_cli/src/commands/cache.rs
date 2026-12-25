@@ -204,22 +204,22 @@ fn sort_entries(entries: &mut [(CacheKey, CacheMeta)], key: &str) -> Result<()> 
 
 fn clear(root: Option<PathBuf>, yes: bool) -> Result<()> {
     let cache = open(root)?;
-    let entries = cache.list().map_err(into_cli_err)?;
-    if entries.is_empty() {
+    let plan = cache.clear_plan().map_err(into_cli_err)?;
+    if plan.len() == 0 {
         println!("cache already empty: {}", cache.root().display());
         return Ok(());
     }
     if !yes
         && !confirm(&format!(
             "Remove {} cache entries from {}?",
-            entries.len(),
+            plan.len(),
             cache.root().display()
         ))?
     {
         println!("aborted");
         return Ok(());
     }
-    let n = cache.clear().map_err(into_cli_err)?;
+    let n = plan.execute().map_err(into_cli_err)?;
     println!("removed {n} entries");
     Ok(())
 }
@@ -228,20 +228,7 @@ fn gc(root: Option<PathBuf>, max_size: &str, dry_run: bool) -> Result<()> {
     let cache = open(root)?;
     let max_bytes = parse_size(max_size)?;
     if dry_run {
-        let mut entries = cache.list().map_err(into_cli_err)?;
-        entries.sort_by_key(|(_, m)| m.last_accessed_at);
-        let mut total: u64 = entries.iter().map(|(_, m)| m.vbc_len + 256).sum();
-        let mut would_evict = 0usize;
-        let mut would_free = 0u64;
-        for (_, meta) in &entries {
-            if total <= max_bytes {
-                break;
-            }
-            let weight = meta.vbc_len + 256;
-            total = total.saturating_sub(weight);
-            would_free += weight;
-            would_evict += 1;
-        }
+        let (would_evict, would_free) = cache.gc_preview(max_bytes).map_err(into_cli_err)?;
         println!(
             "dry-run: would evict {} entries, freeing {}",
             would_evict,

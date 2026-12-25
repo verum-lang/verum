@@ -108,6 +108,7 @@ pub fn inject_derived_impls_for_test(
         .collect()
 }
 mod dispatch;
+mod execution;
 #[cfg(feature = "aot")]
 mod gpu_detect;
 #[cfg(feature = "smt-verification")]

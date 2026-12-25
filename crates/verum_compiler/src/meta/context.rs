@@ -237,7 +237,7 @@ pub struct MetaContext {
     target_features: Maybe<Text>,
     /// Share the verified machine across ISA queries and compile-time VBC.
     #[cfg(feature = "aot")]
-    machine: std::sync::OnceLock<std::sync::Arc<verum_vbc::target::TargetCapabilities>>,
+    machine: std::sync::OnceLock<std::sync::Arc<crate::session::MachineFacts>>,
 
     // ======== Sandbox Gates ========
     /// `[meta] reflection = false` — hard-disable the reflection
@@ -346,7 +346,7 @@ impl MetaContext {
         self.target_features = options.target_features.clone();
         #[cfg(feature = "aot")]
         {
-            self.machine = std::sync::OnceLock::new();
+            self.machine = session.machine.clone().into();
         }
     }
 
@@ -458,22 +458,23 @@ impl MetaContext {
         if !self.matches_isa_target(&selected) {
             return Err(error("target differs from the configured session"));
         }
-        if let Some(facts) = self.machine.get() {
-            return Ok(facts.clone());
-        }
-        let facts = TargetSettings::resolve(
-            self.session_triple.as_deref(),
-            self.target_cpu.as_deref(),
-            self.target_features.as_deref(),
-        )
-        .and_then(|settings| settings.capabilities())
-        .map_err(|cause| error(&cause.to_string()))?;
+        let facts = self
+            .machine
+            .get_or_init(Default::default)
+            .capabilities(|| {
+                TargetSettings::resolve(
+                    self.session_triple.as_deref(),
+                    self.target_cpu.as_deref(),
+                    self.target_features.as_deref(),
+                )
+            })
+            .map_err(|cause| error(&cause.to_string()))?;
         if facts.layout.pointer_bits() != u32::from(self.target_width()?) {
             return Err(error(
                 "configured pointer width disagrees with the LLVM machine",
             ));
         }
-        Ok(self.machine.get_or_init(|| std::sync::Arc::new(facts)).clone())
+        Ok(facts)
     }
 
     /// Create a context with all contexts enabled

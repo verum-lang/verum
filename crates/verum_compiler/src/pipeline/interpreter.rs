@@ -31,7 +31,9 @@ use tracing::{debug, info, warn};
 use verum_ast::Module;
 use verum_common::{List, Text};
 use verum_vbc::interpreter::Interpreter as VbcInterpreter;
-use verum_vbc::module::{FunctionId as VbcFunctionId, VbcModule};
+use verum_vbc::module::FunctionId as VbcFunctionId;
+
+use crate::session::Session;
 
 use super::{CompilationPipeline, TestExecutionResult, compile_orchestration::CheckedSiblings};
 
@@ -78,7 +80,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Step 1: Compile AST to VBC
         let entry_name = self.project_main_name(module)?;
-        let vbc_module = self.compile_ast_to_vbc(module, siblings)?;
+        let vbc_module = self.compile_interpreted_vbc(module, siblings)?;
         if trace {
             eprintln!(
                 "[phase_interpret] compile_ast_to_vbc TOTAL: {:.2}ms",
@@ -105,162 +107,7 @@ impl<'s> CompilationPipeline<'s> {
             }
         }
 
-        self.interpret_vbc(vbc_module, List::new(), entry_name.as_deref())
-    }
-
-    fn program_arguments(&self, arguments: List<Text>) -> std::sync::Arc<[Text]> {
-        let program = Text::from(self.session.options().input.to_string_lossy().as_ref());
-        std::iter::once(program).chain(arguments).collect()
-    }
-
-    /// One execution path for freshly compiled, cached and argument-bearing
-    /// programs. Constructors, permissions and diagnostic capture share the
-    /// same lifecycle, including failures before the entry body returns.
-    pub(super) fn interpret_vbc(
-        &self,
-        module: std::sync::Arc<verum_vbc::module::VbcModule>,
-        args: List<Text>,
-        entry_name: Option<&str>,
-    ) -> Result<()> {
-        crate::api::ensure_scripting_compiler_installed();
-        let mut interpreter = VbcInterpreter::try_new(module)?;
-        interpreter.state.config.program_arguments = self.program_arguments(args);
-        interpreter.state.config.target_capabilities = self.session.execution_target()?;
-        let rt = &self.session.language_features().runtime;
-        interpreter.state.config.async_scheduler = rt.async_scheduler.as_str().to_string();
-        interpreter.state.config.async_worker_threads = rt.async_worker_threads;
-        interpreter.state.config.futures_enabled = rt.futures;
-        interpreter.state.config.nurseries_enabled = rt.nurseries;
-        interpreter.state.config.task_stack_size = rt.task_stack_size;
-        interpreter.state.config.heap_policy = rt.heap_policy.as_str().to_string();
-        // Production services have no implicit test-runner deadline or cap.
-        interpreter.state.config.timeout_ms = 0;
-        interpreter.state.config.max_instructions = 0;
-        if let Some(policy) = self.session.take_script_permission_policy() {
-            interpreter.state.permission_router.set_policy(policy.0);
-            if let Some(target_policy) = policy.1 {
-                interpreter
-                    .state
-                    .permission_router
-                    .set_target_policy(target_policy);
-            }
-        }
-        if self.session.options().runtime_diagnostics {
-            interpreter.state.enable_cbgr_diagnostics(
-                verum_vbc::interpreter::diagnostics::MAX_CBGR_EVENTS)?;
-            interpreter.state.enable_method_dispatch_profile(
-                verum_common::runtime_diagnostics::MAX_METHOD_DISPATCH_SITES)?;
-            interpreter.state.tasks.enable_diagnostics(
-                verum_common::runtime_diagnostics::MAX_ASYNC_TASK_ROWS)?;
-        }
-        let result = (|| {
-            let main = self.find_main_function_id(&interpreter.state.module, entry_name)?;
-            interpreter.run_global_ctors()
-                .map_err(|error| anyhow::anyhow!("VBC global_ctors error: {error:?}"))?;
-            let result = Self::invoke_application(&mut interpreter, main);
-            self.finalize_run_result(result)
-        })();
-        if let Some(cbgr) = interpreter.state.cbgr_report()
-            && let Some(method_dispatch) = interpreter.state.method_dispatch_report()
-            && let Some(async_tasks) = interpreter.state.tasks.diagnostics_report()
-        {
-            self.session.record_runtime_report(crate::session::RuntimeMeasurements { cbgr, method_dispatch, async_tasks });
-        }
-        result
-    }
-
-    /// Entry discovery has established the ABI. A list is still required
-    /// when no arguments were supplied, including under the test harness.
-    fn invoke_application(
-        interpreter: &mut VbcInterpreter,
-        main: VbcFunctionId,
-    ) -> verum_vbc::interpreter::InterpreterResult<verum_vbc::Value> {
-        if interpreter.state.module.get_function(main).is_some_and(|f| f.arity() == 1) {
-            let arguments = interpreter.state.config.program_arguments.clone();
-            let list = interpreter.alloc_string_list(&arguments[1..])?;
-            interpreter.call(main, &[list])
-        } else {
-            interpreter.execute_function(main)
-        }
-    }
-
-    /// Tier-parity exit-code propagation.
-    ///
-    /// When the entry point returns an `Int`, surface it to the OS as the
-    /// process exit status — matching what AOT compilation produces (where
-    /// `main`'s return value lands directly in `_exit`). Without this, the
-    /// interpreter would run `fn main() -> Int { 1 }` to completion but
-    /// the process would exit 0, silently masking failures.
-    ///
-    /// Behaviour:
-    /// - `Int` value → record exit code = `value as i32`.
-    /// - `Bool` → record 0 for true, 1 for false (Unix convention).
-    /// - `Unit` / `Nil` / anything else → leave exit code as `None`,
-    ///  which the CLI maps to `0`.
-    ///
-    /// **Why record instead of `std::process::exit`?** The pipeline runs
-    /// inside a CLI driver that needs to perform post-execution work —
-    /// persisting the script-mode VBC cache, flushing telemetry, printing
-    /// `--timings` — *before* the OS terminates the process. Calling
-    /// `process::exit` from inside the interpreter would short-circuit
-    /// the cache-store step and force every script to re-pay the full
-    /// compile cost on its next invocation. The CLI takes the recorded
-    /// code from `Session::take_exit_code()` after housekeeping and
-    /// translates to `process::exit` there.
-    ///
-    /// Called from BOTH `phase_interpret` (no-args entry) and
-    /// `phase_interpret_with_args` (args-aware entry) so behaviour is
-    /// uniform across `verum run file.vr` and `verum run file.vr a b`.
-    /// Script wrappers (`__verum_script_main`) pass through transparently:
-    /// the parser lifts an unsemicoloned tail expression into the
-    /// wrapper's return slot, so a script ending in `42` records 42 here.
-    pub(super) fn propagate_main_exit_code(&self, value: &verum_vbc::Value) {
-        if value.is_int() {
-            let code = value.as_i64() as i32;
-            self.session.record_exit_code(code);
-            return;
-        }
-        if value.is_bool() {
-            self.session
-                .record_exit_code(if value.as_bool() { 0 } else { 1 });
-        }
-        // Unit / Nil / Float / Object / Pointer / String — no exit-code
-        // semantics. CLI defaults to 0.
-    }
-
-    /// Map an interpreter execution result into a pipeline result
-    /// while honouring the cooperative `ProcessExit` control-flow
-    /// signal raised by `exit(n)` calls. The interpreter returns
-    /// `Err(InterpreterError::ProcessExit(n))` so the driver can run
-    /// post-execution housekeeping (script-cache store, timing
-    /// flush, future telemetry) *before* the OS terminates. Any
-    /// other `Err` is a real runtime failure; `Ok` carries the
-    /// script's terminal value which feeds `propagate_main_exit_code`.
-    pub(super) fn finalize_run_result(
-        &self,
-        result: verum_vbc::interpreter::InterpreterResult<verum_vbc::Value>,
-    ) -> Result<()> {
-        // T0747: one line per run, both numbers — coercions AND inventions.
-        //
-        // Reported HERE, not in `Interpreter::run_main`, because that is not
-        // the function a run goes through: every entry point reaches the
-        // program via `interpreter.call(main_func_id, …)` and finishes here.
-        // The first placement printed nothing and looked like "nothing was
-        // invented"; it was an instrument on a path never taken.
-        verum_vbc::interpreter::lenient::report_at_exit();
-
-        use verum_vbc::interpreter::InterpreterError;
-        match result {
-            Ok(value) => {
-                self.propagate_main_exit_code(&value);
-                Ok(())
-            }
-            Err(InterpreterError::ProcessExit(code)) => {
-                self.session.record_exit_code(code);
-                Ok(())
-            }
-            Err(e) => Err(anyhow::anyhow!("VBC execution error: {}", e)),
-        }
+        self.session.interpret_vbc(vbc_module, List::new(), entry_name.as_deref())
     }
 
     /// Phase 5b: Interpretation with arguments
@@ -291,7 +138,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Step 1: Compile AST to VBC
         let entry_name = self.project_main_name(module)?;
-        let vbc_module = self.compile_ast_to_vbc(module, siblings)?;
+        let vbc_module = self.compile_interpreted_vbc(module, siblings)?;
 
         // Capture for the script-mode persistent cache. The CLI runner
         // pulls this back via `Session::take_compiled_vbc()` after a
@@ -300,7 +147,7 @@ impl<'s> CompilationPipeline<'s> {
         // typecheck + verify + codegen entirely.
         self.session.record_compiled_vbc(vbc_module.clone());
 
-        self.interpret_vbc(vbc_module, args, entry_name.as_deref())
+        self.session.interpret_vbc(vbc_module, args, entry_name.as_deref())
     }
 
     /// The application entry belongs to the project input AST; dependency bodies
@@ -346,9 +193,13 @@ impl<'s> CompilationPipeline<'s> {
             main.body.is_some(),
             "No main function body in the project entry source"
         );
-        let name = owner
-            .as_ref()
-            .map_or_else(|| "main".into(), |path| format!("{path}.main"));
+        // Top-level VBC descriptors use a bare name in the anonymous root
+        // and in the compilation unit named exactly "main". Keep the source
+        // owner intact for duplicate checks, including a qualified app.main.
+        let name = match owner.as_deref() {
+            None | Some("" | "main") => main.name.name.to_string(),
+            Some(path) => format!("{path}.{}", main.name.name),
+        };
         for (path, sibling) in &self.project_modules {
             if sibling.file_id != entry.file_id
                 && mains(sibling).next().is_some()
@@ -362,34 +213,6 @@ impl<'s> CompilationPipeline<'s> {
         Ok(Some(name))
     }
 
-    /// A checked project supplies its source declaration.
-    /// Scripts and standalone modules share `VbcModule::entry_main_for`
-    /// so Tier 0 (interpreter) and Tier 1 (AOT) always agree on the
-    /// exact entry point (including `__verum_script_main`).
-    pub(super) fn find_main_function_id(
-        &self,
-        vbc_module: &VbcModule,
-        entry_name: Option<&str>,
-    ) -> Result<VbcFunctionId> {
-        match vbc_module.entry_main_for(entry_name) {
-            verum_vbc::module::EntryMain::Unique { index } => {
-                Ok(VbcFunctionId(index as u32))
-            }
-            verum_vbc::module::EntryMain::Ambiguous { candidates } => {
-                Err(anyhow::anyhow!(
-                    "ambiguous entry point: {} candidates: {}. Select a single application entry.",
-                    candidates.len(),
-                    candidates.join(", ")
-                ))
-            }
-            verum_vbc::module::EntryMain::None => {
-                Err(anyhow::anyhow!(
-                    "No main function found in VBC module. Expected main() or main(args: List<Text>)"
-                ))
-            }
-        }
-    }
-
     // ==================== Test Execution ====================
 
     /// Run test execution with output capture.
@@ -401,7 +224,7 @@ impl<'s> CompilationPipeline<'s> {
     /// - `Ok(TestExecutionResult)` on successful execution (even if panic)
     /// - `Err` only for compilation errors
     pub fn run_for_test(&mut self) -> Result<TestExecutionResult> {
-        self.session.clear_runtime_report();
+        self.session.begin_execution();
         let start = Instant::now();
 
         // T1119, the harness half — the THIRD entry point with the same
@@ -553,11 +376,11 @@ impl<'s> CompilationPipeline<'s> {
         verum_vbc::reset_global_value_tables();
 
         // Step 1: Compile AST to VBC
-        let vbc_module = self.compile_ast_to_vbc(module, siblings)?;
+        let vbc_module = self.compile_interpreted_vbc(module, siblings)?;
 
         // Step 2: Create VBC interpreter with output capture enabled
         let mut interpreter = VbcInterpreter::new(vbc_module);
-        interpreter.state.config.program_arguments = self.program_arguments(List::new());
+        interpreter.state.config.program_arguments = self.session.program_arguments(List::new());
         interpreter.state.config.target_capabilities = self.session.execution_target()?;
         interpreter.state.enable_output_capture();
         interpreter.state.config.count_instructions = true;
@@ -599,7 +422,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Step 3: Try main() first, fall back to @test function discovery
         let application_main = self.project_main_name(module).and_then(|entry| {
-            self.find_main_function_id(&interpreter.state.module, entry.as_deref())
+            Session::find_main_function_id(&interpreter.state.module, entry.as_deref())
         });
         if let Ok(main_func_id) = application_main {
             // Traditional mode: execute main()
@@ -607,7 +430,7 @@ impl<'s> CompilationPipeline<'s> {
                 "Executing main function via VBC interpreter (function ID: {})",
                 main_func_id.0
             );
-            let result = Self::invoke_application(&mut interpreter, main_func_id);
+            let result = Session::invoke_application(&mut interpreter, main_func_id);
 
             let stdout = interpreter.state.take_stdout();
             let stderr = interpreter.state.take_stderr();
