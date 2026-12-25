@@ -704,12 +704,14 @@ theorem int_sub_anti_commutative(a: Int, b: Int)
     ensures a - b == -(b - a)
     proof by auto;
 
-/// Square of an integer is non-negative.
+/// Square of a representable signed integer is non-negative.
 theorem int_square_non_negative(a: Int)
+    requires -3_037_000_499 <= a && a <= 3_037_000_499
     ensures a * a >= 0
     proof by auto;
 
-/// Cube preserves sign: if a ≥ 0 then a³ ≥ 0.
+/// Cube preserves sign for representable non-negative integers: 0 <= a <= 2_097_151 => a³ >= 0.
 theorem int_cube_preserves_non_neg(a: Int{>= 0})
+    requires a <= 2_097_151
     ensures a * a * a >= 0
     proof by auto;

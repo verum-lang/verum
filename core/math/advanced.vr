@@ -411,6 +411,7 @@ implement<T: RealField + Copy> HostTensorView<T> {
         let _ = dtype_of<T>();
         require_view_span(buffer.len() as USize, shape, strides, origin);
         require_host_axes(shape, strides);
+        assert(shape.len() == strides.len(), "host view shape and strides must have matching rank");
         let mut dimensions: List<USize> = List.with_capacity(shape.len());
         let mut steps: List<ISize> = List.with_capacity(strides.len());
         for axis in 0..shape.len() {
@@ -804,6 +805,7 @@ implement<T: RealField, S: CheckpointSegment<T>> GradientCheckpoint<T, S> {
     // Borrow the original inputs, a saved boundary, or the preceding replayed output.
     fn block_inputs(&self, start: Int, layer: Int,
                     replay: &List<DynTensor<T>>) -> &[DynTensor<T>] {
+        assert(self.interval > 0, "checkpoint interval must be positive");
         if layer == 0 { return self.inputs.as_slice(); }
         if layer == start {
             let previous = start / self.interval - 1;
@@ -818,6 +820,7 @@ implement<T: RealField, S: CheckpointSegment<T>> GradientCheckpoint<T, S> {
     /// an assertion. An empty tape returns the seed as its single gradient.
     /// @param seed Gradient at the output, matching its device and shape.
     public fn pullback(&self, seed: DynTensor<T>) -> List<DynTensor<T>> {
+        assert(self.interval > 0, "checkpoint interval must be positive");
         require_cotangent(&self.primal, &seed);
         let mut end = self.layers.len();
         if end == 0 { return List.of(seed); }

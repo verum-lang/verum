@@ -422,6 +422,7 @@ implement IntFraction {
     public fn try_new(p: Int, q: Int) -> Maybe<IntFraction> {
         if q == 0 { return Maybe.None; }
         let divisor = gcd(p, q);
+        if divisor == 0_u64 { return Maybe.None; }
         let denominator = q.unsigned_abs() / divisor;
         let magnitude = p.unsigned_abs() / divisor;
         if denominator > (Int.MAX as UInt64) { return Maybe.None; }
@@ -526,6 +527,9 @@ public fn solve_crt(moduli: &List<Int>, remainders: &List<Int>) -> Maybe<Int> {
             Maybe.Some(inv_val) => {
                 result = result + mod_product * ((ai - result) * inv_val % mi + mi) % mi;
                 mod_product = mod_product * mi;
+                if mod_product <= 0 {
+                    return Maybe.None;
+                }
                 result = result % mod_product;
             },
         }

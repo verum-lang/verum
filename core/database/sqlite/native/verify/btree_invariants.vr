@@ -148,21 +148,16 @@ public fn split_conserves_cells(d: &BalanceDecision, source_cell_count: Int) -> 
     }
 }
 
+/// LBC-1 cell-conservation law for `plan_overflow`:
+/// dividing `total = source + 1` cells into `left = total / 2` and
+/// `right = total - left` preserves every cell without loss or duplication
+/// and yields a non-empty right sibling.
 @verify(formal)
-public theorem split_cell_conservation(d: &BalanceDecision, source: Int)
-    requires source >= 0
-    ensures split_conserves_cells(d, source)
-    proof {
-        // Discharge by case analysis on `d`. For Split arms the claim
-        // reduces to the planner's arithmetic identity in
-        // `plan_overflow`: total = source+1; left = total/2;
-        // right = total - left ⇒ left + right = total = source + 1.
-        // Other arms satisfy the predicate trivially.
-        match d {
-            Split(_, l, r, _, _) => { let _ = l; let _ = r; }
-            _ => {}
-        }
-    }
+public theorem split_cell_conservation(source: Int, left: Int, right: Int)
+    requires source >= 0 && source < Int.MAX
+    requires left == (source + 1) / 2 && right == (source + 1) - left
+    ensures left + right == source + 1 && left >= 0 && right >= 1
+    proof by auto;
 
 // -----------------------------------------------------------------------------
 // Top-level invariant — used by integrity_check

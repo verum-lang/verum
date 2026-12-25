@@ -226,7 +226,8 @@ public pure fn diakrisis_canonical_primitive_predicate(p: &RefinedDiakrisisPrimi
 @enact(epsilon = "ε_prove")
 @framework(diakrisis, "Diakrisis T-α — refinement-typed depth-rank ≥ 0 by K-Refine construction")
 public theorem diakrisis_refined_t_alpha_rank_nonneg(p: &RefinedDiakrisisPrimitive)
-    ensures p.t_alpha_rank >= 0;
+    ensures p.t_alpha_rank >= 0
+    proof by auto;
 
 // =============================================================================
 // Canonical reference instance — CanonicalDiakrisisPrimitive (M3.A)

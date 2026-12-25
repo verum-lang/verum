@@ -287,12 +287,13 @@ implement<I: RealField, O: RealField, M: Module<DynTensor<I>, DynTensor<O>> + Cl
 Module<DynTensor<I>, DynTensor<O>> for DataParallel<M, I, O> {
     fn forward(&self, input: DynTensor<I>) -> DynTensor<O> {
         assert(input.device() is Device.CPU, "data-parallel input must be on the selected CPU device");
+        assert(self.workers > 0, "data parallelism requires at least one worker");
         if self.workers == 1 {
             return self.model.forward(input);
         }
         assert(input.rank() > 0, "data parallelism requires a leading batch dimension");
         let rows: USize = input.dim(0);
-        if rows == 0 {
+        if rows <= 0 {
             return self.model.forward(input);
         }
         let workers: USize = self.workers.min(rows);

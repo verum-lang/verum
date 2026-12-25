@@ -1499,6 +1499,7 @@ fn jacobi_rotation<T: RealField>(left: T, right: T, cross: T) -> (T, T, T) {
 // Keep one position fixed and rotate the remaining columns to visit every pair
 // once per sweep. With an odd number of columns one position is idle.
 fn jacobi_partner(column: Int, center: Int, rotating_count: Int) -> (Int, Int, Bool) {
+    assert(rotating_count > 0, "Jacobi sweep requires at least one rotating column");
     if column == rotating_count { return (0, center, true); }
     if column == center { return (0, rotating_count, false); }
     let distance = (column + rotating_count - center) % rotating_count;

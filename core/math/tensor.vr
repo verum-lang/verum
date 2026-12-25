@@ -3840,8 +3840,9 @@ theorem vector_tensor_n_components(n: Int{>= 0})
     ensures n >= 0
     proof by auto;
 
-/// Matrix tensor (rank 2) of shape (m, n) has m*n components.
+/// Matrix tensor (rank 2) of representable shape (m, n) has non-negative m*n components.
 theorem matrix_tensor_mn_components(m: Int{>= 0}, n: Int{>= 0})
+    requires m <= 3_037_000_499 && n <= 3_037_000_499
     ensures m * n >= 0
     proof by auto;
 

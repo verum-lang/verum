@@ -215,6 +215,7 @@ public fn substitute(term: &CoreTerm, index: Int{>= 0}, replacement: &CoreTerm) 
 }
 
 fn substitute_under(term: &CoreTerm, index: Int, replacement: &CoreTerm, depth: Int) -> Maybe<CoreTerm> {
+    assert(index >= 0 && depth >= 0, "de Bruijn substitution requires non-negative index and depth");
     match term {
         CoreTerm.Var { index: slot } => {
             if slot >= depth && slot - depth == index {
