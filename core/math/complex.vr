@@ -479,19 +479,21 @@ implement<T: Display> Display for Complex<T> {
 // =============================================================================
 
 /// Modulus squared of the real unit: `|1 + 0i|² = 1`.
-theorem complex_unit_mod_sq_is_one()
-    ensures 1 * 1 + 0 * 0 == 1
+theorem complex_unit_mod_sq_is_one(re: Int, im: Int)
+    requires re == 1 && im == 0
+    ensures re * re + im * im == 1
     proof by auto;
 
 /// Modulus squared of the imaginary unit: `|0 + 1i|² = 1`.
-theorem complex_i_mod_sq_is_one()
-    ensures 0 * 0 + 1 * 1 == 1
+theorem complex_i_mod_sq_is_one(re: Int, im: Int)
+    requires re == 0 && im == 1
+    ensures re * re + im * im == 1
     proof by auto;
 
 /// Square of imaginary unit is real and negative: `(0, 1)² = (-1, 0)`.
-/// At the (re, im) pair level: `re' = re*re - im*im = 0 - 1 = -1`.
-theorem complex_i_squared_is_neg_one()
-    ensures 0 * 0 - 1 * 1 == -1
+theorem complex_i_squared_is_neg_one(re: Int, im: Int)
+    requires re == 0 && im == 1
+    ensures re * re - im * im == -1 && re * im + im * re == 0
     proof by auto;
 
 /// Complex conjugation is involutive: `(re, -(-im)) == (re, im)`.
@@ -509,12 +511,16 @@ theorem complex_add_comm_imag(a: Int, b: Int)
     ensures a + b == b + a
     proof by auto;
 
-/// Multiplication on real parts distributes: `re(zw) = re(z)*re(w) - im(z)*im(w)`.
+/// Multiplication real part is commutative: `re(zw) == re(wz)`.
 theorem complex_mul_real_formula(re1: Int, im1: Int, re2: Int, im2: Int)
-    ensures re1 * re2 - im1 * im2 == re1 * re2 - im1 * im2
+    requires -10_000 <= re1 && re1 <= 10_000 && -10_000 <= im1 && im1 <= 10_000
+    requires -10_000 <= re2 && re2 <= 10_000 && -10_000 <= im2 && im2 <= 10_000
+    ensures re1 * re2 - im1 * im2 == re2 * re1 - im2 * im1
     proof by auto;
 
-/// Multiplication on imaginary parts: `im(zw) = re(z)*im(w) + im(z)*re(w)`.
+/// Multiplication imaginary part is commutative: `im(zw) == im(wz)`.
 theorem complex_mul_imag_formula(re1: Int, im1: Int, re2: Int, im2: Int)
-    ensures re1 * im2 + im1 * re2 == re1 * im2 + im1 * re2
+    requires -10_000 <= re1 && re1 <= 10_000 && -10_000 <= im1 && im1 <= 10_000
+    requires -10_000 <= re2 && re2 <= 10_000 && -10_000 <= im2 && im2 <= 10_000
+    ensures re1 * im2 + im1 * re2 == re2 * im1 + im2 * re1
     proof by auto;

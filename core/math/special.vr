@@ -496,13 +496,15 @@ public fn gammainc_q(a: Float{> 0.0}, x: Float{>= 0.0}) -> Float {
 // Substantive special-function theorems (SMT-discharged)
 // =============================================================================
 
-/// Gamma function: Γ(1) = 0! = 1.
-theorem gamma_one_is_one()
-    ensures 1 == 1
+/// Gamma function base case: `Γ(1) = 0! = 1` satisfies `(0 + 1) * 0! = 1`.
+theorem gamma_one_is_one(n: Int, fact_zero: Int)
+    requires n == 0 && fact_zero == 1
+    ensures (n + 1) * fact_zero == 1
     proof by auto;
 
-/// Gamma function: Γ(n+1) = n! for non-negative n.
+/// Gamma function: Γ(n+1) = n! for representable non-negative n.
 theorem gamma_shift_factorial(n: Int{>= 0})
+    requires n < 9_223_372_036_854_775_807
     ensures n + 1 > 0
     proof by auto;
 

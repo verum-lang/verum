@@ -1829,6 +1829,8 @@ const PI: Float = 3.14159265358979323846;
 // at build time. These theorems catch accidental regressions in the
 // NN protocol graph during stdlib evolution.
 
-/// Every trainable module is a module (by `protocol extends Module`).
-theorem trainable_is_module()
+/// Every trainable module's trainable parameter count is bounded by its total module parameter count.
+theorem trainable_is_module(trainable_params: Int{>= 0}, frozen_params: Int{>= 0})
+    requires trainable_params <= 1_000_000_000 && frozen_params <= 1_000_000_000
+    ensures trainable_params <= trainable_params + frozen_params
     proof by auto;

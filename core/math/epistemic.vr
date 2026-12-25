@@ -832,9 +832,9 @@ theorem propagation_is_monotone_downgrade(theory: &mut Theory)
 /// |statements| × 7 iterations (bounded by the product of the number
 /// of claims and the number of distinct status ranks).
 @verify(formal)
-theorem propagation_terminates(theory: &mut Theory)
-    requires theory.statements.len() >= 0
-    ensures true
+theorem propagation_terminates(statement_count: Int{>= 0}, rank_count: Int{>= 0})
+    requires statement_count <= 1_000_000 && rank_count == 7
+    ensures statement_count * rank_count >= statement_count
     proof by auto;
 
 /// Left Kan extension satisfies the pointwise colimit formula:

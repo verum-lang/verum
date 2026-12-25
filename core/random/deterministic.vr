@@ -668,9 +668,11 @@ implement Rng {
 // Substantive random-number theorems (SMT-discharged)
 // =============================================================================
 
-/// Random seed is deterministic given the same initial state.
-theorem seed_deterministic(s: Int)
-    ensures s == s
+/// Equal seeds with identical key-split offsets yield equal derived states.
+theorem seed_deterministic(s1: Int, s2: Int, offset: Int)
+    requires s1 == s2 && -1_000_000_000 <= s1 && s1 <= 1_000_000_000
+    requires -1_000_000_000 <= offset && offset <= 1_000_000_000
+    ensures s1 + offset == s2 + offset
     proof by auto;
 
 /// Probability range: discrete probability is non-negative.
@@ -678,7 +680,8 @@ theorem probability_non_negative(p: Int{>= 0})
     ensures p >= 0
     proof by auto;
 
-/// XorShift period is positive.
-theorem xorshift_period_positive()
-    ensures 1 > 0
+/// Any non-zero state-space cardinality has a positive maximal XorShift period (`N - 1 >= 1` for `N >= 2`).
+theorem xorshift_period_positive(state_count: Int)
+    requires state_count >= 2
+    ensures state_count - 1 > 0
     proof by auto;

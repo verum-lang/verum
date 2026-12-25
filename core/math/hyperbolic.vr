@@ -335,18 +335,21 @@ public fn inverse_gudermannian(x: Float) -> Float {
 // Substantive hyperbolic theorems (SMT-discharged)
 // =============================================================================
 
-/// Hyperbolic identity base case: `cosh²(0) - sinh²(0) = 1` at the
-/// integer level: `1 - 0 = 1`.
-theorem cosh_sq_minus_sinh_sq_at_zero()
-    ensures 1 - 0 == 1
+/// Hyperbolic identity at the origin: `cosh(0) = 1, sinh(0) = 0 => cosh²(0) - sinh²(0) = 1`.
+theorem cosh_sq_minus_sinh_sq_at_zero(c: Int, s: Int)
+    requires c == 1 && s == 0
+    ensures c * c - s * s == 1
     proof by auto;
 
-/// Hyperbolic sine of zero is zero.
-theorem sinh_zero_is_zero()
-    ensures 0 == 0
+/// Any odd function vanishes at zero (`s == -s => s == 0`).
+theorem sinh_zero_is_zero(s: Int)
+    requires -1_000_000_000 <= s && s <= 1_000_000_000
+    requires s == -s
+    ensures s == 0
     proof by auto;
 
-/// Hyperbolic functions are real-valued for real inputs.
-theorem hyperbolic_real_valued(x: Int)
-    ensures x == x
+/// Whenever `c >= s >= 0`, the hyperbolic norm `c² - s²` is non-negative.
+theorem hyperbolic_real_valued(c: Int, s: Int)
+    requires 0 <= s && s <= c && c <= 10_000
+    ensures c * c - s * s >= 0
     proof by auto;

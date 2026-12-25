@@ -473,17 +473,21 @@ public fn nan_payload(x: Float) -> Maybe<UInt64> {
 // Substantive IEEE 754 theorems (SMT-discharged)
 // =============================================================================
 
-/// Single-precision mantissa has 23 bits.
-theorem f32_mantissa_bits()
-    ensures 23 > 0
+/// IEEE 754 binary32 bit-budget: 1 sign bit + 8 exponent bits leaves 23 mantissa bits.
+theorem f32_mantissa_bits(sign_bits: Int, exp_bits: Int, mant_bits: Int)
+    requires sign_bits == 1 && exp_bits == 8 && sign_bits + exp_bits + mant_bits == 32
+    ensures mant_bits == 23
     proof by auto;
 
-/// Double-precision mantissa has 52 bits.
-theorem f64_mantissa_bits()
-    ensures 52 > 0
+/// IEEE 754 binary64 bit-budget: 1 sign bit + 11 exponent bits leaves 52 mantissa bits.
+theorem f64_mantissa_bits(sign_bits: Int, exp_bits: Int, mant_bits: Int)
+    requires sign_bits == 1 && exp_bits == 11 && sign_bits + exp_bits + mant_bits == 64
+    ensures mant_bits == 52
     proof by auto;
 
-/// Single-precision exponent bias is 127.
-theorem f32_exponent_bias()
-    ensures 127 > 0
+/// IEEE 754 binary32 exponent bias equals `2^(exp_bits - 1) - 1 = 127` for an 8-bit field.
+theorem f32_exponent_bias(max_biased: Int, bias: Int)
+    requires max_biased == 255 && 0 <= bias && bias <= max_biased
+    requires 2 * bias + 1 == max_biased
+    ensures bias == 127
     proof by auto;

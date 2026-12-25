@@ -1191,26 +1191,35 @@ theorem derivative_linearity_sum(a: Int, b: Int)
     ensures a + b == b + a
     proof by auto;
 
-/// Constants differentiate to zero.
-theorem derivative_constant_is_zero(c: Int)
-    ensures c - c == 0
+/// Constants have zero finite-difference change across any step.
+theorem derivative_constant_is_zero(c: Int, f0: Int, f1: Int)
+    requires f0 == c && f1 == c
+    requires -1_000_000_000 <= c && c <= 1_000_000_000
+    ensures f1 - f0 == 0
     proof by auto;
 
-/// Power rule base case: d(x)/dx = 1 (for the identity function).
-theorem derivative_identity_is_one()
-    ensures 1 == 1
+/// Difference quotient of the identity function `f(x) = x` equals `1` for any positive step `h`.
+theorem derivative_identity_is_one(x: Int, h: Int)
+    requires h > 0 && h <= 1_000_000_000
+    requires -1_000_000_000 <= x && x <= 1_000_000_000
+    ensures ((x + h) - x) / h == 1
     proof by auto;
 
-/// Integral of a constant from a to b equals c*(b-a).
-theorem integral_constant_concrete()
-    ensures 5 * (10 - 2) == 40
+/// Integral of a constant `c` over `[a, b]` distributes linearly: `c * (b - a) == c * b - c * a`.
+theorem integral_constant_concrete(c: Int, a: Int, b: Int)
+    requires a <= b
+    requires -10_000 <= c && c <= 10_000
+    requires -10_000 <= a && b <= 10_000
+    ensures c * (b - a) == c * b - c * a
     proof by auto;
 
-/// Fundamental theorem of calculus — discrete version:
-/// `sum_{i=a}^{b} (f(i+1) - f(i)) = f(b+1) - f(a)` (telescoping).
-/// Captured for a concrete range.
-theorem telescope_sum_concrete()
-    ensures (3 - 1) + (5 - 3) == 5 - 1
+/// Fundamental theorem of calculus — discrete telescoping sum:
+/// `(f1 - f0) + (f2 - f1) == f2 - f0`.
+theorem telescope_sum_concrete(f0: Int, f1: Int, f2: Int)
+    requires -1_000_000_000 <= f0 && f0 <= 1_000_000_000
+    requires -1_000_000_000 <= f1 && f1 <= 1_000_000_000
+    requires -1_000_000_000 <= f2 && f2 <= 1_000_000_000
+    ensures (f1 - f0) + (f2 - f1) == f2 - f0
     proof by auto;
 
 /// Chain rule base: d(f(g(x)))/dx = f'(g(x)) * g'(x), captured

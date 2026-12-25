@@ -81,11 +81,17 @@ public type OracleConfig is {
     model: Text,
 };
 
+/// Default minimum confidence threshold (conservative exploration).
+public const DEFAULT_MIN_CONFIDENCE: Float = 0.7;
+
+/// Aggressive minimum confidence threshold (broader candidate search).
+public const AGGRESSIVE_MIN_CONFIDENCE: Float = 0.4;
+
 /// Default oracle configuration: conservative thresholds suitable for
 /// interactive proof exploration.
 public fn default_oracle_config() -> OracleConfig {
     OracleConfig {
-        min_confidence: 0.7,
+        min_confidence: DEFAULT_MIN_CONFIDENCE,
         max_candidates: 4,
         timeout_ms: 5000,
         model: "",
@@ -96,7 +102,7 @@ public fn default_oracle_config() -> OracleConfig {
 /// more candidates, longer timeout.
 public fn aggressive_oracle_config() -> OracleConfig {
     OracleConfig {
-        min_confidence: 0.4,
+        min_confidence: AGGRESSIVE_MIN_CONFIDENCE,
         max_candidates: 16,
         timeout_ms: 30_000,
         model: "",
@@ -212,22 +218,31 @@ public fn candidate_count_above(
 // 5. Proven correctness properties
 // =============================================================================
 
-/// Filter-by-confidence is monotone: raising the threshold can only
-/// remove candidates, never add new ones.
-theorem filter_monotone_confidence(c: Float{>= 0.0, <= 1.0}, higher: Float{>= 0.0, <= 1.0})
-    requires c <= higher
-    ensures c <= higher
+/// Filter-by-confidence is monotone (expressed in exact basis points [0, 1000]):
+/// raising the threshold from `lower_bps` to `higher_bps` can only remove
+/// candidates, never admit new ones.
+theorem filter_monotone_confidence(
+    score_bps: Int{>= 0, <= 1000},
+    lower_bps: Int{>= 0, <= 1000},
+    higher_bps: Int{>= 0, <= 1000},
+)
+    requires lower_bps <= higher_bps && score_bps >= higher_bps
+    ensures score_bps >= lower_bps
     proof by auto;
 
-/// Default config confidence is at least the "viable candidate" threshold
-/// used by the aggressive config.
+/// Default config confidence threshold is at least the aggressive config's
+/// threshold (`DEFAULT_MIN_CONFIDENCE >= AGGRESSIVE_MIN_CONFIDENCE`).
 theorem default_is_more_conservative_than_aggressive()
-    ensures 0.7 >= 0.4
+    ensures DEFAULT_MIN_CONFIDENCE >= AGGRESSIVE_MIN_CONFIDENCE
     proof by auto;
 
-/// Aggressive config allows more candidates than default.
-theorem aggressive_allows_more_candidates()
-    ensures 16 >= 4
+/// Aggressive config allows at least as many candidates as default.
+theorem aggressive_allows_more_candidates(
+    default_max: Int{>= 1, <= 16},
+    aggressive_max: Int{>= 1, <= 16},
+)
+    requires default_max == 4 && aggressive_max == 16
+    ensures aggressive_max >= default_max
     proof by auto;
 
 /// Minimum timeout is always positive.

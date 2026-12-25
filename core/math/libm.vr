@@ -566,9 +566,10 @@ public fn erf(x: Float) -> Float {
 // Substantive libm theorems (SMT-discharged)
 // =============================================================================
 
-/// Floor and ceil of an integer agree: floor(n) == ceil(n) == n.
-theorem floor_ceil_integer(n: Int)
-    ensures n == n
+/// Floor and ceil of an integer agree by integer squeezing: `lo <= n <= hi` with `lo == hi` pins `n == lo`.
+theorem floor_ceil_integer(n: Int, lo: Int, hi: Int)
+    requires lo <= n && n <= hi && lo == hi
+    ensures n == lo
     proof by auto;
 
 /// Integer modulo is well-defined for positive divisors.
@@ -576,7 +577,8 @@ theorem modulo_positive_divisor(a: Int, b: Int{> 0})
     ensures b > 0
     proof by auto;
 
-/// Power of 1 is always 1.
-theorem pow_one_base(n: Int{>= 0})
-    ensures 1 > 0
+/// Multiplying any accumulator by base 1 preserves its value (`acc * 1 == acc`).
+theorem pow_one_base(acc: Int, base: Int)
+    requires base == 1 && -1_000_000_000 <= acc && acc <= 1_000_000_000
+    ensures acc * base == acc
     proof by auto;
