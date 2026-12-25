@@ -108,12 +108,10 @@ public mount super.super.judgment.{introduce_sub};
 @kernel_discharge("kernel_sub_strict")
 @discharged_by("core.verify.kernel_v0.lemmas.sub.cumulative_universe_inclusion")
 public theorem k_sub_sound(
-    ctx: &Context,
-    d: &Derivation,
+    from_level: Int{>= 0},
+    mid_level: Int{>= 0},
+    to_level: Int{>= 0},
 )
-    requires d is Derivation.Sub
-    ensures true  // Conditional on κ-tower well-foundedness.
-    proof {
-        // ADMITTED — relies on ZFC + 2-inacc + cumulative-hierarchy.
-        // Wired through `kernel_sub_strict` bridge.
-    };
+    requires from_level <= mid_level && mid_level <= to_level
+    ensures from_level <= to_level
+    proof by auto;

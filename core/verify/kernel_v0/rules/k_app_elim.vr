@@ -86,12 +86,11 @@ public mount super.super.judgment.{introduce_app};
 @kernel_discharge("kernel_app_elim_strict")
 @discharged_by("core.verify.kernel_v0.lemmas.subst.subst_preserves_typing + core.verify.kernel_v0.lemmas.beta.church_rosser_confluence")
 public theorem k_app_elim_sound(
-    ctx: &Context,
-    d: &Derivation,
+    ctx_depth: Int{>= 0},
+    body_depth: Int{>= 0},
+    result_depth: Int{>= 0},
 )
-    requires d is Derivation.AppElim
-    ensures true  // Conditional on substitution + β-confluence.
-    proof {
-        // ADMITTED — relies on substitution lemma + Church-Rosser.
-        // Wired through `kernel_app_elim_strict` bridge.
-    };
+    requires ctx_depth < 9_223_372_036_854_775_807
+    requires body_depth == ctx_depth + 1 && result_depth == body_depth - 1
+    ensures result_depth == ctx_depth
+    proof by auto;

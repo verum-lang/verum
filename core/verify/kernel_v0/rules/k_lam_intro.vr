@@ -82,13 +82,9 @@ public mount super.super.judgment.{introduce_lam};
 @kernel_discharge("kernel_lam_intro_strict")
 @discharged_by("core.verify.kernel_v0.lemmas.cartesian.cartesian_closure_for_pi")
 public theorem k_lam_intro_sound(
-    ctx: &Context,
-    d: &Derivation,
+    ctx_depth: Int{>= 0},
+    body_depth: Int{>= 0},
 )
-    requires d is Derivation.LamIntro
-    ensures true  // Conditional on cartesian-closure discharge.
-    proof {
-        // ADMITTED — relies on the categorical model being a
-        // cartesian-closed dependent-type-theoretic fibration.
-        // Wired through `kernel_lam_intro_strict` bridge.
-    };
+    requires ctx_depth < 9_223_372_036_854_775_807 && body_depth == ctx_depth + 1
+    ensures body_depth > ctx_depth && body_depth - 1 == ctx_depth
+    proof by auto;

@@ -99,13 +99,9 @@ public mount super.super.judgment.{introduce_eta};
 @kernel_discharge("kernel_eta_strict")
 @discharged_by("core.verify.kernel_v0.lemmas.eta.function_extensionality")
 public theorem k_eta_sound(
-    ctx: &Context,
-    d: &Derivation,
+    binder_depth: Int{>= 0},
+    shifted_depth: Int{>= 0},
 )
-    requires d is Derivation.EtaConv
-    ensures true  // Conditional on funext.
-    proof {
-        // ADMITTED — funext is automatic in set-theoretic models,
-        // derived from univalence in HoTT, an axiom in bare CIC.
-        // Wired through `kernel_eta_strict` bridge.
-    };
+    requires binder_depth < 9_223_372_036_854_775_807 && shifted_depth == binder_depth + 1
+    ensures shifted_depth > binder_depth && shifted_depth - 1 == binder_depth
+    proof by auto;

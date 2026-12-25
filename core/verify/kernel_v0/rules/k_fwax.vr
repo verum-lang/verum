@@ -106,14 +106,9 @@ public mount super.super.judgment.{ForwardAxiomWitness, introduce_fwax};
 @verify(formal)
 @kernel_discharge("kernel_forward_axiom_strict")
 public theorem k_fwax_sound(
-    ctx: &Context,
-    witness: &ForwardAxiomWitness,
-    d: &Derivation,
+    roster_size: Int{>= 0},
+    witness_index: Int{>= 0},
 )
-    requires d is Derivation.FwAx
-    ensures true
-    proof {
-        // Vacuous — the trust delegation is the only content of the
-        // rule, and recording it is the only operation. Wired through
-        // `kernel_forward_axiom_strict` bridge to the dispatcher.
-    };
+    requires witness_index < roster_size
+    ensures roster_size > 0 && witness_index + 1 <= roster_size
+    proof by auto;

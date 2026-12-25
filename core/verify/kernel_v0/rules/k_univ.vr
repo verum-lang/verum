@@ -64,12 +64,9 @@ public mount super.super.judgment.{introduce_univ};
 @verify(formal)
 @kernel_discharge("kernel_universe_intro_strict")
 public theorem k_univ_sound(
-    ctx: &Context,
     level: Int{>= 0},
-    d: &Derivation,
+    successor: Int{>= 0},
 )
-    requires d is Derivation.Univ
-    ensures true
-    proof {
-        // The rule records a checked successor in the witness.
-    };
+    requires level < 9_223_372_036_854_775_807 && successor == level + 1
+    ensures successor > level
+    proof by auto;

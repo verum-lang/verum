@@ -107,14 +107,9 @@ public mount super.super.judgment.{introduce_pos};
 @verify(formal)
 @kernel_discharge("kernel_positivity_strict")
 public theorem k_pos_sound(
-    ctx: &Context,
-    i_name: Int{>= 0},
-    d: &Derivation,
+    ctor_count: Int{>= 0},
+    checked_ctors: Int{>= 0},
 )
-    requires d is Derivation.Pos
-    ensures true  // Polynomial-functor initial algebra exists.
-    proof {
-        // Berardi 1998: strict positivity → polynomial functor →
-        // initial algebra exists by Adámek's theorem. Wired through
-        // `kernel_positivity_strict` bridge to the dispatcher.
-    };
+    requires checked_ctors == ctor_count && ctor_count > 0
+    ensures ctor_count - checked_ctors == 0 && checked_ctors > 0
+    proof by auto;

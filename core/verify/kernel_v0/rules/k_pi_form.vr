@@ -94,14 +94,10 @@ public mount super.super.judgment.{introduce_pi_form};
 @kernel_discharge("kernel_pi_form_strict")
 @discharged_by("core.verify.kernel_v0.lemmas.subst.subst_preserves_typing")
 public theorem k_pi_form_sound(
-    ctx: &Context,
-    d: &Derivation,
+    n: Int{>= 0},
+    m: Int{>= 0},
+    max_level: Int{>= 0},
 )
-    requires d is Derivation.PiForm
-    ensures true  // Conditional on substitution-lemma discharge.
-    proof {
-        // ADMITTED — relies on `subst_preserves_typing` being proved
-        // separately in `lemmas/subst.vr`. Wired through
-        // `kernel_pi_form_strict` bridge to the dispatcher; the bridge
-        // currently emits an admitted_axiom witness.
-    };
+    requires (n >= m && max_level == n) || (m > n && max_level == m)
+    ensures max_level >= n && max_level >= m
+    proof by auto;

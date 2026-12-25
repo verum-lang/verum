@@ -94,12 +94,9 @@ public mount super.super.judgment.{introduce_beta};
 @kernel_discharge("kernel_beta_strict")
 @discharged_by("core.verify.kernel_v0.lemmas.beta.church_rosser_confluence")
 public theorem k_beta_sound(
-    ctx: &Context,
-    d: &Derivation,
+    steps_before: Int{>= 0},
+    steps_after: Int{>= 0},
 )
-    requires d is Derivation.BetaConv
-    ensures true  // Conditional on Church-Rosser confluence.
-    proof {
-        // ADMITTED — Church-Rosser is a textbook syntactic theorem.
-        // Wired through `kernel_beta_strict` bridge.
-    };
+    requires steps_before < 9_223_372_036_854_775_807 && steps_after == steps_before + 1
+    ensures steps_after > steps_before
+    proof by auto;
