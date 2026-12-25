@@ -735,6 +735,23 @@ impl Attribute {
         }
     }
 
+    /// Both early routing and the persisted VBC declaration must recognize
+    /// the same device selector. A qualified path is not a device name.
+    pub fn targets_gpu(&self) -> bool {
+        use crate::{expr::ExprKind, literal::LiteralKind};
+        if !self.is_named("device") {
+            return false;
+        }
+        match self.args.as_ref().and_then(|args| args.first()).map(|e| &e.kind) {
+            Some(ExprKind::Path(path)) => path.as_ident()
+                .is_some_and(|ident| ident.as_str().eq_ignore_ascii_case("gpu")),
+            Some(ExprKind::Literal(lit)) => {
+                matches!(&lit.kind, LiteralKind::Text(name) if name.as_str().eq_ignore_ascii_case("gpu"))
+            }
+            _ => false,
+        }
+    }
+
     /// Check if this is a specific attribute by name.
     pub fn is_named(&self, name: &str) -> bool {
         self.name.as_str() == name

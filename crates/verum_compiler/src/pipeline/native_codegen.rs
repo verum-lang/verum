@@ -414,6 +414,22 @@ impl<'s> CompilationPipeline<'s> {
             target_settings.triple.as_str(), target_settings.cpu.as_str(), target_settings.features.as_str(),
         );
 
+        // Validate the requested device partition before consulting the
+        // host object cache or publishing any terminal output. The source
+        // scan sees only the entry file, VBC also sees imported kernels.
+        let gpu_required = self.session.language_features().gpu_enabled()
+            && !self.session.options().is_no_gpu()
+            && (self.session.options().has_gpu_kernels
+                || vbc_module.functions.iter().any(|func| func.is_gpu_only));
+        if gpu_required {
+            self.run_mlir_aot(&vbc_module, triple_str)
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "GPU compilation failed for @device(gpu) before native emission: {error:#}"
+                    )
+                })?;
+        }
+
         let platform = verum_codegen::link::Platform::from_triple(triple_str);
         let prebuilt_runtime = if self.session.options().emit_mode == crate::options::EmitMode::Binary
             && platform.is_some_and(|abi| abi.has_process_runtime())
@@ -566,24 +582,6 @@ impl<'s> CompilationPipeline<'s> {
                 start.elapsed().as_secs_f64()
             );
             return Ok(artifact);
-        }
-
-        // Terminal object/assembly requests and LLVM IR sidecars above are real
-        // host artifacts. Before linking an executable, require GPU compilation
-        // even on a host-object cache hit.
-        // The source scan covers the entry file only. Imported kernels are
-        // discoverable in the final merged VBC even when the entry has none.
-        let gpu_required = self.session.language_features().gpu_enabled()
-            && !self.session.options().is_no_gpu()
-            && (self.session.options().has_gpu_kernels
-                || vbc_module.functions.iter().any(|func| func.is_gpu_only));
-        if gpu_required {
-            self.run_mlir_aot(&vbc_module, triple_str)
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "GPU compilation failed for @device(gpu) before native linking: {error:#}"
-                    )
-                })?;
         }
 
         // Runtime: ALL runtime functions are pure LLVM IR

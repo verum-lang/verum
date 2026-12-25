@@ -392,7 +392,7 @@ impl VbcCodegen {
         }
         descriptor.optimization_hints = self.extract_optimization_hints(source);
         descriptor.is_test = self.propagate_test_attr && source.attributes.iter().any(|attribute| attribute.is_named("test"));
-        descriptor.is_gpu_only = Self::function_is_gpu_only(&source.attributes);
+        descriptor.is_gpu_only = source.attributes.iter().any(verum_ast::Attribute::targets_gpu);
         if info.is_async { descriptor.properties |= crate::types::PropertySet::ASYNC; }
         descriptor.intrinsic_name = info.intrinsic_name.as_ref().map(|name| StringId(self.intern_string(name)));
         for context in &info.contexts {

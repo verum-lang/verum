@@ -9,6 +9,45 @@ fn probe() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
+fn a_host_artifact_cannot_certify_an_invalid_device_backend() {
+    let (project, input) = probe();
+    fs::write(
+        &input,
+        "@device(gpu) fn kernel(a: Int) -> Int { a + 1 }\npublic fn main() -> Int { kernel(41) }\n",
+    )
+    .unwrap();
+    let artifact = project.path().join("terminal");
+    let emit = |mode: &str, selection: &str| {
+        Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(project.path())
+            .arg("build")
+            .arg(&input)
+            .args([mode, selection, "--gpu-backend", "unknown-device", "-o"])
+            .arg(&artifact)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    for mode in ["--emit-obj", "--emit-asm"] {
+        let cpu = emit(mode, "--no-gpu");
+        assert!(cpu.status.success(), "{mode}: {cpu:?}");
+        assert!(!fs::read(&artifact).unwrap().is_empty());
+        fs::write(&artifact, b"previous artifact").unwrap();
+        let gpu = emit(mode, "--gpu");
+        assert!(
+            gpu.status.code().is_some() && !gpu.status.success(),
+            "{mode}: {gpu:?}"
+        );
+        let message = String::from_utf8_lossy(&gpu.stderr);
+        assert!(
+            message.contains("Unknown GPU backend") && message.contains("unknown-device"),
+            "{mode}: {message}"
+        );
+        assert_eq!(fs::read(&artifact).unwrap(), b"previous artifact");
+    }
+}
+
+#[test]
 fn bad_pipeline_is_a_build_error_and_a_corrected_build_succeeds() {
     let (project, input) = probe();
     let assembly = input.with_extension("s");
