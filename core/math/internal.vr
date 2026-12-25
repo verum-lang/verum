@@ -83,7 +83,9 @@ implement Debug for ByteSpanError {
 
 // Check the entire range before any read or write. Subtraction is safe only
 // after start is known to be in [0, length]. Never add untrusted offsets.
-fn check_byte_span(argument: Text, length: Int, start: Int, count: Int) -> Result<(), ByteSpanError> {
+fn check_byte_span(argument: Text, length: Int, start: Int, count: Int) -> Result<(), ByteSpanError>
+    ensures result.is_ok() => (start >= 0 && start <= length && count >= 0 && count <= length - start)
+{
     if start < 0 || start > length || count < 0 || count > length - start {
         return Result.Err(ByteSpanError { argument, start, count, length });
     }

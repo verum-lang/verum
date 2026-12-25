@@ -293,34 +293,110 @@ impl RefinementReflectionRegistry {
     /// axiom block, suitable for direct injection into a solver
     /// context. Declarations precede axioms so that forward
     /// references resolve.
+    ///
+    /// Guarantees structural immunity against reflection-block
+    /// poisoning: if any single reflected axiom is ill-sorted under Z3,
+    /// that entry (and any callers that depend on it) is isolated and
+    /// excluded rather than rejecting the module's entire block.
     pub fn to_smtlib_block(&self) -> Text {
-        let mut out = String::new();
-        // Close the registry under its call graph and omit any open entry
-        // (T0489): a body naming a symbol the block never declares would
-        // make Z3 reject the *entire* block. Emitting only the closed
-        // subset makes that poisoning structurally impossible — one bad
-        // axiom degrades exactly one function, not the whole module.
-        let (dropped, _drops) = self.dropped_entry_names();
-        // Stable ordering so runs are deterministic for proof_stability.
-        let mut names: Vec<&Text> = self
+        let (mut dropped, _drops) = self.dropped_entry_names();
+        let candidate = self.render_smtlib_block(&dropped);
+        if candidate.is_empty() || Self::smtlib_block_valid(candidate.as_str()) {
+            return candidate;
+        }
+        // Slow fallback: isolate every entry whose defining axiom fails
+        // Z3 sort-checking so healthy module reflections stay intact.
+        let mut live: Vec<&Text> = self
             .by_name
             .keys()
             .filter(|n| !dropped.contains(n.as_str()))
             .collect();
-        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        live.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let mut changed = false;
+        for name in live {
+            let entry = &self.by_name[name];
+            if entry.body_smtlib.is_empty() {
+                continue;
+            }
+            // Test this entry's axiom against all live declarations (without
+            // other entries' axioms) so cross-entry calls resolve cleanly.
+            let probe = self.render_single_axiom_probe(&dropped, name);
+            if !Self::smtlib_block_valid(probe.as_str()) {
+                tracing::warn!(
+                    "refinement reflection: dropping ill-sorted axiom for `{}` to prevent block poisoning",
+                    name.as_str()
+                );
+                dropped.insert(name.as_str().to_string());
+                changed = true;
+            }
+        }
+        if !changed {
+            // None of the individual axioms failed on its own; drop all
+            // non-opaque bodies conservatively rather than returning a block
+            // Z3 refuses to parse.
+            for (name, entry) in self.by_name.iter() {
+                if !entry.body_smtlib.is_empty() {
+                    dropped.insert(name.as_str().to_string());
+                }
+            }
+            return self.render_smtlib_block(&dropped);
+        }
+        // Re-close under the call graph after removing ill-sorted entries.
+        let closed_dropped = self.close_dropped_set(dropped);
+        let filtered = self.render_smtlib_block(&closed_dropped);
+        if filtered.is_empty() || Self::smtlib_block_valid(filtered.as_str()) {
+            return filtered;
+        }
+        Text::new()
+    }
 
-        // Collect the variant-path constants (`path_K.A`) the reflected
-        // bodies reference. They are declared below, after the sorts
-        // they name, and BEFORE the function declarations so Z3's
-        // `from_string` can resolve them. The block is injected before
-        // the goal side builds the same constant, so declaring here
-        // first means the goal's `new_const` reuses this symbol — which
-        // is only true if both sides give it the same SORT, hence
-        // `path_const_sort`. A BTreeSet keeps the emission order
-        // deterministic for proof_stability.
+    fn smtlib_block_valid(block: &str) -> bool {
+        let solver = z3::Solver::new();
+        solver.load_smtlib2(block).is_ok()
+    }
+
+    fn close_dropped_set(
+        &self,
+        initial_dropped: std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        use std::collections::BTreeSet;
+        let mut live: BTreeSet<String> = self
+            .by_name
+            .keys()
+            .map(|n| n.as_str().to_string())
+            .filter(|n| !initial_dropped.contains(n))
+            .collect();
+        let mut dropped = initial_dropped;
+        loop {
+            let mut newly_dropped: Vec<String> = Vec::new();
+            for f in self.by_name.values() {
+                let name = f.name.as_str();
+                if !live.contains(name) {
+                    continue;
+                }
+                if Self::first_undeclared_symbol(f, &live).is_some() {
+                    newly_dropped.push(name.to_string());
+                }
+            }
+            if newly_dropped.is_empty() {
+                break;
+            }
+            for name in newly_dropped {
+                live.remove(&name);
+                dropped.insert(name);
+            }
+        }
+        dropped
+    }
+
+    fn render_preamble_and_decls(
+        &self,
+        names: &[&Text],
+        out: &mut String,
+    ) {
         let mut path_consts: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        for n in &names {
+        for n in names {
             for tok in self.by_name[*n]
                 .body_smtlib
                 .as_str()
@@ -330,19 +406,8 @@ impl RefinementReflectionRegistry {
                 path_consts.insert(tok.to_string());
             }
         }
-        // Auxiliary declarations the live entries depend on — opaque
-        // type sorts and member-projection symbols — deduplicated
-        // across entries, `declare-sort` lines strictly before the
-        // `declare-fun` lines that use them (lexicographic order
-        // would emit uses first: "(declare-fun" < "(declare-sort").
-        //
-        // A variant type named ONLY by a `path_K.A` constant has no
-        // entry here, so its sort is added to the same set rather than
-        // emitted separately: `declare-sort` twice for one name makes
-        // Z3 reject the whole block, which is the failure this fix
-        // exists to remove, not a new way to cause it.
         let mut aux: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for n in &names {
+        for n in names {
             for d in self.by_name[*n].aux_decls.iter() {
                 aux.insert(d.as_str().to_string());
             }
@@ -364,8 +429,6 @@ impl RefinementReflectionRegistry {
             out.push_str(d);
             out.push('\n');
         }
-        // Constants after the declarations — every sort they name is
-        // declared by now.
         for pc in &path_consts {
             out.push_str("(declare-const ");
             out.push_str(pc);
@@ -373,18 +436,48 @@ impl RefinementReflectionRegistry {
             out.push_str(&self.path_const_sort(pc));
             out.push_str(")\n");
         }
-        // AUXILIARY FACTS last of the auxiliaries: a discriminant axiom
-        // ties `Verum!is!K!A` to `path_K.A`, so it can only be asserted
-        // once that constant exists.
         for d in aux.iter().filter(|d| d.starts_with("(assert")) {
             out.push_str(d);
             out.push('\n');
         }
-
-        for n in &names {
+        for n in names {
             out.push_str(self.by_name[*n].to_smtlib_decl().as_str());
             out.push('\n');
         }
+    }
+
+    fn render_single_axiom_probe(
+        &self,
+        dropped: &std::collections::BTreeSet<String>,
+        target: &Text,
+    ) -> Text {
+        let mut names: Vec<&Text> = self
+            .by_name
+            .keys()
+            .filter(|n| !dropped.contains(n.as_str()))
+            .collect();
+        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let mut out = String::new();
+        self.render_preamble_and_decls(&names, &mut out);
+        let ax = self.by_name[target].to_smtlib_axiom();
+        if !ax.is_empty() {
+            out.push_str(ax.as_str());
+            out.push('\n');
+        }
+        Text::from(out)
+    }
+
+    fn render_smtlib_block(&self, dropped: &std::collections::BTreeSet<String>) -> Text {
+        let mut out = String::new();
+        // Stable ordering so runs are deterministic for proof_stability.
+        let mut names: Vec<&Text> = self
+            .by_name
+            .keys()
+            .filter(|n| !dropped.contains(n.as_str()))
+            .collect();
+        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
+        self.render_preamble_and_decls(&names, &mut out);
         for n in &names {
             // Opaque entries answer the empty Text here; pushing it
             // would leave a blank line, which is harmless, but the

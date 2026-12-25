@@ -404,42 +404,56 @@ fn payload_arm(
 
     // The bound names, in order.
     // Named fields can appear in any order. The registry records only
-    // positional sorts, so no record-to-position mapping is available.
-    let verum_ast::pattern::VariantPatternData::Tuple(bound) = data else {
-        return Err(decline("record payload requires a checked field mapping"));
-    };
-    if bound.len() != payload_sorts.len() {
-        return Err(decline("payload pattern with the wrong number of bindings"));
-    }
-
+    // positional sorts, so no record-to-position mapping is available
+    // when a field is bound to an identifier. When every field pattern
+    // is a wildcard (e.g. `OqClosed { closing_reference: _ }`), zero
+    // payload bindings are extracted and only the constructor
+    // discriminant is needed.
     let scrut_sort = crate::solver_symbols::opaque_sort(&scrut_type);
     note_sort(aux, &scrut_sort);
 
-    // Each binding becomes a projection application, substituted into
-    // the arm's body before translation.
     let mut substituted = body.clone();
-    let mut projections = verum_common::Map::new();
-    for (i, pat) in bound.iter().enumerate() {
-        let name = match &pat.kind {
-            PatternKind::Ident { name, by_ref: false, mutable: false, subpattern: None } => {
-                if projections.contains_key(&name.as_str()) {
-                    return Err(decline("duplicate match payload binding"));
-                }
-                name.as_str()
+    match data {
+        verum_ast::pattern::VariantPatternData::Tuple(bound) => {
+            if bound.len() != payload_sorts.len() {
+                return Err(decline("payload pattern with the wrong number of bindings"));
             }
-            PatternKind::Wildcard => continue,
-            _ => return Err(decline("payload pattern binding a non-identifier")),
-        };
-        let proj = crate::solver_symbols::payload(&scrut_type, ctor, i);
-        note_decl(
-            aux,
-            format!("(declare-fun {} ({}) {})", proj, scrut_sort, payload_sorts[i]),
-        );
-        note_sort(aux, &payload_sorts[i]);
-        projections.insert(name, Text::from(format!("({proj} {scrut_smt})")));
-    }
-    if !projections.is_empty() {
-        substitute_projections(&mut substituted, &projections)?;
+            // Each binding becomes a projection application, substituted into
+            // the arm's body before translation.
+            let mut projections = verum_common::Map::new();
+            for (i, pat) in bound.iter().enumerate() {
+                let name = match &pat.kind {
+                    PatternKind::Ident { name, by_ref: false, mutable: false, subpattern: None } => {
+                        if projections.contains_key(&name.as_str()) {
+                            return Err(decline("duplicate match payload binding"));
+                        }
+                        name.as_str()
+                    }
+                    PatternKind::Wildcard => continue,
+                    _ => return Err(decline("payload pattern binding a non-identifier")),
+                };
+                let proj = crate::solver_symbols::payload(&scrut_type, ctor, i);
+                note_decl(
+                    aux,
+                    format!("(declare-fun {} ({}) {})", proj, scrut_sort, payload_sorts[i]),
+                );
+                note_sort(aux, &payload_sorts[i]);
+                projections.insert(name, Text::from(format!("({proj} {scrut_smt})")));
+            }
+            if !projections.is_empty() {
+                substitute_projections(&mut substituted, &projections)?;
+            }
+        }
+        verum_ast::pattern::VariantPatternData::Record { fields, .. } => {
+            let all_wildcards = fields.iter().all(|fp| {
+                fp.pattern
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.kind, PatternKind::Wildcard))
+            });
+            if !all_wildcards {
+                return Err(decline("record payload requires a checked field mapping"));
+            }
+        }
     }
 
     let disc = crate::solver_symbols::discriminant(&scrut_type, ctor);
@@ -699,6 +713,18 @@ pub fn expr_to_smtlib_env(
         }
 
         ExprKind::Call { func, args, .. } => {
+            // Higher-order calls through a function-typed formal parameter
+            // (e.g. `tactic_fn(state)`) cannot be emitted as first-order
+            // SMT-LIB applications `(tactic_fn state)`: in SMT-LIB a bound
+            // variable of sort `Verum!Function` is not a function symbol.
+            if let ExprKind::Path(p) = &func.kind
+                && let Some(id) = p.as_ident()
+                && env.bindings.contains_key(id.as_str())
+            {
+                return Err(SmtTranslateError::UnsupportedExpr {
+                    description: format!("higher-order parameter call `{}`", id.as_str()),
+                });
+            }
             // Function spelling alone does not confer built-in semantics.
             // Keep calls intact so declared signatures and reflected bodies
             // determine their meaning in the proof engine.
@@ -1933,6 +1959,28 @@ pub fn try_reflect_function_with_env(
     // Gate: must not have context requirements (impure).
     if !func.contexts.is_empty() {
         return decline("declares contexts, so its result may depend on injected state");
+    }
+
+    // Gate: polymorphic functions whose return type is an unresolved bare type
+    // parameter (e.g. `absurd<A>(v: Void) -> A { v }`) cannot be given a single
+    // monomorphic SMT-LIB return sort without producing sort-mismatch axioms
+    // (`Verum!Void` vs `Int`). Decline cleanly before signature emission.
+    if !func.generics.is_empty() {
+        let type_param_names: std::collections::HashSet<&str> = func
+            .generics
+            .iter()
+            .filter_map(|gp| match &gp.kind {
+                verum_ast::ty::GenericParamKind::Type { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let verum_common::Maybe::Some(ret_ty) = &func.return_type
+            && let verum_ast::ty::TypeKind::Path(p) = &ret_ty.kind
+            && let Some(id) = p.as_ident()
+            && type_param_names.contains(id.as_str())
+        {
+            return decline("polymorphic bare type-parameter return sort");
+        }
     }
 
     // Gate: must have a body.

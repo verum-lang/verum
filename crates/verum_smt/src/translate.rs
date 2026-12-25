@@ -1544,6 +1544,59 @@ impl<'ctx> Translator<'ctx> {
                         Ok(Dynamic::from_ast(&updated_var))
                     }
 
+                    // Result / Maybe discriminant predicates. Paired with
+                    // constructor axioms queued by `Result.Ok` / `Result.Err`
+                    // / `Maybe.Some` / `Maybe.None`, this discharges
+                    // `ensures result.is_ok() => P` without assuming it.
+                    "is_ok" | "is_err" | "is_some" | "is_none" if args.is_empty() => {
+                        let recv = self.translate_expr(receiver)?;
+                        let sort = recv.get_sort();
+                        let bool_sort = Sort::bool();
+                        let pred = FuncDecl::new(method_name, &[&sort], &bool_sort);
+                        let app = pred.apply(&[&recv]);
+                        if matches!(method_name, "is_ok" | "is_err") {
+                            let ok_f = FuncDecl::new("is_ok", &[&sort], &bool_sort);
+                            let err_f = FuncDecl::new("is_err", &[&sort], &bool_sort);
+                            if let (Some(ok_b), Some(err_b)) = (
+                                ok_f.apply(&[&recv]).as_bool(),
+                                err_f.apply(&[&recv]).as_bool(),
+                            ) {
+                                self.pending_axioms
+                                    .borrow_mut()
+                                    .push(ok_b.iff(&err_b.not()));
+                            }
+                        } else {
+                            let some_f = FuncDecl::new("is_some", &[&sort], &bool_sort);
+                            let none_f = FuncDecl::new("is_none", &[&sort], &bool_sort);
+                            if let (Some(some_b), Some(none_b)) = (
+                                some_f.apply(&[&recv]).as_bool(),
+                                none_f.apply(&[&recv]).as_bool(),
+                            ) {
+                                self.pending_axioms
+                                    .borrow_mut()
+                                    .push(some_b.iff(&none_b.not()));
+                            }
+                        }
+                        Ok(app)
+                    }
+
+                    // Qualified Result / Maybe constructor calls parsed as
+                    // `MethodCall` (e.g. `Result.Ok(())`, `Result.Err(err)`).
+                    "Ok" | "Err" | "Some"
+                        if args.len() == 1
+                            && matches!(
+                                &receiver.kind,
+                                ExprKind::Path(p)
+                                    if p.as_ident().is_some_and(|id| {
+                                        (id.as_str() == "Result"
+                                            && matches!(method_name, "Ok" | "Err"))
+                                            || (id.as_str() == "Maybe" && method_name == "Some")
+                                    })
+                            ) =>
+                    {
+                        Ok(self.translate_result_or_maybe_ctor(method_name, &args[0]))
+                    }
+
                     _ => Err(TranslationError::UnsupportedFunction(Text::from(format!(
                         "method: {}",
                         method_name
@@ -1745,7 +1798,7 @@ impl<'ctx> Translator<'ctx> {
         {
             let result = cond_bool.ite(&then_real, &else_real);
             Ok(Dynamic::from_ast(&result))
-        } else if then_value.as_float().is_some() && then_value.get_sort() == else_value.get_sort() {
+        } else if then_value.get_sort() == else_value.get_sort() {
             Ok(cond_bool.ite(&then_value, &else_value))
         } else {
             Err(TranslationError::TypeMismatch(
@@ -2672,6 +2725,20 @@ impl<'ctx> Translator<'ctx> {
                  sorts rather than Verum types (T0956)",
             ))),
 
+            // CBGR reference and dereference operators are logically
+            // transparent in refinement verification: memory-safety tiers
+            // (`&T`, `&checked T`, `&unsafe T`, `*x`) do not change the
+            // underlying logical value.
+            verum_ast::UnOp::Deref
+            | verum_ast::UnOp::Ref
+            | verum_ast::UnOp::RefMut
+            | verum_ast::UnOp::RefChecked
+            | verum_ast::UnOp::RefCheckedMut
+            | verum_ast::UnOp::RefUnsafe
+            | verum_ast::UnOp::RefUnsafeMut
+            | verum_ast::UnOp::Own
+            | verum_ast::UnOp::OwnMut => Ok(expr_z3),
+
             _ => Err(TranslationError::UnsupportedOp(Text::from(format!(
                 "{:?}",
                 op
@@ -2828,8 +2895,94 @@ impl<'ctx> Translator<'ctx> {
         Ok(Bool::and(&[&not_nan, &not_inf]))
     }
 
+    /// Canonical SMT representation + discriminant axioms for `Result.Ok(x)`,
+    /// `Result.Err(x)`, and `Maybe.Some(x)`.
+    fn translate_result_or_maybe_ctor(&self, ctor: &str, payload: &Expr) -> Dynamic {
+        let key = format!(
+            "ctor_{}_{}",
+            ctor,
+            verum_ast::pretty::format_expr(strip_paren(payload))
+        );
+        let val = Int::new_const(key.as_str());
+        let dyn_val = Dynamic::from_ast(&val);
+        let int_sort = Sort::int();
+        let bool_sort = Sort::bool();
+        match ctor {
+            "Ok" => {
+                let ok_f = FuncDecl::new("is_ok", &[&int_sort], &bool_sort);
+                let err_f = FuncDecl::new("is_err", &[&int_sort], &bool_sort);
+                if let Some(b) = ok_f.apply(&[&dyn_val]).as_bool() {
+                    self.pending_axioms.borrow_mut().push(b);
+                }
+                if let Some(b) = err_f.apply(&[&dyn_val]).as_bool() {
+                    self.pending_axioms.borrow_mut().push(b.not());
+                }
+            }
+            "Err" => {
+                let ok_f = FuncDecl::new("is_ok", &[&int_sort], &bool_sort);
+                let err_f = FuncDecl::new("is_err", &[&int_sort], &bool_sort);
+                if let Some(b) = ok_f.apply(&[&dyn_val]).as_bool() {
+                    self.pending_axioms.borrow_mut().push(b.not());
+                }
+                if let Some(b) = err_f.apply(&[&dyn_val]).as_bool() {
+                    self.pending_axioms.borrow_mut().push(b);
+                }
+            }
+            "Some" => {
+                let some_f = FuncDecl::new("is_some", &[&int_sort], &bool_sort);
+                let none_f = FuncDecl::new("is_none", &[&int_sort], &bool_sort);
+                if let Some(b) = some_f.apply(&[&dyn_val]).as_bool() {
+                    self.pending_axioms.borrow_mut().push(b);
+                }
+                if let Some(b) = none_f.apply(&[&dyn_val]).as_bool() {
+                    self.pending_axioms.borrow_mut().push(b.not());
+                }
+            }
+            _ => {}
+        }
+        dyn_val
+    }
+
     /// Translate a function call to Z3.
     fn translate_call(&self, func: &Expr, args: &[Expr]) -> Result<Dynamic, TranslationError> {
+        // Qualified constructor calls parsed as `Field` (`Result.Ok(x)`, `Result.Err(x)`, `Maybe.Some(x)`).
+        if args.len() == 1 {
+            match &func.kind {
+                ExprKind::Field { expr: recv, field }
+                    if matches!(
+                        &recv.kind,
+                        ExprKind::Path(p)
+                            if p.as_ident().is_some_and(|id| {
+                                (id.as_str() == "Result"
+                                    && matches!(field.as_str(), "Ok" | "Err"))
+                                    || (id.as_str() == "Maybe" && field.as_str() == "Some")
+                            })
+                    ) =>
+                {
+                    return Ok(self.translate_result_or_maybe_ctor(field.as_str(), &args[0]));
+                }
+                ExprKind::Path(p) if p.segments.len() == 2 => {
+                    if let (
+                        verum_ast::PathSegment::Name(head),
+                        verum_ast::PathSegment::Name(ctor),
+                    ) = (&p.segments[0], &p.segments[1])
+                        && ((head.as_str() == "Result"
+                            && matches!(ctor.as_str(), "Ok" | "Err"))
+                            || (head.as_str() == "Maybe" && ctor.as_str() == "Some"))
+                    {
+                        return Ok(self.translate_result_or_maybe_ctor(ctor.as_str(), &args[0]));
+                    }
+                }
+                ExprKind::Path(p)
+                    if p.as_ident()
+                        .is_some_and(|id| matches!(id.as_str(), "Ok" | "Err" | "Some")) =>
+                {
+                    let ctor = p.as_ident().unwrap().as_str();
+                    return Ok(self.translate_result_or_maybe_ctor(ctor, &args[0]));
+                }
+                _ => {}
+            }
+        }
         // Handle known functions
         if let ExprKind::Path(path) = &func.kind {
             if let Some(ident) = path.as_ident() {

@@ -23,6 +23,7 @@ type Bindings = BTreeMap<String, Value>;
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum Value {
     Word(BV),
+    Unsigned(BV, u32),
     Truth(Bool),
     Record(String, Rc<Bindings>),
     // Keep immutable borrows distinct from values. Only projection and
@@ -33,7 +34,7 @@ enum Value {
 impl Value {
     fn scalar_ast(&self) -> Option<&dyn Ast> {
         match self {
-            Self::Word(value) => Some(value),
+            Self::Word(value) | Self::Unsigned(value, _) => Some(value),
             Self::Truth(value) => Some(value),
             Self::Record(..) | Self::SharedRecord(..) => None,
         }
@@ -46,21 +47,44 @@ impl Value {
         }
     }
 
+    fn unsigned_type_width(ty: &Type) -> Option<u32> {
+        match &ty.kind {
+            TypeKind::Path(path) => match path.as_ident()?.as_str() {
+                "Byte" | "UInt8" | "U8" => Some(8),
+                "UInt16" | "U16" => Some(16),
+                "UInt32" | "U32" => Some(32),
+                "UInt64" | "U64" => Some(64),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn has_type(&self, ty: &Type) -> bool {
+        self.has_type_with_self(ty, None)
+    }
+
+    fn has_type_with_self(&self, ty: &Type, self_record: Option<&str>) -> bool {
         match (&ty.kind, self) {
             (TypeKind::Int, Self::Word(_)) | (TypeKind::Bool, Self::Truth(_)) => true,
-            (TypeKind::Path(path), Self::Record(name, _)) => {
-                path.as_ident().is_some_and(|id| id.as_str() == name)
-            }
+            (_, Self::Unsigned(_, width)) => Self::unsigned_type_width(ty) == Some(*width),
+            (TypeKind::Path(path), Self::Record(name, _)) => path.as_ident().is_some_and(|id| {
+                id.as_str() == name
+                    || (id.as_str() == "Self" && self_record.is_some_and(|s| s == name))
+            }),
             (
                 TypeKind::Reference {
                     mutable: false,
                     inner,
                 },
                 Self::SharedRecord(name, _),
-            ) => {
-                matches!(&inner.kind, TypeKind::Path(path) if path.as_ident().is_some_and(|id| id.as_str() == name))
-            }
+            ) => match &inner.kind {
+                TypeKind::Path(path) => path.as_ident().is_some_and(|id| {
+                    id.as_str() == name
+                        || (id.as_str() == "Self" && self_record.is_some_and(|s| s == name))
+                }),
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -68,6 +92,9 @@ impl Value {
     fn conditional(guard: &Bool, yes: Self, no: Self) -> Maybe<Self> {
         match (yes, no) {
             (Self::Word(a), Self::Word(b)) => Some(Self::Word(guard.ite(&a, &b))),
+            (Self::Unsigned(a, wa), Self::Unsigned(b, wb)) if wa == wb => {
+                Some(Self::Unsigned(guard.ite(&a, &b), wa))
+            }
             (Self::Truth(a), Self::Truth(b)) => Some(Self::Truth(guard.ite(&a, &b))),
             (Self::Record(ty, a), Self::Record(other, b)) if ty == other && a.len() == b.len() => {
                 let mut fields = Bindings::new();
@@ -75,6 +102,9 @@ impl Value {
                     // Constructor support is limited to flat scalar records.
                     let value = match (left, b.get(name)?) {
                         (Self::Word(x), Self::Word(y)) => Self::Word(guard.ite(x, y)),
+                        (Self::Unsigned(x, wx), Self::Unsigned(y, wy)) if wx == wy => {
+                            Self::Unsigned(guard.ite(x, y), *wx)
+                        }
                         (Self::Truth(x), Self::Truth(y)) => Self::Truth(guard.ite(x, y)),
                         _ => return None,
                     };
@@ -132,6 +162,9 @@ fn specialize(scope: &Bindings, hypotheses: &[Bool]) -> Bindings {
             .map(|(name, value)| {
                 let value = match value {
                     Value::Word(w) => Value::Word(known.get(w).unwrap_or(w).clone()),
+                    Value::Unsigned(w, width) => {
+                        Value::Unsigned(known.get(w).unwrap_or(w).clone(), *width)
+                    }
                     Value::Record(ty, fields) => {
                         Value::Record(ty.clone(), Rc::new(narrowed(fields, known)))
                     }
@@ -453,6 +486,12 @@ impl Encoding<'_> {
                 value
             }
             TypeKind::Path(path) => {
+                if let Some(width) = Value::unsigned_type_width(ty) {
+                    self.has_words = true;
+                    let value = Value::Unsigned(BV::fresh_const(name, width), width);
+                    self.inputs.insert(name.to_owned(), value.clone());
+                    return Some(value);
+                }
                 let head = path.as_ident()?.as_str();
                 let mut found = self
                     .module?
@@ -543,6 +582,18 @@ impl Encoding<'_> {
                     _ => return word_arithmetic(op, &a, &b).map(Value::Word),
                 }
             }
+            (Value::Unsigned(a, wa), Value::Unsigned(b, wb)) if wa == wb => match op {
+                BinOp::BitAnd => return Some(Value::Unsigned(a.bvand(&b), wa)),
+                BinOp::BitOr => return Some(Value::Unsigned(a.bvor(&b), wa)),
+                BinOp::BitXor => return Some(Value::Unsigned(a.bvxor(&b), wa)),
+                BinOp::Eq => a.eq(&b),
+                BinOp::Ne => a.eq(&b).not(),
+                BinOp::Lt => a.bvult(&b),
+                BinOp::Le => a.bvule(&b),
+                BinOp::Gt => a.bvugt(&b),
+                BinOp::Ge => a.bvuge(&b),
+                _ => return None,
+            },
             (Value::Truth(a), Value::Truth(b)) => match op {
                 BinOp::Imply => a.implies(&b),
                 BinOp::Iff | BinOp::Eq => a.iff(&b),
@@ -640,16 +691,54 @@ impl Encoding<'_> {
         match &expr.kind {
             ExprKind::Literal(lit) => match &lit.kind {
                 LiteralKind::Bool(b) => Some(Value::Truth(Bool::from_bool(*b))),
-                LiteralKind::Int(n) if n.suffix.is_none() => {
-                    self.has_words = true;
-                    Some(Value::Word(BV::from_i64(
-                        i64::try_from(n.value).ok()?,
-                        i64::BITS,
-                    )))
-                }
+                LiteralKind::Int(n) => match n.suffix {
+                    None => {
+                        self.has_words = true;
+                        Some(Value::Word(BV::from_i64(
+                            i64::try_from(n.value).ok()?,
+                            i64::BITS,
+                        )))
+                    }
+                    Some(verum_ast::literal::IntSuffix::U8) => {
+                        self.has_words = true;
+                        Some(Value::Unsigned(
+                            BV::from_u64(u64::from(u8::try_from(n.value).ok()?), 8),
+                            8,
+                        ))
+                    }
+                    Some(verum_ast::literal::IntSuffix::U16) => {
+                        self.has_words = true;
+                        Some(Value::Unsigned(
+                            BV::from_u64(u64::from(u16::try_from(n.value).ok()?), 16),
+                            16,
+                        ))
+                    }
+                    Some(verum_ast::literal::IntSuffix::U32) => {
+                        self.has_words = true;
+                        Some(Value::Unsigned(
+                            BV::from_u64(u64::from(u32::try_from(n.value).ok()?), 32),
+                            32,
+                        ))
+                    }
+                    Some(verum_ast::literal::IntSuffix::U64) => {
+                        self.has_words = true;
+                        Some(Value::Unsigned(
+                            BV::from_u64(u64::try_from(n.value).ok()?, 64),
+                            64,
+                        ))
+                    }
+                    _ => None,
+                },
                 _ => None,
             },
-            ExprKind::Path(path) => scope.get(path.as_ident()?.as_str()).cloned(),
+            ExprKind::Path(path) => {
+                if path.segments.len() == 1
+                    && matches!(path.segments[0], verum_ast::PathSegment::SelfValue)
+                {
+                    return scope.get("self").cloned();
+                }
+                scope.get(path.as_ident()?.as_str()).cloned()
+            }
             ExprKind::Record {
                 path,
                 fields,
@@ -767,10 +856,8 @@ impl Encoding<'_> {
                     });
                 let (item, f) = found.next()?;
                 if found.next().is_some()
-                    || !item.attributes.is_empty()
                     || expr.resolved_call_target.is_some()
                     || !f.generics.is_empty()
-                    || !f.attributes.is_empty()
                     || f.is_meta
                     || f.is_async
                     || f.is_generator
@@ -787,6 +874,50 @@ impl Encoding<'_> {
                     || f.meta_where_clause.is_some()
                     || f.params.len() != args.len()
                 {
+                    return None;
+                }
+                // Exact total-bitvector semantics for bodyless `@intrinsic("llvm.ctpop.i64")`.
+                if f.body.is_none() {
+                    let is_ctpop_i64 = item
+                        .attributes
+                        .iter()
+                        .chain(f.attributes.iter())
+                        .any(|attr| {
+                            attr.name.as_str() == "intrinsic"
+                                && attr.args.as_ref().is_some_and(|a| {
+                                    a.len() == 1
+                                        && matches!(
+                                            &a[0].kind,
+                                            ExprKind::Literal(lit)
+                                                if matches!(
+                                                    &lit.kind,
+                                                    LiteralKind::Text(
+                                                        verum_ast::literal::StringLit::Regular(s)
+                                                    ) if s.as_str() == "llvm.ctpop.i64"
+                                                )
+                                        )
+                                })
+                        });
+                    if is_ctpop_i64
+                        && args.len() == 1
+                        && f.return_type
+                            .as_ref()
+                            .is_some_and(|rt| Value::unsigned_type_width(rt) == Some(32))
+                    {
+                        let Value::Unsigned(x, 64) = self.value(&args[0], scope, next)? else {
+                            return None;
+                        };
+                        let mut acc = BV::from_u64(0, 32);
+                        for bit in 0..64u32 {
+                            acc = acc.bvadd(&x.extract(bit, bit).zero_ext(31));
+                        }
+                        self.has_words = true;
+                        self.expanded_call = true;
+                        return Some(Value::Unsigned(acc, 32));
+                    }
+                    return None;
+                }
+                if !item.attributes.is_empty() || !f.attributes.is_empty() {
                     return None;
                 }
                 let mut locals = Bindings::new();
@@ -832,6 +963,122 @@ impl Encoding<'_> {
                 if self.obligations.len() == before {
                     self.calls.insert(key, result.clone());
                 }
+                Some(result)
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                type_args,
+                args,
+            } if type_args.is_empty() => {
+                let recv_val = self.value(receiver, scope, next)?;
+                let (record_name, fields) = match &recv_val {
+                    Value::Record(n, f) | Value::SharedRecord(n, f) => (n.clone(), f.clone()),
+                    _ => return None,
+                };
+                let method_name = method.as_str();
+                // Locate the unique matching non-generic impl method for `record_name`.
+                let mut matches = Vec::new();
+                for item in &self.module?.items {
+                    let ItemKind::Impl(imp) = &item.kind else {
+                        continue;
+                    };
+                    if !imp.generics.is_empty()
+                        || imp.generic_where_clause.is_some()
+                        || imp.meta_where_clause.is_some()
+                    {
+                        continue;
+                    }
+                    let target_ty = match &imp.kind {
+                        verum_ast::decl::ImplKind::Inherent(ty) => ty,
+                        verum_ast::decl::ImplKind::Protocol { for_type, .. } => for_type,
+                    };
+                    let matches_target = matches!(
+                        &target_ty.kind,
+                        TypeKind::Path(p) if p.as_ident().is_some_and(|id| id.as_str() == record_name)
+                    );
+                    if !matches_target {
+                        continue;
+                    }
+                    for ii in &imp.items {
+                        if let verum_ast::decl::ImplItemKind::Function(f) = &ii.kind
+                            && f.name.as_str() == method_name
+                        {
+                            matches.push(f);
+                        }
+                    }
+                }
+                if matches.len() != 1 {
+                    return None;
+                }
+                let f = matches[0];
+                if !f.generics.is_empty()
+                    || !f.attributes.is_empty()
+                    || f.is_meta
+                    || f.is_async
+                    || f.is_generator
+                    || f.is_cofix
+                    || f.is_unsafe
+                    || f.is_variadic
+                    || f.extern_abi.is_some()
+                    || f.std_attr.is_some()
+                    || !f.contexts.is_empty()
+                    || f.throws_clause.is_some()
+                    || !f.requires.is_empty()
+                    || !f.ensures.is_empty()
+                    || f.generic_where_clause.is_some()
+                    || f.meta_where_clause.is_some()
+                {
+                    return None;
+                }
+                let (self_param, rest_params) = f.params.split_first()?;
+                let self_val = match &self_param.kind {
+                    FunctionParamKind::SelfRef
+                    | FunctionParamKind::SelfRefChecked
+                    | FunctionParamKind::SelfRefUnsafe => {
+                        Value::SharedRecord(record_name.clone(), fields)
+                    }
+                    FunctionParamKind::SelfValue => Value::Record(record_name.clone(), fields),
+                    _ => return None,
+                };
+                if rest_params.len() != args.len() {
+                    return None;
+                }
+                let mut locals = Bindings::new();
+                locals.insert("self".to_owned(), self_val);
+                for (param, arg) in rest_params.iter().zip(args) {
+                    let (pname, pty) = parameter(param)?;
+                    if !param.attributes.is_empty()
+                        || !matches!(
+                            param.kind,
+                            FunctionParamKind::Regular {
+                                default_value: None,
+                                ..
+                            }
+                        )
+                    {
+                        return None;
+                    }
+                    let val = self.value(arg, scope, next)?;
+                    if !val.has_type_with_self(pty, Some(record_name.as_str())) {
+                        return None;
+                    }
+                    if locals.insert(pname.to_owned(), val).is_some() {
+                        return None;
+                    }
+                }
+                let result = match f.body.as_ref()? {
+                    FunctionBody::Expr(e) => self.value(e, &locals, next)?,
+                    FunctionBody::Block(b) => self.block(b, &locals, next)?,
+                    _ => return None,
+                };
+                if matches!(result, Value::SharedRecord(..)) {
+                    return None;
+                }
+                if !result.has_type_with_self(f.return_type.as_ref()?, Some(record_name.as_str())) {
+                    return None;
+                }
+                self.expanded_call = true;
                 Some(result)
             }
             _ => None,
@@ -1098,6 +1345,7 @@ fn check_source(
                     let model = model.as_ref()?;
                     let text = match value {
                         Value::Word(w) => (model.eval(w, true)?.as_u64()? as i64).to_string(),
+                        Value::Unsigned(w, _) => model.eval(w, true)?.as_u64()?.to_string(),
                         Value::Truth(b) => model.eval(b, true)?.as_bool()?.to_string(),
                         Value::Record(..) | Value::SharedRecord(..) => return None,
                     };

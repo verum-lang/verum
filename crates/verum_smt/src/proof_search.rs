@@ -2702,13 +2702,18 @@ impl ProofSearchEngine {
     /// Parses lemma into its logical structure:
     /// - `P` => ([], P)
     /// - `P => Q` => ([P], Q)
+    /// - `(!P) || Q` => ([P], Q) (classical disjunction equivalent emitted by
+    ///   desugared `requires P ensures Q` axioms)
     /// - `P => Q => R` => ([P, Q], R)
     fn extract_lemma_structure(lemma: &Expr) -> (List<Expr>, Expr) {
         let mut premises = List::new();
         let mut current = lemma;
 
-        // Walk down implication chain
-        loop {
+        // Walk down implication chain (bounded for safety)
+        for _ in 0..64 {
+            while let ExprKind::Paren(inner) = &current.kind {
+                current = inner;
+            }
             match &current.kind {
                 ExprKind::Binary {
                     op: BinOp::Imply,
@@ -2717,6 +2722,30 @@ impl ProofSearchEngine {
                 } => {
                     premises.push((**left).clone());
                     current = right;
+                }
+                ExprKind::Binary {
+                    op: BinOp::Or,
+                    left,
+                    right,
+                } => {
+                    let mut lhs = left.as_ref();
+                    while let ExprKind::Paren(inner) = &lhs.kind {
+                        lhs = inner;
+                    }
+                    if let ExprKind::Unary {
+                        op: verum_ast::UnOp::Not,
+                        expr: inner_premise,
+                    } = &lhs.kind
+                    {
+                        let mut p = inner_premise.as_ref();
+                        while let ExprKind::Paren(inner) = &p.kind {
+                            p = inner;
+                        }
+                        premises.push(p.clone());
+                        current = right;
+                    } else {
+                        break;
+                    }
                 }
                 _ => break,
             }

@@ -115,22 +115,73 @@ enum CubicalNorm {
     /// `sym(p)` — reverses a path; `sym(refl(x)) ↦ refl(x)`.
     Sym(Box<CubicalNorm>),
 
-    /// `trans(p, q)` — opaque path composition.
+    /// `sym(a, b, p)` — 3-argument typed path inversion from `core.math.hott`.
+    Sym3 {
+        from: Box<CubicalNorm>,
+        to: Box<CubicalNorm>,
+        path: Box<CubicalNorm>,
+    },
+
+    /// `trans(p, q)` — path composition.
     Trans(Box<CubicalNorm>, Box<CubicalNorm>),
 
-    /// `ua(e)` — univalence path; `ua(id_equiv) ↦ refl(Type)`.
+    /// `trans(a, b, c, p, q)` / `concat(a, b, c, p, q)` — 5-argument typed path composition.
+    Trans5 {
+        a: Box<CubicalNorm>,
+        b: Box<CubicalNorm>,
+        c: Box<CubicalNorm>,
+        p: Box<CubicalNorm>,
+        q: Box<CubicalNorm>,
+    },
+
+    /// `ap(f, a, b, p)` — action of a function on a path.
+    Ap {
+        func: Box<CubicalNorm>,
+        a: Box<CubicalNorm>,
+        b: Box<CubicalNorm>,
+        path: Box<CubicalNorm>,
+    },
+
+    /// `equiv_id<A>()` — identity equivalence on `A`.
+    IdEquiv(Box<CubicalNorm>),
+
+    /// `ua(e)` — univalence path; `ua(id_equiv) ↦ refl(Type)`, `ua(equiv_id<A>()) ↦ refl(A)`.
     Ua(Box<CubicalNorm>),
 
-    /// `e.fwd(x)` — forward action of equivalence (output of transport-ua).
+    /// `e.fwd(x)` / `e.forward(x)` — forward action of equivalence.
     EquivFwd {
         equiv: Box<CubicalNorm>,
         value: Box<CubicalNorm>,
     },
 
-    /// `e.bwd(x)` — backward action of equivalence (output of transport-sym-ua).
+    /// `e.bwd(x)` / `e.proof.inverse(x)` — backward action of equivalence.
     EquivBwd {
         equiv: Box<CubicalNorm>,
         value: Box<CubicalNorm>,
+    },
+
+    /// Interval De Morgan reversal `rev(i)`.
+    Rev(Box<CubicalNorm>),
+
+    /// Interval De Morgan meet `meet(i, j)`.
+    Meet(Box<CubicalNorm>, Box<CubicalNorm>),
+
+    /// Interval De Morgan join `join(i, j)`.
+    Join(Box<CubicalNorm>, Box<CubicalNorm>),
+
+    /// Function application `f(x)` preserved structurally for `ap` functoriality.
+    App(Box<CubicalNorm>, Box<CubicalNorm>),
+
+    /// Constant closure `|_| body` (parameter unused in body).
+    ConstClosure(Box<CubicalNorm>),
+
+    /// Identity closure `|x| x`.
+    IdClosure,
+
+    /// Composition closure `|x| g(f(x))`.
+    ComposeClosure {
+        outer: Box<CubicalNorm>,
+        inner: Box<CubicalNorm>,
     },
 }
 
@@ -159,11 +210,30 @@ impl CubicalNorm {
 
             CubicalNorm::Refl(x) => CubicalNorm::Refl(Box::new(x.subst(dim, endpoint))),
             CubicalNorm::Sym(p) => CubicalNorm::Sym(Box::new(p.subst(dim, endpoint))),
+            CubicalNorm::Sym3 { from, to, path } => CubicalNorm::Sym3 {
+                from: Box::new(from.subst(dim, endpoint)),
+                to: Box::new(to.subst(dim, endpoint)),
+                path: Box::new(path.subst(dim, endpoint)),
+            },
             CubicalNorm::Ua(e) => CubicalNorm::Ua(Box::new(e.subst(dim, endpoint))),
+            CubicalNorm::IdEquiv(a) => CubicalNorm::IdEquiv(Box::new(a.subst(dim, endpoint))),
             CubicalNorm::Trans(p, q) => CubicalNorm::Trans(
                 Box::new(p.subst(dim, endpoint)),
                 Box::new(q.subst(dim, endpoint)),
             ),
+            CubicalNorm::Trans5 { a, b, c, p, q } => CubicalNorm::Trans5 {
+                a: Box::new(a.subst(dim, endpoint)),
+                b: Box::new(b.subst(dim, endpoint)),
+                c: Box::new(c.subst(dim, endpoint)),
+                p: Box::new(p.subst(dim, endpoint)),
+                q: Box::new(q.subst(dim, endpoint)),
+            },
+            CubicalNorm::Ap { func, a, b, path } => CubicalNorm::Ap {
+                func: Box::new(func.subst(dim, endpoint)),
+                a: Box::new(a.subst(dim, endpoint)),
+                b: Box::new(b.subst(dim, endpoint)),
+                path: Box::new(path.subst(dim, endpoint)),
+            },
             CubicalNorm::Transport { line, value } => CubicalNorm::Transport {
                 line: Box::new(line.subst(dim, endpoint)),
                 value: Box::new(value.subst(dim, endpoint)),
@@ -184,98 +254,392 @@ impl CubicalNorm {
                 equiv: Box::new(equiv.subst(dim, endpoint)),
                 value: Box::new(value.subst(dim, endpoint)),
             },
+            CubicalNorm::Rev(i) => CubicalNorm::Rev(Box::new(i.subst(dim, endpoint))),
+            CubicalNorm::Meet(i, j) => CubicalNorm::Meet(
+                Box::new(i.subst(dim, endpoint)),
+                Box::new(j.subst(dim, endpoint)),
+            ),
+            CubicalNorm::Join(i, j) => CubicalNorm::Join(
+                Box::new(i.subst(dim, endpoint)),
+                Box::new(j.subst(dim, endpoint)),
+            ),
+            CubicalNorm::App(f, x) => CubicalNorm::App(
+                Box::new(f.subst(dim, endpoint)),
+                Box::new(x.subst(dim, endpoint)),
+            ),
+            CubicalNorm::ConstClosure(c) => {
+                CubicalNorm::ConstClosure(Box::new(c.subst(dim, endpoint)))
+            }
+            CubicalNorm::IdClosure => CubicalNorm::IdClosure,
+            CubicalNorm::ComposeClosure { outer, inner } => CubicalNorm::ComposeClosure {
+                outer: Box::new(outer.subst(dim, endpoint)),
+                inner: Box::new(inner.subst(dim, endpoint)),
+            },
         }
     }
 
-    /// Reduce to Weak Head Normal Form.
-    ///
-    /// Applies the five core cubical reduction rules (identical to
-    /// `verum_types::cubical::CubicalTerm::whnf`):
-    ///
-    /// 1. `transport(refl, x) ↦ x`
-    /// 2. `transport(ua(e), x) ↦ e.fwd(x)`
-    /// 3. `transport(sym(ua(e)), x) ↦ e.bwd(x)`
-    /// 4. `hcomp(base, refl(sides)) ↦ base`
-    /// 5. `(λi. body) @ endpoint ↦ body[i := endpoint]`
-    /// 6. `refl(x) @ _ ↦ x`
-    /// 7. `sym(refl(x)) ↦ refl(x)`
-    /// 8. `ua(id_equiv) ↦ refl(Type)`
+    /// Reduce to normal form with bounded step depth (no unbounded recursion).
     fn whnf(self) -> CubicalNorm {
+        self.whnf_bounded(0)
+    }
+
+    fn whnf_bounded(self, depth: usize) -> CubicalNorm {
+        const MAX_DEPTH: usize = 64;
+        if depth >= MAX_DEPTH {
+            return self;
+        }
+        let next = depth + 1;
         match self {
-            // Rule 1: transport(refl, x) ↦ x
-            CubicalNorm::Transport { line, value }
-                if matches!(line.as_ref(), CubicalNorm::Refl(_)) =>
-            {
-                value.whnf()
-            }
-
-            // Rule 2: transport(ua(e), x) ↦ e.fwd(x)
-            CubicalNorm::Transport { line, value }
-                if matches!(line.as_ref(), CubicalNorm::Ua(_)) =>
-            {
-                let equiv = match *line {
-                    CubicalNorm::Ua(e) => e,
-                    _ => unreachable!(),
-                };
-                CubicalNorm::EquivFwd {
-                    equiv,
-                    value: Box::new(value.whnf()),
-                }
-            }
-
-            // Rule 3: transport(sym(ua(e)), x) ↦ e.bwd(x)
-            CubicalNorm::Transport { line, value }
-                if matches!(
-                    line.as_ref(),
-                    CubicalNorm::Sym(inner)
-                        if matches!(inner.as_ref(), CubicalNorm::Ua(_))
-                ) =>
-            {
-                let equiv = match *line {
-                    CubicalNorm::Sym(boxed) => match *boxed {
-                        CubicalNorm::Ua(e) => e,
-                        _ => unreachable!(),
+            // Transport rules: reduce line and value first, then fire β/functorial rules.
+            CubicalNorm::Transport { line, value } => {
+                let line = line.whnf_bounded(next);
+                let value = value.whnf_bounded(next);
+                match line {
+                    // Rule 1: transport(refl, x) ↦ x
+                    CubicalNorm::Refl(_) => value,
+                    // Rule 2: transport(ua(e), x) ↦ e.fwd(x)
+                    CubicalNorm::Ua(equiv) => CubicalNorm::EquivFwd {
+                        equiv,
+                        value: Box::new(value),
                     },
-                    _ => unreachable!(),
-                };
-                CubicalNorm::EquivBwd {
-                    equiv,
-                    value: Box::new(value.whnf()),
+                    // Rule 3: transport(sym(ua(e)), x) ↦ e.bwd(x)
+                    CubicalNorm::Sym(inner) => match *inner {
+                        CubicalNorm::Ua(equiv) => CubicalNorm::EquivBwd {
+                            equiv,
+                            value: Box::new(value),
+                        },
+                        other => CubicalNorm::Transport {
+                            line: Box::new(CubicalNorm::Sym(Box::new(other))),
+                            value: Box::new(value),
+                        },
+                    },
+                    CubicalNorm::Sym3 { from, to, path } => match *path {
+                        CubicalNorm::Ua(equiv) => CubicalNorm::EquivBwd {
+                            equiv,
+                            value: Box::new(value),
+                        },
+                        other => CubicalNorm::Transport {
+                            line: Box::new(CubicalNorm::Sym3 {
+                                from,
+                                to,
+                                path: Box::new(other),
+                            }),
+                            value: Box::new(value),
+                        },
+                    },
+                    // Transport functoriality along ap(B, trans(p, q)):
+                    // transport(trans(p', q'), x) ↦ transport(q', transport(p', x))
+                    CubicalNorm::Trans5 { p, q, .. } | CubicalNorm::Trans(p, q) => {
+                        let first = CubicalNorm::Transport {
+                            line: p,
+                            value: Box::new(value),
+                        }
+                        .whnf_bounded(next);
+                        CubicalNorm::Transport {
+                            line: q,
+                            value: Box::new(first),
+                        }
+                        .whnf_bounded(next)
+                    }
+                    other => CubicalNorm::Transport {
+                        line: Box::new(other),
+                        value: Box::new(value),
+                    },
                 }
             }
 
-            // Rule 4: hcomp(base, refl(sides)) ↦ base
-            CubicalNorm::Hcomp { base, sides }
-                if matches!(sides.as_ref(), CubicalNorm::Refl(_)) =>
-            {
-                base.whnf()
+            // Rule 4: hcomp(base, refl(sides)) ↦ base, and hcomp with constant closure sides ↦ base
+            CubicalNorm::Hcomp { base, sides } => {
+                let base = base.whnf_bounded(next);
+                let sides = sides.whnf_bounded(next);
+                match sides {
+                    CubicalNorm::Refl(_) => base,
+                    CubicalNorm::ConstClosure(c) if *c == base => base,
+                    other => CubicalNorm::Hcomp {
+                        base: Box::new(base),
+                        sides: Box::new(other),
+                    },
+                }
             }
 
             // Rule 5+6: path-app β and refl-app
-            CubicalNorm::PathApp { path, at } => match (*path, *at) {
-                (CubicalNorm::PathLambda { dim, body }, CubicalNorm::Endpoint(ep)) => {
-                    body.subst(dim.as_str(), ep).whnf()
+            CubicalNorm::PathApp { path, at } => {
+                let path = path.whnf_bounded(next);
+                let at = at.whnf_bounded(next);
+                match (path, at) {
+                    (CubicalNorm::PathLambda { dim, body }, CubicalNorm::Endpoint(ep)) => {
+                        body.subst(dim.as_str(), ep).whnf_bounded(next)
+                    }
+                    (CubicalNorm::Refl(x), _) => x.whnf_bounded(next),
+                    (path, at) => CubicalNorm::PathApp {
+                        path: Box::new(path),
+                        at: Box::new(at),
+                    },
                 }
-                (CubicalNorm::Refl(x), _) => x.whnf(),
-                (path, at) => CubicalNorm::PathApp {
-                    path: Box::new(path),
-                    at: Box::new(at),
-                },
-            },
-
-            // Rule 7: sym(refl(x)) ↦ refl(x)
-            CubicalNorm::Sym(inner) if matches!(inner.as_ref(), CubicalNorm::Refl(_)) => {
-                inner.whnf()
             }
 
-            // Rule 8: ua(id_equiv) ↦ refl(Type)
-            CubicalNorm::Ua(inner)
-                if matches!(
-                    inner.as_ref(),
-                    CubicalNorm::Atom(v) if v.as_str() == "id_equiv"
-                ) =>
-            {
-                CubicalNorm::Refl(Box::new(CubicalNorm::Atom(Text::from("Type"))))
+            // Rule 7: sym(refl(x)) ↦ refl(x), sym(sym(p)) ↦ p
+            CubicalNorm::Sym(inner) => match inner.whnf_bounded(next) {
+                CubicalNorm::Refl(x) => CubicalNorm::Refl(x),
+                CubicalNorm::Sym(p) => *p,
+                other => CubicalNorm::Sym(Box::new(other)),
+            },
+
+            CubicalNorm::Sym3 { from, to, path } => {
+                let from = from.whnf_bounded(next);
+                let to = to.whnf_bounded(next);
+                match path.whnf_bounded(next) {
+                    CubicalNorm::Refl(x) => CubicalNorm::Refl(x),
+                    CubicalNorm::Sym3 {
+                        from: inner_from,
+                        to: inner_to,
+                        path: inner_p,
+                    } if *inner_from == to && *inner_to == from => *inner_p,
+                    other => CubicalNorm::Sym3 {
+                        from: Box::new(from),
+                        to: Box::new(to),
+                        path: Box::new(other),
+                    },
+                }
+            }
+
+            // Groupoid laws for 5-arg typed `trans(a, b, c, p, q)`:
+            // - Left unit:  trans(a, a, b, refl(a), p) ↦ p
+            // - Right unit: trans(a, b, b, p, refl(b)) ↦ p
+            // - Left inv:   trans(b, a, b, sym(a, b, p), p) ↦ refl(b)
+            // - Right inv:  trans(a, b, a, p, sym(a, b, p)) ↦ refl(a)
+            // - Assoc:      trans(a, c, d, trans(a, b, c, p, q), r)
+            //                ↦ trans(a, b, d, p, trans(b, c, d, q, r))
+            CubicalNorm::Trans5 { a, b, c, p, q } => {
+                let a = a.whnf_bounded(next);
+                let b = b.whnf_bounded(next);
+                let c = c.whnf_bounded(next);
+                let p = p.whnf_bounded(next);
+                let q = q.whnf_bounded(next);
+                // Left identity
+                if let CubicalNorm::Refl(x) = &p
+                    && **x == a
+                    && a == b
+                {
+                    return q;
+                }
+                // Right identity
+                if let CubicalNorm::Refl(x) = &q
+                    && **x == c
+                    && b == c
+                {
+                    return p;
+                }
+                // Left inverse: trans(b, a, b, sym(a, b, p), p) == refl(b)
+                // Here `sym(sf, st, sp)` goes from `st` (`a` param of trans) to `sf` (`b` param of trans),
+                // and `q == sp` goes from `sf` (`b`) back to `st` (`c == a`).
+                if let CubicalNorm::Sym3 {
+                    from: sf,
+                    to: st,
+                    path: sp,
+                } = &p
+                    && **sf == b
+                    && **st == a
+                    && a == c
+                    && **sp == q
+                {
+                    return CubicalNorm::Refl(Box::new(c));
+                }
+                // Right inverse: trans(a, b, a, p, sym(a, b, p)) == refl(a)
+                if let CubicalNorm::Sym3 {
+                    from: sf,
+                    to: st,
+                    path: sp,
+                } = &q
+                    && **sf == a
+                    && **st == b
+                    && a == c
+                    && **sp == p
+                {
+                    return CubicalNorm::Refl(Box::new(a));
+                }
+                // Right-associate nested Trans5 on the left
+                if let CubicalNorm::Trans5 {
+                    a: la,
+                    b: lb,
+                    c: lc,
+                    p: lp,
+                    q: lq,
+                } = &p
+                    && **la == a
+                    && **lc == b
+                {
+                    let inner_right = CubicalNorm::Trans5 {
+                        a: lb.clone(),
+                        b: Box::new(b),
+                        c: Box::new(c.clone()),
+                        p: lq.clone(),
+                        q: Box::new(q),
+                    }
+                    .whnf_bounded(next);
+                    return CubicalNorm::Trans5 {
+                        a: Box::new(a),
+                        b: lb.clone(),
+                        c: Box::new(c),
+                        p: lp.clone(),
+                        q: Box::new(inner_right),
+                    }
+                    .whnf_bounded(next);
+                }
+                CubicalNorm::Trans5 {
+                    a: Box::new(a),
+                    b: Box::new(b),
+                    c: Box::new(c),
+                    p: Box::new(p),
+                    q: Box::new(q),
+                }
+            }
+
+            // Functoriality of `ap(f, a, b, p)`
+            CubicalNorm::Ap { func, a, b, path } => {
+                let func = func.whnf_bounded(next);
+                let a = a.whnf_bounded(next);
+                let b = b.whnf_bounded(next);
+                let path = path.whnf_bounded(next);
+                match (&func, &path) {
+                    // ap(|_| c, a, b, p) ↦ refl(c)
+                    (CubicalNorm::ConstClosure(c), _) => CubicalNorm::Refl(c.clone()),
+                    // ap(|x| x, a, b, p) ↦ p
+                    (CubicalNorm::IdClosure, _) => path,
+                    // ap(f, a, a, refl(a)) ↦ refl(f(a))
+                    (_, CubicalNorm::Refl(x)) => {
+                        CubicalNorm::Refl(Box::new(CubicalNorm::App(
+                            Box::new(func),
+                            x.clone(),
+                        )))
+                    }
+                    // ap(|x| g(f(x)), a, b, p) ↦ ap(g, f(a), f(b), ap(f, a, b, p))
+                    (CubicalNorm::ComposeClosure { outer, inner }, _) => {
+                        let inner_ap = CubicalNorm::Ap {
+                            func: inner.clone(),
+                            a: Box::new(a.clone()),
+                            b: Box::new(b.clone()),
+                            path: Box::new(path),
+                        }
+                        .whnf_bounded(next);
+                        CubicalNorm::Ap {
+                            func: outer.clone(),
+                            a: Box::new(CubicalNorm::App(inner.clone(), Box::new(a))),
+                            b: Box::new(CubicalNorm::App(inner.clone(), Box::new(b))),
+                            path: Box::new(inner_ap),
+                        }
+                        .whnf_bounded(next)
+                    }
+                    // ap(f, a, c, trans(a, b, c, p, q)) ↦ trans(f(a), f(b), f(c), ap(f, a, b, p), ap(f, b, c, q))
+                    (_, CubicalNorm::Trans5 { a: ta, b: tb, c: tc, p, q }) => {
+                        let fa = CubicalNorm::App(Box::new(func.clone()), ta.clone());
+                        let fb = CubicalNorm::App(Box::new(func.clone()), tb.clone());
+                        let fc = CubicalNorm::App(Box::new(func.clone()), tc.clone());
+                        let ap_p = CubicalNorm::Ap {
+                            func: Box::new(func.clone()),
+                            a: ta.clone(),
+                            b: tb.clone(),
+                            path: p.clone(),
+                        }
+                        .whnf_bounded(next);
+                        let ap_q = CubicalNorm::Ap {
+                            func: Box::new(func),
+                            a: tb.clone(),
+                            b: tc.clone(),
+                            path: q.clone(),
+                        }
+                        .whnf_bounded(next);
+                        CubicalNorm::Trans5 {
+                            a: Box::new(fa),
+                            b: Box::new(fb),
+                            c: Box::new(fc),
+                            p: Box::new(ap_p),
+                            q: Box::new(ap_q),
+                        }
+                        .whnf_bounded(next)
+                    }
+                    // ap(f, b, a, sym(a, b, p)) ↦ sym(f(a), f(b), ap(f, a, b, p))
+                    (_, CubicalNorm::Sym3 { from, to, path: inner_p }) => {
+                        let f_from = CubicalNorm::App(Box::new(func.clone()), from.clone());
+                        let f_to = CubicalNorm::App(Box::new(func.clone()), to.clone());
+                        let ap_inner = CubicalNorm::Ap {
+                            func: Box::new(func),
+                            a: from.clone(),
+                            b: to.clone(),
+                            path: inner_p.clone(),
+                        }
+                        .whnf_bounded(next);
+                        CubicalNorm::Sym3 {
+                            from: Box::new(f_from),
+                            to: Box::new(f_to),
+                            path: Box::new(ap_inner),
+                        }
+                        .whnf_bounded(next)
+                    }
+                    _ => CubicalNorm::Ap {
+                        func: Box::new(func),
+                        a: Box::new(a),
+                        b: Box::new(b),
+                        path: Box::new(path),
+                    },
+                }
+            }
+
+            // Rule 8: ua(id_equiv) ↦ refl(Type), ua(equiv_id<A>()) ↦ refl(A)
+            CubicalNorm::Ua(inner) => match inner.whnf_bounded(next) {
+                CubicalNorm::Atom(v) if v.as_str() == "id_equiv" => {
+                    CubicalNorm::Refl(Box::new(CubicalNorm::Atom(Text::from("Type"))))
+                }
+                CubicalNorm::IdEquiv(a) => CubicalNorm::Refl(a),
+                other => CubicalNorm::Ua(Box::new(other)),
+            },
+
+            // De Morgan interval algebra (NNF: push `rev` inward to leaves)
+            CubicalNorm::Rev(inner) => match inner.whnf_bounded(next) {
+                CubicalNorm::Endpoint(IEndpoint::I0) => CubicalNorm::Endpoint(IEndpoint::I1),
+                CubicalNorm::Endpoint(IEndpoint::I1) => CubicalNorm::Endpoint(IEndpoint::I0),
+                CubicalNorm::Rev(x) => *x,
+                CubicalNorm::Meet(a, b) => CubicalNorm::Join(
+                    Box::new(CubicalNorm::Rev(a).whnf_bounded(next)),
+                    Box::new(CubicalNorm::Rev(b).whnf_bounded(next)),
+                )
+                .whnf_bounded(next),
+                CubicalNorm::Join(a, b) => CubicalNorm::Meet(
+                    Box::new(CubicalNorm::Rev(a).whnf_bounded(next)),
+                    Box::new(CubicalNorm::Rev(b).whnf_bounded(next)),
+                )
+                .whnf_bounded(next),
+                other => CubicalNorm::Rev(Box::new(other)),
+            },
+
+            CubicalNorm::Meet(a, b) => {
+                let a = a.whnf_bounded(next);
+                let b = b.whnf_bounded(next);
+                match (&a, &b) {
+                    (CubicalNorm::Endpoint(IEndpoint::I0), _)
+                    | (_, CubicalNorm::Endpoint(IEndpoint::I0)) => {
+                        CubicalNorm::Endpoint(IEndpoint::I0)
+                    }
+                    (CubicalNorm::Endpoint(IEndpoint::I1), _) => b,
+                    (_, CubicalNorm::Endpoint(IEndpoint::I1)) => a,
+                    _ if a == b => a,
+                    _ => CubicalNorm::Meet(Box::new(a), Box::new(b)),
+                }
+            }
+
+            CubicalNorm::Join(a, b) => {
+                let a = a.whnf_bounded(next);
+                let b = b.whnf_bounded(next);
+                match (&a, &b) {
+                    (CubicalNorm::Endpoint(IEndpoint::I1), _)
+                    | (_, CubicalNorm::Endpoint(IEndpoint::I1)) => {
+                        CubicalNorm::Endpoint(IEndpoint::I1)
+                    }
+                    (CubicalNorm::Endpoint(IEndpoint::I0), _) => b,
+                    (_, CubicalNorm::Endpoint(IEndpoint::I0)) => a,
+                    _ if a == b => a,
+                    _ => CubicalNorm::Join(Box::new(a), Box::new(b)),
+                }
             }
 
             other => other,
@@ -338,8 +702,95 @@ fn expr_to_cubical_norm(expr: &Expr) -> CubicalNorm {
         // Parenthesised expression — transparent
         ExprKind::Paren(inner) => expr_to_cubical_norm(inner),
 
+        // Closures recognized for `hcomp` constant walls and `ap` laws
+        ExprKind::Closure { params, body, .. } if params.len() == 1 => {
+            let param_name = match &params[0].pattern.kind {
+                verum_ast::PatternKind::Ident { name, .. } => Some(name.as_str()),
+                verum_ast::PatternKind::Wildcard => None,
+                _ => None,
+            };
+            let mut inner = body.as_ref();
+            while let ExprKind::Block(b) = &inner.kind {
+                if b.stmts.is_empty()
+                    && let verum_common::Maybe::Some(tail) = &b.expr
+                {
+                    inner = tail;
+                } else {
+                    break;
+                }
+            }
+            // |x| x
+            if let Some(pname) = param_name
+                && let ExprKind::Path(p) = &inner.kind
+                && p.as_ident().is_some_and(|id| id.as_str() == pname)
+            {
+                return CubicalNorm::IdClosure;
+            }
+            // |x| g(f(x))
+            if let Some(pname) = param_name
+                && let ExprKind::Call {
+                    func: outer_fn,
+                    args: outer_args,
+                    ..
+                } = &inner.kind
+                && outer_args.len() == 1
+                && let ExprKind::Call {
+                    func: inner_fn,
+                    args: inner_args,
+                    ..
+                } = &outer_args[0].kind
+                && inner_args.len() == 1
+                && let ExprKind::Path(arg_p) = &inner_args[0].kind
+                && arg_p.as_ident().is_some_and(|id| id.as_str() == pname)
+                && !expr_mentions_ident(outer_fn, pname, 0)
+                && !expr_mentions_ident(inner_fn, pname, 0)
+            {
+                return CubicalNorm::ComposeClosure {
+                    outer: Box::new(expr_to_cubical_norm(outer_fn)),
+                    inner: Box::new(expr_to_cubical_norm(inner_fn)),
+                };
+            }
+            // |_| c or |_i| c where parameter does not occur free in body
+            let unused = match param_name {
+                None => true,
+                Some(pname) => !expr_mentions_ident(inner, pname, 0),
+            };
+            if unused {
+                return CubicalNorm::ConstClosure(Box::new(expr_to_cubical_norm(inner)));
+            }
+            CubicalNorm::Atom(Text::from(format!("{:?}", expr.kind)))
+        }
+
         // Function call: recognise cubical builtins by name + arity
-        ExprKind::Call { func, args, .. } => {
+        ExprKind::Call {
+            func,
+            type_args,
+            args,
+        } => {
+            // Check field-call forms like `e.forward(x)` and `e.proof.inverse(y)`
+            if args.len() == 1
+                && let ExprKind::Field { expr: recv, field } = &func.kind
+            {
+                if field.as_str() == "forward" || field.as_str() == "fwd" {
+                    return CubicalNorm::EquivFwd {
+                        equiv: Box::new(expr_to_cubical_norm(recv)),
+                        value: Box::new(expr_to_cubical_norm(&args[0])),
+                    };
+                }
+                if field.as_str() == "inverse" || field.as_str() == "bwd" {
+                    let equiv_expr = match &recv.kind {
+                        ExprKind::Field {
+                            expr: owner,
+                            field: f2,
+                        } if f2.as_str() == "proof" => owner.as_ref(),
+                        _ => recv.as_ref(),
+                    };
+                    return CubicalNorm::EquivBwd {
+                        equiv: Box::new(expr_to_cubical_norm(equiv_expr)),
+                        value: Box::new(expr_to_cubical_norm(&args[0])),
+                    };
+                }
+            }
             let head = func_head_name(func);
             match (head.as_deref(), args.len()) {
                 (Some("refl"), 1) => CubicalNorm::Refl(Box::new(expr_to_cubical_norm(&args[0]))),
@@ -351,12 +802,64 @@ fn expr_to_cubical_norm(expr: &Expr) -> CubicalNorm {
                     base: Box::new(expr_to_cubical_norm(&args[0])),
                     sides: Box::new(expr_to_cubical_norm(&args[1])),
                 },
+                // 3-arg `hcomp(phi, walls, base)` from `core.math.hott`:
+                // when `phi == i0` (empty face), reduces directly to `base`.
+                (Some("hcomp"), 3) => {
+                    let phi = expr_to_cubical_norm(&args[0]);
+                    let walls = expr_to_cubical_norm(&args[1]);
+                    let base = expr_to_cubical_norm(&args[2]);
+                    if phi == CubicalNorm::Endpoint(IEndpoint::I0) {
+                        base
+                    } else {
+                        CubicalNorm::Hcomp {
+                            base: Box::new(base),
+                            sides: Box::new(walls),
+                        }
+                    }
+                }
                 (Some("sym"), 1) => CubicalNorm::Sym(Box::new(expr_to_cubical_norm(&args[0]))),
-                (Some("trans"), 2) => CubicalNorm::Trans(
+                (Some("sym"), 3) => CubicalNorm::Sym3 {
+                    from: Box::new(expr_to_cubical_norm(&args[0])),
+                    to: Box::new(expr_to_cubical_norm(&args[1])),
+                    path: Box::new(expr_to_cubical_norm(&args[2])),
+                },
+                (Some("trans") | Some("concat"), 2) => CubicalNorm::Trans(
                     Box::new(expr_to_cubical_norm(&args[0])),
                     Box::new(expr_to_cubical_norm(&args[1])),
                 ),
+                (Some("trans") | Some("concat"), 5) => CubicalNorm::Trans5 {
+                    a: Box::new(expr_to_cubical_norm(&args[0])),
+                    b: Box::new(expr_to_cubical_norm(&args[1])),
+                    c: Box::new(expr_to_cubical_norm(&args[2])),
+                    p: Box::new(expr_to_cubical_norm(&args[3])),
+                    q: Box::new(expr_to_cubical_norm(&args[4])),
+                },
+                (Some("ap"), 4) => CubicalNorm::Ap {
+                    func: Box::new(expr_to_cubical_norm(&args[0])),
+                    a: Box::new(expr_to_cubical_norm(&args[1])),
+                    b: Box::new(expr_to_cubical_norm(&args[2])),
+                    path: Box::new(expr_to_cubical_norm(&args[3])),
+                },
                 (Some("ua"), 1) => CubicalNorm::Ua(Box::new(expr_to_cubical_norm(&args[0]))),
+                (Some("equiv_id"), 0) => {
+                    let ty_atom = type_args
+                        .first()
+                        .and_then(|ta| match ta {
+                            verum_ast::ty::GenericArg::Type(t) => Some(type_to_cubical_atom(t)),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| CubicalNorm::Atom(Text::from("Type")));
+                    CubicalNorm::IdEquiv(Box::new(ty_atom))
+                }
+                (Some("rev"), 1) => CubicalNorm::Rev(Box::new(expr_to_cubical_norm(&args[0]))),
+                (Some("meet"), 2) => CubicalNorm::Meet(
+                    Box::new(expr_to_cubical_norm(&args[0])),
+                    Box::new(expr_to_cubical_norm(&args[1])),
+                ),
+                (Some("join"), 2) => CubicalNorm::Join(
+                    Box::new(expr_to_cubical_norm(&args[0])),
+                    Box::new(expr_to_cubical_norm(&args[1])),
+                ),
                 (Some("path_lam"), 2) => {
                     // path_lam(dim_name_as_string, body_expr)
                     let dim_name = match &args[0].kind {
@@ -376,6 +879,10 @@ fn expr_to_cubical_norm(expr: &Expr) -> CubicalNorm {
                     path: Box::new(expr_to_cubical_norm(&args[0])),
                     at: Box::new(expr_to_cubical_norm(&args[1])),
                 },
+                (_, 1) => CubicalNorm::App(
+                    Box::new(expr_to_cubical_norm(func)),
+                    Box::new(expr_to_cubical_norm(&args[0])),
+                ),
                 _ => {
                     // Unknown call — represent opaquely
                     let display = format!("{:?}", expr.kind);
@@ -384,7 +891,7 @@ fn expr_to_cubical_norm(expr: &Expr) -> CubicalNorm {
             }
         }
 
-        // Method call: p.trans(q)
+        // Method call: p.trans(q), e.forward(x), e.proof.inverse(y)
         ExprKind::MethodCall {
             receiver,
             method,
@@ -394,6 +901,34 @@ fn expr_to_cubical_norm(expr: &Expr) -> CubicalNorm {
             Box::new(expr_to_cubical_norm(receiver)),
             Box::new(expr_to_cubical_norm(&args[0])),
         ),
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if (method.as_str() == "forward" || method.as_str() == "fwd") && args.len() == 1 => {
+            CubicalNorm::EquivFwd {
+                equiv: Box::new(expr_to_cubical_norm(receiver)),
+                value: Box::new(expr_to_cubical_norm(&args[0])),
+            }
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if (method.as_str() == "inverse" || method.as_str() == "bwd") && args.len() == 1 => {
+            let equiv_expr = match &receiver.kind {
+                ExprKind::Field { expr: owner, field } if field.as_str() == "proof" => {
+                    owner.as_ref()
+                }
+                _ => receiver.as_ref(),
+            };
+            CubicalNorm::EquivBwd {
+                equiv: Box::new(expr_to_cubical_norm(equiv_expr)),
+                value: Box::new(expr_to_cubical_norm(&args[0])),
+            }
+        }
 
         // Index operator: used as path application syntax `path[endpoint]`
         ExprKind::Index { expr: base, index } => CubicalNorm::PathApp {
@@ -406,6 +941,50 @@ fn expr_to_cubical_norm(expr: &Expr) -> CubicalNorm {
             let display = format!("{:?}", expr.kind);
             CubicalNorm::Atom(Text::from(display))
         }
+    }
+}
+
+/// Bounded structural check for whether an AST expression mentions identifier `name`.
+fn expr_mentions_ident(expr: &Expr, name: &str, depth: usize) -> bool {
+    if depth >= 32 {
+        return true;
+    }
+    let next = depth + 1;
+    match &expr.kind {
+        ExprKind::Path(p) => p.as_ident().is_some_and(|id| id.as_str() == name),
+        ExprKind::Paren(inner) | ExprKind::Unary { expr: inner, .. } => {
+            expr_mentions_ident(inner, name, next)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr_mentions_ident(left, name, next) || expr_mentions_ident(right, name, next)
+        }
+        ExprKind::Call { func, args, .. } => {
+            expr_mentions_ident(func, name, next)
+                || args.iter().any(|a| expr_mentions_ident(a, name, next))
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_mentions_ident(receiver, name, next)
+                || args.iter().any(|a| expr_mentions_ident(a, name, next))
+        }
+        ExprKind::Field { expr: inner, .. } => expr_mentions_ident(inner, name, next),
+        ExprKind::Block(b) => {
+            b.expr
+                .as_ref()
+                .is_some_and(|e| expr_mentions_ident(e, name, next))
+                || !b.stmts.is_empty()
+        }
+        ExprKind::Literal(_) => false,
+        _ => true,
+    }
+}
+
+fn type_to_cubical_atom(ty: &verum_ast::Type) -> CubicalNorm {
+    match &ty.kind {
+        verum_ast::TypeKind::Path(p) => match p.as_ident() {
+            verum_common::Maybe::Some(id) => CubicalNorm::Atom(Text::from(id.as_str())),
+            verum_common::Maybe::None => CubicalNorm::Atom(Text::from(format!("{:?}", p))),
+        },
+        _ => CubicalNorm::Atom(Text::from(format!("{:?}", ty.kind))),
     }
 }
 

@@ -213,58 +213,58 @@ public type Square<A>(
 @verify(formal)
 theorem transport_refl_is_identity<A>(x: A)
     ensures transport(refl(A), x) == x
-    proof by auto;
+    proof by cubical;
 
 /// Symmetry of refl is refl.
 @verify(formal)
 theorem sym_refl_is_refl<A>(x: A)
     ensures sym(x, x, refl(x)) == refl(x)
-    proof by auto;
+    proof by cubical;
 
 /// Transport along ua computes via the forward map.
 @verify(formal)
 theorem transport_ua_computes<A, B>(e: Equiv<A, B>, x: A)
     ensures transport(ua(e), x) == e.forward(x)
-    proof by auto;
+    proof by cubical;
 
 /// Transport along sym(ua(e)) computes via the inverse map.
 @verify(formal)
 theorem transport_sym_ua_computes<A, B>(e: Equiv<A, B>, y: B)
     ensures transport(sym(A, B, ua(e)), y) == e.proof.inverse(y)
-    proof by auto;
+    proof by cubical;
 
 /// ua of the identity equivalence is refl.
 @verify(formal)
 theorem ua_id_is_refl<A>()
     ensures ua(equiv_id<A>()) == refl(A)
-    proof by auto;
+    proof by cubical;
 
 /// Interval reversal is involutive: rev(rev(i)) = i.
 @verify(formal)
 theorem rev_involutive(i: I)
     ensures rev(rev(i)) == i
-    proof by auto;
+    proof by cubical;
 
 /// De Morgan law: rev(meet(i, j)) = join(rev(i), rev(j)).
 @verify(formal)
 theorem de_morgan_meet(i: I, j: I)
     ensures rev(meet(i, j)) == join(rev(i), rev(j))
-    proof by auto;
+    proof by cubical;
 
 /// De Morgan law: rev(join(i, j)) = meet(rev(i), rev(j)).
 @verify(formal)
 theorem de_morgan_join(i: I, j: I)
     ensures rev(join(i, j)) == meet(rev(i), rev(j))
-    proof by auto;
+    proof by cubical;
 
 /// hcomp with constant sides reduces to base.
 @verify(formal)
 theorem hcomp_constant_is_base<A>(base: A)
     ensures hcomp(i0, |_i: I| base, base) == base
-    proof by auto;
+    proof by cubical;
 
 /// Composition of paths via hcomp agrees with trans.
 @verify(formal)
 theorem hcomp_path_composition<A>(a: A, b: A, c: A, p: Path<A>(a, b), q: Path<A>(b, c))
     ensures trans(a, b, c, p, q) == concat(a, b, c, p, q)
-    proof by auto;
+    proof by cubical;
