@@ -564,6 +564,16 @@ pub fn link_llvm(dir: &Path, exe: &Path, components: &[&str]) {
             }
             LinkInput::Search(path) => println!("cargo:rustc-link-search=native={path}"),
             LinkInput::Library(name) if is_z3(&name) => link_sdk_z3(dir, true),
+            // Relocatable SDKs can ship both forms of zstd. A plain -lzstd
+            // then picks a dylib from the build machine. Prefer the SDK
+            // archive where .a unambiguously identifies static code.
+            LinkInput::Library(name)
+                if name == "zstd"
+                    && !cfg!(target_os = "windows")
+                    && archive(&lib_dir, "zstd").is_file() =>
+            {
+                println!("cargo:rustc-link-lib=static=zstd");
+            }
             LinkInput::Library(name) if Path::new(&name).is_absolute() => {
                 let path = Path::new(&name);
                 let file = path.file_name().unwrap().to_str().unwrap();
