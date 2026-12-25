@@ -17,7 +17,7 @@ pub fn compile_module_with_stdlib(
 ) -> Result<VbcModule> {
     compile_unit_with_stdlib(
         module, &[], &Map::new(), config, propagate_test_attr, |codegen| {
-            if let Some(protocols) = crate::pipeline::protocol_seed::embedded_protocols() {
+            if let Some(protocols) = crate::pipeline::protocol_seed::embedded_protocols()? {
                 codegen.collect_protocol_definitions(protocols);
             }
             Ok(())

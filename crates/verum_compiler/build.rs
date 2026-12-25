@@ -9,8 +9,9 @@
 //!  [index: (path_len: u16, path: utf8, content_offset: u32, content_len: u32) × file_count]
 //!  [data: concatenated .vr source texts]
 //!
-//! A separate path directory lets the compiler enumerate modules without
-//! decompressing the archive. Only source readers need the full texts.
+//! A separate directory permits module listing without source decompression.
+//! A frame boundary around the protocol companion also allows direct reads
+//! without changing a single byte of the decoded archive.
 
 use std::env;
 use std::fs;
@@ -319,11 +320,13 @@ pub(crate) fn main() {
     println!("cargo:rustc-env=VERUM_BAKE_TARGET={target}");
 
     let source_paths = Path::new(&out_dir).join("stdlib_source_paths.nul");
+    let protocol_frame = Path::new(&out_dir).join("stdlib_protocol_frame.rs");
     if !core_dir.exists() {
         // No core/ directory — skip embedding (for CI or minimal builds)
         let archive_path = Path::new(&out_dir).join("stdlib_archive.bin");
         fs::write(&archive_path, &[] as &[u8]).unwrap();
         fs::write(&source_paths, []).unwrap();
+        fs::write(&protocol_frame, "None").unwrap();
         println!(
             "cargo:rustc-env=STDLIB_ARCHIVE_PATH={}",
             archive_path.display()
@@ -360,11 +363,11 @@ pub(crate) fn main() {
     }
 
     // Use the same filtered snapshot even when the VBC bake is disabled.
-    let (archive, paths) = build_archive(&files);
+    let (archive, paths, protocols) = build_archive(&files);
     fs::write(&source_paths, paths.as_bytes()).expect("write stdlib source directory");
 
-    // Compress with zstd (level 19 for maximum compression, decompression is still fast)
-    let compressed = zstd::encode_all(archive.as_slice(), 19).unwrap();
+    let compressed = compress_sources(&archive, protocols, &protocol_frame)
+        .expect("compress stdlib sources and locate protocol frame");
 
     // Write to OUT_DIR
     let archive_path = Path::new(&out_dir).join("stdlib_archive.zst");
@@ -1586,7 +1589,9 @@ fn parse_module_decl_name(trimmed: &str) -> Option<String> {
 
 
 
-fn build_archive(files: &[(String, Vec<u8>)]) -> (Vec<u8>, verum_common::Text) {
+fn build_archive(
+    files: &[(String, Vec<u8>)],
+) -> (Vec<u8>, verum_common::Text, Option<std::ops::Range<usize>>) {
     let mut archive = Vec::new();
     let file_count: u32 = files
         .len()
@@ -1621,6 +1626,7 @@ fn build_archive(files: &[(String, Vec<u8>)]) -> (Vec<u8>, verum_common::Text) {
     let mut data_section = Vec::new();
     let mut index_section = Vec::new();
     let mut paths = verum_common::Text::new();
+    let mut protocols = None;
 
     for (path, content) in files {
         let data_section_len: u32 = data_section
@@ -1642,6 +1648,16 @@ fn build_archive(files: &[(String, Vec<u8>)]) -> (Vec<u8>, verum_common::Text) {
         index_section.extend_from_slice(&content_len.to_le_bytes());
         paths.push_str(path);
         paths.push('\0');
+        if path == "base/protocols.vr" {
+            let start = content_offset as usize;
+            let end = start
+                .checked_add(content.len())
+                .expect("protocol range overflow");
+            assert!(
+                protocols.replace(start..end).is_none(),
+                "duplicate protocol source path"
+            );
+        }
 
         // Data
         data_section.extend_from_slice(content);
@@ -1649,7 +1665,40 @@ fn build_archive(files: &[(String, Vec<u8>)]) -> (Vec<u8>, verum_common::Text) {
 
     archive.extend_from_slice(&index_section);
     archive.extend_from_slice(&data_section);
-    (archive, paths)
+    (archive, paths, protocols)
+}
+
+/// Every frame comes from the same filtered byte stream. Only numeric
+/// offsets, lengths and digests are emitted outside the archive.
+fn compress_sources(
+    archive: &[u8],
+    protocols: Option<std::ops::Range<usize>>,
+    descriptor: &Path,
+) -> std::io::Result<verum_common::List<u8>> {
+    let Some(range) = protocols else {
+        fs::write(descriptor, "None")?;
+        return zstd::encode_all(archive, 19).map(Into::into);
+    };
+    let source = &archive[range.clone()];
+    let mut compressed = zstd::encode_all(&archive[..range.start], 19)?;
+    let start = compressed.len();
+    zstd::stream::copy_encode(source, &mut compressed, 19)?;
+    let end = compressed.len();
+    let frame_hash = blake3::hash(&compressed[start..end]);
+    let source_hash = blake3::hash(source);
+    fs::write(
+        descriptor,
+        format!(
+            "Some(ProtocolFrame {{ start: {start}, end: {end}, size: {}, frame_hash: {:?}, source_hash: {:?} }})",
+            source.len(),
+            frame_hash.as_bytes(),
+            source_hash.as_bytes(),
+        ),
+    )?;
+    if range.end < archive.len() {
+        zstd::stream::copy_encode(&archive[range.end..], &mut compressed, 19)?;
+    }
+    Ok(compressed.into())
 }
 
 // =============================================================================

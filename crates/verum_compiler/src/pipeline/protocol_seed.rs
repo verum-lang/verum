@@ -168,7 +168,7 @@ impl CompilationPipeline<'_> {
                 }
             }
             Ok(())
-        })
+        })?
         .unwrap_or(Ok(()))
     }
 
@@ -181,14 +181,14 @@ impl CompilationPipeline<'_> {
         use verum_vbc::codegen::{CodegenError, SourceMountSession};
         codegen.register_source_files(self.session.all_sources());
         let Some(root) = self.stdlib_source_root() else {
-            self.with_stdlib_protocols(|module, _| codegen.collect_protocol_definitions(module));
+            self.with_stdlib_protocols(|module, _| codegen.collect_protocol_definitions(module))?;
             return Ok(());
         };
         let root = root
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("invalid stdlib source path"))?;
         let protocols = self
-            .with_stdlib_protocols(|module, _| module.clone())
+            .with_stdlib_protocols(|module, _| module.clone())?
             .filter(|module| {
                 entry.file_id != module.file_id
                     && siblings
@@ -253,39 +253,47 @@ impl CompilationPipeline<'_> {
     fn with_stdlib_protocols<R>(
         &self,
         seed: impl FnOnce(&Module, ProtocolSource) -> R,
-    ) -> Option<R> {
+    ) -> anyhow::Result<Option<R>> {
         let registered = self.session.module_registry().read().get_by_path(PROTOCOLS);
         let from_source = self.stdlib_source_root().is_some();
         if let Some(module) = registered.as_ref()
             && (from_source || !module.source.is_empty())
         {
-            Some(seed(&module.ast, ProtocolSource::Session))
+            Ok(Some(seed(&module.ast, ProtocolSource::Session)))
         } else if !from_source && self.stdlib_metadata.is_embedded() {
             // Only the embedded archive has this matching source companion.
-            embedded_protocols().map(|module| seed(module, ProtocolSource::Embedded))
+            Ok(embedded_protocols()?.map(|module| seed(module, ProtocolSource::Embedded)))
         } else {
-            None
+            Ok(None)
         }
     }
 }
 
+/// Call only after normal declaration selection. Other protocol owners
+/// retain their exact path in the complete embedded archive.
+pub(super) fn embedded_source_file(file: &str) -> anyhow::Result<Option<&'static str>> {
+    #[cfg(feature = "embed-stdlib-source")]
+    if file == "base/protocols.vr" {
+        return crate::embedded_stdlib::protocol_source();
+    }
+    Ok(crate::embedded_stdlib::get_embedded_stdlib().and_then(|archive| archive.get_file(file)))
+}
+
 /// An archive projects an empty module for mount resolution. Its companion
 /// source supplies protocol defaults which require actual method bodies.
-pub(crate) fn embedded_protocols() -> Option<&'static Module> {
-    static MODULE: OnceLock<Option<Module>> = OnceLock::new();
-    MODULE
-        .get_or_init(|| {
-            let source =
-                crate::embedded_stdlib::get_embedded_stdlib()?.get_file("base/protocols.vr")?;
-            match verum_fast_parser::Parser::new(source).parse_module() {
-                Ok(module) => Some(module),
-                Err(error) => {
-                    tracing::warn!("Unable to parse embedded core.base.protocols: {error:?}");
-                    None
-                }
-            }
-        })
-        .as_ref()
+pub(crate) fn embedded_protocols() -> anyhow::Result<Option<&'static Module>> {
+    static MODULE: OnceLock<Result<Module, verum_common::Text>> = OnceLock::new();
+    let Some(source) = embedded_source_file("base/protocols.vr")? else {
+        return Ok(None);
+    };
+    match MODULE.get_or_init(|| {
+        verum_fast_parser::Parser::new(source)
+            .parse_module()
+            .map_err(|error| format!("cannot parse embedded core.base.protocols: {error:?}").into())
+    }) {
+        Ok(module) => Ok(Some(module)),
+        Err(error) => anyhow::bail!("{error}"),
+    }
 }
 
 #[cfg(test)]
@@ -342,37 +350,41 @@ mod tests {
                 checker.diagnostics()
             );
             let mut codegen = VbcCodegen::with_config(CodegenConfig::new("probe"));
-            pipeline.with_stdlib_protocols(|protocols, _| {
-                codegen.collect_protocol_definitions(protocols)
-            });
+            pipeline
+                .with_stdlib_protocols(|protocols, _| {
+                    codegen.collect_protocol_definitions(protocols)
+                })
+                .unwrap();
             assert!(
                 codegen.export_protocols()["Default"]
                     .default_methods
                     .contains_key(method)
             );
             let mut seen = false;
-            pipeline.with_stdlib_protocols(|module, _| {
-                let selected = pipeline.session.get_source(module.file_id).unwrap();
-                assert_eq!(selected.path.as_ref(), Some(&file));
-                assert_eq!(selected.source.as_str(), source);
-                let declaration = module
-                    .items
-                    .iter()
-                    .find_map(|item| match &item.kind {
-                        ItemKind::Type(ty) if ty.name.name.as_str() == "Default" => Some(ty),
-                        _ => None,
-                    })
-                    .unwrap();
-                assert_eq!(declaration.span.file_id, module.file_id);
-                let TypeDeclBody::Protocol(body) = &declaration.body else {
-                    panic!("expected protocol")
-                };
-                let ProtocolItemKind::Function { decl, .. } = &body.items[0].kind else {
-                    panic!("expected method")
-                };
-                assert_eq!(decl.name.name.as_str(), method);
-                seen = true;
-            });
+            pipeline
+                .with_stdlib_protocols(|module, _| {
+                    let selected = pipeline.session.get_source(module.file_id).unwrap();
+                    assert_eq!(selected.path.as_ref(), Some(&file));
+                    assert_eq!(selected.source.as_str(), source);
+                    let declaration = module
+                        .items
+                        .iter()
+                        .find_map(|item| match &item.kind {
+                            ItemKind::Type(ty) if ty.name.name.as_str() == "Default" => Some(ty),
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert_eq!(declaration.span.file_id, module.file_id);
+                    let TypeDeclBody::Protocol(body) = &declaration.body else {
+                        panic!("expected protocol")
+                    };
+                    let ProtocolItemKind::Function { decl, .. } = &body.items[0].kind else {
+                        panic!("expected method")
+                    };
+                    assert_eq!(decl.name.name.as_str(), method);
+                    seen = true;
+                })
+                .unwrap();
             assert!(seen, "the selected protocol must be available for seeding");
         }
     }
@@ -380,9 +392,12 @@ mod tests {
     #[test]
     fn archive_companion_protocols_supply_their_default_method_bodies() {
         if crate::embedded_stdlib::get_embedded_stdlib().is_none() {
+            assert!(embedded_protocols().unwrap().is_none());
             return;
         }
-        let module = embedded_protocols().unwrap();
+        let module = embedded_protocols()
+            .unwrap()
+            .expect("embedded protocol source");
         let mut codegen = VbcCodegen::with_config(CodegenConfig::new("probe"));
         codegen.collect_protocol_definitions(module);
         let declared = codegen.export_protocols();

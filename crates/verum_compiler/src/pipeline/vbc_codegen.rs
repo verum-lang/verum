@@ -1257,6 +1257,12 @@ pub(crate) fn trace_module_fingerprint(vbc_module: &VbcModule, site: &str) {
     );
 }
 
+fn protocol_companion_source(
+    file: &str,
+) -> verum_vbc::codegen::CodegenResult<Option<&'static str>> {
+    super::protocol_seed::embedded_source_file(file)
+        .map_err(|error| verum_vbc::codegen::CodegenError::internal(error.to_string()))
+}
 
 /// Use only the exact module in the source companion of the embedded archive.
 /// VBC checks this file's owner and typed header before accepting a default.
@@ -1269,9 +1275,7 @@ fn embedded_protocol_companion(
     else {
         return Ok(None);
     };
-    let Some(source) =
-        crate::embedded_stdlib::get_embedded_stdlib().and_then(|stdlib| stdlib.get_file(file))
-    else {
+    let Some(source) = protocol_companion_source(file)? else {
         return Ok(None);
     };
     verum_fast_parser::FastParser::new()
@@ -1340,16 +1344,18 @@ pub(crate) fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::
     if files.is_empty() {
         return Ok(());
     }
-    let stdlib = crate::embedded_stdlib::get_embedded_stdlib().ok_or_else(|| {
-        verum_vbc::codegen::CodegenError::internal("missing source companion for selected blankets")
-    })?;
-
     let before = codegen.blanket_impls().len();
     let mut parsed = 0usize;
     let parser = verum_fast_parser::FastParser::new();
     for (file, selected) in files.iter() {
-        let src = stdlib.get_file(file.as_str()).ok_or_else(|| {
-            verum_vbc::codegen::CodegenError::internal(format!("missing blanket source {file}"))
+        let src = protocol_companion_source(file.as_str())?.ok_or_else(|| {
+            if crate::embedded_stdlib::get_embedded_stdlib().is_none() {
+                verum_vbc::codegen::CodegenError::internal(
+                    "missing source companion for selected blankets",
+                )
+            } else {
+                verum_vbc::codegen::CodegenError::internal(format!("missing blanket source {file}"))
+            }
         })?;
         let module = parser.parse_module_str(src, *selected)
             .map_err(|error| verum_vbc::codegen::CodegenError::internal(format!(
