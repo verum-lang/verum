@@ -413,6 +413,8 @@ pub struct DocumentState {
     api_docs: std::sync::OnceLock<verum_modules::documentation::Documentation>,
     pub source_mode: verum_common::source_mode::SourceMode,
     pub analysis_revision: Option<Text>,
+    /// Exact module namespace used by the checker to qualify inferred types.
+    pub(crate) project_module_path: Option<Text>,
     pub library_metadata: Option<crate::library_metadata::LibraryIdentity>,
     pub project_bindings: List<crate::project_context::ProjectBinding>,
     pub mount_resolutions: std::collections::BTreeMap<u32, crate::project_context::MountResolution>,
@@ -517,6 +519,7 @@ impl DocumentState {
         Self {
             source_mode,
             analysis_revision: None,
+            project_module_path: None,
             library_metadata: None,
             api_docs: Default::default(),
             project_bindings: List::new(),
@@ -631,6 +634,7 @@ impl DocumentState {
         self.module = None;
         self.api_docs.take();
         self.analysis_revision = None;
+        self.project_module_path = None;
         self.library_metadata = None;
         self.project_bindings.clear();
         self.mount_resolutions.clear();

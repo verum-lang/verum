@@ -27,6 +27,7 @@ pub struct DiagnosticSource {
     pub uri: Url,
     pub text: Text,
     pub source_hash: Text,
+    pub(crate) module_path: Text,
     pub(crate) docs: std::sync::OnceLock<Option<std::sync::Arc<crate::library_source::SourceIndex>>>,
 }
 

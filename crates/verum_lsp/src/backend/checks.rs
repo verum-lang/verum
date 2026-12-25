@@ -283,6 +283,7 @@ impl Checks {
         for uri in uris {
             self.documents.with_document_mut(&uri, |doc| {
                 doc.analysis_revision = None;
+                doc.project_module_path = None;
                 doc.library_metadata = None;
                 doc.project_bindings.clear();
                 doc.mount_resolutions.clear();

@@ -1130,7 +1130,7 @@ async fn sdk_view_does_not_become_a_workspace_overlay_or_diagnostics_owner() {
     let documents = snapshot["documents"].as_array().unwrap();
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0]["uri"], main.as_str());
-    assert!(!server.refresh_dependency_diagnostics().contains(&sdk));
+    assert!(!server.checks.refresh_dependency_diagnostics().contains(&sdk));
     assert_eq!(navigate(server, &main, 0, 20).await.unwrap().uri, sdk);
 }
 
@@ -2003,20 +2003,40 @@ async fn reopened_document_keeps_exact_receiver_and_binding_spans() {
         assert_ne!(previous, Some(id));
         let snapshot = project.snapshot(&uri).await;
         assert!(errors(&snapshot).is_empty(), "{snapshot:#}");
-        let target = server.goto_definition(serde_json::from_value(params.clone()).unwrap())
-            .await.unwrap().unwrap();
-        assert_eq!(target, GotoDefinitionResponse::Scalar(Location::new(
-            uri.clone(), Range::new(Position::new(1, field), Position::new(1, field + 5)),
-        )));
         server.documents.with_document(&uri, |doc| {
-            let binding = doc.local_bindings.iter().find(|b| b.name == "n").unwrap();
+            let binding = doc.local_bindings.iter().find(|b| b.name == "n")
+                .unwrap_or_else(|| panic!("missing parameter binding {id:?}, previous {previous:?}: {:?}", doc.local_bindings));
             assert_eq!(binding.def_span.file_id, id);
             assert_eq!(binding.scope_span.file_id, id);
             assert!(doc.expr_types.iter().any(|(span, _)| {
                 span.file_id == id && &source[span.start as usize..span.end as usize] == "make(n)"
-            }));
+            }), "missing receiver {id:?}, previous {previous:?}: {:?}", doc.expr_types);
         }).unwrap();
+        let target = server.goto_definition(serde_json::from_value(params.clone()).unwrap())
+            .await.unwrap();
+        assert_eq!(target, Some(GotoDefinitionResponse::Scalar(Location::new(
+            uri.clone(), Range::new(Position::new(1, field), Position::new(1, field + 5)),
+        ))), "editor {id:?}, previous {previous:?}");
         previous = Some(id);
         server.documents.close(&uri);
     }
+}
+
+#[tokio::test]
+async fn an_inferred_external_owner_must_not_select_a_same_named_local_record() {
+    let project = Project::new();
+    let dependency = "public type Sample is { public value: Int };\n\
+                      public fn make(n: Int) -> Sample { Sample { value: n } }";
+    let other = project.file("other.vr", dependency);
+    let source = "mount other.make;\n\
+                  type Sample is { value: Bool };\n\
+                  fn read(n: Int) -> Int { make(n).value }";
+    let uri = project.open("main.vr", source);
+    let snapshot = project.snapshot(&uri).await;
+    assert!(errors(&snapshot).is_empty(), "{snapshot:#}");
+    let field = source.lines().nth(2).unwrap().find("value").unwrap() as u32;
+    let target = navigate(project.service.inner(), &uri, 2, field).await.unwrap();
+    let offset = dependency.find("value").unwrap() as u32;
+    assert_eq!(target.uri, other);
+    assert_eq!(target.range, Range::new(Position::new(0, offset), Position::new(0, offset + 5)));
 }

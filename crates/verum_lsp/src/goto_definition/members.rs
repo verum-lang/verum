@@ -297,6 +297,19 @@ impl Lookup<'_> {
         Some(prefix)
     }
 
+    fn inferred_receiver(&self, ty: &verum_types::Type) -> Option<Text> {
+        let owner = inferred_owner(ty)?;
+        // The checker qualifies a named result even inside its defining module.
+        // Only a verified local owner may lose its prefix. An unrelated module
+        // can declare the same short name and field with a different type.
+        if let Some((module, name)) = owner.rsplit_once('.')
+            && self.document.project_module_path.as_deref() == Some(module)
+        {
+            return Some(name.into());
+        }
+        Some(owner)
+    }
+
     fn receiver(&self, mut receiver: &Expr) -> Receiver {
         while let ExprKind::Paren(inner) = &receiver.kind {
             receiver = inner;
@@ -324,7 +337,7 @@ impl Lookup<'_> {
                                 && local.def_span.start <= binding.name.start
                                 && binding.name.end <= local.def_span.end
                         })
-                        .and_then(|local| inferred_owner(&local.ty))
+                        .and_then(|local| self.inferred_receiver(&local.ty))
                 });
                 return owner.map_or(Receiver::Unknown, Receiver::Value);
             }
@@ -351,7 +364,7 @@ impl Lookup<'_> {
             .expr_types
             .iter()
             .find(|(span, _)| *span == receiver.span)
-            .and_then(|(_, ty)| inferred_owner(ty));
+            .and_then(|(_, ty)| self.inferred_receiver(ty));
         owner.map_or(Receiver::Unknown, Receiver::Value)
     }
 

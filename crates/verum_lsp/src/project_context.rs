@@ -962,6 +962,7 @@ impl ProjectContext {
                 .collect();
             let diagnostics = sources.values().map(|source| {
                 Ok((source.file_id, crate::diagnostics::DiagnosticSource {
+                    module_path: source.owner.to_string().into(),
                     uri: Url::from_file_path(&source.path).map_err(|_| anyhow::anyhow!("Source URI"))?,
                     text: source.text.clone(),
                     source_hash: hex::encode(source.sha256).into(),
@@ -1074,6 +1075,7 @@ impl ProjectContext {
                     doc.diagnostic_sources = diagnostic_sources.clone();
                     doc.analysis_revision = Some(revision.clone());
                     doc.library_metadata = self.library_identity().cloned();
+                    doc.project_module_path = None;
                     doc.project_bindings.clear();
                     doc.mount_resolutions.clear();
                     if doc.module.is_some() {
@@ -1140,6 +1142,7 @@ impl ProjectContext {
             documents.analyse_project_document(&uri, input, &control, |doc| {
                 doc.diagnostic_sources = diagnostic_sources.clone();
                 doc.check_project(&mut checker, &checked_module, revision.clone())?;
+                doc.project_module_path = Some(info.path.to_string().into());
                 project_editor_spans(doc, checked_module.file_id);
                 doc.library_metadata = self.library_identity().cloned();
                 let mut imports = ImportResolver::new();

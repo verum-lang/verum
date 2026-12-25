@@ -255,6 +255,25 @@ pub(crate) fn external(
     types_only: bool,
 ) -> Option<Location> {
     if let Some((prefix, name)) = name.rsplit_once('.') {
+        // A mounted function may return a record the caller never mounted by
+        // name. Follow the qualified receiver in the same analysis generation.
+        if types_only {
+            let mut owners = doc
+                .diagnostic_sources
+                .values()
+                .filter(|source| source.module_path.as_str() == prefix);
+            if let Some(source) = owners.next() {
+                if owners.next().is_some() {
+                    return None;
+                }
+                let range = crate::goto_definition::declaration_in_source(
+                    &source.index()?.module,
+                    &source.text,
+                    name,
+                )?;
+                return Some(Location::new(source.uri.clone(), range));
+            }
+        }
         return library?.export_location(prefix, &Text::from(name), types_only);
     }
     let offset = position.and_then(|p| crate::position_utils::lsp_position_to_offset(p, &doc.text));
