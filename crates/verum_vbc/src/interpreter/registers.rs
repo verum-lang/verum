@@ -23,7 +23,7 @@ mod task_pages;
 pub(super) use task_pages::TaskRegisters;
 use task_pages::RegisterPages;
 
-use crate::instruction::Reg;
+use crate::instruction::{Reg, RegRange};
 use crate::value::Value;
 
 /// Default initial capacity for register file.
@@ -170,13 +170,54 @@ impl RegisterFile {
                 }
             }
         } else {
-            self.registers[self.top..new_top].fill(Value::unit());
-            for generation in &mut self.slot_generations[self.top..new_top] {
-                *generation = generation.wrapping_add(1);
-            }
+            self.initialize_flat_frame(new_top, 0);
         }
         self.top = new_top;
         Ok(base)
+    }
+
+    /// Argument slots start a new lifetime even when their initial value is supplied.
+    #[inline]
+    fn initialize_flat_frame(&mut self, new_top: usize, supplied: usize) {
+        self.registers[self.top + supplied..new_top].fill(Value::unit());
+        for generation in &mut self.slot_generations[self.top..new_top] {
+            *generation = generation.wrapping_add(1);
+        }
+    }
+
+    /// Seed a direct call in already allocated, contiguous storage. Return
+    /// false without changing the file if ordinary per-slot access is needed.
+    #[inline]
+    pub(super) fn try_push_plain_call(
+        &mut self,
+        caller: u32,
+        callee: u32,
+        count: u16,
+        args: RegRange,
+    ) -> bool {
+        let supplied = usize::from(args.count);
+        let new_top = self.top + usize::from(count);
+        if self.pages.is_some()
+            || !self.native_scalars.is_empty()
+            || callee as usize != self.top
+            || caller > callee
+            || supplied > usize::from(count)
+            || new_top > self.registers.len().min(MAX_SIZE)
+            || crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TrapSelfref)
+        {
+            return false;
+        }
+        let start = caller as usize + usize::from(args.start.0);
+        if start + supplied > self.top {
+            return false;
+        }
+        // A Call transfers the register bits, including any CBGR reference.
+        // The arguments cannot overlap the callee's fresh slots.
+        let (live, fresh) = self.registers.split_at_mut(self.top);
+        fresh[..supplied].copy_from_slice(&live[start..start + supplied]);
+        self.initialize_flat_frame(new_top, supplied);
+        self.top = new_top;
+        true
     }
 
     /// Allocates registers for a new frame.

@@ -62,9 +62,7 @@ pub(in super::super) fn handle_call(
 ) -> InterpreterResult<DispatchResult> {
     // A sidecar belongs only to the immediately following method call.
     state.pending_call_witness = None;
-    let dst = read_reg(state)?;
-    let func_id = FunctionId(read_varint(state)? as u32);
-    let args = read_reg_range(state)?;
+    let (dst, func_id, args) = read_call_operands(state)?;
 
     // Task #16 stages 1+2 unresolved-stub detection (deferred reland
     // prerequisite).  Stage-1 / stage-2 pre-passes in
@@ -582,20 +580,21 @@ pub(in super::super) fn handle_call(
         .call_stack
         .push_frame(func_id, reg_count, return_pc, dst)?;
 
-    // Allocate registers for new frame
-    state.registers.push_frame(reg_count);
-
-    // Copy arguments from caller to callee
-    for i in 0..args.count {
-        let src = Reg(args.start.0 + i as u16);
-        let dst_reg = Reg(i as u16);
-        let arg_value = state.registers.get(caller_base, src);
-        state.registers.set(new_base, dst_reg, arg_value);
-        propagate_arg(state, caller_base, src, new_base, dst_reg);
+    // The ordinary frame constructor already starts at PC zero. Recording
+    // needs the original per-argument tape propagation, including empty slots.
+    if args.count == 0
+        || state.grad_recording
+        || !state.registers.try_push_plain_call(caller_base, new_base, reg_count, args)
+    {
+        state.registers.push_frame(reg_count);
+        for i in 0..args.count {
+            let src = Reg(args.start.0 + u16::from(i));
+            let dst_reg = Reg(u16::from(i));
+            let arg_value = state.registers.get(caller_base, src);
+            state.registers.set(new_base, dst_reg, arg_value);
+            propagate_arg(state, caller_base, src, new_base, dst_reg);
+        }
     }
-
-    // Reset PC to start of function
-    state.set_pc(0);
 
     state.record_call();
     Ok(DispatchResult::Continue)

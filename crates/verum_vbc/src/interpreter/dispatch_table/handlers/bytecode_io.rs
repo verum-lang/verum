@@ -21,6 +21,17 @@ pub(super) fn read_operand<T>(
     state: &mut InterpreterState,
     decode: impl FnOnce(&[u8], &mut usize) -> VbcResult<T>,
 ) -> InterpreterResult<T> {
+    read_operand_group(state, |bytes, next, _| decode(bytes, next))
+}
+
+/// Read adjacent operands from a single bounded slice. The third argument
+/// tracks the beginning of the current operand, so a partial decode leaves
+/// the frame and the diagnostic at the same PC as individual reads.
+#[inline(always)]
+fn read_operand_group<T>(
+    state: &mut InterpreterState,
+    decode: impl FnOnce(&[u8], &mut usize, &mut usize) -> VbcResult<T>,
+) -> InterpreterResult<T> {
     let (func_id, pc, operand_end) = match state.call_stack.current() {
         Some(frame) => (frame.function, frame.pc as usize, frame.operand_end as usize),
         None => {
@@ -38,13 +49,37 @@ pub(super) fn read_operand<T>(
     })?;
     let limit = operand_end.min(bytes.len());
     let mut next = pc;
-    let value = decode(&bytes[..limit], &mut next).map_err(|error| InterpreterError::InvalidBytecode {
-        pc,
-        message: error.to_string(),
-    })?;
+    let mut operand_pc = pc;
+    let value = match decode(&bytes[..limit], &mut next, &mut operand_pc) {
+        Ok(value) => value,
+        Err(error) => {
+            if operand_pc != pc {
+                state.call_stack.set_pc(operand_pc as u32);
+            }
+            return Err(InterpreterError::InvalidBytecode {
+                pc: operand_pc,
+                message: error.to_string(),
+            });
+        }
+    };
     // A function descriptor bounds the slice length to u32.
     state.call_stack.set_pc(next as u32);
     Ok(value)
+}
+
+/// Decode a direct Call, including wide registers and multi-byte function IDs.
+#[inline]
+pub(super) fn read_call_operands(
+    state: &mut InterpreterState,
+) -> InterpreterResult<(Reg, crate::module::FunctionId, RegRange)> {
+    read_operand_group(state, |bytes, next, operand_pc| {
+        let dst = encoding::decode_reg(bytes, next)?;
+        *operand_pc = *next;
+        let function = crate::module::FunctionId(encoding::decode_varint(bytes, next)? as u32);
+        *operand_pc = *next;
+        let args = encoding::decode_reg_range(bytes, next)?;
+        Ok((dst, function, args))
+    })
 }
 
 /// Reads two consecutive register indices with a single cached-slice check.
