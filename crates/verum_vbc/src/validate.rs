@@ -583,6 +583,12 @@ impl<'a> Validator<'a> {
             let carrier = self.module.display_type_ref(&desc.return_type);
             self.errors.push(VbcError::Deserialization(format!("{owner}: {message} (VBC result {carrier})")));
         }
+        if let Err(message) = crate::format::check_gpu_only_version(
+            self.module.header.version_minor,
+            desc.is_gpu_only,
+        ) {
+            self.errors.push(VbcError::Deserialization(message.into_string()));
+        }
         if desc.invocation_type_params != 0 && self.module.header.version_minor < crate::format::RANKED_CLOSURE_VERSION {
             self.errors.push(VbcError::Deserialization("locally quantified closure requires VBC minor 128".into()));
         }

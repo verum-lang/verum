@@ -11,7 +11,7 @@
 //!
 //! # Cache key
 //!
-//! `CacheKey = blake3(wire_schema ++ compiler_identity ++ source_bytes ++
+//! `CacheKey = blake3(wire_schema ++ vbc_version ++ compiler_identity ++ source_bytes ++
 //! compiler_version ++ flags)`.
 //!
 //! Every field is part of the digest because a source file alone does NOT
@@ -26,8 +26,8 @@
 //!  pass that landed mid-release);
 //!  * profile **flags** (verify mode, tier, opt-level) change the bytecode
 //!  materially;
-//!  * the **wire schema** version is a manual belt-and-suspenders bump for
-//!  bytecode wire-format changes (see [`WIRE_SCHEMA_VERSION`]).
+//!  * the **VBC version** follows the writer automatically. The separate
+//!  [`WIRE_SCHEMA_VERSION`] covers changes to interpreter conventions.
 //!
 //! Executables must remain immutable while running. Cache lookup also checks
 //! the source/dependency metadata; a key alone is not a validity certificate.
@@ -136,14 +136,14 @@ impl std::fmt::Display for CacheKey {
 
 /// Compute the cache key for a source + compiler + flag set.
 ///
-/// The digest order is `wire_schema ++ b"\x00" ++ compiler_identity ++
+/// The digest order is `wire_schema ++ vbc_version ++ b"\x00" ++ compiler_identity ++
 /// b"\x00" ++ source ++ b"\x00" ++ compiler ++ b"\x00" ++ flag1 ++ b"\x00"
 /// ++ flag2 ++ ...` — null bytes between fields prevent length-extension
 /// collisions where, e.g., `("a", "bc")` and `("ab", "c")` would otherwise
 /// hash identically.
 /// Bytecode-wire schema version mixed into every script-cache key. **BUMP THIS**
-/// whenever the VBC bytecode wire format or an interpreter dispatch handler's
-/// operand layout changes. Without it, a `~/.verum/script-cache` entry produced
+/// whenever an interpreter dispatch convention changes independently of the
+/// VBC format. VBC major and minor are mixed in automatically. Without it, a `~/.verum/script-cache` entry produced
 /// by an older binary is silently reused by a newer interpreter that re-parses
 /// the same bytes differently — the 2026-07-16 stale-cache incident where a
 /// probe cached at one wire schema ran its bytecode against re-shaped handler
@@ -153,11 +153,10 @@ impl std::fmt::Display for CacheKey {
 /// As of T0387 this is belt-and-suspenders: `key_for` also mixes in a
 /// content-based compiler identity ([`verum_compiler::cache_identity::executable`]), so changed compiler
 /// bytes invalidate the cache even without a manual schema bump.
-/// Still bump this on a deliberate wire-format change — it is the portable,
-/// cross-machine format signal, independent of executable identity.
 ///
-/// Schema 5 includes VBC 2.147 bounded integer operations (T1329).
-pub const WIRE_SCHEMA_VERSION: u32 = 5;
+/// Schema 6 binds the key to the exact VBC version, including the GPU-only
+/// function flag introduced in VBC 2.155.
+pub const WIRE_SCHEMA_VERSION: u32 = 6;
 
 pub fn key_for(source: &[u8], compiler_version: &str, flags: &[&str]) -> io::Result<CacheKey> {
     Ok(key_with_identity(
@@ -181,6 +180,8 @@ fn key_with_identity(
     // Wire-schema component FIRST: a bump invalidates every cached script,
     // so re-shaped bytecode is never re-run against a mismatched interpreter.
     hasher.update(&WIRE_SCHEMA_VERSION.to_le_bytes());
+    hasher.update(&verum_vbc::VERSION_MAJOR.to_le_bytes());
+    hasher.update(&verum_vbc::VERSION_MINOR.to_le_bytes());
     hasher.update(&[0]);
     // Content identity, independent of file timestamps and package versions.
     hasher.update(compiler_identity);

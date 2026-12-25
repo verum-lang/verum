@@ -248,7 +248,11 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.152 adds resettable instruction observations under SysExtended.
 /// VBC 2.153 adds checked module disassembly and borrowed CPU tensor addresses.
 /// VBC 2.154 gives reference counters a dedicated three-word snapshot operation.
-pub const VERSION_MINOR: u16 = 154;
+/// VBC 2.155 carries the exclusive GPU partition on each function descriptor.
+pub const VERSION_MINOR: u16 = 155;
+/// First version that assigns the high function flag to `@device(gpu)`.
+pub const GPU_ONLY_FUNCTION_VERSION: u16 = 155;
+pub(crate) const FUNCTION_GPU_ONLY: u8 = 0x80;
 /// First wire version with the typed CBGR_GET_STATS operand contract.
 pub const CBGR_STATS_VERSION: u16 = 154;
 /// First version supporting borrowed tensor address queries.
@@ -431,6 +435,20 @@ pub const OWNED_CLOSURE_ENVIRONMENT_VERSION: u16 = 63;
 /// Source signatures distinguish a directional callable bound from exact type equality.
 pub const SOURCE_CONSTRAINT_CLASSIFICATION_VERSION: u16 = 64;
 
+/// Earlier writers reserved this bit. A module-wide GPU capability or a
+/// device hint does not imply that every declaration belongs to the GPU.
+pub(crate) fn check_gpu_only_version(
+    minor: u16,
+    is_gpu_only: bool,
+) -> Result<(), verum_common::Text> {
+    if is_gpu_only && minor < GPU_ONLY_FUNCTION_VERSION {
+        return Err(format!(
+            "GPU-only function requires VBC 2.{GPU_ONLY_FUNCTION_VERSION} or later (found 2.{minor})"
+        ).into());
+    }
+    Ok(())
+}
+
 /// Minor-version floors for sections whose presence readers gate on.  The
 /// register-type-hints section has been written unconditionally since minor 2,
 /// and `deserialize` skips it for any archive claiming minor <= 1 — so a writer
@@ -438,6 +456,7 @@ pub const SOURCE_CONSTRAINT_CLASSIFICATION_VERSION: u16 = 64;
 /// every reader skipped it, silently dropping the hints.  Enforced at COMPILE
 /// time rather than by a test, which could only catch it after the fact.
 const _: () = {
+    assert!(VERSION_MINOR >= GPU_ONLY_FUNCTION_VERSION);
     assert!(
         VERSION_MINOR >= 2,
         "writer emits the register-type-hints section; readers gate it on minor >= 2"

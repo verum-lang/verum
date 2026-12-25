@@ -1717,9 +1717,11 @@ impl<'a> Deserializer<'a> {
  })?;
 
  let flags = decode_u8(self.data, &mut self.offset)?;
- if flags & !0x7f != 0 {
-     return Err(VbcError::Deserialization("unknown function descriptor flags".into()));
- }
+ let is_gpu_only = flags & crate::format::FUNCTION_GPU_ONLY != 0;
+ crate::format::check_gpu_only_version(
+     self.header.as_ref().map_or(0, |header| header.version_minor),
+     is_gpu_only,
+ ).map_err(|message| VbcError::Deserialization(message.into_string()))?;
  let has_invocation_binders = flags & 0x40 != 0;
  if has_invocation_binders && !self.header.as_ref().is_some_and(|h| h.version_minor >= crate::format::RANKED_CLOSURE_VERSION) {
      return Err(VbcError::Deserialization("locally quantified closure requires VBC minor 128".into()));
@@ -2180,12 +2182,7 @@ impl<'a> Deserializer<'a> {
  func_id_base: 0,
  debug_variables: Vec::new(),
  is_test: false,
- // Legacy `.vbc` files (legacy) have no GPU-partition
- // bit on disk; default to false (CPU partition). Modern
- // codegen + serializer set this from `@device(gpu)` AST
- // attributes; the deserializer can either re-derive it
- // from a future format-version bump or trust the encoder.
- is_gpu_only: false,
+ is_gpu_only,
  intrinsic_name,
  is_const,
  register_type_hints,

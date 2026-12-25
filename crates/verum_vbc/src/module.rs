@@ -3924,11 +3924,11 @@ impl VbcModule {
             flags |= VbcFlags::HAS_CONTEXTS;
         }
 
-        // Check for tensor ops
+        // A GPU-only declaration may contain only scalar operations.
         if self
             .functions
             .iter()
-            .any(|f| f.properties.contains(PropertySet::GPU))
+            .any(|f| f.is_gpu_only || f.properties.contains(PropertySet::GPU))
         {
             flags |= VbcFlags::HAS_GPU;
         }
@@ -4479,21 +4479,13 @@ pub struct FunctionDescriptor {
     #[serde(default)]
     pub is_test: bool,
 
-    /// Is this function annotated with `@device(gpu)` and therefore
-    /// belongs to the GPU-only compute partition?
+    /// Select this declaration for MLIR when GPU compilation is enabled.
+    /// CPU-only compilation can still lower its scalar implementation.
+    /// Selection does not certify that the device image was linked.
     ///
-    /// Architectural invariant: a `is_gpu_only = true` function is
-    /// lowered EXCLUSIVELY through the MLIR pipeline (`linalg`/`tensor`/
-    /// `gpu` dialects) — the LLVM CPU pipeline emits only an `extern`
-    /// stub for it.  Conversely, a `is_gpu_only = false` function is
-    /// lowered EXCLUSIVELY through the LLVM CPU pipeline.  The two
-    /// partitions are mutually exclusive: no compute function is
-    /// lowered through both pipelines (closes the dual-lowering
-    /// architectural violation surfaced by the codegen audit).
-    ///
-    /// Populated by VBC codegen by reading `@device(gpu)` attributes
-    /// from the source AST.  See `crates/verum_compiler/src/pipeline/
-    /// gpu_detect.rs` for the corresponding module-level scan.
+    /// Set from the source `@device(gpu)` attribute and preserved as a
+    /// per-function flag since VBC 2.155. The module-wide `HAS_GPU` flag
+    /// alone cannot identify individual GPU declarations.
     #[serde(default)]
     pub is_gpu_only: bool,
 

@@ -149,7 +149,13 @@ impl Serializer {
         // 3. Serialize function table
         let function_table_offset = self.output.len() as u32;
         let function_table_count = module.functions.len() as u32;
+        let mut module_flags = module.header.flags;
         for func_desc in &module.functions {
+            if func_desc.is_gpu_only {
+                crate::format::check_gpu_only_version(module.header.version_minor, true)
+                    .map_err(|message| VbcError::Serialization(message.into_string()))?;
+                module_flags.insert(VbcFlags::HAS_GPU);
+            }
             self.serialize_function_descriptor(func_desc)?;
         }
 
@@ -229,7 +235,7 @@ impl Serializer {
             magic: MAGIC,
             version_major: VERSION_MAJOR,
             version_minor: VERSION_MINOR,
-            flags: module.header.flags | extra_flags | compression_flag,
+            flags: module_flags | extra_flags | compression_flag,
             module_name_offset: module
                 .strings
                 .iter()
@@ -793,7 +799,8 @@ impl Serializer {
             | ((desc.has_source_body as u8) << 3)
             | ((desc.owned_value_parameters as u8) << 4)
             | ((desc.closure_capture_count.is_some() as u8) << 5)
-            | ((u8::from(desc.invocation_type_params != 0)) << 6);
+            | ((u8::from(desc.invocation_type_params != 0)) << 6)
+            | if desc.is_gpu_only { crate::format::FUNCTION_GPU_ONLY } else { 0 };
         self.output.push(flags);
 
         // Properties

@@ -1921,7 +1921,9 @@ pub(crate) const PRECOMPILE_SCHEMA_VERSION: &str =
     // signatures as depth-bounded binary payloads (M2C-5 / T5591).
     // v119: VRMETA2\0 sharded demand-loaded metadata with per-shard zstd +
     // BLAKE3 integrity and zero-copy `.rodata` embedding (M4A / T5584).
-    "v119-sharded-vrmeta2-v51";
+    // v120: VBC 2.155 preserves GPU-only declarations. Earlier members
+    // lost the partition, so even a last-good archive must be rebuilt.
+    "v120-gpu-partition-vbc2.155-vrmeta2-v51";
 
 /// T3: blake3 hash of every `core/**/*.vr` file's content, sorted
 /// by relative path, mixed with [`PRECOMPILE_SCHEMA_VERSION`].
