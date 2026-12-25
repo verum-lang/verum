@@ -26,6 +26,12 @@ use std::sync::OnceLock;
 /// The compressed stdlib archive embedded at build time.
 static STDLIB_COMPRESSED: &[u8] = include_bytes!(env!("STDLIB_ARCHIVE_PATH"));
 
+/// Source identity for tools that must open a document from this exact SDK.
+/// Reading the compressed archive does not initialize the source reader.
+pub fn source_archive_bytes() -> &'static [u8] {
+    STDLIB_COMPRESSED
+}
+
 /// Lazily decompressed and indexed stdlib archive.
 static STDLIB_INDEX: OnceLock<StdlibArchive> = OnceLock::new();
 

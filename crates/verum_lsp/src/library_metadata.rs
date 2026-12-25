@@ -18,6 +18,7 @@ pub struct LibraryMetadata {
     pub(crate) snapshot: Arc<verum_types::CoreMetadataSnapshot>,
     pub(crate) registry: verum_modules::ModuleRegistry,
     pub identity: LibraryIdentity,
+    pub(crate) sources: Option<crate::library_source::LibrarySources>,
 }
 
 impl LibraryMetadata {
@@ -84,12 +85,22 @@ impl LibraryMetadata {
         )?);
         Ok(Arc::new(Self {
             registry,
+            sources: None,
             identity: LibraryIdentity {
                 sha256: hex::encode(Sha256::digest(bytes)).into(),
                 format_version,
             },
             snapshot,
         }))
+    }
+
+    /// Attach an immutable source reader before sharing this metadata.
+    /// A standalone sidecar has no implicit authority over disk files.
+    pub fn with_sources(mut self: Arc<Self>, sources: crate::library_source::LibrarySources) -> Result<Arc<Self>> {
+        let metadata = Arc::get_mut(&mut self).context("SDK metadata already shared")?;
+        ensure!(metadata.sources.is_none(), "SDK sources already bound");
+        metadata.sources = Some(sources);
+        Ok(self)
     }
 
     pub fn load(path: &Path) -> Result<Arc<Self>> {

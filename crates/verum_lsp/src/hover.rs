@@ -19,6 +19,52 @@ use tower_lsp::lsp_types::*;
 use verum_ast::attr::{ArgSpec, ArgType, AttributeTarget};
 use verum_types::attr::registry;
 
+/// Attach comments only to the exact declaration selected by navigation.
+/// Preserve receiver types, verified analysis and other contextual metadata.
+pub(crate) fn documented(
+    ordinary: Option<Hover>,
+    docs: Option<&verum_modules::documentation::Documentation>,
+    source: &str,
+    target: Range,
+) -> Option<Hover> {
+    let entry = docs.and_then(|index| {
+        let span =
+            crate::position_utils::lsp_range_to_span(target, source, verum_ast::FileId::new(0))?;
+        index
+            .items
+            .iter()
+            .find(|e| e.span.start == span.start && e.span.end == span.end)
+    });
+    let Some(entry) = entry else { return ordinary };
+    let mut hover = ordinary.unwrap_or_else(|| {
+        let longest = entry
+            .signature
+            .as_str()
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        let fence = "`".repeat((longest + 1).max(3));
+        Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!("{fence}verum\n{}\n{fence}", entry.signature),
+            }),
+            range: None,
+        }
+    });
+    let summary = entry.markdown.as_str().trim();
+    if !summary.is_empty()
+        && let HoverContents::Markup(markup) = &mut hover.contents
+        && markup.kind == MarkupKind::Markdown
+        && !markup.value.ends_with(summary)
+    {
+        markup.value.push_str("\n\n---\n\n");
+        markup.value.push_str(summary);
+    }
+    Some(hover)
+}
+
 /// Generate hover information for a position in the document.
 ///
 /// When `cbgr` is provided and the cursor is on a `&` sigil, a detailed
@@ -226,7 +272,10 @@ fn find_local_binding_at<'a>(
             None => true,
             Some(prev) => {
                 let prev_len = prev.scope_span.end.saturating_sub(prev.scope_span.start);
-                let cur_len = binding.scope_span.end.saturating_sub(binding.scope_span.start);
+                let cur_len = binding
+                    .scope_span
+                    .end
+                    .saturating_sub(binding.scope_span.start);
                 cur_len < prev_len
                     || (cur_len == prev_len && binding.def_span.start >= prev.def_span.start)
             }
@@ -246,11 +295,10 @@ fn get_member_access_hover(
     offset: usize,
     member: &str,
 ) -> Option<Hover> {
-    let (word_start, _) = verum_common::text_utf8::find_word_bounds(
-        document.text.as_str(),
-        offset,
-        |c| c.is_alphanumeric() || c == '_',
-    )?;
+    let (word_start, _) =
+        verum_common::text_utf8::find_word_bounds(document.text.as_str(), offset, |c| {
+            c.is_alphanumeric() || c == '_'
+        })?;
     // Verify the character immediately before this word is `.` (not `..`).
     let before = document.text.get(..word_start)?;
     if !before.ends_with('.') || before.ends_with("..") {
@@ -316,7 +364,10 @@ fn get_member_access_hover(
     if let Some(method) = methods.iter().find(|m| m.name.as_str() == member) {
         let mut value = format!("```verum\n{}\n```\n", method.signature);
         if let Some(proto) = &method.protocol {
-            value.push_str(&format!("\n*implement `{}` for `{}`*\n", proto, method.owner_type));
+            value.push_str(&format!(
+                "\n*implement `{}` for `{}`*\n",
+                proto, method.owner_type
+            ));
         } else {
             value.push_str(&format!("\n*method on `{}`*\n", method.owner_type));
         }
@@ -583,7 +634,11 @@ fn format_function_hover(func: &verum_ast::FunctionDecl) -> String {
     let mut hover = format!("```verum\n{}\n```\n", sig);
 
     if !func.contexts.is_empty() {
-        let ctxs: Vec<String> = func.contexts.iter().map(format_context_requirement).collect();
+        let ctxs: Vec<String> = func
+            .contexts
+            .iter()
+            .map(format_context_requirement)
+            .collect();
         hover.push_str(&format!("\n**Contexts:** `using [{}]`\n", ctxs.join(", ")));
     }
     if !func.requires.is_empty() {

@@ -17,10 +17,25 @@ use verum_types::TypeChecker;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ProjectBinding {
+    /// Original export before a local mount alias was applied.
+    #[serde(skip)]
+    pub(crate) original_name: Text,
+    /// Final SDK owner and spelling, independent of local re-export aliases.
+    #[serde(skip)]
+    pub(crate) sdk_export: Option<(Text, Text)>,
+    #[serde(skip)]
+    script_module: bool,
     pub name: Text,
     pub type_display: Text,
     pub source_module: Text,
     pub definition: Option<Location>,
+}
+
+pub(crate) fn script_module_path(doc: &crate::DocumentState, alias: &str) -> Option<Text> {
+    if !doc.module.as_ref()?.is_script() { return None; }
+    let mut hits = doc.project_bindings.iter().filter(|binding| binding.name == alias);
+    let first = hits.next()?;
+    (first.script_module && hits.next().is_none()).then(|| first.source_module.clone())
 }
 /// Outcome of resolving this specific mount in the document's project generation.
 #[derive(Clone, Debug, Serialize)]
@@ -859,6 +874,7 @@ impl ProjectContext {
                     uri: Url::from_file_path(&source.path).map_err(|_| anyhow::anyhow!("Source URI"))?,
                     text: source.text.clone(),
                     source_hash: hex::encode(source.sha256).into(),
+                    docs: Default::default(),
                 }))
             }).collect::<Result<Map<_, _>>>()?;
             (Shared::new(interfaces), Shared::new(diagnostics))
@@ -918,15 +934,17 @@ impl ProjectContext {
                 {
                     let refresh_registry = SharedModuleRegistry::from_registry((*base).clone());
                     let locations: List<_> = receipt.binding_targets.iter()
-                        .map(|(dep_mod, orig_name)| definition_location(
+                        .map(|(dep_mod, orig_name)| definition_target(
                             &refresh_registry, &module_sources, &base, *dep_mod, orig_name.clone(),
-                        ))
+                        ).unwrap_or_default())
                         .collect();
                     documents.publish_analysis(&uri, (file_id, version), &control, |doc| {
                         doc.diagnostic_sources = diagnostic_sources.clone();
                         doc.analysis_revision = Some(revision.clone());
-                        for (binding, location) in doc.project_bindings.iter_mut().zip(locations) {
-                            binding.definition = location;
+                        for (binding, target) in doc.project_bindings.iter_mut()
+                            .filter(|binding| !binding.script_module).zip(locations) {
+                            binding.definition = target.location;
+                            binding.sdk_export = target.sdk_export;
                         }
                     })?;
                     receipt.revision = revision.clone();
@@ -1024,16 +1042,33 @@ impl ProjectContext {
                 doc.library_metadata = self.library_identity().cloned();
                 let mut imports = ImportResolver::new();
                 {
-                    for item in &info.ast.items {
+                    // Keep written imports first. Compiler-selected script imports
+                    // have no source range and cannot own a badge at byte zero.
+                    let synthetic = |item: &verum_ast::Item| item.span.start == 0 && item.span.end == 0;
+                    let written = checked_module.items.iter().filter(|item| !synthetic(item));
+                    let script = checked_module.items.iter().filter(|item| {
+                        synthetic(item) && checked_module.is_script()
+                            && !verum_ast::prelude::is_injected_prelude_mount(item, checked_module.file_id)
+                    });
+                    for item in written.chain(script) {
                         if let ItemKind::Mount(decl) = &item.kind {
-                            // Keep the synthetic zero-span implicit prelude out
-                            // of source mount badges so it never shadows the
-                            // first written import at byte 0 (T5597).
-                            if item.span.start == 0 && item.span.end == 0 {
-                                continue;
+                            let implicit = synthetic(item);
+                            if implicit && let verum_ast::MountTreeKind::Path(path) = &decl.tree.kind {
+                                let full = path.to_string().replace("::", ".");
+                                if let Some(owner) = self.library.as_ref()
+                                    .and_then(|sdk| sdk.registry.get_by_path(&full)) {
+                                    let name = Text::from(path.last_segment_name());
+                                    doc.project_bindings.push(ProjectBinding {
+                                        original_name: name.clone(), name, script_module: true,
+                                        source_module: owner.path.to_string().into(), type_display: "module".into(),
+                                        definition: None, sdk_export: None,
+                                    });
+                                    continue;
+                                }
                             }
                             let import = match imports.resolve_import_in_registry(decl, info.id, &base) {
                                 Ok(import) => import,
+                                Err(_) if implicit => continue,
                                 Err(error) => {
                                     doc.mount_resolutions.insert(item.span.start, MountResolution::Unresolved {
                                         reason: error.to_string().into(),
@@ -1046,13 +1081,13 @@ impl ProjectContext {
                                 // Navigation and type displays share the same dependency receipt.
                                 registry.read().get(binding.source_module);
                                 let orig_name = binding.original_name.clone();
-                                let definition = definition_location(
+                                let target = definition_target(
                                     &registry,
                                     &module_sources,
                                     &base,
                                     binding.source_module,
                                     binding.original_name,
-                                );
+                                ).unwrap_or_default();
                                 let ty = if binding.kind == verum_modules::ExportKind::Type {
                                     checker.resolved_type(binding.name.as_str()).cloned()
                                 } else {
@@ -1065,20 +1100,25 @@ impl ProjectContext {
                                 });
                                 let type_display =
                                     ty.map(|ty| ty.to_string()).unwrap_or_default().into();
-                                binding_targets.push((binding.source_module, orig_name));
+                                binding_targets.push((binding.source_module, orig_name.clone()));
                                 doc.project_bindings.push(ProjectBinding {
+                                    original_name: orig_name,
                                     name: binding.name,
                                     type_display,
                                     source_module: base
                                         .get(binding.source_module)
                                         .map(|info| info.path.to_string().into())
                                         .unwrap_or_default(),
-                                    definition,
+                                    definition: target.location,
+                                    sdk_export: target.sdk_export,
+                                    script_module: false,
                                 });
                             }
-                            doc.mount_resolutions.insert(item.span.start, MountResolution::Resolved {
-                                bindings: start..doc.project_bindings.len(),
-                            });
+                            if !implicit {
+                                doc.mount_resolutions.insert(item.span.start, MountResolution::Resolved {
+                                    bindings: start..doc.project_bindings.len(),
+                                });
+                            }
                         }
                     }
                 }
@@ -1429,26 +1469,47 @@ pub(crate) fn declaration_name(item: &verum_ast::Item) -> Option<&verum_ast::Ide
     }
 }
 
+#[derive(Default)]
+struct DefinitionTarget {
+    location: Option<Location>,
+    sdk_export: Option<(Text, Text)>,
+}
+
 /// Follow the compiler-resolved public mount graph, preserving aliases at each hop.
 /// A cycle or unavailable source has no invented navigation target.
-fn definition_location(
+fn definition_target(
     registry: &SharedModuleRegistry,
     sources: &Map<ModuleId, &Source>,
     base: &ModuleRegistry,
     mut module: ModuleId,
     mut name: Text,
-) -> Option<Location> {
+) -> Option<DefinitionTarget> {
     let mut visited = Set::new();
     let mut resolver = ImportResolver::new();
     while visited.insert((module, name.clone())) {
         let info = registry.read().get(module)?;
+        if info.file_id.is_dummy() {
+            // The projected SDK registry points through its own re-exports
+            // directly to the declaring module. It has no workspace Source.
+            let export = info.exports.get(&name)?;
+            if !export.visibility.is_public() { return None; }
+            let owner = registry.read().get(export.source_module)?;
+            let original = export.original_name.as_ref().unwrap_or(&export.name);
+            return Some(DefinitionTarget {
+                location: None,
+                sdk_export: Some((owner.path.to_string().into(), original.clone())),
+            });
+        }
         let source = sources.get(&module)?;
         for item in &info.ast.items {
             let declared = declaration_name(item);
             if let Some(ident) = declared.filter(|ident| ident.as_str() == name.as_str()) {
-                return Some(Location {
-                    uri: Url::from_file_path(&source.path).ok()?,
-                    range: ast_span_to_range(&ident.span, &source.text),
+                return Some(DefinitionTarget {
+                    location: Some(Location {
+                        uri: Url::from_file_path(&source.path).ok()?,
+                        range: ast_span_to_range(&ident.span, &source.text),
+                    }),
+                    sdk_export: None,
                 });
             }
         }

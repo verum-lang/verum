@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 use verum_workbench::{Config, Studio};
 
+#[path = "language/stdlib.rs"]
+mod stdlib;
+
 fn studio(root: &std::path::Path) -> Studio {
     Studio::open(Config {
         workspace: root.to_path_buf(),

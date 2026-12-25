@@ -54,6 +54,7 @@ pub fn service_with_library(
     library: Option<std::sync::Arc<crate::library_metadata::LibraryMetadata>>,
 ) -> (LspService<Backend>, tower_lsp::ClientSocket) {
     LspService::build(move |client| Backend::with_library(client, library.clone()))
+        .custom_method("verum/stdlibSource", boxed_handler!(handle_stdlib_source, serde_json::Value))
         .custom_method(
             "verum/validateRefinement",
             boxed_handler!(handle_validate_refinement, ValidateRefinementParams),

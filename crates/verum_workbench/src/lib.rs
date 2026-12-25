@@ -537,6 +537,14 @@ impl Studio {
                 }
                 Ok(serde_json::to_value(report.as_ref())?)
             }
+            "language.source" => {
+                let uri = field(&params, "uri")?;
+                ensure!(
+                    params.as_object().is_some_and(|fields| fields.len() == 1),
+                    "A standard library source request accepts only its URI"
+                );
+                self.language.library_source(uri).await
+            }
             "language.request" => self.language_request(&params).await,
             "diagnostic.explain" => explain_diagnostic(field(&params, "code")?),
             "diagnostic.list" => Ok(list_diagnostics()),
@@ -879,8 +887,7 @@ impl Studio {
         }
     }
     async fn language_request(&self, params: &Value) -> Result<Value> {
-        let draft = params.get("source").map(|value| value.as_str().map(Text::from).context("Expected source text")).transpose()?;
-        let (path, source) = self.workspace.lock().await.source_input(field(params, "path")?, draft)?;
+        let path = field(params, "path")?;
         let method = params["method"].as_str().unwrap_or("analyze");
         let argument = match method {
             "textDocument/formatting" => params["options"].clone(),
@@ -941,6 +948,20 @@ impl Studio {
             }),
             _ => params["position"].clone(),
         };
+        if language::is_library_uri(path) {
+            ensure!(
+                params.as_object().is_some_and(|fields| fields.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "path" | "method" | "position" | "includeDeclaration" | "context"
+                    )
+                })),
+                "A read-only standard library request cannot override its source or mode"
+            );
+            return self.language.library_request(path, method, argument).await;
+        }
+        let draft = params.get("source").map(|value| value.as_str().map(Text::from).context("Expected source text")).transpose()?;
+        let (path, source) = self.workspace.lock().await.source_input(path, draft)?;
         self.language
             .request_with_source_mode(
                 path,

@@ -408,6 +408,9 @@ pub struct LocalBinding {
 
 /// Stores the parsed and analyzed state of a document
 pub struct DocumentState {
+    // Keep the Markdown parser off the keystroke path. Discard this index
+    // together with its AST even if the source length did not change.
+    api_docs: std::sync::OnceLock<verum_modules::documentation::Documentation>,
     pub source_mode: verum_common::source_mode::SourceMode,
     pub analysis_revision: Option<Text>,
     pub library_metadata: Option<crate::library_metadata::LibraryIdentity>,
@@ -515,6 +518,7 @@ impl DocumentState {
             source_mode,
             analysis_revision: None,
             library_metadata: None,
+            api_docs: Default::default(),
             project_bindings: List::new(),
             mount_resolutions: Default::default(),
             text,
@@ -625,6 +629,7 @@ impl DocumentState {
     fn reparse_with_check(&mut self, run_typecheck: bool, mut timings: Option<&mut UpdateTimings>) {
         let retiring = timings.as_ref().map(|_| std::time::Instant::now());
         self.module = None;
+        self.api_docs.take();
         self.analysis_revision = None;
         self.library_metadata = None;
         self.project_bindings.clear();
@@ -692,6 +697,11 @@ impl DocumentState {
     }
 
     /// Build symbol table from parsed AST
+    pub(crate) fn api_docs(&self) -> Option<&verum_modules::documentation::Documentation> {
+        let module = self.module.as_ref()?;
+        Some(self.api_docs.get_or_init(|| verum_modules::documentation::collect(module, &self.text)))
+    }
+
     fn build_symbol_table(&mut self, module: &Module) {
         use verum_ast::decl::TypeDeclBody;
 

@@ -63,6 +63,12 @@ impl Workspace {
     /// Shared path boundary for project text, directory browsing and Git views.
     pub fn document_path(&self, relative: &str) -> Result<PathBuf> {
         ensure!(!relative.is_empty(), "Expected a workspace-relative path");
+        // On Unix a URI scheme with a trailing colon is also a legal
+        // directory name. Never reinterpret a virtual document as a file.
+        ensure!(
+            !crate::language::is_library_uri(relative),
+            "Standard library sources are read-only and outside the workspace"
+        );
         let relative = Path::new(relative);
         ensure!(
             relative

@@ -1,413 +1,498 @@
-//! Go to definition support
-//!
-//! Allows users to navigate to the definition of symbols, including:
-//! - Top-level functions, types, and protocols
-//! - Local variables and parameters
-//! - Record fields and enum variants
-//! - Module declarations
-//! - Accurate span calculation using lossless syntax tree
+//! Definition lookup uses the parsed revision, never the document-wide
+//! completion map. The latter deliberately merges equally named symbols.
+use crate::{document::DocumentState, position_utils::ast_span_to_range};
+use tower_lsp::lsp_types::{GotoDefinitionResponse, Location, Position, Range, Url};
+use verum_ast::{
+    Expr, ExprKind, FileId, FunctionDecl, Ident, Item, ItemKind, Module, Path, PathSegment, Span,
+    Stmt, Type, TypeKind,
+    decl::TypeDeclBody,
+    expr::Block,
+    visitor::{IterativeCallbacks, IterativeVisitor, VisitControl},
+};
+use verum_common::{Map, Text, span_utils::lsp::lsp_position_to_offset};
 
-use crate::document::DocumentState;
-use crate::position_utils::ast_span_to_range;
-use tower_lsp::lsp_types::*;
-use verum_ast::{ExprKind, FileId, ItemKind, PatternKind, StmtKind};
-use verum_parser::syntax_bridge::LosslessParser;
-use verum_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
+mod members;
+pub(crate) use members::member_in_source;
+mod scope;
 
-/// Find the definition of a symbol at the given position
+/// Only a real reference with no local owner may be resolved by a project
+/// or SDK lookup. A miss on a local member is not an unqualified import.
+pub(crate) enum LocalResolution {
+    Found(GotoDefinitionResponse),
+    External {
+        name: Text,
+        types_only: bool,
+    },
+    Qualified {
+        module: Text,
+        name: Text,
+        types_only: bool,
+    },
+    Member {
+        owner: Text,
+        name: Text,
+        instance: bool,
+        call: bool,
+    },
+    Unresolved,
+}
+
+#[derive(Default)]
+enum Target {
+    #[default]
+    Missing,
+    MissingType,
+    Local(Span),
+    Qualified {
+        module: Text,
+        types_only: bool,
+    },
+    Member {
+        owner: Text,
+        instance: bool,
+        call: bool,
+    },
+    Ambiguous,
+}
+
+impl Target {
+    fn add(&mut self, span: Span) {
+        *self = match self {
+            Self::Missing => Self::Local(span),
+            Self::Local(previous) if *previous == span => Self::Local(span),
+            _ => Self::Ambiguous,
+        }
+    }
+}
+
+fn declaration(item: &Item) -> Option<&Ident> {
+    match &item.kind {
+        ItemKind::Static(decl) => Some(&decl.name),
+        _ => crate::project_context::declaration_name(item).or_else(|| item.kind.proof_item_name()),
+    }
+}
+
+fn checked_range(text: &str, name: &str, span: Span) -> Option<Range> {
+    // Synthetic names and spans from a different source must not become links.
+    (text.get(span.start as usize..span.end as usize)? == name)
+        .then(|| ast_span_to_range(&span, text))
+}
+
+/// Resolve a unique top-level declaration in an exact source snapshot.
+pub(crate) fn declaration_in_source(module: &Module, source: &str, name: &str) -> Option<Range> {
+    let mut matches = module
+        .items
+        .iter()
+        .filter_map(declaration)
+        .filter(|id| id.as_str() == name);
+    let span = matches.next()?.span;
+    if matches.next().is_some() {
+        return None;
+    }
+    checked_range(source, name, span)
+}
+
+/// Find a definition within the open document.
 pub fn goto_definition(
     document: &DocumentState,
     position: Position,
     uri: &Url,
 ) -> Option<GotoDefinitionResponse> {
-    // Get the word at the position
-    let word = document.word_at_position(position)?;
-
-    // First, check the symbol table for quick lookup
-    if let Some(symbol) = document.get_symbol(&word) {
-        let range = ast_span_to_range(&symbol.def_span, &document.text);
-        return Some(GotoDefinitionResponse::Scalar(Location {
-            uri: uri.clone(),
-            range,
-        }));
+    match resolve_definition(document, position, uri) {
+        LocalResolution::Found(location) => Some(location),
+        _ => None,
     }
-
-    // Search for the definition in the module AST
-    let module = document.module.as_ref()?;
-
-    // Try top-level items first
-    if let Some(def_span) = find_top_level_definition(module, &word) {
-        let range = ast_span_to_range(&def_span, &document.text);
-        return Some(GotoDefinitionResponse::Scalar(Location {
-            uri: uri.clone(),
-            range,
-        }));
-    }
-
-    // Try to find local variable definitions within function bodies
-    if let Some(def_span) = find_local_definition(module, &word, position, &document.text) {
-        let range = ast_span_to_range(&def_span, &document.text);
-        return Some(GotoDefinitionResponse::Scalar(Location {
-            uri: uri.clone(),
-            range,
-        }));
-    }
-
-    // Try to find field/variant definitions (e.g., "Type.field" or "Type::Variant")
-    if let Some(def_span) = find_member_definition(module, &word) {
-        let range = ast_span_to_range(&def_span, &document.text);
-        return Some(GotoDefinitionResponse::Scalar(Location {
-            uri: uri.clone(),
-            range,
-        }));
-    }
-
-    None
 }
 
-/// Find definition of top-level items (functions, types, protocols)
-fn find_top_level_definition(module: &verum_ast::Module, symbol: &str) -> Option<verum_ast::Span> {
-    for item in module.items.iter() {
-        match &item.kind {
-            ItemKind::Function(func) if func.name.as_str() == symbol => {
-                return Some(func.span);
-            }
-            ItemKind::Type(type_decl) if type_decl.name.as_str() == symbol => {
-                return Some(type_decl.span);
-            }
-            ItemKind::Protocol(protocol) if protocol.name.as_str() == symbol => {
-                return Some(protocol.span);
-            }
-            ItemKind::Const(const_decl) if const_decl.name.as_str() == symbol => {
-                return Some(const_decl.span);
-            }
-            ItemKind::Module(mod_decl) if mod_decl.name.as_str() == symbol => {
-                return Some(mod_decl.span);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Find definition of local variables within function bodies
-fn find_local_definition(
-    module: &verum_ast::Module,
-    symbol: &str,
+pub(crate) fn resolve_definition(
+    document: &DocumentState,
     position: Position,
-    text: &str,
-) -> Option<verum_ast::Span> {
-    // Convert position to byte offset
-    let target_offset = position_to_offset(position, text);
+    uri: &Url,
+) -> LocalResolution {
+    let Some(module) = &document.module else {
+        return LocalResolution::Unresolved;
+    };
+    let Some(offset) =
+        lsp_position_to_offset(position, &document.text).and_then(|n| u32::try_from(n).ok())
+    else {
+        return LocalResolution::Unresolved;
+    };
+    let Some(item) = module.items.iter().find(|item| contains(item.span, offset)) else {
+        return LocalResolution::Unresolved;
+    };
+    let mut walker = IterativeVisitor::new(Lookup {
+        document,
+        module,
+        offset,
+        result: None,
+        values: Map::new(),
+        generics: Map::new(),
+        self_owner: None,
+        exhausted: false,
+    });
+    if walker.traverse_item(item).is_err() {
+        return LocalResolution::Unresolved;
+    }
+    if walker.inner().result.is_none()
+        && let Some(contract) = members::contract_at(item, offset)
+        && walker.traverse_expr(contract).is_err()
+    {
+        return LocalResolution::Unresolved;
+    }
+    if walker.inner().exhausted {
+        return LocalResolution::Unresolved;
+    }
+    match walker.into_inner().result {
+        Some((name, Target::Local(span))) => {
+            let Some(range) = checked_range(&document.text, name.as_str(), span) else {
+                return LocalResolution::Unresolved;
+            };
+            LocalResolution::Found(GotoDefinitionResponse::Scalar(Location {
+                uri: uri.clone(),
+                range,
+            }))
+        }
+        Some((name, Target::Missing)) => LocalResolution::External {
+            name,
+            types_only: false,
+        },
+        Some((name, Target::MissingType)) => LocalResolution::External {
+            name,
+            types_only: true,
+        },
+        Some((name, Target::Qualified { module, types_only })) => LocalResolution::Qualified {
+            module,
+            name,
+            types_only,
+        },
+        Some((
+            name,
+            Target::Member {
+                owner,
+                instance,
+                call,
+            },
+        )) => LocalResolution::Member {
+            owner,
+            name,
+            instance,
+            call,
+        },
+        _ => LocalResolution::Unresolved,
+    }
+}
 
-    // Find which function contains the position
-    for item in module.items.iter() {
-        if let ItemKind::Function(func) = &item.kind {
-            // Check if position is within this function
-            if func.span.start <= target_offset && target_offset <= func.span.end {
-                // Search for local variable definitions in this function
+fn contains(span: Span, offset: u32) -> bool {
+    span.start <= offset && offset < span.end
+}
 
-                // First, check parameters
-                for param in func.params.iter() {
-                    if let verum_ast::decl::FunctionParamKind::Regular { pattern, .. } = &param.kind
-                        && let Some(span) = find_pattern_binding(pattern, symbol)
-                    {
-                        return Some(span);
-                    }
-                }
+#[derive(Clone)]
+struct Binding {
+    name: Span,
+    owner: Option<Text>,
+}
 
-                // Then check function body
-                if let Some(body) = &func.body
-                    && let verum_ast::decl::FunctionBody::Block(block) = body
-                    && let Some(span) = find_definition_in_block(block, symbol, target_offset)
+struct Lookup<'a> {
+    document: &'a DocumentState,
+    module: &'a Module,
+    offset: u32,
+    // None means no source identifier. Missing is an actual external reference.
+    result: Option<(Text, Target)>,
+    values: Map<Text, Option<Binding>>,
+    generics: Map<Text, Span>,
+    self_owner: Option<Text>,
+    exhausted: bool,
+}
+
+impl Lookup<'_> {
+    fn hit(&self, span: Span) -> bool {
+        contains(span, self.offset)
+    }
+
+    fn selected(&mut self, id: &Ident, target: Target) {
+        if self.result.is_none()
+            && self.hit(id.span)
+            && self
+                .document
+                .text
+                .get(id.span.start as usize..id.span.end as usize)
+                == Some(id.as_str())
+        {
+            let name = if id.as_str() == "Self" {
+                self.self_owner.as_ref().unwrap_or(&id.name)
+            } else {
+                &id.name
+            };
+            self.result = Some((name.clone(), target));
+        }
+    }
+
+    fn declare(&mut self, id: &Ident) {
+        self.selected(id, Target::Local(id.span));
+    }
+
+    fn top(&self, name: &str, type_only: bool) -> Target {
+        let mut target = Target::Missing;
+        for item in &self.module.items {
+            if type_only
+                && !matches!(
+                    item.kind,
+                    ItemKind::Type(_) | ItemKind::Protocol(_) | ItemKind::Context(_)
+                )
+            {
+                continue;
+            }
+            if let Some(id) = declaration(item).filter(|id| id.as_str() == name) {
+                target.add(id.span);
+            }
+        }
+        target
+    }
+
+    fn name(&self, name: &str, type_only: bool) -> Target {
+        if !type_only && let Some(binding) = self.values.get_borrowed(name) {
+            return binding
+                .as_ref()
+                .map_or(Target::Ambiguous, |b| Target::Local(b.name));
+        }
+        if let Some(span) = self.generics.get_borrowed(name) {
+            return Target::Local(*span);
+        }
+        let type_only = type_only || name == "Self";
+        let name = if name == "Self" {
+            self.self_owner.as_deref().unwrap_or(name)
+        } else {
+            name
+        };
+        let mut target = self.top(name, type_only);
+        if type_only && matches!(target, Target::Missing) {
+            return Target::MissingType;
+        }
+        if !type_only && matches!(target, Target::Missing) {
+            for item in &self.module.items {
+                if let ItemKind::Type(ty) = &item.kind
+                    && let TypeDeclBody::Variant(variants) | TypeDeclBody::Inductive(variants) =
+                        &ty.body
                 {
-                    return Some(span);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Find a binding in a pattern
-fn find_pattern_binding(pattern: &verum_ast::Pattern, symbol: &str) -> Option<verum_ast::Span> {
-    match &pattern.kind {
-        PatternKind::Ident { name, .. } if name.as_str() == symbol => Some(pattern.span),
-        PatternKind::Tuple(patterns) => {
-            for p in patterns.iter() {
-                if let Some(span) = find_pattern_binding(p, symbol) {
-                    return Some(span);
-                }
-            }
-            None
-        }
-        PatternKind::Variant { data, .. } => {
-            if let Some(inner) = data {
-                match inner {
-                    verum_ast::pattern::VariantPatternData::Tuple(patterns) => {
-                        for p in patterns.iter() {
-                            if let Some(span) = find_pattern_binding(p, symbol) {
-                                return Some(span);
-                            }
-                        }
-                    }
-                    verum_ast::pattern::VariantPatternData::Record { fields, .. } => {
-                        for field in fields.iter() {
-                            if let Some(p) = &field.pattern
-                                && let Some(span) = find_pattern_binding(p, symbol)
-                            {
-                                return Some(span);
-                            }
-                        }
+                    for variant in variants.iter().filter(|v| v.name.as_str() == name) {
+                        target.add(variant.name.span);
                     }
                 }
             }
-            None
         }
-        _ => None,
+        target
+    }
+
+    fn path(&mut self, path: &Path, type_only: bool) {
+        for (i, segment) in path.segments.iter().enumerate() {
+            let PathSegment::Name(id) = segment else {
+                continue;
+            };
+            if !self.hit(id.span) {
+                continue;
+            }
+            let target = match path.segments.as_slice() {
+                [_] => self.name(id.as_str(), type_only),
+                // A qualified pattern is a path, whereas the same spelling
+                // in an expression is usually a chain of field accesses.
+                segments if !type_only && i + 2 == segments.len() => {
+                    if i == 0 {
+                        self.name(id.as_str(), true)
+                    } else {
+                        Target::Qualified {
+                            module: members::path_name(&segments[..i]),
+                            types_only: true,
+                        }
+                    }
+                }
+                segments if !type_only && i + 1 == segments.len() => {
+                    self.static_member(&members::path_name(&segments[..i]), id.as_str(), false)
+                }
+                segments if i + 1 == segments.len() => Target::Qualified {
+                    module: members::path_name(&segments[..i]),
+                    types_only: true,
+                },
+                _ => Target::Ambiguous,
+            };
+            self.selected(id, target);
+        }
+        if matches!(path.segments.as_slice(), [PathSegment::SelfValue]) && self.hit(path.span) {
+            if let Some(name @ ("self" | "Self")) = self
+                .document
+                .text
+                .get(path.span.start as usize..path.span.end as usize)
+            {
+                let original = if name == "Self" {
+                    self.self_owner.as_deref().unwrap_or(name)
+                } else {
+                    name
+                };
+                self.result = Some((original.into(), self.name(name, type_only)));
+            }
+        }
+    }
+
+    fn visit_if_active(&self, span: Span) -> VisitControl {
+        if self.result.is_none() && self.hit(span) {
+            VisitControl::Descend
+        } else {
+            VisitControl::Prune
+        }
     }
 }
 
-/// Find definition in a block
-fn find_definition_in_block(
-    block: &verum_ast::expr::Block,
-    symbol: &str,
-    target_offset: u32,
-) -> Option<verum_ast::Span> {
-    for stmt in block.stmts.iter() {
-        // Only consider definitions that appear before the target position
-        if stmt.span.start > target_offset {
-            continue;
+// Only descend through nodes enclosing the cursor. The visitor is iterative,
+// and the active lexical scopes form a single outer-to-inner chain.
+impl IterativeCallbacks for Lookup<'_> {
+    fn enter_item(&mut self, item: &Item) -> VisitControl {
+        if !self.hit(item.span) {
+            return VisitControl::Prune;
         }
+        if let Some(id) = declaration(item) {
+            self.declare(id);
+        }
+        match &item.kind {
+            ItemKind::Mount(mount) => {
+                if let Some(id) = &mount.alias {
+                    self.selected(id, Target::Missing);
+                }
+                self.mount(&mount.tree);
+            }
+            ItemKind::Type(ty) => {
+                self.generics(&ty.generics);
+                match &ty.body {
+                    TypeDeclBody::Record(fields) => {
+                        for field in fields {
+                            self.declare(&field.name);
+                        }
+                    }
+                    TypeDeclBody::Protocol(_) | TypeDeclBody::Coinductive(_) => {
+                        self.self_owner = Some(ty.name.name.clone())
+                    }
+                    TypeDeclBody::Variant(variants) | TypeDeclBody::Inductive(variants) => {
+                        for variant in variants {
+                            self.declare(&variant.name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ItemKind::Impl(decl) => self.implementation(decl),
+            ItemKind::Protocol(decl) => {
+                self.generics(&decl.generics);
+                self.self_owner = Some(decl.name.name.clone());
+            }
+            _ => {}
+        }
+        self.visit_if_active(item.span)
+    }
 
-        match &stmt.kind {
-            StmtKind::Let { pattern, .. } => {
-                if let Some(span) = find_pattern_binding(pattern, symbol) {
-                    return Some(span);
-                }
+    fn enter_function(&mut self, func: &FunctionDecl) -> VisitControl {
+        if !self.hit(func.span) {
+            return VisitControl::Prune;
+        }
+        self.declare(&func.name);
+        self.parameters(func);
+        self.visit_if_active(func.span)
+    }
+
+    fn enter_block(&mut self, block: &Block) -> VisitControl {
+        self.visit_if_active(block.span)
+    }
+
+    fn enter_stmt(&mut self, stmt: &Stmt) -> VisitControl {
+        if self.result.is_some() || stmt.span.start > self.offset {
+            return VisitControl::Prune;
+        }
+        self.statement(stmt);
+        self.visit_if_active(stmt.span)
+    }
+
+    fn enter_type(&mut self, ty: &Type) -> VisitControl {
+        if !self.hit(ty.span) || self.result.is_some() {
+            return VisitControl::Prune;
+        }
+        match &ty.kind {
+            TypeKind::Path(path) => self.path(path, true),
+            TypeKind::Qualified {
+                self_ty,
+                assoc_name,
+                ..
             }
-            StmtKind::Expr { expr, .. } => {
-                // Check for nested blocks in expressions
-                if let Some(span) = find_definition_in_expr(expr, symbol, target_offset) {
-                    return Some(span);
-                }
+            | TypeKind::AssociatedType {
+                base: self_ty,
+                assoc: assoc_name,
+            } if self.hit(assoc_name.span) => {
+                let target = members::declared_owner(self_ty).map_or(Target::Ambiguous, |owner| {
+                    self.static_member(owner.as_str(), assoc_name.as_str(), false)
+                });
+                self.selected(assoc_name, target);
             }
-            StmtKind::Defer(expr) | StmtKind::Errdefer(expr) => {
-                // Check for definitions in deferred expressions
-                if let Some(span) = find_definition_in_expr(expr, symbol, target_offset) {
-                    return Some(span);
+            _ => {}
+        }
+        self.visit_if_active(ty.span)
+    }
+
+    fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
+        if !self.hit(expr.span) || self.result.is_some() {
+            return VisitControl::Prune;
+        }
+        self.expression_bindings(expr);
+        match &expr.kind {
+            ExprKind::Path(path) => self.path(path, false),
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } if self.hit(method.span) => {
+                self.selected(method, self.member(receiver, method.as_str(), true));
+            }
+            ExprKind::Field {
+                expr: receiver,
+                field,
+            }
+            | ExprKind::OptionalChain {
+                expr: receiver,
+                field,
+            } if self.hit(field.span) => {
+                self.selected(field, self.member(receiver, field.as_str(), false));
+            }
+            ExprKind::Record { path, fields, .. } => {
+                self.path(path, true);
+                for field in fields {
+                    if !self.hit(field.name.span) {
+                        continue;
+                    }
+                    let name = field.name.as_str();
+                    let target = if field.value.is_none() {
+                        self.name(name, false)
+                    } else {
+                        self.field(members::path_name(&path.segments).as_str(), name)
+                    };
+                    self.selected(&field.name, target);
                 }
             }
             _ => {}
         }
+        self.visit_if_active(expr.span)
     }
 
-    // Check the tail expression
-    if let Some(expr) = &block.expr
-        && let Some(span) = find_definition_in_expr(expr, symbol, target_offset)
-    {
-        return Some(span);
-    }
-
-    None
-}
-
-/// Find definition in an expression (for nested blocks like if/match)
-fn find_definition_in_expr(
-    expr: &verum_ast::Expr,
-    symbol: &str,
-    target_offset: u32,
-) -> Option<verum_ast::Span> {
-    match &expr.kind {
-        ExprKind::Block(block) => find_definition_in_block(block, symbol, target_offset),
-        ExprKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            if let Some(span) = find_definition_in_block(then_branch, symbol, target_offset) {
-                return Some(span);
-            }
-            if let Some(else_expr) = else_branch
-                && let Some(span) = find_definition_in_expr(else_expr, symbol, target_offset)
-            {
-                return Some(span);
-            }
-            None
-        }
-        ExprKind::Match { arms, .. } => {
-            for arm in arms {
-                // Check pattern bindings in match arms
-                if let Some(span) = find_pattern_binding(&arm.pattern, symbol) {
-                    // Only return if target is within this arm
-                    if arm.body.span.start <= target_offset && target_offset <= arm.body.span.end {
-                        return Some(span);
-                    }
-                }
-                // Check arm body
-                if let Some(span) = find_definition_in_expr(&arm.body, symbol, target_offset) {
-                    return Some(span);
-                }
-            }
-            None
-        }
-        ExprKind::For {
-            label: _,
-            pattern,
-            body,
-            ..
-        } => {
-            if let Some(span) = find_pattern_binding(pattern, symbol) {
-                return Some(span);
-            }
-            find_definition_in_block(body, symbol, target_offset)
-        }
-        ExprKind::While { label: _, body, .. } => {
-            find_definition_in_block(body, symbol, target_offset)
-        }
-        ExprKind::Loop { label: _, body, .. } => {
-            find_definition_in_block(body, symbol, target_offset)
-        }
-        ExprKind::Closure { params, body, .. } => {
-            // Check closure parameters
-            for param in params {
-                if let Some(span) = find_pattern_binding(&param.pattern, symbol) {
-                    return Some(span);
-                }
-            }
-            find_definition_in_expr(body, symbol, target_offset)
-        }
-        ExprKind::TryRecover { try_block, recover } => {
-            if let Some(span) = find_definition_in_expr(try_block, symbol, target_offset) {
-                return Some(span);
-            }
-            find_definition_in_recover_body(recover, symbol, target_offset)
-        }
-        ExprKind::TryRecoverFinally {
-            try_block,
-            recover,
-            finally_block,
-        } => {
-            if let Some(span) = find_definition_in_expr(try_block, symbol, target_offset) {
-                return Some(span);
-            }
-            if let Some(span) = find_definition_in_recover_body(recover, symbol, target_offset) {
-                return Some(span);
-            }
-            find_definition_in_expr(finally_block, symbol, target_offset)
-        }
-        ExprKind::DestructuringAssign { pattern, value, .. } => {
-            // Check pattern bindings in destructuring assignment
-            if let Some(span) = find_pattern_binding(pattern, symbol) {
-                return Some(span);
-            }
-            // Check the value expression
-            find_definition_in_expr(value, symbol, target_offset)
-        }
-        _ => None,
-    }
-}
-
-/// Find definition in a recover body
-fn find_definition_in_recover_body(
-    recover: &verum_ast::expr::RecoverBody,
-    symbol: &str,
-    target_offset: u32,
-) -> Option<verum_ast::Span> {
-    match recover {
-        verum_ast::expr::RecoverBody::MatchArms { arms, .. } => {
-            for arm in arms {
-                // Check pattern bindings in recover arms
-                if let Some(span) = find_pattern_binding(&arm.pattern, symbol) {
-                    // Only return if target is within this arm
-                    if arm.body.span.start <= target_offset && target_offset <= arm.body.span.end {
-                        return Some(span);
-                    }
-                }
-                // Check arm body
-                if let Some(span) = find_definition_in_expr(&arm.body, symbol, target_offset) {
-                    return Some(span);
-                }
-            }
-            None
-        }
-        verum_ast::expr::RecoverBody::Closure { param, body, .. } => {
-            if let Some(span) = find_pattern_binding(&param.pattern, symbol) {
-                return Some(span);
-            }
-            find_definition_in_expr(body, symbol, target_offset)
+    fn enter_path(&mut self, path: &Path) {
+        // E.g. a generic bound or a variant in a match pattern.
+        if self.result.is_none() && self.hit(path.span) {
+            self.path(path, false);
         }
     }
 }
 
-/// Find definition of struct fields or enum variants
-fn find_member_definition(module: &verum_ast::Module, symbol: &str) -> Option<verum_ast::Span> {
-    use verum_ast::decl::TypeDeclBody;
-
-    for item in module.items.iter() {
-        if let ItemKind::Type(type_decl) = &item.kind {
-            match &type_decl.body {
-                TypeDeclBody::Record(fields) => {
-                    for field in fields {
-                        if field.name.as_str() == symbol {
-                            return Some(field.span);
-                        }
-                    }
-                }
-                TypeDeclBody::Variant(variants) => {
-                    for variant in variants {
-                        if variant.name.as_str() == symbol {
-                            return Some(variant.span);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-/// Convert LSP Position to byte offset
-fn position_to_offset(position: Position, text: &str) -> u32 {
-    let mut offset: u32 = 0;
-    let mut current_line: u32 = 0;
-    let mut current_char: u32 = 0;
-
-    for ch in text.chars() {
-        if current_line == position.line && current_char == position.character {
-            return offset;
-        }
-
-        if ch == '\n' {
-            current_line += 1;
-            current_char = 0;
-        } else {
-            current_char += 1;
-        }
-
-        offset += ch.len_utf8() as u32;
-    }
-
-    offset
-}
-
-// ==================== Syntax Tree-Based Go to Definition (Phase 6) ====================
-
-/// Syntax tree-based go to definition provider for accurate source location.
-pub struct SyntaxTreeDefinitionProvider {
-    parser: LosslessParser,
-}
+/// Stand-alone source provider. The server reuses its current DocumentState
+/// directly; only callers with raw text need to parse here.
+#[derive(Default)]
+pub struct SyntaxTreeDefinitionProvider;
 
 impl SyntaxTreeDefinitionProvider {
-    /// Create a new syntax tree-based definition provider.
     pub fn new() -> Self {
-        Self {
-            parser: LosslessParser::new(),
-        }
+        Self
     }
 
-    /// Find the definition of a symbol at the given position using the syntax tree.
     pub fn find_definition(
         &self,
         source: &str,
@@ -415,394 +500,12 @@ impl SyntaxTreeDefinitionProvider {
         position: Position,
         uri: &Url,
     ) -> Option<GotoDefinitionResponse> {
-        let result = self.parser.parse(source, file_id);
-        let root = result.syntax();
-
-        let line_index = LineIndex::new(source);
-        let offset = line_index.offset_at(position);
-
-        // Find the identifier at the position
-        let (symbol_name, _symbol_range) =
-            self.find_identifier_at_offset(&root, offset, &line_index)?;
-
-        // Find all definitions of this symbol
-        let definitions = self.find_symbol_definitions(&root, &symbol_name, &line_index);
-
-        if definitions.is_empty() {
-            return None;
-        }
-
-        // Return the first definition (or all if there are multiple)
-        if definitions.len() == 1 {
-            Some(GotoDefinitionResponse::Scalar(Location {
-                uri: uri.clone(),
-                range: definitions[0],
-            }))
-        } else {
-            // Multiple definitions (e.g., overloaded functions)
-            Some(GotoDefinitionResponse::Array(
-                definitions
-                    .into_iter()
-                    .map(|range| Location {
-                        uri: uri.clone(),
-                        range,
-                    })
-                    .collect(),
-            ))
-        }
-    }
-
-    /// Find the identifier at a given byte offset.
-    fn find_identifier_at_offset(
-        &self,
-        node: &SyntaxNode,
-        offset: u32,
-        line_index: &LineIndex,
-    ) -> Option<(String, Range)> {
-        for child in node.children() {
-            match child {
-                SyntaxElement::Token(token) if token.kind() == SyntaxKind::IDENT => {
-                    let text_range = token.text_range();
-                    if text_range.start() <= offset && offset < text_range.end() {
-                        return Some((
-                            token.text().to_string(),
-                            Range {
-                                start: line_index.position_at(text_range.start()),
-                                end: line_index.position_at(text_range.end()),
-                            },
-                        ));
-                    }
-                }
-                SyntaxElement::Node(child_node) => {
-                    let node_range = child_node.text_range();
-                    if node_range.start() <= offset && offset < node_range.end() {
-                        if let Some(result) =
-                            self.find_identifier_at_offset(&child_node, offset, line_index)
-                        {
-                            return Some(result);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Find all definitions of a symbol in the syntax tree.
-    fn find_symbol_definitions(
-        &self,
-        node: &SyntaxNode,
-        symbol_name: &str,
-        line_index: &LineIndex,
-    ) -> Vec<Range> {
-        let mut definitions = Vec::new();
-        self.collect_definitions(node, symbol_name, line_index, &mut definitions);
-        definitions
-    }
-
-    /// Recursively collect definitions of a symbol.
-    fn collect_definitions(
-        &self,
-        node: &SyntaxNode,
-        symbol_name: &str,
-        line_index: &LineIndex,
-        definitions: &mut Vec<Range>,
-    ) {
-        let node_kind = node.kind();
-
-        // Check if this is a definition node
-        match node_kind {
-            SyntaxKind::FN_DEF => {
-                // Function definition - find the name
-                if let Some(name_token) = self.find_definition_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::TYPE_DEF => {
-                // Type definition - find the name
-                if let Some(name_token) = self.find_definition_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::PROTOCOL_DEF => {
-                // Protocol definition
-                if let Some(name_token) = self.find_definition_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::LET_STMT => {
-                // Local variable definition
-                if let Some(name_token) = self.find_pattern_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::PARAM => {
-                // Function parameter
-                if let Some(name_token) = self.find_pattern_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::FIELD_DEF => {
-                // Struct field
-                if let Some(name_token) = self.find_definition_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::VARIANT_DEF => {
-                // Enum variant
-                if let Some(name_token) = self.find_definition_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::CONST_DEF | SyntaxKind::STATIC_DEF => {
-                // Constant/static definition
-                if let Some(name_token) = self.find_definition_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::MODULE_DEF => {
-                // Module definition
-                if let Some(name_token) = self.find_definition_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::FOR_EXPR => {
-                // For loop binding
-                if let Some(name_token) = self.find_for_loop_binding(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            SyntaxKind::MATCH_ARM => {
-                // Match arm pattern binding
-                if let Some(name_token) = self.find_pattern_name(node) {
-                    if name_token == symbol_name {
-                        let text_range = node.text_range();
-                        definitions.push(Range {
-                            start: line_index.position_at(text_range.start()),
-                            end: line_index.position_at(text_range.end()),
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        // Recursively check children
-        for child in node.children() {
-            if let SyntaxElement::Node(child_node) = child {
-                self.collect_definitions(&child_node, symbol_name, line_index, definitions);
-            }
-        }
-    }
-
-    /// Find the name identifier in a definition node.
-    fn find_definition_name(&self, node: &SyntaxNode) -> Option<String> {
-        // Look for the first IDENT token that's a direct child
-        for child in node.children() {
-            if let SyntaxElement::Token(token) = child {
-                if token.kind() == SyntaxKind::IDENT {
-                    return Some(token.text().to_string());
-                }
-            }
-        }
-        None
-    }
-
-    /// Find the name in a pattern.
-    fn find_pattern_name(&self, node: &SyntaxNode) -> Option<String> {
-        for child in node.children() {
-            match child {
-                SyntaxElement::Token(token) if token.kind() == SyntaxKind::IDENT => {
-                    return Some(token.text().to_string());
-                }
-                SyntaxElement::Node(child_node) if child_node.kind() == SyntaxKind::IDENT_PAT => {
-                    // Pattern binding
-                    return self.find_definition_name(&child_node);
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Find the binding name in a for loop.
-    fn find_for_loop_binding(&self, node: &SyntaxNode) -> Option<String> {
-        for child in node.children() {
-            if let SyntaxElement::Node(child_node) = child {
-                if child_node.kind() == SyntaxKind::IDENT_PAT {
-                    return self.find_definition_name(&child_node);
-                }
-            }
-        }
-        None
-    }
-}
-
-impl Default for SyntaxTreeDefinitionProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Line index for position calculations.
-struct LineIndex {
-    line_starts: Vec<u32>,
-}
-
-impl LineIndex {
-    fn new(text: &str) -> Self {
-        let mut line_starts = vec![0];
-        for (i, c) in text.char_indices() {
-            if c == '\n' {
-                line_starts.push((i + 1) as u32);
-            }
-        }
-        Self { line_starts }
-    }
-
-    fn position_at(&self, offset: u32) -> Position {
-        let line = self
-            .line_starts
-            .binary_search(&offset)
-            .unwrap_or_else(|i| i.saturating_sub(1));
-        let line_start = self.line_starts[line];
-        let character = offset - line_start;
-        Position {
-            line: line as u32,
-            character,
-        }
-    }
-
-    fn offset_at(&self, position: Position) -> u32 {
-        let line = position.line as usize;
-        if line >= self.line_starts.len() {
-            return *self.line_starts.last().unwrap_or(&0);
-        }
-        self.line_starts[line] + position.character
-    }
-}
-
-// ==================== Tests ====================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_syntax_tree_definition_provider() {
-        let provider = SyntaxTreeDefinitionProvider::new();
-        // Provider creation should succeed
-        assert!(
-            provider
-                .parser
-                .parse("fn foo() {}", FileId::new(0))
-                .syntax()
-                .kind()
-                == SyntaxKind::SOURCE_FILE
+        let doc = DocumentState::with_source_mode_parsed_only(
+            source.to_owned(),
+            0,
+            file_id,
+            Default::default(),
         );
-    }
-
-    #[test]
-    fn test_find_definition_simple() {
-        let provider = SyntaxTreeDefinitionProvider::new();
-        let source = "fn foo() { let x = 1; x }";
-        let uri = Url::parse("file:///test.vr").unwrap();
-
-        // Position at "foo" in "fn foo()"
-        let position = Position {
-            line: 0,
-            character: 3,
-        };
-
-        let result = provider.find_definition(source, FileId::new(0), position, &uri);
-        // Result may be None if the identifier is not found (depends on parser behavior)
-        // The test is that the provider doesn't panic
-        let _ = result;
-    }
-
-    #[test]
-    fn test_line_index() {
-        let text = "line1\nline2\nline3";
-        let index = LineIndex::new(text);
-
-        let pos = index.position_at(0);
-        assert_eq!(pos.line, 0);
-        assert_eq!(pos.character, 0);
-
-        let pos = index.position_at(6);
-        assert_eq!(pos.line, 1);
-        assert_eq!(pos.character, 0);
-    }
-
-    #[test]
-    fn test_position_to_offset() {
-        let text = "line1\nline2\nline3";
-        let pos = Position {
-            line: 1,
-            character: 0,
-        };
-        let offset = position_to_offset(pos, text);
-        assert_eq!(offset, 6);
+        goto_definition(&doc, position, uri)
     }
 }

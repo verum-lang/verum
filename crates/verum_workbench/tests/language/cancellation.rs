@@ -4,8 +4,7 @@ use super::*;
 async fn abandoned_request_cancels_queued_or_active_work_without_poisoning_the_next_request() {
     let (fast, _fast_rx) = mpsc::channel(32);
     let (slow, mut receiver) = mpsc::channel(8);
-    let (watched, _watched_rx) = mpsc::channel(32);
-    let language = Language { fast, slow, watched };
+    let language = Language { fast, slow };
     let abandoned;
     {
         let request = language.request("draft.vr".into(), "fn first() {}".into(), "analyze", Value::Null);

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tower::{Service, ServiceExt};
 use tower_lsp::{
@@ -49,11 +50,22 @@ pub(super) const STUDIO_LSP_METHODS: &[&str] = &[
     "verum/getProfile",
 ];
 
+const LIBRARY_SOURCE: &str = "verum/stdlibSource";
+
+pub(super) fn is_library_uri(raw: &str) -> bool {
+    raw.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("verum-stdlib"))
+}
+
+/// An SDK request cannot carry a workspace path, editable text or script mode.
+enum DocumentInput {
+    Workspace(PathBuf, Text, SourceMode),
+    Library(Text),
+}
+
 struct Command {
-    source_mode: SourceMode,
+    input: DocumentInput,
     control: verum_lsp::AnalysisControl,
-    path: PathBuf,
-    source: Text,
     method: Text,
     argument: Value,
     reply: oneshot::Sender<Result<Value>>,
@@ -77,7 +89,8 @@ pub struct Language {
 fn is_fast_method(method: &str) -> bool {
     matches!(
         method,
-        "textDocument/hover"
+        LIBRARY_SOURCE
+            | "textDocument/hover"
             | "textDocument/definition"
             | "textDocument/typeDefinition"
             | "textDocument/implementation"
@@ -209,11 +222,49 @@ impl Language {
             "Unsupported language operation"
         );
         self.request_inner(
-            path,
-            source,
+            DocumentInput::Workspace(path, source, source_mode),
             method,
             argument,
-            source_mode,
+            verum_lsp::ANALYSIS_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(super) async fn library_source(&self, uri: &str) -> Result<Value> {
+        ensure!(is_library_uri(uri), "Expected a Verum standard library URI");
+        self.request_inner(
+            DocumentInput::Library(uri.into()),
+            LIBRARY_SOURCE,
+            Value::Null,
+            verum_lsp::ANALYSIS_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(super) async fn library_request(
+        &self,
+        uri: &str,
+        method: &str,
+        argument: Value,
+    ) -> Result<Value> {
+        ensure!(
+            matches!(
+                method,
+                "textDocument/definition"
+                    | "textDocument/typeDefinition"
+                    | "textDocument/implementation"
+                    | "textDocument/references"
+                    | "textDocument/hover"
+                    | "textDocument/documentSymbol"
+                    | "textDocument/semanticTokens/full"
+                    | "textDocument/foldingRange"
+            ),
+            "Unsupported operation on a read-only standard library source"
+        );
+        self.request_inner(
+            DocumentInput::Library(uri.into()),
+            method,
+            argument,
             verum_lsp::ANALYSIS_TIMEOUT,
         )
         .await
@@ -230,23 +281,32 @@ impl Language {
         source_mode: SourceMode,
         timeout: std::time::Duration,
     ) -> Result<Value> {
-        self.request_inner(path, source, "check", Value::Null, source_mode, timeout)
-            .await
+        self.request_inner(
+            DocumentInput::Workspace(path, source, source_mode),
+            "check",
+            Value::Null,
+            timeout,
+        )
+        .await
     }
 
     async fn request_inner(
         &self,
-        path: PathBuf,
-        source: Text,
+        input: DocumentInput,
         method: &str,
         argument: Value,
-        source_mode: SourceMode,
         timeout: std::time::Duration,
     ) -> Result<Value> {
-        ensure!(
-            source.len() <= crate::workspace::SOURCE_LIMIT,
-            "Source exceeds editor limit"
-        );
+        if let DocumentInput::Workspace(path, source, _) = &input {
+            ensure!(
+                !path.to_str().is_some_and(is_library_uri),
+                "Standard library sources cannot be workspace overlays"
+            );
+            ensure!(
+                source.len() <= crate::workspace::SOURCE_LIMIT,
+                "Source exceeds editor limit"
+            );
+        }
         let control =
             verum_lsp::AnalysisControl::with_deadline(std::time::Instant::now() + timeout);
         let _cancel_on_drop = CancelOnDrop(control.clone());
@@ -257,10 +317,8 @@ impl Language {
             &self.slow
         };
         lane.try_send(Command {
-            source_mode,
+            input,
             control,
-            path,
-            source,
             method: method.into(),
             argument,
             reply,
@@ -277,9 +335,18 @@ impl Language {
     }
 }
 
+struct LibrarySource {
+    uri: Url,
+    text: Text,
+    hash: Text,
+}
+
 struct Session {
     service: LspService<Backend>,
     documents: Map<Text, (Text, i32, SourceMode)>,
+    // One immutable source per session covers the burst of requests from
+    // opening a tab. Keep the regular bounded open-document ledger below.
+    last_library: Option<Arc<LibrarySource>>,
     sequence: i64,
     capabilities: Value,
 }
@@ -308,6 +375,7 @@ impl Session {
         let mut session = Self {
             service,
             documents: Map::new(),
+            last_library: None,
             sequence: 0,
             capabilities: Value::Null,
         };
@@ -315,7 +383,7 @@ impl Session {
         session.capabilities = session.rpc("initialize", json!({
             "processId":std::process::id(), "rootUri":uri,
             "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true}}},
-            "initializationOptions":{"lint":{"enabled":false},"fmt":{"enabled":true,"binary":formatter}}
+            "initializationOptions":{"verumStdlibSource":true,"lint":{"enabled":false},"fmt":{"enabled":true,"binary":formatter}}
         }), true).await?;
         session.rpc("initialized", json!({}), false).await?;
         Ok(session)
@@ -354,16 +422,56 @@ impl Session {
         }
     }
 
+
+    async fn read_library(&mut self, raw: &str) -> Result<Arc<LibrarySource>> {
+        if let Some(document) = &self.last_library
+            && document.uri.as_str() == raw
+        {
+            return Ok(Arc::clone(document));
+        }
+
+        // The SDK must see the exact wire spelling first. URL parsing alone
+        // would silently normalize traversal segments before authorization.
+        let reply = self.rpc(LIBRARY_SOURCE, json!({"uri":raw}), true).await?;
+        ensure!(
+            reply["uri"].as_str() == Some(raw) && reply["languageId"] == "verum",
+            "Language server returned a different standard library source"
+        );
+        let uri = Url::parse(raw).context("Invalid standard library URI")?;
+        ensure!(
+            is_library_uri(raw) && uri.as_str() == raw,
+            "Expected a canonical standard library URI"
+        );
+        let source = reply["text"]
+            .as_str()
+            .context("Missing standard library source text")?;
+        ensure!(
+            source.len() <= crate::workspace::SOURCE_LIMIT,
+            "Source exceeds editor limit"
+        );
+        let document = Arc::new(LibrarySource {
+            uri,
+            text: source.into(),
+            hash: crate::workspace::digest(source.as_bytes()),
+        });
+        self.last_library = Some(Arc::clone(&document));
+        Ok(document)
+    }
+
     async fn evidence(&mut self, command: &Command, uri: &Url, hash: &Text, active: Option<(Text, i32, SourceMode)>) -> Result<Value> {
+        let DocumentInput::Workspace(_, source, mode) = &command.input else {
+            bail!("Evidence requires a workspace source");
+        };
+        let source_mode = *mode;
         let expected = command.argument["expectedSourceHash"].as_str().context("Evidence requires a SHA-256 source hash")?;
         ensure!(expected.eq_ignore_ascii_case(hash.as_str()), "Evidence source hash differs from the requested revision");
         let transient = active.is_none();
         let version = if let Some((active_hash, version, mode)) = active {
-            ensure!(active_hash == *hash && mode == command.source_mode, "Another source revision or mode is active in Studio; refresh analysis before requesting evidence");
+            ensure!(active_hash == *hash && mode == source_mode, "Another source revision or mode is active in Studio; refresh analysis before requesting evidence");
             version
         } else {
             // A cold evidence read must not evict an editor buffer or keep a stale disk overlay.
-            self.open_document(uri, &command.source, command.source_mode).await?;
+            self.open_document(uri, source, source_mode).await?;
             1
         };
         let mut params = command.argument.clone();
@@ -372,7 +480,7 @@ impl Session {
         let result = self.rpc("verum/documentEvidence", params, true).await;
         if transient {
             if let Err(error) = self.rpc("textDocument/didClose", json!({"textDocument":{"uri":uri}}), false).await {
-                self.documents.insert(uri.as_str().into(), (hash.clone(), version, command.source_mode));
+                self.documents.insert(uri.as_str().into(), (hash.clone(), version, source_mode));
                 return Err(error);
             }
         }
@@ -386,9 +494,31 @@ impl Session {
             command.control.check()?;
             return Ok(result);
         }
-        let uri = Url::from_file_path(&command.path).map_err(|_| anyhow::anyhow!("Source URI"))?;
+        let library;
+        let (uri, source, source_mode, hash) = match &command.input {
+            DocumentInput::Workspace(path, text, mode) => (
+                Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Source URI"))?,
+                text.as_str(),
+                *mode,
+                crate::workspace::digest(text.as_bytes()),
+            ),
+            DocumentInput::Library(raw) => {
+                library = self.read_library(raw.as_str()).await?;
+                command.control.check()?;
+                if command.method == LIBRARY_SOURCE {
+                    return Ok(json!({
+                        "uri": library.uri, "text": library.text, "languageId": "verum"
+                    }));
+                }
+                (
+                    library.uri.clone(),
+                    library.text.as_str(),
+                    SourceMode::Source,
+                    library.hash.clone(),
+                )
+            }
+        };
         let key = Text::from(uri.as_str());
-        let hash = crate::workspace::digest(command.source.as_bytes());
         let mut previous = self.documents.get(&key).cloned();
         if command.method == "evidence" {
             return self.evidence(command, &uri, &hash, previous).await;
@@ -396,7 +526,7 @@ impl Session {
         if command.method == "check" {
             let params = match previous {
                 Some((old_hash, version, old_mode))
-                    if old_hash == hash && old_mode == command.source_mode =>
+                    if old_hash == hash && old_mode == source_mode =>
                 {
                     json!({
                         "textDocument": { "uri": uri },
@@ -405,15 +535,23 @@ impl Session {
                 }
                 _ => json!({
                     "textDocument": { "uri": uri },
-                    "source": command.source,
-                    "sourceMode": command.source_mode,
+                    "source": source,
+                    "sourceMode": source_mode,
                 }),
             };
             let result = self.rpc("verum/checkSnapshot", params, true).await?;
             command.control.check()?;
             return Ok(result);
         }
-        if previous.as_ref().is_some_and(|entry| entry.2 != command.source_mode) {
+        if matches!(&command.input, DocumentInput::Library(_))
+            && let Some((active, _, mode)) = &previous
+        {
+            ensure!(
+                *active == hash && *mode == SourceMode::Source,
+                "Standard library source changed within an immutable SDK"
+            );
+        }
+        if previous.as_ref().is_some_and(|entry| entry.2 != source_mode) {
             self.rpc("textDocument/didClose", json!({"textDocument":{"uri":uri}}), false).await?;
             self.documents.remove(&key);
             previous = None;
@@ -437,15 +575,15 @@ impl Session {
                 let version = version
                     .checked_add(1)
                     .context("Document version exhausted")?;
-                self.rpc("textDocument/didChange", json!({"textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":command.source}]}), false).await?;
+                self.rpc("textDocument/didChange", json!({"textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":source}]}), false).await?;
                 version
             }
             None => {
-                self.open_document(&uri, &command.source, command.source_mode).await?;
+                self.open_document(&uri, source, source_mode).await?;
                 1
             }
         };
-        self.documents.insert(key, (hash.clone(), version, command.source_mode));
+        self.documents.insert(key, (hash.clone(), version, source_mode));
         command.control.check()?;
         let result = if command.method == "analyze" {
             self.rpc(
@@ -474,7 +612,7 @@ impl Session {
             ensure!(
                 verum_common::span_utils::lsp::lsp_range_to_span(
                     range,
-                    &command.source,
+                    source,
                     verum_common::span::FileId::new(0),
                 )
                 .is_some(),
@@ -491,7 +629,7 @@ impl Session {
                 serde_json::from_value(command.argument["position"].clone())
                     .context("Expected LSP position for validateRefinement")?;
             ensure!(
-                verum_common::span_utils::lsp::lsp_position_to_offset(position, &command.source)
+                verum_common::span_utils::lsp::lsp_position_to_offset(position, source)
                     .is_some(),
                 "Position outside source"
             );
@@ -505,7 +643,7 @@ impl Session {
                 serde_json::from_value(command.argument["position"].clone())
                     .context("Expected LSP position for inferRefinement")?;
             ensure!(
-                verum_common::span_utils::lsp::lsp_position_to_offset(position, &command.source)
+                verum_common::span_utils::lsp::lsp_position_to_offset(position, source)
                     .is_some(),
                 "Position outside source"
             );
@@ -540,7 +678,7 @@ impl Session {
             ensure!(
                 verum_common::span_utils::lsp::lsp_range_to_span(
                     range,
-                    &command.source,
+                    source,
                     verum_common::span::FileId::new(0),
                 )
                 .is_some(),
@@ -564,7 +702,7 @@ impl Session {
             ensure!(
                 verum_common::span_utils::lsp::lsp_range_to_span(
                     range,
-                    &command.source,
+                    source,
                     verum_common::span::FileId::new(0),
                 )
                 .is_some(),
@@ -588,7 +726,7 @@ impl Session {
                 serde_json::from_value(command.argument["position"].clone())
                     .context("Expected LSP position for references")?;
             ensure!(
-                verum_common::span_utils::lsp::lsp_position_to_offset(position, &command.source)
+                verum_common::span_utils::lsp::lsp_position_to_offset(position, source)
                     .is_some(),
                 "Position outside source"
             );
@@ -612,7 +750,7 @@ impl Session {
                 serde_json::from_value(command.argument["position"].clone())
                     .context("Expected LSP position for rename")?;
             ensure!(
-                verum_common::span_utils::lsp::lsp_position_to_offset(position, &command.source)
+                verum_common::span_utils::lsp::lsp_position_to_offset(position, source)
                     .is_some(),
                 "Position outside source"
             );
@@ -653,7 +791,7 @@ impl Session {
                 serde_json::from_value(command.argument.clone())
                     .context("Expected LSP position")?;
             ensure!(
-                verum_common::span_utils::lsp::lsp_position_to_offset(position, &command.source)
+                verum_common::span_utils::lsp::lsp_position_to_offset(position, source)
                     .is_some(),
                 "Position outside source"
             );
@@ -666,7 +804,7 @@ impl Session {
         };
         command.control.check()?;
         Ok(
-            json!({"source_hash":hash,"source_mode":command.source_mode,"version":version,"result":result,"server":self.capabilities["serverInfo"]}),
+            json!({"source_hash":hash,"source_mode":source_mode,"version":version,"result":result,"server":self.capabilities["serverInfo"]}),
         )
     }
 }

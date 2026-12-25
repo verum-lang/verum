@@ -929,6 +929,171 @@ async fn glob_reexports_preserve_types_and_omit_disabled_declarations() {
     assert_eq!(snapshot["bindings"][0]["name"], "answer");
 }
 
+fn navigation_library() -> std::sync::Arc<crate::library_metadata::LibraryMetadata> {
+    use verum_types::core_metadata::*;
+    let mut metadata = CoreMetadata {
+        version: CORE_METADATA_VERSION,
+        ..Default::default()
+    };
+    for (owner, name) in [
+        ("core.io.file", "read_to_string"),
+        ("core.base.env", "args"),
+        ("core.prelude", "marker"),
+    ] {
+        metadata.functions.insert(
+            format!("{owner}.{name}").into(),
+            FunctionDescriptor {
+                source_signature: None,
+                is_public: true,
+                name: name.into(),
+                module_path: owner.into(),
+                origin_module_path: None,
+                generic_params: Default::default(),
+                params: Default::default(),
+                return_type: "Int".into(),
+                contexts: Default::default(),
+                is_async: false,
+                is_unsafe: false,
+                intrinsic_id: None,
+                parent_type: None,
+                explicit_type_param_ids: None,
+                impl_generic_names: Default::default(),
+                is_const: false,
+                decl_span: None,
+            },
+        );
+    }
+    let library =
+        crate::library_metadata::LibraryMetadata::decode(&encode_metadata(&metadata).unwrap())
+            .unwrap();
+    library
+        .with_sources(crate::library_source::LibrarySources::new(
+            b"navigation-library",
+            |path| match path {
+                "io/file.vr" => Some("public fn read_to_string() -> Int { 1 }"),
+                "base/env.vr" => Some("public fn args() -> Int { 2 }"),
+                _ => None,
+            },
+        ))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn public_reexport_retains_the_declaring_sdk_symbol_through_both_aliases() {
+    let project = Project::with_library(Some(navigation_library()));
+    project.file(
+        "facade.vr",
+        "public mount core.io.file.{read_to_string as fetch};",
+    );
+    let main = project.open(
+        "main.vr",
+        "mount facade.{fetch as load};\nfn read() -> Int { load() }",
+    );
+    let server = project.service.inner();
+    server.virtual_sources.set(true).unwrap();
+    let snapshot = project.snapshot(&main).await;
+    assert_eq!(snapshot["bindings"][0]["name"], "load", "{snapshot:#}");
+    let target = server
+        .goto_definition(
+            serde_json::from_value(json!({
+                "textDocument":{"uri":main},"position":{"line":1,"character":19}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let GotoDefinitionResponse::Scalar(target) = target else {
+        panic!("single SDK owner")
+    };
+    assert_eq!(target.uri.scheme(), "verum-stdlib");
+    assert_eq!(target.uri.path(), "/core/io/file.vr");
+    assert_eq!(
+        target.range,
+        Range::new(Position::new(0, 10), Position::new(0, 24))
+    );
+}
+
+#[tokio::test]
+async fn script_imports_follow_compiler_demand_and_do_not_own_document_mount_ranges() {
+    async fn navigate(server: &Backend, uri: &Url, line: u32, column: u32) -> Option<Location> {
+        let result = server
+            .goto_definition(
+                serde_json::from_value(json!({
+                    "textDocument":{"uri":uri},"position":{"line":line,"character":column}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap()?;
+        let GotoDefinitionResponse::Scalar(location) = result else {
+            panic!("expected exactly one definition")
+        };
+        Some(location)
+    }
+
+    let project = Project::with_library(Some(navigation_library()));
+    let uri = project.open(
+        "entry.vr",
+        "#!/usr/bin/env verum\nread_file();\nenv.args();\n",
+    );
+    let server = project.service.inner();
+    let snapshot = project.snapshot(&uri).await;
+    assert_eq!(snapshot["parsed"], true, "{snapshot:#}");
+    server
+        .documents
+        .with_document(&uri, |doc| {
+            assert!(doc.mount_resolutions.is_empty());
+            let file = doc
+                .project_bindings
+                .iter()
+                .find(|b| b.name == "read_file")
+                .expect("script alias");
+            assert_eq!(
+                file.sdk_export,
+                Some(("core.io.file".into(), "read_to_string".into()))
+            );
+            assert_eq!(
+                crate::project_context::script_module_path(doc, "env").as_deref(),
+                Some("core.base.env")
+            );
+            assert_eq!(crate::project_context::script_module_path(doc, "fs"), None);
+        })
+        .unwrap();
+
+    // Metadata alone must not send a virtual URI to an unprepared client.
+    assert!(navigate(server, &uri, 1, 3).await.is_none());
+    assert!(navigate(server, &uri, 2, 5).await.is_none());
+    server.virtual_sources.set(true).unwrap();
+    for (line, column, path, end) in [
+        (1, 3, "/core/io/file.vr", 24),
+        (2, 5, "/core/base/env.vr", 14),
+    ] {
+        let target = navigate(server, &uri, line, column).await.unwrap();
+        assert_eq!(target.uri.scheme(), "verum-stdlib");
+        assert_eq!(target.uri.path(), path);
+        assert_eq!(
+            target.range,
+            Range::new(Position::new(0, 10), Position::new(0, end))
+        );
+    }
+
+    // A script declaration and a local receiver each shadow the implicit vocabulary.
+    let shadow = project.open(
+        "shadow.vr",
+        "#!/usr/bin/env verum\nfn read_file() -> Int { 9 }\nlet env = 1;\nread_file();\nenv.args();\n",
+    );
+    let snapshot = project.snapshot(&shadow).await;
+    assert_eq!(snapshot["parsed"], true, "{snapshot:#}");
+    let local = navigate(server, &shadow, 3, 3).await.unwrap();
+    assert_eq!(local.uri, shadow);
+    assert_eq!(
+        local.range,
+        Range::new(Position::new(1, 3), Position::new(1, 12))
+    );
+    assert!(navigate(server, &shadow, 4, 5).await.is_none());
+}
+
 fn library_fixture(target: &str) -> std::sync::Arc<crate::library_metadata::LibraryMetadata> {
     use verum_common::{List, Maybe, ResourceDiscipline};
     use verum_types::core_metadata::*;

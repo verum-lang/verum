@@ -37,6 +37,16 @@ pub(crate) fn release_library()
                 bytes,
                 Some(verum_compiler::embedded_stdlib_vbc::get_runtime_archive),
             )
+            .and_then(|library| {
+                use verum_compiler::embedded_stdlib::{get_embedded_stdlib, source_archive_bytes};
+                let bytes = source_archive_bytes();
+                if bytes.is_empty() {
+                    return Ok(library);
+                }
+                library.with_sources(verum_lsp::library_source::LibrarySources::new(bytes, |path| {
+                    get_embedded_stdlib()?.get_file(path)
+                }))
+            })
             .map(Some)
             .map_err(|error| error.to_string())
         })

@@ -6,9 +6,9 @@ use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
-use sha2::{Digest, Sha256};
 use verum_ast::FileId;
 use verum_common::{List, Map, Set, Text};
 
@@ -16,7 +16,9 @@ use crate::cbgr_hints::CbgrHintProvider;
 use crate::code_actions;
 use crate::completion;
 use crate::diagnostics;
-use crate::document::{DiagnosticSnapshot, DocumentStore, SymbolKind as VerumSymbolKind, UpdateTimings};
+use crate::document::{
+    DiagnosticSnapshot, DocumentStore, SymbolKind as VerumSymbolKind, UpdateTimings,
+};
 use crate::formatting;
 use crate::hover;
 use crate::lint_diagnostics::{self, LintSettings};
@@ -102,6 +104,8 @@ use checks::Checks;
 
 /// The main LSP backend.
 pub struct Backend {
+    library: Option<Arc<crate::library_metadata::LibraryMetadata>>,
+    virtual_sources: std::sync::OnceLock<bool>,
     pub(crate) project: Arc<parking_lot::Mutex<crate::project_context::ProjectContext>>,
     pub(crate) project_gate: Arc<tokio::sync::Mutex<()>>,
     checks: Arc<Checks>,
@@ -134,6 +138,120 @@ impl Drop for Backend {
 }
 
 impl Backend {
+    fn source_library(&self) -> Option<&crate::library_metadata::LibraryMetadata> {
+        self.virtual_sources
+            .get()
+            .copied()
+            .unwrap_or_default()
+            .then_some(())?;
+        self.library.as_deref().filter(|lib| lib.sources.is_some())
+    }
+
+    fn source_text(&self, uri: &str) -> Option<&'static str> {
+        self.source_library()?.sources.as_ref()?.text(uri)
+    }
+
+    pub(crate) async fn handle_stdlib_source(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let uri = params["uri"]
+            .as_str()
+            .ok_or_else(|| tower_lsp::jsonrpc::Error::invalid_params("Expected SDK source URI"))?;
+        let text = self.source_text(uri).ok_or_else(|| {
+            tower_lsp::jsonrpc::Error::invalid_params("Source unavailable in this SDK")
+        })?;
+        Ok(serde_json::json!({"uri":uri,"text":text,"languageId":"verum"}))
+    }
+
+    fn definition_at(
+        &self,
+        doc: &crate::DocumentState,
+        uri: &Url,
+        position: Position,
+    ) -> Option<GotoDefinitionResponse> {
+        use crate::goto_definition::{LocalResolution, resolve_definition};
+        match resolve_definition(doc, position, uri) {
+            LocalResolution::Found(result) => Some(result),
+            LocalResolution::Unresolved => {
+                let offset =
+                    crate::position_utils::lsp_position_to_offset(position, &doc.text)? as u32;
+                let link = doc
+                    .api_docs()?
+                    .links
+                    .iter()
+                    .find(|link| link.span.start <= offset && offset < link.span.end)?;
+                let range = crate::position_utils::ast_span_to_range(&link.target, &doc.text);
+                Some(GotoDefinitionResponse::Scalar(Location::new(
+                    uri.clone(),
+                    range,
+                )))
+            }
+            LocalResolution::Qualified {
+                module,
+                name,
+                types_only,
+            } => self
+                .source_library()?
+                .export_location(&module, &name, types_only)
+                .map(GotoDefinitionResponse::Scalar),
+            LocalResolution::Member {
+                owner,
+                name,
+                instance,
+                call,
+            } => {
+                if !instance
+                    && let Some(target) = self.source_library().and_then(|sdk| {
+                        let path = crate::project_context::script_module_path(doc, owner.as_str());
+                        sdk.export_location(path.as_ref().unwrap_or(&owner), &name, false)
+                    })
+                {
+                    return Some(GotoDefinitionResponse::Scalar(target));
+                }
+                let mut target = crate::library_source::external(
+                    self.source_library(),
+                    doc,
+                    uri,
+                    None,
+                    &owner,
+                    true,
+                )?;
+                let member = |index: &crate::library_source::SourceIndex, source: &str| {
+                    crate::goto_definition::member_in_source(
+                        &index.module,
+                        source,
+                        target.range,
+                        &name,
+                        instance,
+                        call,
+                    )
+                };
+                target.range = if target.uri.scheme() == crate::library_source::SCHEME {
+                    let sources = self.source_library()?.sources.as_ref()?;
+                    let raw = target.uri.as_str();
+                    member(sources.index(raw)?.as_ref(), sources.text(raw)?)?
+                } else {
+                    let source = doc
+                        .diagnostic_sources
+                        .values()
+                        .find(|s| s.uri == target.uri)?;
+                    member(source.index()?, &source.text)?
+                };
+                Some(GotoDefinitionResponse::Scalar(target))
+            }
+            LocalResolution::External { name, types_only } => crate::library_source::external(
+                self.source_library(),
+                doc,
+                uri,
+                Some(position),
+                &name,
+                types_only,
+            )
+            .map(GotoDefinitionResponse::Scalar),
+        }
+    }
+
     /// Create a new backend
     pub fn new(client: Client) -> Self {
         Self::with_library(client, None)
@@ -145,16 +263,22 @@ impl Backend {
     ) -> Self {
         let config = Arc::new(SharedLspConfig::new());
         let project = Arc::new(parking_lot::Mutex::new(
-            crate::project_context::ProjectContext::with_library(library),
+            crate::project_context::ProjectContext::with_library(library.clone()),
         ));
         let project_gate = Arc::new(tokio::sync::Mutex::new(()));
         let documents = Arc::new(DocumentStore::new());
         let pending_text = Arc::new(dashmap::DashMap::new());
         let checks = Arc::new(Checks::new(
-            client.clone(), config.clone(), project.clone(), project_gate.clone(), documents.clone(),
+            client.clone(),
+            config.clone(),
+            project.clone(),
+            project_gate.clone(),
+            documents.clone(),
             pending_text.clone(),
         ));
         Self {
+            library,
+            virtual_sources: Default::default(),
             project,
             project_gate,
             checks,
@@ -178,7 +302,9 @@ impl Backend {
 
     /// Check whether semantic token delta cache holds an entry for `uri`.
     pub fn has_cached_semantic_tokens(&self, uri: &Url) -> bool {
-        self.semantic_token_cache.get(uri).is_some_and(|cache| cache.delivered.is_some())
+        self.semantic_token_cache
+            .get(uri)
+            .is_some_and(|cache| cache.delivered.is_some())
     }
 
     async fn current_token_update(&self, uri: &Url) -> Result<Option<TokenUpdate>> {
@@ -187,7 +313,9 @@ impl Backend {
         let ready = started.map(|_| std::time::Instant::now());
         let mut timings = ready.map(TokenTimings::new);
         let update = self.semantic_update(uri, timings.as_mut())?;
-        if let (Some(start), Some(ready), Some(update), Some(t)) = (started, ready, &update, timings) {
+        if let (Some(start), Some(ready), Some(update), Some(t)) =
+            (started, ready, &update, timings)
+        {
             tracing::trace!(
                 target: "verum_lsp::latency",
                 file_id = update.current.file_id.raw(),
@@ -213,8 +341,14 @@ impl Backend {
             // A reopened document can reuse a version, never its FileId.
             let mut previous = None;
             if let Some(cache) = self.semantic_token_cache.get(uri) {
-                previous = cache.delivered.as_ref().filter(|s| s.file_id == doc.file_id).cloned();
-                if let Some(current) = previous.iter().chain(cache.viewport.iter())
+                previous = cache
+                    .delivered
+                    .as_ref()
+                    .filter(|s| s.file_id == doc.file_id)
+                    .cloned();
+                if let Some(current) = previous
+                    .iter()
+                    .chain(cache.viewport.iter())
                     .find(|s| s.file_id == doc.file_id && s.version == doc.version)
                     .cloned()
                 {
@@ -230,24 +364,43 @@ impl Backend {
         })
     }
 
-    fn prepare_tokens(&self, input: TokenInput, timings: Option<&mut TokenTimings>) -> Result<TokenUpdate> {
+    fn prepare_tokens(
+        &self,
+        input: TokenInput,
+        timings: Option<&mut TokenTimings>,
+    ) -> Result<TokenUpdate> {
         let (file_id, version, source, previous) = match input {
             TokenInput::Cached(update) => return Ok(update),
-            TokenInput::Changed { file_id, version, source, previous } =>
-                (file_id, version, source, previous),
+            TokenInput::Changed {
+                file_id,
+                version,
+                source,
+                previous,
+            } => (file_id, version, source, previous),
         };
-        let SemanticTokensResult::Tokens(mut tokens) =
-            self.semantic_provider.compute_tokens(&source, file_id, None, timings)
+        let SemanticTokensResult::Tokens(mut tokens) = self
+            .semantic_provider
+            .compute_tokens(&source, file_id, None, timings)
         else {
             return Err(tower_lsp::jsonrpc::Error::internal_error());
         };
         tokens.result_id = Some(format!("{}:{}", file_id.raw(), version));
-        let current = Arc::new(TokenSnapshot { file_id, version, tokens });
+        let current = Arc::new(TokenSnapshot {
+            file_id,
+            version,
+            tokens,
+        });
         Ok(TokenUpdate { current, previous })
     }
 
-    fn semantic_update(&self, uri: &Url, mut timings: Option<&mut TokenTimings>) -> Result<Option<TokenUpdate>> {
-        let Some(input) = self.token_input(uri) else { return Ok(None); };
+    fn semantic_update(
+        &self,
+        uri: &Url,
+        mut timings: Option<&mut TokenTimings>,
+    ) -> Result<Option<TokenUpdate>> {
+        let Some(input) = self.token_input(uri) else {
+            return Ok(None);
+        };
         if let Some(t) = timings.as_mut() {
             t.snapshot_us = t.lap_us();
         }
@@ -260,11 +413,18 @@ impl Backend {
             if doc.file_id != current.file_id || doc.version != current.version {
                 return false;
             }
-            if !update.previous.as_ref().is_some_and(|base| Arc::ptr_eq(base, current)) {
-                self.semantic_token_cache.insert(uri.clone(), TokenCache {
-                    delivered: Some(Arc::clone(current)),
-                    viewport: None,
-                });
+            if !update
+                .previous
+                .as_ref()
+                .is_some_and(|base| Arc::ptr_eq(base, current))
+            {
+                self.semantic_token_cache.insert(
+                    uri.clone(),
+                    TokenCache {
+                        delivered: Some(Arc::clone(current)),
+                        viewport: None,
+                    },
+                );
             }
             true
         });
@@ -281,36 +441,49 @@ impl Backend {
         if range.start >= range.end {
             let revision = match input {
                 TokenInput::Cached(update) => (update.current.file_id, update.current.version),
-                TokenInput::Changed { file_id, version, .. } => (file_id, version),
+                TokenInput::Changed {
+                    file_id, version, ..
+                } => (file_id, version),
             };
-            if self.documents.with_document(uri, |doc| (doc.file_id, doc.version)) != Some(revision) {
+            if self
+                .documents
+                .with_document(uri, |doc| (doc.file_id, doc.version))
+                != Some(revision)
+            {
                 return Err(tower_lsp::jsonrpc::Error::content_modified());
             }
-            return Ok(SemanticTokens { result_id: None, data: Default::default() });
+            return Ok(SemanticTokens {
+                result_id: None,
+                data: Default::default(),
+            });
         }
         let cold = matches!(input, TokenInput::Changed { .. });
         let current = self.prepare_tokens(input, None)?.current;
         let data = filter_tokens_by_range(&current.tokens.data, &range);
-        let valid = self.documents.with_document(uri, |doc| {
-            if doc.file_id != current.file_id || doc.version != current.version {
-                return false;
-            }
-            if cold {
-                let mut cache = self.semantic_token_cache.entry(uri.clone()).or_default();
-                // A concurrent full request may already have delivered this
-                // revision while this range was being computed.
-                if !cache.delivered.as_ref().is_some_and(|base|
-                    base.file_id == doc.file_id && base.version == doc.version)
-                {
-                    cache.viewport = Some(current);
+        let valid =
+            self.documents.with_document(uri, |doc| {
+                if doc.file_id != current.file_id || doc.version != current.version {
+                    return false;
                 }
-            }
-            true
-        });
+                if cold {
+                    let mut cache = self.semantic_token_cache.entry(uri.clone()).or_default();
+                    // A concurrent full request may already have delivered this
+                    // revision while this range was being computed.
+                    if !cache.delivered.as_ref().is_some_and(|base| {
+                        base.file_id == doc.file_id && base.version == doc.version
+                    }) {
+                        cache.viewport = Some(current);
+                    }
+                }
+                true
+            });
         if valid != Some(true) {
             return Err(tower_lsp::jsonrpc::Error::content_modified());
         }
-        Ok(SemanticTokens { result_id: None, data })
+        Ok(SemanticTokens {
+            result_id: None,
+            data,
+        })
     }
 
     /// Number of disk reads performed by `ProjectContext` across refreshes.
@@ -380,7 +553,9 @@ impl Backend {
     /// Start lazily, as embedders can construct the backend outside a runtime.
     /// The session owns both tasks, which hold no reference back to the backend.
     fn running_checks(&self) -> &Checks {
-        self.workers.lock().get_or_insert_with(|| self.checks.start());
+        self.workers
+            .lock()
+            .get_or_insert_with(|| self.checks.start());
         &self.checks
     }
 
@@ -458,6 +633,9 @@ impl Backend {
         mode: ProjectRead,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let mut guard = self.project_gate.lock().await;
+        if uri.scheme() == crate::library_source::SCHEME {
+            return Ok(guard);
+        }
         let mut wave = self.checks.diagnostic_generation.subscribe();
         if wave.borrow_and_update().is_none() {
             if matches!(mode, ProjectRead::RefreshDisk) {
@@ -465,14 +643,20 @@ impl Backend {
             }
             return Ok(guard);
         }
-        let identity = || self.documents.with_document(uri, |d| (d.file_id, d.version));
+        let identity = || {
+            self.documents
+                .with_document(uri, |d| (d.file_id, d.version))
+        };
         let revision = identity();
         // Multiple readers share the worker's verdict. A keystroke in a
         // sibling document must not trigger a synchronous check per reader.
         let deadline = tokio::time::Instant::now() + crate::ANALYSIS_TIMEOUT;
         loop {
             drop(guard);
-            if !matches!(tokio::time::timeout_at(deadline, wave.changed()).await, Ok(Ok(()))) {
+            if !matches!(
+                tokio::time::timeout_at(deadline, wave.changed()).await,
+                Ok(Ok(()))
+            ) {
                 return Err(tower_lsp::jsonrpc::Error::request_cancelled());
             }
             guard = self.project_gate.lock().await;
@@ -606,6 +790,12 @@ impl Backend {
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        let opted_in = params
+            .initialization_options
+            .as_ref()
+            .and_then(|opts| opts["verumStdlibSource"].as_bool())
+            .unwrap_or(false);
+        let _ = self.virtual_sources.set(opted_in);
         // Initialize workspace index from workspace root
         if let Some(root_uri) = params.root_uri.as_ref() {
             if let Ok(root_path) = root_uri.to_file_path() {
@@ -788,6 +978,9 @@ impl LanguageServer for Backend {
                         work_done_progress_options: WorkDoneProgressOptions::default(),
                     },
                 )),
+                experimental: self
+                    .source_library()
+                    .map(|_| serde_json::json!({"verumStdlibSource":true})),
                 // NOTE: no execute_command_provider.
                 // `verum.runFile` / `verum.runTest` / `verum.verifyFunction` are
                 // code-lens command ids handled entirely by the VS Code client
@@ -830,10 +1023,22 @@ impl LanguageServer for Backend {
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let write = self.queue_text_write(&params.text_document.uri);
         let project = self.project_gate.clone().lock_owned().await;
+        if params.text_document.uri.scheme() == crate::library_source::SCHEME {
+            if let Some(text) = self.source_text(params.text_document.uri.as_str()) {
+                self.documents.open_with_source_mode_deferred(
+                    params.text_document.uri.clone(),
+                    text.to_owned(),
+                    params.text_document.version,
+                    verum_common::source_mode::SourceMode::Source,
+                );
+            }
+            return;
+        }
         tracing::debug!("Document opened: {}", params.text_document.uri);
         let in_project = self.uri_in_active_project(&params.text_document.uri);
-        let source_mode =
-            verum_common::source_mode::SourceMode::from_language_id(&params.text_document.language_id);
+        let source_mode = verum_common::source_mode::SourceMode::from_language_id(
+            &params.text_document.language_id,
+        );
         if in_project {
             self.documents.open_with_source_mode_deferred(
                 params.text_document.uri.clone(),
@@ -854,10 +1059,15 @@ impl LanguageServer for Backend {
         self.index_document_in_workspace(&params.text_document.uri);
         drop(write);
         self.refresh_project();
-        self.running_checks().publish_project_diagnostics(project).await;
+        self.running_checks()
+            .publish_project_diagnostics(project)
+            .await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
+        if params.text_document.uri.scheme() == crate::library_source::SCHEME {
+            return;
+        }
         let started = latency_start();
         let write = self.queue_text_write(&params.text_document.uri);
         let project = self.project_gate.clone().lock_owned().await;
@@ -904,11 +1114,16 @@ impl LanguageServer for Backend {
             self.running_checks().schedule_edit(project);
         } else {
             self.refresh_project();
-            self.running_checks().publish_project_diagnostics(project).await;
+            self.running_checks()
+                .publish_project_diagnostics(project)
+                .await;
         }
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        if params.text_document.uri.scheme() == crate::library_source::SCHEME {
+            return;
+        }
         let project = self.project_gate.clone().lock_owned().await;
         tracing::debug!("Document saved: {}", params.text_document.uri);
 
@@ -920,17 +1135,22 @@ impl LanguageServer for Backend {
         self.index_document_in_workspace(&params.text_document.uri);
 
         self.refresh_project();
-        self.running_checks().publish_project_diagnostics(project).await;
+        self.running_checks()
+            .publish_project_diagnostics(project)
+            .await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri;
         let write = self.queue_text_write(&uri);
         let project = self.project_gate.clone().lock_owned().await;
+        if uri.scheme() == crate::library_source::SCHEME {
+            self.documents.close(&uri);
+            self.semantic_token_cache.remove(&uri);
+            return;
+        }
         tracing::debug!("Document closed: {}", uri);
-        let version = self
-            .documents
-            .with_document(&uri, |doc| doc.version);
+        let version = self.documents.with_document(&uri, |doc| doc.version);
         self.documents.close(&uri);
         self.semantic_token_cache.remove(&uri);
         drop(write);
@@ -944,7 +1164,9 @@ impl LanguageServer for Backend {
             .publish_diagnostics(uri.clone(), vec![], version)
             .await;
         self.refresh_project();
-        self.running_checks().publish_project_diagnostics(project).await;
+        self.running_checks()
+            .publish_project_diagnostics(project)
+            .await;
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
@@ -995,7 +1217,56 @@ impl LanguageServer for Backend {
         Ok(self
             .documents
             .with_document(&uri, |doc| {
-                hover::hover_at_position(doc, Some(cbgr), position)
+                let ordinary = hover::hover_at_position(doc, Some(cbgr), position);
+                let Some(GotoDefinitionResponse::Scalar(target)) =
+                    self.definition_at(doc, &uri, position)
+                else {
+                    return ordinary;
+                };
+                if target.uri == uri {
+                    let compatible = doc
+                        .word_at_position(position)
+                        .and_then(|name| doc.get_symbol(&name))
+                        .is_none_or(|symbol| {
+                            crate::position_utils::ast_span_to_range(&symbol.def_span, &doc.text)
+                                == target.range
+                        });
+                    let context = if compatible { ordinary.clone() } else { None };
+                    return hover::documented(context, doc.api_docs(), &doc.text, target.range)
+                        .or(ordinary);
+                }
+                // A flat same-name symbol in the consumer can describe a
+                // different declaration. The defining source is authoritative.
+                if let Some(source) = doc
+                    .diagnostic_sources
+                    .values()
+                    .find(|s| s.uri == target.uri)
+                {
+                    return hover::documented(
+                        None,
+                        source
+                            .index()
+                            .map(|index| index.documentation(&source.text)),
+                        &source.text,
+                        target.range,
+                    )
+                    .or(ordinary);
+                }
+                if let Some(sources) = self.source_library().and_then(|lib| lib.sources.as_ref())
+                    && let Some(text) = sources.text(target.uri.as_str())
+                {
+                    return hover::documented(
+                        None,
+                        sources
+                            .index(target.uri.as_str())
+                            .as_ref()
+                            .map(|index| index.documentation(text)),
+                        text,
+                        target.range,
+                    )
+                    .or(ordinary);
+                }
+                ordinary
             })
             .flatten())
     }
@@ -1011,16 +1282,7 @@ impl LanguageServer for Backend {
         tracing::debug!("Go to definition requested at {}:{}", uri, position.line);
         Ok(self
             .documents
-            .with_document(&uri, |doc| {
-                crate::goto_definition::goto_definition(doc, position, &uri).or_else(|| {
-                    let word = doc.word_at_position(position)?;
-                    doc.project_bindings
-                        .iter()
-                        .find(|binding| binding.name == word.as_str())
-                        .and_then(|binding| binding.definition.clone())
-                        .map(GotoDefinitionResponse::Scalar)
-                })
-            })
+            .with_document(&uri, |doc| self.definition_at(doc, &uri, position))
             .flatten())
     }
 
@@ -1053,6 +1315,9 @@ impl LanguageServer for Backend {
         params: TextDocumentPositionParams,
     ) -> Result<Option<PrepareRenameResponse>> {
         let uri = params.text_document.uri;
+        if uri.scheme() == crate::library_source::SCHEME {
+            return Ok(None);
+        }
         let position = params.position;
 
         tracing::debug!("Prepare rename requested at {}:{}", uri, position.line);
@@ -1065,6 +1330,9 @@ impl LanguageServer for Backend {
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
         let uri = params.text_document_position.text_document.uri;
+        if uri.scheme() == crate::library_source::SCHEME {
+            return Ok(None);
+        }
         let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
         let position = params.text_document_position.position;
         let new_name = params.new_name;
@@ -1184,6 +1452,9 @@ impl LanguageServer for Backend {
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri;
+        if uri.scheme() == crate::library_source::SCHEME {
+            return Ok(None);
+        }
 
         tracing::debug!("Format document requested: {}", uri);
 
@@ -1213,6 +1484,9 @@ impl LanguageServer for Backend {
         params: DocumentRangeFormattingParams,
     ) -> Result<Option<Vec<TextEdit>>> {
         let uri = params.text_document.uri;
+        if uri.scheme() == crate::library_source::SCHEME {
+            return Ok(None);
+        }
         let range = params.range;
 
         tracing::debug!("Format range requested: {}", uri);
@@ -1234,6 +1508,9 @@ impl LanguageServer for Backend {
         params: DocumentOnTypeFormattingParams,
     ) -> Result<Option<Vec<TextEdit>>> {
         let uri = params.text_document_position.text_document.uri;
+        if uri.scheme() == crate::library_source::SCHEME {
+            return Ok(None);
+        }
         let position = params.text_document_position.position;
         let ch = params.ch.chars().next().unwrap_or(' ');
 
@@ -1255,6 +1532,9 @@ impl LanguageServer for Backend {
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
         let uri = params.text_document.uri;
+        if uri.scheme() == crate::library_source::SCHEME {
+            return Ok(None);
+        }
         let range = params.range;
         let context = params.context;
 
@@ -1427,7 +1707,9 @@ impl LanguageServer for Backend {
 
         let help = self
             .documents
-            .with_document(&uri, |doc| crate::signature_help::signature_help(doc, position))
+            .with_document(&uri, |doc| {
+                crate::signature_help::signature_help(doc, position)
+            })
             .flatten();
 
         Ok(help)
@@ -1441,7 +1723,8 @@ impl LanguageServer for Backend {
         tracing::debug!("Semantic tokens requested for: {}", uri);
 
         Ok(self
-            .current_token_update(&uri).await?
+            .current_token_update(&uri)
+            .await?
             .map(|update| SemanticTokensResult::Tokens(update.current.tokens.clone())))
     }
 
@@ -1462,7 +1745,10 @@ impl LanguageServer for Backend {
         // delta base. Reuse that stream only when the revision still matches.
         self.wait_for_text(&uri).await?;
         self.token_input(&uri)
-            .map(|input| self.token_range(&uri, range, input).map(SemanticTokensRangeResult::Tokens))
+            .map(|input| {
+                self.token_range(&uri, range, input)
+                    .map(SemanticTokensRangeResult::Tokens)
+            })
             .transpose()
     }
 
@@ -1486,10 +1772,8 @@ impl LanguageServer for Backend {
                         span.start as usize,
                         &doc.text,
                     );
-                    let (end_line, _) = verum_common::span_utils::offset_to_line_col(
-                        span.end as usize,
-                        &doc.text,
-                    );
+                    let (end_line, _) =
+                        verum_common::span_utils::offset_to_line_col(span.end as usize, &doc.text);
                     if end_line > start_line {
                         result.push(FoldingRange {
                             start_line: start_line as u32,
@@ -1727,10 +2011,22 @@ impl LanguageServer for Backend {
             .documents
             .with_document(&uri, |doc| {
                 let word = doc.word_at_position(position)?;
-                let symbol = doc.symbols.get(&word)?;
-                let ty = symbol.ty.as_ref()?;
-                let type_name = extract_type_name(ty)?;
-                let type_symbol = doc.symbols.get(&type_name)?;
+                let offset = doc.position_to_offset(position) as usize;
+                let ty = doc
+                    .resolve_binding_type_at(&word, offset)
+                    .or_else(|| doc.symbols.get(&word)?.ty.clone());
+                let type_name = ty.as_ref().and_then(extract_type_name).unwrap_or(word);
+                let Some(type_symbol) = doc.symbols.get(&type_name) else {
+                    return crate::library_source::external(
+                        self.source_library(),
+                        doc,
+                        &uri,
+                        None,
+                        &type_name,
+                        true,
+                    )
+                    .map(GotoDefinitionResponse::Scalar);
+                };
                 if matches!(
                     type_symbol.kind,
                     VerumSymbolKind::Type | VerumSymbolKind::Protocol
@@ -1836,6 +2132,9 @@ impl LanguageServer for Backend {
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
         let uri = params.text_document.uri;
+        if uri.scheme() == crate::library_source::SCHEME {
+            return Ok(None);
+        }
         tracing::debug!("Code lens requested for: {}", uri);
 
         let lenses = self
@@ -2093,7 +2392,9 @@ impl LanguageServer for Backend {
         if self.checks.diagnostic_generation.borrow().is_some() {
             self.refresh_project();
         }
-        self.running_checks().publish_project_diagnostics(project).await;
+        self.running_checks()
+            .publish_project_diagnostics(project)
+            .await;
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
@@ -2141,7 +2442,9 @@ impl LanguageServer for Backend {
             }
         }
         self.refresh_project();
-        self.running_checks().publish_project_diagnostics(guard).await;
+        self.running_checks()
+            .publish_project_diagnostics(guard)
+            .await;
     }
 
     // No `execute_command` handler: code-lens commands are dispatched entirely
@@ -2244,15 +2547,22 @@ impl LanguageServer for Backend {
             let items = if let Some(snapshot) = self.documents.diagnostic_snapshot(&owner) {
                 self.checks.compiler_findings(&owner, &snapshot)
             } else if let Ok(path) = owner.to_file_path()
-                && let Ok(text) = tokio::fs::read_to_string(path).await {
+                && let Ok(text) = tokio::fs::read_to_string(path).await
+            {
                 self.checks.dependency_findings(&owner, &text)
-            } else { Vec::new() };
+            } else {
+                Vec::new()
+            };
             if owner == uri {
                 diagnostics = items;
             } else {
-                related.push((owner, DocumentDiagnosticReportKind::Full(
-                    FullDocumentDiagnosticReport { result_id: None, items },
-                )));
+                related.push((
+                    owner,
+                    DocumentDiagnosticReportKind::Full(FullDocumentDiagnosticReport {
+                        result_id: None,
+                        items,
+                    }),
+                ));
             }
         }
 

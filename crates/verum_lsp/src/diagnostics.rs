@@ -27,6 +27,14 @@ pub struct DiagnosticSource {
     pub uri: Url,
     pub text: Text,
     pub source_hash: Text,
+    pub(crate) docs: std::sync::OnceLock<Option<std::sync::Arc<crate::library_source::SourceIndex>>>,
+}
+
+impl DiagnosticSource {
+    /// Bound to this analysis revision, including unsaved dependency edits.
+    pub(crate) fn index(&self) -> Option<&crate::library_source::SourceIndex> {
+        self.docs.get_or_init(|| crate::library_source::SourceIndex::parse(&self.text)).as_deref()
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
