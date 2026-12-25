@@ -1,14 +1,19 @@
 """Negative controls for the compiler SDK emission matrix."""
 
+from contextlib import redirect_stdout, redirect_stderr
+from io import StringIO
+import json
 from pathlib import Path
 import struct
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from check_llvm_sdk import PROBES, check_coverage, check_lto_archive, check_lto_symbols, matches_target
 from check_verum_targets import command
+import check_verum_targets as targets
 
 
 def profile(triple):
@@ -97,6 +102,52 @@ class TargetEmission(unittest.TestCase):
                 if p.features:
                     flags.append(f"--target-features={p.features}")
                 self.assertEqual(args[8:], flags)
+                strict = command("verum", p, "input file.vr", "target output", strict_release=True)
+                self.assertEqual(strict, args + ["--release", "--strict-codegen"])
+
+    def test_partial_report_is_not_accepted_if_the_compiler_changes(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            binary, output = Path(tmp) / "verum", Path(tmp) / "report.json"
+            binary.write_bytes(b"first")
+
+            def replace_binary(path, profile, root, timeout, *, strict_release):
+                self.assertTrue(strict_release)
+                self.assertFalse(json.loads(output.read_text())["complete"])
+                path.write_bytes(b"second")
+                return {"passed": True}
+
+            args = ["probe", "--verum", str(binary), "--output", str(output), "--strict-release"]
+            with patch.object(sys, "argv", args), patch.object(targets, "PROBES", PROBES[:1]), \
+                    patch.object(targets, "check", replace_binary), self.assertRaisesRegex(
+                        SystemExit, "executable changed"):
+                targets.main()
+            report = json.loads(output.read_text())
+            self.assertTrue(report["strict_release"])
+            self.assertEqual(len(report["profiles"]), report["expected"])
+            self.assertFalse(report["complete"])
+
+    def test_complete_report_can_still_contain_a_failure(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            output = Path(tmp) / "report.json"
+            args = ["probe", "--verum", sys.executable, "--output", str(output)]
+            rows = [{"passed": False}, {"passed": True}]
+            with patch.object(sys, "argv", args), patch.object(targets, "PROBES", PROBES[:2]), \
+                    patch.object(targets, "check", side_effect=rows):
+                self.assertEqual(targets.main(), 1)
+            report = json.loads(output.read_text())
+            self.assertTrue(report["complete"])
+            self.assertEqual(report["profiles"], rows)
+            self.assertEqual(report["passed"], 1)
+
+    def test_report_must_not_replace_the_compiler(self):
+        with TemporaryDirectory() as tmp, redirect_stderr(StringIO()):
+            binary = Path(tmp) / "verum"
+            binary.write_bytes(b"compiler")
+            args = ["probe", "--verum", str(binary), "--output", str(binary)]
+            with patch.object(sys, "argv", args), self.assertRaises(SystemExit) as error:
+                targets.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertEqual(binary.read_bytes(), b"compiler")
 
     def test_no_partial_or_unexercised_backend_sets(self):
         configured = sorted({p.backend for p in PROBES})
