@@ -61,6 +61,7 @@ use verum_vbc::types::{TypeId, TypeRef};
 use super::context::{CaptureKind, FunctionContext};
 use super::error::{BuildExt, CallSiteExt, LlvmLoweringError, OptionExt, Result};
 use super::instruction::{integer_branch_condition, lower_instruction_with_producers};
+mod freestanding;
 #[path = "instruction_flow.rs"]
 pub(in crate::llvm) mod instruction_flow;
 use instruction_flow::InstructionFlow;
@@ -784,6 +785,7 @@ pub(crate) fn is_primitive_type_name(name: &str) -> bool {
 /// Main VBC → LLVM IR lowering context.
 pub struct VbcToLlvmLowering<'ctx> {
     target_machine: Option<verum_llvm::targets::TargetMachine>,
+    target_layout: Option<verum_vbc::target_layout::TargetLayout>,
     target_error: Option<Text>,
     /// LLVM context.
     context: &'ctx Context,
@@ -993,9 +995,12 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             triple: triple.as_str().to_string_lossy().as_ref().into(),
             cpu: config.target_cpu.clone(), features: config.target_features.clone(),
         };
-        let (target_machine, target_error) = match settings.machine() {
-            Ok(machine) => (Some(machine), None),
-            Err(error) => (None, Some(Text::from(error.to_string()))),
+        let (target_machine, target_layout, target_error) = match settings.machine().and_then(|machine| {
+            let layout = super::target_settings::TargetSettings::machine_layout(&machine, context)?;
+            Ok((machine, layout))
+        }) {
+            Ok((machine, layout)) => (Some(machine), Some(layout), None),
+            Err(error) => (None, None, Some(Text::from(error.to_string()))),
         };
         if let Some(tm) = target_machine.as_ref() {
             module.set_data_layout(&tm.get_target_data().get_data_layout());
@@ -1047,6 +1052,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         Self {
             context,
             target_machine,
+            target_layout,
             target_error,
             module,
             types,
@@ -1199,6 +1205,19 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         let _ = self.disassembly.take();
         self.native_calls.clear();
         let thread_statics = super::static_initialization::install_declarations(&self.module, vbc_module)?;
+        let triple = self.module.get_triple();
+        let target = triple.as_str().to_string_lossy();
+        // A validated LLVM machine can support terminal emission without
+        // having a Verum process ABI (e.g. an accelerator). Treat that as
+        // freestanding too, never as the build host.
+        let bare = !crate::link::Platform::from_triple(&target)
+            .is_some_and(|p| p.has_process_runtime());
+        if bare {
+            freestanding::check_startup(
+                &target, vbc_module, entry_index, !thread_statics.is_empty(),
+                self.config.external_runtime_decls_bc.is_some(),
+            )?;
+        }
         *self.callable_entries.get_mut() = Default::default();
         let ranked_sites = verum_vbc::mono::RankedClosureSites::collect(
             vbc_module, verum_vbc::mono::MonoPhaseConfig::default().max_instantiations,
@@ -1281,7 +1300,11 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // signature. Fixes the AOT "callee returns void" class of
         // defects on `listen` / `socket` / `accept` / friends that
         // previously gated every `Heap.new`-touching AOT test.
-        let (native_intrinsics, platform) = if let Some(ref decls_path) =
+        let (native_intrinsics, platform) = if bare {
+            // Board startup owns the entry point. Do not generate hosted
+            // helpers and hope the optimizer removes their OS dependencies.
+            (super::native_intrinsic::NativeIntrinsicImplementations::default(), None)
+        } else if let Some(ref decls_path) =
             self.config.external_runtime_decls_bc
         {
             // T5583 / M3B-2 fast AOT path: load declaration-only runtime
@@ -1310,7 +1333,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 platform.emit_tls_overrides(&self.module)?;
             }
             let native_intrinsics = platform.register_external_native_intrinsics(&self.module)?;
-            (native_intrinsics, platform)
+            (native_intrinsics, Some(platform))
         } else {
             super::syscall_registry::predeclare_all(&self.module, self.context)?;
 
@@ -1372,7 +1395,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 eprintln!("[aot-runtime-stage] all_done");
             }
 
-            (native_intrinsics, platform)
+            (native_intrinsics, Some(platform))
         };
 
         // Phase 1: Forward declare reachable functions (or all functions in library / whole-module builds)
@@ -1738,8 +1761,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             );
         }
 
-        // Finalize the selected process entry and complete lowering diagnostics.
-        if let Some(index) = entry_index {
+        // Only hosted targets synthesize a process entry.
+        if let (Some(index), Some(platform)) = (entry_index, platform) {
             let entry_desc = &vbc_module.functions[index];
             let function_id = entry_desc.id.0;
             let entry_function = self.functions.get(&function_id).copied()
@@ -1955,6 +1978,13 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.verify_byte_copies(&native_calls, &sites, &self.array_returns)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
         self.native_calls.verify_list_slots(&native_calls, &record_loads)?;
+        if bare {
+            let entry = entry_index.map(|index| {
+                self.functions.get(&vbc_module.functions[index].id.0).copied()
+                    .or_internal("missing freestanding entry")
+            }).transpose()?;
+            freestanding::verify(&target, &self.module, vbc_module, entry)?;
+        }
 
         // Report the selected physical arguments and reference views, after
         // all native call adaptations and their receipt checks have finished.
@@ -2987,6 +3017,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         ctx.retained_counters = Some(super::retained_counter::RetainedCounters::for_lowering(&self.module, &self.retained_counters));
         ctx.typed_copy_limits = self.config.typed_copy_limits;
         ctx.target_machine = self.target_machine.as_ref();
+        ctx.target_layout = self.target_layout.as_ref();
 
         // Hand the AOT permission policy to the function context so
         // `PermissionAssert` lowering can resolve it. Cloned `Arc` —

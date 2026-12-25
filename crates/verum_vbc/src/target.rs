@@ -38,8 +38,8 @@ pub struct TargetCapabilities {
     pub triple: Text,
     /// Atomic expansion limit in the target's execution model (bits).
     pub max_atomic_bits: u32,
-    /// Native pointer width, from the backend data layout.
-    pub pointer_bits: u32,
+    /// Declaration layout, including disjoint program and data address spaces.
+    pub layout: crate::target_layout::TargetLayout,
     /// Actual CPU feature catalog, with enabled and disabled entries.
     pub features: OrderedMap<Text, bool>,
 }
@@ -58,13 +58,13 @@ impl TargetCapabilities {
             match &ty {
                 TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => {
                     if *id == TypeId::PTR {
-                        return Ok(self.supports_atomic_width(self.pointer_bits));
+                        return Ok(self.supports_atomic_width(self.layout.pointer_bits()));
                     }
                     if id.is_builtin() {
                         if !id.is_integer() && *id != TypeId::BOOL {
                             return Ok(false);
                         }
-                        let bytes = crate::type_layout::query(module, &ty, LayoutProperty::Size)
+                        let bytes = crate::type_layout::query_for_target(module, &ty, LayoutProperty::Size, &self.layout)
                             .ok_or_else(|| Text::from("missing scalar storage width"))?;
                         return Ok(u32::try_from(bytes.saturating_mul(8))
                             .is_ok_and(|bits| self.supports_atomic_width(bits)));

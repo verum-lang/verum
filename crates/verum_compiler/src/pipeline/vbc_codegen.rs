@@ -156,7 +156,9 @@ impl<'s> CompilationPipeline<'s> {
         let CodegenSources { entry, siblings, owners } =
             self.materialize_codegen_sources(&checked, Some(&parsed))?;
         crate::single_module::compile_unit_with_stdlib(
-            &entry, &siblings, &owners, CodegenConfig::new("test").with_target(self.session.target_config().clone()), true,
+            &entry, &siblings, &owners, CodegenConfig::new("test")
+                .with_target(self.session.target_config().clone())
+                .with_target_layout(self.session.declaration_layout()?), true,
             |codegen| self.seed_codegen_sources(codegen, &entry, &siblings),
         ).map(Arc::new)
     }
@@ -341,6 +343,7 @@ impl<'s> CompilationPipeline<'s> {
             // Filled from `host()`, it WAS the host platform, so the
             // rule could not be obeyed by obeying it.
             target_config: self.session.cfg_evaluator().config().clone(),
+            target_layout: self.session.declaration_layout()?,
             // V-LLSI profile configuration
             is_interpretable: profile.is_vbc_interpretable(),
             is_systems_profile: profile == crate::profile_system::Profile::Systems,

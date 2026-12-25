@@ -716,7 +716,9 @@ pub(in super::super) fn handle_extended(
             })?;
             let ty = super::bytecode_io::read_type_ref(state)?;
             let ty = state.resolve_generic_witness(&ty)?;
-            let value = crate::type_layout::query(&state.module, &ty, property).ok_or_else(|| InterpreterError::Panic {
+            let machine = state.config.target_capabilities.as_deref()
+                .map_or(&crate::target_layout::TargetLayout::VBC, |facts| &facts.layout);
+            let value = crate::type_layout::query_for_target(&state.module, &ty, property, machine).ok_or_else(|| InterpreterError::Panic {
                 message: format!("unresolved declared type layout: {ty:?}"),
             })?;
             let value = if property == crate::instruction::LayoutProperty::IsSigned {

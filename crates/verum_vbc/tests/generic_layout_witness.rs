@@ -196,7 +196,7 @@ fn layout_intrinsics_respect_the_real_cfg_predicate_declaration() {
     let import = Parser::new("mount core.base.memory.{Heap};")
         .parse_module()
         .unwrap();
-    ast.items.splice(1..1, import.items);
+    drop(ast.items.splice(1..1, import.items));
     let mut codegen = VbcCodegen::new();
     codegen.initialize();
     codegen.collect_unit_declarations(&[&memory, &ast]).unwrap();

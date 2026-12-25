@@ -202,7 +202,7 @@ fn direct_and_first_class_calls_obey_the_configured_execution_target() {
             Shared::new(target::TargetCapabilities {
                 triple: ARM.into(),
                 max_atomic_bits: 64,
-                pointer_bits: 64,
+                layout: verum_vbc::target_layout::TargetLayout::VBC,
                 features: Default::default(),
             })
             .into_arc(),

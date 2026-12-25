@@ -104,7 +104,9 @@ fn generic_queries_rebind_to_the_execution_target_after_archive_roundtrip() {
             let mut facts = TargetCapabilities {
                 triple: "test-unknown-none".into(),
                 max_atomic_bits,
-                pointer_bits: 32,
+                layout: verum_vbc::target_layout::TargetLayout::new(
+                    (4, 4), (4, 4), [1, 2, 4, 8, 16], [4, 8], 1,
+                ).unwrap(),
                 features: Default::default(),
             };
             facts.features.insert("test-enabled".into(), true);
@@ -133,5 +135,32 @@ fn generic_queries_rebind_to_the_execution_target_after_archive_roundtrip() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn missing_machine_is_not_a_portable_execution_request() {
+    use verum_compiler::{CompilerOptions, Session};
+    let bad = Session::new(CompilerOptions::default().with_target("mystery64-unknown-none"));
+    assert!(bad.execution_target().is_err());
+
+    let session = Session::new(CompilerOptions::default());
+    let implicit = session.declaration_layout().unwrap().unwrap();
+    let mut options = CompilerOptions::default().with_target("thumbv7em-none-eabihf");
+    options.target_cpu = Some("cortex-m4".into());
+    let explicit = Session::new(options);
+    #[cfg(not(feature = "aot"))]
+    {
+        assert_eq!(implicit, verum_vbc::target_layout::TargetLayout::VBC);
+        assert!(session.execution_target().unwrap().is_none());
+        assert!(explicit.declaration_layout().unwrap().is_none());
+        assert!(explicit.execution_target().is_err());
+    }
+    #[cfg(feature = "aot")]
+    {
+        assert_eq!(implicit, session.execution_target().unwrap().unwrap().layout);
+        let selected = explicit.declaration_layout().unwrap().unwrap();
+        assert_eq!(selected.pointer_bits(), 32);
+        assert_eq!(selected, explicit.execution_target().unwrap().unwrap().layout);
     }
 }

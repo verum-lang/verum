@@ -139,38 +139,21 @@ fn t5581_snapshot_digest_separates_validation_mode() {
     let blankets = Vec::new();
     let mod_registry = ModuleRegistry::new();
 
-    let d_default = compute_snapshot_digest(
-        &[],
-        &fn_registry,
-        &protocols,
-        &layouts,
-        &field_names,
-        &aliases,
-        &newtypes,
-        &blankets,
-        &mod_registry,
-        &config,
-        &target,
-        "",
-        &features,
-    )
-    .expect("default digest");
-    let d_strict = compute_snapshot_digest(
-        &[],
-        &fn_registry,
-        &protocols,
-        &layouts,
-        &field_names,
-        &aliases,
-        &newtypes,
-        &blankets,
-        &mod_registry,
-        &config,
-        &target,
-        "strict",
-        &features,
-    )
-    .expect("strict digest");
+    use verum_vbc::target_layout::TargetLayout;
+    let digest = |mode, abi| compute_snapshot_digest(
+        &[], &fn_registry, &protocols, &layouts, &field_names, &aliases, &newtypes,
+        &blankets, &mod_registry, &config, &target, abi, mode, &features,
+    ).expect("snapshot digest");
+    let d_default = digest("", Some(TargetLayout::VBC));
+    let d_strict = digest("strict", Some(TargetLayout::VBC));
+    // Width and cfg are unchanged. Only the code pointer or i64 alignment differs.
+    for abi in [
+        None,
+        Some(TargetLayout::new((8, 8), (4, 4), [1, 2, 4, 8, 16], [4, 8], 1).unwrap()),
+        Some(TargetLayout::new((8, 8), (8, 8), [1, 2, 4, 4, 16], [4, 8], 1).unwrap()),
+    ] {
+        assert_ne!(d_default, digest("", abi));
+    }
     assert_ne!(
         d_default, d_strict,
         "unvalidated cache entries must never satisfy strict/verify validation modes"

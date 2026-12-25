@@ -40,7 +40,7 @@ use crate::core_compiler::{CoreConfig, StdlibModule};
 use crate::language_features::LanguageFeatures;
 
 const VBCM_MAGIC: &[u8; 6] = b"VBCM\x00\x02";
-const VBCM_DOMAIN: &[u8] = b"verum-vbcm-v3";
+const VBCM_DOMAIN: &[u8] = b"verum-vbcm-v4";
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Compact, archive-ready payload for a compiled stdlib module (~100 KB
@@ -220,6 +220,7 @@ pub(super) fn compute_snapshot_digest(
     module_registry: &ModuleRegistry,
     config: &CoreConfig,
     target: &TargetConfig,
+    layout: Option<verum_vbc::target_layout::TargetLayout>,
     validation_mode: &str,
     language_features: &LanguageFeatures,
 ) -> Result<blake3::Hash> {
@@ -234,6 +235,14 @@ pub(super) fn compute_snapshot_digest(
     hash_str(&mut h, target.target_arch.as_str());
     hash_str(&mut h, target.target_family.as_str());
     hash_str(&mut h, target.target_pointer_width.as_str());
+    // Identical pointer widths do not imply identical aggregate, scalar or
+    // program-pointer alignment. A portable producer has an explicit ABI too.
+    hash_bool(&mut h, layout.is_some());
+    if let Some(layout) = layout {
+        for value in layout.cache_key() {
+            h.update(&value.to_le_bytes());
+        }
+    }
     hash_str(&mut h, target.target_endian.as_str());
     hash_str(&mut h, target.target_env.as_str());
     hash_str(&mut h, target.target_vendor.as_str());

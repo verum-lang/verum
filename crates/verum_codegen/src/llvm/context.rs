@@ -216,6 +216,8 @@ enum OwnerHint {
 pub struct FunctionContext<'a, 'ctx> {
     /// The same configured machine that supplies this module's target layout.
     pub(crate) target_machine: Option<&'a verum_llvm::targets::TargetMachine>,
+    /// Borrowed once from the owner of this module's target machine.
+    pub(crate) target_layout: Option<&'a verum_vbc::target_layout::TargetLayout>,
     sticky_type_hints: Map<u16, OwnerHint>,
     /// LLVM function being built.
     function: FunctionValue<'ctx>,
@@ -921,6 +923,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         Self {
             sticky_type_hints: Map::new(),
             target_machine: None,
+            target_layout: None,
             function,
             module,
             vbc_module: None,
@@ -1068,6 +1071,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         Self {
             sticky_type_hints: Map::new(),
             target_machine: None,
+            target_layout: None,
             function,
             module,
             vbc_module: Some(vbc_module),

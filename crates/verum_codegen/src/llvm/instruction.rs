@@ -5,6 +5,7 @@
 
 use verum_llvm::module::Module;
 mod ffi_callback;
+mod ffi_scalar;
 mod x25519;
 mod structural_context;
 mod control_hint;
@@ -2990,7 +2991,8 @@ fn lower_instruction_impl<'ctx>(
 
         Instruction::TypeLayout { dst, type_ref, property } => {
             let module = ctx.vbc_module().or_internal("TypeLayout requires declaration metadata")?;
-            if let Some(value) = verum_vbc::type_layout::query(module, type_ref, *property) {
+            let target = ctx.target_layout.or_internal("TypeLayout requires the selected target ABI")?;
+            if let Some(value) = verum_vbc::type_layout::query_for_target(module, type_ref, *property, target) {
                 if *property == verum_vbc::instruction::LayoutProperty::IsSigned {
                     ctx.set_register(dst.0, ctx.types().bool_type().const_int(value, false).into());
                     ctx.mark_bool_register(dst.0);
@@ -34345,19 +34347,19 @@ fn lower_ffi_extended<'ctx>(
             // tripped over with "callee returns void".
             let llvm_ctx = ctx.llvm_context();
             let llvm_module = ctx.get_module();
-            let (fn_type, llvm_fn) = if super::syscall_registry::lookup_sig(symbol_name).is_some() {
+            // The hosted syscall table publishes 64-bit signatures. It cannot
+            // override a board's own declaration of a same-named function.
+            let (fn_type, llvm_fn) = if super::syscall_registry::lookup_sig(symbol_name).is_some()
+                && ctx.target_layout.is_some_and(|layout| layout.pointer_bits() == 64)
+                && crate::link::Platform::from_triple(&llvm_module.get_triple().as_str().to_string_lossy())
+                    .is_some_and(|platform| !platform.is_embedded_or_freestanding() && !platform.is_wasm())
+            {
                 let canonical =
                     super::syscall_registry::get_or_declare(llvm_module, llvm_ctx, symbol_name)?;
                 (canonical.get_type(), canonical)
             } else {
-                let ret_type = ctype_to_llvm_type(llvm_ctx, ffi_symbol.signature.return_type);
-                let param_types: Vec<BasicMetadataTypeEnum> = ffi_symbol
-                    .signature
-                    .param_types
-                    .iter()
-                    .filter_map(|ct| ctype_to_llvm_type(llvm_ctx, *ct))
-                    .map(|ty| ty.into())
-                    .collect();
+                let (ret_type, param_types) =
+                    ffi_scalar::signature(ctx, ffi_symbol, ffi_symbol.signature.param_types.len())?;
 
                 let ft = match ret_type {
                     Some(ret) => ret.fn_type(&param_types, ffi_symbol.signature.is_variadic),
@@ -34396,53 +34398,12 @@ fn lower_ffi_extended<'ctx>(
             for i in 0..arg_count {
                 let arg_reg = arg_regs[i];
                 let arg_val = ctx.get_register(arg_reg)?;
-                let coerced = if i < expected_param_types.len() {
-                    if let Ok(expected_ty) = BasicTypeEnum::try_from(expected_param_types[i]) {
-                        if arg_val.get_type() != expected_ty {
-                            if expected_ty.is_pointer_type() && arg_val.is_int_value() {
-                                // i64 → ptr: inttoptr
-                                let pt = expected_ty.into_pointer_type();
-                                let cast = ctx
-                                    .builder()
-                                    .build_int_to_ptr(super::element_reference::decode(ctx, as_i64(ctx, arg_val, "ffi_address")?)?.0, pt, "ffi_inttoptr")
-                                    .or_llvm_err()?;
-                                BasicValueEnum::from(cast)
-                            } else if expected_ty.is_int_type() && arg_val.is_int_value() {
-                                let it = expected_ty.into_int_type();
-                                let val_int = arg_val.into_int_value();
-                                let val_bits = val_int.get_type().get_bit_width();
-                                let exp_bits = it.get_bit_width();
-                                if val_bits > exp_bits {
-                                    let cast = ctx
-                                        .builder()
-                                        .build_int_truncate(val_int, it, "ffi_trunc")
-                                        .or_llvm_err()?;
-                                    BasicValueEnum::from(cast)
-                                } else if val_bits < exp_bits {
-                                    let cast = ctx
-                                        .builder()
-                                        .build_int_z_extend(val_int, it, "ffi_zext")
-                                        .or_llvm_err()?;
-                                    BasicValueEnum::from(cast)
-                                } else {
-                                    arg_val
-                                }
-                            } else if expected_ty.is_float_type() && arg_val.is_int_value() {
-                                let ft = expected_ty.into_float_type();
-                                let cast = ctx
-                                    .builder()
-                                    .build_bit_cast(arg_val, ft, "ffi_bitcast_f")
-                                    .or_llvm_err()?;
-                                cast
-                            } else {
-                                arg_val
-                            }
-                        } else {
-                            arg_val
-                        }
-                    } else {
-                        arg_val
-                    }
+                let coerced = if let Some(&param) = expected_param_types.get(i) {
+                    let expected = BasicTypeEnum::try_from(param)
+                        .map_err(|_| LlvmLoweringError::unsupported("invalid foreign argument type"))?;
+                    let kind = *ffi_symbol.signature.param_types.get(i)
+                        .or_internal("missing declared foreign argument kind")?;
+                    ffi_scalar::argument(ctx, arg_val, expected, kind)?
                 } else {
                     arg_val
                 };
@@ -34827,15 +34788,8 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
 
             // Build function type (only fixed params in signature, variadic marker)
             let llvm_ctx = ctx.llvm_context();
-            let ret_type = ctype_to_llvm_type(llvm_ctx, ffi_symbol.signature.return_type);
-            let param_types: Vec<BasicMetadataTypeEnum> = ffi_symbol
-                .signature
-                .param_types
-                .iter()
-                .take(fixed_count)
-                .filter_map(|ct| ctype_to_llvm_type(llvm_ctx, *ct))
-                .map(|ty| ty.into())
-                .collect();
+            let (ret_type, param_types) =
+                ffi_scalar::signature(ctx, ffi_symbol, fixed_count)?;
 
             let fn_type = match ret_type {
                 Some(ret) => ret.fn_type(&param_types, true), // variadic = true
@@ -34859,45 +34813,12 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             for i in 0..total_args {
                 let arg_reg = operands[7 + i] as u16;
                 let arg_val = ctx.get_register(arg_reg)?;
-                let coerced = if i < expected_param_types.len() {
-                    if let Ok(expected_ty) = BasicTypeEnum::try_from(expected_param_types[i]) {
-                        if arg_val.get_type() != expected_ty {
-                            if expected_ty.is_pointer_type() && arg_val.is_int_value() {
-                                let pt = expected_ty.into_pointer_type();
-                                let cast = ctx
-                                    .builder()
-                                    .build_int_to_ptr(super::element_reference::decode(ctx, as_i64(ctx, arg_val, "ffi_address")?)?.0, pt, "ffi_inttoptr")
-                                    .or_llvm_err()?;
-                                BasicValueEnum::from(cast)
-                            } else if expected_ty.is_int_type() && arg_val.is_int_value() {
-                                let it = expected_ty.into_int_type();
-                                let val_int = arg_val.into_int_value();
-                                let val_bits = val_int.get_type().get_bit_width();
-                                let exp_bits = it.get_bit_width();
-                                if val_bits > exp_bits {
-                                    let cast = ctx
-                                        .builder()
-                                        .build_int_truncate(val_int, it, "ffi_trunc")
-                                        .or_llvm_err()?;
-                                    BasicValueEnum::from(cast)
-                                } else if val_bits < exp_bits {
-                                    let cast = ctx
-                                        .builder()
-                                        .build_int_z_extend(val_int, it, "ffi_zext")
-                                        .or_llvm_err()?;
-                                    BasicValueEnum::from(cast)
-                                } else {
-                                    arg_val
-                                }
-                            } else {
-                                arg_val
-                            }
-                        } else {
-                            arg_val
-                        }
-                    } else {
-                        arg_val
-                    }
+                let coerced = if let Some(&param) = expected_param_types.get(i) {
+                    let expected = BasicTypeEnum::try_from(param)
+                        .map_err(|_| LlvmLoweringError::unsupported("invalid foreign argument type"))?;
+                    let kind = *ffi_symbol.signature.param_types.get(i)
+                        .or_internal("missing declared foreign argument kind")?;
+                    ffi_scalar::argument(ctx, arg_val, expected, kind)?
                 } else {
                     arg_val
                 };
@@ -34911,17 +34832,13 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
                 .or_llvm_err()?;
 
             // Store return value
-            if let Some(ret_val) = call_site.try_as_basic_value().basic() {
-                ctx.set_register(ret_reg, ret_val);
-            } else {
-                let null_ptr = ctx.types().ptr_type().const_null();
-                ctx.set_register(ret_reg, null_ptr.into());
-            }
+            store_ffi_return_value(ctx, &call_site, ffi_symbol, ret_reg)?;
 
             Ok(())
         }
 
         Some(SystemSubOpcode::CallFfiIndirect) => {
+            ffi_scalar::require_flat_program(ctx)?;
             // Indirect call through function pointer
             // Operand format: ptr_reg:u8, signature_idx:u32, arg_count:u8, ret_reg:u8, [arg_regs...]
             let vbc_module = ctx.vbc_module().or_internal("Indirect FFI calls require VBC module")?;
@@ -34959,14 +34876,8 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
 
             // Build function type from signature
             let llvm_ctx = ctx.llvm_context();
-            let ret_type = ctype_to_llvm_type(llvm_ctx, ffi_symbol.signature.return_type);
-            let param_types: Vec<BasicMetadataTypeEnum> = ffi_symbol
-                .signature
-                .param_types
-                .iter()
-                .filter_map(|ct| ctype_to_llvm_type(llvm_ctx, *ct))
-                .map(|ty| ty.into())
-                .collect();
+            let (ret_type, param_types) =
+                ffi_scalar::signature(ctx, ffi_symbol, ffi_symbol.signature.param_types.len())?;
 
             let fn_type = match ret_type {
                 Some(ret) => ret.fn_type(&param_types, ffi_symbol.signature.is_variadic),
@@ -34980,45 +34891,12 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             for i in 0..arg_count {
                 let arg_reg = operands[7 + i] as u16;
                 let arg_val = ctx.get_register(arg_reg)?;
-                let coerced = if i < param_types.len() {
-                    if let Ok(expected_ty) = BasicTypeEnum::try_from(param_types[i]) {
-                        if arg_val.get_type() != expected_ty {
-                            if expected_ty.is_pointer_type() && arg_val.is_int_value() {
-                                let pt = expected_ty.into_pointer_type();
-                                let cast = ctx
-                                    .builder()
-                                    .build_int_to_ptr(super::element_reference::decode(ctx, as_i64(ctx, arg_val, "ffi_address")?)?.0, pt, "ffi_inttoptr")
-                                    .or_llvm_err()?;
-                                BasicValueEnum::from(cast)
-                            } else if expected_ty.is_int_type() && arg_val.is_int_value() {
-                                let it = expected_ty.into_int_type();
-                                let val_int = arg_val.into_int_value();
-                                let val_bits = val_int.get_type().get_bit_width();
-                                let exp_bits = it.get_bit_width();
-                                if val_bits > exp_bits {
-                                    let cast = ctx
-                                        .builder()
-                                        .build_int_truncate(val_int, it, "ffi_trunc")
-                                        .or_llvm_err()?;
-                                    BasicValueEnum::from(cast)
-                                } else if val_bits < exp_bits {
-                                    let cast = ctx
-                                        .builder()
-                                        .build_int_z_extend(val_int, it, "ffi_zext")
-                                        .or_llvm_err()?;
-                                    BasicValueEnum::from(cast)
-                                } else {
-                                    arg_val
-                                }
-                            } else {
-                                arg_val
-                            }
-                        } else {
-                            arg_val
-                        }
-                    } else {
-                        arg_val
-                    }
+                let coerced = if let Some(&param) = param_types.get(i) {
+                    let expected = BasicTypeEnum::try_from(param)
+                        .map_err(|_| LlvmLoweringError::unsupported("invalid foreign argument type"))?;
+                    let kind = *ffi_symbol.signature.param_types.get(i)
+                        .or_internal("missing declared foreign argument kind")?;
+                    ffi_scalar::argument(ctx, arg_val, expected, kind)?
                 } else {
                     arg_val
                 };
@@ -35035,12 +34913,7 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             call_site.set_call_convention(ffi_subop_to_calling_convention(SystemSubOpcode::CallFfiC));
 
             // Store return value
-            if let Some(ret_val) = call_site.try_as_basic_value().basic() {
-                ctx.set_register(ret_reg, ret_val);
-            } else {
-                let null_ptr = ctx.types().ptr_type().const_null();
-                ctx.set_register(ret_reg, null_ptr.into());
-            }
+            store_ffi_return_value(ctx, &call_site, ffi_symbol, ret_reg)?;
 
             Ok(())
         }
@@ -35049,6 +34922,7 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
         // Symbol Resolution (0x00-0x0F) - AOT uses link-time resolution
         // ================================================================
         Some(SystemSubOpcode::LoadSymbol) => {
+            ffi_scalar::require_flat_program(ctx)?;
             // In AOT compilation, symbols are resolved by the linker.
             // LoadSymbol emits a reference to the external symbol.
             let vbc_module = ctx
@@ -35077,14 +34951,8 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
 
             // Declare the function and get its address as a pointer
             let llvm_ctx = ctx.llvm_context();
-            let ret_type = ctype_to_llvm_type(llvm_ctx, ffi_symbol.signature.return_type);
-            let param_types: Vec<BasicMetadataTypeEnum> = ffi_symbol
-                .signature
-                .param_types
-                .iter()
-                .filter_map(|ct| ctype_to_llvm_type(llvm_ctx, *ct))
-                .map(|ty| ty.into())
-                .collect();
+            let (ret_type, param_types) =
+                ffi_scalar::signature(ctx, ffi_symbol, ffi_symbol.signature.param_types.len())?;
 
             let fn_type = match ret_type {
                 Some(ret) => ret.fn_type(&param_types, ffi_symbol.signature.is_variadic),
@@ -35186,14 +35054,8 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
                 .or_internal("FFI symbol name not in string table")?;
 
             let llvm_ctx = ctx.llvm_context();
-            let ret_type = ctype_to_llvm_type(llvm_ctx, ffi_symbol.signature.return_type);
-            let param_types: Vec<BasicMetadataTypeEnum> = ffi_symbol
-                .signature
-                .param_types
-                .iter()
-                .filter_map(|ct| ctype_to_llvm_type(llvm_ctx, *ct))
-                .map(|ty| ty.into())
-                .collect();
+            let (ret_type, param_types) =
+                ffi_scalar::signature(ctx, ffi_symbol, ffi_symbol.signature.param_types.len())?;
             let fn_type = match ret_type {
                 Some(ret) => ret.fn_type(&param_types, ffi_symbol.signature.is_variadic),
                 None => llvm_ctx
@@ -35391,14 +35253,7 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             // SAFETY: the unsafe receiver points to the record's declared C storage.
             let ptr = unsafe { ctx.builder().build_gep(ctx.llvm_context().i8_type(), base, &[offset], "foreign_field") }
                 .or_llvm_err()?;
-            let ty = match field.kind {
-                CType::Size | CType::Ssize => {
-                    let machine = ctx.target_machine.or_internal("foreign field requires the selected target machine")?;
-                    let width = machine.get_target_data().get_pointer_byte_size(None) * 8;
-                    ctx.llvm_context().custom_width_int_type(width).into()
-                }
-                kind => ctype_to_llvm_type(ctx.llvm_context(), kind).or_internal("invalid foreign scalar field")?,
-            };
+            let ty = ffi_scalar::llvm_type(ctx, field.kind)?.or_internal("invalid foreign scalar field")?;
             if op == SystemSubOpcode::StructFieldLoad {
                 let raw = ctx.builder().build_load(ty, ptr, "foreign_load").or_llvm_err()?;
                 raw.as_instruction_value().or_internal("foreign load has no instruction")?.set_alignment(1)
@@ -35487,6 +35342,7 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
         }
 
         Some(SystemSubOpcode::CreateCallback) => {
+            ffi_scalar::require_flat_program(ctx)?;
             let mut pos = 0;
             let dst_reg = read_reg_varlen(operands, &mut pos)?;
             let [f0, f1, f2, f3, s0, s1, s2, s3] = operands[pos..] else {
@@ -35589,56 +35445,6 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
 // ============================================================================
 // FFI Type Conversion Helpers
 // ============================================================================
-
-/// Convert VBC CType to LLVM BasicTypeEnum.
-///
-/// Returns None for Void type (used for function return types).
-/// This is the core type mapping for zero-cost FFI: VBC CType → LLVM Type.
-///
-/// # Type Mappings
-/// | CType | LLVM Type | Size |
-/// |-------|-----------|------|
-/// | Void | None | 0 |
-/// | I8 | i8 | 1 |
-/// | I16 | i16 | 2 |
-/// | I32 | i32 | 4 |
-/// | I64 | i64 | 8 |
-/// | U8 | i8 | 1 |
-/// | U16 | i16 | 2 |
-/// | U32 | i32 | 4 |
-/// | U64 | i64 | 8 |
-/// | F32 | float | 4 |
-/// | F64 | double | 8 |
-/// | Ptr | ptr | 8 |
-/// | CStr | ptr | 8 |
-/// | Bool | i8 | 1 |
-/// | Size | i64 | 8 |
-fn ctype_to_llvm_type<'ctx>(
-    ctx: &'ctx verum_llvm::context::Context,
-    ctype: CType,
-) -> Option<BasicTypeEnum<'ctx>> {
-    use verum_llvm::AddressSpace;
-
-    match ctype {
-        CType::Void => None,
-        CType::I8 | CType::U8 => Some(ctx.i8_type().into()),
-        CType::I16 | CType::U16 => Some(ctx.i16_type().into()),
-        CType::I32 | CType::U32 => Some(ctx.i32_type().into()),
-        CType::I64 | CType::U64 => Some(ctx.i64_type().into()),
-        CType::F32 => Some(ctx.f32_type().into()),
-        CType::F64 => Some(ctx.f64_type().into()),
-        CType::Ptr | CType::CStr => Some(ctx.ptr_type(AddressSpace::default()).into()),
-        CType::Bool => Some(ctx.i8_type().into()), // C99 _Bool is typically 1 byte
-        CType::Size | CType::Ssize => Some(ctx.i64_type().into()), // size_t/ssize_t are 64-bit on modern platforms
-        // Pointer types - all represented as opaque pointers in LLVM
-        CType::StructPtr | CType::ArrayPtr | CType::FnPtr => {
-            Some(ctx.ptr_type(AddressSpace::default()).into())
-        }
-        // Struct by value - represented as opaque pointer (caller must handle layout)
-        // This is a simplification; full struct lowering requires layout metadata
-        CType::StructValue => Some(ctx.ptr_type(AddressSpace::default()).into()),
-    }
-}
 
 /// Fail-closed check for native AOT FFI aggregate arguments and returns.
 ///
@@ -38393,7 +38199,7 @@ fn emit_ffi_error_protocol_check<'ctx>(
     match ffi_symbol.error_protocol {
         ErrorProtocol::None | ErrorProtocol::Exception | ErrorProtocol::_ReservedOutError => {
             // No automatic checking — store return value directly
-            store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg);
+            store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg)?;
         }
 
         ErrorProtocol::NegOneErrno => {
@@ -38442,9 +38248,10 @@ fn emit_ffi_error_protocol_check<'ctx>(
                     ctx.builder().position_at_end(ok_bb);
                     let ok_val = if ret_int.get_type().get_bit_width() < 64 {
                         ctx.builder()
-                            .build_int_s_extend(
+                            .build_int_cast_sign_flag(
                                 ret_int,
                                 ctx.llvm_context().i64_type(),
+                                ffi_symbol.signature.return_type.is_signed_integer(),
                                 "ffi_ok_ext",
                             )
                             .or_llvm_err()?
@@ -38465,7 +38272,7 @@ fn emit_ffi_error_protocol_check<'ctx>(
                     ctx.set_register(ret_reg, phi.as_basic_value());
                 } else {
                     // Non-integer return — can't check -1, store as-is
-                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg);
+                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg)?;
                 }
             } else {
                 store_ffi_void_value(ctx, ret_reg);
@@ -38537,7 +38344,7 @@ fn emit_ffi_error_protocol_check<'ctx>(
                     ctx.set_register(ret_reg, phi.as_basic_value());
                 } else {
                     // Non-pointer — store as-is
-                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg);
+                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg)?;
                 }
             } else {
                 store_ffi_void_value(ctx, ret_reg);
@@ -38572,9 +38379,10 @@ fn emit_ffi_error_protocol_check<'ctx>(
                     ctx.builder().position_at_end(err_bb);
                     let err_i64 = if ret_int.get_type().get_bit_width() < 64 {
                         ctx.builder()
-                            .build_int_s_extend(
+                            .build_int_cast_sign_flag(
                                 ret_int,
                                 ctx.llvm_context().i64_type(),
+                                ffi_symbol.signature.return_type.is_signed_integer(),
                                 "ffi_err_ext",
                             )
                             .or_llvm_err()?
@@ -38605,7 +38413,7 @@ fn emit_ffi_error_protocol_check<'ctx>(
                     phi.add_incoming(&[(&neg_err, err_bb), (&zero_i64, ok_bb)]);
                     ctx.set_register(ret_reg, phi.as_basic_value());
                 } else {
-                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg);
+                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg)?;
                 }
             } else {
                 store_ffi_void_value(ctx, ret_reg);
@@ -38665,7 +38473,7 @@ fn emit_ffi_error_protocol_check<'ctx>(
                     phi.add_incoming(&[(&err_i64, err_bb), (&zero_i64, ok_bb)]);
                     ctx.set_register(ret_reg, phi.as_basic_value());
                 } else {
-                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg);
+                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg)?;
                 }
             } else {
                 store_ffi_void_value(ctx, ret_reg);
@@ -38718,9 +38526,10 @@ fn emit_ffi_error_protocol_check<'ctx>(
                     ctx.builder().position_at_end(ok_bb);
                     let ok_val = if ret_int.get_type().get_bit_width() < 64 {
                         ctx.builder()
-                            .build_int_s_extend(
+                            .build_int_cast_sign_flag(
                                 ret_int,
                                 ctx.llvm_context().i64_type(),
+                                ffi_symbol.signature.return_type.is_signed_integer(),
                                 "ffi_pok_ext",
                             )
                             .or_llvm_err()?
@@ -38738,7 +38547,7 @@ fn emit_ffi_error_protocol_check<'ctx>(
                     phi.add_incoming(&[(&neg_errno, err_bb), (&ok_val, ok_bb)]);
                     ctx.set_register(ret_reg, phi.as_basic_value());
                 } else {
-                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg);
+                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg)?;
                 }
             } else {
                 store_ffi_void_value(ctx, ret_reg);
@@ -38801,7 +38610,7 @@ fn emit_ffi_error_protocol_check<'ctx>(
                     phi.add_incoming(&[(&neg_errno, err_bb), (&ptr_as_int, ok_bb)]);
                     ctx.set_register(ret_reg, phi.as_basic_value());
                 } else {
-                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg);
+                    store_ffi_return_value(ctx, call_site, ffi_symbol, ret_reg)?;
                 }
             } else {
                 store_ffi_void_value(ctx, ret_reg);
@@ -38814,8 +38623,8 @@ fn emit_ffi_error_protocol_check<'ctx>(
 
 /// Store FFI return value with ownership tracking.
 ///
-/// Integer returns narrower than 64 bits are sign-extended to i64 to match
-/// the VBC value model. Without this, a libc function declared to return
+/// Narrow integer returns use the declaration's signedness for extension
+/// to the 64-bit VBC value model. Without this, a libc function declared to return
 /// C `int` (i32) leaves the upper 32 bits of x0 undefined on AArch64; if a
 /// caller reads the register as i64 a successful small positive return
 /// (e.g. an fd) can read back as a large negative i64 and trip `< 0`
@@ -38826,27 +38635,20 @@ fn store_ffi_return_value<'ctx>(
     call_site: &verum_llvm::values::CallSiteValue<'ctx>,
     ffi_symbol: &verum_vbc::module::FfiSymbol,
     ret_reg: u16,
-) {
+) -> Result<()> {
     if let Some(ret_val) = call_site.try_as_basic_value().basic() {
-        // Sign-extend small integer returns to i64 so the upper bits of
-        // the register are well-defined. Match Verum's i64 value model.
-        let stored = if ret_val.is_int_value() {
-            let int_val = ret_val.into_int_value();
-            let bits = int_val.get_type().get_bit_width();
-            if bits < 64 {
-                let i64_ty = ctx.types().i64_type();
-                match ctx
-                    .builder()
-                    .build_int_s_extend(int_val, i64_ty, "ffi_ret_sext")
-                {
-                    Ok(extended) => BasicValueEnum::from(extended),
-                    Err(_) => ret_val, // fall back if builder rejected the extend
-                }
-            } else {
-                ret_val
+        // Widen only the declared integer. In particular, a size_t with
+        // its high bit set is positive, while ssize_t(-1) must stay -1.
+        let stored = match ret_val {
+            BasicValueEnum::IntValue(value) if value.get_type().get_bit_width() < 64 => {
+                let ty = ctx.types().i64_type();
+                if ffi_symbol.signature.return_type.is_signed_integer() {
+                    ctx.builder().build_int_s_extend(value, ty, "ffi_ret_sext")
+                } else {
+                    ctx.builder().build_int_z_extend(value, ty, "ffi_ret_zext")
+                }.or_llvm_err()?.into()
             }
-        } else {
-            ret_val
+            other => other,
         };
         ctx.set_register(ret_reg, stored);
         if ffi_symbol.ownership == verum_vbc::module::FfiOwnership::TransferFrom {
@@ -38855,6 +38657,7 @@ fn store_ffi_return_value<'ctx>(
     } else {
         store_ffi_void_value(ctx, ret_reg);
     }
+    Ok(())
 }
 
 /// Store void/unit FFI return.

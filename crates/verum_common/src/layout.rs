@@ -1,38 +1,14 @@
-//! Single source of truth for Verum type-layout constants.
-//!
-//! All compiler crates that need to answer the question "how many bytes
-//! does a value of type `T` occupy at runtime?" consult this module —
-//! the typechecker (`@sizeof` / stack-allocation budgets), the MIR
-//! lowering (TypeProperty construction), the `@const` / `@property`
-//! meta evaluators, and downstream codegen passes.
-//!
-//! Why a single module? CBGR's memory model has three reference tiers
-//! with different on-stack footprints. Each tier's choice — **ThinRef
-//! is 16 bytes**, **raw `&unsafe` pointers are 8 bytes** — is load-
-//! bearing for stack-allocation analysis, escape analysis, and the
-//! `@sizeof` reflection surface. Pre-this-module, those constants were
-//! duplicated across four files with at least one site silently
-//! disagreeing (the type-checker's `calculate_type_size` returned 8
-//! for ALL reference tiers, including Tier-0/Tier-1, contradicting
-//! the CBGR design and `type_props`'s 16). A misclassification flowed
-//! into `@sizeof` and stack-budget violations.
-//!
-//! Every constant here is a mirror of an architectural decision
-//! documented in `docs/detailed/cbgr-implementation.md` and
-//! `docs/architecture/no-libc-architecture.md`. Editing a value here
-//! is a load-bearing change requiring matching updates to the runtime
-//! header layout in `verum_common::cbgr` and the LLVM lowering in
-//! `verum_codegen::llvm::types`.
+//! Portable VBC storage constants. Heap slots, managed references and
+//! archive carriers do not change when an execution machine is selected.
+//! Native declaration sizes, program addresses, field offsets and alignment
+//! must come from the machine data layout (verum_vbc::target_layout).
+//! Changing a carrier here requires matching changes to CBGR and codegen.
 
 // ============================================================================
 // CBGR reference layout
 // ============================================================================
 
-/// Default raw-pointer width (Verum currently targets 64-bit only).
-///
-/// Used for: function pointers, `*const T` / `*mut T`, untyped void
-/// pointers in FFI lowering, plus the per-cell building block of the
-/// fat pointer / ThinRef compounds below.
+/// Portable VM address slot, not a native data or program pointer query.
 pub const POINTER_SIZE: u64 = 8;
 
 /// Size of a CBGR Tier-0 / Tier-1 reference (`&T` and `&checked T`).
@@ -596,7 +572,7 @@ pub fn primitive_size_by_name(name: &str) -> Option<u64> {
         // Character
         "Char" | "char" => Some(CHAR_SIZE),
 
-        // Default-width numerics (target-pointer-width)
+        // Fixed-width Verum numerics in VBC
         "Int" | "UInt" | "Float" => Some(INT_SIZE),
 
         // Width-tagged 1-byte
@@ -699,7 +675,7 @@ mod tests {
     /// reference-tier docs.
     #[test]
     fn cbgr_layout_invariants() {
-        assert_eq!(POINTER_SIZE, 8, "Verum targets 64-bit only");
+        assert_eq!(POINTER_SIZE, 8, "VBC address slots are 64 bits");
         assert_eq!(THIN_REF_SIZE, 16, "ThinRef = ptr + gen + epoch_caps");
         assert_eq!(
             FAT_REF_SIZE, 32,
@@ -739,7 +715,7 @@ mod tests {
     fn heap_object_layout_pinned() {
         // Header sized 24 bytes (matches verum_vbc::interpreter::heap::ObjectHeader).
         assert_eq!(OBJECT_HEADER_SIZE, 24);
-        assert_eq!(VALUE_SLOT_SIZE, POINTER_SIZE, "slot is one machine word");
+        assert_eq!(VALUE_SLOT_SIZE, POINTER_SIZE, "slot is one VBC word");
 
         // object_field_offset() arithmetic — pure derivations.
         assert_eq!(object_field_offset(0), OBJECT_HEADER_SIZE);

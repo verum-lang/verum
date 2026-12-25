@@ -1567,6 +1567,10 @@ pub struct CodegenConfig {
     /// Defaults to host platform via `TargetConfig::host()`.
     pub target_config: TargetConfig,
 
+    /// ABI for source constants and native records. Standalone bytecode uses
+    /// the virtual ABI; an explicit cross target needs its own layout.
+    pub target_layout: Option<crate::target_layout::TargetLayout>,
+
     // ========================================================================
     // V-LLSI Profile Configuration
     // ========================================================================
@@ -1640,6 +1644,7 @@ impl Default for CodegenConfig {
             validate: false,
             source_map: false,
             target_config: TargetConfig::host(),
+            target_layout: Some(crate::target_layout::TargetLayout::VBC),
             // Default: Application profile (interpretable, not systems, not embedded)
             is_interpretable: true,
             is_systems_profile: false,
@@ -1703,6 +1708,12 @@ impl CodegenConfig {
     /// ```
     pub fn with_target(mut self, target: TargetConfig) -> Self {
         self.target_config = target;
+        self
+    }
+
+    /// Supply the declaration ABI separately from conditional compilation.
+    pub fn with_target_layout(mut self, layout: Option<crate::target_layout::TargetLayout>) -> Self {
+        self.target_layout = layout;
         self
     }
 
@@ -2518,7 +2529,12 @@ impl VbcCodegen {
     }
 
     /// Creates a new VBC codegen with configuration.
-    pub fn with_config(config: CodegenConfig) -> Self {
+    pub fn with_config(mut config: CodegenConfig) -> Self {
+        // Conditional compilation alone cannot infer native alignments.
+        // A missing or inconsistent machine cannot authorize a physical query.
+        config.target_layout = config.target_layout.filter(|layout|
+            config.target_config.target_pointer_width.as_str().parse::<u32>().ok()
+                == Some(layout.pointer_bits()));
         // Create cfg evaluator from target config
         let cfg_evaluator = CfgEvaluator::with_config(config.target_config.clone());
 
@@ -14717,7 +14733,9 @@ impl VbcCodegen {
         // Calculate C-compatible layout
         let mut layout_fields = verum_common::List::new();
         let mut current_offset: u32 = 0;
-        let requested_alignment = Self::record_alignment(&record.attributes)?.unwrap_or(1);
+        let minimum = self.native_record_abi()?.aggregate_alignment();
+        let requested_alignment = Self::record_alignment(&record.attributes)?.unwrap_or(1)
+            .max(u32::from(minimum));
         let mut max_align = u16::try_from(requested_alignment)
             .map_err(|_| CodegenError::unsupported_expr("native record alignment exceeds the layout limit"))?;
 
@@ -14745,7 +14763,10 @@ impl VbcCodegen {
                 nested_layout: nested_layout_idx,
             });
 
-            current_offset += field_size as u32;
+            // LLVM advances to the end of the allocated scalar, including
+            // its own padding even when the following field aligns less.
+            let mask = alignment - 1;
+            current_offset += (u32::from(field_size) + mask) & !mask;
             if current_offset > u32::from(u16::MAX) {
                 return Err(CodegenError::unsupported_expr("native record exceeds the layout size limit"));
             }
@@ -14997,27 +15018,10 @@ impl VbcCodegen {
         Ok(())
     }
 
-    /// Returns the size and alignment for a C type.
-    fn ctype_size_align(&self, c_type: CType) -> (u16, u16) {
-        match c_type {
-            CType::Void => (0, 1),
-            CType::I8 | CType::U8 | CType::Bool => (1, 1),
-            CType::I16 | CType::U16 => (2, 2),
-            CType::I32 | CType::U32 | CType::F32 => (4, 4),
-            CType::I64 | CType::U64 | CType::F64 => (8, 8),
-            CType::Ptr | CType::CStr | CType::FnPtr | CType::Size | CType::Ssize => (8, 8), // 64-bit pointers
-            CType::StructPtr | CType::ArrayPtr => (8, 8),
-            // A struct BY VALUE has no size at this level and never will:
-            // `CType` is a bare tag with no layout identity, so this
-            // function cannot tell a 16-byte timespec from a 144-byte
-            // stat. Callers that hold the field's AST type must go
-            // through `ffi_field_size_align`, which can. Reaching this
-            // arm means the identity was unavailable, and (0, 1) is then
-            // the honest answer rather than a guess — it makes the field
-            // occupy nothing instead of silently occupying the wrong
-            // thing. See T1359 for what the guess cost.
-            CType::StructValue => (0, 1),
-        }
+    fn native_record_abi(&self) -> CodegenResult<crate::target_layout::TargetLayout> {
+        self.config.target_layout.ok_or_else(|| CodegenError::unsupported_expr(
+            "native record requires a selected machine layout consistent with target_pointer_width",
+        ))
     }
 
     /// Registers a single-function FFI declaration.

@@ -74,6 +74,7 @@ pub mod type_layout;
 pub mod type_identity;
 pub mod type_information;
 pub mod target;
+pub mod target_layout;
 pub mod const_sequence;
 pub mod drop_plan;
 pub mod copy_plan;

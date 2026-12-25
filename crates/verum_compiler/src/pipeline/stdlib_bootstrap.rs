@@ -459,6 +459,7 @@ fn compile_core_module_from_snapshot(
         let mut codegen_config = CodegenConfig::new(&module.name)
             .with_optimization_level(config.optimization_level)
             .with_target(target.clone())
+            .with_target_layout(snapshot.session.declaration_layout()?)
             .with_stage5_base(verum_vbc::stub_ranges::stage5_unit_base(module_idx as u32));
         if config.debug_info {
             codegen_config = codegen_config.with_debug_info();
@@ -1372,6 +1373,7 @@ one module and therefore never seeded",
                 &base_module_registry,
                 &config,
                 &target,
+                self.session.declaration_layout()?,
                 &validation_mode,
                 self.session.language_features(),
             )?)
@@ -2137,7 +2139,8 @@ one module and therefore never seeded",
         let mut declarations = VbcCodegen::with_config(
             verum_vbc::codegen::CodegenConfig::new("core")
                 .with_optimization_level(config.optimization_level)
-                .with_target(target.clone()),
+                .with_target(target.clone())
+                .with_target_layout(self.session.declaration_layout()?),
         );
         declarations.register_source_files(self.session.all_sources());
         let sources: Vec<_> = all_modules
@@ -2576,7 +2579,8 @@ one module and therefore never seeded",
         // Configure VBC codegen
         let codegen_config = CodegenConfig::new(&module.name)
             .with_optimization_level(config.optimization_level)
-            .with_target(target.clone());
+            .with_target(target.clone())
+            .with_target_layout(self.session.declaration_layout()?);
 
         let codegen_config = if config.debug_info {
             codegen_config.with_debug_info()

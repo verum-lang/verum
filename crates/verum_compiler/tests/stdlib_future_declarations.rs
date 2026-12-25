@@ -23,7 +23,7 @@ fn actual_platform_queries_survive_archive_bootstrap_and_target_rebinding() {
     fs::write(core.join("intrinsics/platform.vr"), source).unwrap();
     let archive = bootstrap(&core);
     for (bits, expected) in [(0, 19), (64, 73)] {
-        let facts = verum_vbc::target::TargetCapabilities { triple: "test-unknown-none".into(), max_atomic_bits: bits, pointer_bits: 64, features: Default::default() };
+        let facts = verum_vbc::target::TargetCapabilities { triple: "test-unknown-none".into(), max_atomic_bits: bits, layout: verum_vbc::target_layout::TargetLayout::VBC, features: Default::default() };
         assert_eq!(execute_with_target(&archive,
             "module app; mount core.intrinsics.platform.{target_has_atomic, target_has_feature};
              fn main() -> Int { if target_has_atomic<UInt64>() && !target_has_feature(\"unknown-cpu-feature\") { 73 } else { 19 } }",

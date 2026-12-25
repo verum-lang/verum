@@ -33,7 +33,7 @@ fn absent_target_and_unbound_generic_refuse_instead_of_answering_false() {
     vm.state.config.target_capabilities = Some(Arc::new(TargetCapabilities {
         triple: "test-unknown-none".into(),
         max_atomic_bits: 64,
-        pointer_bits: 64,
+        layout: verum_vbc::target_layout::TargetLayout::VBC,
         features: Default::default(),
     }));
     let id = module.find_function_by_name("target_has_atomic").unwrap();

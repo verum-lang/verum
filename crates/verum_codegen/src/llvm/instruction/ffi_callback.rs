@@ -1,6 +1,6 @@
 //! A C callback has its declared foreign signature for its entire lifetime.
 //! A named source function supplies a static entry, independent of the calling thread.
-use super::{BuildExt, FunctionContext, OptionExt, Result, ctype_to_llvm_type};
+use super::{BuildExt, FunctionContext, OptionExt, Result, ffi_scalar};
 use crate::llvm::target_triple::{
     target_is_aarch64, target_is_darwin, target_is_windows, target_is_x86_64,
 };
@@ -54,19 +54,14 @@ fn matches_scalar(ty: &TypeRef, source: Option<&TypeKind>, foreign: CType) -> bo
 
 // A C _Bool is stored in a byte but passed as i1. Only the return/parameter
 // boundary of a C function uses these extension attributes.
-fn foreign_type<'ctx>(ctx: &FunctionContext<'_, 'ctx>, kind: CType) -> Option<BasicTypeEnum<'ctx>> {
-    let llvm = ctx.llvm_context();
-    match kind {
-        CType::Bool => Some(llvm.bool_type().into()),
-        CType::Size | CType::Ssize => {
-            let bytes = ctx
-                .target_machine?
-                .get_target_data()
-                .get_pointer_byte_size(None);
-            Some(llvm.custom_width_int_type(bytes * 8).into())
-        }
-        _ => ctype_to_llvm_type(llvm, kind),
+fn foreign_type<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    kind: CType,
+) -> Result<Option<BasicTypeEnum<'ctx>>> {
+    if kind == CType::Bool {
+        return Ok(Some(ctx.llvm_context().bool_type().into()));
     }
+    ffi_scalar::llvm_type(ctx, kind)
 }
 
 fn narrow(kind: CType) -> bool {
@@ -196,7 +191,7 @@ pub(super) fn adapter<'ctx>(
         let Some(declared) = parameter else {
             return Ok(None);
         };
-        let Some(foreign) = foreign_type(ctx, kind) else {
+        let Some(foreign) = foreign_type(ctx, kind)? else {
             return Ok(None);
         };
         let Ok(native) = BasicTypeEnum::try_from(native_params[index]) else {
@@ -208,7 +203,7 @@ pub(super) fn adapter<'ctx>(
         args.push((kind, foreign, native));
     }
     let source_result = source.return_type.as_ref().map(|ty| &ty.kind);
-    let foreign_result = foreign_type(ctx, sig.return_type);
+    let foreign_result = foreign_type(ctx, sig.return_type)?;
     let result_matches = match (foreign_result, target.get_type().get_return_type()) {
         (Some(foreign), Some(native)) => compatible(foreign, native),
         // Verum source functions can return Unit in a machine word.

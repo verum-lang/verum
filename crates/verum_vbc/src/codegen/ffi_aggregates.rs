@@ -387,8 +387,12 @@ impl VbcCodegen {
                 })?;
             let (element_type, width, align, nested) =
                 self.ffi_field_layout(element, siblings, active, array_depth + 1)?;
+            // Array offsets use allocation stride, not the number of
+            // payload bytes stored for a scalar. Keep field.size unpadded.
+            let mask = u32::from(align) - 1;
+            let stride = (u32::from(width) + mask) & !mask;
             let bytes = count
-                .checked_mul(i64::from(width))
+                .checked_mul(i64::from(stride))
                 .and_then(|size| u16::try_from(size).ok())
                 .filter(|size| *size != 0)
                 .ok_or_else(|| {
@@ -410,7 +414,7 @@ impl VbcCodegen {
                     layout.fields.push(FfiStructField {
                         name: crate::types::StringId(self.intern_string(&element.to_string())),
                         c_type: element_type,
-                        offset: element * u32::from(width),
+                        offset: element * stride,
                         size: width,
                         align,
                         nested_layout: nested,
@@ -468,9 +472,11 @@ impl VbcCodegen {
                 layout.align,
             )
         } else {
-            self.ctype_size_align(c_type)
+            self.native_record_abi()?.foreign_scalar(c_type).ok_or_else(|| {
+                CodegenError::unsupported_expr("native record field has no scalar ABI")
+            })?
         };
-        if size == 0 {
+        if size == 0 || !align.is_power_of_two() {
             return Err(CodegenError::unsupported_expr(
                 "native record field has no resolved storage layout",
             ));

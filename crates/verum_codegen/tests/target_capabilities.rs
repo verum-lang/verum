@@ -21,7 +21,7 @@ fn backend_facts_follow_selected_target_and_reject_unknown_settings() {
         .unwrap();
         let facts = settings.capabilities().unwrap();
         assert_eq!(facts.max_atomic_bits, width);
-        assert_eq!(facts.pointer_bits, 32);
+        assert_eq!(facts.layout.pointer_bits(), 32);
         assert_eq!(facts.has_feature("a"), features.starts_with('+'));
     }
     for (cpu, features) in [

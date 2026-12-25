@@ -772,14 +772,7 @@ impl Repl {
         interpreter.state.enable_output_capture();
         interpreter.state.config.timeout_ms = 0;
         interpreter.state.config.max_instructions = 0;
-        #[cfg(feature = "aot")]
-        {
-            if let Ok(settings) = self.session.target_settings()
-                && let Ok(caps) = settings.capabilities()
-            {
-                interpreter.state.config.target_capabilities = Some(std::sync::Arc::new(caps));
-            }
-        }
+        interpreter.state.config.target_capabilities = self.session.execution_target()?;
         interpreter
             .run_global_ctors()
             .map_err(|e| anyhow::anyhow!("runtime init error: {e:?}"))?;

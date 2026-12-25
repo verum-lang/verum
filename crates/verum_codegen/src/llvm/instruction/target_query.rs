@@ -12,7 +12,7 @@ fn capabilities(ctx: &FunctionContext<'_, '_>) -> Result<verum_vbc::target::Targ
     Ok(verum_vbc::target::TargetCapabilities {
         triple: ctx.get_module().get_triple().as_str().to_string_lossy().as_ref().into(),
         max_atomic_bits: info.max_atomic_bits,
-        pointer_bits: machine.get_target_data().get_pointer_byte_size(None) * 8,
+        layout: *ctx.target_layout.or_internal("target query requires the selected data layout")?,
         features: info.features,
     })
 }

@@ -106,6 +106,71 @@ impl TargetSettings {
             .ok_or_else(|| LlvmLoweringError::unsupported("target has no machine backend"))
     }
 
+    /// Obtain the declared ABI without consulting a host primitive or CPU feature table.
+    pub fn layout(&self) -> Result<verum_vbc::target_layout::TargetLayout> {
+        Self::machine_layout(&self.machine()?, &Context::create())
+    }
+
+    /// Use the selected machine's own DataLayout, including LLVM's program
+    /// address-space marker P<n>. Its absence denotes address space zero.
+    pub fn machine_layout(
+        machine: &TargetMachine,
+        context: &Context,
+    ) -> Result<verum_vbc::target_layout::TargetLayout> {
+        use verum_llvm::AddressSpace;
+        use verum_vbc::target_layout::TargetLayout;
+        let data = machine.get_target_data();
+        let space = Self::program_address_space(&data)?;
+        let pointer = |space| {
+            let ty = context.ptr_type(space);
+            (data.get_store_size(&ty), data.get_abi_alignment(&ty))
+        };
+        TargetLayout::new(
+            pointer(AddressSpace::default()),
+            pointer(space),
+            [
+                data.get_abi_alignment(&context.i8_type()),
+                data.get_abi_alignment(&context.i16_type()),
+                data.get_abi_alignment(&context.i32_type()),
+                data.get_abi_alignment(&context.i64_type()),
+                data.get_abi_alignment(&context.i128_type()),
+            ],
+            [
+                data.get_abi_alignment(&context.f32_type()),
+                data.get_abi_alignment(&context.f64_type()),
+            ],
+            data.get_abi_alignment(&context.struct_type(&[], false)),
+        )
+        .map_err(LlvmLoweringError::unsupported)
+    }
+
+    pub(super) fn program_address_space(
+        data: &verum_llvm::targets::TargetData,
+    ) -> Result<verum_llvm::AddressSpace> {
+        use verum_llvm::AddressSpace;
+        let text = data.get_data_layout();
+        let space = text
+            .as_str()
+            .to_str()
+            .map_err(|_| LlvmLoweringError::unsupported("non-UTF8 machine DataLayout"))?
+            .split('-')
+            .find_map(|entry| entry.strip_prefix('P'))
+            .map(|token| {
+                token
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(|n| AddressSpace::try_from(n).ok())
+                    .ok_or_else(|| {
+                        LlvmLoweringError::unsupported(
+                            "invalid program address space in DataLayout",
+                        )
+                    })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok(space)
+    }
+
     /// Immutable VM facts from the selected machine, not the VM's build host.
     pub fn capabilities(&self) -> Result<verum_vbc::target::TargetCapabilities> {
         let machine = self.machine()?;
@@ -123,7 +188,7 @@ impl TargetSettings {
         Ok(verum_vbc::target::TargetCapabilities {
             triple: self.triple.clone(),
             max_atomic_bits: info.max_atomic_bits,
-            pointer_bits: machine.get_target_data().get_pointer_byte_size(None) * 8,
+            layout: Self::machine_layout(&machine, &context)?,
             features: info.features,
         })
     }

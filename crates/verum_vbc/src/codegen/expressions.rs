@@ -47599,7 +47599,7 @@ impl VbcCodegen {
             // A concrete impl's associated binding already has one resolver;
             // generic projections retain their exact base for later consumers.
             let type_ref = self.resolve_declared_associated_types(&type_ref).unwrap_or(type_ref);
-            if let Some(value) = crate::type_layout::query_with(&type_ref, property, |id| {
+            if let Some(value) = crate::type_layout::foldable_with(&type_ref, property, |id| {
                 self.types.iter().find(|descriptor| descriptor.id == id)
             }).and_then(|value| i64::try_from(value).ok()) {
                 if property == crate::instruction::LayoutProperty::IsSigned {
@@ -48099,9 +48099,12 @@ impl VbcCodegen {
             let ty = ty?;
             if missing { return Ok(None); }
             let ty = self.resolve_declared_associated_types(&ty).unwrap_or(ty);
-            return Ok(crate::type_layout::query_with(&ty, query, |id| {
-                self.types.iter().find(|descriptor| descriptor.id == id)
-            }).and_then(|value| if query == crate::instruction::LayoutProperty::IsSigned {
+            let lookup = |id| self.types.iter().find(|descriptor| descriptor.id == id);
+            let value = match &self.config.target_layout {
+                Some(layout) => crate::type_layout::query_for_target_with(&ty, query, layout, lookup),
+                None => crate::type_layout::foldable_with(&ty, query, lookup),
+            };
+            return Ok(value.and_then(|value| if query == crate::instruction::LayoutProperty::IsSigned {
                 Some(Scalar::Bool(value != 0))
             } else {
                 i64::try_from(value).ok().map(Scalar::Int)

@@ -28,7 +28,7 @@ impl VbcCodegen {
         let view =
             |width| RawSliceOperands::new(raw, ptr, len, width).map(RawSliceOperands::instruction);
         if let Some(stride) =
-            crate::type_layout::query_with(&pointee, LayoutProperty::Stride, |id| {
+            crate::type_layout::foldable_with(&pointee, LayoutProperty::Stride, |id| {
                 self.type_by_id(id)
             })
         {

@@ -423,7 +423,7 @@ impl MetaContext {
         )
         .and_then(|settings| settings.capabilities())
         .map_err(|cause| error(&cause.to_string()))?;
-        if facts.pointer_bits != u32::from(self.target_width()?) {
+        if facts.layout.pointer_bits() != u32::from(self.target_width()?) {
             return Err(error(
                 "configured pointer width disagrees with the LLVM machine",
             ));

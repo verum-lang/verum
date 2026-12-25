@@ -264,7 +264,7 @@ fn target_and_type_query_intrinsics_retain_declarations_in_record_fields() {
         let mut facts = TargetCapabilities {
             triple: "test-unknown-none".into(),
             max_atomic_bits: 64,
-            pointer_bits: 64,
+            layout: verum_vbc::target_layout::TargetLayout::VBC,
             features: Default::default(),
         };
         facts.features.insert("neon".into(), true);

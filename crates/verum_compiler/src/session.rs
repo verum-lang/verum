@@ -231,6 +231,10 @@ pub struct Session {
     /// Conditional compilation: platform-specific and feature-gated code paths.
     cfg_evaluator: CfgEvaluator,
 
+    /// Immutable once selected, shared by declaration collection and workers.
+    #[cfg(feature = "aot")]
+    declaration_layout: std::sync::OnceLock<verum_vbc::target_layout::TargetLayout>,
+
     /// Cross-cog module resolver (loaded from Verum.lock or Verum.toml path dependencies).
     /// When set, ModuleLoaders created by this session will dispatch cross-cog imports.
     cog_resolver: Option<verum_modules::cog_resolver::CogResolver>,
@@ -375,6 +379,8 @@ impl Session {
             tier_analysis_cache: Shared::new(RwLock::new(Map::new())),
             tier_statistics: Shared::new(RwLock::new(TierStatistics::default())),
             cfg_evaluator,
+            #[cfg(feature = "aot")]
+            declaration_layout: std::sync::OnceLock::new(),
             cog_resolver: None,
             #[cfg(feature = "smt-verification")]
             routing_stats: std::sync::Arc::new(verum_smt::routing_stats::RoutingStats::new()),
@@ -1120,6 +1126,8 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             tier_analysis_cache: Shared::new(RwLock::new(Map::new())),
             tier_statistics: Shared::new(RwLock::new(TierStatistics::default())),
             cfg_evaluator,
+            #[cfg(feature = "aot")]
+            declaration_layout: std::sync::OnceLock::new(),
             cog_resolver: None,
             #[cfg(feature = "smt-verification")]
             routing_stats: std::sync::Arc::new(verum_smt::routing_stats::RoutingStats::new()),
@@ -1182,6 +1190,8 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
 
     /// Get mutable compiler options (for pipeline-detected flags like GPU kernels)
     pub fn options_mut(&mut self) -> &mut CompilerOptions {
+        #[cfg(feature = "aot")]
+        let _ = self.declaration_layout.take();
         &mut self.options
     }
 
@@ -1205,6 +1215,69 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     /// Get the current target configuration
     pub fn target_config(&self) -> &TargetConfig {
         self.cfg_evaluator.config()
+    }
+
+    /// Native declarations use the actual selected machine. The stand-alone
+    /// stdlib baker has no LLVM dependency and targets the portable VBC ABI.
+    /// A cross target without a machine cannot supply record offsets.
+    pub fn declaration_layout(&self) -> Result<Option<verum_vbc::target_layout::TargetLayout>> {
+        #[cfg(feature = "aot")]
+        let layout = match self.declaration_layout.get() {
+            Some(layout) => *layout,
+            None => {
+                let layout = self.target_settings()?.layout()?;
+                *self.declaration_layout.get_or_init(|| layout)
+            }
+        };
+        #[cfg(not(feature = "aot"))]
+        let layout = {
+            if self.explicit_machine() {
+                return Ok(None);
+            }
+            verum_vbc::target_layout::TargetLayout::VBC
+        };
+        self.validate_machine_layout(layout)?;
+        Ok(Some(layout))
+    }
+
+    fn validate_machine_layout(&self, layout: verum_vbc::target_layout::TargetLayout) -> Result<()> {
+        let width = self.target_config().target_pointer_width.as_str();
+        anyhow::ensure!(
+            width.parse::<u32>().ok() == Some(layout.pointer_bits()),
+            "target_pointer_width {width} disagrees with the selected {}-bit ABI",
+            layout.pointer_bits(),
+        );
+        Ok(())
+    }
+
+    #[cfg(not(feature = "aot"))]
+    fn explicit_machine(&self) -> bool {
+        self.options.target_triple.is_some()
+            || self.options.target_cpu.is_some()
+            || self.options.target_features.is_some()
+    }
+
+    /// Resolve the execution ABI before running any user code, including
+    /// global constructors. None means the standalone virtual machine only.
+    pub fn execution_target(&self) -> Result<Option<std::sync::Arc<verum_vbc::target::TargetCapabilities>>> {
+        #[cfg(feature = "aot")]
+        {
+            let facts = self.target_settings()?.capabilities()?;
+            self.validate_machine_layout(facts.layout)?;
+            anyhow::ensure!(
+                *self.declaration_layout.get_or_init(|| facts.layout) == facts.layout,
+                "declaration and execution target layouts disagree",
+            );
+            Ok(Some(std::sync::Arc::new(facts)))
+        }
+        #[cfg(not(feature = "aot"))]
+        {
+            anyhow::ensure!(
+                !self.explicit_machine(),
+                "an explicit execution target requires a verified machine layout (enable aot)",
+            );
+            Ok(None)
+        }
     }
 
     /// Shared CPU/feature selection for VM queries and native code generation.

@@ -5,10 +5,11 @@
 
 use crate::instruction::LayoutProperty;
 use crate::module::VbcModule;
+use crate::target_layout::TargetLayout;
 use crate::types::{CbgrTier, TypeDescriptor, TypeId, TypeKind, TypeRef};
 use verum_common::layout as abi;
 
-/// Resolve a layout query using a module's exact nominal identities.
+/// Resolve a portable VM declaration layout, never a native ABI.
 pub fn query(module: &VbcModule, ty: &TypeRef, property: LayoutProperty) -> Option<u64> {
     query_with(ty, property, |id| module.get_type(id))
 }
@@ -17,6 +18,52 @@ pub fn query(module: &VbcModule, ty: &TypeRef, property: LayoutProperty) -> Opti
 pub fn query_with<'a>(
     ty: &TypeRef,
     property: LayoutProperty,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Option<u64> {
+    query_for_target_with(ty, property, &TargetLayout::VBC, lookup)
+}
+
+/// Resolve a declaration using the selected execution machine. The same VBC
+/// instruction serves direct declarations and instantiated generic witnesses.
+pub fn query_for_target(
+    module: &VbcModule,
+    ty: &TypeRef,
+    property: LayoutProperty,
+    machine: &TargetLayout,
+) -> Option<u64> {
+    query_for_target_with(ty, property, machine, |id| module.get_type(id))
+}
+
+/// Folding a machine-specific fact here would persist it in a portable
+/// function, including when that function is later imported from the stdlib.
+/// Fixed-width primitive sizes and storage identities are independent.
+pub fn foldable_with<'a>(
+    ty: &TypeRef,
+    property: LayoutProperty,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Option<u64> {
+    match property {
+        LayoutProperty::IsSigned | LayoutProperty::PackedArrayFormat | LayoutProperty::NativeScalarType => {}
+        _ if matches!(
+            ty,
+            TypeRef::Tuple(_)
+                | TypeRef::Concrete(TypeId::UNIT | TypeId::TEXT)
+                | TypeRef::Reference { tier: CbgrTier::Tier0 | CbgrTier::Tier1, .. }
+        ) => {}
+        LayoutProperty::Bits | LayoutProperty::Size => {
+            // The numeric scalar roster excludes pointer-sized integers.
+            scalar_identity_with(ty, &lookup)?;
+        }
+        LayoutProperty::Alignment | LayoutProperty::Stride => return None,
+    }
+    query_with(ty, property, lookup)
+}
+
+/// Selected declaration ABI for layout-sensitive compile-time expressions.
+pub fn query_for_target_with<'a>(
+    ty: &TypeRef,
+    property: LayoutProperty,
+    machine: &TargetLayout,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
 ) -> Option<u64> {
     if property == LayoutProperty::NativeScalarType {
@@ -33,7 +80,7 @@ pub fn query_with<'a>(
     if property == LayoutProperty::IsSigned {
         return signedness(ty, &lookup, 0).map(u64::from);
     }
-    let (size, alignment) = layout(ty, &lookup, 0)?;
+    let (size, alignment) = layout(ty, &lookup, 0, machine)?;
     if alignment == 0 || !alignment.is_power_of_two() {
         return None;
     }
@@ -309,6 +356,7 @@ fn layout<'a>(
     ty: &TypeRef,
     lookup: &impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
     depth: usize,
+    machine: &TargetLayout,
 ) -> Option<(u64, u64)> {
     if depth >= 64 {
         return None;
@@ -316,23 +364,28 @@ fn layout<'a>(
     match ty {
         TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => {
             if *id == TypeId::PTR {
-                return Some((abi::POINTER_SIZE, abi::POINTER_SIZE));
+                return Some(machine.data_pointer().extent());
             }
             if let Some(name) = id.well_known_name()
                 && let Some(size) = abi::primitive_size_by_name(name)
             {
-                return Some((size, abi::primitive_alignment_by_name(name)?));
+                let alignment = if id.is_integer() || id.is_float() || matches!(*id, TypeId::BOOL | TypeId::CHAR) {
+                    machine.scalar_alignment(size, id.is_float())?
+                } else {
+                    abi::primitive_alignment_by_name(name)?
+                };
+                return Some((size, alignment));
             }
             let descriptor = lookup(*id)?;
             if descriptor.kind == TypeKind::Alias {
-                return layout(&alias_target(ty, descriptor)?, lookup, depth + 1);
+                return layout(&alias_target(ty, descriptor)?, lookup, depth + 1, machine);
             }
             descriptor
                 .declared_layout
                 .map(|fact| (fact.size, fact.alignment))
         }
         TypeRef::Array { element, length } => {
-            let (size, alignment) = layout(element, lookup, depth + 1)?;
+            let (size, alignment) = layout(element, lookup, depth + 1, machine)?;
             if alignment == 0 || !alignment.is_power_of_two() {
                 return None;
             }
@@ -341,20 +394,26 @@ fn layout<'a>(
         }
         TypeRef::Reference { inner, tier, .. } => {
             let fat = unsized_pointee(inner, lookup, depth + 1)?;
-            let size = match (tier, fat) {
-                (CbgrTier::Tier2, false) => abi::POINTER_SIZE,
-                (CbgrTier::Tier2, true) => abi::SLICE_FAT_PTR_SIZE,
-                (_, false) => abi::THIN_REF_SIZE,
-                (_, true) => abi::FAT_REF_SIZE,
-            };
-            Some((size, abi::POINTER_SIZE))
+            if *tier != CbgrTier::Tier2 {
+                // Managed references are VM carriers, not raw addresses.
+                let size = if fat { abi::FAT_REF_SIZE } else { abi::THIN_REF_SIZE };
+                return Some((size, abi::VALUE_SLOT_SIZE));
+            }
+            let (size, alignment) = machine.data_pointer().extent();
+            if !fat { return Some((size, alignment)); }
+            // A raw slice is the native pair (address, length). The ABI can
+            // align a pointer differently from its same-width integer.
+            let length_align = machine.scalar_alignment(size, false)?;
+            let record_align = alignment.max(length_align).max(u64::from(machine.aggregate_alignment()));
+            let length_offset = (size + length_align - 1) & !(length_align - 1);
+            Some(((length_offset + size + record_align - 1) & !(record_align - 1), record_align))
         }
         TypeRef::Tuple(elements) => Some((
             (elements.len() as u64).checked_mul(abi::VALUE_SLOT_SIZE)?,
             abi::VALUE_SLOT_SIZE,
         )),
         TypeRef::Function { .. } | TypeRef::Rank2Function { .. } => {
-            Some((abi::POINTER_SIZE, abi::POINTER_SIZE))
+            Some(machine.program_pointer().extent())
         }
         TypeRef::Generic(_)
         | TypeRef::Slice(_)
