@@ -6,6 +6,7 @@ Use the same machine, storage volume and flags for compared artifacts. For an
 interleaved comparison pass --verum more than once. Capture stdout as JSON.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -17,6 +18,11 @@ import statistics
 import subprocess
 import tempfile
 import time
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 
 HELLO = "fn main() { print(\"hello\"); }\n"
 LOOP = """mount core.time.{Time};
@@ -55,28 +61,107 @@ def distribution(samples):
     }
 
 
-def measure(exe, root, name, cached, checksum, timeout):
+def child_environment(root):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("VERUM_", "XDG_", "DYLD_"))}
     env.update(HOME=str(root), USERPROFILE=str(root), NO_COLOR="1", TMPDIR=str(root),
                TMP=str(root), TEMP=str(root))
+    return env
+
+
+def validate_route(p, name, cached):
+    route = b"(cached VBC)" if cached else b"(interpreter)"
+    markers = [line.strip() for line in p.stderr.splitlines() if line.strip().startswith(b"Running ")]
+    if p.returncode or markers != [b"Running " + name.encode() + b".vr " + route]:
+        raise RuntimeError(f"{p.args} expected {route!r}, exit={p.returncode}: {p.stderr[:1500]!r}")
+
+
+def measure(exe, root, name, cached, checksum, timeout, cpu_samples=None):
+    env = child_environment(root)
     cmd = [str(exe), "run", "--interp", name + ".vr"]
+    if cpu_samples is not None and resource:
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter_ns()
     p = subprocess.run(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL,
                        capture_output=True, timeout=timeout)
     wall = time.perf_counter_ns() - start
-    route = b"(cached VBC)" if cached else b"(interpreter)"
-    markers = [line.strip() for line in p.stderr.splitlines() if line.strip().startswith(b"Running ")]
-    if p.returncode or markers != [b"Running " + name.encode() + b".vr " + route]:
-        raise RuntimeError(f"{cmd} expected {route!r}, exit={p.returncode}: {p.stderr[:1500]!r}")
+    validate_route(p, name, cached)
+    ns_per_step = parse_output(p.stdout, name, checksum)
+    if cpu_samples is not None and resource:
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu_samples.append(((after.ru_utime - before.ru_utime)
+                            + (after.ru_stime - before.ru_stime)) * 1000)
+    return wall / 1e6 if ns_per_step is None else ns_per_step
+
+
+def parse_output(stdout, name, checksum):
+    """Require the complete expected result before accepting either clock."""
     if name == "hello":
-        if p.stdout != b"hello\n":
-            raise RuntimeError(f"incorrect startup result {p.stdout[:200]!r}")
-        return wall / 1e6
-    result = re.fullmatch(rb"(\d+) (\d+)\n", p.stdout)
+        if stdout != b"hello\n":
+            raise RuntimeError(f"incorrect startup result {stdout[:200]!r}")
+        return None
+    if name != "loop":
+        raise ValueError(f"unknown workload {name!r}")
+    result = re.fullmatch(rb"(\d+) (\d+)\n", stdout)
     if not result or int(result[1]) != checksum or int(result[2]) <= 0:
-        raise RuntimeError(f"incorrect VM result or duration {p.stdout[:200]!r}")
+        raise RuntimeError(f"incorrect VM result or duration {stdout[:200]!r}")
     return int(result[2]) / ITERATIONS
+
+
+def trace_startup(exe, root, cached, timeout):
+    """A separate instrumented process. Pipe times are observations by the parent."""
+    env = child_environment(root)
+    env.update(VERUM_TRACE_PHASES="1", VERUM_TRACE_LOADCOST="1", VERUM_TRACE_CODEGEN_PATH="1",
+               VERUM_TRACE_WANTED="", VERUM_TRACE_DECODE="1", VERUM_TRACE_ACCEPT="1")
+    cmd = [str(exe), "run", "--interp", "--timings", "hello.vr"]
+
+    def read(stream):
+        first = stream.read(1)
+        seen = time.perf_counter_ns()
+        return seen, first + stream.read()
+
+    # POSIX Popen.wait(timeout=...) polls on older Python. Use a blocking waiter
+    # so its backoff does not appear in the post-output interval.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as readers:
+        if resource:
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        start = time.perf_counter_ns()
+        with subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            stdout = readers.submit(read, child.stdout)
+            stderr = readers.submit(read, child.stderr)
+            exited = readers.submit(child.wait)
+            try:
+                exited.result(timeout=timeout)
+            except concurrent.futures.TimeoutError as error:
+                child.kill()
+                exited.result()
+                raise subprocess.TimeoutExpired(cmd, timeout) from error
+            except BaseException:
+                child.kill()
+                exited.result()
+                raise
+            end = time.perf_counter_ns()
+            out_seen, out = stdout.result()
+            err_seen, err = stderr.result()
+    validate_route(subprocess.CompletedProcess(cmd, child.returncode, out, err), "hello", cached)
+    parse_output(out, "hello", None)
+    cpu_ms = None
+    if resource:
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        cpu_ms = ((after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)) * 1000
+    # Each traced pair has its own home and one workload. Inspect the payloads
+    # outside the timed process, never walk the developer's configured cache.
+    payloads = sorted(p.stat().st_size for p in (root / ".verum" / "script-cache").glob("*/cog.vbc"))
+    return {
+        "cached": cached,
+        "first_stderr_ms": (err_seen - start) / 1e6,
+        "first_stdout_ms": (out_seen - start) / 1e6,
+        "process_ms": (end - start) / 1e6,
+        "child_cpu_ms": cpu_ms,
+        "cached_payload_bytes": payloads,
+        "stderr": err.decode(errors="replace").splitlines(),
+    }
 
 
 def digest(path):
@@ -93,7 +178,8 @@ def run(args):
     if len(baseline) != len(paths):
         raise ValueError("provide distinct executable paths")
     results = {p: {"executable": str(p), "bytes": p.stat().st_size, "sha256": baseline[p],
-                   "startup_cold_ms": [], "startup_warm_ms": [], "vm_ns_per_step": []}
+                   "startup_cold_ms": [], "startup_warm_ms": [], "vm_ns_per_step": [],
+                   "startup_cold_cpu_ms": [], "startup_warm_cpu_ms": []}
                for p in paths}
     checksum = expected_value()
     with tempfile.TemporaryDirectory(dir=args.work_dir, prefix="verum-benchmark-") as tmp:
@@ -104,7 +190,8 @@ def run(args):
                 roots[p] = wd
                 (wd / "hello.vr").write_bytes(HELLO.encode())
                 results[p]["startup_cold_ms"].append(
-                    measure(p, wd, "hello", False, checksum, args.timeout))
+                    measure(p, wd, "hello", False, checksum, args.timeout,
+                            results[p]["startup_cold_cpu_ms"]))
         for p in paths:
             wd = roots[p]
             (wd / "loop.vr").write_bytes(LOOP.encode())
@@ -115,15 +202,24 @@ def run(args):
             for p in paths if i % 2 == 0 else reversed(paths):
                 if i < args.warm:
                     results[p]["startup_warm_ms"].append(
-                        measure(p, roots[p], "hello", True, checksum, args.timeout))
+                        measure(p, roots[p], "hello", True, checksum, args.timeout,
+                                results[p]["startup_warm_cpu_ms"]))
                 if i < args.loops:
                     results[p]["vm_ns_per_step"].append(
                         measure(p, roots[p], "loop", True, checksum, args.timeout))
         for p in paths:
+            if args.trace_startup:
+                wd = Path(tempfile.mkdtemp(dir=tmp))
+                (wd / "hello.vr").write_bytes(HELLO.encode())
+                results[p]["startup_trace"] = [
+                    trace_startup(p, wd, cached, args.timeout) for cached in (False, True)
+                ]
             if digest(p) != baseline[p]:
                 raise RuntimeError(f"executable changed while benchmarking {p}")
             for key in ("startup_cold_ms", "startup_warm_ms", "vm_ns_per_step"):
                 results[p][key] = distribution(results[p][key])
+            for key in ("startup_cold_cpu_ms", "startup_warm_cpu_ms"):
+                results[p][key] = distribution(results[p][key]) if resource else None
     return {"schema": "verum.script-benchmark/1", "host": platform.platform(),
             "steps": ITERATIONS, "checksum": checksum, "source": {"hello": HELLO, "loop": LOOP},
             "artifacts": list(results.values())}
@@ -137,6 +233,8 @@ if __name__ == "__main__":
     parser.add_argument("--cold", type=int, default=3)
     parser.add_argument("--loops", type=int, default=15)
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--trace-startup", action="store_true",
+                        help="After sampling, trace a fresh and cached hello in a new home")
     options = parser.parse_args()
     if min(options.cold, options.warm, options.loops, options.timeout) < 1:
         parser.error("sample counts and timeout must be positive")
