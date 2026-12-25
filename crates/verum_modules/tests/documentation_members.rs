@@ -19,6 +19,51 @@ fn member<'a>(d: &'a Documentation, key: &str) -> &'a Entry {
 }
 
 #[test]
+fn context_protocol_comments_belong_to_the_protocol_not_its_first_member() {
+    let d = docs(
+        "/// Select precision.\npublic context protocol PrecisionMode {\n    /// Query the mode.\n    fn precision() -> Int;\n}",
+    );
+    assert_eq!(
+        member(&d, "PrecisionMode").markdown.as_str(),
+        "Select precision."
+    );
+    assert_eq!(
+        member(&d, "PrecisionMode.precision").markdown.as_str(),
+        "Query the mode."
+    );
+    assert!(d.issues.is_empty(), "{d:#?}");
+}
+
+#[test]
+fn leading_pipes_preserve_each_variants_own_comment_and_position() {
+    let input = r#"/// Select a mode.
+public type Mode is
+    /// Round down.
+    | Lower
+    | Unspecified
+    /// Select an exact value.
+    | Exact(Int);
+public fn choose() {}"#;
+    let d = docs(input);
+    for (name, text) in [
+        ("Mode", "Select a mode."),
+        ("Mode.Lower", "Round down."),
+        ("Mode.Unspecified", ""),
+        ("Mode.Exact", "Select an exact value."),
+        ("choose", ""),
+    ] {
+        let entry = member(&d, name);
+        assert_eq!(entry.markdown.as_str(), text);
+        assert_eq!(entry.has_description, !text.is_empty());
+        let identifier = name.rsplit('.').next().unwrap();
+        assert_eq!(
+            &input[entry.span.start as usize..entry.span.end as usize],
+            identifier
+        );
+    }
+}
+
+#[test]
 fn primitive_owners_are_public_without_redeclaring_the_builtin_type() {
     // Both atomic TypeKind variants and scalar paths occur in the real SDK.
     for owner in [

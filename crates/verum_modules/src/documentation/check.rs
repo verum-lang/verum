@@ -19,6 +19,13 @@ fn qualify_overloads(docs: &mut Documentation) {
     {
         groups.entry(item.key.clone()).or_default().push(i);
     }
+    // A private backing field must not take the public accessor's anchor in
+    // --document-private-items, even if the field appears first in source.
+    for item in docs.items.iter_mut().filter(|item| !item.public) {
+        if groups.contains_key(&item.key) {
+            item.key = format!("{}-private-{}", item.key, item.kind.replace(' ', "-")).into();
+        }
+    }
     for group in groups.values().filter(|group| group.len() > 1) {
         let mut kinds = Map::new();
         for &i in group {
@@ -66,9 +73,6 @@ pub(super) fn validate(docs: &mut Documentation, overview_lines: &[Span], source
         );
     }
     for e in &mut docs.items {
-        if e.public && e.markdown.trim().is_empty() {
-            check.report("DOC001",e.span,true,format!("Public {} `{}` needs a description. Add a `///` summary above the declaration.",e.kind,e.key));
-        }
         if check.targets[&e.key].1 > 1 && e.public {
             check.report(
                 "DOC006",
@@ -80,7 +84,7 @@ pub(super) fn validate(docs: &mut Documentation, overview_lines: &[Span], source
                 ),
             );
         }
-        check.markdown(
+        e.has_description = check.markdown(
             &mut e.markdown,
             &e.lines,
             e.span,
@@ -88,6 +92,17 @@ pub(super) fn validate(docs: &mut Documentation, overview_lines: &[Span], source
             &e.params,
             &e.key,
         );
+        if e.public && !e.has_description {
+            check.report(
+                "DOC001",
+                e.span,
+                true,
+                format!(
+                    "Public {} `{}` needs a description. Add a `///` summary above the declaration.",
+                    e.kind, e.key
+                ),
+            );
+        }
     }
 }
 
@@ -110,6 +125,16 @@ fn shorthand(reference: BrokenLinkReference<'_>) -> Option<&str> {
     Some(name)
 }
 
+// The same visibility rule applies to summaries and formatted parameter
+// descriptions. A reference definition, HTML comment or example has no prose.
+fn visible_inline(value: &NodeValue) -> bool {
+    match value {
+        NodeValue::Text(text) => !text.trim().is_empty(),
+        NodeValue::Code(code) => !code.literal.trim().is_empty(),
+        _ => false,
+    }
+}
+
 impl Check<'_> {
     fn report(&mut self, code: &'static str, span: Span, public: bool, message: impl Into<Text>) {
         self.issues.push(Issue {
@@ -128,8 +153,9 @@ impl Check<'_> {
         public: bool,
         params: &[Text],
         owner: &str,
-    ) {
+    ) -> bool {
         let mut documented = Set::new();
+        let mut described = false;
         if !text.is_empty() {
             let arena = Arena::new();
             let root = {
@@ -154,6 +180,17 @@ impl Check<'_> {
                 comrak::parse_document(&arena, text, &options)
             };
             let mut links = false;
+            // Check the source spelling as well as the tree. Escaped text
+            // and character references can normalize to a literal '@param'.
+            let tag_lines: Set<usize> = text
+                .as_str()
+                .lines()
+                .enumerate()
+                .filter_map(|(i, line)| {
+                    (line.split_whitespace().next() == Some("@param")).then_some(i)
+                })
+                .collect();
+            let mut param_line = None;
             for node in root.descendants() {
                 let data = node.data.borrow();
                 let line = data.sourcepos.start.line.saturating_sub(1);
@@ -202,8 +239,20 @@ impl Check<'_> {
                         }
                     }
                     NodeValue::Text(value)
-                        if value.starts_with("@param ") || value.as_ref() == "@param" =>
+                        if tag_lines.contains(&line)
+                            && value.split_whitespace().next() == Some("@param")
+                            && node.parent().is_some_and(|p| {
+                                matches!(p.data.borrow().value, NodeValue::Paragraph)
+                                    && p.parent().is_some_and(|block| block.same_node(root))
+                            })
+                            && node.previous_sibling().is_none_or(|prev| {
+                                matches!(
+                                    prev.data.borrow().value,
+                                    NodeValue::SoftBreak | NodeValue::LineBreak
+                                )
+                            }) =>
                     {
+                        param_line = Some(line);
                         let Some(name) = value.split_whitespace().nth(1) else {
                             self.report(
                                 "DOC003",
@@ -217,12 +266,19 @@ impl Check<'_> {
                         if !params.iter().any(|p| p.as_str() == name) {
                             self.report("DOC003",at,public,format!("`{owner}` has no named parameter `{name}`. Correct the @param name or remove the stale tag."));
                         } else if value.split_whitespace().nth(2).is_none()
-                            && node.next_sibling().is_none_or(|next| {
-                                matches!(
-                                    next.data.borrow().value,
-                                    NodeValue::SoftBreak | NodeValue::LineBreak
-                                )
-                            })
+                            && !node
+                                .following_siblings()
+                                .skip(1)
+                                .flat_map(|sibling| sibling.descendants())
+                                .take_while(|part| {
+                                    let part = part.data.borrow();
+                                    part.sourcepos.start.line == data.sourcepos.start.line
+                                        && !matches!(
+                                            part.value,
+                                            NodeValue::SoftBreak | NodeValue::LineBreak
+                                        )
+                                })
+                                .any(|part| visible_inline(&part.data.borrow().value))
                         {
                             self.report(
                                 "DOC003",
@@ -257,6 +313,7 @@ impl Check<'_> {
                             );
                         }
                     }
+                    other if param_line != Some(line) && visible_inline(other) => described = true,
                     _ => (),
                 }
             }
@@ -272,5 +329,6 @@ impl Check<'_> {
                 self.report("DOC004",fallback,public,format!("Missing @param `{param}` for `{owner}`. Document the parameter using `@param {param} description`."));
             }
         }
+        described
     }
 }

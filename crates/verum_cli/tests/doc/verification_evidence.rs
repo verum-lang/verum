@@ -339,6 +339,34 @@ private fn hidden() {}
 }
 
 #[test]
+fn public_anchors_and_visible_summary_coverage_are_stable_in_private_output() {
+    let source = r#"/// Read [the length](#Buffer.len).
+public type Buffer is { private len: Int };
+implement Buffer {
+    /// ```verum
+    /// [ignored](#missing)
+    /// ```
+    public fn len(&self) -> Int { self.len }
+}
+"#;
+    for private in [false, true] {
+        let page = super::collect_page(Path::new("buffer.vr"), source, private).unwrap();
+        assert!(!page.partial);
+        let json = serde_json::to_value(&page).unwrap();
+        assert_eq!(json["coverage"]["public_declarations"], 2);
+        assert_eq!(json["coverage"]["described"], 1);
+        assert_eq!(json["issues"][0]["code"], "DOC001");
+        let method = page.items.iter().find(|d| d.kind == "method").unwrap();
+        assert_eq!(method.anchor, "Buffer.len");
+        let html = super::html_page(&page, "").unwrap();
+        let markdown = super::markdown_page(&page, "").unwrap();
+        assert!(html.contains("href=\"#Buffer.len\""));
+        assert!(markdown.contains("](#Buffer.len)"));
+        assert_eq!(html.contains("id=\"Buffer.len-private-field\""), private);
+    }
+}
+
+#[test]
 fn markdown_destinations_are_checked_after_reference_resolution() {
     use super::{Format, prose};
     let source = r#"[read](https://example.org/docs) [go](#Known) [bad](#absent)

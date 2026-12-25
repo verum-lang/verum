@@ -3554,8 +3554,8 @@ impl CrossFilePass for DeadModulePass {
 // ── inconsistent-public-doc ─────────────────────────────────────────
 //
 
-// A module exports K public symbols, M of them have `///` doc
-// comments. The rule fires when 0 < M < K — the inconsistency
+// A module exports K public symbols, M of them have a visible
+// description. The rule fires when 0 < M < K — the inconsistency
 // case. All-or-nothing is left alone (a deliberate choice — some
 // modules don't need docs, that's the user's call). Opt-in via
 // [lint.rules.inconsistent-public-doc].enabled = true.
@@ -3596,7 +3596,7 @@ impl CrossFilePass for InconsistentPublicDocPass {
             let (mut total, mut documented) = (0, 0);
             for entry in docs.items.iter().filter(|entry| entry.public) {
                 total += 1;
-                documented += usize::from(!entry.markdown.trim().is_empty());
+                documented += usize::from(entry.has_description);
             }
             if total > 1 && documented > 0 && documented < total {
                 issues.push(LintIssue {
@@ -3606,7 +3606,7 @@ impl CrossFilePass for InconsistentPublicDocPass {
                     line: 1,
                     column: 1,
                     message: format!(
-                        "{documented} of {total} public symbols have doc comments — add summaries for the remaining declarations"
+                        "{documented} of {total} public symbols have descriptions. Add summaries for the remaining declarations."
                     ),
                     suggestion: Some("a short description helps readers find the right declaration".into()),
                     fixable: false,

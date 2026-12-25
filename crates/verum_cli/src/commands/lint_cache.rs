@@ -38,7 +38,7 @@ use super::lint::{LintConfig, LintIssue, LintLevel};
 use verum_common::{List, Text};
 
 /// Bump when cached diagnostics or their on-disk representation become stale.
-const CACHE_FORMAT_VERSION: u32 = 4;
+const CACHE_FORMAT_VERSION: u32 = 5;
 
 /// Per-issue cache record. Mirrors `LintIssue` but uses `String`
 /// for the rule name so it survives a serialisation round-trip;

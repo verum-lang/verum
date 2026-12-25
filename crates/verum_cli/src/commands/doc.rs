@@ -350,7 +350,7 @@ fn collect_page(path: &Path, source: &str, private: bool) -> Result<Page> {
         let mut named_parameters = 0;
         for entry in docs.items.iter().filter(|item| item.public) {
             public_declarations += 1;
-            described += usize::from(!entry.markdown.as_str().trim().is_empty());
+            described += usize::from(entry.has_description);
             named_parameters += entry.params.len();
         }
         let missing = docs

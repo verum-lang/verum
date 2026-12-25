@@ -37,6 +37,8 @@ pub struct Entry {
     pub public: bool,
     pub signature: Text,
     pub markdown: Text,
+    /// Visible summary content, independent of fenced examples and parameter tags.
+    pub has_description: bool,
     pub span: Span,
     pub params: List<Text>,
     pub verification_annotations: List<Text>,
@@ -115,7 +117,14 @@ impl Comments {
         result
     }
 
-    fn take(&mut self, start: u32, name: &Ident, attrs: &[Attribute], source: &str) -> Block {
+    fn take(
+        &mut self,
+        start: u32,
+        name: &Ident,
+        attrs: &[Attribute],
+        source: &str,
+        variant: bool,
+    ) -> Block {
         let first = attrs.iter().map(|a| a.span.start).fold(start, u32::min);
         let mut block = Block::default();
         if let Some((&pos, _)) = self.before.range(..=name.span.start).next_back() {
@@ -123,10 +132,15 @@ impl Comments {
             // at the visibility, the keyword or the attribute itself.
             if pos >= first
                 || source.get(pos as usize..first as usize).is_some_and(|s| {
+                    // The lexer attaches a leading variant comment to the pipe,
+                    // while the variant span starts at its attributes or name.
+                    if variant && s.trim() == "|" {
+                        return true;
+                    }
                     s.split_whitespace().all(|w| {
                         matches!(
                             w,
-                            "public" | "pub" | "private" | "async" | "unsafe" | "meta"
+                            "public" | "pub" | "private" | "async" | "unsafe" | "meta" | "context"
                         )
                     })
                 })
@@ -164,9 +178,45 @@ fn names(params: &[FunctionParam]) -> List<Text> {
         .collect()
 }
 
+/// Some parser spans start before the attributes, others at the keyword.
+/// Keep semantic attributes and literals verbatim, but never include @doc
+/// metadata in a signature used to distinguish overloaded declarations.
+fn declaration_signature(source: &str, span: Span, attrs: &[Attribute]) -> Option<Text> {
+    let mut docs: List<_> = attrs
+        .iter()
+        .filter(|a| {
+            a.is_named("doc")
+                && a.span.file_id == span.file_id
+                && a.span.start >= span.start
+                && a.span.end <= span.end
+        })
+        .map(|a| a.span)
+        .collect();
+    let end = span.end as usize;
+    let mut start = span.start as usize;
+    if docs.is_empty() {
+        return Some(source.get(start..end)?.trim().trim_end_matches(';').into());
+    }
+    docs.sort_by_key(|s| s.start);
+    let mut output = Text::new();
+    for doc in docs {
+        output.push_str(source.get(start..doc.start as usize)?);
+        // Consume the separator belonging to this attribute, preserving the
+        // original whitespace after any preceding, non-document attribute.
+        start = end - source.get(doc.end as usize..end)?.trim_start().len();
+    }
+    output.push_str(source.get(start..end)?);
+    Some(output.as_str().trim().trim_end_matches(';').into())
+}
+
 /// Stop at the last actual opening brace before the first member. A
 /// constraint, attribute or comment may itself contain braces.
-fn header_before_body(source: &str, span: Span, first: Option<Span>) -> Option<Text> {
+fn header_before_body(
+    source: &str,
+    span: Span,
+    first: Option<Span>,
+    attrs: &[Attribute],
+) -> Option<Text> {
     let end = first.map_or(span.end, |s| s.start.min(span.end));
     let prefix = source.get(span.start as usize..end as usize)?;
     let mut brace = None;
@@ -176,8 +226,12 @@ fn header_before_body(source: &str, span: Span, first: Option<Span>) -> Option<T
             brace = Some(token.span.start);
         }
     }
-    let header = prefix.get(..brace? as usize)?.trim();
-    (!header.is_empty()).then(|| Text::from(header))
+    let header = declaration_signature(
+        source,
+        Span::new(span.start, span.start + brace?, span.file_id),
+        attrs,
+    )?;
+    (!header.is_empty()).then_some(header)
 }
 
 struct Builder<'a> {
@@ -196,16 +250,14 @@ impl Builder<'_> {
         public: bool,
         owner: Option<&str>,
     ) -> &mut Entry {
-        let docs = self.comments.take(span.start, name, attrs, self.source);
+        let docs = self
+            .comments
+            .take(span.start, name, attrs, self.source, kind == "variant");
         let key = owner
             .map(|o| Text::from(format!("{o}.{}", name.as_str())))
             .unwrap_or_else(|| name.name.clone());
-        let signature = self
-            .source
-            .get(span.start as usize..span.end as usize)
-            .unwrap_or(name.as_str())
-            .trim()
-            .trim_end_matches(';');
+        let signature =
+            declaration_signature(self.source, span, attrs).unwrap_or_else(|| name.name.clone());
         let annotations = attrs
             .iter()
             .filter(|a| matches!(a.name.as_str(), "verify" | "proven"))
@@ -220,8 +272,9 @@ impl Builder<'_> {
             name: name.name.clone(),
             kind,
             public,
-            signature: signature.into(),
+            signature,
             markdown: docs.text,
+            has_description: false,
             span: name.span,
             params: List::new(),
             verification_annotations: annotations,
@@ -233,13 +286,14 @@ impl Builder<'_> {
     fn function(
         &mut self,
         f: &FunctionDecl,
+        body: Option<&FunctionBody>,
         span: Span,
         attrs: &[Attribute],
         public: bool,
         owner: Option<&str>,
     ) {
         let mut bound = span;
-        if let Some(body) = &f.body {
+        if let Some(body) = body {
             bound.end = match body {
                 FunctionBody::Block(b) => b.span.start,
                 FunctionBody::Expr(e) => e.span.start,
@@ -257,7 +311,7 @@ impl Builder<'_> {
             public,
             owner,
         );
-        if matches!(f.body, Some(FunctionBody::Expr(_))) {
+        if matches!(body, Some(FunctionBody::Expr(_))) {
             entry.signature = entry.signature.trim_end_matches('=').trim_end().into();
         }
         entry.params = names(&f.params);
@@ -266,9 +320,15 @@ impl Builder<'_> {
     fn protocol(&mut self, members: &[ProtocolItem], owner: &str, public: bool) {
         for member in members {
             match &member.kind {
-                ProtocolItemKind::Function { decl, .. } => {
-                    self.function(decl, member.span, &decl.attributes, public, Some(owner))
-                }
+                // The parser keeps protocol default bodies outside FunctionDecl.
+                ProtocolItemKind::Function { decl, default_impl } => self.function(
+                    decl,
+                    default_impl.as_ref().or(decl.body.as_ref()),
+                    member.span,
+                    &decl.attributes,
+                    public,
+                    Some(owner),
+                ),
                 ProtocolItemKind::Type { name, .. } => {
                     self.entry(
                         "associated type",
@@ -354,9 +414,14 @@ pub fn collect(module: &Module, source: &str) -> Documentation {
                 };
             }
             match &item.kind {
-                ItemKind::Function(f) => {
-                    b.function(f, span, &attrs, f.visibility == Visibility::Public, None)
-                }
+                ItemKind::Function(f) => b.function(
+                    f,
+                    f.body.as_ref(),
+                    span,
+                    &attrs,
+                    f.visibility == Visibility::Public,
+                    None,
+                ),
                 ItemKind::Type(t) => {
                     let public = t.visibility == Visibility::Public;
                     let owner = t.name.as_str();
@@ -367,15 +432,20 @@ pub fn collect(module: &Module, source: &str) -> Documentation {
                                 source,
                                 span,
                                 p.items.first().map(|member| member.span),
+                                &attrs,
                             )
                             .unwrap_or_else(|| format!("type {owner}").into());
                             b.protocol(&p.items, owner, public);
                         }
                         TypeDeclBody::Record(fields) => {
                             // Public signatures must never reproduce private field definitions.
-                            header.signature =
-                                header_before_body(source, span, fields.first().map(|f| f.span))
-                                    .unwrap_or_else(|| format!("type {owner}").into());
+                            header.signature = header_before_body(
+                                source,
+                                span,
+                                fields.first().map(|f| f.span),
+                                &attrs,
+                            )
+                            .unwrap_or_else(|| format!("type {owner}").into());
                             for f in fields {
                                 b.entry(
                                     "field",
@@ -442,7 +512,7 @@ pub fn collect(module: &Module, source: &str) -> Documentation {
                             type_names::is_primitive_value_type(owner) || owner == type_names::TEXT
                         });
                     let implementation =
-                        header_before_body(source, span, imp.items.first().map(|m| m.span));
+                        header_before_body(source, span, imp.items.first().map(|m| m.span), &attrs);
                     let start = b.items.len();
                     for member in &imp.items {
                         let public = owner_public && member.visibility == Visibility::Public;
@@ -455,6 +525,7 @@ pub fn collect(module: &Module, source: &str) -> Documentation {
                                 };
                                 b.function(
                                     f,
+                                    f.body.as_ref(),
                                     member.span,
                                     attrs,
                                     public || (owner_public && f.visibility == Visibility::Public),
@@ -492,9 +563,13 @@ pub fn collect(module: &Module, source: &str) -> Documentation {
                 }
                 ItemKind::Protocol(d) => {
                     let e = add!(d, "protocol");
-                    e.signature =
-                        header_before_body(source, span, d.items.first().map(|member| member.span))
-                            .unwrap_or_else(|| format!("protocol {}", d.name.as_str()).into());
+                    e.signature = header_before_body(
+                        source,
+                        span,
+                        d.items.first().map(|member| member.span),
+                        &attrs,
+                    )
+                    .unwrap_or_else(|| format!("protocol {}", d.name.as_str()).into());
                     b.protocol(
                         &d.items,
                         d.name.as_str(),
@@ -527,6 +602,7 @@ pub fn collect(module: &Module, source: &str) -> Documentation {
                     for f in &d.methods {
                         b.function(
                             f,
+                            f.body.as_ref(),
                             f.span,
                             &f.attributes,
                             d.visibility == Visibility::Public,
@@ -550,11 +626,12 @@ pub fn collect(module: &Module, source: &str) -> Documentation {
                         .expect("proof declaration")
                         .tag();
                     let e = add!(d, kind);
-                    e.signature = source
-                        .get(span.start as usize..d.proposition.span.end as usize)
-                        .unwrap_or(d.name.as_str())
-                        .trim()
-                        .into();
+                    e.signature = declaration_signature(
+                        source,
+                        Span::new(span.start, d.proposition.span.end, span.file_id),
+                        &attrs,
+                    )
+                    .unwrap_or_else(|| d.name.name.clone());
                     e.params = names(&d.params);
                 }
                 ItemKind::Axiom(d) => {

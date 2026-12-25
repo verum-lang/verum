@@ -339,6 +339,14 @@ fn inconsistent_public_doc_fires_when_enabled() {
         count_rule(&out, "inconsistent-public-doc") >= 1,
         "inconsistent-public-doc should fire when enabled and 1/2 docs missing, got:\n{out}"
     );
+    std::fs::write(
+        dir.join("src").join("main.vr"),
+        "/// Describes a.\npublic fn a() {}\n\n/// <!-- placeholder -->\npublic fn b() {}\n\nfn main() {}\n",
+    )
+    .expect("write placeholder");
+    let out = run(&dir);
+    assert_eq!(count_rule(&out, "inconsistent-public-doc"), 1, "{out}");
+    assert!(out.contains("1 of 2 public symbols have descriptions"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
