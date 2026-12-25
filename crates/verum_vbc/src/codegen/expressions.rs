@@ -10085,6 +10085,31 @@ impl VbcCodegen {
         }
         self.complete_source_call_witnesses(info, &mut bindings)?;
         self.validate_callable_value_bindings(&info, &bindings)?;
+        // Operand checks, value domains and constructor storage all use the
+        // callable's numeric carriers. Only the completed executable witness
+        // needs the extra distinction between word and fixed-width integers.
+        // Match by declaration slot: receiver and erased parameters can shift
+        // the source arguments relative to the runtime vector.
+        if func_id.is_some() {
+            for (argument, slot) in explicit.iter().zip(&info.explicit_type_param_ids) {
+                let Some(id) = slot else { continue };
+                let Some(witness) = bindings.get_mut(&id.0) else { continue };
+                if !matches!(witness, TypeRef::Concrete(_) | TypeRef::Array { .. }) { continue; }
+                let projected;
+                let source = match argument {
+                    GenericArg::Type(ty) => ty,
+                    _ => {
+                        let Some(ty) = argument.type_for_declared_slot() else { continue };
+                        projected = ty;
+                        &projected
+                    }
+                };
+                crate::type_layout::retain_word_witness(witness, source, |name| {
+                    !self.ctx.generic_type_params.contains(name)
+                        && self.current_source_substitution.get(name).is_none()
+                });
+            }
+        }
         let result: Vec<TypeRef> = info
             .type_param_ids
             .iter()
@@ -10303,7 +10328,7 @@ impl VbcCodegen {
                     self.ctx.current_generic_param_ids.get(&name)
                         .map(|id| TypeRef::Generic(TypeParamId(*id)))
                 } else {
-                    self.resolve_query_type(ty).ok().map(|resolved| crate::type_layout::declaration_witness(resolved, ty))
+                    self.resolve_query_type(ty).ok()
                 }
             }
             _ => None,

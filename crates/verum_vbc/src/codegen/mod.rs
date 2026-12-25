@@ -6241,7 +6241,7 @@ impl VbcCodegen {
         let requested_alignment = Self::record_alignment(attrs)?;
         let mut alignment = 8u32;
         let mut is_packed = false;
-        let is_repr_c = Self::has_repr_c(attrs);
+        let is_repr_c = crate::type_layout::has_repr_c(attrs);
 
         for attr in attrs.iter() {
             match attr.name.as_str() {
@@ -7659,6 +7659,8 @@ impl VbcCodegen {
             TypeId::U32 => "UInt32",
             TypeId::U64 => "UInt64",
             TypeId::U128 => "UInt128",
+            TypeId::WORD_SIGNED => verum_common::well_known_types::type_names::ISIZE,
+            TypeId::WORD_UNSIGNED => verum_common::well_known_types::type_names::USIZE,
             TypeId::F32 => "Float32",
             _ => return None,
         })
@@ -9638,7 +9640,7 @@ impl VbcCodegen {
             if !self.should_compile_item(item) { continue; }
             if let ItemKind::Type(record) = &item.kind
                 && matches!(record.body, verum_ast::decl::TypeDeclBody::Record(_))
-                && Self::has_repr_c(&record.attributes)
+                && crate::type_layout::has_repr_c(&record.attributes)
                 && self.ffi_record_layout(record.name.as_str()).is_none()
             {
                 let records = siblings.get_or_insert_with(|| self.local_native_records(items));
@@ -14516,15 +14518,6 @@ impl VbcCodegen {
             }))
     }
 
-    /// Checks if a type definition has @repr(C) attribute.
-    fn has_repr_c(attributes: &verum_common::List<verum_ast::attr::Attribute>) -> bool {
-        attributes.iter().filter(|attr| attr.name.as_str() == "repr").any(|attr| {
-            attr.args.iter().flatten().any(|arg| matches!(&arg.kind,
-                verum_ast::ExprKind::Path(path) if path.as_ident().is_some_and(|id| id.as_str().eq_ignore_ascii_case("C"))
-            ))
-        })
-    }
-
     /// Checks if a type definition has @bitfield attribute.
     fn has_bitfield_attr(
         &self,
@@ -16305,7 +16298,7 @@ impl VbcCodegen {
             // For `type Point is { x: Int, y: Int }`, register `Point` as constructor
             TypeDeclBody::Record(fields) => {
                 let type_id = self.claim_local_type_id(&type_name);
-                if Self::has_repr_c(&type_decl.attributes) {
+                if crate::type_layout::has_repr_c(&type_decl.attributes) {
                     if !self.ffi_record_layouts.contains_key(&type_id) {
                         self.generate_ffi_struct_layout(type_decl, &Map::new(), &mut verum_common::List::new())?;
                     }

@@ -5,7 +5,7 @@ use verum_ast::cfg::TargetConfig;
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering, target_settings::TargetSettings};
 use verum_common::{List, Text};
 use verum_fast_parser::Parser;
-use verum_llvm::{AddressSpace, context::Context, values::AnyValue};
+use verum_llvm::{AddressSpace, context::Context, passes::PassBuilderOptions, values::AnyValue};
 use verum_vbc::{
     codegen::{CodegenConfig, VbcCodegen},
     deserialize::deserialize_module_validated,
@@ -141,9 +141,8 @@ fn one_wire_function_lowers_to_distinct_native_constants() {
         ("thumbv7em-none-eabihf", "cortex-m4"),
     ] {
         let settings = TargetSettings::resolve(Some(triple), Some(cpu), Some("")).unwrap();
-        let bits = settings
-            .machine()
-            .unwrap()
+        let machine = settings.machine().unwrap();
+        let bits = machine
             .get_target_data()
             .get_pointer_byte_size(None)
             * 8;
@@ -158,6 +157,12 @@ fn one_wire_function_lowers_to_distinct_native_constants() {
             .lower_module(&loaded)
             .unwrap_or_else(|error| panic!("{triple}: {error}"));
         let module = lowering.into_module();
+        module.verify().unwrap();
+        // Debug lowering retains virtual register slots. Promote the actual
+        // stores and loads before checking the value reaching each return.
+        module
+            .run_passes("function(mem2reg)", &machine, PassBuilderOptions::create())
+            .unwrap();
         module.verify().unwrap();
         let ir = module
             .get_function("word_bits")

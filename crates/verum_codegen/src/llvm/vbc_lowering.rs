@@ -2076,18 +2076,22 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     vbc_module.get_string(func_desc.name).unwrap_or("<anonymous>"),
                 )));
             }
-            // Determine effective return type:
-            // - If instructions available and contain Ret (value return), use i64
-            // - If instructions available and only RetV (void return), use UNIT
-            // - If instructions not available, default to i64 (most functions return values)
-            // - User-defined types in return position → i64 (heap pointer representation)
-            // Transparent aliases carry their declaring scalar's ABI. Narrow
-            // integer results retain the established extended-i64 convention.
-            let numeric_type = |ty: &TypeRef| {
+            // Transparent aliases carry their declaring scalar's ABI.
+            let numeric_id = |ty: &TypeRef| {
                 verum_vbc::type_layout::numeric_identity_with(ty, |id| vbc_module.get_type(id))
-                    .map(TypeRef::Concrete).unwrap_or_else(|| ty.clone())
             };
-            let return_type = numeric_type(&func_desc.return_type);
+            // PTR is also the erased VBC carrier for ISize and USize. For
+            // Verum bodies and constant initializers only, a declared integer
+            // result proves the same extended i64 ABI as a word parameter.
+            // Routing a negative value through a narrow LLVM pointer would
+            // lose its sign. Never infer a number from a pointer or a name.
+            let return_type = match &func_desc.return_type {
+                TypeRef::Concrete(TypeId::PTR) if func_desc.has_source_body || func_desc.is_const => {
+                    func_desc.semantic_return.as_ref().and_then(numeric_id)
+                        .filter(|id| matches!(*id, TypeId::I64 | TypeId::U64))
+                }
+                abi => numeric_id(abi),
+            }.map(TypeRef::Concrete).unwrap_or_else(|| func_desc.return_type.clone());
             let effective_return_type = match &return_type {
                 // A specialized runtime descriptor can erase &T to T. Keep
                 // the complete register word across the source call even
@@ -2173,13 +2177,13 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 .map(|(index, p)| {
                     let declared_numeric = func_desc.semantic_parameter_types().and_then(|types| types.get(index))
                         .and_then(|ty| ty.as_ref())
-                        .and_then(|ty| verum_vbc::type_layout::numeric_identity_with(
-                            ty, |id| vbc_module.get_type(id),
-                        )).map(TypeRef::Concrete);
+                        .and_then(numeric_id);
                     let eff_type = if is_spawn_func {
                         TypeRef::Concrete(TypeId::INT)
                     } else {
-                        match declared_numeric.unwrap_or_else(|| numeric_type(&p.type_ref)) {
+                        match declared_numeric.or_else(|| numeric_id(&p.type_ref))
+                            .map(TypeRef::Concrete).unwrap_or_else(|| p.type_ref.clone())
+                        {
                             TypeRef::Concrete(tid) => {
                                 match tid {
                                     TypeId::INT

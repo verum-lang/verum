@@ -42,24 +42,7 @@ pub fn foldable_with<'a>(
     property: LayoutProperty,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
 ) -> Option<u64> {
-    match property {
-        LayoutProperty::IsSigned | LayoutProperty::PackedArrayFormat | LayoutProperty::NativeScalarType => {}
-        _ if matches!(
-            ty,
-            TypeRef::Tuple(_)
-                | TypeRef::Concrete(TypeId::UNIT | TypeId::TEXT)
-                | TypeRef::Reference { tier: CbgrTier::Tier0 | CbgrTier::Tier1, .. }
-        ) => {}
-        LayoutProperty::Bits | LayoutProperty::Size => {
-            // Integer dispatch uses the same carrier for USize and UInt64.
-            // Only the latter is independent of the eventual target.
-            if scalar_witness_with(ty, &lookup)?.word_carrier().is_some() {
-                return None;
-            }
-        }
-        LayoutProperty::Alignment | LayoutProperty::Stride => return None,
-    }
-    query_with(ty, property, lookup)
+    query_with_machine(ty, property, None, lookup)
 }
 
 /// Selected declaration ABI for layout-sensitive compile-time expressions.
@@ -67,6 +50,17 @@ pub fn query_for_target_with<'a>(
     ty: &TypeRef,
     property: LayoutProperty,
     machine: &TargetLayout,
+    lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
+) -> Option<u64> {
+    query_with_machine(ty, property, Some(machine), lookup)
+}
+
+// An absent machine is an explicit portability check. The same resolver
+// traverses aliases, managed references and arrays in both modes.
+fn query_with_machine<'a>(
+    ty: &TypeRef,
+    property: LayoutProperty,
+    machine: Option<&TargetLayout>,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
 ) -> Option<u64> {
     if property == LayoutProperty::NativeScalarType {
@@ -83,17 +77,12 @@ pub fn query_for_target_with<'a>(
     if property == LayoutProperty::IsSigned {
         return signedness(ty, &lookup, 0).map(u64::from);
     }
-    let (size, alignment) = layout(ty, &lookup, 0, machine)?;
-    if alignment == 0 || !alignment.is_power_of_two() {
-        return None;
-    }
+    let facts = layout(ty, &lookup, 0, machine)?;
     let result = match property {
-        LayoutProperty::Size => Some(size),
-        LayoutProperty::Bits => size.checked_mul(8),
-        LayoutProperty::Alignment => Some(alignment),
-        LayoutProperty::Stride => size
-            .checked_add(alignment - 1)
-            .map(|n| n & !(alignment - 1)),
+        LayoutProperty::Size => Some(facts.size),
+        LayoutProperty::Bits => facts.size.checked_mul(8),
+        LayoutProperty::Alignment => facts.alignment,
+        LayoutProperty::Stride => facts.stride(),
         LayoutProperty::IsSigned | LayoutProperty::PackedArrayFormat | LayoutProperty::NativeScalarType => unreachable!("handled before layout"),
     };
     // Source properties return Int; never wrap an extent into a negative count.
@@ -351,11 +340,20 @@ pub fn numeric_bound_for_target_with<'a>(
 /// type with the same spelling, or a raw pointer never establishes signedness.
 /// Arrays inherit the element layout. Pointee types do not affect address size.
 pub(crate) fn declaration_witness(mut ty: TypeRef, source: &verum_ast::Type) -> TypeRef {
+    retain_word_witness(&mut ty, source, |_| true);
+    ty
+}
+
+/// A concrete substitution can shadow a primitive spelling at a call site.
+/// Project the declared layout only after the caller has checked that scope.
+pub(crate) fn retain_word_witness(
+    mut slot: &mut TypeRef,
+    mut source: &verum_ast::Type,
+    unshadowed: impl Fn(&str) -> bool,
+) {
     use verum_ast::ty::TypeKind as Ast;
     use verum_common::well_known_types::type_names;
 
-    let mut slot = &mut ty;
-    let mut source = source;
     loop {
         match (&source.kind, slot) {
             (Ast::Refined { base, .. }, current) => {
@@ -369,6 +367,7 @@ pub(crate) fn declaration_witness(mut ty: TypeRef, source: &verum_ast::Type) -> 
             (Ast::Path(path), TypeRef::Concrete(id)) => {
                 if let Some(name) = path.as_ident()
                     && type_names::is_pointer_width_integer_type(&name.name)
+                    && unshadowed(name.name.as_str())
                 {
                     let word = if type_names::is_signed_integer_type(&name.name) {
                         TypeId::WORD_SIGNED
@@ -384,7 +383,6 @@ pub(crate) fn declaration_witness(mut ty: TypeRef, source: &verum_ast::Type) -> 
             _ => break,
         }
     }
-    ty
 }
 
 pub(crate) fn alias_target(ty: &TypeRef, descriptor: &TypeDescriptor) -> Option<TypeRef> {
@@ -435,68 +433,110 @@ fn signedness<'a>(
     }
 }
 
+/// Checks if a type definition has @repr(C) attribute.
+pub(crate) fn has_repr_c(attributes: &verum_common::List<verum_ast::attr::Attribute>) -> bool {
+    attributes.iter().filter(|attr| attr.name.as_str() == "repr").any(|attr| {
+        attr.args.iter().flatten().any(|arg| matches!(&arg.kind,
+            verum_ast::ExprKind::Path(path) if path.as_ident().is_some_and(|id| id.as_str().eq_ignore_ascii_case("C"))
+        ))
+    })
+}
+
+/// Scalar storage width can be known even when ABI alignment is not.
+/// A stride always requires both facts, including inside nested arrays.
+#[derive(Clone, Copy)]
+struct LayoutFacts {
+    size: u64,
+    alignment: Option<u64>,
+}
+
+impl LayoutFacts {
+    fn complete((size, alignment): (u64, u64)) -> Option<Self> {
+        alignment.is_power_of_two().then_some(Self { size, alignment: Some(alignment) })
+    }
+
+    fn stride(self) -> Option<u64> {
+        let mask = self.alignment? - 1;
+        Some(self.size.checked_add(mask)? & !mask)
+    }
+}
+
 fn layout<'a>(
     ty: &TypeRef,
     lookup: &impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
     depth: usize,
-    machine: &TargetLayout,
-) -> Option<(u64, u64)> {
+    machine: Option<&TargetLayout>,
+) -> Option<LayoutFacts> {
     if depth >= 64 {
         return None;
     }
     match ty {
         TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => {
             if *id == TypeId::PTR || id.word_carrier().is_some() {
-                return Some(machine.data_pointer().extent());
+                return LayoutFacts::complete(machine?.data_pointer().extent());
             }
             if let Some(name) = id.well_known_name()
                 && let Some(size) = abi::primitive_size_by_name(name)
             {
                 let alignment = if id.is_integer() || id.is_float() || matches!(*id, TypeId::BOOL | TypeId::CHAR) {
+                    let Some(machine) = machine else {
+                        return Some(LayoutFacts { size, alignment: None });
+                    };
                     machine.scalar_alignment(size, id.is_float())?
                 } else {
                     abi::primitive_alignment_by_name(name)?
                 };
-                return Some((size, alignment));
+                return LayoutFacts::complete((size, alignment));
             }
             let descriptor = lookup(*id)?;
             if descriptor.kind == TypeKind::Alias {
                 return layout(&alias_target(ty, descriptor)?, lookup, depth + 1, machine);
             }
-            descriptor
-                .declared_layout
-                .map(|fact| (fact.size, fact.alignment))
+            if machine.is_none() {
+                // A slot record, tagged sum or unit has a declaration-owned
+                // layout. An FFI record can have identical extents on this
+                // producer, so require source evidence before exporting it.
+                use verum_ast::TypeDeclBody;
+                let declaration = descriptor.source_declaration.as_ref()?;
+                if !matches!((descriptor.kind, &declaration.body),
+                    (TypeKind::Record, TypeDeclBody::Record(_))
+                    | (TypeKind::Sum, TypeDeclBody::Variant(_))
+                    | (TypeKind::Unit, TypeDeclBody::Unit)
+                ) || has_repr_c(&declaration.attributes) {
+                    return None;
+                }
+            }
+            let fact = descriptor.declared_layout?;
+            LayoutFacts::complete((fact.size, fact.alignment))
         }
         TypeRef::Array { element, length } => {
-            let (size, alignment) = layout(element, lookup, depth + 1, machine)?;
-            if alignment == 0 || !alignment.is_power_of_two() {
-                return None;
-            }
-            let stride = size.checked_add(alignment - 1)? & !(alignment - 1);
-            Some((stride.checked_mul(*length)?, alignment))
+            let facts = layout(element, lookup, depth + 1, machine)?;
+            let size = facts.stride()?.checked_mul(*length)?;
+            Some(LayoutFacts { size, ..facts })
         }
         TypeRef::Reference { inner, tier, .. } => {
             let fat = unsized_pointee(inner, lookup, depth + 1)?;
             if *tier != CbgrTier::Tier2 {
                 // Managed references are VM carriers, not raw addresses.
                 let size = if fat { abi::FAT_REF_SIZE } else { abi::THIN_REF_SIZE };
-                return Some((size, abi::VALUE_SLOT_SIZE));
+                return LayoutFacts::complete((size, abi::VALUE_SLOT_SIZE));
             }
+            let machine = machine?;
             let (size, alignment) = machine.data_pointer().extent();
-            if !fat { return Some((size, alignment)); }
+            if !fat { return LayoutFacts::complete((size, alignment)); }
             // A raw slice is the native pair (address, length). The ABI can
             // align a pointer differently from its same-width integer.
             let length_align = machine.scalar_alignment(size, false)?;
             let record_align = alignment.max(length_align).max(u64::from(machine.aggregate_alignment()));
             let length_offset = (size + length_align - 1) & !(length_align - 1);
-            Some(((length_offset + size + record_align - 1) & !(record_align - 1), record_align))
+            LayoutFacts::complete(((length_offset + size + record_align - 1) & !(record_align - 1), record_align))
         }
-        TypeRef::Tuple(elements) => Some((
+        TypeRef::Tuple(elements) => LayoutFacts::complete((
             (elements.len() as u64).checked_mul(abi::VALUE_SLOT_SIZE)?,
             abi::VALUE_SLOT_SIZE,
         )),
         TypeRef::Function { .. } | TypeRef::Rank2Function { .. } => {
-            Some(machine.program_pointer().extent())
+            LayoutFacts::complete(machine?.program_pointer().extent())
         }
         TypeRef::Generic(_)
         | TypeRef::Slice(_)
@@ -521,7 +561,7 @@ fn unsized_pointee<'a>(
         TypeRef::Generic(_) | TypeRef::AssociatedProjection { .. }
         | TypeRef::RecordFieldProjection { .. } => None,
         TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => {
-            if id.well_known_name().is_some() || *id == TypeId::PTR {
+            if id.well_known_name().is_some() || *id == TypeId::PTR || id.word_carrier().is_some() {
                 return Some(false);
             }
             let descriptor = lookup(*id)?;

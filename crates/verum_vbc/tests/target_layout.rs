@@ -38,7 +38,9 @@ fn run(image: &VbcModule, layout: TargetLayout, probes: &[(&str, i64)]) {
             .find_function_by_name(name)
             .unwrap_or_else(|| panic!("missing {name}"));
         assert_eq!(
-            vm.execute_function(entry).unwrap().try_as_i64(),
+            vm.execute_function(entry)
+                .unwrap_or_else(|error| panic!("{layout:?} {name}: {error:?}"))
+                .try_as_i64(),
             Some(expected),
             "{layout:?} {name}"
         );
@@ -105,6 +107,7 @@ fn pointer_sized_integers_retain_both_signedness_and_layout_across_generic_calls
         type Delta is Offset;
         type Window is [Count; 3];
         type Raw is &unsafe Int64;
+        type RawDelta is &unsafe Delta;
         type ManagedCount is &Count;
 
         fn signed_width<T>() -> Int {
@@ -132,6 +135,7 @@ fn pointer_sized_integers_retain_both_signedness_and_layout_across_generic_calls
         fn explicit_array() -> Int { extent<[ISize; 3]>() }
         fn fixed_array() -> Int { extent<[Int64; 3]>() }
         fn raw_reference() -> Int { extent<Raw>() }
+        fn raw_signed_reference() -> Int { extent<RawDelta>() }
         fn managed_reference() -> Int { extent<ManagedCount>() }
     "#,
     )
@@ -164,11 +168,81 @@ fn pointer_sized_integers_retain_both_signedness_and_layout_across_generic_calls
             ("explicit_array", 3 * stride),
             ("fixed_array", 24),
             ("raw_reference", bytes),
+            ("raw_signed_reference", bytes),
             ("managed_reference", 16),
         ];
         for module in [&image, &loaded] {
             run(module, layout, &checks);
         }
+    }
+}
+
+#[test]
+fn checked_field_arguments_keep_word_layout_only_in_the_executable_witness() {
+    let ast = Parser::new(
+        r#"
+        type Token is (USize);
+        type OffsetRecord is { offset: ISize };
+        fn width<T>(left: &T, right: &T) -> Int {
+            let bits = T.bits;
+            if T.is_signed { -bits } else { bits }
+        }
+        fn pair(left: &Token, right: &Token) -> Int {
+            width<USize>(&left.0, &right.0)
+        }
+        fn tuple_probe() -> Int {
+            let token = Token(2 as USize);
+            pair(&token, &token)
+        }
+        fn record_probe() -> Int {
+            let index = OffsetRecord { offset: 7 as ISize };
+            width<ISize>(&index.offset, &index.offset)
+        }
+        fn fixed_probe() -> Int {
+            let value = 3 as UInt64;
+            width<UInt64>(&value, &value)
+        }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let image = VbcCodegen::new().compile_module(&ast).unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    for layout in [
+        machine((2, 1), (4, 2)),
+        machine((4, 4), (4, 4)),
+        TargetLayout::VBC,
+    ] {
+        let bits = i64::from(layout.pointer_bits());
+        let probes = [
+            ("tuple_probe", bits),
+            ("record_probe", -bits),
+            ("fixed_probe", 64),
+        ];
+        for module in [&image, &wire] {
+            run(module, layout, &probes);
+        }
+    }
+}
+
+#[test]
+fn passing_word_arguments_still_checks_the_declared_operand_and_sign() {
+    for actual in ["UInt32", "ISize", "Bool", "Text"] {
+        let source = format!(
+            "fn width<T>(left: &T) -> Int {{ T.bits }}
+             fn invalid(value: &{actual}) -> Int {{ width<USize>(value) }}"
+        );
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let config = CodegenConfig::new("invalid_word").with_strict_codegen();
+        let error = VbcCodegen::with_config(config)
+            .compile_module(&ast)
+            .expect_err(actual);
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting source argument evidence"),
+            "{error}"
+        );
     }
 }
 
@@ -186,7 +260,7 @@ fn distinct_store_size_array_stride_and_slot_extent_are_not_interchangeable() {
         tier: CbgrTier::Tier2,
         mutability: Mutability::Immutable,
     };
-    let get = |ty, p| query_for_target(&module, ty, p, &abi);
+    let get = |ty: &TypeRef, p| query_for_target(&module, ty, p, &abi);
     assert_eq!(get(&raw, Size), Some(2));
     assert_eq!(get(&raw, Bits), Some(16));
     assert_eq!(get(&raw, Alignment), Some(4));
@@ -198,6 +272,17 @@ fn distinct_store_size_array_stride_and_slot_extent_are_not_interchangeable() {
     assert_eq!(abi.foreign_scalar(CType::Size), Some((2, 2)));
     assert_eq!(abi.foreign_scalar(CType::StructValue), None);
     assert_eq!(get(&TypeRef::Generic(TypeParamId(0)), Size), None);
+    for inner in [
+        TypeRef::Generic(TypeParamId(0)),
+        TypeRef::Concrete(TypeId(9999)),
+    ] {
+        let unknown = TypeRef::Reference {
+            inner: Heap::new(inner),
+            tier: CbgrTier::Tier2,
+            mutability: Mutability::Immutable,
+        };
+        assert_eq!(get(&unknown, Size), None);
+    }
     assert_eq!(
         get(
             &TypeRef::Array {
@@ -261,4 +346,127 @@ fn malformed_layouts_do_not_reach_a_consumer() {
         assert!(TargetLayout::new(data, program, [1, 2, 4, 8, 16], [4, 8], align).is_err());
     }
     assert!(TargetLayout::new((8, 8), (8, 8), [1, 2, 3, 8, 16], [4, 8], 1).is_err());
+}
+
+#[test]
+fn portable_layouts_follow_the_declaring_representation_through_the_wire() {
+    let ast = Parser::new(
+        r#"
+        type Slots is { tag: Byte, count: USize };
+        type Bucket is Slots;
+        type Cell is Bucket;
+        type Pair is [Cell; 2];
+        type First is USize;
+        type Count is First;
+        type Managed is &Count;
+        @repr(C) type Native is { tag: Byte, count: USize };
+        type Handle is Native;
+        type Foreign is Handle;
+        type Block is [Foreign; 2];
+        type Callback is fn(Int) -> Int;
+        type Element is UInt64;
+        type ElementAlias is Element;
+        type Row is [ElementAlias; 3];
+        type Table is [Row; 2];
+        public const TOTAL: Int = Table.size;
+        public const CHAIN: Int = TOTAL + 1;
+        fn table_size() -> Int { CHAIN }
+        public const FIXED: Int = Cell.size;
+        public const NEXT: Int = FIXED + 1;
+        public const VARIABLE: Int = Foreign.size;
+        public const LATER: Int = VARIABLE + 1;
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let image = VbcCodegen::new().compile_module(&ast).unwrap();
+    let loaded = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    for module in [&image, &loaded] {
+        let declared = |name: &str| {
+            let descriptor = module
+                .types
+                .iter()
+                .find(|ty| {
+                    module
+                        .get_string(ty.name)
+                        .and_then(|s| s.rsplit('.').next())
+                        == Some(name)
+                })
+                .unwrap_or_else(|| panic!("missing {name}"));
+            TypeRef::Concrete(descriptor.id)
+        };
+        let fold =
+            |name, property| foldable_with(&declared(name), property, |id| module.get_type(id));
+        // Both records occupy two slots and happen to have equal size on
+        // the producer. Only the Verum slot layout is portable.
+        for name in ["Slots", "Cell", "Managed"] {
+            assert_eq!(fold(name, Size), Some(16), "{name}");
+            assert_eq!(fold(name, Bits), Some(128), "{name}");
+            assert_eq!(fold(name, Stride), Some(16), "{name}");
+        }
+        assert_eq!(fold("Pair", Size), Some(32));
+        for name in [
+            "Native", "Foreign", "Block", "Count", "Callback", "Row", "Table",
+        ] {
+            for property in [Size, Bits, Alignment, Stride] {
+                assert_eq!(fold(name, property), None, "{name} {property:?}");
+            }
+        }
+        for (name, expected) in [
+            ("FIXED", Some("__const_val_16")),
+            ("NEXT", Some("__const_val_17")),
+            ("VARIABLE", None),
+            ("LATER", None),
+            ("TOTAL", None),
+            ("CHAIN", None),
+        ] {
+            let constant = module
+                .functions
+                .iter()
+                .find(|function| {
+                    module
+                        .get_string(function.name)
+                        .and_then(|s| s.rsplit('.').next())
+                        == Some(name)
+                })
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let encoded = constant.intrinsic_name.and_then(|id| module.get_string(id));
+            assert_eq!(encoded, expected, "{name}");
+        }
+
+        let padded = TargetLayout::new((8, 8), (8, 8), [1, 2, 4, 16, 16], [4, 8], 1).unwrap();
+        run(module, padded, &[("table_size", 97)]);
+        run(module, TargetLayout::VBC, &[("table_size", 49)]);
+        let TypeRef::Concrete(id) = declared("Slots") else {
+            unreachable!()
+        };
+        let mut descriptor = module.get_type(id).unwrap().clone();
+        descriptor.source_declaration = None;
+        assert_eq!(
+            foldable_with(&TypeRef::Concrete(id), Size, |_| Some(&descriptor)),
+            None
+        );
+    }
+}
+
+#[test]
+fn knowing_a_scalars_width_does_not_prove_the_stride_of_an_array() {
+    let number = TypeRef::Concrete(TypeId::U64);
+    let array = TypeRef::Array {
+        element: Heap::new(number.clone()),
+        length: 3,
+    };
+    assert_eq!(foldable_with(&number, Size, |_| None), Some(8));
+    assert_eq!(foldable_with(&number, Bits, |_| None), Some(64));
+    for property in [Alignment, Stride] {
+        assert_eq!(foldable_with(&number, property, |_| None), None);
+    }
+    assert_eq!(foldable_with(&array, Size, |_| None), None);
+    let padded = TargetLayout::new((8, 8), (8, 8), [1, 2, 4, 16, 16], [4, 8], 1).unwrap();
+    let module = VbcModule::default();
+    assert_eq!(query_for_target(&module, &array, Size, &padded), Some(48));
+    assert_eq!(
+        query_for_target(&module, &array, Size, &TargetLayout::VBC),
+        Some(24)
+    );
 }

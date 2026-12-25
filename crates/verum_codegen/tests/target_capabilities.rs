@@ -150,6 +150,7 @@ fn source_queries_agree_in_vm_and_native_after_real_specialization() {
                 if matches!(
                     function.get_name().to_str().unwrap(),
                     "atomic_probe" | "feature_probe" | "identity_probe" | "name_probe" | "drop_probe"
+                        | "verum_text_borrow" | "verum_text_free"
                 ) {
                     Linkage::External
                 } else {
@@ -175,8 +176,9 @@ fn source_queries_agree_in_vm_and_native_after_real_specialization() {
     let engine = module
         .create_jit_execution_engine(OptimizationLevel::None)
         .unwrap();
-    // SAFETY: these source functions use the native Int and Text argument ABI;
-    // each Text descriptor and its exact byte range remain live during the call.
+    // SAFETY: these signatures match the lowered functions. The native
+    // producer issues the complete descriptor, including its storage receipt.
+    // Rust owns the byte range until the callee releases the borrowed Text.
     unsafe {
         let atomic = engine
             .get_function::<unsafe extern "C" fn() -> i64>("atomic_probe")
@@ -187,34 +189,30 @@ fn source_queries_agree_in_vm_and_native_after_real_specialization() {
             .unwrap();
         assert_eq!(identity.call(), expected_identity);
         let name = engine.get_function::<unsafe extern "C" fn() -> u64>("name_probe").unwrap();
-        let descriptor = std::slice::from_raw_parts(name.call() as *const u64, 3);
+        let borrow = engine
+            .get_function::<unsafe extern "C" fn(*const u8, u64) -> u64>("verum_text_borrow")
+            .unwrap();
+        let release = engine
+            .get_function::<unsafe extern "C" fn(u64)>("verum_text_free")
+            .unwrap();
+        let label = name.call();
+        let descriptor = std::slice::from_raw_parts(label as *const u64, 3);
         assert_eq!(descriptor[2], 0, "native reflection uses immutable Text");
         let bytes = std::slice::from_raw_parts(descriptor[0] as *const u8, descriptor[1] as usize);
         assert_eq!(std::str::from_utf8(bytes).unwrap(), expected_name.as_str());
+        release.call(label);
         let drop = engine.get_function::<unsafe extern "C" fn() -> bool>("drop_probe").unwrap();
         assert!(drop.call());
         let feature = engine
             .get_function::<unsafe extern "C" fn(u64) -> bool>("feature_probe")
             .unwrap();
         for (name, expected) in facts.features.iter() {
-            let descriptor = [
-                name.as_bytes().as_ptr() as u64,
-                name.len() as u64,
-                name.len() as u64,
-            ];
-            assert_eq!(
-                feature.call(descriptor.as_ptr() as u64),
-                *expected,
-                "{name}"
-            );
+            let text = borrow.call(name.as_bytes().as_ptr(), name.len() as u64);
+            assert_eq!(feature.call(text), *expected, "{name}");
         }
         for name in ["", "unknown", "sse2\0", "s\0e2"] {
-            let descriptor = [
-                name.as_bytes().as_ptr() as u64,
-                name.len() as u64,
-                name.len() as u64,
-            ];
-            assert!(!feature.call(descriptor.as_ptr() as u64), "{name:?}");
+            let text = borrow.call(name.as_bytes().as_ptr(), name.len() as u64);
+            assert!(!feature.call(text), "{name:?}");
         }
     }
 }
