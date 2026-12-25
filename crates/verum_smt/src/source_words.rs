@@ -485,6 +485,15 @@ impl Encoding<'_> {
                 self.has_words = true;
                 value
             }
+            TypeKind::Reference {
+                mutable: false,
+                inner,
+            } => {
+                let Value::Record(head, fields) = self.input(name, inner, depth + 1)? else {
+                    return None;
+                };
+                return Some(Value::SharedRecord(head, fields));
+            }
             TypeKind::Path(path) => {
                 if let Some(width) = Value::unsigned_type_width(ty) {
                     self.has_words = true;
@@ -516,12 +525,19 @@ impl Encoding<'_> {
                 };
                 let mut values = Bindings::new();
                 for field in fields {
-                    // Only scalar leaves are independent of the exporting scope.
+                    // Only scalar (or inline-refined Int) leaves are independent
+                    // of the exporting scope; `self.refinement` strictly enforces
+                    // literal-only integer bounds with no external names.
                     if !field.attributes.is_empty()
                         || field.bit_spec.is_some()
                         || field.default_value.is_some()
                         || (local.is_none()
-                            && !matches!(field.ty.kind, TypeKind::Int | TypeKind::Bool))
+                            && !matches!(
+                                &field.ty.kind,
+                                TypeKind::Int
+                                    | TypeKind::Bool
+                                    | TypeKind::Refined { .. }
+                            ))
                     {
                         return None;
                     }

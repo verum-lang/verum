@@ -516,7 +516,12 @@ impl<'s> VerifyCommand<'s> {
         // map through to `verify_proof_body_with_aliases`, which uses it to
         // turn `n: FanoDim` into the implicit hypothesis `n == 7` without
         // forcing the author to repeat the refinement via `requires`.
-        let alias_map = crate::phases::proof_verification::build_refinement_alias_map(module);
+        let mut alias_map = crate::phases::proof_verification::build_refinement_alias_map(module);
+        crate::phases::proof_verification::augment_alias_map_from_records_and_mounted(
+            &mut alias_map,
+            module,
+            mounted,
+        );
         // What a refinement alias IS, beside what it claims. Needed so
         // `result` is declared at the underlying sort rather than the
         // alias's own opaque one (T0964).
@@ -696,6 +701,12 @@ impl<'s> VerifyCommand<'s> {
             .collect();
         let mut module_hints = verum_smt::proof_search::HintsDatabase::new();
         proof_dependencies::seed_assumptions(&mut module_hints, &ordered, &alias_map, &variants);
+        proof_dependencies::seed_mounted_assumptions(
+            self.session,
+            module,
+            &mut module_hints,
+            &alias_map,
+        );
         let ordered_functions =
             verum_verification::VCGenerator::ordered_top_level_functions(module, filter);
         report.preparation = report.start_time.elapsed();
@@ -782,6 +793,187 @@ impl<'s> VerifyCommand<'s> {
                 }
 
                 report.add_result(func.name.as_str().to_text(), verdict);
+            }
+        }
+
+        // Verify methods inside `implement` blocks under canonical owner-qualified
+        // labels (`method Type<Args>.name` / `method Proto<Args> for Type.name`)
+        // matching `scripts/ci/proof_gate.py` (T6121).
+        for item in &module.items {
+            let ItemKind::Impl(impl_decl) = &item.kind else {
+                continue;
+            };
+            let owner = format_impl_owner(&impl_decl.kind);
+            let self_ty = match &impl_decl.kind {
+                verum_ast::decl::ImplKind::Inherent(ty) => ty,
+                verum_ast::decl::ImplKind::Protocol { for_type, .. } => for_type,
+            };
+            for impl_item in &impl_decl.items {
+                let verum_ast::decl::ImplItemKind::Function(method) = &impl_item.kind else {
+                    continue;
+                };
+                let label = format_impl_method_label(&impl_decl.kind, method.name.as_str());
+                let bare_qualified = format!("{}.{}", owner.as_str(), method.name.as_str());
+                let matched_filter = match filter {
+                    None => true,
+                    Some(target) => {
+                        target == label.as_str()
+                            || target == method.name.as_str()
+                            || target == bare_qualified.as_str()
+                    }
+                };
+                if !matched_filter {
+                    continue;
+                }
+
+                debug!("Verifying impl method: {}", label);
+
+                if self.budget_tracker.should_stop() {
+                    report.add_result(label, VerificationResult::Skipped);
+                    continue;
+                }
+
+                let query_offset = self.contract_queries.get().0 + self.body_queries.get().0;
+                let start_time = Instant::now();
+                let result = self.verify_function_in_scope(
+                    method,
+                    Some(self_ty),
+                    impl_decl.generics.as_slice(),
+                    false,
+                    &source_values,
+                    timeout,
+                    &alias_map,
+                    &alias_bases,
+                    &record_fields,
+                    &reflection_registry,
+                    &callee_signatures_for_module,
+                    &contract_table,
+                    variant_registry,
+                    &mut module_properties,
+                );
+                let obligation_timings = self.drain_obligation_timings();
+                let Some(result) = result.transpose() else {
+                    if filter.is_some() {
+                        report.add_result(label, VerificationResult::NoObligations);
+                    }
+                    continue;
+                };
+                let elapsed = start_time.elapsed();
+                self.budget_tracker.add_time(elapsed, label.clone());
+
+                if !obligation_timings.is_empty() {
+                    report.add_obligation_timings(label.clone(), obligation_timings);
+                }
+
+                let (result, verdict) = match result {
+                    Ok(proof) => {
+                        let verdict = VerificationResult::Proved {
+                            elapsed: proof.cost.duration,
+                        };
+                        (Ok(proof), verdict)
+                    }
+                    Err(error) => {
+                        let (failure, verdict) = error.classify(label.as_str(), elapsed, timeout);
+                        (Err(failure), verdict)
+                    }
+                };
+                let location = if self.profiler.is_some() {
+                    Some(self.extract_file_location(method.span))
+                } else {
+                    None
+                };
+                if let (Some(profiler), Some(location)) = (&mut self.profiler, location) {
+                    let queries =
+                        self.contract_queries.get().0 + self.body_queries.get().0 - query_offset;
+                    profiler.record_result(label.as_str(), location, elapsed, queries, &result);
+                }
+
+                report.add_result(label, verdict);
+            }
+        }
+
+        // Verify contracted method specifications inside `type P is protocol { ... }`
+        // declarations under `method protocol P.name` (T6121). Abstract protocol
+        // methods (without bodies) are checked for contract honesty, precondition
+        // satisfiability, and postcondition realizability; default-body protocol
+        // methods are verified identically to concrete implementations.
+        for item in &module.items {
+            let ItemKind::Type(type_decl) = &item.kind else {
+                continue;
+            };
+            let verum_ast::decl::TypeDeclBody::Protocol(proto_body) = &type_decl.body else {
+                continue;
+            };
+            let proto_name = type_decl.name.as_str();
+            for proto_item in &proto_body.items {
+                let verum_ast::decl::ProtocolItemKind::Function { decl, default_impl } =
+                    &proto_item.kind
+                else {
+                    continue;
+                };
+                let label = format_protocol_method_label(proto_name, decl.name.as_str());
+                let matched_filter = match filter {
+                    None => true,
+                    Some(target) => target == label.as_str() || target == decl.name.as_str(),
+                };
+                if !matched_filter {
+                    continue;
+                }
+
+                let mut effective_decl = decl.clone();
+                if effective_decl.body.is_none()
+                    && let verum_common::Maybe::Some(default_body) = default_impl
+                {
+                    effective_decl.body = verum_common::Maybe::Some(default_body.clone());
+                }
+                let is_abstract_protocol_method = effective_decl.body.is_none();
+
+                if self.budget_tracker.should_stop() {
+                    report.add_result(label, VerificationResult::Skipped);
+                    continue;
+                }
+
+                let start_time = Instant::now();
+                let result = self.verify_function_in_scope(
+                    &effective_decl,
+                    None,
+                    type_decl.generics.as_slice(),
+                    is_abstract_protocol_method,
+                    &source_values,
+                    timeout,
+                    &alias_map,
+                    &alias_bases,
+                    &record_fields,
+                    &reflection_registry,
+                    &callee_signatures_for_module,
+                    &contract_table,
+                    variant_registry,
+                    &mut module_properties,
+                );
+                let obligation_timings = self.drain_obligation_timings();
+                let Some(result) = result.transpose() else {
+                    if filter.is_some() {
+                        report.add_result(label, VerificationResult::NoObligations);
+                    }
+                    continue;
+                };
+                let elapsed = start_time.elapsed();
+                self.budget_tracker.add_time(elapsed, label.clone());
+
+                if !obligation_timings.is_empty() {
+                    report.add_obligation_timings(label.clone(), obligation_timings);
+                }
+
+                let verdict = match result {
+                    Ok(proof) => VerificationResult::Proved {
+                        elapsed: proof.cost.duration,
+                    },
+                    Err(error) => {
+                        let (_, verdict) = error.classify(label.as_str(), elapsed, timeout);
+                        verdict
+                    }
+                };
+                report.add_result(label, verdict);
             }
         }
         for item in ordered {
@@ -1153,7 +1345,51 @@ impl<'s> VerifyCommand<'s> {
         variant_registry: &[(Text, List<Text>)],
         module_properties: &mut verum_types::computational_properties::PropertyInferrer,
     ) -> Result<Maybe<verum_smt::ProofResult>, VerifyError> {
+        self.verify_function_in_scope(
+            func,
+            None,
+            &[],
+            false,
+            source_values,
+            timeout,
+            alias_map,
+            alias_bases,
+            record_fields,
+            reflection_registry,
+            callee_signatures_for_module,
+            contract_table,
+            variant_registry,
+            module_properties,
+        )
+    }
+
+    fn verify_function_in_scope(
+        &self,
+        func: &FunctionDecl,
+        self_ty: Option<&Type>,
+        owner_generics: &[verum_ast::ty::GenericParam],
+        is_abstract_protocol_method: bool,
+        source_values: &SourceValues,
+        timeout: Duration,
+        alias_map: &std::collections::HashMap<Text, Vec<Expr>>,
+        alias_bases: &std::collections::HashMap<Text, Type>,
+        record_fields: &std::collections::HashMap<Text, Vec<(Text, Text)>>,
+        reflection_registry: &verum_smt::refinement_reflection::RefinementReflectionRegistry,
+        callee_signatures_for_module: &[(Text, Vec<Text>, Text)],
+        contract_table: &verum_verification::SymbolTable,
+        variant_registry: &[(Text, List<Text>)],
+        module_properties: &mut verum_types::computational_properties::PropertyInferrer,
+    ) -> Result<Maybe<verum_smt::ProofResult>, VerifyError> {
         let start = Instant::now();
+        let has_self_param = func
+            .params
+            .iter()
+            .any(|p| !matches!(p.kind, FunctionParamKind::Regular { .. }));
+        let effective_return_type: Option<Type> = match (&func.return_type, self_ty) {
+            (Some(ret_ty), Some(st)) => Some(substitute_self_type(ret_ty, st, 0)),
+            (Some(ret_ty), None) => Some(ret_ty.clone()),
+            (None, _) => None,
+        };
 
         // Check if function has any verifiable content.
         // The alias-map catches refinements that arrive through a named
@@ -1194,16 +1430,51 @@ impl<'s> VerifyCommand<'s> {
                 }));
             }
         }
-        let has_refined_params = self.has_refinement_types_in_params_with_aliases(func, alias_map);
+        let has_refined_self = has_self_param
+            && self_ty.is_some_and(|st| self.type_has_refinement_with_aliases(st, alias_map));
+        let has_refined_params =
+            self.has_refinement_types_in_params_with_aliases(func, alias_map) || has_refined_self;
         let has_refined_return =
-            self.has_refinement_type_with_aliases(&func.return_type, alias_map);
+            self.has_refinement_type_with_aliases(&effective_return_type, alias_map);
 
         // Synthesise implicit `requires` clauses from alias-wrapped
-        // refinements on parameters. For `fn foo(p: PageNo)` where
-        // `type PageNo is Int where |n| { n >= 1 }`, this adds an
-        // expression equivalent to `p >= 1` to the requires set.
-        let implicit_requires =
+        // refinements on parameters (and `self` when verifying a method on
+        // a refined owner type such as `ValidFd` or `FormatId`).
+        let mut implicit_requires =
             self.synthesize_alias_refinement_requires(func, alias_map, record_fields);
+        if has_self_param && let Some(st) = self_ty {
+            self.append_alias_refinement_requires_for_binding(
+                "self",
+                st,
+                alias_map,
+                record_fields,
+                &mut implicit_requires,
+            );
+        }
+        // Refined meta-generic parameters on the enclosing `implement<...>`
+        // or `protocol<...>` (e.g. `D: meta USize{D > 0}`) contribute their
+        // predicates as preconditions for methods in that scope.
+        let mut owner_meta_bindings: Vec<(Text, Type)> = Vec::new();
+        for gp in owner_generics.iter().chain(func.generics.iter()) {
+            if let verum_ast::ty::GenericParamKind::Meta { name, ty, .. } = &gp.kind {
+                if let TypeKind::Refined { base, predicate } = &ty.kind {
+                    let subst_ident = verum_ast::ty::Ident::new(name.as_str(), predicate.expr.span);
+                    let subs: Vec<(Text, verum_ast::ty::Ident)> = match &predicate.binding {
+                        Some(b) => vec![(b.name.clone(), subst_ident)],
+                        None => vec![
+                            (Text::from("it"), subst_ident.clone()),
+                            (Text::from("self"), subst_ident),
+                        ],
+                    };
+                    implicit_requires.push(
+                        crate::phases::proof_verification::substitute_ident(&predicate.expr, &subs),
+                    );
+                    owner_meta_bindings.push((name.name.clone(), (**base).clone()));
+                } else {
+                    owner_meta_bindings.push((name.name.clone(), ty.clone()));
+                }
+            }
+        }
         let has_implicit_requires = !implicit_requires.is_empty();
 
         // Certified strategy: run the proof kernel's K-rule recheck
@@ -1253,7 +1524,16 @@ impl<'s> VerifyCommand<'s> {
         let mut body_vcgen = verum_verification::VCGenerator::new()
             .with_mandatory_termination(strategy.mandatory_termination())
             .with_symbol_table(contract_table.clone());
-        let mut body_vcs = body_vcgen.generate_body_obligation_vcs(func);
+        let func_with_implicit;
+        let func_for_body_vc = if implicit_requires.is_empty() {
+            func
+        } else {
+            let mut cloned = func.clone();
+            cloned.requires.extend(implicit_requires.iter().cloned());
+            func_with_implicit = cloned;
+            &func_with_implicit
+        };
+        let mut body_vcs = body_vcgen.generate_body_obligation_vcs(func_for_body_vc);
         let has_body_obligations = !body_vcs.is_empty();
 
         if !has_requires
@@ -1327,7 +1607,7 @@ impl<'s> VerifyCommand<'s> {
         // programs, inverting the trust order between `check` and
         // `verify`.
         let implicit_return_ensures =
-            self.synthesize_return_refinement_ensures(&func.return_type, alias_map);
+            self.synthesize_return_refinement_ensures(&effective_return_type, alias_map);
 
         let effective_ensures: List<Expr> = func
             .ensures
@@ -1366,6 +1646,28 @@ impl<'s> VerifyCommand<'s> {
             translator.register_variant_type(tname.as_str(), ctor_names);
         }
 
+        // Bind `self` when verifying a method inside an `implement` block.
+        if has_self_param && let Some(st) = self_ty {
+            let unwrapped_st = unwrap_reference_type(st);
+            let resolved_self: Option<Type> = match &unwrapped_st.kind {
+                TypeKind::Path(path) => path
+                    .as_ident()
+                    .and_then(|id| alias_bases.get(&id.name))
+                    .cloned(),
+                _ => None,
+            };
+            let effective_self_ty = resolved_self.as_ref().unwrap_or(unwrapped_st);
+            if let Ok(z3_self) = translator.create_var("self", effective_self_ty) {
+                translator.bind(Text::from("self"), z3_self);
+            }
+        }
+        // Bind enclosing meta-generic parameters (e.g. `D: meta USize{D > 0}`).
+        for (meta_name, meta_ty) in &owner_meta_bindings {
+            if let Ok(z3_meta) = translator.create_var(meta_name.as_str(), meta_ty) {
+                translator.bind(meta_name.clone(), z3_meta);
+            }
+        }
+
         // Bind function parameters as Z3 variables
         for param in &func.params {
             if let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind {
@@ -1376,14 +1678,15 @@ impl<'s> VerifyCommand<'s> {
                     // speaks about the underlying value, and a parameter
                     // declared at the alias's opaque sort cannot be
                     // compared to an integer (T0964).
-                    let resolved: Option<Type> = match &ty.kind {
+                    let unwrapped_ty = unwrap_reference_type(ty);
+                    let resolved: Option<Type> = match &unwrapped_ty.kind {
                         TypeKind::Path(path) => path
                             .as_ident()
                             .and_then(|id| alias_bases.get(&id.name))
                             .cloned(),
                         _ => None,
                     };
-                    let effective_ty: &Type = resolved.as_ref().unwrap_or(ty);
+                    let effective_ty: &Type = resolved.as_ref().unwrap_or(unwrapped_ty);
                     if let Ok(z3_var) = translator.create_var(name.as_str(), effective_ty) {
                         translator.bind(name.clone(), z3_var);
                     }
@@ -1469,7 +1772,7 @@ impl<'s> VerifyCommand<'s> {
             // fell to the translator's Int default and every
             // Float-returning refined function died in translation
             // ("incompatible types for binary operation").
-            if let Some(ret_ty) = &func.return_type {
+            if let Some(ret_ty) = &effective_return_type {
                 // A NAMED refinement is unwrapped too. `-> Int{it > 0}`
                 // carries its base in the AST node and always worked;
                 // `-> Pos` for `type Pos is Int{it > 0}` did not, so
@@ -1477,65 +1780,78 @@ impl<'s> VerifyCommand<'s> {
                 // synthesised `result > 0` failed to translate —
                 // "incompatible types for binary operation >". The
                 // obligation was stated and unreadable (T0964).
-                let resolved: Option<Type> = match &ret_ty.kind {
+                let unwrapped_ret = unwrap_reference_type(ret_ty);
+                let resolved: Option<Type> = match &unwrapped_ret.kind {
                     TypeKind::Path(path) => path
                         .as_ident()
                         .and_then(|id| alias_bases.get(&id.name))
                         .cloned(),
                     _ => None,
                 };
-                let base_ty: &Type = match (&resolved, &ret_ty.kind) {
+                let base_ty: &Type = match (&resolved, &unwrapped_ret.kind) {
                     (Some(b), _) => b,
                     (None, TypeKind::Refined { base, .. }) => base,
-                    _ => ret_ty,
+                    _ => unwrapped_ret,
                 };
                 if let Ok(z3_result) = translator.create_var("result", base_ty) {
                     translator.bind(Text::from("result"), z3_result);
                 }
             }
 
-            // `result == body` is asserted only when the body IS a
-            // function of the arguments. For one that is not, the
-            // equation is simply false, and asserting it let a
-            // postcondition be PROVED that the program violates
-            // (T0982). Withholding it leaves `result` free, so such a
-            // postcondition reports Failed — which is the honest answer
-            // available without a stronger analysis.
-            // Asked of the SEEDED inferrer, not a fresh one: the
-            // seeding registered every function in the module to a
-            // fixpoint, so a callee declared later is known here
-            // (T0985). Inferred directly rather than looked up by name
-            // — a method and a free function can share a bare name, and
-            // a map keyed on that would answer for the wrong one.
-            let props = module_properties.infer_function_decl(func);
-            let body_for_binding = match () {
-                _ if !props.determines_result_from_arguments() => {
-                    // Say WHY on the tracing channel: a postcondition
-                    // that stops proving after this change has exactly
-                    // two possible causes, and "the body was not bound"
-                    // must not be one of the silent ones.
-                    tracing::debug!(
-                        "verify: `{}` gets no body binding — its result is not a                          function of its arguments ({:?})",
-                        func.name,
-                        props
-                    );
-                    verum_common::Maybe::None
-                }
-                _ => func.body.as_ref(),
-            };
+            if is_abstract_protocol_method {
+                let _timer = self.time_obligation(|| "protocol realizability".into());
+                self.verify_protocol_contract_realizable(
+                    &ctx,
+                    &mut translator,
+                    &effective_requires,
+                    &effective_ensures,
+                    reflection_registry,
+                )?;
+                debug!("Protocol contract realizability verified for {}", func.name);
+            } else {
+                // `result == body` is asserted only when the body IS a
+                // function of the arguments. For one that is not, the
+                // equation is simply false, and asserting it let a
+                // postcondition be PROVED that the program violates
+                // (T0982). Withholding it leaves `result` free, so such a
+                // postcondition reports Failed — which is the honest answer
+                // available without a stronger analysis.
+                // Asked of the SEEDED inferrer, not a fresh one: the
+                // seeding registered every function in the module to a
+                // fixpoint, so a callee declared later is known here
+                // (T0985). Inferred directly rather than looked up by name
+                // — a method and a free function can share a bare name, and
+                // a map keyed on that would answer for the wrong one.
+                let props = module_properties.infer_function_decl(func);
+                let body_for_binding = match () {
+                    _ if !props.determines_result_from_arguments() => {
+                        // Say WHY on the tracing channel: a postcondition
+                        // that stops proving after this change has exactly
+                        // two possible causes, and "the body was not bound"
+                        // must not be one of the silent ones.
+                        tracing::debug!(
+                            "verify: `{}` gets no body binding — its result is not a function of its arguments ({:?})",
+                            func.name,
+                            props
+                        );
+                        verum_common::Maybe::None
+                    }
+                    _ => func.body.as_ref(),
+                };
 
-            let post_result = self.verify_postconditions(
-                func,
-                &ctx,
-                &mut translator,
-                &effective_requires,
-                &effective_ensures,
-                body_for_binding,
-                timeout,
-                reflection_registry,
-            );
-            post_result?;
-            debug!("Postconditions verified for {}", func.name);
+                let post_result = self.verify_postconditions(
+                    func,
+                    &ctx,
+                    &mut translator,
+                    &effective_requires,
+                    &effective_ensures,
+                    body_for_binding,
+                    timeout,
+                    reflection_registry,
+                );
+                post_result?;
+                debug!("Postconditions verified for {}", func.name);
+            }
         }
 
         // Parameter refinement predicates have already been added to
@@ -1822,7 +2138,6 @@ impl<'s> VerifyCommand<'s> {
         alias_map: &std::collections::HashMap<Text, Vec<Expr>>,
         record_fields: &std::collections::HashMap<Text, Vec<(Text, Text)>>,
     ) -> Vec<Expr> {
-        use crate::phases::proof_verification::substitute_ident;
         let mut out: Vec<Expr> = Vec::new();
         for param in &func.params {
             let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind else {
@@ -1831,60 +2146,71 @@ impl<'s> VerifyCommand<'s> {
             let Some(param_name) = self.extract_param_name(pattern) else {
                 continue;
             };
-            // Follow the alias chain on the declared type.
-            let alias_name = match &ty.kind {
-                TypeKind::Path(p) => p.as_ident().map(|id| id.name.clone()),
-                _ => None,
-            };
-            let Some(alias_name) = alias_name else {
-                continue;
-            };
-            // A parameter whose type is a RECORD carries its fields'
-            // refinements. `fn rank(v: Version)` with
-            // `Version { major: Component, … }` and
-            // `Component is n: Int where n >= 0` must give the solver
-            // `v.major >= 0`, not nothing — without it the obligation is
-            // unconstrained and the counterexample comes back EMPTY,
-            // which is the tell (T0994).
-            if let Some(fields) = record_fields.get(&alias_name) {
-                for (field_name, field_alias) in fields {
-                    let Some(field_preds) = alias_map.get(field_alias) else {
-                        continue;
-                    };
-                    for pred in field_preds {
-                        let access = Expr::new(
-                            verum_ast::ExprKind::Field {
-                                expr: verum_common::Heap::new(Expr::new(
-                                    verum_ast::ExprKind::Path(verum_ast::ty::Path::single(
-                                        verum_ast::ty::Ident::new(param_name.as_str(), pred.span),
-                                    )),
-                                    pred.span,
-                                )),
-                                field: verum_ast::ty::Ident::new(field_name.as_str(), pred.span),
-                            },
-                            pred.span,
-                        );
-                        out.push(verum_smt::expr_to_smtlib::substitute_ident_with_expr(
-                            pred, "self", &access,
-                        ));
-                    }
-                }
-            }
-            let Some(preds) = alias_map.get(&alias_name) else {
-                continue;
-            };
-            for pred in preds {
-                let substituted = substitute_ident(
-                    pred,
-                    &[(
-                        Text::from("self"),
-                        verum_ast::ty::Ident::new(param_name.as_str(), pred.span),
-                    )],
-                );
-                out.push(substituted);
-            }
+            self.append_alias_refinement_requires_for_binding(
+                param_name.as_str(),
+                ty,
+                alias_map,
+                record_fields,
+                &mut out,
+            );
         }
         out
+    }
+
+    fn append_alias_refinement_requires_for_binding(
+        &self,
+        binding_name: &str,
+        ty: &Type,
+        alias_map: &std::collections::HashMap<Text, Vec<Expr>>,
+        record_fields: &std::collections::HashMap<Text, Vec<(Text, Text)>>,
+        out: &mut Vec<Expr>,
+    ) {
+        use crate::phases::proof_verification::substitute_ident;
+        let unwrapped = unwrap_reference_type(ty);
+        let alias_name = match &unwrapped.kind {
+            TypeKind::Path(p) => p.as_ident().map(|id| id.name.clone()),
+            _ => None,
+        };
+        let Some(alias_name) = alias_name else {
+            return;
+        };
+        if let Some(fields) = record_fields.get(&alias_name) {
+            for (field_name, field_alias) in fields {
+                let Some(field_preds) = alias_map.get(field_alias) else {
+                    continue;
+                };
+                for pred in field_preds {
+                    let access = Expr::new(
+                        verum_ast::ExprKind::Field {
+                            expr: verum_common::Heap::new(Expr::new(
+                                verum_ast::ExprKind::Path(verum_ast::ty::Path::single(
+                                    verum_ast::ty::Ident::new(binding_name, pred.span),
+                                )),
+                                pred.span,
+                            )),
+                            field: verum_ast::ty::Ident::new(field_name.as_str(), pred.span),
+                        },
+                        pred.span,
+                    );
+                    out.push(verum_smt::expr_to_smtlib::substitute_ident_with_expr(
+                        pred, "self", &access,
+                    ));
+                }
+            }
+        }
+        let Some(preds) = alias_map.get(&alias_name) else {
+            return;
+        };
+        for pred in preds {
+            let substituted = substitute_ident(
+                pred,
+                &[(
+                    Text::from("self"),
+                    verum_ast::ty::Ident::new(binding_name, pred.span),
+                )],
+            );
+            out.push(substituted);
+        }
     }
 
     /// Synthesize the implicit `ensures` clauses carried by a refined
@@ -2046,6 +2372,75 @@ impl<'s> VerifyCommand<'s> {
         VerifyError::precondition_verdict(result, reason.as_deref())
     }
 
+    /// Verify that an abstract protocol method's contract (`body: None`) is
+    /// consistent and realizable: there exists an input/result pair satisfying
+    /// `requires && ensures`. Unrealizable interfaces (e.g. `-> Int{>= 0} ensures result < 0`)
+    /// are rejected as `Failed`.
+    fn verify_protocol_contract_realizable(
+        &self,
+        ctx: &SmtContext,
+        translator: &mut Translator<'_>,
+        requires: &[Expr],
+        ensures: &[Expr],
+        reflection_registry: &verum_smt::refinement_reflection::RefinementReflectionRegistry,
+    ) -> Result<(), VerifyError> {
+        if ensures.is_empty() {
+            return Ok(());
+        }
+        let solver = ctx.solver().map_err(|error| {
+            VerifyError::Stopped(
+                SolverStop::Unknown(format!("Z3 parameters: {error}").into()),
+                "protocol realizability".into(),
+            )
+        })?;
+        if !reflection_registry.is_empty() {
+            let block = reflection_registry.to_smtlib_block();
+            solver.load_smtlib2(block.as_str()).map_err(|error| {
+                VerifyError::Stopped(
+                    SolverStop::Unknown(format!("invalid reflected SMT-LIB: {error}").into()),
+                    "protocol realizability".into(),
+                )
+            })?;
+        }
+        Self::assert_requirements(&solver, translator, requires)?;
+        for ens in ensures {
+            let expr = translator.translate_expr(ens).map_err(|e| {
+                VerifyError::Stopped(
+                    SolverStop::Unknown(e.to_string().into()),
+                    "protocol realizability".into(),
+                )
+            })?;
+            let Some(predicate) = expr.as_bool() else {
+                return Err(VerifyError::Failed(
+                    format!(
+                        "Postcondition is not boolean: {}",
+                        verum_ast::pretty::format_expr(ens)
+                    )
+                    .into(),
+                    None,
+                ));
+            };
+            solver.assert(&predicate);
+        }
+        for axiom in translator.drain_stdlib_axioms() {
+            solver.assert(&axiom);
+        }
+        match self.measure_contract_query(|| solver.check()) {
+            z3::SatResult::Sat => Ok(()),
+            z3::SatResult::Unsat => Err(VerifyError::Failed(
+                Text::from("Protocol contract is unrealizable (unsatisfiable postcondition)"),
+                None,
+            )),
+            z3::SatResult::Unknown => {
+                let reason = solver.get_reason_unknown();
+                Err(VerifyError::Stopped(
+                    SolverStop::from_z3(reason.as_deref()),
+                    "protocol realizability".into(),
+                ))
+            }
+        }
+    }
+
     fn assert_requirements(
         solver: &z3::Solver,
         translator: &mut Translator<'_>,
@@ -2185,7 +2580,17 @@ impl<'s> VerifyCommand<'s> {
                         // is what caught it.
                         let is_the_tail = i == last_index
                             && matches!(blk.expr, verum_common::Maybe::None)
-                            && matches!(&stmt.kind, StmtKind::Expr { has_semi: false, .. });
+                            && matches!(
+                                &stmt.kind,
+                                StmtKind::Expr { has_semi: false, .. }
+                                    | StmtKind::Expr {
+                                        expr: Expr {
+                                            kind: ExprKind::Return(verum_common::Maybe::Some(_)),
+                                            ..
+                                        },
+                                        ..
+                                    }
+                            );
                         match &stmt.kind {
                             StmtKind::Let {
                                 pattern,
@@ -2221,34 +2626,35 @@ impl<'s> VerifyCommand<'s> {
                                     }
                                 }
                             }
-                            StmtKind::Expr { .. } => {
-                                // No VALUE is not the same as no EFFECT.
-                                // `acc = 1;`, `xs.push(v);` and a
-                                // `while` in the middle of a block all
-                                // change what the tail evaluates to.
-                                // Skipping them is only sound when the
-                                // fold below models them; record that
-                                // one is present and let that decide.
-                                //
-                                // The one exception is the block's own
-                                // tail, which is a value rather than an
-                                // effect and is read below.
-                                if !is_the_tail {
+                            StmtKind::Expr { expr, .. } => {
+                                // An explicit `assert(cond, ...);` guard either
+                                // diverges on `!cond` or continues with `cond` true.
+                                // Asserting `cond` into the solver is sound for
+                                // partial-correctness postcondition checking and
+                                // does not mutate any state.
+                                let is_assert_guard = if let ExprKind::Call { func, args, .. } = &expr.kind
+                                    && let ExprKind::Path(p) = &func.kind
+                                    && p.as_ident().is_some_and(|id| id.as_str() == "assert")
+                                    && let Some(cond) = args.first()
+                                {
+                                    if let Ok(cond_z3) = translator.translate_expr(cond)
+                                        && let Some(cond_bool) = cond_z3.as_bool()
+                                    {
+                                        solver.assert(&cond_bool);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if !is_the_tail && !is_assert_guard {
                                     has_semi_stmt = true;
-                                    // A LOOP is modelled by the summary
-                                    // above when every local it touches
-                                    // is a monotone counter; any other
-                                    // effectful statement is not
-                                    // modelled at all.
                                     let is_loop = matches!(
-                                        &stmt.kind,
-                                        StmtKind::Expr { expr, .. }
-                                            if matches!(
-                                                &expr.kind,
-                                                ExprKind::While { .. }
-                                                    | ExprKind::For { .. }
-                                                    | ExprKind::ForAwait { .. }
-                                            )
+                                        &expr.kind,
+                                        ExprKind::While { .. }
+                                            | ExprKind::For { .. }
+                                            | ExprKind::ForAwait { .. }
                                     );
                                     if !is_loop {
                                         has_unmodelled_stmt = true;
@@ -2271,10 +2677,31 @@ impl<'s> VerifyCommand<'s> {
                         // two paths is how one of them acquires a fix the
                         // other does not.
                         let (body_stmts, body_tail) = match &blk.expr {
-                            verum_common::Maybe::Some(boxed) => {
-                                (blk.stmts.as_slice(), Some(boxed.as_ref()))
-                            }
+                            verum_common::Maybe::Some(boxed) => match &boxed.kind {
+                                ExprKind::Return(verum_common::Maybe::Some(inner)) => {
+                                    (blk.stmts.as_slice(), Some(inner.as_ref()))
+                                }
+                                _ => (blk.stmts.as_slice(), Some(boxed.as_ref())),
+                            },
                             verum_common::Maybe::None => match blk.stmts.split_last() {
+                                Some((
+                                    Stmt {
+                                        kind:
+                                            StmtKind::Expr {
+                                                expr:
+                                                    Expr {
+                                                        kind:
+                                                            ExprKind::Return(
+                                                                verum_common::Maybe::Some(inner),
+                                                            ),
+                                                        ..
+                                                    },
+                                                ..
+                                            },
+                                        ..
+                                    },
+                                    rest,
+                                )) => (rest, Some(inner.as_ref())),
                                 Some((
                                     Stmt {
                                         kind:
@@ -3619,6 +4046,145 @@ impl BudgetTracker {
 #[cfg(test)]
 #[path = "../tests/unit/function_verdicts.rs"]
 mod function_verdicts;
+
+/// Unwrap outer reference wrappers (`&T`, `&mut T`, `&checked T`, `&unsafe T`)
+/// with an explicit depth bound so receiver/parameter aliases resolve cleanly.
+fn unwrap_reference_type(mut ty: &Type) -> &Type {
+    for _ in 0..16 {
+        match &ty.kind {
+            TypeKind::Reference { inner, .. }
+            | TypeKind::CheckedReference { inner, .. }
+            | TypeKind::UnsafeReference { inner, .. } => ty = inner,
+            _ => break,
+        }
+    }
+    ty
+}
+
+/// Replace `Self` occurrences inside a method return type with the enclosing
+/// implementation's target type (depth-bounded, zero unbounded recursion).
+fn substitute_self_type(ty: &Type, self_ty: &Type, depth: usize) -> Type {
+    if depth >= 32 {
+        return ty.clone();
+    }
+    let kind = match &ty.kind {
+        TypeKind::Path(path) if path.as_ident().is_some_and(|id| id.as_str() == "Self") => {
+            return self_ty.clone();
+        }
+        TypeKind::Reference { mutable, inner } => TypeKind::Reference {
+            mutable: *mutable,
+            inner: verum_common::Heap::new(substitute_self_type(inner, self_ty, depth + 1)),
+        },
+        TypeKind::CheckedReference { mutable, inner } => TypeKind::CheckedReference {
+            mutable: *mutable,
+            inner: verum_common::Heap::new(substitute_self_type(inner, self_ty, depth + 1)),
+        },
+        TypeKind::UnsafeReference { mutable, inner } => TypeKind::UnsafeReference {
+            mutable: *mutable,
+            inner: verum_common::Heap::new(substitute_self_type(inner, self_ty, depth + 1)),
+        },
+        TypeKind::Generic { base, args } => TypeKind::Generic {
+            base: verum_common::Heap::new(substitute_self_type(base, self_ty, depth + 1)),
+            args: args
+                .iter()
+                .map(|arg| match arg {
+                    verum_ast::ty::GenericArg::Type(t) => {
+                        verum_ast::ty::GenericArg::Type(substitute_self_type(t, self_ty, depth + 1))
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+        },
+        TypeKind::Tuple(elems) => TypeKind::Tuple(
+            elems
+                .iter()
+                .map(|t| substitute_self_type(t, self_ty, depth + 1))
+                .collect(),
+        ),
+        TypeKind::Refined { base, predicate } => TypeKind::Refined {
+            base: verum_common::Heap::new(substitute_self_type(base, self_ty, depth + 1)),
+            predicate: predicate.clone(),
+        },
+        _ => return ty.clone(),
+    };
+    Type::new(kind, ty.span)
+}
+
+fn compact_no_ws(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn format_path_compact(path: &verum_ast::ty::Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for seg in path.segments.iter() {
+        match seg {
+            verum_ast::ty::PathSegment::Name(id) => parts.push(id.as_str().to_string()),
+            verum_ast::ty::PathSegment::SelfValue => parts.push("self".to_string()),
+            verum_ast::ty::PathSegment::Super => parts.push("super".to_string()),
+            verum_ast::ty::PathSegment::Cog => parts.push("cog".to_string()),
+            verum_ast::ty::PathSegment::Relative => parts.push(".".to_string()),
+        }
+    }
+    parts.join(".")
+}
+
+fn format_generic_args_compact(args: &[verum_ast::ty::GenericArg]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for arg in args {
+        match arg {
+            verum_ast::ty::GenericArg::Type(t) => {
+                parts.push(compact_no_ws(verum_ast::pretty::format_type(t).as_str()));
+            }
+            verum_ast::ty::GenericArg::Const(e) => {
+                parts.push(compact_no_ws(verum_ast::pretty::format_expr(e).as_str()));
+            }
+            verum_ast::ty::GenericArg::Lifetime(lt) => parts.push(lt.name.as_str().to_string()),
+            verum_ast::ty::GenericArg::Binding(b) => parts.push(format!(
+                "{}={}",
+                b.name.as_str(),
+                compact_no_ws(verum_ast::pretty::format_type(&b.ty).as_str())
+            )),
+        }
+    }
+    parts.join(",")
+}
+
+/// Canonical owner spelling for an `implement` block matching
+/// `scripts/ci/proof_gate.py`'s `contract_goals()` label convention (T6121).
+pub fn format_impl_owner(kind: &verum_ast::decl::ImplKind) -> Text {
+    match kind {
+        verum_ast::decl::ImplKind::Inherent(ty) => {
+            Text::from(compact_no_ws(verum_ast::pretty::format_type(ty).as_str()))
+        }
+        verum_ast::decl::ImplKind::Protocol {
+            protocol,
+            protocol_args,
+            for_type,
+        } => {
+            let proto = format_path_compact(protocol);
+            let proto_full = if protocol_args.is_empty() {
+                proto
+            } else {
+                format!("{}<{}>", proto, format_generic_args_compact(protocol_args))
+            };
+            let target = compact_no_ws(verum_ast::pretty::format_type(for_type).as_str());
+            Text::from(format!("{} for {}", proto_full, target))
+        }
+    }
+}
+
+/// Canonical method label for `implement` methods:
+/// `method Type<Args>.name` or `method Proto<Args> for Type<Args>.name`.
+pub fn format_impl_method_label(kind: &verum_ast::decl::ImplKind, method_name: &str) -> Text {
+    let owner = format_impl_owner(kind);
+    Text::from(format!("method {}.{}", owner.as_str(), method_name))
+}
+
+/// Canonical method label for `protocol` method specifications:
+/// `method protocol Proto.name`.
+pub fn format_protocol_method_label(proto_name: &str, method_name: &str) -> Text {
+    Text::from(format!("method protocol {}.{}", proto_name, method_name))
+}
 
 #[cfg(test)]
 mod trust_level_tests {

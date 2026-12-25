@@ -156,3 +156,84 @@ pub(crate) fn seed_assumptions(
         }
     }
 }
+
+/// Seed lexically mounted `axiom` declarations (including through `public mount`
+/// re-exports) into `hints` under their lexically imported spelling.
+///
+/// Mirrors `SourceValues::collect` so only explicitly mounted declarations in
+/// the module's own lexical scope become available to `apply <name>` — never
+/// unrelated modules that happen to be loaded in the session registry.
+pub(crate) fn seed_mounted_assumptions(
+    session: &crate::session::Session,
+    module: &Module,
+    hints: &mut HintsDatabase,
+    aliases: &HashMap<Text, Vec<Expr>>,
+) {
+    use verum_modules::{ImportResolver, exports::ExportKind};
+
+    let registry = session.module_registry();
+    let registry = registry.read();
+    let mut entries = registry
+        .all_modules()
+        .filter(|(_, m)| m.file_id == module.file_id);
+    let Some(owner) = entries
+        .next()
+        .filter(|_| entries.next().is_none())
+        .map(|(_, m)| m.id)
+    else {
+        return;
+    };
+    let mut resolver = ImportResolver::new();
+    for item in &module.items {
+        if !session.cfg_evaluator().should_include_item(item) {
+            continue;
+        }
+        let ItemKind::Mount(mount) = &item.kind else {
+            continue;
+        };
+        let Ok(import) = resolver.resolve_import_in_registry(mount, owner, &registry) else {
+            continue;
+        };
+        for binding in &import.items {
+            if binding.kind != ExportKind::Function {
+                continue;
+            }
+            let Some(provider) = registry.get(binding.source_module) else {
+                continue;
+            };
+            let Some(export) = provider.exports.get(&binding.original_name) else {
+                continue;
+            };
+            let Some(origin) = registry.get(export.source_module) else {
+                continue;
+            };
+            let original = export
+                .original_name
+                .as_ref()
+                .unwrap_or(&binding.original_name);
+            let local_name = if !import.is_glob && import.items.len() == 1 {
+                mount
+                    .alias
+                    .as_ref()
+                    .map_or(&binding.name, |alias| &alias.name)
+            } else {
+                &binding.name
+            };
+            for candidate in &origin.ast.items {
+                if let ItemKind::Axiom(a) = &candidate.kind
+                    && &a.name.name == original
+                    && session.cfg_evaluator().should_include_item(candidate)
+                {
+                    let axiom_hyps = refinement_hypotheses_from_params(&a.params, aliases);
+                    insert_hint(
+                        hints,
+                        local_name,
+                        &a.params,
+                        a.proposition.as_ref().clone(),
+                        &axiom_hyps,
+                    );
+                }
+            }
+        }
+    }
+}

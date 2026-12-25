@@ -11,26 +11,112 @@ use z3::{
     ast::{Bool, Real},
 };
 
+fn fixed_int_bounds(ty: &verum_ast::Type) -> Option<(i128, i128)> {
+    match &ty.kind {
+        TypeKind::Int => Some((i64::MIN as i128, i64::MAX as i128)),
+        TypeKind::Path(path) => match path.as_ident()?.as_str() {
+            "Byte" | "UInt8" | "U8" => Some((0, u8::MAX as i128)),
+            "UInt16" | "U16" => Some((0, u16::MAX as i128)),
+            "UInt32" | "U32" => Some((0, u32::MAX as i128)),
+            // Representable within signed 64-bit `SmtExpr::IntConst(i64)` without truncation.
+            "UInt64" | "U64" | "USize" => Some((0, i64::MAX as i128)),
+            "Int8" | "I8" => Some((i8::MIN as i128, i8::MAX as i128)),
+            "Int16" | "I16" => Some((i16::MIN as i128, i16::MAX as i128)),
+            "Int32" | "I32" => Some((i32::MIN as i128, i32::MAX as i128)),
+            "Int64" | "I64" | "ISize" => Some((i64::MIN as i128, i64::MAX as i128)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluate a pure closed integer constant expression (literals + bounded
+/// arithmetic/shift/bitwise ops with no identifiers or calls) in exact i128.
+fn const_eval_int(expr: &Expr, depth: usize) -> Option<i128> {
+    if depth >= 16 {
+        return None;
+    }
+    let next = depth + 1;
+    match &expr.kind {
+        ExprKind::Paren(inner) => const_eval_int(inner, next),
+        ExprKind::Literal(lit) => match &lit.kind {
+            LiteralKind::Int(i) => Some(i.value),
+            _ => None,
+        },
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr: inner,
+        } => const_eval_int(inner, next)?.checked_neg(),
+        ExprKind::Binary { op, left, right } => {
+            let l = const_eval_int(left, next)?;
+            let r = const_eval_int(right, next)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Shl => {
+                    let shift = u32::try_from(r).ok()?;
+                    if shift >= 63 || l < 0 {
+                        return None;
+                    }
+                    l.checked_shl(shift)
+                }
+                BinOp::Shr => {
+                    let shift = u32::try_from(r).ok()?;
+                    if shift >= 63 {
+                        return None;
+                    }
+                    l.checked_shr(shift)
+                }
+                BinOp::BitAnd => Some(l & r),
+                BinOp::BitOr => Some(l | r),
+                BinOp::BitXor => Some(l ^ r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn scalar(decl: &ConstDecl) -> Maybe<SmtExpr> {
     if !decl.generics.is_empty() {
         return None;
     }
-    let (neg, expr) = match &decl.value.kind {
+    let mut inner: &Expr = &decl.value;
+    while let ExprKind::Paren(e) = &inner.kind {
+        inner = e;
+    }
+    // Unwrap an explicit cast whose target type matches `decl.ty` (e.g. `0x00 as Byte`),
+    // preserving exact target bounds checking below.
+    let unwrapped_cast = match &inner.kind {
+        ExprKind::Cast { expr, ty } if fixed_int_bounds(ty) == fixed_int_bounds(&decl.ty) => {
+            let mut e = expr.as_ref();
+            while let ExprKind::Paren(p) = &e.kind {
+                e = p;
+            }
+            e
+        }
+        _ => inner,
+    };
+    if let Some((lo, hi)) = fixed_int_bounds(&decl.ty)
+        && let Some(value) = const_eval_int(unwrapped_cast, 0)
+        && value >= lo
+        && value <= hi
+    {
+        return Some(SmtExpr::IntConst(i64::try_from(value).ok()?));
+    }
+    let (neg, expr) = match &unwrapped_cast.kind {
         ExprKind::Unary {
             op: UnOp::Neg,
             expr,
         } => (true, &**expr),
-        _ => (false, &decl.value),
+        _ => (false, unwrapped_cast),
     };
     let ExprKind::Literal(lit) = &expr.kind else {
         return None;
     };
     match (&decl.ty.kind, &lit.kind) {
         (TypeKind::Bool, LiteralKind::Bool(b)) if !neg => Some(SmtExpr::BoolConst(*b)),
-        (TypeKind::Int, LiteralKind::Int(i)) if i.suffix.is_none() => {
-            let value = if neg { i.value.checked_neg()? } else { i.value };
-            Some(SmtExpr::IntConst(i64::try_from(value).ok()?))
-        }
         (TypeKind::Float, LiteralKind::Float(f)) if f.value.is_finite() && f.suffix.is_none() => {
             Some(SmtExpr::RealConst(if neg { -f.value } else { f.value }))
         }

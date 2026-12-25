@@ -2069,7 +2069,22 @@ pub fn verify_proof_body_with_policy(
     if !checked_source_words
         && let Some(reason) = verum_smt::source_words::refute(smt_ctx, theorem, proposition, module, mounted)
     {
-        return failed_word_query(reason);
+        // Never let an inconclusive/stopped secondary word-check erase an
+        // already-diagnosed explicit tactic failure (e.g. missing lemma or
+        // failed tactic). A concrete signed-word counterexample still upgrades
+        // any failure with a concrete witness, and Verified results are always
+        // gated by `refute`.
+        let preserve_existing_failure = matches!(
+            (&result, &reason),
+            (
+                ProofVerificationResult::Failed { .. },
+                verum_smt::source_words::Refutation::Inconclusive(_)
+                    | verum_smt::source_words::Refutation::Stopped(_)
+            )
+        );
+        if !preserve_existing_failure {
+            return failed_word_query(reason);
+        }
     }
 
     result
@@ -2894,6 +2909,11 @@ fn collect_refinements(
             collect_refinements(base, param_ident, out, alias_map);
         }
         TypeKind::Bounded { base, .. } => collect_refinements(base, param_ident, out, alias_map),
+        TypeKind::Reference { inner, .. }
+        | TypeKind::CheckedReference { inner, .. }
+        | TypeKind::UnsafeReference { inner, .. } => {
+            collect_refinements(inner, param_ident, out, alias_map)
+        }
         // Nominal type reference (`n: FanoDim`). If the name resolves to an
         // entry in the precomputed alias map, contribute every stored
         // predicate with `self` rewritten to the parameter name. The map is
@@ -3016,6 +3036,84 @@ pub fn build_refinement_alias_map(
         }
     }
     flattened
+}
+
+/// Augment an alias map with inline-refined record fields (e.g.
+/// `type RefinedSSMembership is { closure_depth: Int{>= 0}, ... };`
+/// → `self.closure_depth >= 0`) from both local records and lexically
+/// mounted types (`MountedTypes`), as well as lexically mounted type aliases.
+pub fn augment_alias_map_from_records_and_mounted(
+    alias_map: &mut std::collections::HashMap<Text, Vec<Expr>>,
+    module: &verum_ast::Module,
+    mounted: &verum_smt::source_words::MountedTypes<'_>,
+) {
+    use verum_ast::ItemKind;
+    use verum_ast::decl::{TypeDecl, TypeDeclBody};
+    use verum_ast::ty::TypeKind;
+
+    let mut add_type_decl = |local_name: &Text, td: &TypeDecl| match &td.body {
+        TypeDeclBody::Record(fields) => {
+            let entry = alias_map.entry(local_name.clone()).or_default();
+            for field in fields.iter() {
+                if let TypeKind::Refined { predicate, .. } = &field.ty.kind {
+                    let mut pred_expr = predicate.expr.clone();
+                    if let Maybe::Some(binder) = &predicate.binding {
+                        pred_expr = substitute_ident(
+                            &pred_expr,
+                            &[(binder.name.clone(), Ident::new("self", predicate.span))],
+                        );
+                    }
+                    pred_expr = substitute_ident(
+                        &pred_expr,
+                        &[(Text::from("it"), Ident::new("self", predicate.span))],
+                    );
+                    let access = Expr::new(
+                        ExprKind::Field {
+                            expr: Heap::new(Expr::new(
+                                ExprKind::Path(verum_ast::ty::Path::single(Ident::new(
+                                    "self",
+                                    predicate.span,
+                                ))),
+                                predicate.span,
+                            )),
+                            field: Ident::new(field.name.as_str(), predicate.span),
+                        },
+                        predicate.span,
+                    );
+                    let field_pred = verum_smt::expr_to_smtlib::substitute_ident_with_expr(
+                        &pred_expr, "self", &access,
+                    );
+                    if !entry.contains(&field_pred) {
+                        entry.push(field_pred);
+                    }
+                }
+            }
+            if entry.is_empty() {
+                alias_map.remove(local_name);
+            }
+        }
+        TypeDeclBody::Alias(t) | TypeDeclBody::Newtype(t) => {
+            if !alias_map.contains_key(local_name) {
+                let mut visited = std::collections::HashSet::new();
+                let mut preds = Vec::new();
+                let empty = std::collections::HashMap::new();
+                flatten_chain(t, &empty, &mut visited, &mut preds);
+                if !preds.is_empty() {
+                    alias_map.insert(local_name.clone(), preds);
+                }
+            }
+        }
+        _ => {}
+    };
+
+    for item in &module.items {
+        if let ItemKind::Type(td) = &item.kind {
+            add_type_decl(&td.name.name, td);
+        }
+    }
+    for (local_name, td) in mounted.iter() {
+        add_type_decl(local_name, td);
+    }
 }
 
 /// The UNDERLYING type of every refinement alias in the module —
