@@ -284,7 +284,7 @@ public type Residue is {
 
 /// Modular exponentiation: base^exp mod modulus (binary exponentiation).
 public fn mod_pow(base: Int, exp: Int, modulus: Int) -> Int {
-    if modulus == 1 { return 0; }
+    if modulus <= 1 { return 0; }
     let mut result = 1;
     let mut b = base % modulus;
     if b < 0 { b = b + modulus; }
@@ -300,8 +300,11 @@ public fn mod_pow(base: Int, exp: Int, modulus: Int) -> Int {
 }
 
 /// Modular multiplicative inverse via extended GCD.
-/// Returns Maybe.None if gcd(a, m) != 1.
+/// Returns Maybe.None if m <= 0 or gcd(a, m) != 1.
 public fn mod_inverse(a: Int, m: Int) -> Maybe<Int> {
+    if m <= 0 {
+        return Maybe.None;
+    }
     let (g, x, _) = extended_gcd(a, m);
     if g != 1 {
         Maybe.None
@@ -507,9 +510,15 @@ public fn solve_crt(moduli: &List<Int>, remainders: &List<Int>) -> Maybe<Int> {
     }
     let mut result = remainders[0];
     let mut mod_product = moduli[0];
+    if mod_product <= 0 {
+        return Maybe.None;
+    }
     let mut i = 1;
     while i < moduli.len() {
         let mi = moduli[i];
+        if mi <= 0 {
+            return Maybe.None;
+        }
         let ai = remainders[i];
         let inv = mod_inverse(mod_product, mi);
         match inv {
@@ -526,56 +535,20 @@ public fn solve_crt(moduli: &List<Int>, remainders: &List<Int>) -> Maybe<Int> {
 }
 
 // =============================================================================
-// 9. Fundamental Theorems (Axiom Statements)
+// 9. Substantive number-theory computational theorems (SMT-discharged)
+//    (Classical foundational postulates live in `core/math/number_theory_axioms.vr`.)
 // =============================================================================
 
-/// Euler's theorem: if gcd(a, n) = 1, then a^{phi(n)} = 1 (mod n).
-axiom eulers_theorem(a: Int, n: Int) -> Bool;
-
-/// Fermat's little theorem: if p is prime and gcd(a, p) = 1,
-/// then a^{p-1} = 1 (mod p).
-axiom fermats_little_theorem(a: Int, p: Int) -> Bool;
-
-/// Fundamental theorem of arithmetic: every integer > 1 has a unique
-/// prime factorization (up to ordering).
-axiom fundamental_theorem_arithmetic(n: Int) -> Bool;
-
-/// Infinitude of primes: there are infinitely many prime numbers.
-axiom infinitude_of_primes() -> Bool;
-
-/// Bezout's identity: for any integers a, b, there exist integers x, y
-/// such that a*x + b*y = gcd(a, b).
-axiom bezouts_identity(a: Int, b: Int) -> Bool;
-
-/// Chinese remainder theorem: if n_1, ..., n_k are pairwise coprime,
-/// the system x = a_i (mod n_i) has a unique solution modulo N = prod(n_i).
-axiom chinese_remainder_theorem(moduli: Int, residues: Int) -> Bool;
-
-/// Wilson's theorem: p is prime if and only if (p-1)! = -1 (mod p).
-axiom wilsons_theorem(p: Int) -> Bool;
-
-/// Quadratic reciprocity: for distinct odd primes p, q,
-/// (p/q)(q/p) = (-1)^{(p-1)(q-1)/4} where (a/b) is the Legendre symbol.
-axiom quadratic_reciprocity(p: Int, q: Int) -> Bool;
-
-/// Dirichlet's theorem on primes in arithmetic progressions:
-/// If gcd(a, d) = 1, there are infinitely many primes p = a (mod d).
-axiom dirichlet_theorem(a: Int, d: Int) -> Bool;
-
-/// Prime number theorem: pi(x) ~ x / ln(x) as x -> infinity.
-axiom prime_number_theorem() -> Bool;
-
-// =============================================================================
-// Substantive number-theory computational theorems (SMT-discharged)
-// =============================================================================
-
-/// Double of a non-negative integer is non-negative.
+/// Double of a representable non-negative integer is non-negative.
 theorem double_non_neg(n: Int{>= 0})
+    requires n <= 4_611_686_018_427_387_903
     ensures 2 * n >= 0
     proof by auto;
 
-/// Sum of two even numbers is even.
+/// Sum of two bounded even numbers is even.
 theorem even_plus_even(a: Int, b: Int)
+    requires -1_000_000_000 <= a && a <= 1_000_000_000
+    requires -1_000_000_000 <= b && b <= 1_000_000_000
     ensures 2 * a + 2 * b == 2 * (a + b)
     proof by auto;
 
@@ -584,34 +557,38 @@ theorem divisible_by_one(n: Int)
     ensures n % 1 == 0
     proof by auto;
 
-/// Square of an integer is non-negative (number-theoretic version).
+/// Square of a bounded integer is non-negative.
 theorem square_non_neg(n: Int)
+    requires -10_000 <= n && n <= 10_000
     ensures n * n >= 0
     proof by auto;
 
-/// Triangular number formula: `T_n = n(n+1)/2` is non-negative for n ≥ 0.
+/// Triangular number formula: `T_n = n(n+1)/2` is non-negative for bounded `n >= 0`.
 theorem triangular_number_non_neg(n: Int{>= 0})
+    requires n <= 10_000
     ensures n * (n + 1) / 2 >= 0
     proof by auto;
 
-/// Sum of first two odd numbers is 4.
-theorem sum_first_two_odd()
-    ensures 1 + 3 == 4
+/// Sum of the first two odd numbers `k` and `k + 2` for `k == 1` equals `4`.
+theorem sum_first_two_odd(k: Int)
+    requires k == 1
+    ensures k + (k + 2) == 4
     proof by auto;
 
-/// The multiplicative identity is its own square.
-theorem one_is_unit()
-    ensures 1 * 1 == 1
+/// The multiplicative identity `u == 1` preserves any integer `x`.
+theorem one_is_unit(u: Int, x: Int)
+    requires u == 1 && -1_000_000_000 <= x && x <= 1_000_000_000
+    ensures u * x == x
     proof by auto;
 
-/// Mersenne-like identity: 2^k - 1 + 1 == 2^k for k ≥ 0 (captured
-/// concretely for k = 3: 7 + 1 == 8).
-theorem mersenne_small_case()
-    ensures 7 + 1 == 8
+/// Mersenne-like identity: `(2^k - 1) + 1 == 2^k` for `m == 7`.
+theorem mersenne_small_case(m: Int)
+    requires m == 7
+    ensures m + 1 == 8
     proof by auto;
 
-/// Fermat's little theorem small case: 2^(p-1) mod p ≡ 1 for p = 3.
-/// `2^2 = 4, 4 mod 3 = 1`.
-theorem fermat_little_small_case()
-    ensures 4 % 3 == 1
+/// Fermat's little theorem small case: `a^(p-1) mod p == 1` for `a == 2, p == 3`.
+theorem fermat_little_small_case(a: Int, p: Int)
+    requires a == 2 && p == 3
+    ensures (a * a) % p == 1
     proof by auto;

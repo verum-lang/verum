@@ -216,6 +216,7 @@ public module topology;
 // Real and functional analysis: sequences, limits, continuity,
 // differentiability, measure theory, Banach/Hilbert spaces
 public module analysis;
+public module analysis_axioms;
 
 // Formal logic: propositions-as-types, proof terms, connectives,
 // quantifiers, decidability, classical vs constructive logic
@@ -279,6 +280,7 @@ public module examples;
 // Number theory: Peano naturals, primes, divisibility, modular arithmetic,
 // GCD/LCM, Euler/Fermat/FTA theorem statements
 public module number_theory;
+public module number_theory_axioms;
 public module coding;      // Binary block codes, Hamming(7,4), Fano syndromes
 
 // Multi-precision unsigned integers — RSA / DH / EC scalar arithmetic

@@ -1,0 +1,55 @@
+// =============================================================================
+// analysis_axioms.vr - Classical Real Analysis Foundational Postulates
+// =============================================================================
+// Layer: Foundations (Axiom Boundary)
+//
+// Dedicated pure-axiom boundary module separating classical non-constructive
+// real-analysis postulates (IVT, MVT, Bolzano-Weierstrass, FTC, Heine-Borel,
+// Banach fixed-point) from SMT-checked theorems in `core/math/analysis.vr`.
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.analysis_axioms;
+
+/// Intermediate value theorem: if f is continuous on [a, b] and
+/// f(a) < v < f(b), then there exists c in (a, b) with f(c) = v.
+public axiom intermediate_value_theorem(
+    f: Int, a: Float, b: Float, v: Float
+) -> Bool
+    ensures result;
+
+/// Mean value theorem: if f is continuous on [a, b] and differentiable
+/// on (a, b), there exists c in (a, b) with f'(c) = (f(b) - f(a)) / (b - a).
+public axiom mean_value_theorem(
+    f: Int, a: Float, b: Float
+) -> Bool
+    ensures result;
+
+/// Bolzano-Weierstrass theorem: every bounded sequence in R^n has a
+/// convergent subsequence.
+public axiom bolzano_weierstrass(seq: Int, bound: Float) -> Bool
+    ensures result;
+
+/// Fundamental theorem of calculus (part 1): if f is continuous on [a, b],
+/// then F(x) = integral_a^x f(t) dt is differentiable and F'(x) = f(x).
+public axiom fundamental_theorem_calculus_1(f: Int, a: Float, b: Float) -> Bool
+    ensures result;
+
+/// Fundamental theorem of calculus (part 2): if f is continuous on [a, b]
+/// and F is an antiderivative, then integral_a^b f(x) dx = F(b) - F(a).
+public axiom fundamental_theorem_calculus_2(f: Int, antideriv: Int, a: Float, b: Float) -> Bool
+    ensures result;
+
+/// Heine-Borel theorem: a subset of R^n is compact if and only if it is
+/// closed and bounded.
+public axiom heine_borel(set_id: Int, dimension: Int) -> Bool
+    ensures result;
+
+/// Banach fixed-point theorem: a contraction mapping on a complete metric
+/// space has a unique fixed point.
+public axiom banach_fixed_point(f: Int, space: Int, contraction_factor: Float) -> Bool
+    ensures result;

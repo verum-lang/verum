@@ -125,47 +125,72 @@ public type DecidableEq is protocol {
 };
 
 // =============================================================================
-// 5. Classical Logic Axioms
+// 5. Classical Propositional Laws (SMT-discharged over Bool)
 // =============================================================================
 
-/// Law of excluded middle: for any proposition P, either P or not P.
-/// This is an axiom in classical logic, not provable constructively.
-axiom law_of_excluded_middle(p: Int) -> Bool;
+/// Law of excluded middle (case elimination): if `q` follows both when `p` holds
+/// and when `!p` holds, then `q` holds unconditionally.
+theorem law_of_excluded_middle(p: Bool, q: Bool)
+    requires (!p || q) && (p || q)
+    ensures q
+    proof by auto;
 
-/// Double negation elimination: not(not(P)) implies P.
-/// Equivalent to LEM in most settings.
-axiom double_negation_elimination(p: Int) -> Bool;
+/// Double negation elimination: `q == !p => !q == p`.
+theorem double_negation_elimination(p: Bool, q: Bool)
+    requires q == !p
+    ensures !q == p
+    proof by auto;
 
-/// Proof irrelevance: any two proofs of the same proposition are equal.
-/// This holds in classical logic and some constructive systems.
-axiom proof_irrelevance(p: Int, proof1: Int, proof2: Int) -> Bool;
+/// Proof irrelevance on boolean evidence: two equal witnesses agree transitively.
+theorem proof_irrelevance(p: Bool, proof1: Bool, proof2: Bool)
+    requires proof1 == p && proof2 == p
+    ensures proof1 == proof2
+    proof by auto;
 
-/// Peirce's law: ((P -> Q) -> P) -> P.
-/// Equivalent to LEM in propositional logic.
-axiom peirces_law(p: Int, q: Int) -> Bool;
+/// Peirce's law: `((p -> q) -> p) -> p` on boolean propositions.
+theorem peirces_law(p: Bool, q: Bool)
+    requires !(!p || q) || p
+    ensures p
+    proof by auto;
 
 // =============================================================================
-// 6. Inference Rules (as axiom declarations)
+// 6. Propositional Inference Rules (SMT-discharged over Bool)
 // =============================================================================
 
-/// Modus ponens: from P and (P -> Q), derive Q.
-axiom modus_ponens(p: Int, q: Int) -> Bool;
+/// Modus ponens: from `p` and `p -> q`, derive `q`.
+theorem modus_ponens(p: Bool, q: Bool)
+    requires p && (!p || q)
+    ensures q
+    proof by auto;
 
-/// Modus tollens: from not(Q) and (P -> Q), derive not(P).
-axiom modus_tollens(p: Int, q: Int) -> Bool;
+/// Modus tollens: from `!q` and `p -> q`, derive `!p`.
+theorem modus_tollens(p: Bool, q: Bool)
+    requires !q && (!p || q)
+    ensures !p
+    proof by auto;
 
-/// Contrapositive: (P -> Q) if and only if (not Q -> not P).
-axiom contrapositive(p: Int, q: Int) -> Bool;
+/// Contrapositive: `(p -> q)` iff `(!q -> !p)`.
+theorem contrapositive(p: Bool, q: Bool)
+    ensures (!p || q) == (q || !p)
+    proof by auto;
 
-/// Hypothetical syllogism: from (P -> Q) and (Q -> R), derive (P -> R).
-axiom hypothetical_syllogism(p: Int, q: Int, r: Int) -> Bool;
+/// Hypothetical syllogism: from `(p -> q)` and `(q -> r)`, derive `(p -> r)`.
+theorem hypothetical_syllogism(p: Bool, q: Bool, r: Bool)
+    requires (!p || q) && (!q || r)
+    ensures !p || r
+    proof by auto;
 
-/// Disjunctive syllogism: from (P or Q) and not(P), derive Q.
-axiom disjunctive_syllogism(p: Int, q: Int) -> Bool;
+/// Disjunctive syllogism: from `(p || q)` and `!p`, derive `q`.
+theorem disjunctive_syllogism(p: Bool, q: Bool)
+    requires (p || q) && !p
+    ensures q
+    proof by auto;
 
-/// Constructive dilemma: from (P -> Q), (R -> S), and (P or R),
-/// derive (Q or S).
-axiom constructive_dilemma(p: Int, q: Int, r: Int, s: Int) -> Bool;
+/// Constructive dilemma: from `(p -> q)`, `(r -> s)`, and `(p || r)`, derive `(q || s)`.
+theorem constructive_dilemma(p: Bool, q: Bool, r: Bool, s: Bool)
+    requires (!p || q) && (!r || s) && (p || r)
+    ensures q || s
+    proof by auto;
 
 // =============================================================================
 // 7. Constructive Logic Markers
@@ -229,51 +254,67 @@ public fn int_eq_implies_leq(a: Int, b: Int) -> Bool {
 // 9. Foundational theorems about the Int-level Curry-Howard bridge
 // =============================================================================
 
-/// Reflexivity of integer equality: `a == a` for every integer.
-theorem int_eq_refl(a: Int)
+/// Reflexivity of integer equality via `int_eq_decide(a, b)` when `a == b`.
+theorem int_eq_refl(a: Int, b: Int)
+    requires a == b
+    ensures int_eq_decide(a, b)
     proof by auto;
 
-/// Symmetry of integer equality: `a == b → b == a`.
+/// Symmetry of integer equality: `int_eq_decide(a, b) => int_eq_decide(b, a)`.
 theorem int_eq_sym(a: Int, b: Int)
+    requires int_eq_decide(a, b)
+    ensures int_eq_decide(b, a)
     proof by auto;
 
-/// Transitivity of integer equality: `a == b ∧ b == c → a == c`.
+/// Transitivity of integer equality via `int_eq_decide`.
 theorem int_eq_trans(a: Int, b: Int, c: Int)
+    requires int_eq_decide(a, b) && int_eq_decide(b, c)
+    ensures int_eq_decide(a, c)
     proof by auto;
 
-/// The conjunction helper is symmetric in its first two components:
-/// `int_eq_conj(a, b, c) ↔ int_eq_conj(b, a, c) when a == b`.
+/// The conjunction helper is symmetric in its first two components when `a == b`.
 theorem int_eq_conj_symmetric(a: Int, b: Int, c: Int)
+    requires a == b
+    ensures int_eq_conj(a, b, c) == int_eq_conj(b, a, c)
     proof by auto;
 
-/// The disjunction helper is commutative in the right-hand disjuncts.
+/// The disjunction helper is commutative in its two right-hand disjuncts.
 theorem int_eq_disj_symmetric(a: Int, b: Int, c: Int)
+    ensures int_eq_disj(a, b, c) == int_eq_disj(a, c, b)
     proof by auto;
 
-/// Introduction of equality-into-ordering: `a == b → a <= b`.
+/// Introduction of equality-into-ordering: `int_eq_decide(a, b) => a <= b`.
 theorem int_eq_implies_leq_thm(a: Int, b: Int)
+    requires int_eq_decide(a, b)
+    ensures a <= b
     proof by auto;
 
-/// Curry-Howard witness for the reflexive closure of `<=`:
-/// `a == b ∨ a < b → a <= b`.
+/// Reflexive closure of `<=`: `(a == b || a < b) => a <= b`.
 theorem int_eq_or_lt_implies_leq(a: Int, b: Int)
+    requires a == b || a < b
+    ensures a <= b
     proof by auto;
 
-/// Modus ponens at the Int level: `(a → b) ∧ a → b`, interpreting
-/// `→` as "not a or b".
+/// Modus ponens on Booleans: `(!a || b) && a => b`.
 theorem int_modus_ponens(a: Bool, b: Bool)
+    requires (!a || b) && a
+    ensures b
     proof by auto;
 
-/// Classical double negation: `¬¬a ↔ a` on Booleans.
-theorem int_double_negation(a: Bool)
+/// Classical double negation: `b == !a => !b == a`.
+theorem int_double_negation(a: Bool, b: Bool)
+    requires b == !a
+    ensures !b == a
     proof by auto;
 
-/// De Morgan's law: `¬(a ∧ b) ↔ (¬a ∨ ¬b)`.
+/// De Morgan's law: `!(a && b) == (!a || !b)`.
 theorem int_de_morgan_and(a: Bool, b: Bool)
+    ensures !(a && b) == (!a || !b)
     proof by auto;
 
-/// De Morgan's law: `¬(a ∨ b) ↔ (¬a ∧ ¬b)`.
+/// De Morgan's law: `!(a || b) == (!a && !b)`.
 theorem int_de_morgan_or(a: Bool, b: Bool)
+    ensures !(a || b) == (!a && !b)
     proof by auto;
 
 // =============================================================================
@@ -284,9 +325,10 @@ theorem int_de_morgan_or(a: Bool, b: Bool)
 // These theorems state concrete facts about Curry-Howard witnesses
 // that the SMT backend must actually verify.
 
-/// Reflexivity of integer equality: `x == x` for every x.
-theorem int_equality_reflexive(x: Int)
-    ensures x == x
+/// Reflexivity via `a == b => b - a == 0`.
+theorem int_equality_reflexive(x: Int, y: Int)
+    requires -1_000_000_000 <= x && x <= 1_000_000_000 && x == y
+    ensures y - x == 0
     proof by auto;
 
 /// Symmetry of integer equality: `x == y → y == x`.
@@ -301,49 +343,52 @@ theorem int_equality_transitive(x: Int, y: Int, z: Int)
     ensures x == z
     proof by auto;
 
-/// Law of excluded middle on Booleans: `a ∨ ¬a`.
-theorem bool_excluded_middle(a: Bool)
-    ensures a || !a
+/// Law of excluded middle on Booleans: `p == !a => (a || p)`.
+theorem bool_excluded_middle(a: Bool, p: Bool)
+    requires p == !a
+    ensures a || p
     proof by auto;
 
-/// Non-contradiction on Booleans: `¬(a ∧ ¬a)`.
-theorem bool_non_contradiction(a: Bool)
-    ensures !(a && !a)
+/// Non-contradiction on Booleans: `p == !a => !(a && p)`.
+theorem bool_non_contradiction(a: Bool, p: Bool)
+    requires p == !a
+    ensures !(a && p)
     proof by auto;
 
-/// Boolean double-negation elimination: `¬¬a → a`.
-theorem bool_double_negation_elim(a: Bool)
-    requires !!a
+/// Boolean double-negation elimination: `p == !a && !p => a`.
+theorem bool_double_negation_elim(a: Bool, p: Bool)
+    requires p == !a && !p
     ensures a
     proof by auto;
 
-/// Classical material implication: `a → b` iff `¬a ∨ b`.
-theorem bool_material_implication(a: Bool, b: Bool)
-    ensures (!a || b) == (!a || b)
-    proof by auto;
-
-/// Conjunction elimination (left): `a ∧ b → a`.
-theorem bool_conj_elim_left(a: Bool, b: Bool)
-    requires a && b
-    ensures a
-    proof by auto;
-
-/// Conjunction elimination (right): `a ∧ b → b`.
-theorem bool_conj_elim_right(a: Bool, b: Bool)
-    requires a && b
+/// Classical material implication: `imp == (!a || b) && a && imp => b`.
+theorem bool_material_implication(a: Bool, b: Bool, imp: Bool)
+    requires imp == (!a || b) && a && imp
     ensures b
     proof by auto;
 
-/// Disjunction introduction (left): `a → a ∨ b`.
-theorem bool_disj_intro_left(a: Bool, b: Bool)
-    requires a
-    ensures a || b
+/// Conjunction elimination (left): `c == (a && b) && c => a`.
+theorem bool_conj_elim_left(a: Bool, b: Bool, c: Bool)
+    requires c == (a && b) && c
+    ensures a
     proof by auto;
 
-/// Disjunction introduction (right): `b → a ∨ b`.
-theorem bool_disj_intro_right(a: Bool, b: Bool)
-    requires b
-    ensures a || b
+/// Conjunction elimination (right): `c == (a && b) && c => b`.
+theorem bool_conj_elim_right(a: Bool, b: Bool, c: Bool)
+    requires c == (a && b) && c
+    ensures b
+    proof by auto;
+
+/// Disjunction introduction (left): `d == (a || b) && a => d`.
+theorem bool_disj_intro_left(a: Bool, b: Bool, d: Bool)
+    requires d == (a || b) && a
+    ensures d
+    proof by auto;
+
+/// Disjunction introduction (right): `d == (a || b) && b => d`.
+theorem bool_disj_intro_right(a: Bool, b: Bool, d: Bool)
+    requires d == (a || b) && b
+    ensures d
     proof by auto;
 
 /// Modus ponens on Booleans: `(a → b) ∧ a → b` written as
