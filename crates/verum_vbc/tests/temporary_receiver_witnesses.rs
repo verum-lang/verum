@@ -144,85 +144,26 @@ fn cold_text_nominal_sources() -> List<verum_ast::Module> {
     }).collect()
 }
 
-// Check the real bodies which supply purity to Text's serialized interface.
-// Their implementation depends on the declared text intrinsics, even when
-// the containing compilation exports only signatures.
-fn check_text_suppliers(text: &mut verum_ast::Module) {
-    use verum_ast::{
-        ItemKind,
-        decl::{ImplItemKind, MountTreeKind},
-        source_signature::needs_pure_write_evidence,
-    };
-    use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
-    let runtime = verum_fast_parser::FastParser::new()
-        .parse_module_str(
-            include_str!("../../../core/intrinsics/runtime/text.vr"),
-            verum_ast::FileId::new(1),
-        )
-        .unwrap();
-    let mut registry = ModuleRegistry::new();
-    let path = ModulePath::from_str("core.intrinsics.runtime.text");
-    let id = registry.allocate_id();
-    let exports = extract_exports_from_module(&runtime, id, &path).unwrap();
-    let file = runtime.file_id;
-    let mut info = ModuleInfo::new(id, path, runtime, file, verum_common::Text::new());
-    info.exports = exports;
-    registry.register(info);
+#[path = "support/checked_stdlib.rs"]
+mod checked_stdlib;
 
-    let mut suppliers = text.clone();
-    suppliers.items.retain_mut(|item| match &mut item.kind {
-        ItemKind::Module(_) => true,
-        ItemKind::Type(decl) => decl.name.as_str() == "Text",
-        ItemKind::Function(f) => needs_pure_write_evidence(f),
-        ItemKind::Impl(decl) => {
-            decl.items.retain(|entry| {
-                matches!(&entry.kind,
-                ImplItemKind::Function(f) if needs_pure_write_evidence(f))
-            });
-            !decl.items.is_empty()
-        }
-        ItemKind::Mount(m) => {
-            let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind else {
-                return false;
-            };
-            if prefix.last_segment_name() != "text" {
-                return false;
-            }
-            trees.retain(|leaf| {
-                matches!(&leaf.kind,
-                MountTreeKind::Path(path) if path.last_segment_name() == "text_copy")
-            });
-            !trees.is_empty()
-        }
-        _ => false,
-    });
-    let mut checker = verum_types::TypeChecker::new();
-    checker.set_current_cog("core");
-    checker.register_primitives();
-    checker.register_builtins();
-    let mut protocols = verum_fast_parser::FastParser::new()
-        .parse_module_str(
-            include_str!("../../../core/base/protocols.vr"),
-            verum_ast::FileId::new(2),
-        )
-        .unwrap();
-    protocols.items.retain(|item| {
-        matches!(&item.kind,
-        ItemKind::Type(ty) if ty.name.as_str() == "Clone")
-    });
-    checker.set_current_module_path("core.base.protocols");
-    let mut errors = checker.prepare_module_declarations(&protocols);
-    checker.set_current_module_path("core.text.text");
-    checker.set_module_registry_direct(registry);
-    let preparation = checker.with_prepared_module(&suppliers, |checker| {
-        errors.extend(checker.check_prepared_module_bodies(&suppliers));
-    });
-    errors.extend(preparation);
-    errors.extend(checker.take_deferred_errors());
-    assert!(errors.is_empty(), "{errors:?}");
-    let diagnostics = checker.diagnostic_sources();
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    checker.commit_resolved_call_targets(text);
+// Use the same real prelude and runtime suppliers as the other partial images.
+// Only Text is published here. Its checked bodies supply the purity evidence.
+fn checked_text_source() -> verum_ast::Module {
+    let parse = |source: &str, file| {
+        verum_fast_parser::FastParser::new()
+            .parse_module_str(source, verum_ast::FileId::new(file))
+            .expect("physical source module")
+    };
+    let mut units = [
+        parse(include_str!("../../../core/text/text.vr"), 0),
+        parse(include_str!("../../../core/intrinsics/runtime/text.vr"), 1),
+        parse(include_str!("../../../core/base/protocols.vr"), 2),
+        parse(include_str!("../../../core/base/maybe.vr"), 3),
+    ];
+    checked_stdlib::check_pure_declarations(&mut units);
+    let [text, ..] = units;
+    text
 }
 
 #[test]
@@ -236,9 +177,7 @@ implement<T, E> Result<T, E> {
     }
 }
 "#).parse_module().unwrap();
-    let mut text = Parser::new(include_str!("../../../core/text/text.vr"))
-        .parse_module().unwrap();
-    check_text_suppliers(&mut text);
+    let text = checked_text_source();
     let mut results = VbcCodegen::with_config(CodegenConfig::new("core.base"));
     let result_interface = results.collect_declaration_interface(&[&result]).unwrap();
     let mut texts = VbcCodegen::with_config(CodegenConfig::new("core.text"));
@@ -305,7 +244,8 @@ fn shadow(Text: Result<Text, Int>) -> Int {
         text_interface.strings.get(field.name) == Some("active_allocs")
     ).expect("allocator counter declaration");
     assert_eq!(counter.declaration_type, Some(TypeRef::Concrete(atomic.id)));
-    let allocator_error = owned_type("core.mem.allocator", "AllocError");
+    // core.mem.allocator re-exports the declaration owned by core.base.memory.
+    let allocator_error = owned_type("core.base.memory", "AllocError");
     let capacity = text_interface.functions.iter().find(|function|
         text_interface.strings.get(function.name).is_some_and(|name| name.ends_with("Text.try_with_capacity"))
     ).unwrap();
