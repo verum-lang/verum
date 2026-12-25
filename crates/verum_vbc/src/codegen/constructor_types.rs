@@ -240,6 +240,19 @@ impl VbcCodegen {
         Some(names)
     }
 
+    pub(super) fn reference_declaration_name(
+        inner: &str, mutability: Mutability, tier: crate::types::CbgrTier,
+    ) -> String {
+        use crate::types::CbgrTier;
+        let tier = match tier {
+            CbgrTier::Tier0 => "",
+            CbgrTier::Tier1 => "checked ",
+            CbgrTier::Tier2 => "unsafe ",
+        };
+        let access = if mutability == Mutability::Mutable { "mut " } else { "" };
+        format!("&{tier}{access}{inner}")
+    }
+
     pub(super) fn declaration_type_name(&self, ty: &TypeRef, depth: usize) -> Option<String> {
         if depth >= 64 {
             return None;
@@ -259,16 +272,9 @@ impl VbcCodegen {
                     .collect::<Option<Vec<_>>>()?;
                 Some(format!("{owner}<{}>", args.join(", ")))
             }
-            TypeRef::Reference { inner, mutability, tier } => {
-                use crate::types::{CbgrTier, Mutability};
-                let tier = match tier {
-                    CbgrTier::Tier0 => "",
-                    CbgrTier::Tier1 => "checked ",
-                    CbgrTier::Tier2 => "unsafe ",
-                };
-                let access = if *mutability == Mutability::Mutable { "mut " } else { "" };
-                Some(format!("&{tier}{access}{}", self.declaration_type_name(inner, depth + 1)?))
-            }
+            TypeRef::Reference { inner, mutability, tier } => Some(Self::reference_declaration_name(
+                &self.declaration_type_name(inner, depth + 1)?, *mutability, *tier,
+            )),
             TypeRef::Tuple(parts) => Some(format!(
                 "({})",
                 parts

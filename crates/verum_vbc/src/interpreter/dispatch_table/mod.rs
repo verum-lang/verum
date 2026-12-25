@@ -613,6 +613,7 @@ pub(crate) fn do_return(
         if state.registers.belongs_to_current_frame(abs_index, frame_base) {
             // Read the referenced Value while the slot is still live.
             let inner = state.registers.get_absolute(abs_index);
+            super::autodiff_record::note_reference_escape(state, abs_index, inner);
             // Allocate a process-lifetime cell.  Box gives a stable
             // address (Vec growth doesn't move the Box's contents) and
             // 8-byte alignment for the NaN-boxed Value payload.

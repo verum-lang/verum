@@ -13635,11 +13635,26 @@ impl VbcCodegen {
             ExprKind::Cast { ty, .. } => {
                 (Self::render_field_type_name(ty, true), self.source_type_in_current_scope(ty)?)
             }
-            ExprKind::Path(_) => {
-                let name = Self::named_place_binding(receiver)?;
+            ExprKind::Path(_) | ExprKind::Unary { op: UnOp::Deref, .. } => {
+                // A single built-in read has the same scalar owner as the
+                // referenced binding. Do not substitute user Deref, a raw
+                // address, or a different register with the same width.
+                let explicit = match &receiver.kind {
+                    ExprKind::Unary { expr, .. } => Some(expr.as_ref()),
+                    _ => None,
+                };
+                let name = Self::named_place_binding(explicit.unwrap_or(receiver))?;
                 let binding = self.ctx.lookup_var(name)?;
                 if self.ctx.is_raw_pointer(binding.reg) { return None; }
                 let ty = self.declared_named_binding_type(name, binding.reg)?;
+                let ty = if explicit.is_some() {
+                    let TypeRef::Reference { inner, tier: CbgrTier::Tier0 | CbgrTier::Tier1, .. } = ty
+                        else { return None };
+                    if !matches!(inner.as_ref(), TypeRef::Concrete(_)) { return None; }
+                    *inner
+                } else {
+                    ty
+                };
                 (self.ctx.variable_type_names.get(name)?.to_owned(), ty)
             }
             _ => return None,

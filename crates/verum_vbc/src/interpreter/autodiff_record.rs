@@ -420,6 +420,19 @@ fn note_unsupported_cold(state: &mut InterpreterState, what: &'static str) {
 // silently disconnects the gradient from `wrt` and yields exactly the 0.0 this
 // wiring exists to eliminate.
 
+/// An escaped cell retains the numeric value after frame pop, but carries
+/// no tape identity. Diagnose the loss before a later implicit scalar read
+/// can present the detached value as an independent argument. The register
+/// reference already encodes a physical slot, including on paged stacks.
+#[inline]
+pub(crate) fn note_reference_escape(state: &mut InterpreterState, slot: u32, value: crate::value::Value) {
+    if state.grad_recording && value.is_float()
+        && state.grad_reg_nodes.get(&slot).is_some_and(|(_, stamp)| *stamp == value.as_f64().to_bits())
+    {
+        note_unsupported(state, "returned Float reference loses tape provenance");
+    }
+}
+
 /// Carries a tape binding from a caller argument register into the callee slot
 /// it was copied to.
 #[inline(always)]

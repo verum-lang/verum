@@ -342,6 +342,22 @@ fn early_return_cleans_only_the_owned_parameter_on_the_taken_edge() {
 }
 
 #[test]
+fn returning_a_scalar_borrow_still_drops_the_other_owned_parameter_once() {
+    run(r#"
+        fn read(value: Int, owner: Ticket, early: Bool) -> &Int {
+            if early { return &value; }
+            &value
+        }
+        fn probe() -> Int {
+            let mut count = Count { value: 0 };
+            let first: &Int = read(37, Ticket { counter: &mut count }, true);
+            let second: &Int = read(36, Ticket { counter: &mut count }, false);
+            if count.value == 2 { (*first) + (*second) } else { 0 }
+        }
+    "#);
+}
+
+#[test]
 fn a_returned_parameter_retains_its_obligation_until_the_caller_scope_ends() {
     run(r#"
         fn identity<T>(value: T) -> T { value }

@@ -1241,6 +1241,13 @@ impl super::VbcCodegen {
                 || returned == Some(identity) || binding.is_cell || binding.pattern_alias.is_some() {
                 continue;
             }
+            // As on unwind, only an actual cleanup obligation needs a drop.
+            // DropTyped retires even an immediate slot. A reference returned
+            // from this frame must still read the slot when Ret stabilizes it
+            // before frame pop. Keep all generic and nontrivial obligations.
+            if !self.declaration_requires_drop(&ty) {
+                continue;
+            }
             // Generic parameters carry the selected caller's exact witness.
             // A cleared slot is Unit and typed cleanup is idempotent for it.
             let type_ref = self.runtime_member_witness(ty);
@@ -1724,13 +1731,25 @@ impl super::VbcCodegen {
             return;
         };
         self.publish_resolved_binding_type(name, &ty);
-        // Preserve an explicit scalar owner at publication. Rendering the
-        // carrier alone would rewrite USize/ISize to UInt64/Int64.
-        if let Some(TypeRef::Concrete(id)) = self.expand_declared_alias(ty)
+        // The carrier renders USize/ISize as UInt64/Int64. Keep the declared
+        // scalar spelling for a value or a single explicit borrow. Retain the
+        // reference qualifier and the binding's full semantic TypeRef.
+        let (scalar, reference) = match ty {
+            TypeRef::Reference { inner, mutability, tier } if matches!(ast.kind,
+                verum_ast::TypeKind::Reference { .. } | verum_ast::TypeKind::CheckedReference { .. }
+                    | verum_ast::TypeKind::UnsafeReference { .. }
+            ) => (*inner, Some((mutability, tier))),
+            other => (other, None),
+        };
+        if let Some(TypeRef::Concrete(id)) = self.expand_declared_alias(scalar)
             && id.is_numeric()
             && let Some(owner) = self.scalar_source_owner(&Self::render_field_type_name(ast, true), id)
         {
-            self.ctx.variable_type_names.insert(name.to_owned(), owner.to_string());
+            let declared = match reference {
+                Some((access, tier)) => Self::reference_declaration_name(&owner, access, tier),
+                None => owner.to_string(),
+            };
+            self.ctx.variable_type_names.insert(name.to_owned(), declared);
         }
     }
 

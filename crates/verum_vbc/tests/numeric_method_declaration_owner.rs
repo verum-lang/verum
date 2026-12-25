@@ -627,14 +627,44 @@ fn probe() -> Int {{
     let end = start + entry.bytecode_length as usize;
     let instructions = verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end])
         .expect("probe instructions");
-    assert!(instructions.iter().any(|i| matches!(i, Instruction::CallM { method_id, .. }
-        if module.get_string(verum_vbc::StringId(*method_id)) == Some("USize.to_be_bytes"))),
-        "{instructions:?}");
-    assert!(!instructions.iter().any(|i| matches!(i, Instruction::Deref { .. })
-        || matches!(i, Instruction::MemExtended { sub_op, .. }
-            if *sub_op == verum_vbc::instruction::MemSubOpcode::DerefValue as u8)),
-        "the implicit receiver must reach CallM without an inserted dereference: {instructions:?}");
+    // By-value self receives exactly one checked read. Passing the address
+    // into the scalar ABI or performing a second read is equally incorrect.
+    let reads: List<_> = instructions.iter().enumerate().filter_map(|(pc, instruction)| {
+        match instruction {
+            Instruction::Deref { dst, ref_reg } => Some((pc, *dst, *ref_reg)),
+            _ => None,
+        }
+    }).collect();
+    let [(pc, value, reference)] = reads.as_slice() else {
+        panic!("expected one managed scalar read: {instructions:?}");
+    };
+    assert!(instructions[..*pc].iter().any(|i|
+        matches!(i, Instruction::ChkRef { ref_reg } if ref_reg == reference)), "{instructions:?}");
+    assert!(instructions[*pc + 1..].iter().any(|i| matches!(i, Instruction::CallM { method_id, receiver, .. }
+        if receiver == value && module.get_string(verum_vbc::StringId(*method_id))
+            == Some("numeric_owner.USize.to_be_bytes"))), "{instructions:?}");
+    assert!(!instructions.iter().any(|i| matches!(i, Instruction::MemExtended { sub_op, .. }
+        if *sub_op == verum_vbc::instruction::MemSubOpcode::DerefValue as u8)), "{instructions:?}");
     check(&source, 2);
+}
+
+#[test]
+fn returned_borrows_do_not_select_another_scalar_with_the_same_storage() {
+    for (owner, expected) in [("USize", 37), ("UInt64", 17), ("ISize", 43), ("Int64", 29)] {
+        for receiver in ["value", "(*value)"] {
+            check(&format!(r#"
+implement UInt64 {{ fn mark(self) -> Int {{ 17 }} }}
+implement USize {{ fn mark(self) -> Int {{ 37 }} }}
+implement Int64 {{ fn mark(self) -> Int {{ 29 }} }}
+implement ISize {{ fn mark(self) -> Int {{ 43 }} }}
+fn borrowed() -> &{owner} {{ let number: {owner} = 1; &number }}
+fn probe() -> Int {{
+    let value: &{owner} = borrowed();
+    {receiver}.mark()
+}}
+"#), expected);
+        }
+    }
 }
 
 #[test]
@@ -694,22 +724,32 @@ fn probe() -> Int {
         .find(|f| source.get_string(f.name) == Some("numeric_owner.probe"))
         .expect("exact gradient probe").id;
     assert_eq!(calls(&source, entry).iter()
-        .filter(|call| call.as_str() == "CallM Float.sin").count(), 2,
+        .filter(|call| call.as_str() == "CallM numeric_owner.Float.sin").count(), 2,
         "both same-value method calls must remain in the emitted probe");
-    check_receiver_gradient_refusal(source);
+    check_receiver_gradient_refusal(source, "returned Float reference loses tape provenance");
 }
 
-fn check_receiver_gradient_refusal(source: VbcModule) {
+#[test]
+fn a_constant_returned_borrow_does_not_poison_an_independent_gradient() {
+    check(&derivative_probe(
+        "fn constant() -> &Float { let number: Float = 3.0; &number }",
+        "let value: Float = 3.0;",
+        "value * (*constant())",
+    ), 3000);
+}
+
+fn check_receiver_gradient_refusal(source: VbcModule, expected_reason: &str) {
     let mut failures = List::<Text>::new();
     for (phase, module) in [("source", source.clone()), ("wire", roundtrip(&source))] {
         let entry = module.functions.iter()
             .find(|f| module.get_string(f.name) == Some("numeric_owner.probe"))
             .expect("exact gradient probe").id;
         let result = Interpreter::new(Shared::new(module).into_arc()).execute_function(entry);
-        if !matches!(&result, Err(error) if error.to_string().contains("autodiff:")
-            && error.to_string().contains("receiver provenance"))
+        if !matches!(&result, Err(verum_vbc::interpreter::InterpreterError::UnsupportedRuntimeOperation {
+            operation, reason,
+        }) if operation.as_str() == "reverse-mode differentiation" && reason.as_str() == expected_reason)
         {
-            failures.push(format!("{phase}: expected explicit unsupported receiver provenance, got {result:?}").into());
+            failures.push(format!("{phase}: expected {expected_reason}, got {result:?}").into());
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -735,7 +775,7 @@ fn borrowed_float_self_refuses_an_unproved_dereference_tape_transfer() {
         "implement Float { fn sin(&self) -> Float { (*self) * (*self) } }",
         "let value: Float = 3.0; let borrowed = &value;",
         "borrowed.sin()",
-    )));
+    )), "numeric method receiver provenance is unavailable");
 }
 
 #[test]
