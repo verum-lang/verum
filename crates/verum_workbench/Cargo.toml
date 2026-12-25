@@ -36,6 +36,9 @@ libc.workspace = true
 hex = "0.4.3"
 dirs = "7.0.0"
 
+[dev-dependencies]
+verum_types.workspace = true
+
 [[bin]]
 name = "verum-studio"
 path = "src/main.rs"

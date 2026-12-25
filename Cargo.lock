@@ -4617,6 +4617,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "colored",
+ "comrak",
  "criterion 0.8.2",
  "crossbeam-channel",
  "ctrlc",
@@ -5024,6 +5025,7 @@ name = "verum_modules"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "comrak",
  "criterion 0.8.2",
  "dashmap 6.2.1",
  "num_cpus",
@@ -5340,6 +5342,7 @@ dependencies = [
  "verum_fast_parser",
  "verum_lsp",
  "verum_source_proof",
+ "verum_types",
  "verum_vbc",
  "verum_verification",
 ]

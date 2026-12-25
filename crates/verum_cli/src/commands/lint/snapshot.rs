@@ -52,7 +52,7 @@ fn inspect_at(root: &Path, profile: Option<&str>) -> Result<LintReport> {
 
     let mut files = Vec::new();
     for (package, paths) in packages {
-        let mut config = load_lint_config_at(&package);
+        let mut config = load_lint_config_at(&package)?;
         if let Some(profile) = profile {
             apply_profile(&mut config, profile)?;
         }

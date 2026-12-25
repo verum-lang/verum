@@ -351,7 +351,12 @@ enum Commands {
         lenient: bool,
 
  /// Set a lint to deny level (e.g., -D missing_intrinsic)
-        #[clap(short = 'D', long = "deny", value_name = "LINT")]
+        #[clap(
+            short = 'D',
+            long = "deny",
+            value_name = "LINT",
+            help = "Deny a build lint (e.g. missing_intrinsic, missing_docs, missing_param_docs, doc_integrity). Repeat for multiple lints"
+        )]
         deny_lint: Vec<Text>,
 
  /// Set a lint to warn level (e.g., -W missing_intrinsic)
@@ -724,19 +729,22 @@ enum Commands {
         feature_overrides: feature_overrides::LanguageFeatureOverrides,
     },
 
-    /// Generate documentation
+    /// Generate public API documentation from the current project's src/ tree in target/doc
     #[command(display_order = 203)]
     Doc {
+        /// Open the generated index after a successful run
         #[clap(long)]
         open: bool,
+        /// Include private items and write to target/doc-private instead of target/doc
         #[clap(long)]
         document_private_items: bool,
+        /// Document only the current project (the default)
         #[clap(long)]
         no_deps: bool,
- /// Output format: html, markdown, json (default: html)
-        #[clap(long, default_value = "html")]
+        /// Output format for the index and module pages
+        #[clap(long, value_name = "html|markdown|md|json", default_value = "html")]
         format: Text,
- /// Language-feature overrides (applied on top of verum.toml).
+        /// Language-feature overrides (applied on top of verum.toml).
         #[clap(flatten)]
         feature_overrides: feature_overrides::LanguageFeatureOverrides,
     },
@@ -3234,8 +3242,16 @@ fn run_command(cli: Cli) -> Result<()> {
                     std::env::set_var("VERUM_STRICT_CODEGEN", "1");
                 }
             }
-            feature_overrides::install(feature_overrides);
             verum_error::crash::set_command("build");
+            // Validate once, before resolving a project path (which can change
+            // cwd) or processing a script's dependencies and lockfile.
+            let mut lint_config = verum_compiler::lint::LintConfig::default()
+                .with_deny_warnings(deny_warnings)
+                .with_strict_intrinsics(strict_intrinsics);
+            lint_config
+                .apply_cli_flags(&deny_lint, &warn_lint, &allow_lint, &forbid_lint)
+                .map_err(|message| CliError::InvalidArgument(message.to_string()))?;
+            feature_overrides::install(feature_overrides);
             // A project path changes cwd. Resolve -o against the invocation
             // directory just once, exactly as for a single-file build.
             let output = output.map(std::path::absolute).transpose()?;
@@ -3270,6 +3286,7 @@ fn run_command(cli: Cli) -> Result<()> {
                         emit_vbc,
                         target,
                         emit_mode,
+                        lint_config,
                     );
                 }
                 PathTarget::Project => {}
@@ -3296,13 +3313,7 @@ fn run_command(cli: Cli) -> Result<()> {
                 emit_types,
                 emit_vbc,
                 windows_subsystem,
- // Lint options
-                deny_warnings,
-                strict_intrinsics,
-                deny_lint,
-                warn_lint,
-                allow_lint,
-                forbid_lint,
+                lint_config,
                 smt_stats,
             )
         }

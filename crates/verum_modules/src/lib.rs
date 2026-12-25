@@ -117,6 +117,7 @@ pub mod cache;
 pub mod cog_resolver;
 pub mod coherence;
 pub mod dependency;
+pub mod documentation;
 mod observations;
 pub use observations::{ModuleDependencies, ModuleObservations};
 pub mod error;

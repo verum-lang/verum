@@ -80,6 +80,7 @@ use crate::staged_pipeline::{StagedConfig, StagedPipeline};
 #[cfg(feature = "aot")]
 mod aot_object_cache;
 mod ats_v_phase;
+mod documentation;
 pub use ats_v_phase::{declared_arch_shape_of_module, infer_summaries_for_query};
 mod audit;
 #[cfg(any(feature = "smt-verification", test))]

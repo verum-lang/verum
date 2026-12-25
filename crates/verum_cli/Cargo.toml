@@ -22,6 +22,7 @@ name = "verum"
 path = "src/main.rs"
 
 [dependencies]
+comrak = { version = "1.4.0", default-features = false }
 libc = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }

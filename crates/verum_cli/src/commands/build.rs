@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use verum_common::{List, Text};
 
-use verum_compiler::lint::{IntrinsicLint, LintLevel};
+use verum_compiler::lint::LintConfig;
 use verum_compiler::options::{
     CompilerOptions as NewCompilerOptions, EmitMode, LtoMode, VerifyMode,
 };
@@ -91,13 +91,7 @@ pub fn execute(
     // precedence than the manifest, mirroring how `--target` and
     // `--lto` already shadow their manifest counterparts.
     windows_subsystem_cli: Option<Text>,
-    // Lint options
-    deny_warnings: bool,
-    strict_intrinsics: bool,
-    deny_lint: Vec<Text>,
-    warn_lint: Vec<Text>,
-    allow_lint: Vec<Text>,
-    forbid_lint: Vec<Text>,
+    lint_config: LintConfig,
     // Verification telemetry
     smt_stats: bool,
 ) -> Result<()> {
@@ -254,6 +248,7 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
     // combinations fail fast, before any pipeline phase runs.
     let language_features = crate::feature_overrides::manifest_to_features(&manifest)?;
     let mut options = NewCompilerOptions::default();
+    options.lint_config = lint_config;
     options.language_features = language_features;
     options.input = manifest_dir.join("src");
     options.output = manifest_dir
@@ -450,32 +445,6 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
         | VerificationLevel::Coherent => VerifyMode::Proof,
     };
 
-    // Configure lint options
-    options.lint_config.deny_warnings = deny_warnings;
-    options.lint_config.strict_intrinsics = strict_intrinsics;
-
-    // Apply per-lint settings (forbid has highest priority, then deny, warn, allow)
-    for lint_name in &allow_lint {
-        if let Some(lint) = IntrinsicLint::from_str(lint_name.as_str()) {
-            options.lint_config.set_lint_level(lint, LintLevel::Allow);
-        }
-    }
-    for lint_name in &warn_lint {
-        if let Some(lint) = IntrinsicLint::from_str(lint_name.as_str()) {
-            options.lint_config.set_lint_level(lint, LintLevel::Warn);
-        }
-    }
-    for lint_name in &deny_lint {
-        if let Some(lint) = IntrinsicLint::from_str(lint_name.as_str()) {
-            options.lint_config.set_lint_level(lint, LintLevel::Deny);
-        }
-    }
-    for lint_name in &forbid_lint {
-        if let Some(lint) = IntrinsicLint::from_str(lint_name.as_str()) {
-            options.lint_config.set_lint_level(lint, LintLevel::Forbid);
-        }
-    }
-
     if timings {
         ui::detail("Input", &format!("{}", options.input.display()));
         let destination = options.emit_output.as_ref().unwrap_or(&options.output);
@@ -588,17 +557,14 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
         }
     }
 
-    // Print warnings (display count since new compiler doesn't provide individual warnings)
+    // The native diagnostic gate already rendered each warning before
+    // code generation. Only the build summary belongs here.
     if result.warnings > 0 {
         ui::warn(&format!(
             "{} warning{} emitted",
             result.warnings,
             if result.warnings == 1 { "" } else { "s" }
         ));
-        // Display diagnostics from session
-        if let Err(e) = session.display_diagnostics() {
-            ui::debug(&format!("Failed to display diagnostics: {}", e));
-        }
     }
 
     // Cargo-style finish line

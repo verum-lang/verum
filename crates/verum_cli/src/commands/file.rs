@@ -64,6 +64,7 @@ pub fn build(
     emit_vbc: bool,
     target: crate::config::LlvmConfig,
     emit_mode: verum_compiler::options::EmitMode,
+    lint_config: verum_compiler::lint::LintConfig,
 ) -> Result<(), CliError> {
     let start = std::time::Instant::now();
 
@@ -93,6 +94,7 @@ pub fn build(
         output_format: OutputFormat::Human,
         emit_vbc,
         emit_mode,
+        lint_config,
         language_features,
         ..Default::default()
     };

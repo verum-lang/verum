@@ -228,9 +228,8 @@ public fn is_separating_conjunction(p: HeapPredicate) -> Bool {
 /// `pre` is the heap shape it requires; `post` is the heap shape it
 /// guarantees.
 ///
-/// Mirrors `verum_kernel.separation_logic.HoareTriple`. The kernel
-/// consumes this via [`from_hoare_triple`] adapter to surface as a
-/// generic `VerificationGoal`.
+/// Construct a triple with [`hoare`]. The command is a textual description.
+/// Constructing this value does not execute the command or prove the triple.
 public type HoareTriple is {
     pre: HeapPredicate,
     command: Text,

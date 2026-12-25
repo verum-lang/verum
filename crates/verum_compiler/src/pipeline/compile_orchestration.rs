@@ -255,8 +255,10 @@ impl<'s> CompilationPipeline<'s> {
         for (path, source) in sources.iter() {
             debug!("  Registering meta declarations from: {}", path.as_str());
             let module = self.parse_and_register(path, source)?;
+            self.check_documentation(&module)?;
             self.modules.insert(path.clone(), Arc::new(module));
         }
+        self.session.abort_if_errors()?;
 
         // Check for circular dependencies
         if let Err(e) = self.meta_registry.check_circular_dependencies() {

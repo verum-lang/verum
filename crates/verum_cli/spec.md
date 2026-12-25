@@ -792,23 +792,37 @@ Examples:
 ### 7. Documentation
 
 #### `verum doc`
-Generate documentation with cost annotations.
+Run from a project containing `Verum.toml` and `src/`. The command visits
+`.vr` files under `src/` and documents public declarations by default.
+Use `//!` at the start of the file for a module overview and `///` above
+a declaration for its description. Link to another declaration in the
+same module with `[label](#Name)` or `[label](#Type.method)`.
 
 ```bash
-verum doc [options]
-
-Options:
-  --open              Open in browser
-  --workspace         Document workspace
-  --private           Include private items
-  --no-deps           Skip dependencies
-  --output <path>     Output directory
-
-Examples:
-  verum doc --open
-  verum doc --workspace
-  verum doc --private --output ./api-docs
+verum doc --open
+verum doc --format markdown
+verum doc --format json --document-private-items
 ```
+
+| Option | Behavior |
+| --- | --- |
+| `--format html` | Generate `index.html`, module pages and a local stylesheet. This is the default. |
+| `--format markdown` or `--format md` | Generate `index.md` and a Markdown page for each module. |
+| `--format json` | Generate `index.json` with relative links to module files containing declarations, source Markdown, diagnostics and locations. |
+| `--document-private-items` | Include nonpublic declarations in the separate `target/doc-private/` tree. |
+| `--open` | Ask the system to open the generated index after successful generation. |
+| `--no-deps` | Accepted for explicit project-only generation. Dependency sources are always excluded. |
+
+Public output goes to `target/doc/`. Use a clean output directory before
+publishing so that files from earlier runs cannot be served accidentally.
+JSON locations use one-based lines and byte columns, with zero-based UTF-8
+byte ranges ending just after the selected text.
+
+If a module fails to parse, the command marks it incomplete, reports the
+error and exits unsuccessfully after writing the index. A partial page
+can include declarations recovered from a successfully parsed prefix.
+Verification annotations express the author's intent. This command does
+not run proofs, execute examples or measure runtime costs.
 
 ### 8. Code Quality
 

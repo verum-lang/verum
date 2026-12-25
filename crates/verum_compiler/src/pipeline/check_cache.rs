@@ -66,6 +66,12 @@ pub(super) fn compute_check_cache_key(
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"verum-check-cache-v1\0");
+    // A previous successful check under -A must not authorize a -D build.
+    let lint = &session.options().lint_config;
+    hasher.update(b"documentation-policy-v1");
+    for code in ["DOC001", "DOC002", "DOC004"] {
+        hasher.update(&[lint.documentation_level(code) as u8]);
+    }
     hasher.update(b"compiler:");
     hasher.update(compiler_id.as_bytes());
     hasher.update(b"\0stdlib:");

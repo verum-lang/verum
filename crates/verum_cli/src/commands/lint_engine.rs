@@ -2208,13 +2208,7 @@ impl LintPass for MaxMatchArmsPass {
 // ── public-must-have-doc ───────────────────────────────────────────
 //
 
-// Phase C.5 documentation policy. Configured via
-// [lint.documentation].public_must_have_doc. A public fn/type/const
-// without a doc comment fires the rule. Detection: scan the source
-// lines immediately preceding the item's start line for `///`. We
-// don't rely on AST attribute parsing for doc comments because Verum
-// stores them in a separate channel.
-
+// Use the same lexer attachment, visibility and declaration set as build and doc.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(default)]
 struct DocumentationPolicyConfig {
@@ -2246,64 +2240,23 @@ impl LintPass for PublicMustHaveDocPass {
         if !cfg.public_must_have_doc {
             return Vec::new();
         }
-        let lines: Vec<&str> = ctx.source.lines().collect();
-        let mut issues = Vec::new();
-        for item in &ctx.module.items {
-            let (kind_label, name, is_public) = match &item.kind {
-                ItemKind::Function(f) => ("fn", f.name.as_str().to_string(), is_public_fn(f)),
-                ItemKind::Type(t) => (
-                    "type",
-                    t.name.as_str().to_string(),
-                    matches!(
-                        t.visibility,
-                        verum_ast::Visibility::Public
-                            | verum_ast::Visibility::PublicCrate
-                            | verum_ast::Visibility::PublicSuper
-                            | verum_ast::Visibility::PublicIn(_)
-                    ),
-                ),
-                _ => continue,
-            };
-            if !is_public {
-                continue;
-            }
-            let (item_line, _) = span_to_line_col(ctx.source, item.span.start);
-            // Scan the lines immediately above for ///. Skip empty
-            // lines and other attributes; stop at the first line that
-            // is neither blank nor an attribute / doc comment.
-            let mut has_doc = false;
-            if item_line >= 2 {
-                let mut idx = item_line - 2; // 0-indexed prev line
-                loop {
-                    let t = lines.get(idx).map(|s| s.trim()).unwrap_or("");
-                    if t.starts_with("///") {
-                        has_doc = true;
-                        break;
-                    }
-                    if t.is_empty() || t.starts_with("@") || t.starts_with("//") {
-                        if idx == 0 {
-                            break;
-                        }
-                        idx -= 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            if !has_doc {
-                issues.push(LintIssue {
+        verum_modules::documentation::collect(ctx.module, ctx.source)
+            .issues.into_iter()
+            .filter(|issue| issue.public && issue.code == "DOC001")
+            .map(|issue| {
+                let (line, column) = span_to_line_col(ctx.source, issue.span.start);
+                LintIssue {
                     rule: "public-must-have-doc",
                     level: LintLevel::Hint,
                     file: ctx.file.to_path_buf(),
-                    line: item_line,
-                    column: 1,
-                    message: format!("public {} `{}` lacks a `///` doc comment", kind_label, name),
+                    line,
+                    column,
+                    message: issue.message.to_string(),
                     suggestion: None,
                     fixable: false,
-                });
-            }
-        }
-        issues
+                }
+            })
+            .collect()
     }
 }
 
@@ -3639,45 +3592,11 @@ impl CrossFilePass for InconsistentPublicDocPass {
         }
         let mut issues = Vec::new();
         for f in ctx.files {
-            let lines: Vec<&str> = f.source.lines().collect();
-            let mut total = 0;
-            let mut documented = 0;
-            for item in &f.module.items {
-                let (is_pub, span_start) = match &item.kind {
-                    ItemKind::Function(func) => (is_public_fn(func), item.span.start),
-                    ItemKind::Type(t) => (
-                        matches!(
-                            t.visibility,
-                            verum_ast::Visibility::Public
-                                | verum_ast::Visibility::PublicCrate
-                                | verum_ast::Visibility::PublicSuper
-                                | verum_ast::Visibility::PublicIn(_)
-                        ),
-                        item.span.start,
-                    ),
-                    _ => continue,
-                };
-                if !is_pub {
-                    continue;
-                }
+            let docs = verum_modules::documentation::collect(&f.module, &f.source);
+            let (mut total, mut documented) = (0, 0);
+            for entry in docs.items.iter().filter(|entry| entry.public) {
                 total += 1;
-                let (item_line, _) = span_to_line_col(&f.source, span_start);
-                if item_line >= 2 {
-                    // Walk upwards from item_line - 1 looking for `///`.
-                    let mut j = item_line as isize - 2; // 0-indexed
-                    while j >= 0 {
-                        let line = lines.get(j as usize).copied().unwrap_or("");
-                        let trimmed = line.trim_start();
-                        if trimmed.is_empty() || trimmed.starts_with('@') {
-                            j -= 1;
-                            continue;
-                        }
-                        if trimmed.starts_with("///") {
-                            documented += 1;
-                        }
-                        break;
-                    }
-                }
+                documented += usize::from(!entry.markdown.trim().is_empty());
             }
             if total > 1 && documented > 0 && documented < total {
                 issues.push(LintIssue {
@@ -3687,9 +3606,9 @@ impl CrossFilePass for InconsistentPublicDocPass {
                     line: 1,
                     column: 1,
                     message: format!(
-                        "{documented} of {total} public symbols have doc comments — document the rest or remove the existing docs"
+                        "{documented} of {total} public symbols have doc comments — add summaries for the remaining declarations"
                     ),
-                    suggestion: Some("public-API documentation should be all-or-nothing per module".into()),
+                    suggestion: Some("a short description helps readers find the right declaration".into()),
                     fixable: false,
                 });
             }

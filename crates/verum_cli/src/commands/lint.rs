@@ -529,7 +529,7 @@ pub fn execute(fix: bool, deny_warnings: bool) -> Result<()> {
     println!();
 
     // Load full config (covers `disabled` + `severity_map` + `extends`).
-    let cfg = load_full_lint_config();
+    let cfg = load_full_lint_config()?;
 
     let mut all_issues = List::new();
     // Find all .vr files in src/ and core/
@@ -988,16 +988,11 @@ impl LintConfig {
     }
 }
 
-fn load_lint_config() -> HashSet<String> {
-    let config = load_full_lint_config();
-    config.disabled
-}
-
-fn load_full_lint_config() -> LintConfig {
+fn load_full_lint_config() -> Result<LintConfig> {
     load_lint_config_at(Path::new("."))
 }
 
-fn load_lint_config_at(root: &Path) -> LintConfig {
+fn load_lint_config_at(root: &Path) -> Result<LintConfig> {
     let mut config = LintConfig::default();
 
     // Layer 1: dedicated .verum/lint.toml takes priority over the
@@ -1010,14 +1005,14 @@ fn load_lint_config_at(root: &Path) -> LintConfig {
         if let Ok(content) = fs::read_to_string(&dedicated) {
             // For .verum/lint.toml the file IS the [lint] block, so the
             // user can drop the section header.
-            parse_lint_config_from_toml_v2(&content, &mut config, /* lint_root = */ true);
+            parse_lint_config_from_toml_v2(&content, &mut config, /* lint_root = */ true)?;
         }
     } else {
         for name in LINT_MANIFESTS {
             let path = root.join(name);
             if path.exists() {
                 if let Ok(content) = fs::read_to_string(&path) {
-                    parse_lint_config_from_toml_v2(&content, &mut config, false);
+                    parse_lint_config_from_toml_v2(&content, &mut config, false)?;
                 }
                 break;
             }
@@ -1033,10 +1028,84 @@ fn load_lint_config_at(root: &Path) -> LintConfig {
         apply_preset(&mut config, &preset);
     }
 
-    config
+    Ok(config)
 }
 
 const LINT_MANIFESTS: &[&str] = &[".verum.toml", "verum.toml", "Verum.toml"];
+
+// Resolve the documented profile shorthand and the two table forms before
+// the lint cache is consulted. A malformed boolean must never silently turn
+// off an inherited requirement through rule_config's default fallback.
+fn documentation_settings(table: &toml::Table, scope: &str) -> Result<toml::Table> {
+    const FIELD: &str = "public_must_have_doc";
+    let validate = |prefix: &str, value: &toml::Value| {
+        if value.is_bool() {
+            Ok(())
+        } else {
+            Err(CliError::Custom(format!(
+                "{scope}.{prefix}{FIELD} must be a boolean (true or false), got {}",
+                value.type_str()
+            )))
+        }
+    };
+    let mut settings = toml::Table::new();
+    if let Some(value) = table.get(FIELD) {
+        validate("", value)?;
+        settings.insert(FIELD.into(), value.clone());
+    }
+    for (section, value) in [
+        (
+            "rules.documentation-policy",
+            table
+                .get("rules")
+                .and_then(|r| r.get("documentation-policy")),
+        ),
+        ("documentation", table.get("documentation")),
+    ] {
+        let Some(value) = value else { continue };
+        let fields = value.as_table().ok_or_else(|| {
+            CliError::Custom(format!(
+                "{scope}.{section} must be a table, got {}",
+                value.type_str()
+            ))
+        })?;
+        for (key, value) in fields {
+            if key == FIELD {
+                validate(&format!("{section}."), value)?;
+            }
+            if key == FIELD
+                && settings
+                    .get(FIELD)
+                    .is_some_and(|previous| previous != value)
+            {
+                return Err(CliError::Custom(format!(
+                    "conflicting settings for {scope}.{section}.{FIELD}"
+                )));
+            }
+            settings.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(settings)
+}
+
+fn apply_documentation_settings(
+    config: &mut LintConfig,
+    table: &toml::Table,
+    scope: &str,
+) -> Result<()> {
+    let settings = documentation_settings(table, scope)?;
+    if !settings.is_empty() {
+        let value = config
+            .rules
+            .entry("documentation-policy".into())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let inherited = value
+            .as_table_mut()
+            .ok_or_else(|| CliError::Custom("lint.documentation must be a table".into()))?;
+        inherited.extend(settings);
+    }
+    Ok(())
+}
 
 /// Activate a named profile from `[lint.profiles.<name>]` on top of
 /// the loaded config. Profile blocks accept the same keys as the
@@ -1058,6 +1127,8 @@ pub fn apply_profile(config: &mut LintConfig, name: &str) -> Result<()> {
         Some(t) => t.clone(),
         None => return Ok(()),
     };
+
+    apply_documentation_settings(config, &table, &format!("lint.profiles.{name}"))?;
 
     // extends
     if let Some(Value::String(s)) = table.get("extends") {
@@ -1220,30 +1291,36 @@ impl LintPreset {
 ///
 /// `lint_root = true` means the parsed file IS the `[lint]` block
 /// directly (used for `.verum/lint.toml`).
-fn parse_lint_config_from_toml_v2(content: &str, config: &mut LintConfig, lint_root: bool) {
+fn parse_lint_config_from_toml_v2(
+    content: &str,
+    config: &mut LintConfig,
+    lint_root: bool,
+) -> Result<()> {
     use toml::Value;
     let parsed: Value = match toml::from_str::<Value>(content) {
         Ok(v) => v,
-        Err(_) => return, // best-effort
+        Err(_) => return Ok(()), // best-effort
     };
     let lint_table = if lint_root {
         match parsed {
             Value::Table(t) => Value::Table(t),
-            _ => return,
+            _ => return Ok(()),
         }
     } else {
         match parsed.get("lint") {
             Some(v) => v.clone(),
             None => match parsed.get("linter") {
                 Some(v) => v.clone(),
-                None => return,
+                None => return Ok(()),
             },
         }
     };
     let lint = match lint_table.as_table() {
         Some(t) => t,
-        None => return,
+        None => return Ok(()),
     };
+
+    apply_documentation_settings(config, lint, "lint")?;
 
     // extends preset
     if let Some(Value::String(s)) = lint.get("extends") {
@@ -1294,7 +1371,9 @@ fn parse_lint_config_from_toml_v2(content: &str, config: &mut LintConfig, lint_r
             // Wrap non-tables (rare) so the rule can still attempt
             // to deserialize a unit/empty config. In practice every
             // documented rule expects a Table.
-            config.rules.insert(rule_name.clone(), val.clone());
+            if rule_name != "documentation-policy" {
+                config.rules.insert(rule_name.clone(), val.clone());
+            }
         }
     }
 
@@ -1309,7 +1388,6 @@ fn parse_lint_config_from_toml_v2(content: &str, config: &mut LintConfig, lint_r
         ("context_policy", "context-policy"),           // Phase C.3
         ("cbgr_budgets", "cbgr-budgets"),               // Phase C.4
         ("verification_policy", "verification-policy"), // Phase C.5
-        ("documentation", "documentation-policy"),      // Phase C.5
         ("style", "style-policy"),                      // Phase C.6
         ("architecture", "architecture-policy"),        // Phase B.4
     ];
@@ -1425,6 +1503,7 @@ fn parse_lint_config_from_toml_v2(content: &str, config: &mut LintConfig, lint_r
             }
         }
     }
+    Ok(())
 }
 
 /// Run custom lint rules against a file.
@@ -2769,7 +2848,7 @@ fn check_cbgr_hotspot(path: &Path, info: &FileInfo, issues: &mut List<LintIssue>
 /// `LintConfig` to share. Hot paths (the parallel runner) should
 /// call `lint_file_with` instead so the config is loaded once.
 fn lint_file(path: &Path) -> Result<List<LintIssue>> {
-    let cfg = load_full_lint_config();
+    let cfg = load_full_lint_config()?;
     lint_file_with(path, &cfg)
 }
 
@@ -3788,8 +3867,17 @@ pub fn explain_rule(name: &str) -> Result<()> {
 /// on any unknown key, malformed value, or referenced-but-undeclared
 /// rule name.
 pub fn validate_config() -> Result<()> {
-    let cfg = load_full_lint_config();
+    let cfg = load_full_lint_config()?;
     let mut errors: Vec<String> = Vec::new();
+
+    // Validate documentation overrides even in profiles that are not active.
+    let mut profiles: List<_> = cfg.profiles.iter().collect();
+    profiles.sort_by_key(|(name, _)| *name);
+    for (name, profile) in profiles {
+        if let Some(table) = profile.as_table() {
+            documentation_settings(table, &format!("lint.profiles.{name}"))?;
+        }
+    }
 
     // 1. extends preset must be a known name OR a `verum::<group>`
     //  handle. Both surfaces share the same load-time pipeline.
@@ -4370,7 +4458,7 @@ pub fn run_with_format(fix: bool, deny_warnings: bool, format: LintOutputFormat)
     }
 
     // Replicate the discovery / lint-collection flow with structured emission.
-    let cfg = load_full_lint_config();
+    let cfg = load_full_lint_config()?;
     let mut all_issues: Vec<LintIssue> = Vec::new();
 
     let search_dirs: Vec<PathBuf> = ["src", "core"]
@@ -4690,7 +4778,7 @@ fn collect_issues_for_current_tree(
     profile: &Option<String>,
     severity_min: Option<LintLevel>,
 ) -> Result<Vec<LintIssue>> {
-    let mut cfg = load_full_lint_config();
+    let mut cfg = load_full_lint_config()?;
     if let Some(name) = profile {
         apply_profile(&mut cfg, name)?;
     }
@@ -5024,7 +5112,7 @@ fn run_extended_inner(
     max_warnings: Option<usize>,
     baseline_mode: BaselineMode,
 ) -> Result<()> {
-    let mut cfg = load_full_lint_config();
+    let mut cfg = load_full_lint_config()?;
     if let Some(name) = &profile {
         apply_profile(&mut cfg, name)?;
     }

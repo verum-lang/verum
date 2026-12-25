@@ -118,12 +118,7 @@ pub fn execute(
                 false,      // emit_types
                 false,      // emit_vbc
                 None,       // windows_subsystem_cli
-                false,      // deny_warnings
-                false,      // strict_intrinsics
-                Vec::new(), // deny_lint
-                Vec::new(), // warn_lint
-                Vec::new(), // allow_lint
-                Vec::new(), // forbid_lint
+                verum_compiler::lint::LintConfig::default(),
                 false,      // smt_stats
             )?;
             run_native(&manifest_dir, mode, &bin_name, &args)

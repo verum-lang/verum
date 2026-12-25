@@ -12,6 +12,7 @@ workspace = true
 
 
 [dependencies]
+comrak = { version = "1.4.0", default-features = false }
 # DEPRECATED: Superseded by stdlib/ and verum_common types
 verum_ast = { workspace = true }
 verum_common = { workspace = true }

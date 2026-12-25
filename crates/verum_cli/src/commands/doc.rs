@@ -1,48 +1,128 @@
-// Doc command - generate HTML documentation from doc comments (/// and //!).
-// Extracts documentation from source files and renders as browsable HTML.
+//! Project API documentation. All formats consume the same parsed source index.
+//! No verifier runs here and no user-supplied code examples are executed.
 
 use crate::config::Config;
 use crate::error::{CliError, Result};
 use crate::ui;
 use colored::Colorize;
+use comrak::{Arena, Options, escape_commonmark_inline as inline, nodes::NodeValue};
+use serde::Serialize;
+use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
-use verum_common::{List, Text};
+use verum_ast::{FileId, Span};
+use verum_common::{List, Map, Set, Text};
+use verum_fast_parser::{ParseResult, VerumParser};
+use verum_lexer::{Lexer, TokenKind};
+use verum_modules::documentation::{self, Documentation};
 use walkdir::WalkDir;
 
-/// Documentation output format
-#[derive(Debug, Clone, Copy)]
-enum DocFormat {
+const EVIDENCE: &str = "Source annotations describe requested checks. Proof evidence is not evaluated by this generator.";
+const PARTIAL: &str = "Incomplete documentation. Parsing failed. Only declarations from a successfully parsed prefix can be shown.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
     Html,
     Markdown,
     Json,
 }
 
-/// Documentation metadata
-struct DocMetadata {
+impl Format {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Markdown => "md",
+            Self::Json => "json",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Index {
+    schema_version: u8,
     title: Text,
     version: Text,
     description: Option<Text>,
     authors: List<Text>,
+    evidence: &'static str,
+    modules: List<Summary>,
 }
 
-/// Function documentation with cost annotations.
-#[derive(Clone)]
-struct FunctionDoc {
+#[derive(Serialize)]
+struct Summary {
+    source: Text,
+    source_blake3: Text,
+    coverage: Option<Coverage>,
+    href: Text,
+    declarations: usize,
+    diagnostics: usize,
+    partial: bool,
+}
+
+/// Count only public source declarations. A prefix recovered after a parse
+/// error cannot supply a meaningful denominator, even when it looks complete.
+#[derive(Clone, Copy, Serialize)]
+struct Coverage {
+    public_declarations: usize,
+    described: usize,
+    named_parameters: usize,
+    documented_parameters: usize,
+}
+
+impl Summary {
+    fn coverage_label(&self) -> Text {
+        match self.coverage {
+            Some(c) => format!(
+                "{} of {} public declarations described · {} of {} named parameters documented",
+                c.described, c.public_declarations, c.documented_parameters, c.named_parameters
+            )
+            .into(),
+            None => "Coverage unknown".into(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Page {
+    schema_version: u8,
+    source: Text,
+    source_blake3: Text,
+    coverage: Option<Coverage>,
+    partial: bool,
+    proof_evaluated: bool,
+    overview: Text,
+    items: List<Declaration>,
+    issues: List<Diagnostic>,
+}
+
+#[derive(Serialize)]
+struct Declaration {
+    key: Text,
+    anchor: Text,
     name: Text,
+    kind: &'static str,
+    public: bool,
     signature: Text,
-    description: Text,
-    /// CBGR cost: "~15ns per check"
-    cbgr_cost: Option<Text>,
-    /// Declared verification annotations, never proof results.
+    markdown: Text,
+    params: List<Text>,
     verification_annotations: List<Text>,
-    /// Time complexity: "O(n)", "O(log n)", etc.
-    time_complexity: Option<Text>,
-    /// Space complexity: "O(1)", "O(n)", etc.
-    space_complexity: Option<Text>,
-    /// Performance characteristics
-    performance_notes: List<Text>,
-    examples: List<Text>,
+    location: Location,
+}
+
+#[derive(Serialize)]
+struct Diagnostic {
+    code: Text,
+    message: Text,
+    location: Location,
+}
+
+#[derive(Serialize)]
+struct Location {
+    // One-based line and UTF-8 byte column, zero-based half-open byte range.
+    line: usize,
+    byte_column: usize,
+    byte_start: u32,
+    byte_end: u32,
 }
 
 pub fn execute(
@@ -51,368 +131,293 @@ pub fn execute(
     _no_deps: bool,
     format: &str,
 ) -> Result<()> {
-    let _doc_format = match format {
-        "markdown" | "md" => DocFormat::Markdown,
-        "json" => DocFormat::Json,
-        _ => DocFormat::Html,
+    let format = match format {
+        "html" => Format::Html,
+        "markdown" | "md" => Format::Markdown,
+        "json" => Format::Json,
+        _ => {
+            return Err(CliError::InvalidArgument(format!(
+                "doc --format expects html, markdown or json, got '{format}'"
+            )));
+        }
     };
-
-    ui::step(&format!("Generating Verum documentation ({})", format));
-
-    let config = Config::load(".")?;
-    let output_dir = PathBuf::from("target/doc");
-
-    // Create output directory
-    fs::create_dir_all(&output_dir)?;
-
-    let metadata = DocMetadata {
-        title: config.cog.name.clone(),
-        version: config.cog.version.clone(),
-        description: config.cog.description.clone(),
-        authors: config.cog.authors.clone(),
+    let cog = Config::load(".")?.cog;
+    let mut index = Index {
+        schema_version: 1,
+        title: cog.name,
+        version: cog.version,
+        description: cog.description,
+        authors: cog.authors,
+        evidence: EVIDENCE,
+        modules: List::new(),
     };
-
-    ui::step(&format!(
-        "Documenting {} v{}",
-        metadata.title, metadata.version
-    ));
-
-    // Find all source files
-    let src_path = PathBuf::from("src");
-    if !src_path.exists() {
+    let src = Path::new("src");
+    if !src.is_dir() {
         return Err(CliError::Custom("src/ directory not found".into()));
     }
-
-    let mut documented_files = 0;
-    let mut total_functions = 0;
-
-    for entry in WalkDir::new(&src_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    // A later public build may use another format or see fewer modules.
+    // Never place private pages (even old JSON exports) under its web root.
+    let output = Path::new(if document_private_items {
+        "target/doc-private"
+    } else {
+        "target/doc"
+    });
+    fs::create_dir_all(output)?;
+    ui::step(&format!("Documenting {} v{}", index.title, index.version));
+    // Sort per directory and render one file at a time. Never interpret a
+    // traversal failure as "there are no modules in that directory".
+    for entry in WalkDir::new(src).follow_links(false).sort_by_file_name() {
+        let entry = entry?;
         let path = entry.path();
-        if path.is_file() && is_verum_file(path) {
-            match document_file(path, &output_dir, document_private_items) {
-                Ok(func_count) => {
-                    documented_files += 1;
-                    total_functions += func_count;
-                }
-                Err(e) => {
-                    ui::warn(&format!("Failed to document {}: {}", path.display(), e));
-                }
-            }
+        if !entry.file_type().is_file() || path.extension().is_none_or(|ext| ext != "vr") {
+            continue;
         }
+        let source = fs::read_to_string(path)?;
+        let page = collect_page(path, &source, document_private_items)?;
+        for issue in &page.issues {
+            ui::warn(&format!(
+                "{}:{}:{} [{}] {}",
+                page.source,
+                issue.location.line,
+                issue.location.byte_column,
+                issue.code,
+                issue.message
+            ));
+        }
+
+        let relative = path.strip_prefix(src).expect("WalkDir source root");
+        let file = module_path(relative, format);
+        let root = "../".repeat(file.components().count() - 1);
+        let rendered = match format {
+            Format::Html => html_page(&page, &root)?,
+            Format::Markdown => markdown_page(&page, &root)?,
+            Format::Json => serde_json::to_string_pretty(&page)?.into(),
+        };
+        let destination = output.join(&file);
+        fs::create_dir_all(
+            destination
+                .parent()
+                .expect("documentation output directory"),
+        )?;
+        fs::write(destination, rendered.as_bytes())?;
+        index.modules.push(Summary {
+            source_blake3: page.source_blake3,
+            coverage: page.coverage,
+            source: page.source,
+            href: relative_href(&file)?,
+            declarations: page.items.len(),
+            diagnostics: page.issues.len(),
+            partial: page.partial,
+        });
     }
 
-    // Generate index page
-    generate_index(&output_dir, &metadata, documented_files, total_functions)?;
-
-    // Generate CSS
-    generate_styles(&output_dir)?;
-
-    println!();
-    ui::success(&format!(
-        "Documented {} files ({} functions)",
-        documented_files, total_functions
-    ));
-
-    let index_path = output_dir.join("index.html");
-    println!();
+    let index_path = output.join("index").with_extension(format.extension());
+    let rendered = match format {
+        Format::Html => {
+            fs::write(output.join("styles.css"), STYLES)?;
+            html_index(&index)
+        }
+        Format::Markdown => markdown_index(&index),
+        Format::Json => serde_json::to_string_pretty(&index)?.into(),
+    };
+    fs::write(&index_path, rendered.as_bytes())?;
     println!("Documentation: {}", index_path.display().to_string().cyan());
-
+    let incomplete = index.modules.iter().filter(|m| m.partial).count();
+    if incomplete > 0 {
+        return Err(CliError::CompilationFailed(format!(
+            "Incomplete documentation for {incomplete} module(s). See {} for the partial results.",
+            index_path.display()
+        )));
+    }
+    let declarations: usize = index.modules.iter().map(|m| m.declarations).sum();
+    let diagnostics: usize = index.modules.iter().map(|m| m.diagnostics).sum();
+    ui::success(&format!(
+        "Documented {} modules ({declarations} declarations, {diagnostics} diagnostics)",
+        index.modules.len()
+    ));
     if open {
-        ui::step("Opening documentation in browser");
         open_in_browser(&index_path)?;
     }
-
     Ok(())
 }
 
-/// Check if file is a Verum source file (.vr).
-fn is_verum_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext == "vr")
-        .unwrap_or(false)
+// Reserve index.* for the project. Keep the .vr suffix on every root
+// index[.*] module, including index.vr.vr, so the mapping stays injective.
+fn module_path(relative: &Path, format: Format) -> PathBuf {
+    if relative.components().count() == 1
+        && relative
+            .to_str()
+            .is_some_and(|s| s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("index.")))
+    {
+        return relative.with_extension(format!("vr.{}", format.extension()));
+    }
+    relative.with_extension(format.extension())
 }
 
-/// Document a single file
-fn document_file(path: &Path, output_dir: &Path, document_private: bool) -> Result<usize> {
-    let content = fs::read_to_string(path)?;
-
-    // Use verum_parser to extract documentation with full AST analysis
-    let functions =
-        extract_functions_from_ast(&content, document_private, path).unwrap_or_else(|_| {
-            // Fallback to pattern matching if parsing fails
-            extract_functions(&content, document_private)
-        });
-
-    if functions.is_empty() {
-        return Ok(0);
-    }
-
-    // Generate HTML documentation
-    let relative_path = path.strip_prefix("src").unwrap_or(path);
-    let doc_path = output_dir.join(relative_path).with_extension("html");
-
-    if let Some(parent) = doc_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let html = generate_file_doc(path, &functions)?;
-    fs::write(&doc_path, html)?;
-
-    Ok(functions.len())
+fn portable_path(path: &Path) -> Result<Text> {
+    let name = path.to_str().ok_or_else(|| {
+        CliError::InvalidArgument(format!("non-UTF-8 documentation path: {}", path.display()))
+    })?;
+    Ok(name.replace(std::path::MAIN_SEPARATOR, "/").into())
 }
 
-/// Extract function documentation from AST using verum_parser
-fn extract_functions_from_ast(
-    content: &str,
-    include_private: bool,
-    _path: &Path,
-) -> Result<List<FunctionDoc>> {
-    use verum_ast::{FileId, ItemKind, Visibility, decl::FunctionParamKind};
-    use verum_fast_parser::VerumParser;
-    use verum_lexer::Lexer;
-
-    let file_id = FileId::new(0);
-    let lexer = Lexer::new(content, file_id);
-    let parser = VerumParser::new();
-
-    let module = parser
-        .parse_module(lexer, file_id)
-        .map_err(|errors| CliError::Custom(format!("Parse error: {:?}", errors.first())))?;
-
-    let mut functions = List::new();
-
-    for item in &module.items {
-        if let ItemKind::Function(ref func) = item.kind {
-            // Check visibility on function (not item)
-            let is_public = matches!(func.visibility, Visibility::Public);
-            if !is_public && !include_private {
-                continue;
-            }
-
-            // Extract documentation from attributes
-            let mut description = Text::new();
-            let mut cbgr_cost = None;
-            let mut time_complexity = None;
-            let mut space_complexity = None;
-            let mut performance_notes = List::new();
-            let mut examples = List::new();
-            // Parsing records requested verification only. This command does
-            // not run a verifier or consume source-bound proof evidence.
-            let verification_annotations = func
-                .attributes
-                .iter()
-                .filter(|attr| matches!(attr.name.as_str(), "verify" | "proven"))
-                .map(|attr| {
-                    content
-                        .get(attr.span.start as usize..attr.span.end as usize)
-                        .map(Text::from)
-                        .unwrap_or_else(|| format!("@{}", attr.name).into())
-                })
-                .collect();
-
-            // Process doc attributes
-            for attr in &item.attributes {
-                let attr_name = attr.name.as_str();
-
-                if attr_name == "doc" {
-                    if let Some(ref args) = attr.args {
-                        description.push_str(&format!("{:?}", args));
-                    }
-                } else if attr_name == "cost" {
-                    cbgr_cost = Some(Text::from("~1.5ns per CBGR check (measured)"));
-                } else if attr_name == "time" {
-                    if let Some(ref args) = attr.args {
-                        time_complexity = Some(format!("{:?}", args).into());
-                    }
-                } else if attr_name == "space" {
-                    if let Some(ref args) = attr.args {
-                        space_complexity = Some(format!("{:?}", args).into());
-                    }
-                } else if attr_name == "perf" || attr_name == "performance" {
-                    if let Some(ref args) = attr.args {
-                        performance_notes.push(format!("{:?}", args).into());
-                    }
-                } else if attr_name == "example"
-                    && let Some(ref args) = attr.args
-                {
-                    examples.push(format!("{:?}", args).into());
-                }
-            }
-
-            // Build function signature from AST
-            let mut signature = Text::new();
-            if is_public {
-                signature.push_str("pub ");
-            }
-            signature.push_str("fn ");
-            signature.push_str(func.name.as_str());
-            signature.push_str("(");
-
-            // Add parameters - handle FunctionParamKind enum
-            let params: Vec<String> = func
-                .params
-                .iter()
-                .map(|p| match &p.kind {
-                    FunctionParamKind::Regular { pattern, ty, .. } => {
-                        format!("{:?}: {:?}", pattern, ty)
-                    }
-                    FunctionParamKind::SelfValue => "self".to_string(),
-                    FunctionParamKind::SelfValueMut => "mut self".to_string(),
-                    FunctionParamKind::SelfRef => "&self".to_string(),
-                    FunctionParamKind::SelfRefMut => "&mut self".to_string(),
-                    FunctionParamKind::SelfOwn => "%self".to_string(),
-                    FunctionParamKind::SelfOwnMut => "%mut self".to_string(),
-                    FunctionParamKind::SelfRefChecked => "&checked self".to_string(),
-                    FunctionParamKind::SelfRefCheckedMut => "&checked mut self".to_string(),
-                    FunctionParamKind::SelfRefUnsafe => "&unsafe self".to_string(),
-                    FunctionParamKind::SelfRefUnsafeMut => "&unsafe mut self".to_string(),
-                })
-                .collect();
-            signature.push_str(&params.join(", "));
-
-            signature.push_str(")");
-
-            // Add return type if present (Option type in AST)
-            if let Some(ref ret_ty) = func.return_type {
-                signature.push_str(&format!(" -> {:?}", ret_ty));
-            }
-
-            // Check for CBGR-related annotations
-            let has_cbgr = func.params.iter().any(|p| match &p.kind {
-                FunctionParamKind::SelfRef | FunctionParamKind::SelfRefMut => true,
-                FunctionParamKind::Regular { ty, .. } => {
-                    let type_str = format!("{:?}", ty);
-                    type_str.contains("Ref") || type_str.contains("&")
-                }
-                _ => false,
-            });
-
-            if has_cbgr && cbgr_cost.is_none() {
-                cbgr_cost = Some(Text::from("~1.5ns per CBGR check (measured)"));
-            }
-
-            // Check for pure/no_escape annotations
-            let is_pure = item
-                .attributes
-                .iter()
-                .any(|attr| attr.name.as_str() == "pure" || attr.name.as_str() == "no_escape");
-
-            if is_pure && cbgr_cost.is_some() {
-                cbgr_cost = Some(Text::from("0ns (optimized)"));
-            }
-
-            functions.push(FunctionDoc {
-                name: Text::from(func.name.as_str()),
-                signature,
-                description,
-                cbgr_cost,
-                verification_annotations,
-                time_complexity,
-                space_complexity,
-                performance_notes,
-                examples,
-            });
+// Only path separators and unreserved bytes survive. In particular, a
+// filename cannot supply a scheme, query string or fragment.
+fn relative_href(path: &Path) -> Result<Text> {
+    let mut url = Text::new();
+    for b in portable_path(path)?.as_str().bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            url.push(b as char);
+        } else {
+            write!(url, "%{b:02X}").expect("writing to Text");
         }
     }
-
-    Ok(functions)
+    Ok(url)
 }
 
-/// Extract function documentation from source (fallback pattern matching)
-fn extract_functions(content: &str, include_private: bool) -> List<FunctionDoc> {
-    let mut functions = List::new();
-    let lines: List<&str> = content.lines().collect();
+fn parse_documentation(source: &str) -> ParseResult<Documentation> {
+    let module = VerumParser::new().parse_module_str(source, FileId::new(0))?;
+    Ok(documentation::collect(&module, source))
+}
 
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-
-        // Match function declarations
-        if trimmed.starts_with("pub fn ") || (include_private && trimmed.starts_with("fn ")) {
-            // Extract function signature
-            let signature = Text::from(trimmed);
-            let name = extract_function_name(trimmed);
-
-            // Look back for documentation comments
-            let mut description = Text::new();
-            let mut cbgr_cost = None;
-            let mut time_complexity = None;
-            let mut space_complexity = None;
-            let mut performance_notes = List::new();
-            let mut examples = List::new();
-            let verification_annotations = List::new();
-
-            for i in (0..idx).rev().take(20) {
-                let doc_line = lines[i].trim();
-
-                if doc_line.starts_with("///") {
-                    let content = doc_line.trim_start_matches("///").trim();
-
-                    if content.starts_with("Cost:") || content.starts_with("CBGR:") {
-                        cbgr_cost = Some(Text::from(content));
-                    } else if content.starts_with("Time:") {
-                        time_complexity = Some(Text::from(content));
-                    } else if content.starts_with("Space:") {
-                        space_complexity = Some(Text::from(content));
-                    } else if content.starts_with("Performance:") {
-                        performance_notes.push(Text::from(content));
-                    } else if content.starts_with("Example:") || content.starts_with("```") {
-                        examples.push(Text::from(content));
-                    } else if !content.is_empty() {
-                        if !description.is_empty() {
-                            description.push_str(" ");
-                        }
-                        description.push_str(content);
-                    }
-                } else if doc_line.starts_with("//") {
-                    // Skip regular comments
-                } else if !doc_line.is_empty() {
+// Never invent declarations by matching text in comments, strings or
+// unclosed scopes. Try a single bounded reparse at a token boundary.
+fn recover_prefix(source: &str, before: usize) -> Documentation {
+    let mut end = 0;
+    let mut depth = 0usize;
+    for token in Lexer::new(source, FileId::new(0)).map_while(|token| token.ok()) {
+        let stop = token.span.end as usize;
+        if stop > before {
+            break;
+        }
+        match token.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                let Some(next) = depth.checked_sub(1) else {
                     break;
+                };
+                depth = next;
+                if depth == 0 && matches!(token.kind, TokenKind::RBrace) {
+                    end = stop;
                 }
             }
-
-            functions.push(FunctionDoc {
-                name,
-                signature,
-                description,
-                cbgr_cost,
-                verification_annotations,
-                time_complexity,
-                space_complexity,
-                performance_notes,
-                examples,
-            });
+            TokenKind::Semicolon if depth == 0 => end = stop,
+            _ => {}
         }
     }
-
-    functions
+    if end == 0 || end == source.len() {
+        return Documentation::default();
+    }
+    parse_documentation(&source[..end]).unwrap_or_default()
 }
 
-/// Extract function name from signature
-fn extract_function_name(signature: &str) -> Text {
-    signature
-        .trim_start_matches("pub ")
-        .trim_start_matches("fn ")
-        .split('(')
-        .next()
-        .unwrap_or("unknown")
-        .trim()
-        .into()
+fn collect_page(path: &Path, source: &str, private: bool) -> Result<Page> {
+    let mut lines = List::new();
+    lines.push(0);
+    lines.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
+    let location = |span: Span| {
+        let byte = span.start as usize;
+        let line = lines.partition_point(|offset| *offset <= byte);
+        Location {
+            line,
+            byte_column: byte - lines[line - 1] + 1,
+            byte_start: span.start,
+            byte_end: span.end,
+        }
+    };
+    let mut issues = List::new();
+    let (docs, partial) = match parse_documentation(source) {
+        Ok(docs) => (docs, false),
+        Err(errors) => {
+            let start = errors
+                .iter()
+                .map(|e| e.span.start as usize)
+                .min()
+                .unwrap_or(0);
+            for error in errors {
+                issues.push(Diagnostic {
+                    code: error.code.unwrap_or_else(|| "parse".into()),
+                    message: error.kind.to_string().into(),
+                    location: location(error.span),
+                });
+            }
+            (recover_prefix(source, start), true)
+        }
+    };
+    let coverage = (!partial).then(|| {
+        let mut public_declarations = 0;
+        let mut described = 0;
+        let mut named_parameters = 0;
+        for entry in docs.items.iter().filter(|item| item.public) {
+            public_declarations += 1;
+            described += usize::from(!entry.markdown.as_str().trim().is_empty());
+            named_parameters += entry.params.len();
+        }
+        let missing = docs
+            .issues
+            .iter()
+            .filter(|i| i.public && i.code == "DOC004")
+            .count();
+        Coverage {
+            public_declarations,
+            described,
+            named_parameters,
+            documented_parameters: named_parameters - missing,
+        }
+    });
+    issues.extend(
+        docs.issues
+            .into_iter()
+            .filter(|i| private || i.public)
+            .map(|i| Diagnostic {
+                code: i.code.into(),
+                message: i.message,
+                location: location(i.span),
+            }),
+    );
+    let mut counts = Map::<Text, usize>::new();
+    let items = docs
+        .items
+        .into_iter()
+        .filter(|e| private || e.public)
+        .map(|e| {
+            let count = counts.entry(e.key.clone()).or_default();
+            *count += 1;
+            let anchor = if *count == 1 {
+                e.key.clone()
+            } else {
+                format!("{}-{}", e.key, *count).into()
+            };
+            Declaration {
+                key: e.key,
+                anchor,
+                name: e.name,
+                kind: e.kind,
+                signature: e.signature,
+                public: e.public,
+                markdown: e.markdown,
+                params: e.params,
+                verification_annotations: e.verification_annotations,
+                location: location(e.span),
+            }
+        })
+        .collect();
+    Ok(Page {
+        source_blake3: blake3::hash(source.as_bytes()).to_hex().to_string().into(),
+        coverage,
+        schema_version: 1,
+        source: portable_path(path)?,
+        partial,
+        proof_evaluated: false,
+        overview: docs.overview,
+        items,
+        issues,
+    })
 }
 
-/// Escape user-controlled text for safe interpolation into HTML
-/// content. Replaces the OWASP-defined essential set: `&`, `<`, `>`,
-/// `"`, `'`. Without this, doc comments containing `<script>...`
-/// inject JavaScript into the generated HTML — an XSS vector that
-/// fires whenever a hostile dependency is documented or someone
-/// serves `target/doc/` over HTTP for team consumption.
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
+fn html(text: &str) -> Text {
+    let mut out = Text::with_capacity(text.len());
+    for ch in text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -425,321 +430,362 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-/// Escape a string for safe use as an HTML id / attribute value.
-/// Stricter than escape_html: replaces every non-ASCII-alphanumeric
-/// with `_` so a function named `foo<T, U>` doesn't generate a
-/// `<h2 id="foo<T, U>"...` that breaks anchor resolution.
-fn escape_html_id(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            out.push(ch);
+fn allowed_link(url: &str, anchors: &Set<&str>) -> bool {
+    if let Some(id) = url.strip_prefix('#') {
+        return anchors.contains(&id);
+    }
+    if url.contains(['\\', '<', '>']) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || rest.starts_with('/')
+        || rest
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|host| host.contains('@'))
+    {
+        return false;
+    }
+    reqwest::Url::parse(url)
+        .is_ok_and(|u| u.has_host() && u.username().is_empty() && u.password().is_none())
+}
+
+// Keep the source symbol's spelling even on Markdown hosts which lowercase
+// headings and drop punctuation. These generated IDs are the only literal
+// HTML in Markdown. Never treat a user-authored HTML element as an anchor.
+fn symbol_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn link_targets(page: &Page) -> Set<&str> {
+    let mut targets = Set::new();
+    for d in &page.items {
+        if d.key == d.anchor && symbol_id(&d.key) {
+            targets.insert(d.key.as_str());
         } else {
-            out.push('_');
+            // DOC006. A generated disambiguator is useful for the menu but
+            // a source link must never silently pick an overload.
+            targets.remove(&d.key.as_str());
         }
+    }
+    targets
+}
+
+// Sanitize the parsed tree, not substrings. Markdown references, escaped
+// destinations and autolinks all pass through the same URL policy. The
+// JSON API intentionally retains the original Markdown as source data.
+fn prose(raw: &str, anchors: &Set<&str>, format: Format, depth: u8) -> Result<Text> {
+    use comrak::nodes::{NodeCode, NodeCodeBlock};
+
+    if raw.is_empty() {
+        return Ok(Text::new());
+    }
+    let arena = Arena::new();
+    let mut options = Options::default();
+    options.extension.table = true;
+    options.extension.strikethrough = true;
+    options.render.escape = true;
+    let root = comrak::parse_document(&arena, raw, &options);
+    // Collect before changing siblings. Keep the text/formatting of removed
+    // links and image descriptions and discard only the destination.
+    let mut unwrap = List::new();
+    for node in root.descendants() {
+        let mut data = node.data_mut();
+        match &mut data.value {
+            NodeValue::Image(_) | NodeValue::LinkReferenceDefinition(_) => unwrap.push(node),
+            NodeValue::Link(link) if !allowed_link(&link.url, anchors) => unwrap.push(node),
+            NodeValue::HtmlInline(s) => {
+                data.value = NodeValue::Code(NodeCode::new(std::mem::take(s)));
+            }
+            NodeValue::HtmlBlock(block) => {
+                data.value = NodeValue::CodeBlock(Box::new(NodeCodeBlock::fenced(
+                    "html",
+                    std::mem::take(&mut block.literal),
+                )));
+            }
+            NodeValue::Heading(h) => h.level = (h.level + depth).min(6),
+            _ => {}
+        }
+    }
+    for node in unwrap {
+        while let Some(child) = node.first_child() {
+            node.insert_before(child);
+        }
+        node.detach();
+    }
+    let mut out = Text::new();
+    match format {
+        Format::Html => comrak::format_html(root, &options, &mut out),
+        Format::Markdown => comrak::format_commonmark(root, &options, &mut out),
+        Format::Json => unreachable!("JSON stores the source markup"),
+    }
+    .map_err(|_| CliError::Custom("Could not render documentation".into()))?;
+    if format == Format::Html {
+        out = out.replace("'", "&#x27;");
+    }
+    Ok(out)
+}
+
+fn html_start(title: &str, root: &str) -> Text {
+    format!(r#"<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<title>{} · Verum API</title>
+<link rel="stylesheet" href="{root}styles.css">
+</head><body>
+<header><a href="{root}index.html">Verum API</a></header><main>
+"#, html(title)).into()
+}
+
+fn html_index(index: &Index) -> Text {
+    let mut out = html_start(&index.title, "");
+    out.push_str(&format!(
+        "<h1>{} <small>v{}</small></h1>\n",
+        html(&index.title),
+        html(&index.version)
+    ));
+    if let Some(description) = &index.description {
+        out.push_str(&format!("<p>{}</p>\n", html(description)));
+    }
+    if !index.authors.is_empty() {
+        out.push_str(&format!("<p>By {}</p>\n", html(&index.authors.join(", "))));
+    }
+    out.push_str(&format!(
+        "<p class=\"notice\">{EVIDENCE}</p>\n<h2>Modules</h2>\n<ul class=\"modules\">\n"
+    ));
+    for m in &index.modules {
+        let state = if m.partial {
+            "<strong>Incomplete</strong> "
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "<li><a href=\"{}\">{}</a> <span>{state}{} declarations · {} diagnostics · {}</span></li>\n",
+            html(&m.href),
+            html(&m.source),
+            m.declarations,
+            m.diagnostics,
+            m.coverage_label()
+        ));
+    }
+    out.push_str("</ul></main></body></html>\n");
+    out
+}
+
+fn html_page(page: &Page, root: &str) -> Result<Text> {
+    let mut out = html_start(&page.source, root);
+    let anchors = link_targets(page);
+    out.push_str(&format!("<h1>{}</h1>\n", html(&page.source)));
+    if page.partial {
+        out.push_str(&format!(
+            "<p class=\"warning\"><strong>{PARTIAL}</strong></p>\n"
+        ));
+    }
+    out.push_str(&prose(&page.overview, &anchors, Format::Html, 1)?);
+    if !page.issues.is_empty() {
+        out.push_str(&format!(
+            "<details class=\"warning\"{}><summary>Diagnostics ({})</summary><ul>\n",
+            if page.partial { " open" } else { "" },
+            page.issues.len()
+        ));
+        for issue in &page.issues {
+            out.push_str(&format!(
+                "<li><code>{}</code> at {}:{} · {}</li>\n",
+                html(&issue.code),
+                issue.location.line,
+                issue.location.byte_column,
+                html(&issue.message)
+            ));
+        }
+        out.push_str("</ul></details>\n");
+    }
+    if page.items.is_empty() {
+        out.push_str("<p>No declarations in this view.</p>\n");
+    } else {
+        out.push_str("<nav aria-label=\"Declarations\"><a class=\"skip\" href=\"#api-content\">Skip to declarations</a><ul>\n");
+        for d in &page.items {
+            out.push_str(&format!(
+                "<li><a href=\"#{}\">{}</a></li>\n",
+                html(&d.anchor),
+                html(&d.key)
+            ));
+        }
+        out.push_str("</ul></nav>\n");
+    }
+    out.push_str("<section id=\"api-content\" aria-label=\"API details\">\n");
+    for d in &page.items {
+        let visibility = if d.public { "Public" } else { "Private" };
+        out.push_str(&format!(
+            r##"<div class="function-doc">
+<div class="meta">{visibility} {} · line {} <a href="#{}" aria-label="Permalink to {}">#{}</a></div>
+<h2 id="{}">{}</h2>
+<pre class="signature"><code>{}</code></pre>
+"##,
+            html(d.kind),
+            d.location.line,
+            html(&d.anchor),
+            html(&d.key),
+            html(&d.key),
+            html(&d.anchor),
+            html(&d.name),
+            html(&d.signature)
+        ));
+        out.push_str(&prose(&d.markdown, &anchors, Format::Html, 2)?);
+        if !d.verification_annotations.is_empty()
+            || matches!(
+                d.kind,
+                "function" | "method" | "theorem" | "lemma" | "corollary"
+            )
+        {
+            out.push_str("<div class=\"evidence\"><span class=\"badge badge-unverified\">Unverified</span>\n<p>Proof evidence was not evaluated for this documentation.</p>\n");
+            for annotation in &d.verification_annotations {
+                out.push_str(&format!(
+                    "<p><strong>Declared verification:</strong> <code>{}</code></p>\n",
+                    html(annotation)
+                ));
+            }
+            out.push_str("</div>\n");
+        }
+        out.push_str("</div>\n");
+    }
+    out.push_str("</section></main></body></html>\n");
+    Ok(out)
+}
+
+fn markdown_index(index: &Index) -> Text {
+    let mut out = Text::from(format!(
+        "# {} v{}\n\n",
+        inline(&index.title),
+        inline(&index.version)
+    ));
+    if let Some(description) = &index.description {
+        out.push_str(&format!("{}\n\n", inline(description)));
+    }
+    if !index.authors.is_empty() {
+        out.push_str(&format!("By {}\n\n", inline(&index.authors.join(", "))));
+    }
+    out.push_str(&format!("{EVIDENCE}\n\n## Modules\n\n"));
+    for m in &index.modules {
+        let state = if m.partial { " **Incomplete**" } else { "" };
+        out.push_str(&format!(
+            "- [{}]({}){state} · {} declarations · {} diagnostics · {}\n",
+            inline(&m.source),
+            m.href,
+            m.declarations,
+            m.diagnostics,
+            m.coverage_label()
+        ));
     }
     out
 }
 
-/// Generate HTML documentation for a file
-fn generate_file_doc(path: &Path, functions: &[FunctionDoc]) -> Result<Text> {
-    let mut html = Text::new();
+fn code_fence(out: &mut Text, code: &str) {
+    // Even a signature or attribute containing a fence is inert.
+    let width = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((width + 1).max(3));
+    out.push_str(&format!("{fence}verum\n{code}\n{fence}\n\n"));
+}
 
-    html.push_str("<!DOCTYPE html>\n");
-    html.push_str("<html>\n");
-    html.push_str("<head>\n");
-    html.push_str("  <meta charset=\"utf-8\">\n");
-    html.push_str(&format!(
-        "  <title>{}</title>\n",
-        escape_html(&path.display().to_string())
+fn markdown_page(page: &Page, root: &str) -> Result<Text> {
+    let mut out = Text::from(format!(
+        "[Verum API]({root}index.md)\n\n# {}\n\n",
+        inline(&page.source)
     ));
-    html.push_str("  <link rel=\"stylesheet\" href=\"../styles.css\">\n");
-    html.push_str("</head>\n");
-    html.push_str("<body>\n");
-
-    html.push_str(&format!(
-        "<h1>Module: {}</h1>\n",
-        escape_html(&path.display().to_string())
-    ));
-
-    for func in functions {
-        html.push_str("<div class=\"function-doc\">\n");
-
-        // Function signature
-        html.push_str(&format!(
-            "<h2 id=\"{}\">{}</h2>\n",
-            escape_html_id(func.name.as_str()),
-            escape_html(func.name.as_str())
-        ));
-        html.push_str(&format!(
-            "<pre class=\"signature\">{}</pre>\n",
-            escape_html(func.signature.as_str())
-        ));
-
-        // Source annotations express intent. A checked result requires proof
-        // evidence bound to this declaration, which this generator does not load.
-        html.push_str("<span class=\"badge badge-unverified\">Unverified</span>\n");
-        html.push_str("<p>Proof evidence was not evaluated for this documentation.</p>\n");
-        for annotation in &func.verification_annotations {
-            html.push_str(&format!(
-                "<p><strong>Declared verification:</strong> <code>{}</code></p>\n",
-                escape_html(annotation.as_str())
-            ));
-        }
-
-        // Description
-        if !func.description.is_empty() {
-            html.push_str(&format!(
-                "<p>{}</p>\n",
-                escape_html(func.description.as_str())
-            ));
-        }
-
-        // Cost information
-        html.push_str("<div class=\"cost-info\">\n");
-
-        if let Some(ref cbgr) = func.cbgr_cost {
-            html.push_str(&format!(
-                "<div class=\"cost-item\"><strong>CBGR Cost:</strong> {}</div>\n",
-                escape_html(cbgr.as_str())
-            ));
-        }
-
-        if let Some(ref time) = func.time_complexity {
-            html.push_str(&format!(
-                "<div class=\"cost-item\"><strong>Time Complexity:</strong> {}</div>\n",
-                escape_html(time.as_str())
-            ));
-        }
-
-        if let Some(ref space) = func.space_complexity {
-            html.push_str(&format!(
-                "<div class=\"cost-item\"><strong>Space Complexity:</strong> {}</div>\n",
-                escape_html(space.as_str())
-            ));
-        }
-
-        html.push_str("</div>\n");
-
-        // Performance notes
-        if !func.performance_notes.is_empty() {
-            html.push_str("<div class=\"performance-notes\">\n");
-            html.push_str("<h4>Performance Characteristics</h4>\n");
-            html.push_str("<ul>\n");
-            for note in &func.performance_notes {
-                html.push_str(&format!("<li>{}</li>\n", escape_html(note.as_str())));
-            }
-            html.push_str("</ul>\n");
-            html.push_str("</div>\n");
-        }
-
-        // Examples
-        if !func.examples.is_empty() {
-            html.push_str("<div class=\"examples\">\n");
-            html.push_str("<h4>Examples</h4>\n");
-            for example in &func.examples {
-                html.push_str(&format!("<pre>{}</pre>\n", escape_html(example.as_str())));
-            }
-            html.push_str("</div>\n");
-        }
-
-        html.push_str("</div>\n");
+    let anchors = link_targets(page);
+    if page.partial {
+        out.push_str(&format!("**{PARTIAL}**\n\n"));
     }
-
-    html.push_str("</body>\n");
-    html.push_str("</html>\n");
-
-    Ok(html)
-}
-
-/// Generate index page
-fn generate_index(
-    output_dir: &Path,
-    metadata: &DocMetadata,
-    file_count: usize,
-    func_count: usize,
-) -> Result<()> {
-    let mut html = Text::new();
-
-    html.push_str("<!DOCTYPE html>\n");
-    html.push_str("<html>\n");
-    html.push_str("<head>\n");
-    html.push_str("  <meta charset=\"utf-8\">\n");
-    html.push_str(&format!(
-        "  <title>{} - Documentation</title>\n",
-        escape_html(metadata.title.as_str())
-    ));
-    html.push_str("  <link rel=\"stylesheet\" href=\"styles.css\">\n");
-    html.push_str("</head>\n");
-    html.push_str("<body>\n");
-
-    html.push_str(&format!(
-        "<h1>{} v{}</h1>\n",
-        escape_html(metadata.title.as_str()),
-        escape_html(metadata.version.as_str())
-    ));
-
-    if let Some(ref desc) = metadata.description {
-        html.push_str(&format!(
-            "<p class=\"description\">{}</p>\n",
-            escape_html(desc.as_str())
-        ));
+    out.push_str(&prose(&page.overview, &anchors, Format::Markdown, 1)?);
+    out.push_str(&format!("\n\n{EVIDENCE}\n\n"));
+    if !page.issues.is_empty() {
+        out.push_str("## Diagnostics\n\n");
+        for issue in &page.issues {
+            out.push_str(&format!(
+                "- {} at {}:{} · {}\n",
+                inline(&issue.code),
+                issue.location.line,
+                issue.location.byte_column,
+                inline(&issue.message)
+            ));
+        }
+        out.push('\n');
     }
-
-    html.push_str("<div class=\"stats\">\n");
-    html.push_str(&format!(
-        "<div class=\"stat-item\"><strong>Files:</strong> {}</div>\n",
-        file_count
-    ));
-    html.push_str(&format!(
-        "<div class=\"stat-item\"><strong>Functions:</strong> {}</div>\n",
-        func_count
-    ));
-    html.push_str("</div>\n");
-
-    html.push_str("<h2>About Verum Documentation</h2>\n");
-    html.push_str("<p>This documentation includes comprehensive cost annotations:</p>\n");
-    html.push_str("<ul>\n");
-    html.push_str("<li><strong>CBGR Cost:</strong> Runtime overhead for reference checks (~1.5ns per check)</li>\n");
-    html.push_str("<li><strong>Verification:</strong> Source annotations describe requested checks. Proof evidence is not evaluated; declarations are shown as Unverified.</li>\n");
-    html.push_str("<li><strong>Complexity:</strong> Time and space complexity analysis</li>\n");
-    html.push_str("<li><strong>Performance:</strong> Detailed performance characteristics</li>\n");
-    html.push_str("</ul>\n");
-
-    html.push_str("</body>\n");
-    html.push_str("</html>\n");
-
-    fs::write(output_dir.join("index.html"), html)?;
-    Ok(())
+    for d in &page.items {
+        let visibility = if d.public { "Public" } else { "Private" };
+        if symbol_id(&d.anchor) {
+            out.push_str(&format!("<a name=\"{}\"></a>\n\n", d.anchor));
+        }
+        out.push_str(&format!(
+            "## {}\n\n{visibility} {} · line {}\n\n",
+            inline(&d.key),
+            inline(d.kind),
+            d.location.line
+        ));
+        code_fence(&mut out, &d.signature);
+        for annotation in &d.verification_annotations {
+            out.push_str("Declared verification:\n\n");
+            code_fence(&mut out, annotation);
+        }
+        out.push_str(&prose(&d.markdown, &anchors, Format::Markdown, 2)?);
+        out.push_str("\n\n");
+    }
+    Ok(out)
 }
 
-/// Generate CSS styles
-fn generate_styles(output_dir: &Path) -> Result<()> {
-    let css = r#"
-body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    line-height: 1.6;
-    max-width: 1200px;
-    margin: 0 auto;
-    padding: 20px;
-    color: #333;
-}
-
-h1 {
-    color: #2c3e50;
-    border-bottom: 2px solid #3498db;
-    padding-bottom: 10px;
-}
-
-h2 {
-    color: #34495e;
-    margin-top: 30px;
-}
-
-.function-doc {
-    background: #f8f9fa;
-    border: 1px solid #dee2e6;
-    border-radius: 8px;
-    padding: 20px;
-    margin: 20px 0;
-}
-
-.signature {
-    background: #2c3e50;
-    color: #ecf0f1;
-    padding: 15px;
-    border-radius: 5px;
-    overflow-x: auto;
-}
-
-.badge {
-    display: inline-block;
-    padding: 4px 12px;
-    border-radius: 12px;
-    font-size: 12px;
-    font-weight: bold;
-    margin: 10px 0;
-}
-
-.badge-unverified {
-    background: #95a5a6;
-    color: white;
-}
-
-.cost-info {
-    background: #fff3cd;
-    border-left: 4px solid #ffc107;
-    padding: 15px;
-    margin: 15px 0;
-}
-
-.cost-item {
-    margin: 5px 0;
-}
-
-.performance-notes {
-    background: #d1ecf1;
-    border-left: 4px solid #17a2b8;
-    padding: 15px;
-    margin: 15px 0;
-}
-
-.examples {
-    background: #d4edda;
-    border-left: 4px solid #28a745;
-    padding: 15px;
-    margin: 15px 0;
-}
-
-.stats {
-    background: #e7f3ff;
-    border: 1px solid #b3d9ff;
-    border-radius: 5px;
-    padding: 15px;
-    margin: 20px 0;
-}
-
-.stat-item {
-    display: inline-block;
-    margin-right: 30px;
-}
-
-.description {
-    font-size: 18px;
-    color: #555;
-}
+const STYLES: &str = r#"
+:root{color-scheme:light dark;--bg:#fff;--text:#182634;--muted:#485d70;--link:#005c9d;--line:#cbd5de;--subtle:#f1f6fa;--warn:#895400}
+@media(prefers-color-scheme:dark){:root{--bg:#121923;--text:#e1ecf6;--muted:#a6bfd3;--link:#89ceff;--line:#3d5266;--subtle:#1c2a39;--warn:#ffcb73}}
+*{box-sizing:border-box}
+body{margin:auto;max-width:70rem;padding:0 clamp(1rem,5vw,4rem) 4rem;background:var(--bg);color:var(--text);font:1rem/1.65 system-ui,sans-serif;overflow-wrap:anywhere}
+header{border-bottom:1px solid var(--line);padding:1rem 0;font-weight:700}
+h1,h2,h3{line-height:1.25;scroll-margin-block-start:1rem}
+h2:target{background:var(--subtle);outline:2px solid var(--link);outline-offset:.25rem}
+a{color:var(--link);text-underline-offset:.18em}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--link);outline-offset:3px}
+small,.meta,.evidence,.notice,.modules span{color:var(--muted);font-size:.9rem}
+pre,code,nav{font: .94rem/1.55 ui-monospace,monospace}
+code{background:var(--subtle);padding:.12rem .22rem;border-radius:.25rem}
+pre{overflow:auto;padding:1rem;background:var(--subtle);border-radius:.5rem}
+pre code{padding:0}
+.signature{white-space:pre-wrap}
+table{display:block;overflow:auto;border-collapse:collapse}
+td,th{border:1px solid var(--line);padding:.45rem .75rem}
+.modules,nav ul{list-style:none;padding:0}
+.modules li,nav ul,.evidence{display:flex;flex-wrap:wrap;align-items:baseline;gap:.35rem 1rem}
+.modules li{justify-content:space-between;padding:.75rem 0;border-bottom:1px solid var(--line)}
+.warning,.notice{padding:.75rem 1rem;border-inline-start:3px solid currentColor;background:var(--subtle)}
+.warning,.modules strong{color:var(--warn)}
+summary{cursor:pointer}
+.function-doc{border-top:1px solid var(--line);padding:2rem 0}
+.function-doc h2{margin-top:.5rem}
+.badge{background:var(--subtle);border-radius:1rem;padding:.1rem .6rem}
+.evidence p{margin:0}
+.skip:not(:focus){position:absolute;clip-path:inset(100%)}
 "#;
 
-    fs::write(output_dir.join("styles.css"), css)?;
-    Ok(())
-}
-
-/// Open documentation in browser
 fn open_in_browser(path: &Path) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(path)
-            .spawn()
-            .map_err(|e| CliError::Custom(format!("Failed to open browser: {}", e)))?;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(path)
-            .spawn()
-            .map_err(|e| CliError::Custom(format!("Failed to open browser: {}", e)))?;
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(&["/C", "start", path.to_str().unwrap_or("")])
-            .spawn()
-            .map_err(|e| CliError::Custom(format!("Failed to open browser: {}", e)))?;
-    }
-
+    let opener = match std::env::consts::OS {
+        "macos" => "open",
+        "linux" | "freebsd" => "xdg-open",
+        "windows" => "explorer.exe",
+        os => {
+            return Err(CliError::Custom(format!(
+                "No document opener configured for {os}"
+            )));
+        }
+    };
+    std::process::Command::new(opener)
+        .arg(path.canonicalize()?)
+        .spawn()
+        .map_err(|e| CliError::Custom(format!("Failed to start {opener}: {e}")))?;
     Ok(())
 }
 

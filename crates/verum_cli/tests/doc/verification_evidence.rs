@@ -1,7 +1,7 @@
 //! T1640: documentation reports source intent separately from proof evidence.
 //! The actual generator runs in a child process so its project cwd is isolated.
 
-use super::{execute, extract_functions_from_ast};
+use super::{execute, parse_documentation};
 use crate::config::Manifest;
 use std::path::Path;
 use std::process::Command;
@@ -67,6 +67,11 @@ fn generated_index_explains_the_evidence_boundary() {
     child_case("index");
 }
 
+#[test]
+fn all_three_formats_follow_the_same_source_index() {
+    child_case("formats");
+}
+
 fn child_case(case: &str) {
     let output = Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", CHILD_TEST, "--nocapture"])
@@ -78,6 +83,12 @@ fn child_case(case: &str) {
         "case {case} failed:\nstdout:\n{}\nstderr:\n{}",
         std::str::from_utf8(&output.stdout).unwrap_or("non-UTF-8 stdout"),
         std::str::from_utf8(&output.stderr).unwrap_or("non-UTF-8 stderr"),
+    );
+    assert!(
+        std::str::from_utf8(&output.stdout)
+            .unwrap_or_default()
+            .contains("1 passed"),
+        "child must actually execute the generator test"
     );
 }
 
@@ -94,20 +105,30 @@ fn isolated_generator_case() {
         "[cog]\nname = \"evidence-docs\"\nversion = \"0.1.0\"\n",
     )
     .unwrap();
+    if case == "formats" {
+        check_formats();
+        return;
+    }
     let source = if case == "fallback" {
         FALLBACK
     } else {
         ANNOTATED
     };
     let source_path = Path::new("src/sample.vr");
-    let parsed = extract_functions_from_ast(source, false, source_path);
+    let parsed = parse_documentation(source);
     if case == "fallback" {
         assert!(parsed.is_err(), "the fallback control must fail parsing");
     } else {
-        assert_eq!(parsed.expect("valid annotated functions").len(), 10);
+        assert_eq!(parsed.expect("valid annotated functions").items.len(), 10);
     }
     std::fs::write(source_path, source).unwrap();
-    execute(false, false, true, "html").expect("generate actual project documentation");
+    let result = execute(false, false, true, "html");
+    if case == "fallback" {
+        let err = result.expect_err("partial API output must not pass CI");
+        assert!(err.to_string().contains("Incomplete documentation"));
+    } else {
+        result.expect("generate actual project documentation");
+    }
     let html = std::fs::read_to_string("target/doc/sample.html").unwrap();
     let index = std::fs::read_to_string("target/doc/index.html").unwrap();
 
@@ -144,10 +165,21 @@ fn isolated_generator_case() {
             );
         }
         "fallback" => {
+            assert!(index.contains("Incomplete"));
+            assert!(html.contains("Parsing failed"));
+            assert!(!html.contains("id=\"unfinished\""));
             assert_unverified(function_section(&html, "prose_claim"));
             assert_unverified(function_section(&html, "comment_strategy"));
             assert!(html.contains("the author&#x27;s unsupported claim."));
             assert!(html.contains("@verify(certified)"));
+            assert!(execute(false, false, true, "markdown").is_err());
+            assert!(read("sample.md").contains("Parsing failed"));
+            assert!(execute(false, false, true, "json").is_err());
+            let page = json("sample.json");
+            assert_eq!(page["partial"], true);
+            assert_eq!(page["proof_evaluated"], false);
+            assert_eq!(page["items"].as_array().unwrap().len(), 2);
+            assert!(!page["issues"].as_array().unwrap().is_empty());
         }
         "index" => {
             assert!(index.contains("Source annotations describe requested checks"));
@@ -173,4 +205,194 @@ fn assert_unverified(section: &str) {
     );
     assert!(!section.contains("badge-proven"));
     assert!(section.contains("Proof evidence was not evaluated for this documentation."));
+}
+
+fn read(path: &str) -> verum_common::Text {
+    std::fs::read_to_string(Path::new("target/doc").join(path))
+        .unwrap()
+        .into()
+}
+
+fn json(path: &str) -> serde_json::Value {
+    serde_json::from_str(&read(path)).unwrap()
+}
+
+fn check_formats() {
+    const SOURCE: &str = r#"//! Module **overview**.
+///
+/// A point.
+public type Point is {
+    /// Horizontal component.
+    public coord: Int,
+    private secretField: Int,
+};
+
+/// A public constant.
+public const LIMIT: Int = 4;
+
+/// Read [the component](#Point.coord) up to [`LIMIT`].
+///
+/// 1. Check the bound.
+/// 2. **Return** the input.
+///
+/// @param value The input.
+public fn measure(value: Int) -> Int { value }
+
+/// [Invisible diagnostic](#notPresent)
+private fn hidden() {}
+"#;
+
+    std::fs::create_dir_all("src/dir #/nested").unwrap();
+    std::fs::write("src/dir #/nested/example.vr", SOURCE).unwrap();
+    std::fs::write("src/index.vr", "public fn entry() {}").unwrap();
+    assert!(execute(false, false, true, "yaml").is_err());
+    assert!(!Path::new("target/doc/index.html").exists());
+
+    execute(false, false, true, "markdown").unwrap();
+    assert!(!Path::new("target/doc/index.html").exists());
+    assert!(read("index.md").contains("](dir%20%23/nested/example.md)"));
+    let md = read("dir #/nested/example.md");
+    for expected in [
+        "[Verum API](../../index.md)",
+        "<a name=\"Point.coord\"></a>",
+        "<a name=\"LIMIT\"></a>",
+        "](#Point.coord)",
+        "](#LIMIT)",
+        "## LIMIT",
+        "## measure",
+        "measure(value: Int) -> Int",
+    ] {
+        assert!(md.contains(expected), "missing {expected} in {md}");
+    }
+
+    execute(false, false, true, "json").unwrap();
+    let index = json("index.json");
+    assert_eq!(index["modules"][0]["href"], "dir%20%23/nested/example.json");
+    assert_eq!(index["modules"][0]["declarations"], 4);
+    let summary = &index["modules"][0];
+    assert_eq!(summary["coverage"]["public_declarations"], 4);
+    assert_eq!(summary["coverage"]["described"], 4);
+    assert_eq!(summary["coverage"]["named_parameters"], 1);
+    assert_eq!(summary["coverage"]["documented_parameters"], 1);
+    assert_eq!(
+        summary["source_blake3"],
+        blake3::hash(SOURCE.as_bytes()).to_hex().as_str()
+    );
+    assert_eq!(index["modules"][1]["href"], "index.vr.json");
+    assert_eq!(json("index.vr.json")["issues"][0]["code"], "DOC001");
+    let page = json("dir #/nested/example.json");
+    assert_eq!(page["proof_evaluated"], false);
+    assert_eq!(page["partial"], false);
+    assert_eq!(page["items"][1]["key"], "Point.coord");
+    assert_eq!(page["items"][2]["kind"], "constant");
+    let function = &page["items"][3];
+    assert_eq!(function["name"], "measure");
+    assert_eq!(function["params"][0], "value");
+    assert_eq!(
+        function["location"]["byte_start"],
+        SOURCE.find("measure(").unwrap()
+    );
+    assert!(function["markdown"].as_str().unwrap().contains("#LIMIT"));
+
+    execute(false, false, true, "html").unwrap();
+    let index = read("index.html");
+    assert!(index.contains("href=\"dir%20%23/nested/example.html\""));
+    assert!(index.contains("href=\"index.vr.html\""));
+    let page = read("dir #/nested/example.html");
+    for expected in [
+        "href=\"../../styles.css\"",
+        "href=\"../../index.html\"",
+        "id=\"Point.coord\"",
+        "<strong>overview</strong>",
+        "<ol>",
+        "<strong>Return</strong>",
+        "<a href=\"#LIMIT\"><code>LIMIT</code></a>",
+        "measure(value: Int) -&gt; Int",
+    ] {
+        assert!(page.contains(expected), "missing {expected} in {page}");
+    }
+    for output in [md, page, read("dir #/nested/example.json")] {
+        for forbidden in [
+            "hidden",
+            "secretField",
+            "notPresent",
+            "1.5ns",
+            "PatternKind",
+            "CBGR Cost",
+        ] {
+            assert!(
+                !output.contains(forbidden),
+                "unexpected {forbidden} in {output}"
+            );
+        }
+    }
+    execute(false, true, true, "html").unwrap();
+    let private = std::fs::read_to_string("target/doc-private/dir #/nested/example.html").unwrap();
+    assert!(private.contains("id=\"hidden\""));
+    assert!(private.contains("id=\"Point.secretField\""));
+    assert!(private.contains("DOC002"));
+    assert!(!read("dir #/nested/example.html").contains("id=\"hidden\""));
+    execute(false, true, true, "json").unwrap();
+    execute(false, false, true, "md").unwrap();
+    assert!(!read("dir #/nested/example.json").contains("secretField"));
+    assert!(!read("dir #/nested/example.html").contains("id=\"hidden\""));
+}
+
+#[test]
+fn markdown_destinations_are_checked_after_reference_resolution() {
+    use super::{Format, prose};
+    let source = r#"[read](https://example.org/docs) [go](#Known) [bad](#absent)
+[no](javascript:alert) [cmd](command:run) [fake](https://user@example.com/)
+[scheme](//example.org) [local](file:///etc/file) [ref][other]
+![diagram](https://img.example.org/track)
+<em onclick="bad()">not HTML</em>
+
+[other]: data:text/html,bad
+
+<script>alert(1)</script>
+"#;
+    let anchors = ["Known"].into_iter().collect();
+    let rendered = prose(source, &anchors, Format::Html, 2).unwrap();
+    assert!(rendered.contains("href=\"https://example.org/docs\""));
+    assert!(rendered.contains("href=\"#Known\""));
+    assert_eq!(rendered.as_str().matches("href=").count(), 2, "{rendered}");
+    assert!(rendered.contains("diagram"));
+    assert!(rendered.contains("&lt;script&gt;"));
+    for prohibited in [
+        "<img",
+        "<script",
+        "<em onclick",
+        "javascript:",
+        "command:",
+        "data:text",
+        "img.example.org",
+        "user@example.com",
+    ] {
+        assert!(!rendered.contains(prohibited), "{rendered}");
+    }
+    let markdown = prose(source, &anchors, Format::Markdown, 2).unwrap();
+    assert!(!markdown.contains("img.example.org"));
+    assert!(!markdown.contains("javascript:"));
+    let round_trip = comrak::markdown_to_html(&markdown, &comrak::Options::default());
+    assert!(!round_trip.contains("<img"), "{round_trip}");
+}
+
+#[test]
+fn recovery_does_not_publish_names_from_comments_or_strings() {
+    let p = super::collect_page(
+        Path::new("src/sample.vr"),
+        r#"
+public fn valid() {}
+/*
+pub fn from_comment() {}
+*/
+private fn stray() {
+    let text = "pub fn from_text() {}";
+"#,
+        false,
+    )
+    .unwrap();
+    assert!(p.partial);
+    assert_eq!(p.items.len(), 1);
+    assert_eq!(p.items[0].name, "valid");
 }

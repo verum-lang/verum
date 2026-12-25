@@ -13,12 +13,11 @@
 //! target/lint-cache/
 //!  <config-hash>/
 //!  <source-hash>.json ← Vec<CachedIssue> for one file
-//!  index.json ← top-level metadata (version, last-cleanup)
 //! ```
 //!
-//! `<config-hash>` folds the serialised `LintConfig` and the
-//! verum_cli crate version. Any change to severity_map / presets /
-//! custom rules / verum_cli itself produces a new directory; old
+//! `<config-hash>` covers the effective lint policy, including typed
+//! rule settings, the CLI version and the diagnostic cache format.
+//! A different policy produces a new directory. Old
 //! directories become unreachable and are cleaned up by the GC step
 //! (see [`gc`]). The per-file key hashes the source path and bytes because
 //! diagnostics retain their locations and custom rules can be path-sensitive.
@@ -36,10 +35,10 @@ use blake3::Hasher;
 use serde::{Deserialize, Serialize};
 
 use super::lint::{LintConfig, LintIssue, LintLevel};
-use verum_common::Text;
+use verum_common::{List, Text};
 
 /// Bump when cached diagnostics or their on-disk representation become stale.
-const CACHE_FORMAT_VERSION: u32 = 3;
+const CACHE_FORMAT_VERSION: u32 = 4;
 
 /// Per-issue cache record. Mirrors `LintIssue` but uses `String`
 /// for the rule name so it survives a serialisation round-trip;
@@ -78,7 +77,9 @@ impl LintCache {
     /// `enabled` flag is the kill switch read from the CLI
     /// (`--no-cache`) or `[lint.cache].enabled = false`.
     pub fn new(target_dir: &Path, config: &LintConfig, enabled: bool) -> Self {
-        let bucket = target_dir.join("lint-cache").join(config_hash(config));
+        let bucket = target_dir
+            .join("lint-cache")
+            .join(config_hash(config).to_hex().as_str());
         if enabled {
             // Best-effort directory creation. If the FS rejects us
             // we'll just miss every cache entry, which is correct
@@ -189,70 +190,136 @@ pub fn source_key(path: &Path, content: &str) -> String {
     hash.finalize().to_hex().to_string()
 }
 
-/// Hash the resolved config + the verum_cli crate version. Two runs
-/// with different presets / severity maps / custom rules produce
-/// different config hashes, so they never share cache entries.
-fn config_hash(config: &LintConfig) -> String {
-    let mut hasher = Hasher::new();
-    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hasher.update(b"\n");
-    if let Some(extends) = &config.extends {
-        hasher.update(b"extends=");
-        hasher.update(extends.as_bytes());
-        hasher.update(b"\n");
+/// Length-prefix each field and list. Configuration values can themselves
+/// contain delimiters, and empty override slots still affect policy.
+struct ConfigKey(Hasher);
+
+impl ConfigKey {
+    fn count(&mut self, count: usize) {
+        self.0.update(&(count as u64).to_le_bytes());
     }
-    let mut sev: Vec<(&str, LintLevel)> = config
-        .severity_map
-        .iter()
-        .map(|(k, v)| (k.as_str(), *v))
-        .collect();
-    sev.sort_by_key(|(k, _)| *k);
-    for (rule, lvl) in sev {
-        hasher.update(b"sev=");
-        hasher.update(rule.as_bytes());
-        hasher.update(b"=");
-        hasher.update(lvl.as_str().as_bytes());
-        hasher.update(b"\n");
+
+    fn text(&mut self, value: &str) {
+        self.count(value.len());
+        self.0.update(value.as_bytes());
     }
-    let mut sets: [(&str, Vec<&String>); 4] = [
-        ("disabled", config.disabled.iter().collect()),
-        ("denied", config.denied.iter().collect()),
-        ("allowed", config.allowed.iter().collect()),
-        ("warned", config.warned.iter().collect()),
-    ];
-    for (label, list) in &mut sets {
-        list.sort();
-        hasher.update(label.as_bytes());
-        for n in list {
-            hasher.update(b"=");
-            hasher.update(n.as_bytes());
+
+    fn optional(&mut self, value: Option<&str>) {
+        self.0.update(&[value.is_some() as u8]);
+        if let Some(s) = value {
+            self.text(s);
         }
-        hasher.update(b"\n");
     }
-    let mut overrides: Vec<&(String, super::lint::FileOverride)> =
-        config.per_file_overrides.iter().collect();
-    overrides.sort_by(|a, b| a.0.cmp(&b.0));
-    for (pat, ovr) in overrides {
-        hasher.update(b"override=");
-        hasher.update(pat.as_bytes());
-        for slot in [&ovr.allow, &ovr.deny, &ovr.warn, &ovr.disable] {
-            for r in slot {
-                hasher.update(b":");
-                hasher.update(r.as_bytes());
+
+    fn list<'a>(&mut self, values: impl ExactSizeIterator<Item = &'a str>) {
+        self.count(values.len());
+        for value in values {
+            self.text(value);
+        }
+    }
+
+    /// Preserve TOML scalar types and array order. A table is its sorted
+    /// names followed by the corresponding values, independent of map order.
+    /// Each node is queued once, without recursing on the source's nesting.
+    fn rule_settings(&mut self, root: &toml::Value) {
+        use toml::Value;
+        let mut pending = List::new();
+        pending.push(root);
+        while let Some(value) = pending.pop() {
+            self.text(value.type_str());
+            match value {
+                Value::String(text) => self.text(text),
+                Value::Integer(n) => {
+                    self.0.update(&n.to_le_bytes());
+                }
+                Value::Float(f) => {
+                    self.0.update(&f.to_bits().to_le_bytes());
+                }
+                Value::Boolean(b) => {
+                    self.0.update(&[*b as u8]);
+                }
+                Value::Datetime(dt) => self.text(&dt.to_string()),
+                Value::Array(items) => {
+                    self.count(items.len());
+                    pending.extend(items.iter().rev());
+                }
+                Value::Table(table) => {
+                    let mut entries: List<_> = table.iter().collect();
+                    entries.sort_unstable_by_key(|&(name, _)| name);
+                    self.list(entries.iter().map(|(name, _)| name.as_str()));
+                    pending.extend(entries.into_iter().rev().map(|(_, value)| value));
+                }
             }
         }
-        hasher.update(b"\n");
     }
-    for rule in &config.custom_rules {
-        hasher.update(b"custom=");
-        hasher.update(rule.name.as_bytes());
-        hasher.update(b"|");
-        hasher.update(rule.pattern.as_bytes());
-        hasher.update(b"|");
-        hasher.update(rule.level.as_str().as_bytes());
-        hasher.update(b"\n");
+}
+
+/// Profiles are applied before cache construction. Hash the resulting
+/// policy so an unused profile never invalidates an unrelated lint run.
+fn config_hash(config: &LintConfig) -> blake3::Hash {
+    let LintConfig {
+        extends,
+        disabled,
+        denied,
+        allowed,
+        warned,
+        severity_map,
+        rules,
+        per_file_overrides,
+        profiles: _,
+        custom_rules,
+    } = config;
+    let mut key = ConfigKey(Hasher::new());
+    key.0.update(&CACHE_FORMAT_VERSION.to_le_bytes());
+    key.text(env!("CARGO_PKG_VERSION"));
+    key.optional(extends.as_deref());
+
+    for set in [disabled, denied, allowed, warned] {
+        let mut entries: List<_> = set.iter().map(|s| s.as_str()).collect();
+        entries.sort_unstable();
+        key.list(entries.into_iter());
     }
-    hasher.finalize().to_hex().to_string()
+    let mut levels: List<_> = severity_map.iter().collect();
+    levels.sort_unstable_by_key(|&(name, _)| name);
+    key.count(levels.len());
+    for (name, level) in levels {
+        key.text(name);
+        key.text(level.as_str());
+    }
+    let mut settings: List<_> = rules.iter().collect();
+    settings.sort_unstable_by_key(|&(name, _)| name);
+    key.count(settings.len());
+    for (name, value) in settings {
+        key.text(name);
+        key.rule_settings(value);
+    }
+
+    // The first match wins between equally specific file patterns.
+    key.count(per_file_overrides.len());
+    for (pattern, policy) in per_file_overrides {
+        key.text(pattern);
+        for slot in [&policy.allow, &policy.deny, &policy.warn, &policy.disable] {
+            key.list(slot.iter().map(|s| s.as_str()));
+        }
+    }
+    key.count(custom_rules.len());
+    for rule in custom_rules {
+        key.text(&rule.name);
+        key.text(&rule.pattern);
+        key.text(&rule.message);
+        key.text(rule.level.as_str());
+        key.list(rule.paths.iter().map(|s| s.as_str()));
+        key.list(rule.exclude.iter().map(|s| s.as_str()));
+        key.optional(rule.suggestion.as_deref());
+        key.0.update(&[rule.ast_match.is_some() as u8]);
+        if let Some(spec) = &rule.ast_match {
+            key.text(&spec.kind);
+            key.optional(spec.method.as_deref());
+            key.optional(spec.path.as_deref());
+            key.optional(spec.name.as_deref());
+        }
+    }
+    key.0.finalize()
 }
 
 fn from_lint_issue(issue: &LintIssue) -> CachedIssue {

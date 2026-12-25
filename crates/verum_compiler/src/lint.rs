@@ -26,6 +26,7 @@
 //! - W0903: Unstable intrinsic
 
 use std::collections::HashMap;
+use verum_common::Text;
 use verum_diagnostics::{Diagnostic, DiagnosticBuilder, Severity};
 
 // Re-export Span from verum_ast for convenience (byte-offset based)
@@ -309,6 +310,11 @@ pub struct LintConfig {
     /// remain debug traces regardless of this flag — they are not
     /// codebase defects.
     pub strict_codegen: bool,
+    /// Description coverage and parameter coverage are independently opt-in.
+    /// Broken references and invalid explicit contracts warn by default.
+    pub missing_docs: LintLevel,
+    pub missing_param_docs: LintLevel,
+    pub doc_integrity: LintLevel,
     /// Per-lint level overrides.
     pub lint_levels: HashMap<IntrinsicLint, LintLevel>,
 }
@@ -336,6 +342,9 @@ impl Default for LintConfig {
             deny_warnings: false,
             strict_intrinsics: false,
             strict_codegen: !lenient_env,
+            missing_docs: LintLevel::Allow,
+            missing_param_docs: LintLevel::Allow,
+            doc_integrity: LintLevel::Warn,
             lint_levels: HashMap::new(),
         }
     }
@@ -411,47 +420,59 @@ impl LintConfig {
         }
     }
 
-    /// Parse lint settings from CLI flags.
-    ///
-    /// Accepts flags like:
-    /// - `-D missing_intrinsic` (deny)
-    /// - `-W intrinsic_deprecated` (warn)
-    /// - `-A intrinsic_unstable` (allow)
-    /// - `-F intrinsic_arg_count` (forbid)
+    /// Effective documentation policy, shared by project and single-file builds.
+    pub fn documentation_level(&self, code: &str) -> LintLevel {
+        self.apply_global_modifiers(match code {
+            "DOC001" => self.missing_docs,
+            "DOC004" => self.missing_param_docs,
+            _ => self.doc_integrity,
+        })
+    }
+
+    pub fn set_named_level(&mut self, name: &str, level: LintLevel) -> bool {
+        let field = match name {
+            "warnings" if matches!(level, LintLevel::Deny | LintLevel::Forbid) => {
+                self.deny_warnings = true;
+                return true;
+            }
+            "missing_docs" => &mut self.missing_docs,
+            "missing_param_docs" => &mut self.missing_param_docs,
+            "doc_integrity" => &mut self.doc_integrity,
+            _ => {
+                let Some(lint) = IntrinsicLint::from_str(name) else { return false };
+                self.set_lint_level(lint, level);
+                return true;
+            }
+        };
+        if *field != LintLevel::Forbid {
+            *field = level;
+        }
+        true
+    }
+
+    /// Apply increasingly strict levels. A typo must not silently weaken CI.
     pub fn apply_cli_flags(
         &mut self,
-        deny: &[String],
-        warn: &[String],
-        allow: &[String],
-        forbid: &[String],
-    ) {
-        for lint_name in forbid {
-            if let Some(lint) = IntrinsicLint::from_str(lint_name) {
-                self.lint_levels.insert(lint, LintLevel::Forbid);
-            }
-        }
-        for lint_name in deny {
-            if let Some(lint) = IntrinsicLint::from_str(lint_name) {
-                // Don't override forbid
-                if self.lint_levels.get(&lint) != Some(&LintLevel::Forbid) {
-                    self.lint_levels.insert(lint, LintLevel::Deny);
+        deny: &[Text],
+        warn: &[Text],
+        allow: &[Text],
+        forbid: &[Text],
+    ) -> Result<(), Text> {
+        let mut next = self.clone();
+        for (names, flag, level) in [
+            (allow, "-A", LintLevel::Allow),
+            (warn, "-W", LintLevel::Warn),
+            (deny, "-D", LintLevel::Deny),
+            (forbid, "-F", LintLevel::Forbid),
+        ] {
+            for name in names {
+                if !next.set_named_level(name, level) {
+                    return Err(format!("Unknown lint `{name}` for {flag}").into());
                 }
             }
         }
-        for lint_name in warn {
-            if let Some(lint) = IntrinsicLint::from_str(lint_name) {
-                if self.lint_levels.get(&lint) != Some(&LintLevel::Forbid) {
-                    self.lint_levels.insert(lint, LintLevel::Warn);
-                }
-            }
-        }
-        for lint_name in allow {
-            if let Some(lint) = IntrinsicLint::from_str(lint_name) {
-                if self.lint_levels.get(&lint) != Some(&LintLevel::Forbid) {
-                    self.lint_levels.insert(lint, LintLevel::Allow);
-                }
-            }
-        }
+        *self = next;
+        Ok(())
     }
 }
 

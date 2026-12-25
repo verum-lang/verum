@@ -1237,7 +1237,8 @@ impl<'s> CompilationPipeline<'s> {
     /// and that spread is precisely how this one came to be invoked
     /// from none.
     pub(crate) fn on_module_parsed(&self, module: &Module) -> Result<()> {
-        self.phase_ats_v(module)
+        self.phase_ats_v(module)?;
+        self.check_documentation(module)
     }
 
     pub fn phase_parse(&mut self, file_id: FileId) -> Result<Module> {
@@ -1246,6 +1247,9 @@ impl<'s> CompilationPipeline<'s> {
         // Check cache first
         if let Some(cached) = self.session.get_module(file_id) {
             debug!("Using cached module");
+            // A session may re-use the parse after tightening a lint policy.
+            self.check_documentation(&cached)?;
+            self.session.abort_if_errors()?;
             // Still need to clone here since we can't return Shared as Module
             return Ok((*cached).clone());
         }
@@ -1457,11 +1461,9 @@ impl<'s> CompilationPipeline<'s> {
 
         self.on_module_parsed(&module)?;
 
-        // Cache the module (session still uses its own caching mechanism)
-        self.session.cache_module(file_id, module.clone());
-
-        // Abort if errors
+        // A rejected declaration must not become a successful cache hit.
         self.session.abort_if_errors()?;
+        self.session.cache_module(file_id, module.clone());
 
         Ok(module)
     }
