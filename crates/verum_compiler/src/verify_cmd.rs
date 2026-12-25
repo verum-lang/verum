@@ -397,8 +397,21 @@ impl<'s> VerifyCommand<'s> {
         Ok(report)
     }
 
-    pub fn run(mut self, function_name: Option<&str>) -> Result<()> {
-        let report = self.run_to_report(function_name)?;
+    pub fn run(self, function_name: Option<&str>) -> Result<()> {
+        self.run_with_report(function_name).1
+    }
+
+    /// Run single-file verification and return both the structured JSON report
+    /// (when analysis completed) and the verification exit outcome (T5972).
+    pub fn run_with_report(
+        mut self,
+        function_name: Option<&str>,
+    ) -> (Option<VerificationReportJson>, Result<()>) {
+        let report = match self.run_to_report(function_name) {
+            Ok(report) => report,
+            Err(error) => return (None, Err(error)),
+        };
+        let json_report = report.to_json();
 
         // --lsp-mode short-circuit: emit one LSP-formatted JSON
         // diagnostic per line on stdout, then skip the human
@@ -407,7 +420,7 @@ impl<'s> VerifyCommand<'s> {
         // `textDocument/publishDiagnostics` notification.
         if std::env::var("VERUM_LSP_MODE").is_ok() {
             self.emit_lsp_diagnostics(&report);
-            return Ok(());
+            return (Some(json_report), Ok(()));
         }
 
         // Display report
@@ -450,32 +463,42 @@ impl<'s> VerifyCommand<'s> {
 
         // Export to JSON if requested
         if self.session.options().export_verification_json {
-            self.export_json(&report)?;
+            if let Err(error) = self.export_json(&report) {
+                return (Some(json_report), Err(error));
+            }
         }
 
         // Check budget
         if self.budget_tracker.is_exceeded() {
             let exceeded_by = self.budget_tracker.exceeded_by();
-            anyhow::bail!(
-                "Verification budget exceeded by {:.1}s",
-                exceeded_by.as_secs_f64()
+            return (
+                Some(json_report),
+                Err(anyhow::anyhow!(
+                    "Verification budget exceeded by {:.1}s",
+                    exceeded_by.as_secs_f64()
+                )),
             );
         }
 
         // Exit with error if any verification failed
         if report.has_failures() {
-            anyhow::bail!("Verification failed");
+            return (Some(json_report), Err(anyhow::anyhow!("Verification failed")));
         }
         if report.num_timeout() > 0 {
-            anyhow::bail!("Verification timed out");
+            return (Some(json_report), Err(anyhow::anyhow!("Verification timed out")));
         }
         if report.num_with_evidence(ProofEvidence::Assumed) > 0
             || report.num_with_evidence(ProofEvidence::Admitted) > 0
         {
-            anyhow::bail!("Verification contains theorem obligations without a completed proof");
+            return (
+                Some(json_report),
+                Err(anyhow::anyhow!(
+                    "Verification contains theorem obligations without a completed proof"
+                )),
+            );
         }
 
-        Ok(())
+        (Some(json_report), Ok(()))
     }
 
     /// Verify all functions in module
@@ -657,13 +680,12 @@ impl<'s> VerifyCommand<'s> {
         );
 
         // Contract table for BODY-OBLIGATION generation (Step 3 of
-        // verify_function): every sibling's requires/ensures, so a
-        // call site inside any body yields a precondition obligation
-        // with the actual arguments substituted in. Before this table
-        // existed, `verum verify` generated ZERO obligations from
-        // function bodies — `caller() { divide(10, 0) }` against
-        // `divide requires b != 0` reported Proved (T0657).
-        let contract_table = verum_verification::VCGenerator::build_module_contract_table(module);
+        // verify_function): every sibling's `requires` is available
+        // immediately, while callee `ensures` postconditions stay withheld
+        // until the callee independently discharges in topological order
+        // (T0657, T6049).
+        let mut contract_table =
+            verum_verification::VCGenerator::build_module_contract_table(module);
         let source_values = SourceValues::collect(self.session, module);
 
         use crate::phases::proof_dependencies;
@@ -674,18 +696,19 @@ impl<'s> VerifyCommand<'s> {
             .collect();
         let mut module_hints = verum_smt::proof_search::HintsDatabase::new();
         proof_dependencies::seed_assumptions(&mut module_hints, &ordered, &alias_map, &variants);
-        let functions = module.items.iter().filter(|item|
-            matches!(&item.kind, ItemKind::Function(f) if filter.is_none_or(|name| name == f.name.as_str()))
-        );
+        let ordered_functions =
+            verum_verification::VCGenerator::ordered_top_level_functions(module, filter);
         report.preparation = report.start_time.elapsed();
-        for item in functions.chain(ordered) {
+        for (item, is_requested_target) in ordered_functions {
             if let ItemKind::Function(func) = &item.kind {
                 debug!("Verifying function: {}", func.name);
 
                 // Check budget before starting
                 if self.budget_tracker.should_stop() {
-                    let result = VerificationResult::Skipped;
-                    report.add_result(func.name.as_str().to_text(), result);
+                    if is_requested_target {
+                        let result = VerificationResult::Skipped;
+                        report.add_result(func.name.as_str().to_text(), result);
+                    }
                     continue;
                 }
 
@@ -707,10 +730,24 @@ impl<'s> VerifyCommand<'s> {
                 );
                 let obligation_timings = self.drain_obligation_timings();
                 let Some(result) = result.transpose() else {
-                    report.add_result(func.name.name.clone(), VerificationResult::NoObligations);
+                    if is_requested_target {
+                        report.add_result(func.name.name.clone(), VerificationResult::NoObligations);
+                    }
                     continue;
                 };
                 let elapsed = start_time.elapsed();
+                self.budget_tracker.add_time(elapsed, func.name.as_str().to_text());
+
+                // Grant downstream callers access to this callee's clause
+                // postconditions ONLY after an independent `Proved` verdict
+                // on a function with an actual body (T6049).
+                if result.is_ok() && func.body.is_some() {
+                    contract_table.mark_clause_postcondition_verified(func.name.as_str());
+                }
+
+                if !is_requested_target {
+                    continue;
+                }
 
                 // Drain per-obligation timings accumulated during
                 // verify_function and associate them with this
@@ -744,9 +781,10 @@ impl<'s> VerifyCommand<'s> {
                     profiler.record_result(func.name.as_str(), location, elapsed, queries, &result);
                 }
 
-                self.budget_tracker.add_time(elapsed, func.name.as_str().to_text());
                 report.add_result(func.name.as_str().to_text(), verdict);
             }
+        }
+        for item in ordered {
 
             // Verify theorems, lemmas, and corollaries
             let (thm, kind_name) = match &item.kind {

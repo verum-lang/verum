@@ -52,7 +52,7 @@ use verum_ast::pattern::{Pattern, PatternKind};
 use verum_ast::span::Span;
 use verum_ast::stmt::{Stmt, StmtKind};
 use verum_ast::ty::PathSegment;
-use verum_common::{List, Map, Maybe, Text};
+use verum_common::{List, Map, Maybe, Set, Text};
 
 /// A source-level free function named `len` is not an array projection.
 /// This solver symbol cannot be a Verum identifier.
@@ -1457,6 +1457,16 @@ pub struct SymbolTable {
     pub variables: Map<Text, VarType>,
     /// Function signatures (name -> (param_types, return_type, precondition, postcondition))
     pub functions: Map<Text, FunctionSignature>,
+    /// Verified callee postconditions that may be assumed at call sites (T6049).
+    /// Populated ONLY after the callee has been independently discharged.
+    pub verified_postconditions: Map<Text, Formula>,
+    /// Postconditions derived strictly from explicit `ensures` clauses and
+    /// inline return refinements (matching `VerifyCommand::verify_function`),
+    /// kept separate from unchecked attribute/contract-literal postconditions.
+    pub clause_postconditions: Map<Text, Formula>,
+    /// Top-level function names declared more than once in the module;
+    /// callers must never assume contracts from an ambiguous duplicate name.
+    pub ambiguous_functions: Set<Text>,
     /// Loop invariants (by loop ID)
     pub loop_invariants: Map<u64, Formula>,
     /// Current SSA versions for each variable
@@ -1520,6 +1530,57 @@ impl SymbolTable {
             Some(sig) => Maybe::Some(sig.clone()),
             None => Maybe::None,
         }
+    }
+
+    /// Record that `name`'s full extracted postcondition has been independently
+    /// discharged and may be assumed at downstream call sites (T6049).
+    /// Ambiguous duplicate declarations are never marked verified.
+    pub fn mark_postcondition_verified(&mut self, name: &str) {
+        let key = Text::from(name);
+        if self.ambiguous_functions.contains(&key) {
+            return;
+        }
+        if let Some(sig) = self.functions.get(&key)
+            && sig.postcondition != Formula::True
+        {
+            self.verified_postconditions
+                .insert(key, sig.postcondition.clone());
+        }
+    }
+
+    /// Record that `name`'s clause/return-refinement postcondition (the exact
+    /// set checked by `VerifyCommand::verify_function`) has been independently
+    /// discharged (T6049). Unchecked `@ensures`/`@invariant`/`contract#`
+    /// clauses are intentionally excluded.
+    pub fn mark_clause_postcondition_verified(&mut self, name: &str) {
+        let key = Text::from(name);
+        if self.ambiguous_functions.contains(&key) {
+            return;
+        }
+        if let Some(post) = self.clause_postconditions.get(&key)
+            && *post != Formula::True
+        {
+            self.verified_postconditions.insert(key, post.clone());
+        }
+    }
+
+    /// Return the independently verified postcondition formula for `name`, if any.
+    pub fn verified_postcondition(&self, name: &str) -> Option<&Formula> {
+        let key = Text::from(name);
+        if self.ambiguous_functions.contains(&key) {
+            return None;
+        }
+        self.verified_postconditions.get(&key)
+    }
+
+    /// Whether `name`'s postcondition has been independently verified.
+    pub fn is_postcondition_verified(&self, name: &str) -> bool {
+        self.verified_postcondition(name).is_some()
+    }
+
+    /// Whether `name` was declared more than once at module top level.
+    pub fn is_ambiguous_function(&self, name: &str) -> bool {
+        self.ambiguous_functions.contains(&Text::from(name))
     }
 
     /// Register a loop invariant
@@ -1677,6 +1738,9 @@ pub struct VCGenerator {
     /// silence. Range-`for` loops are exempt: their iteration count
     /// is structurally bounded by the range itself. (T0671)
     termination_required: bool,
+    /// Callee names encountered at call sites whose postconditions were
+    /// withheld because those callees had not been independently discharged (T6049).
+    unverified_postcondition_calls: Set<Text>,
 }
 
 /// Internal SMT symbols use a prefix outside the Verum identifier alphabet.
@@ -1737,7 +1801,14 @@ impl VCGenerator {
             next_loop_id: 0,
             source_file: Text::from("<unknown>"),
             termination_required: false,
+            unverified_postcondition_calls: Set::new(),
         }
+    }
+
+    /// Callees whose postconditions were withheld during VC generation because
+    /// they were not yet independently verified (T6049).
+    pub fn unverified_postcondition_calls(&self) -> &Set<Text> {
+        &self.unverified_postcondition_calls
     }
 
     /// Create with a source file name
@@ -2180,6 +2251,9 @@ impl VCGenerator {
             .map(path_segment_to_str)
             .collect::<List<_>>()
             .join(".");
+        if self.symbol_table.is_ambiguous_function(func_name.as_str()) {
+            return None;
+        }
         let Maybe::Some(sig) = self.symbol_table.get_function(func_name.as_str()) else {
             return None;
         };
@@ -2226,11 +2300,21 @@ impl VCGenerator {
             ))
         };
 
-        let post_knowledge = if sig.postcondition == Formula::True {
-            Formula::True
-        } else {
-            let call_term = SmtExpr::Apply(func_name.clone(), args_smt.iter().cloned().collect());
-            self.fold_known_lengths(&instantiate(&sig.postcondition, Some(&call_term)))
+        let post_knowledge = match self
+            .symbol_table
+            .verified_postcondition(func_name.as_str())
+            .cloned()
+        {
+            Some(verified_post) if verified_post != Formula::True => {
+                let call_term = SmtExpr::Apply(func_name.clone(), args_smt.iter().cloned().collect());
+                self.fold_known_lengths(&instantiate(&verified_post, Some(&call_term)))
+            }
+            _ => {
+                if sig.postcondition != Formula::True {
+                    self.unverified_postcondition_calls.insert(func_name.clone());
+                }
+                Formula::True
+            }
         };
 
         Some((pre_obligation, post_knowledge))
@@ -5516,9 +5600,31 @@ impl VCGenerator {
         self.symbol_table.add_function(name, sig);
     }
 
+    /// Extract postconditions derived strictly from explicit `ensures` clauses
+    /// and inline return-type refinements (excluding unchecked attribute or
+    /// `contract#` literal clauses).
+    fn extract_clause_postcondition(&self, func: &FunctionDecl) -> Formula {
+        let mut postconditions = List::new();
+        for ens in func.ensures.iter() {
+            postconditions.push(self.parse_contract_expr(ens, ContractContext::Postcondition));
+        }
+        if let Maybe::Some(ret_ty) = &func.return_type
+            && let Some(f) =
+                self.refinement_predicate_formula(ret_ty, &SmtExpr::Var(Variable::result()))
+        {
+            postconditions.push(f);
+        }
+        if postconditions.is_empty() {
+            Formula::True
+        } else {
+            Formula::and(postconditions)
+        }
+    }
+
     /// Register the contract of every top-level function in `module`
     /// so call sites inside wp generation know their callee's
-    /// precondition (and can assume its postcondition).
+    /// precondition. Postconditions remain **unverified** until the
+    /// callee is independently discharged (T6049).
     ///
     /// Without this, `symbol_table.get_function` misses at every
     /// call site and the call-site precondition obligation is
@@ -5527,6 +5633,13 @@ impl VCGenerator {
     pub fn register_module_contracts(&mut self, module: &verum_ast::Module) {
         for item in module.items.iter() {
             if let verum_ast::ItemKind::Function(fd) = &item.kind {
+                let fn_name = Text::from(fd.name.as_str());
+                if self.symbol_table.functions.contains_key(&fn_name) {
+                    self.symbol_table.ambiguous_functions.insert(fn_name.clone());
+                    self.symbol_table.verified_postconditions.remove(&fn_name);
+                    self.symbol_table.clause_postconditions.remove(&fn_name);
+                    continue;
+                }
                 let mut params: List<(Text, VarType)> = List::new();
                 for param in fd.params.iter() {
                     if let verum_ast::decl::FunctionParamKind::Regular { pattern, ty, .. } =
@@ -5548,8 +5661,14 @@ impl VCGenerator {
                 let (precondition, postcondition) = self.extract_contract(fd);
                 let precondition = protect_contract_externals(precondition, fd, &params, false);
                 let postcondition = protect_contract_externals(postcondition, fd, &params, true);
+                let clause_post = protect_contract_externals(
+                    self.extract_clause_postcondition(fd),
+                    fd,
+                    &params,
+                    true,
+                );
                 self.symbol_table.add_function(
-                    fd.name.as_str(),
+                    fn_name.clone(),
                     FunctionSignature {
                         params,
                         return_type,
@@ -5557,6 +5676,9 @@ impl VCGenerator {
                         postcondition,
                     },
                 );
+                if clause_post != Formula::True {
+                    self.symbol_table.clause_postconditions.insert(fn_name, clause_post);
+                }
             }
         }
     }
@@ -5564,11 +5686,354 @@ impl VCGenerator {
     /// Build a symbol table carrying every top-level function
     /// contract of `module` — the shared seed for per-function
     /// generators (`VCGenerator::new().with_symbol_table(t.clone())`).
+    /// Postconditions default to unverified until each callee is
+    /// independently discharged (T6049).
     pub fn build_module_contract_table(module: &verum_ast::Module) -> SymbolTable {
         let mut seed = VCGenerator::new();
         seed.register_module_contracts(module);
         seed.symbol_table
     }
+
+    /// Schedule top-level functions in callee-before-caller topological order
+    /// (T6049), using an explicit iterative worklist (zero unbounded recursion).
+    ///
+    /// Returns `(item, is_requested_target)`:
+    /// - When `target` is `None`, all top-level functions are returned with `true`.
+    /// - When `target` is `Some(name)`, transitive local callees precede the
+    ///   matching target(s) with `false` so their postconditions can be
+    ///   independently discharged without inflating single-function reports.
+    /// - Cyclic functions (self/mutual recursion) appear after acyclic nodes
+    ///   without pre-enabling cycle-internal postconditions.
+    pub fn ordered_top_level_functions<'a>(
+        module: &'a verum_ast::Module,
+        target: Option<&str>,
+    ) -> Vec<(&'a verum_ast::Item, bool)> {
+        use std::collections::{BTreeSet, HashMap};
+
+        let items: Vec<(&verum_ast::Item, &FunctionDecl)> = module
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                verum_ast::ItemKind::Function(fd) => Some((item, fd)),
+                _ => None,
+            })
+            .collect();
+        if items.is_empty() {
+            return Vec::new();
+        }
+
+        let mut unique_names: HashMap<&str, Option<usize>> = HashMap::new();
+        for (i, (_, fd)) in items.iter().enumerate() {
+            unique_names
+                .entry(fd.name.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+
+        let mut dependencies: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); items.len()];
+        let mut users: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+        for (i, (_, fd)) in items.iter().enumerate() {
+            let Some(body) = fd.body.as_ref() else {
+                continue;
+            };
+            for callee in collect_direct_call_names(body) {
+                if let Some(Some(j)) = unique_names.get(callee.as_str()).copied()
+                    && dependencies[i].insert(j)
+                {
+                    users[j].push(i);
+                }
+            }
+        }
+
+        let mut needed = vec![target.is_none(); items.len()];
+        let mut requested = vec![target.is_none(); items.len()];
+        if let Some(name) = target {
+            let mut todo: Vec<usize> = Vec::new();
+            for (i, (_, fd)) in items.iter().enumerate() {
+                if fd.name.as_str() == name {
+                    requested[i] = true;
+                    todo.push(i);
+                }
+            }
+            if todo.is_empty() {
+                return Vec::new();
+            }
+            while let Some(j) = todo.pop() {
+                if !std::mem::replace(&mut needed[j], true) {
+                    todo.extend(&dependencies[j]);
+                }
+            }
+        }
+
+        let mut counts: Vec<usize> = dependencies.iter().map(BTreeSet::len).collect();
+        let mut ready: BTreeSet<usize> = (0..items.len())
+            .filter(|&i| needed[i] && counts[i] == 0)
+            .collect();
+        let mut order: Vec<(&'a verum_ast::Item, bool)> = Vec::new();
+        while let Some(i) = ready.pop_first() {
+            needed[i] = false;
+            order.push((items[i].0, requested[i]));
+            for &j in &users[i] {
+                counts[j] -= 1;
+                if needed[j] && counts[j] == 0 {
+                    ready.insert(j);
+                }
+            }
+        }
+        for (i, (item, _)) in items.into_iter().enumerate() {
+            if needed[i] {
+                order.push((item, requested[i]));
+            }
+        }
+        order
+    }
+}
+
+/// Iteratively collect single-segment direct call target names in `body`
+/// without recursion (bounded explicit worklist per AGENTS.md).
+fn collect_direct_call_names(body: &verum_ast::decl::FunctionBody) -> Set<Text> {
+    use verum_ast::decl::FunctionBody;
+    use verum_ast::expr::{ArrayExpr, ConditionKind, ExprKind};
+    use verum_ast::stmt::StmtKind;
+
+    enum Work<'a> {
+        Block(&'a Block),
+        Stmt(&'a Stmt),
+        Expr(&'a Expr),
+    }
+
+    let mut out = Set::new();
+    let mut stack: Vec<Work<'_>> = Vec::new();
+    match body {
+        FunctionBody::Block(block) => stack.push(Work::Block(block)),
+        FunctionBody::Expr(expr) => stack.push(Work::Expr(expr)),
+    }
+    const MAX_WORK_STEPS: usize = 65_536;
+    let mut steps = 0usize;
+
+    while let Some(item) = stack.pop() {
+        steps += 1;
+        if steps > MAX_WORK_STEPS {
+            break;
+        }
+        match item {
+            Work::Block(block) => {
+                if let Maybe::Some(expr) = &block.expr {
+                    stack.push(Work::Expr(expr));
+                }
+                for stmt in block.stmts.iter() {
+                    stack.push(Work::Stmt(stmt));
+                }
+            }
+            Work::Stmt(stmt) => match &stmt.kind {
+                StmtKind::Let { value, .. } => {
+                    if let Maybe::Some(expr) = value {
+                        stack.push(Work::Expr(expr));
+                    }
+                }
+                StmtKind::LetElse {
+                    value, else_block, ..
+                } => {
+                    stack.push(Work::Expr(value));
+                    stack.push(Work::Block(else_block));
+                }
+                StmtKind::Expr { expr, .. }
+                | StmtKind::Defer(expr)
+                | StmtKind::Errdefer(expr) => stack.push(Work::Expr(expr)),
+                StmtKind::Provide { value, .. } => stack.push(Work::Expr(value)),
+                StmtKind::ProvideScope { value, block, .. } => {
+                    stack.push(Work::Expr(value));
+                    stack.push(Work::Expr(block));
+                }
+                StmtKind::Empty | StmtKind::Item(_) => {}
+            },
+            Work::Expr(expr) => match &expr.kind {
+                ExprKind::Call { func, args, .. } => {
+                    if let ExprKind::Path(path) = &func.kind
+                        && path.segments.len() == 1
+                    {
+                        out.insert(Text::from(path_segment_to_str(&path.segments[0])));
+                    }
+                    stack.push(Work::Expr(func));
+                    for arg in args.iter() {
+                        stack.push(Work::Expr(arg));
+                    }
+                }
+                ExprKind::MethodCall { receiver, args, .. } => {
+                    stack.push(Work::Expr(receiver));
+                    for arg in args.iter() {
+                        stack.push(Work::Expr(arg));
+                    }
+                }
+                ExprKind::Binary { left, right, .. }
+                | ExprKind::Pipeline { left, right }
+                | ExprKind::NullCoalesce { left, right } => {
+                    stack.push(Work::Expr(left));
+                    stack.push(Work::Expr(right));
+                }
+                ExprKind::Unary { expr: inner, .. }
+                | ExprKind::Paren(inner)
+                | ExprKind::Cast { expr: inner, .. }
+                | ExprKind::Try(inner)
+                | ExprKind::Await(inner)
+                | ExprKind::Yield(inner)
+                | ExprKind::Throw(inner)
+                | ExprKind::Field { expr: inner, .. }
+                | ExprKind::OptionalChain { expr: inner, .. }
+                | ExprKind::TupleIndex { expr: inner, .. }
+                | ExprKind::Is { expr: inner, .. }
+                | ExprKind::Spawn { expr: inner, .. }
+                | ExprKind::Closure { body: inner, .. }
+                | ExprKind::Forall { body: inner, .. }
+                | ExprKind::Exists { body: inner, .. }
+                | ExprKind::UseContext { body: inner, .. } => stack.push(Work::Expr(inner)),
+                ExprKind::Return(opt) | ExprKind::Break { value: opt, .. } => {
+                    if let Maybe::Some(inner) = opt {
+                        stack.push(Work::Expr(inner));
+                    }
+                }
+                ExprKind::Index { expr: base, index } => {
+                    stack.push(Work::Expr(base));
+                    stack.push(Work::Expr(index));
+                }
+                ExprKind::Range { start, end, .. } => {
+                    if let Maybe::Some(s) = start {
+                        stack.push(Work::Expr(s));
+                    }
+                    if let Maybe::Some(e) = end {
+                        stack.push(Work::Expr(e));
+                    }
+                }
+                ExprKind::Block(block)
+                | ExprKind::Unsafe(block)
+                | ExprKind::Meta(block)
+                | ExprKind::Async(block)
+                | ExprKind::Loop { body: block, .. } => stack.push(Work::Block(block)),
+                ExprKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    for cond in condition.conditions.iter() {
+                        match cond {
+                            ConditionKind::Expr(e) | ConditionKind::Let { value: e, .. } => {
+                                stack.push(Work::Expr(e));
+                            }
+                        }
+                    }
+                    stack.push(Work::Block(then_branch));
+                    if let Maybe::Some(else_e) = else_branch {
+                        stack.push(Work::Expr(else_e));
+                    }
+                }
+                ExprKind::While {
+                    condition, body, ..
+                } => {
+                    stack.push(Work::Expr(condition));
+                    stack.push(Work::Block(body));
+                }
+                ExprKind::For { iter, body, .. }
+                | ExprKind::ForAwait {
+                    async_iterable: iter,
+                    body,
+                    ..
+                } => {
+                    stack.push(Work::Expr(iter));
+                    stack.push(Work::Block(body));
+                }
+                ExprKind::Match { expr: scrut, arms } => {
+                    stack.push(Work::Expr(scrut));
+                    for arm in arms.iter() {
+                        if let Maybe::Some(g) = &arm.guard {
+                            stack.push(Work::Expr(g));
+                        }
+                        stack.push(Work::Expr(&arm.body));
+                    }
+                }
+                ExprKind::Tuple(items) => {
+                    for e in items.iter() {
+                        stack.push(Work::Expr(e));
+                    }
+                }
+                ExprKind::Array(arr) => match arr {
+                    ArrayExpr::List(items) => {
+                        for e in items.iter() {
+                            stack.push(Work::Expr(e));
+                        }
+                    }
+                    ArrayExpr::Repeat { value, count } => {
+                        stack.push(Work::Expr(value));
+                        stack.push(Work::Expr(count));
+                    }
+                },
+                ExprKind::Record { fields, base, .. } => {
+                    for f in fields.iter() {
+                        if let Maybe::Some(val) = &f.value {
+                            stack.push(Work::Expr(val));
+                        }
+                    }
+                    if let Maybe::Some(b) = base {
+                        stack.push(Work::Expr(b));
+                    }
+                }
+                ExprKind::TryBlock(expr) => stack.push(Work::Expr(expr)),
+                ExprKind::TryRecover {
+                    try_block,
+                    recover,
+                } => {
+                    stack.push(Work::Expr(try_block));
+                    match recover {
+                        verum_ast::expr::RecoverBody::MatchArms { arms, .. } => {
+                            for arm in arms.iter() {
+                                if let Maybe::Some(g) = &arm.guard {
+                                    stack.push(Work::Expr(g));
+                                }
+                                stack.push(Work::Expr(&arm.body));
+                            }
+                        }
+                        verum_ast::expr::RecoverBody::Closure { body, .. } => {
+                            stack.push(Work::Expr(body));
+                        }
+                    }
+                }
+                ExprKind::TryFinally {
+                    try_block,
+                    finally_block,
+                } => {
+                    stack.push(Work::Expr(try_block));
+                    stack.push(Work::Expr(finally_block));
+                }
+                ExprKind::TryRecoverFinally {
+                    try_block,
+                    recover,
+                    finally_block,
+                } => {
+                    stack.push(Work::Expr(try_block));
+                    match recover {
+                        verum_ast::expr::RecoverBody::MatchArms { arms, .. } => {
+                            for arm in arms.iter() {
+                                if let Maybe::Some(g) = &arm.guard {
+                                    stack.push(Work::Expr(g));
+                                }
+                                stack.push(Work::Expr(&arm.body));
+                            }
+                        }
+                        verum_ast::expr::RecoverBody::Closure { body, .. } => {
+                            stack.push(Work::Expr(body));
+                        }
+                    }
+                    stack.push(Work::Expr(finally_block));
+                }
+                ExprKind::InterpolatedString { exprs, .. } => {
+                    for e in exprs.iter() {
+                        stack.push(Work::Expr(e));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    out
 }
 
 impl Default for VCGenerator {

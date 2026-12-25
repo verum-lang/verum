@@ -326,6 +326,50 @@ fn correct() -> Int { second(0, 1) }
     assert!(discharge_body_obligations(source, "correct").1.is_none());
 }
 
+fn discharge_body_obligations_with_verified(
+    source: &str,
+    func_name: &str,
+    verified_callees: &[&str],
+) -> (VCGenerator, Option<LabeledVerificationResult>) {
+    let module = FastParser::new()
+        .parse_module_str(source, FileId::new(0))
+        .expect("test source must parse");
+
+    let mut table = VCGenerator::build_module_contract_table(&module);
+    for callee in verified_callees {
+        table.mark_clause_postcondition_verified(callee);
+    }
+    let mut vcgen = VCGenerator::new().with_symbol_table(table);
+
+    let func = module
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            verum_ast::ItemKind::Function(fd) if fd.name.as_str() == func_name => Some(fd.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("function '{func_name}' not found in test source"));
+
+    let vcs = vcgen.generate_body_obligation_vcs(&func);
+
+    let ctx = SmtContext::new();
+    let verifier = HoareZ3Verifier::new(&ctx).with_timeout(30_000);
+
+    for vc in vcs.iter() {
+        let formula = vc.formula.simplify();
+        if formula == Formula::True {
+            continue;
+        }
+        let outcome = verifier
+            .verify_labeled_formula(&formula)
+            .expect("solver must give a verdict on these small formulas");
+        if !outcome.valid {
+            return (vcgen, Some(outcome));
+        }
+    }
+    (vcgen, None)
+}
+
 #[test]
 fn simultaneous_postconditions_keep_arguments_separate_from_the_call_result() {
     let source = r#"
@@ -338,11 +382,146 @@ fn named_result(result: Int) -> Int requires result == 0 {
     zero(v)
 }
 "#;
-    assert!(discharge_body_obligations(source, "wrong").1.is_some());
+    // Before `first` is independently verified, even `correct` must not
+    // rely on `first`'s unverified postcondition (T6049).
+    let (vcgen, unverified_outcome) = discharge_body_obligations(source, "correct");
+    assert!(
+        unverified_outcome.is_some(),
+        "unverified callee postcondition must not discharge caller precondition"
+    );
+    assert!(vcgen.unverified_postcondition_calls().contains(&verum_common::Text::from("first")));
+
+    // Once `first` is independently verified, simultaneous argument
+    // substitution separates caller args from `result`.
+    assert!(discharge_body_obligations_with_verified(source, "wrong", &["first"]).1.is_some());
     for caller in ["correct", "named_result"] {
-        let (_, invalid) = discharge_body_obligations(source, caller);
+        let (_, invalid) = discharge_body_obligations_with_verified(source, caller, &["first"]);
         assert!(invalid.is_none(), "{caller}: {invalid:?}");
     }
+}
+
+#[test]
+fn t6049_unverified_callee_postcondition_and_ensures_false_are_withheld() {
+    let spoof_source = r#"
+fn spoof(x: Int) -> Int ensures result == 1 { 0 }
+fn caller() -> Int { let v = spoof(0); 1 / v }
+"#;
+    let (vcgen, invalid) = discharge_body_obligations(spoof_source, "caller");
+    assert!(
+        invalid.is_some(),
+        "unverified spoof postcondition must not discharge 1 / v"
+    );
+    assert!(
+        vcgen
+            .unverified_postcondition_calls()
+            .contains(&verum_common::Text::from("spoof")),
+        "vcgen must record withheld postcondition calls"
+    );
+
+    let absurd_source = r#"
+fn absurd(x: Int) -> Int ensures false { 0 }
+fn caller() -> Int { let v = absurd(0); 1 / v }
+"#;
+    let (_, absurd_invalid) = discharge_body_obligations(absurd_source, "caller");
+    assert!(
+        absurd_invalid.is_some(),
+        "unverified `ensures false` must never erase downstream obligations"
+    );
+
+    let attr_source = r#"
+@ensures(result == 1)
+fn attr_spoof(x: Int) -> Int { 0 }
+fn caller() -> Int { let v = attr_spoof(0); 1 / v }
+"#;
+    let (_, attr_invalid) =
+        discharge_body_obligations_with_verified(attr_source, "caller", &["attr_spoof"]);
+    assert!(
+        attr_invalid.is_some(),
+        "unchecked `@ensures` attribute must never be promoted via clause postconditions"
+    );
+}
+
+#[test]
+fn t6049_duplicate_top_level_names_are_treated_as_ambiguous() {
+    let dup_source = r#"
+fn dup(x: Int) -> Int ensures result == 1 { 1 }
+fn dup(x: Int) -> Int ensures result == 2 { 2 }
+fn caller() -> Int { let v = dup(0); 1 / v }
+"#;
+    let module = FastParser::new()
+        .parse_module_str(dup_source, FileId::new(0))
+        .expect("parse");
+    let mut table = VCGenerator::build_module_contract_table(&module);
+    assert!(table.is_ambiguous_function("dup"));
+    table.mark_postcondition_verified("dup");
+    table.mark_clause_postcondition_verified("dup");
+    assert!(
+        table.verified_postcondition("dup").is_none(),
+        "ambiguous function names must never be promoted to verified postconditions"
+    );
+}
+
+#[test]
+fn t6049_smt_verification_pass_respects_dependency_order_and_rejects_spoof_and_cycles() {
+    use verum_verification::passes::SmtVerificationPass;
+    use verum_verification::{VerificationContext, VerificationMode, VerificationPass};
+
+    let forward_spoof = r#"
+fn spoof(x: Int) -> Int ensures result == 1 { 0 }
+fn caller() -> Int { let v = spoof(0); 1 / v }
+"#;
+    let reverse_spoof = r#"
+fn caller() -> Int { let v = spoof(0); 1 / v }
+fn spoof(x: Int) -> Int ensures result == 1 { 0 }
+"#;
+    let mutual_cycle = r#"
+fn a(x: Int) -> Int ensures result == 1 { let v = b(x); 1 / v }
+fn b(x: Int) -> Int ensures result == 1 { let v = a(x); 1 / v }
+fn caller() -> Int { let v = a(0); 1 / v }
+"#;
+    let valid_reverse = r#"
+fn caller() -> Int { let v = one(0); 1 / v }
+fn one(x: Int) -> Int ensures result == 1 { 1 }
+"#;
+
+    let mut pass = SmtVerificationPass::new().with_timeout(5_000);
+
+    for (label, src) in [
+        ("forward_spoof", forward_spoof),
+        ("reverse_spoof", reverse_spoof),
+        ("mutual_cycle", mutual_cycle),
+    ] {
+        let module = FastParser::new()
+            .parse_module_str(src, FileId::new(0))
+            .expect("parse");
+        let mut ctx = VerificationContext::new();
+        ctx.push_scope(VerificationMode::proof(), label.into());
+        let res = pass.run(&module, &mut ctx).expect("pass run");
+        assert!(!res.success, "{label}: pass must fail");
+        let caller_res = pass
+            .results()
+            .iter()
+            .find(|r| r.function_name.as_str() == "caller")
+            .unwrap_or_else(|| panic!("{label}: missing caller result"));
+        assert!(
+            caller_res.failed_count > 0,
+            "{label}: caller must fail when callee postcondition is unverified (got {caller_res:?})"
+        );
+    }
+
+    let valid_module = FastParser::new()
+        .parse_module_str(valid_reverse, FileId::new(0))
+        .expect("parse");
+    let mut ctx = VerificationContext::new();
+    ctx.push_scope(VerificationMode::proof(), "valid_reverse".into());
+    let valid_res = pass.run(&valid_module, &mut ctx).expect("pass run");
+    assert!(
+        valid_res.success,
+        "valid reverse-ordered callee must discharge before caller: {:?}",
+        pass.results()
+    );
+    assert_eq!(pass.stats().failed, 0);
+    assert_eq!(pass.stats().unknown, 0);
 }
 
 #[test]

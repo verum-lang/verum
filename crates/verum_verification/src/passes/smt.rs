@@ -362,27 +362,36 @@ impl VerificationPass for SmtVerificationPass {
         self.protocol_axiom_outcomes = List::new();
         self.stats = SmtVerificationStats::default();
 
-        // Every sibling's contract, so call-site precondition
-        // obligations fire inside each function body.
-        let contract_table = VCGenerator::build_module_contract_table(module);
+        // Every sibling's contract, so call-site precondition obligations fire
+        // inside each function body. Postconditions remain unverified until
+        // each callee independently discharges in topological order (T6049).
+        let mut contract_table = VCGenerator::build_module_contract_table(module);
 
-        // Verify each function and impl method in the module
-        for item in module.items.iter() {
-            match &item.kind {
-                verum_ast::decl::ItemKind::Function(func) => {
-                    let result = self.verify_function(func, ctx, &smt_context, &contract_table);
-                    self.record_function_result(result);
+        // Verify top-level functions in callee-before-caller order.
+        for (item, _) in VCGenerator::ordered_top_level_functions(module, None) {
+            if let verum_ast::decl::ItemKind::Function(func) = &item.kind {
+                let result = self.verify_function(func, ctx, &smt_context, &contract_table);
+                let discharged = func.body.is_some()
+                    && ctx.current_level() != VerificationLevel::Runtime
+                    && result.proven_count > 0
+                    && result.failed_count == 0
+                    && result.unknown_count == 0;
+                if discharged {
+                    contract_table.mark_postcondition_verified(func.name.as_str());
                 }
-                verum_ast::decl::ItemKind::Impl(impl_decl) => {
-                    for impl_item in impl_decl.items.iter() {
-                        if let verum_ast::decl::ImplItemKind::Function(func) = &impl_item.kind {
-                            let result =
-                                self.verify_function(func, ctx, &smt_context, &contract_table);
-                            self.record_function_result(result);
-                        }
+                self.record_function_result(result);
+            }
+        }
+        // Verify impl methods using the established top-level contracts.
+        for item in module.items.iter() {
+            if let verum_ast::decl::ItemKind::Impl(impl_decl) = &item.kind {
+                for impl_item in impl_decl.items.iter() {
+                    if let verum_ast::decl::ImplItemKind::Function(func) = &impl_item.kind {
+                        let result =
+                            self.verify_function(func, ctx, &smt_context, &contract_table);
+                        self.record_function_result(result);
                     }
                 }
-                _ => {}
             }
         }
 
