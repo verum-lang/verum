@@ -1,7 +1,7 @@
 //! End-to-end script-mode context (P3.3 + P1.7 + P2.2 + P3.1 glue).
 //!
 //! The script runner needs to gather a lot of state before it can
-//! execute: source bytes, source hash, frontmatter, merged permission
+//! execute: source bytes, frontmatter, merged permission
 //! set, cache key, lockfile path. Doing this inline at every call site
 //! invites drift; this module centralises it as a single
 //! [`ScriptContext`] value built in one shot from a path + caller
@@ -11,7 +11,7 @@
 //!  path on disk
 //!  │
 //!  ▼
-//!  read bytes ──► blake3 hash ──► cache key
+//!  read bytes ──► retain original bytes for a possible lockfile
 //!  │
 //!  ▼
 //!  extract frontmatter ──► validate
@@ -20,14 +20,12 @@
 //!  merge frontmatter + CLI flags ──► PermissionSet
 //!  │
 //!  ▼
-//!  ScriptContext { everything above }
+//!  cache key (raw bytes, compiler identity, resolved options)
 //! ```
 //!
-//! The executable is hashed once per process alongside reading the script;
-//! cache and
-//! lockfile *paths* are computed but not opened. The caller decides
-//! when to consult them via [`ScriptContext::cache_lookup`] /
-//! [`ScriptContext::cache_store`] / [`ScriptContext::lockfile_path`].
+//! The cache key consumes the original bytes directly. Only
+//! [`ScriptContext::fresh_lockfile`] needs a separate source-only digest.
+//! Building the context does not open the cache or the lockfile.
 
 use crate::script::cache::{
     CacheDep, CacheEntry, CacheError, CacheKey, ScriptCache, key_for,
@@ -54,11 +52,6 @@ pub struct ScriptContext {
     /// (lex, hash, frontmatter extract) needs them; reading once is
     /// cheaper than re-reading.
     pub source: Vec<u8>,
-
-    /// blake3 hex digest of `source`. Used as both the lockfile
-    /// integrity check and (mixed with compiler + flags) the cache
-    /// key.
-    pub source_hash: String,
 
     /// Parsed inline metadata, if any. `None` for plain scripts with
     /// no `// /// script` block.
@@ -227,7 +220,6 @@ impl ScriptContext {
             source,
             frontmatter,
         } = snapshot;
-        let source_hash = ScriptLockfile::hash_source(&source);
         let permissions = build_permission_set(frontmatter.as_ref(), &opts.flags)?;
 
         let permission_policy_requested = opts.flags.allow_all
@@ -259,7 +251,6 @@ impl ScriptContext {
         Ok(Self {
             source_path,
             source: source.into(),
-            source_hash,
             frontmatter,
             permissions,
             permission_policy_requested,
@@ -337,13 +328,13 @@ impl ScriptContext {
         )
     }
 
-    /// Construct a fresh lockfile for this run. Caller fills in `deps`
-    /// from whichever resolver handled the frontmatter dependency list;
-    /// this convenience pre-fills the source hash, path, and compiler.
+    /// Hash the same snapshot used for the cache key, even if the file changed
+    /// while dependencies were being resolved. Cache hits and scripts without
+    /// dependencies never need this second pass.
     pub fn fresh_lockfile(&self, deps: Vec<crate::script::lockfile::LockedDep>) -> ScriptLockfile {
         ScriptLockfile::new(
             self.source_path.clone(),
-            self.source_hash.clone(),
+            ScriptLockfile::hash_source(&self.source),
             self.compiler_version.clone(),
             deps,
         )
@@ -381,7 +372,14 @@ mod tests {
         assert!(ctx.permissions.is_empty());
         assert_eq!(ctx.compiler_version, "0.1.0");
         assert_eq!(ctx.source, b"fn main() { 0 }\n");
-        assert_eq!(ctx.source_hash.len(), 64);
+        let flags = [
+            "permission-policy-v1=false",
+            "allow-all=false;deny-all=false",
+        ];
+        assert_eq!(
+            ctx.cache_key,
+            key_for(b"fn main() { 0 }\n", "0.1.0", &flags).unwrap()
+        );
     }
 
     #[test]
@@ -489,6 +487,10 @@ mod tests {
         )
         .unwrap();
         assert_ne!(plain.cache_key, with_flags.cache_key);
+        assert_eq!(
+            plain.fresh_lockfile(Vec::new()).source_hash,
+            with_flags.fresh_lockfile(Vec::new()).source_hash
+        );
     }
 
     #[test]
@@ -498,7 +500,6 @@ mod tests {
         let a = ScriptContext::from_path(&path, &opts_with_compiler("0.1.0")).unwrap();
         let b = ScriptContext::from_path(&path, &opts_with_compiler("0.1.0")).unwrap();
         assert_eq!(a.cache_key, b.cache_key);
-        assert_eq!(a.source_hash, b.source_hash);
     }
 
     #[test]
@@ -536,10 +537,19 @@ mod tests {
     #[test]
     fn fresh_lockfile_pins_context_metadata() {
         let tmp = TempDir::new().unwrap();
-        let path = write_script(tmp.path(), "x.vr", "fn main() {}\n");
+        let original = "fn main() { 1 }\r\n";
+        let changed = "fn main() { 2 }\r\n";
+        let path = write_script(tmp.path(), "x.vr", original);
         let ctx = ScriptContext::from_path(&path, &opts_with_compiler("0.7.3")).unwrap();
+        fs::write(&path, changed).unwrap();
         let lf = ctx.fresh_lockfile(Vec::new());
-        assert_eq!(lf.source_hash, ctx.source_hash);
+        assert_eq!(
+            lf.source_hash,
+            ScriptLockfile::hash_source(original.as_bytes())
+        );
+        assert!(lf.verify_against(original.as_bytes(), "0.7.3").is_fresh());
+        assert!(!lf.verify_against(changed.as_bytes(), "0.7.3").is_fresh());
+        assert_eq!(lf.source_path, ctx.source_path);
         assert_eq!(lf.compiler_version, "0.7.3");
         assert!(lf.deps.is_empty());
     }
@@ -556,6 +566,8 @@ mod tests {
         // Source path falls back to input when canonicalize fails.
         assert!(ctx.source_path.to_string_lossy().contains("synthetic.vr"));
         assert!(ctx.frontmatter.is_none());
+        let lock = ctx.fresh_lockfile(Vec::new());
+        assert!(lock.verify_against(b"fn main() {}\n", "0.1.0").is_fresh());
     }
 
     #[test]
@@ -563,9 +575,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("bin.vr");
         // Mid-byte invalid UTF-8 sequence.
-        fs::write(&path, &[0xFFu8, 0xFE, 0xFD, b'\n']).unwrap();
+        let bytes = [0xFFu8, 0xFE, 0xFD, b'\n'];
+        fs::write(&path, bytes).unwrap();
         let ctx = ScriptContext::from_path(&path, &opts_with_compiler("0.1.0")).unwrap();
         assert!(ctx.frontmatter.is_none());
         assert!(ctx.permissions.is_empty());
+        assert!(
+            ctx.fresh_lockfile(Vec::new())
+                .verify_against(&bytes, "0.1.0")
+                .is_fresh()
+        );
     }
 }
