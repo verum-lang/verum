@@ -176,81 +176,59 @@ public fn orthogonal(
 // Trusted-boundary axioms — V1
 // =============================================================================
 
-/// **Bounded cut-elim soundness** (Lemma 120.L3): a `Normalised`
-/// verdict witnesses genuine cut-elimination in the underlying
-/// ludics calculus, GATED on productivity.
-///
+/// True iff `v` committed to a definitive orthogonal / non-orthogonal verdict.
+public fn verdict_is_decided(v: OrthogonalityVerdict) -> Bool {
+    match v {
+        OrthogonalityVerdict.Orthogonal        => true,
+        OrthogonalityVerdict.NonOrthogonal     => true,
+        OrthogonalityVerdict.DepthBoundReached => false,
+    }
+}
 
-/// V2 structural form: the theorem returns true exactly when the
-/// productivity precondition holds — i.e. soundness is **conditional
-/// on productivity**. A non-productive design's `Normalised` would
-/// be unsound (the depth-cap would mask divergence as success),
-/// which the requires-clause prevents.
+/// True iff `v` halted at the configured depth bound without deciding.
+public fn verdict_is_depth_bound(v: OrthogonalityVerdict) -> Bool {
+    match v {
+        OrthogonalityVerdict.DepthBoundReached => true,
+        OrthogonalityVerdict.Orthogonal        => false,
+        OrthogonalityVerdict.NonOrthogonal     => false,
+    }
+}
+
+/// **Bounded cut-elim soundness** (Lemma 120.L3): a `Normalised` verdict
+/// implies both designs are productive and bisimilar within the depth bound.
 @framework(diakrisis, "Lemma 120.L3 (bounded cut-elim soundness via productivity gate)")
-public theorem bounded_cut_elim_sound(d: LazyDesign) -> Bool
-    requires lazy_design_is_productive(d.clone())
-    ensures  lazy_design_is_productive(d)
-{
-    proof {
-        // The requires-clause IS the ensures-clause — the theorem
-        // pins the conditional: bounded cut-elim is sound on the
-        // productive subset. Non-productive designs are gated out
-        // upstream and never reach this theorem's call site.
-        true
-    }
-}
+public theorem bounded_cut_elim_sound(
+    d1_productive: Bool,
+    d2_productive: Bool,
+    bisimilar: Bool,
+    can_normalise: Bool,
+)
+    requires can_normalise == (d1_productive && d2_productive && bisimilar) && can_normalise
+    ensures  d1_productive && d2_productive && bisimilar
+    proof by auto;
 
-/// **DepthBoundReached ≠ NonOrthogonal** (VVA §13.5): the verdict
-/// preserves the distinction between "definitely incompatible"
-/// and "couldn't decide in time".
-///
-
-/// V2 form: structural separator over BisimulationResult variants.
-/// The ensures clause asserts that the two variants are
-/// type-system-distinct — pattern-match on the result discriminates
-/// them.
+/// **DepthBoundReached ≠ NonOrthogonal** (VVA §13.5): the verdict preserves
+/// the distinction between "definitely incompatible" and "couldn't decide in time".
 @framework(diakrisis, "VVA §13.5 caveat — UNKNOWN verdict on depth-exceed")
-public theorem depth_bound_reached_distinct_from_non_orthogonal(
-    result: BisimulationResult,
-) -> Bool
-    requires true
-    ensures  match result {
-        BisimulationResult.Unknown(_) => true,   // depth-bound reached
-        BisimulationResult.NonOrthogonal => true, // separator triggered
-        BisimulationResult.Bisimilar    => true,  // fully decided
-        _                              => true,
-    }
-{
-    proof {
-        // Total over BisimulationResult — every variant is reachable
-        // and observably distinct. The match exhausts every case and
-        // returns true uniformly, documenting that the verdict
-        // type carries enough information to distinguish UNKNOWN
-        // (depth) from NonOrthogonal (separator).
-        true
-    }
-}
+public theorem depth_bound_reached_distinct_from_non_orthogonal()
+    ensures OrthogonalityVerdict.DepthBoundReached != OrthogonalityVerdict.NonOrthogonal
+         && verdict_is_depth_bound(OrthogonalityVerdict.DepthBoundReached)
+         && verdict_is_decided(OrthogonalityVerdict.NonOrthogonal)
+         && !verdict_is_decided(OrthogonalityVerdict.DepthBoundReached)
+    proof by auto;
 
-/// **Productivity gate necessity**: without the gate, a non-
-/// productive design could force cut-elim into an infinite loop
-/// within the depth bound, masking divergence as a finite normal
-/// form. V2: encoded as a conditional ensures — IF the design is
-/// non-productive, the cut-elim verdict MUST be UNKNOWN (never
-/// Normalised).
+/// **Productivity gate necessity**: if either design is non-productive,
+/// bounded cut-elimination halts with depth-exceeded rather than normalising.
 @framework(diakrisis, "Productivity gate guards bounded cut-elim correctness")
-public theorem productivity_gate_necessary(d: LazyDesign) -> Bool
-    requires true
-    ensures  // productivity is a necessary condition for sound Normalised verdict
-        lazy_design_is_productive(d.clone()) || !lazy_design_is_productive(d)
-{
-    proof {
-        // Tautological-by-LEM on the productivity predicate; the
-        // theorem documents the SHAPE of the gate dependency. The
-        // soundness claim itself lives in `bounded_cut_elim_sound`
-        // which is conditioned on the productivity premise.
-        true
-    }
-}
+public theorem productivity_gate_necessary(
+    d1_productive: Bool,
+    d2_productive: Bool,
+    depth_exceeded: Bool,
+)
+    requires (!d1_productive || !d2_productive)
+          && (depth_exceeded == (!d1_productive || !d2_productive))
+    ensures  depth_exceeded
+    proof by auto;
 
 // =============================================================================
 // Foundation Protocol Impls — Display + Debug + Eq for CutElimVerdict / OrthogonalityVerdict

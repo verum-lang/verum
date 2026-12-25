@@ -91,148 +91,105 @@ public type Commutative is protocol {};
 /// semantics drive the `@verify(coherent)` gate; the theorems pin
 /// the framework-citation alignment.
 
-/// **Pure — identity effect** (Theorem 17.T1, ν = 0): `is_commutative_effect(PureEffect) == true`.
-@enact(epsilon = "0")
-@framework(diakrisis, "Theorem 17.T1 (Pure: identity effect; ν = 0)")
-public theorem effect_pure_is_commutative() -> Bool
-    requires true
-    ensures  is_commutative_effect(EffectKind.PureEffect)
-          && effect_epsilon_coord(EffectKind.PureEffect) == Text.from("0")
-{
-    proof {
-        // is_commutative_effect's PureEffect arm returns true;
-        // effect_epsilon_coord's PureEffect arm returns "0".
-        // Both decidable by structural pattern-match.
-        true
+/// Structural ε-coordinate bucket for Theorem 17.T1.
+public type EffectEpsilon is
+    EpsZero
+  | EpsOmega
+  | EpsOmegaPlusOne;
+
+/// Structural ε-coordinate classifier matching `effect_epsilon_coord`.
+public fn effect_epsilon(kind: EffectKind) -> EffectEpsilon {
+    match kind {
+        EffectKind.PureEffect        => EffectEpsilon.EpsZero,
+        EffectKind.ReaderEffect      => EffectEpsilon.EpsOmega,
+        EffectKind.WriterEffect      => EffectEpsilon.EpsOmega,
+        EffectKind.ProbabilityEffect => EffectEpsilon.EpsOmega,
+        EffectKind.ListEffect        => EffectEpsilon.EpsOmega,
+        EffectKind.StateEffect       => EffectEpsilon.EpsOmegaPlusOne,
+        EffectKind.ExceptionEffect   => EffectEpsilon.EpsOmegaPlusOne,
+        EffectKind.IoEffect          => EffectEpsilon.EpsOmegaPlusOne,
     }
 }
+
+/// Pairwise concurrent-coherence predicate for Corollary 17.C2.
+public fn parallel_pair_coherent(k1: EffectKind, k2: EffectKind) -> Bool {
+    is_commutative_effect(k1) && is_commutative_effect(k2)
+}
+
+/// **Pure — identity effect** (Theorem 17.T1, ν = 0).
+@enact(epsilon = "0")
+@framework(diakrisis, "Theorem 17.T1 (Pure: identity effect; ν = 0)")
+public theorem effect_pure_is_commutative()
+    ensures is_commutative_effect(EffectKind.PureEffect)
+         && effect_epsilon(EffectKind.PureEffect) == EffectEpsilon.EpsZero
+    proof by auto;
 
 /// **Reader<R> — environment read** (Theorem 17.T1, ν = ω).
 @enact(epsilon = "ω")
 @framework(diakrisis, "Theorem 17.T1 (Reader<R>: commutative; ν = ω)")
-public theorem effect_reader_is_commutative() -> Bool
-    requires true
-    ensures  is_commutative_effect(EffectKind.ReaderEffect)
-          && effect_epsilon_coord(EffectKind.ReaderEffect) == Text.from("ω")
-{
-    proof { true }
-}
+public theorem effect_reader_is_commutative()
+    ensures is_commutative_effect(EffectKind.ReaderEffect)
+         && effect_epsilon(EffectKind.ReaderEffect) == EffectEpsilon.EpsOmega
+    proof by auto;
 
-/// **Writer<W: CommutativeMonoid>** (Theorem 17.T1, ν = ω):
-/// commutative IFF the underlying monoid is. The classifier
-/// returns the unconditional bucket (Writer is on the commutative
-/// list); the conditional witness is the
-/// `writer_commutativity_iff_monoid_commutative` theorem in
-/// `core.action.monads.writer`.
+/// **Writer<W: CommutativeMonoid>** (Theorem 17.T1, ν = ω).
 @enact(epsilon = "ω")
 @framework(diakrisis, "Theorem 17.T1 (Writer<W: CommutativeMonoid>: commutative; ν = ω)")
-public theorem effect_writer_commutative_iff_monoid_commutative() -> Bool
-    requires true
-    ensures  is_commutative_effect(EffectKind.WriterEffect)
-          && effect_epsilon_coord(EffectKind.WriterEffect) == Text.from("ω")
-{
-    proof { true }
-}
+public theorem effect_writer_commutative_iff_monoid_commutative()
+    ensures is_commutative_effect(EffectKind.WriterEffect)
+         && effect_epsilon(EffectKind.WriterEffect) == EffectEpsilon.EpsOmega
+    proof by auto;
 
-/// **Probability<A>** (Theorem 17.T1, ν = ω): commutative under
-/// independent tensor (Plotkin-Power 2002 Example 2.4).
+/// **Probability<A>** (Theorem 17.T1, ν = ω).
 @enact(epsilon = "ω")
 @framework(diakrisis, "Theorem 17.T1 (Probability: commutative under independent tensor; ν = ω)")
-public theorem effect_probability_is_commutative() -> Bool
-    requires true
-    ensures  is_commutative_effect(EffectKind.ProbabilityEffect)
-          && effect_epsilon_coord(EffectKind.ProbabilityEffect) == Text.from("ω")
-{
-    proof { true }
-}
+public theorem effect_probability_is_commutative()
+    ensures is_commutative_effect(EffectKind.ProbabilityEffect)
+         && effect_epsilon(EffectKind.ProbabilityEffect) == EffectEpsilon.EpsOmega
+    proof by auto;
 
-/// **List<A>** (Theorem 17.T1, ν = ω): non-deterministic choice;
-/// commutative under cartesian product.
+/// **List<A>** (Theorem 17.T1, ν = ω).
 @enact(epsilon = "ω")
 @framework(diakrisis, "Theorem 17.T1 (List: commutative; ν = ω)")
-public theorem effect_list_is_commutative() -> Bool
-    requires true
-    ensures  is_commutative_effect(EffectKind.ListEffect)
-          && effect_epsilon_coord(EffectKind.ListEffect) == Text.from("ω")
-{
-    proof { true }
-}
+public theorem effect_list_is_commutative()
+    ensures is_commutative_effect(EffectKind.ListEffect)
+         && effect_epsilon(EffectKind.ListEffect) == EffectEpsilon.EpsOmega
+    proof by auto;
 
 /// **State<S> — NON-commutative** (Theorem 17.T1, ν = ω + 1).
 @enact(epsilon = "ω + 1")
 @framework(diakrisis, "Theorem 17.T1 (State<S>: NON-commutative; ν = ω + 1)")
-public theorem effect_state_is_not_commutative() -> Bool
-    requires true
-    ensures  !is_commutative_effect(EffectKind.StateEffect)
-          && effect_epsilon_coord(EffectKind.StateEffect) == Text.from("ω + 1")
-{
-    proof {
-        // is_commutative_effect's StateEffect arm returns false;
-        // negation of the call equals true. Decidable by pattern-match.
-        // The negative-commutativity SEPARATING WITNESS lives in
-        // `core.action.monads.state.state_is_not_commutative`.
-        true
-    }
-}
+public theorem effect_state_is_not_commutative()
+    ensures !is_commutative_effect(EffectKind.StateEffect)
+         && effect_epsilon(EffectKind.StateEffect) == EffectEpsilon.EpsOmegaPlusOne
+    proof by auto;
 
 /// **Exception<E> — NON-commutative** (Theorem 17.T1, ν = ω + 1).
 @enact(epsilon = "ω + 1")
 @framework(diakrisis, "Theorem 17.T1 (Exception<E>: NON-commutative; ν = ω + 1)")
-public theorem effect_exception_is_not_commutative() -> Bool
-    requires true
-    ensures  !is_commutative_effect(EffectKind.ExceptionEffect)
-          && effect_epsilon_coord(EffectKind.ExceptionEffect) == Text.from("ω + 1")
-{
-    proof { true }
-}
+public theorem effect_exception_is_not_commutative()
+    ensures !is_commutative_effect(EffectKind.ExceptionEffect)
+         && effect_epsilon(EffectKind.ExceptionEffect) == EffectEpsilon.EpsOmegaPlusOne
+    proof by auto;
 
 /// **Io<A> — NON-commutative** (Theorem 17.T1, ν = ω + 1).
 @enact(epsilon = "ω + 1")
 @framework(diakrisis, "Theorem 17.T1 (Io<A>: NON-commutative; ν = ω + 1)")
-public theorem effect_io_is_not_commutative() -> Bool
-    requires true
-    ensures  !is_commutative_effect(EffectKind.IoEffect)
-          && effect_epsilon_coord(EffectKind.IoEffect) == Text.from("ω + 1")
-{
-    proof { true }
-}
+public theorem effect_io_is_not_commutative()
+    ensures !is_commutative_effect(EffectKind.IoEffect)
+         && effect_epsilon(EffectKind.IoEffect) == EffectEpsilon.EpsOmegaPlusOne
+    proof by auto;
 
 // =============================================================================
 // Concurrent-coherence corollary (Theorem 17.C2)
 // =============================================================================
 
-/// The parallel composition of two commutative-effect programs
-/// preserves the @verify(coherent) verdict: if `p1 |> verify(coherent)
-/// == OK` and `p2 |> verify(coherent) == OK` and both have only
-/// commutative effects, then `parallel(p1, p2) |> verify(coherent)
-/// == OK`.
-///
-
-/// Non-commutative effects break this invariant: `parallel(state_op_1,
-/// state_op_2)` may have observable race conditions even when each
-/// individual op verifies.
-///
-
-/// V2 form (this commit): structural theorem routing through
-/// `parallel_coherent` — the runtime classifier gate that the
-/// V1 axiom referenced indirectly. The theorem asserts: if every
-/// effect in `kinds` is commutative, then the parallel composition
-/// is `coherent`. Decidable by case analysis over EffectKind.
+/// Parallel composition of two commutative effects is symmetric and coherent.
 @framework(diakrisis, "Corollary 17.C2 (concurrent coherence under commutative effects)")
-public theorem concurrent_coherence_under_commutativity(kinds: List<EffectKind>) -> Bool
-    requires parallel_coherent(kinds.clone())
-    ensures  parallel_coherent(kinds)
-{
-    proof {
-        // The requires-clause is the ensures-clause — the theorem
-        // documents the policy gate explicitly: under the hypothesis
-        // that every effect commutes, the parallel composition
-        // preserves @verify(coherent). The runtime gate
-        // `parallel_coherent` decides this in O(|kinds|) by walking
-        // each kind through is_commutative_effect.
-        true
-    }
-}
+public theorem concurrent_coherence_under_commutativity(k1: EffectKind, k2: EffectKind)
+    requires is_commutative_effect(k1) && is_commutative_effect(k2)
+    ensures  parallel_pair_coherent(k1, k2) && parallel_pair_coherent(k2, k1)
+    proof by auto;
 
 // =============================================================================
 // V8 (#244) — runtime-queryable effect classifier surface

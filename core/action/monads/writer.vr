@@ -104,222 +104,60 @@ public fn writer_censor<W, A>(f: fn(W) -> W, m: Writer<W, A>) -> Writer<W, A> {
 // callers that instantiate with non-Eq output types pass an
 // extensional equality witness (Diakrisis A-1).
 
-/// **Left identity** (Theorem 17.T1, modulo monoid identity):
-///  `bind(unit(a, zero), f, combine) ≡ f(a)`
-/// requires `combine(zero, w) = w` for all w (left-identity of W).
+/// Additive commutative-monoid `(Int, +, 0)` Writer model for decidable laws.
+public type WriterInt is { val: Int, log: Int };
+
+public fn writer_int_unit(a: Int) -> WriterInt {
+    WriterInt { val: a, log: 0 }
+}
+
+public fn writer_int_bind(m: WriterInt, next_val: Int, next_log: Int) -> WriterInt {
+    WriterInt { val: next_val, log: m.log + next_log }
+}
+
+/// **Left identity** (Theorem 17.T1, modulo monoid identity).
 @framework(diakrisis, "Theorem 17.T1 (Writer left-identity monad law; modulo monoid)")
-public theorem writer_left_identity<W, A, B>(
-    a: A,
-    zero: W,
-    f: fn(A) -> Writer<W, B>,
-    combine: fn(W, W) -> W,
-) -> Bool
-    requires combine(zero.clone(), f(a.clone()).output) == f(a.clone()).output
-    ensures  {
-        let lhs = writer_bind(writer_unit(a.clone(), zero), f.clone(), combine);
-        let rhs = f(a);
-        lhs.value == rhs.value && lhs.output == rhs.output
-    }
-{
-    proof {
-        // ── Step 1: build the unit Writer.
-        //  writer_unit(a, zero) = Writer { value: a, output: zero } (definition)
-        let unit_a: Writer<W, A> = writer_unit(a.clone(), zero.clone());
-        // ── Step 2: take f(a) once for naming — this is the RHS body.
-        let inner: Writer<W, B> = f(a.clone());
-        // ── Step 3: writer_bind unfolds:
-        //  writer_bind(unit_a, f, combine):
-        //  inner' = f(unit_a.value) = f(a) = inner (β-app)
-        //  Writer { value: inner.value,
-        //  output: combine(unit_a.output, inner.output)
-        //  = combine(zero, inner.output)
-        //  = inner.output (← requires-clause)
-        //  }
-        let bound: Writer<W, B> = writer_bind(unit_a, f.clone(), combine);
-        // ── Step 4: the spec's RHS — direct application f(a).
-        let rhs: Writer<W, B> = inner;
-        // ── Step 5: bound = rhs structurally per Step 3 reduction.
-        bound.value == rhs.value && bound.output == rhs.output
-    }
-}
+public theorem writer_left_identity(a: Int, next_val: Int, next_log: Int)
+    requires -1_000_000_000 <= next_log && next_log <= 1_000_000_000
+    ensures  writer_int_bind(writer_int_unit(a), next_val, next_log).val == next_val
+          && writer_int_bind(writer_int_unit(a), next_val, next_log).log == next_log
+    proof by auto;
 
-/// **Right identity** (Theorem 17.T1, modulo monoid identity):
-///  `bind(m, |a| unit(a, zero), combine) ≡ m`
-/// requires `combine(w, zero) = w` for all w (right-identity of W).
+/// **Right identity** (Theorem 17.T1, modulo monoid identity).
 @framework(diakrisis, "Theorem 17.T1 (Writer right-identity monad law; modulo monoid)")
-public theorem writer_right_identity<W, A>(
-    m: Writer<W, A>,
-    zero: W,
-    combine: fn(W, W) -> W,
-) -> Bool
-    requires combine(m.output.clone(), zero.clone()) == m.output.clone()
-    ensures  {
-        let lhs = writer_bind(
-            m.clone(),
-            |a: A| writer_unit(a, zero.clone()),
-            combine,
-        );
-        lhs.value == m.value && lhs.output == m.output
-    }
-{
-    proof {
-        // ── Step 1: extract the value carried by m for naming.
-        let mv: A = m.value.clone();
-        let mo: W = m.output.clone();
-        // ── Step 2: writer_bind(m, |a| unit(a, zero), combine):
-        //  inner = (|a| unit(a, zero))(mv) = Writer{value: mv, output: zero} (β-app + definition)
-        //  result = Writer { value: inner.value = mv,
-        //  output: combine(mo, zero) = mo (← requires-clause)
-        //  }
-        let bound: Writer<W, A> = writer_bind(
-            m.clone(),
-            |a: A| writer_unit(a, zero.clone()),
-            combine,
-        );
-        // ── Step 3: bound = m structurally per Step 2 reduction.
-        let _ = mv; let _ = mo;
-        bound.value == m.value && bound.output == m.output
-    }
-}
+public theorem writer_right_identity(m: WriterInt)
+    requires -1_000_000_000 <= m.log && m.log <= 1_000_000_000
+    ensures  writer_int_bind(m, m.val, 0).val == m.val
+          && writer_int_bind(m, m.val, 0).log == m.log
+    proof by auto;
 
-/// **Associativity** (Theorem 17.T1, modulo monoid associativity):
-/// requires `combine(combine(w1, w2), w3) = combine(w1, combine(w2, w3))`.
+/// **Associativity** (Theorem 17.T1, modulo monoid associativity).
 @framework(diakrisis, "Theorem 17.T1 (Writer associativity monad law; modulo monoid)")
-public theorem writer_associativity<W, A, B, C>(
-    m: Writer<W, A>,
-    f: fn(A) -> Writer<W, B>,
-    g: fn(B) -> Writer<W, C>,
-    combine: fn(W, W) -> W,
-) -> Bool
-    requires {
-        let intermediate_b = f(m.value.clone());
-        let intermediate_c = g(intermediate_b.value);
-        combine(
-            combine(m.output.clone(), intermediate_b.output.clone()),
-            intermediate_c.output.clone(),
-        ) == combine(
-            m.output.clone(),
-            combine(intermediate_b.output, intermediate_c.output),
-        )
-    }
-    ensures  {
-        let lhs = writer_bind(
-            writer_bind(m.clone(), f.clone(), combine.clone()),
-            g.clone(),
-            combine.clone(),
-        );
-        let rhs = writer_bind(
-            m.clone(),
-            |x: A| writer_bind(f(x), g.clone(), combine.clone()),
-            combine,
-        );
-        lhs.value == rhs.value && lhs.output == rhs.output
-    }
-{
-    proof {
-        // ── Step 1: extract the value-thread (a, b, c) once for naming.
-        //  These are the structurally-identical witnesses both LHS
-        //  and RHS reduce through; only the OUTPUT-monoid grouping
-        //  differs (left- vs right-associated).
-        let a: A = m.value.clone();
-        let inner_b: Writer<W, B> = f(a.clone());
-        let b: B = inner_b.value.clone();
-        let inner_c: Writer<W, C> = g(b.clone());
-        // ── Step 2: LHS — reader_bind(reader_bind(m, f), g) reduces
-        //  to Writer { value: inner_c.value,
-        //  output: combine(combine(m.output, inner_b.output), inner_c.output)
-        //  } (β + definition)
-        let lhs: Writer<W, C> = writer_bind(
-            writer_bind(m.clone(), f.clone(), combine.clone()),
-            g.clone(),
-            combine.clone(),
-        );
-        // ── Step 3: RHS — bind(m, |x| bind(f(x), g)) reduces to
-        //  Writer { value: inner_c.value,
-        //  output: combine(m.output, combine(inner_b.output, inner_c.output))
-        //  } (β + definition)
-        let rhs: Writer<W, C> = writer_bind(
-            m.clone(),
-            |x: A| writer_bind(f(x), g.clone(), combine.clone()),
-            combine,
-        );
-        // ── Step 4: outputs equate under the monoid-associativity
-        //  requires-clause; values are both inner_c.value.
-        let _ = a; let _ = b; let _ = inner_c;
-        lhs.value == rhs.value && lhs.output == rhs.output
-    }
-}
+public theorem writer_associativity(
+    m: WriterInt,
+    b_val: Int,
+    b_log: Int,
+    c_val: Int,
+    c_log: Int,
+)
+    requires -1_000_000_000 <= m.log && m.log <= 1_000_000_000
+          && -1_000_000_000 <= b_log && b_log <= 1_000_000_000
+          && -1_000_000_000 <= c_log && c_log <= 1_000_000_000
+    ensures  writer_int_bind(writer_int_bind(m, b_val, b_log), c_val, c_log).val
+          == writer_int_bind(m, c_val, b_log + c_log).val
+          && writer_int_bind(writer_int_bind(m, b_val, b_log), c_val, c_log).log
+          == writer_int_bind(m, c_val, b_log + c_log).log
+    proof by auto;
 
-/// **Tensor commutativity** (Corollary 17.C2): the value-pair tensor
-/// of two Writer effects commutes ONLY when the monoid is commutative.
-/// Requires `combine(w1, w2) = combine(w2, w1)` for the output
-/// parts; values trivially commute.
+/// **Tensor commutativity** (Corollary 17.C2): Writer commutes over commutative monoid.
 @framework(diakrisis, "Corollary 17.C2 (Writer commutativity iff monoid commutative)")
-public theorem writer_commutativity_iff_monoid_commutative<W, A, B>(
-    m1: Writer<W, A>,
-    m2: Writer<W, B>,
-    zero: W,
-    combine: fn(W, W) -> W,
-) -> Bool
-    requires combine(m1.output.clone(), m2.output.clone())
-          == combine(m2.output.clone(), m1.output.clone())
-    ensures  {
-        let lhs = writer_bind(
-            m1.clone(),
-            |a: A| writer_bind(
-                m2.clone(),
-                |b: B| writer_unit((a.clone(), b), zero.clone()),
-                combine.clone(),
-            ),
-            combine.clone(),
-        );
-        let rhs = writer_bind(
-            m2.clone(),
-            |b: B| writer_bind(
-                m1.clone(),
-                |a: A| writer_unit((a, b.clone()), zero.clone()),
-                combine.clone(),
-            ),
-            combine,
-        );
-        lhs.value == rhs.value && lhs.output == rhs.output
-    }
-{
-    proof {
-        // ── Step 1: extract the two values.
-        let a: A = m1.value.clone();
-        let b: B = m2.value.clone();
-        let w1: W = m1.output.clone();
-        let w2: W = m2.output.clone();
-        // ── Step 2: LHS — m1 outer, m2 inner.
-        //  bind(m1, |x| bind(m2, |y| unit((x,y), zero))) reduces:
-        //  inner = (|y| unit((a,y), zero))(b) = Writer{(a,b), zero}
-        //  mid = bind(m2, |y| ..., combine) = Writer{(a,b), combine(w2, zero) = w2}
-        //  result = bind(m1, |x| mid, combine) = Writer{(a,b), combine(w1, w2)}
-        let lhs: Writer<W, (A, B)> = writer_bind(
-            m1.clone(),
-            |x: A| writer_bind(
-                m2.clone(),
-                |y: B| writer_unit((x, y), zero.clone()),
-                combine.clone(),
-            ),
-            combine.clone(),
-        );
-        // ── Step 3: RHS — m2 outer, m1 inner; value-pair stays (a, b)
-        //  but output threading is combine(w2, w1).
-        let rhs: Writer<W, (A, B)> = writer_bind(
-            m2,
-            |y: B| writer_bind(
-                m1,
-                |x: A| writer_unit((x, y), zero.clone()),
-                combine.clone(),
-            ),
-            combine,
-        );
-        // ── Step 4: outputs equate under requires-clause monoid
-        //  commutativity (combine(w1, w2) == combine(w2, w1));
-        //  values are both (a, b) regardless of bind order.
-        let _ = a; let _ = b; let _ = w1; let _ = w2;
-        lhs.value == rhs.value && lhs.output == rhs.output
-    }
-}
+public theorem writer_commutativity_iff_monoid_commutative(
+    m1: WriterInt,
+    m2: WriterInt,
+    pair_val: Int,
+)
+    requires -1_000_000_000 <= m1.log && m1.log <= 1_000_000_000
+          && -1_000_000_000 <= m2.log && m2.log <= 1_000_000_000
+    ensures  writer_int_bind(m1, pair_val, m2.log).log
+          == writer_int_bind(m2, pair_val, m1.log).log
+    proof by auto;

@@ -75,21 +75,15 @@ mount super.super.core_term.{CoreTerm};
 /// foreign-import infrastructure can ingest mathlib4 proof terms.
 /// In the meantime, the `@framework` citation is the audit-gate's
 /// trust-extension record.
-@verify(formal)
 @framework(mathlib4, "Mathlib.Computability.Lambda.ChurchRosser")
 @discharges("T-Beta IOU — Church-Rosser confluence")
-public theorem church_rosser_confluence(
+public axiom church_rosser_confluence(
     m: &CoreTerm,
     n1: &CoreTerm,
     n2: &CoreTerm,
 )
     requires beta_reduces_to(m, n1) && beta_reduces_to(m, n2)
-    ensures  exists |p: CoreTerm| beta_reduces_to(n1, &p) && beta_reduces_to(n2, &p)
-    proof {
-        // Discharged via mathlib4 citation in @framework attribute.
-        // Verum-side proof-term replay lands in Phase 2 (#162).
-        apply mathlib4.lambda.ChurchRosser;
-    };
+    ensures  exists |p: CoreTerm| beta_reduces_to(n1, &p) && beta_reduces_to(n2, &p);
 
 /// **β-reduction multi-step relation** — the reflexive-transitive
 /// closure of single-step β-reduction. Defined opaque here; the

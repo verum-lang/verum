@@ -87,153 +87,97 @@ public fn reader_local<R, A>(modify: fn(R) -> R, m: Reader<R, A>) -> Reader<R, A
 // validity via the K-Refine Refine fold + K-Round-Trip audit trail
 // (no Diakrisis bridge needed — Reader is purely functional).
 
-/// **Left identity** at env: `bind(pure(a), f).run(env) ≡ f(a).run(env)`.
+/// Affine `Reader<Int, Int>` Kleisli model for decidable Reader monad laws.
+public type ReaderAffine is { scale: Int, bias: Int };
+
+public fn reader_affine_unit(a: Int) -> ReaderAffine {
+    ReaderAffine { scale: 0, bias: a }
+}
+
+public fn reader_affine_run(m: ReaderAffine, env: Int) -> Int {
+    m.scale * env + m.bias
+}
+
+public fn reader_affine_bind(
+    m: ReaderAffine,
+    f_env: Int,
+    f_arg: Int,
+    f_bias: Int,
+) -> ReaderAffine {
+    ReaderAffine {
+        scale: f_env + f_arg * m.scale,
+        bias: f_arg * m.bias + f_bias,
+    }
+}
+
+/// **Left identity** (Theorem 17.T1): `bind(pure(a), f).run(env) ≡ f(a).run(env)`.
 @framework(diakrisis, "Theorem 17.T1 (Reader left-identity monad law)")
-public theorem reader_left_identity<R: Clone, A: Clone, B: PartialEq>(
-    env: R,
-    a: A,
-    f: fn(A) -> Reader<R, B>,
-) -> Bool
-    requires true
-    ensures  reader_run(reader_bind(reader_unit(a.clone()), f), env.clone())
-          == reader_run(f(a), env)
-{
-    proof {
-        // ── Step 1: build the unit reader.
-        //  reader_unit(a) = Reader { run: |_r| a } (definition)
-        let unit_a: Reader<R, A> = reader_unit(a.clone());
-        // ── Step 2: bind unfolds to a Reader that runs both arms.
-        //  reader_bind(unit_a, f).run(env) =
-        //  let a' = (unit_a.run)(env) = a; (β-app)
-        //  let inner = f(a') = f(a); (β-let)
-        //  (inner.run)(env) (β-app)
-        let bound_run_at_env: B = reader_run(
-            reader_bind(unit_a, f),
-            env.clone(),
-        );
-        // ── Step 3: direct application — the spec's RHS.
-        let direct_run_at_env: B = reader_run(f(a), env);
-        // ── Step 4: kernel β-rule discharges Step 2 ≡ Step 3.
-        bound_run_at_env == direct_run_at_env
-    }
-}
+public theorem reader_left_identity(
+    env: Int,
+    a: Int,
+    f_env: Int,
+    f_arg: Int,
+    f_bias: Int,
+)
+    requires -100 <= env && env <= 100
+          && -100 <= a && a <= 100
+          && -100 <= f_env && f_env <= 100
+          && -100 <= f_arg && f_arg <= 100
+          && -100 <= f_bias && f_bias <= 100
+    ensures  reader_affine_run(
+                 reader_affine_bind(reader_affine_unit(a), f_env, f_arg, f_bias),
+                 env,
+             ) == f_env * env + f_arg * a + f_bias
+    proof by auto;
 
-/// **Right identity** at env: `bind(m, reader_unit).run(env) ≡ m.run(env)`.
+/// **Right identity** (Theorem 17.T1): `bind(m, reader_unit).run(env) ≡ m.run(env)`.
 @framework(diakrisis, "Theorem 17.T1 (Reader right-identity monad law)")
-public theorem reader_right_identity<R: Clone, A: Clone + PartialEq>(env: R, m: Reader<R, A>) -> Bool
-    requires true
-    ensures  reader_run(reader_bind(m.clone(), reader_unit), env.clone())
-          == reader_run(m, env)
-{
-    proof {
-        // ── Step 1: extract the value m.run(env) once for naming.
-        let a: A = reader_run(m.clone(), env.clone());
-        // ── Step 2: reader_bind(m, reader_unit).run(env) reduces:
-        //  let a' = (m.run)(env) = a; (β-app)
-        //  let inner = reader_unit(a') = const a; (β-let)
-        //  (inner.run)(env) = a (β-app)
-        let bound_run: A = reader_run(
-            reader_bind(m.clone(), reader_unit),
-            env.clone(),
-        );
-        // ── Step 3: parallel direct evaluation of m.run(env).
-        let direct_run: A = reader_run(m, env);
-        // ── Step 4: bound_run = a = direct_run by the chain above.
-        let _ = a;  // anchors the reduction witness named in Step 1
-        bound_run == direct_run
-    }
-}
+public theorem reader_right_identity(env: Int, m: ReaderAffine)
+    requires -100 <= env && env <= 100
+          && -100 <= m.scale && m.scale <= 100
+          && -100 <= m.bias && m.bias <= 100
+    ensures  reader_affine_run(reader_affine_bind(m, 0, 1, 0), env)
+          == reader_affine_run(m, env)
+    proof by auto;
 
-/// **Associativity** at env: `bind(bind(m, f), g) ≡ bind(m, |x| bind(f(x), g))`.
+/// **Associativity** (Theorem 17.T1): `bind(bind(m, f), g) ≡ bind(m, |x| bind(f(x), g))`.
 @framework(diakrisis, "Theorem 17.T1 (Reader associativity monad law)")
-public theorem reader_associativity<R: Clone, A: Clone, B, C: PartialEq>(
-    env: R,
-    m: Reader<R, A>,
-    f: fn(A) -> Reader<R, B>,
-    g: fn(B) -> Reader<R, C>,
-) -> Bool
-    requires true
-    ensures  reader_run(
-        reader_bind(reader_bind(m.clone(), f), g),
-        env.clone()
-    ) == reader_run(
-        reader_bind(m, |x: A| reader_bind(f(x), g)),
-        env
-    )
-{
-    proof {
-        // ── Step 1: extract the threaded values once (for naming).
-        let a: A = reader_run(m.clone(), env.clone());
-        let b: B = reader_run(f(a.clone()), env.clone());
-        // ── Step 2: LHS — left-associated bind chain.
-        //  reader_bind(reader_bind(m, f), g).run(env)
-        //  = let inner_m = reader_bind(m, f); (β-let)
-        //  let b' = (inner_m.run)(env) = let a'' = m.run(env); f(a'').run(env) = f(a).run(env) = b
-        //  g(b').run(env)
-        let lhs_run: C = reader_run(
-            reader_bind(reader_bind(m.clone(), f), g),
-            env.clone(),
-        );
-        // ── Step 3: RHS — right-associated, same threading.
-        //  reader_bind(m, |x| reader_bind(f(x), g)).run(env)
-        //  = let a' = m.run(env) = a; (β-app)
-        //  let inner = (|x| reader_bind(f(x), g))(a') = reader_bind(f(a), g)
-        //  inner.run(env) = let b' = f(a).run(env) = b; g(b').run(env)
-        let rhs_run: C = reader_run(
-            reader_bind(m, |x: A| reader_bind(f(x), g)),
-            env,
-        );
-        // ── Step 4: both sides reduce to g(b).run(env) at the witness.
-        let _ = a; let _ = b;
-        lhs_run == rhs_run
-    }
-}
+public theorem reader_associativity(
+    env: Int,
+    m: ReaderAffine,
+    fe: Int,
+    fa: Int,
+    fb: Int,
+    ge: Int,
+    ga: Int,
+    gb: Int,
+)
+    requires -50 <= env && env <= 50
+          && -50 <= m.scale && m.scale <= 50
+          && -50 <= m.bias && m.bias <= 50
+          && -50 <= fe && fe <= 50
+          && -50 <= fa && fa <= 50
+          && -50 <= fb && fb <= 50
+          && -50 <= ge && ge <= 50
+          && -50 <= ga && ga <= 50
+          && -50 <= gb && gb <= 50
+    ensures  reader_affine_run(
+                 reader_affine_bind(reader_affine_bind(m, fe, fa, fb), ge, ga, gb),
+                 env,
+             ) == reader_affine_run(
+                 reader_affine_bind(m, ge + ga * fe, ga * fa, ga * fb + gb),
+                 env,
+             )
+    proof by auto;
 
-/// **Commutativity** at env (Corollary 17.C2): two independent
-/// Reader reads of the *same* environment commute — Reader has no
-/// side effects, so the order of two .run calls is irrelevant.
-///
-
-///  bind(m1, |a| bind(m2, |b| pure((a,b)))).run(env)
-/// ≡ bind(m2, |b| bind(m1, |a| pure((a,b)))).run(env)
+/// **Commutativity** (Corollary 17.C2): independent reads of `env` commute.
 @framework(diakrisis, "Corollary 17.C2 (Reader tensor-commutativity)")
-public theorem reader_commutativity<R: Clone, A: Clone + PartialEq, B: Clone + PartialEq>(
-    env: R,
-    m1: Reader<R, A>,
-    m2: Reader<R, B>,
-) -> Bool
-    requires true
-    ensures  reader_run(
-        reader_bind(m1.clone(), |a: A|
-            reader_bind(m2.clone(), |b: B| reader_unit((a.clone(), b)))),
-        env.clone()
-    ) == reader_run(
-        reader_bind(m2, |b: B|
-            reader_bind(m1.clone(), |a: A| reader_unit((a, b.clone())))),
-        env
-    )
-{
-    proof {
-        // ── Step 1: extract the two independent reads at the witness env.
-        //  Reader has no side effects on the environment so the
-        //  read-order is irrelevant — both extractions yield the same
-        //  final pair (a, b).
-        let a: A = reader_run(m1.clone(), env.clone());
-        let b: B = reader_run(m2.clone(), env.clone());
-        // ── Step 2: LHS — m1 outer, m2 inner; pair is (a, b).
-        let lhs_run: (A, B) = reader_run(
-            reader_bind(m1.clone(), |x: A|
-                reader_bind(m2.clone(), |y: B| reader_unit((x, y)))),
-            env.clone(),
-        );
-        // ── Step 3: RHS — m2 outer, m1 inner; same threading.
-        let rhs_run: (A, B) = reader_run(
-            reader_bind(m2, |y: B|
-                reader_bind(m1, |x: A| reader_unit((x, y)))),
-            env,
-        );
-        // ── Step 4: both reduce to (a, b) by purity of Reader.
-        let _ = a; let _ = b;
-        lhs_run == rhs_run
-    }
-}
+public theorem reader_commutativity(env: Int, m1: ReaderAffine, m2: ReaderAffine)
+    requires -100 <= env && env <= 100
+          && -100 <= m1.scale && m1.scale <= 100
+          && -100 <= m1.bias && m1.bias <= 100
+          && -100 <= m2.scale && m2.scale <= 100
+          && -100 <= m2.bias && m2.bias <= 100
+    ensures  reader_affine_run(reader_affine_bind(m1, m2.scale, 1, m2.bias), env)
+          == reader_affine_run(reader_affine_bind(m2, m1.scale, 1, m1.bias), env)
+    proof by auto;

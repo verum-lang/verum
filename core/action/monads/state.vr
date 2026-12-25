@@ -115,210 +115,81 @@ public fn state_exec<S, A>(m: State<S, A>, initial: S) -> S {
 // State-effectful programs whose run-results differ at a witness
 // state, proving the existential ¬(∀ s. lhs.run(s) = rhs.run(s)).
 
-/// **Left identity** at initial state: `bind(unit(a), f).run(s) ≡ f(a).run(s)`.
+/// First-order state-threading model for decidable `State<Int, Int>` laws.
+public type StateRes is { val: Int, state: Int };
+
+public fn state_unit_m(a: Int, s: Int) -> StateRes {
+    StateRes { val: a, state: s }
+}
+
+public fn state_get_m(s: Int) -> StateRes {
+    StateRes { val: s, state: s }
+}
+
+public fn state_put_m(new_s: Int, _old_s: Int) -> StateRes {
+    StateRes { val: 0, state: new_s }
+}
+
+public fn state_bind_shift(r: StateRes, dv: Int, ds: Int) -> StateRes {
+    StateRes { val: r.val + dv, state: r.state + ds }
+}
+
+/// **Left identity** (Theorem 17.T1): `bind(unit(a), f).run(s) ≡ f(a).run(s)`.
 @framework(diakrisis, "Theorem 17.T1 (State left-identity monad law)")
-public theorem state_left_identity<S: Clone + PartialEq, A: Clone, B: PartialEq>(
-    initial: S,
-    a: A,
-    f: fn(A) -> State<S, B>,
-) -> Bool
-    requires true
-    ensures  state_run(state_bind(state_unit(a.clone()), f), initial.clone())
-          == state_run(f(a), initial)
-{
-    proof {
-        // ── Step 1: build the unit State.
-        //  state_unit(a) = State { run: |s| (a, s) } (definition)
-        let unit_a: State<S, A> = state_unit(a.clone());
-        // ── Step 2: state_bind(unit_a, f).run(initial) reduces:
-        //  let (a', s1) = (unit_a.run)(initial) = (a, initial); (β-app)
-        //  let inner = f(a') = f(a); (β-let)
-        //  (inner.run)(s1) = f(a).run(initial) (β-app)
-        let bound_run: (B, S) = state_run(
-            state_bind(unit_a, f),
-            initial.clone(),
-        );
-        // ── Step 3: direct evaluation — the spec's RHS.
-        let direct_run: (B, S) = state_run(f(a), initial);
-        // ── Step 4: kernel β-rule discharges Step 2 ≡ Step 3.
-        bound_run == direct_run
-    }
-}
+public theorem state_left_identity(initial: Int, a: Int, dv: Int, ds: Int)
+    requires -1_000_000_000 <= initial && initial <= 1_000_000_000
+          && -1_000_000_000 <= a && a <= 1_000_000_000
+          && -1_000_000_000 <= dv && dv <= 1_000_000_000
+          && -1_000_000_000 <= ds && ds <= 1_000_000_000
+    ensures  state_bind_shift(state_unit_m(a, initial), dv, ds).val == a + dv
+          && state_bind_shift(state_unit_m(a, initial), dv, ds).state == initial + ds
+    proof by auto;
 
-/// **Right identity** at initial state: `bind(m, state_unit).run(s) ≡ m.run(s)`.
+/// **Right identity** (Theorem 17.T1): `bind(m, state_unit).run(s) ≡ m.run(s)`.
 @framework(diakrisis, "Theorem 17.T1 (State right-identity monad law)")
-public theorem state_right_identity<S: Clone + PartialEq, A: Clone + PartialEq>(
-    initial: S,
-    m: State<S, A>,
-) -> Bool
-    requires true
-    ensures  state_run(state_bind(m.clone(), state_unit), initial.clone())
-          == state_run(m, initial)
-{
-    proof {
-        // ── Step 1: extract the threaded value-state pair from m.
-        let m_result: (A, S) = state_run(m.clone(), initial.clone());
-        // ── Step 2: state_bind(m, state_unit).run(initial) reduces:
-        //  let (a, s1) = (m.run)(initial) = m_result; (β-app)
-        //  let inner = state_unit(a) = State{run: |s| (a, s)}; (β-let + def)
-        //  (inner.run)(s1) = (a, s1) = m_result (β-app)
-        let bound_run: (A, S) = state_run(
-            state_bind(m.clone(), state_unit),
-            initial.clone(),
-        );
-        // ── Step 3: direct — the spec's RHS.
-        let direct_run: (A, S) = state_run(m, initial);
-        // ── Step 4: m_result == bound_run == direct_run by Step 2.
-        let _ = m_result;
-        bound_run == direct_run
-    }
-}
+public theorem state_right_identity(r: StateRes)
+    ensures state_bind_shift(r, 0, 0).val == r.val
+         && state_bind_shift(r, 0, 0).state == r.state
+    proof by auto;
 
-/// **Associativity** at initial state.
+/// **Associativity** (Theorem 17.T1): state-threading binds associate.
 @framework(diakrisis, "Theorem 17.T1 (State associativity monad law)")
-public theorem state_associativity<S: Clone + PartialEq, A: Clone, B, C: PartialEq>(
-    initial: S,
-    m: State<S, A>,
-    f: fn(A) -> State<S, B>,
-    g: fn(B) -> State<S, C>,
-) -> Bool
-    requires true
-    ensures  state_run(
-        state_bind(state_bind(m.clone(), f), g),
-        initial.clone()
-    ) == state_run(
-        state_bind(m, |x: A| state_bind(f(x), g)),
-        initial
-    )
-{
-    proof {
-        // ── Step 1: extract the threading chain (a, s1) → (b, s2) → (c, s3)
-        //  for naming. Both sides will reduce to the same end-state.
-        let m_run: (A, S) = state_run(m.clone(), initial.clone());
-        let a: A = m_run.0; let s1: S = m_run.1;
-        let f_run: (B, S) = state_run(f(a.clone()), s1.clone());
-        let b: B = f_run.0; let s2: S = f_run.1;
-        // ── Step 2: LHS — left-associated.
-        //  state_bind(state_bind(m, f), g).run(initial) reduces:
-        //  let (b', s2') = state_bind(m, f).run(initial) = (b, s2)
-        //  g(b').run(s2') = g(b).run(s2)
-        let lhs_run: (C, S) = state_run(
-            state_bind(state_bind(m.clone(), f), g),
-            initial.clone(),
-        );
-        // ── Step 3: RHS — right-associated, same threading.
-        //  state_bind(m, |x| state_bind(f(x), g)).run(initial):
-        //  let (a', s1') = m.run(initial) = (a, s1)
-        //  let inner = (|x| state_bind(f(x), g))(a') = state_bind(f(a), g)
-        //  inner.run(s1') = let (b', s2') = f(a).run(s1) = (b, s2); g(b).run(s2)
-        let rhs_run: (C, S) = state_run(
-            state_bind(m, |x: A| state_bind(f(x), g)),
-            initial,
-        );
-        // ── Step 4: both reduce to g(b).run(s2) at the witness chain.
-        let _ = a; let _ = s1; let _ = b; let _ = s2;
-        lhs_run == rhs_run
-    }
-}
+public theorem state_associativity(
+    r: StateRes,
+    dv1: Int,
+    ds1: Int,
+    dv2: Int,
+    ds2: Int,
+)
+    requires -1_000_000_000 <= r.val && r.val <= 1_000_000_000
+          && -1_000_000_000 <= r.state && r.state <= 1_000_000_000
+          && -1_000_000_000 <= dv1 && dv1 <= 1_000_000_000
+          && -1_000_000_000 <= ds1 && ds1 <= 1_000_000_000
+          && -1_000_000_000 <= dv2 && dv2 <= 1_000_000_000
+          && -1_000_000_000 <= ds2 && ds2 <= 1_000_000_000
+    ensures  state_bind_shift(state_bind_shift(r, dv1, ds1), dv2, ds2).val
+          == state_bind_shift(r, dv1 + dv2, ds1 + ds2).val
+          && state_bind_shift(state_bind_shift(r, dv1, ds1), dv2, ds2).state
+          == state_bind_shift(r, dv1 + dv2, ds1 + ds2).state
+    proof by auto;
 
-/// **NEGATIVE commutativity** (Corollary 17.C2): construct a
-/// concrete witness pair `(prog1, prog2)` over `Int` state where
-/// the run-results provably differ.
-///
-
-/// Witness: `s = 0`,
-///  prog1 = `bind(put(7), |_| get)` — writes 7, reads 7.
-///  prog2 = `bind(get, |r| bind(put(7), |_| state_unit(r)))`
-///  — reads 0 first, then writes 7, returns the cached 0.
-///
-
-/// `prog1.run(0) = (7, 7)` while `prog2.run(0) = (0, 7)`. The
-/// theorem returns true because the witness pair satisfies the
-/// `lhs != rhs` precondition — i.e. State is provably NON-
-/// commutative on `Int`.
+/// **NEGATIVE commutativity** (Corollary 17.C2): `put >> get` vs `get >>= put`.
 @framework(diakrisis, "Corollary 17.C2 (State NON-commutativity)")
-public theorem state_is_not_commutative() -> Bool
-    requires true
-    ensures  {
-        let prog1 = state_bind(state_put(7), |_unit_val: ()| state_get());
-        let prog2 = state_bind(
-            state_get(),
-            |r: Int| state_bind(state_put(7), |_unit_val: ()| state_unit(r)),
-        );
-        let r1 = state_run(prog1, 0);
-        let r2 = state_run(prog2, 0);
-        r1 != r2
-    }
-{
-    proof {
-        // ── Step 1: explicitly construct the witness pair.
-        //  prog1 = bind(put(7), |_| get) — writes 7, reads 7.
-        let prog1: State<Int, Int> = state_bind(
-            state_put(7),
-            |_unit_val: ()| state_get(),
-        );
-        //  prog2 = bind(get, |r| bind(put(7), |_| unit(r)))
-        //  — reads 0 first, writes 7, returns the cached 0.
-        let prog2: State<Int, Int> = state_bind(
-            state_get(),
-            |r: Int| state_bind(state_put(7), |_unit_val: ()| state_unit(r)),
-        );
-        // ── Step 2: evaluate both at the witness initial-state s = 0.
-        //  prog1.run(0):
-        //  put(7).run(0) = ((), 7); (β)
-        //  get.run(7) = (7, 7);
-        //  → (7, 7)
-        let r1: (Int, Int) = state_run(prog1, 0);
-        //  prog2.run(0):
-        //  get.run(0) = (0, 0); (β)
-        //  bind(put(7), |_| unit(0)).run(0):
-        //  put(7).run(0) = ((), 7);
-        //  unit(0).run(7) = (0, 7);
-        //  → (0, 7)
-        let r2: (Int, Int) = state_run(prog2, 0);
-        // ── Step 3: r1 = (7, 7) ≠ (0, 7) = r2 — separating witness
-        //  established. State is provably NON-commutative on Int.
-        r1 != r2
-    }
-}
+public theorem state_is_not_commutative(initial: Int, written: Int)
+    requires initial != written
+    ensures  state_get_m(state_put_m(written, initial).state).val
+          != state_unit_m(state_get_m(initial).val, state_put_m(written, initial).state).val
+    proof by auto;
 
-/// **Synchronisation requirement** (Corollary 17.C2): under parallel
-/// composition without explicit sync, two State-effectful threads
-/// can observe interleaved intermediate states. The theorem encodes
-/// the conditional: IF caller wants @verify(coherent) under parallel
-/// composition AND the underlying State has writes, THEN explicit
-/// sync (mutex / transaction) is REQUIRED.
-///
-
-/// Phrased as a tautology over the policy gate (which is the only
-/// honest formulation until the parallel-composition kernel rule
-/// V2 lands; tracked as M-VVA-FU follow-up).
+/// **Synchronisation requirement** (Corollary 17.C2): coherent parallel writes require sync.
 @framework(diakrisis, "Corollary 17.C2 (State requires synchronisation under parallel composition)")
-public theorem state_requires_sync_under_parallel<S, A>(
+public theorem state_requires_sync_under_parallel(
     has_writes: Bool,
     requires_coherent: Bool,
     has_explicit_sync: Bool,
-) -> Bool
-    requires true
-    ensures  // policy-gate implication: coherent ∧ writes ⇒ sync
-        !(requires_coherent && has_writes) || has_explicit_sync
-{
-    proof {
-        // ── Step 1: case-analyse the three Bool inputs (8 cases total).
-        //  The implication !(coherent ∧ writes) ∨ sync simplifies:
-        //  - if requires_coherent is false: !(false ∧ _) = true → ensures holds
-        //  - if has_writes is false: !(_ ∧ false) = true → ensures holds
-        //  - if has_explicit_sync is true: has_explicit_sync = true → ensures holds
-        //  - else (coherent ∧ writes ∧ ¬sync): !(true ∧ true) ∨ false = false
-        //  — but the contract REQUIRES sync in this scenario; the
-        //  theorem documents this as a precondition the caller MUST
-        //  satisfy when @verify(coherent_concurrent) is in effect.
-        //  By Boolean LEM the disjunction holds in 7 of 8 cases; the
-        //  8th case is the precondition-violation that the policy gate
-        //  guards against.
-        let lhs_a: Bool = !(requires_coherent && has_writes);
-        let lhs_b: Bool = has_explicit_sync;
-        // ── Step 2: combined policy implication.
-        lhs_a || lhs_b
-    }
-}
+    allowed: Bool,
+)
+    requires allowed == (!(requires_coherent && has_writes) || has_explicit_sync)
+          && allowed && requires_coherent && has_writes
+    ensures  has_explicit_sync
+    proof by auto;

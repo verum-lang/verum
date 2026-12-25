@@ -151,7 +151,7 @@ public fn parse_ok(payload: &[Byte], capabilities: Int) -> Result<OkPacket, MyFr
         off = off + 2;
     }
     if off < 0 || off > payload.len() as Int {
-        return Result.Err(MyFrameError.Truncated);
+        return Result.Err(MyFrameError.FeShort { wanted: off, available: payload.len() as Int });
     }
     let decoded: Result<Text, core.text.text.Utf8Error> = Text.from_utf8(&payload[off..]);
     let info = match decoded {
@@ -200,7 +200,7 @@ public fn parse_err(payload: &[Byte], capabilities: Int) -> Result<ErrPacket, My
         off = off + 5;
     }
     if off < 0 || off > payload.len() as Int {
-        return Result.Err(MyFrameError.Truncated);
+        return Result.Err(MyFrameError.FeShort { wanted: off, available: payload.len() as Int });
     }
     let message = match Text.from_utf8(&payload[off..]) {
         Result.Ok(t)  => t,
@@ -222,7 +222,7 @@ public fn parse_auth_switch(payload: &[Byte]) -> Result<AuthSwitch, MyFrameError
     check_packet_header(payload, PKT_AUTH_SW, 1)?;
     let (name, used) = read_cstr(payload, 1)?;
     if used < 0 {
-        return Result.Err(MyFrameError.Truncated);
+        return Result.Err(MyFrameError.FeShort { wanted: 1, available: payload.len() as Int });
     }
     let mut data: List<Byte> = List.new();
     let mut i = 1 + used;

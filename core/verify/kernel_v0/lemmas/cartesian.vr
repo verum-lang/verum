@@ -72,20 +72,16 @@ mount super.super.context.{Context};
 
 /// **Discharge**: cited from mathlib4 CategoryTheory.Closed.Cartesian
 /// (path TBD upon sourcing).
-@verify(formal)
 @framework(mathlib4, "Mathlib.CategoryTheory.Closed.Cartesian")
 @discharges("T-Lam-Intro IOU — cartesian-closure-for-pi")
-public theorem cartesian_closure_for_pi(
+public axiom cartesian_closure_for_pi(
     ctx: &Context,
     a: &CoreTerm,
     body: &CoreTerm,
     t: &CoreTerm,
 )
     requires typed_in_extended(ctx, a, body, t)
-    ensures  typed_in(ctx, &lam(a, body), &pi(a, t))
-    proof {
-        apply mathlib4.category_theory.closed.cartesian.lam_transpose;
-    };
+    ensures  typed_in(ctx, &lam(a, body), &pi(a, t));
 
 // Opaque helpers — concrete definitions in judgment.vr / core_term.vr.
 

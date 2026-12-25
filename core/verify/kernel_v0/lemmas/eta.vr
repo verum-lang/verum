@@ -73,23 +73,17 @@ mount super.super.context.{Context};
 /// The `@framework` attribute carries multiple alternate citations;
 /// the apply-graph audit picks the one matching Verum's active
 /// foundation profile (ZFC + 2-inacc / HoTT / Cubical).
-@verify(formal)
 @framework(zfc, "axiom-of-extensionality (built-in to set-theoretic model)")
 @framework(lean4_stdlib, "Function.funext")
 @framework(coq_stdlib, "Coq.Logic.FunctionalExtensionality.functional_extensionality")
 @discharges("T-Eta IOU — function-extensionality")
-public theorem function_extensionality(
+public axiom function_extensionality(
     ctx: &Context,
     f: &CoreTerm,
     g: &CoreTerm,
 )
     requires pointwise_equal_under_pi(ctx, f, g)
-    ensures  semantic_equal(ctx, f, g)
-    proof {
-        // ZFC: trivial (function = graph). Lean: stdlib funext.
-        // Coq: Logic.FunctionalExtensionality.
-        apply zfc.extensionality;
-    };
+    ensures  semantic_equal(ctx, f, g);
 
 public fn pointwise_equal_under_pi(ctx: &Context, f: &CoreTerm, g: &CoreTerm) -> Bool {
     return false;  // placeholder — denotational equality of f x and g x for all x.

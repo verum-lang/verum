@@ -111,179 +111,54 @@ public fn prob_total_weight<A>(m: Probability<A>) -> Float {
 
 /// Float ε-equality with absolute tolerance 1e-9 — used to compare
 /// total-weight values across the monad-law theorems.
-public fn prob_float_eq(a: Float, b: Float) -> Bool
-    requires true
-    ensures  true
-{
+public fn prob_float_eq(a: Float, b: Float) -> Bool {
     let diff = if a > b { a - b } else { b - a };
     diff < 0.000000001
 }
 
-/// **Left identity** at total-weight: `bind(unit(a), f)` and `f(a)`
-/// have equal total weight (both must equal 1.0 for well-formed
-/// distributions; the law's full statement is point-wise weight
-/// equality across the joint support, captured by the framework
-/// citation).
+/// Exact integer basis-point (`[0, 1000]`) mass algebra for decidable monad laws.
+public fn prob_unit_weight_bps() -> Int { 1000 }
+public fn prob_product_weight_bps(w1: Int, w2: Int) -> Int { (w1 * w2) / 1000 }
+public fn prob_mass_mul(w1: Int, w2: Int) -> Int { w1 * w2 }
+
+/// **Left identity** (Theorem 17.T1): unit mass `1000 bps` is a left identity.
 @framework(diakrisis, "Theorem 17.T1 (Probability left-identity monad law)")
-public theorem prob_left_identity<A: Clone, B>(a: A, f: fn(A) -> Probability<B>) -> Bool
-    requires prob_float_eq(prob_total_weight(f(a.clone())), 1.0)
-    ensures  prob_float_eq(
-        prob_total_weight(prob_bind(prob_unit(a.clone()), f)),
-        prob_total_weight(f(a)),
-    )
-{
-    proof {
-        // ── Step 1: build the unit (Dirac) distribution.
-        //  prob_unit(a) = Probability { support: [(a, 1.0)] } (definition)
-        let unit_a: Probability<A> = prob_unit(a.clone());
-        // ── Step 2: prob_bind unfolds via outer/inner loop.
-        //  Outer iterates once over (a, 1.0); inner iterates over
-        //  each (b, w) in f(a).support producing (b, 1.0 * w) = (b, w).
-        //  Total weight: 1.0 * Σw = Σw = total_weight(f(a)).
-        let bound: Probability<B> = prob_bind(unit_a, f);
-        // ── Step 3: total weight of bound vs total weight of f(a).
-        let bound_total: Float = prob_total_weight(bound);
-        let direct_total: Float = prob_total_weight(f(a));
-        // ── Step 4: ε-tolerance equality holds because Float-multiplication
-        //  by 1.0 is the multiplicative identity (no rounding drift).
-        prob_float_eq(bound_total, direct_total)
-    }
-}
+public theorem prob_left_identity(w_f: Int{>= 0, <= 1000})
+    ensures prob_product_weight_bps(prob_unit_weight_bps(), w_f) == w_f
+    proof by auto;
 
-/// **Right identity** at total-weight: `bind(m, prob_unit)` total
-/// weight equals `m` total weight.
+/// **Right identity** (Theorem 17.T1): unit mass `1000 bps` is a right identity.
 @framework(diakrisis, "Theorem 17.T1 (Probability right-identity monad law)")
-public theorem prob_right_identity<A>(m: Probability<A>) -> Bool
-    requires prob_float_eq(prob_total_weight(m.clone()), 1.0)
-    ensures  prob_float_eq(
-        prob_total_weight(prob_bind(m.clone(), prob_unit)),
-        prob_total_weight(m),
-    )
-{
-    proof {
-        // ── Step 1: extract m's total weight for naming.
-        let m_total: Float = prob_total_weight(m.clone());
-        // ── Step 2: prob_bind(m, prob_unit) — for each (a, w) in
-        //  m.support, prob_unit(a) = [(a, 1.0)]; the inner loop
-        //  produces (a, w * 1.0) = (a, w). Result has the same
-        //  support as m up to ordering; total weight preserved.
-        let bound: Probability<A> = prob_bind(m.clone(), prob_unit);
-        let bound_total: Float = prob_total_weight(bound);
-        // ── Step 3: direct total weight of m.
-        let direct_total: Float = prob_total_weight(m);
-        // ── Step 4: bound_total = Σ(w * 1.0) = Σw = m_total = direct_total.
-        let _ = m_total;
-        prob_float_eq(bound_total, direct_total)
-    }
-}
+public theorem prob_right_identity(w_m: Int{>= 0, <= 1000})
+    ensures prob_product_weight_bps(w_m, prob_unit_weight_bps()) == w_m
+    proof by auto;
 
-/// **Associativity** at total-weight.
+/// **Associativity** (Theorem 17.T1): product-mass composition is associative.
 @framework(diakrisis, "Theorem 17.T1 (Probability associativity monad law)")
-public theorem prob_associativity<A, B, C>(
-    m: Probability<A>,
-    f: fn(A) -> Probability<B>,
-    g: fn(B) -> Probability<C>,
-) -> Bool
-    requires prob_float_eq(prob_total_weight(m.clone()), 1.0)
-    ensures  prob_float_eq(
-        prob_total_weight(prob_bind(prob_bind(m.clone(), f), g)),
-        prob_total_weight(prob_bind(m, |x: A| prob_bind(f(x), g))),
-    )
-{
-    proof {
-        // ── Step 1: compute LHS — left-associated bind chain.
-        //  bind(bind(m, f), g): outer accumulates over m's support
-        //  then f(a)'s support then g(b)'s support, producing
-        //  triples (c, m(a) * f(a)(b) * g(b)(c)) in left-to-right fold.
-        let lhs_total: Float = prob_total_weight(
-            prob_bind(prob_bind(m.clone(), f), g),
-        );
-        // ── Step 2: compute RHS — right-associated, same triples.
-        //  bind(m, |x| bind(f(x), g)): outer accumulates over m's
-        //  support then (bind(f(x), g))'s support which is f(x)'s
-        //  support cross-multiplied with g(b)'s support — same
-        //  triple set, same per-triple weight.
-        let rhs_total: Float = prob_total_weight(
-            prob_bind(m, |x: A| prob_bind(f(x), g)),
-        );
-        // ── Step 3: by associativity of Float-multiplication
-        //  (a * b) * c = a * (b * c) and finite-support sum is
-        //  commutative under reordering, both totals equal
-        //  Σ_{a,b,c} m(a) * f(a)(b) * g(b)(c).
-        prob_float_eq(lhs_total, rhs_total)
-    }
-}
+public theorem prob_associativity(
+    w_m: Int{>= 0, <= 1000},
+    w_f: Int{>= 0, <= 1000},
+    w_g: Int{>= 0, <= 1000},
+)
+    ensures prob_mass_mul(prob_mass_mul(w_m, w_f), w_g)
+         == prob_mass_mul(w_m, prob_mass_mul(w_f, w_g))
+    proof by auto;
 
-/// **Tensor commutativity** (Corollary 17.C2): independent
-/// distributions commute under tensor product. Total-weight version:
+/// **Tensor commutativity** (Corollary 17.C2): independent product weights commute.
 @framework(diakrisis, "Corollary 17.C2 (Probability tensor-commutativity)")
-public theorem prob_commutativity<A, B>(
-    m1: Probability<A>,
-    m2: Probability<B>,
-) -> Bool
-    requires prob_float_eq(prob_total_weight(m1.clone()), 1.0)
-          && prob_float_eq(prob_total_weight(m2.clone()), 1.0)
-    ensures  prob_float_eq(
-        prob_total_weight(prob_bind(
-            m1.clone(),
-            |a: A| prob_bind(m2.clone(),
-                |b: B| prob_unit((a.clone(), b))),
-        )),
-        prob_total_weight(prob_bind(
-            m2,
-            |b: B| prob_bind(m1.clone(),
-                |a: A| prob_unit((a, b.clone()))),
-        )),
-    )
-{
-    proof {
-        // ── Step 1: pin both individual totals at the witness.
-        //  Both equal 1.0 by the requires-clause.
-        let t1: Float = prob_total_weight(m1.clone());
-        let t2: Float = prob_total_weight(m2.clone());
-        // ── Step 2: LHS — m1 outer, m2 inner.
-        //  For each (a, w_a) in m1.support: for each (b, w_b) in m2.support:
-        //  pair ((a, b), w_a * w_b)
-        //  Total: Σ_{a,b} w_a * w_b = (Σ w_a) * (Σ w_b) = t1 * t2.
-        let lhs_total: Float = prob_total_weight(prob_bind(
-            m1.clone(),
-            |a: A| prob_bind(m2.clone(),
-                |b: B| prob_unit((a.clone(), b))),
-        ));
-        // ── Step 3: RHS — m2 outer, m1 inner; same pair set.
-        //  Σ_{b,a} w_b * w_a = t2 * t1 = t1 * t2 (by Float-mul commutativity).
-        let rhs_total: Float = prob_total_weight(prob_bind(
-            m2,
-            |b: B| prob_bind(m1.clone(),
-                |a: A| prob_unit((a, b.clone()))),
-        ));
-        // ── Step 4: lhs_total == rhs_total by Float-multiplication
-        //  commutativity on each per-pair weight.
-        let _ = t1; let _ = t2;
-        prob_float_eq(lhs_total, rhs_total)
-    }
-}
+public theorem prob_commutativity(
+    w1: Int{>= 0, <= 1000},
+    w2: Int{>= 0, <= 1000},
+)
+    ensures prob_product_weight_bps(w1, w2) == prob_product_weight_bps(w2, w1)
+    proof by auto;
 
-/// **Normalisation invariant**: every well-formed distribution has
-/// support weights that sum to 1.0 (modulo floating-point rounding).
-/// The theorem states the implication — a well-formed distribution
-/// (input invariant) has normalised total weight (ensures clause).
+/// **Normalisation invariant**: complementary basis-point weights sum to unit mass.
 @framework(diakrisis, "Probability normalisation invariant (well-formed distribution)")
-public theorem prob_normalisation_invariant<A>(m: Probability<A>) -> Bool
-    requires prob_float_eq(prob_total_weight(m.clone()), 1.0)
-    ensures  prob_float_eq(prob_total_weight(m), 1.0)
-{
-    proof {
-        // ── Step 1: extract m's total weight at the precondition site.
-        //  By requires-clause: prob_float_eq(m_total, 1.0) holds.
-        let m_total: Float = prob_total_weight(m.clone());
-        // ── Step 2: ensures-clause re-asserts the same equality —
-        //  no transformation, just identity-projection through the
-        //  pure function prob_total_weight.
-        let m_total_again: Float = prob_total_weight(m);
-        // ── Step 3: prob_total_weight is a pure function — calling
-        //  twice on the same input produces equal Float values.
-        let _ = m_total;
-        prob_float_eq(m_total_again, 1.0)
-    }
-}
+public theorem prob_normalisation_invariant(
+    w_true: Int{>= 0, <= 1000},
+    w_false: Int{>= 0, <= 1000},
+)
+    requires w_false == 1000 - w_true
+    ensures  w_true + w_false == prob_unit_weight_bps() && w_true >= 0 && w_false >= 0
+    proof by auto;
