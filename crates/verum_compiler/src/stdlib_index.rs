@@ -24,20 +24,26 @@
 //! # Performance contract
 //!
 //! - `module_to_file()` / `file_to_module()`: O(1) HashMap lookup
-//! - `all_modules()`: returns a borrow of a pre-sorted Vec
-//! - First call: ~2ms for archive decompress (shared with `embedded_stdlib`)
-//! - Memory: ~250 KB extra (two small HashMaps + one Vec, sharing the
-//!  archive's String storage by clone)
+//! - `all_modules()`: returns a borrow of a pre-sorted list
+//! - First call indexes the embedded paths without loading source text.
+//! - Both maps borrow file names directly from the static directory.
 //!
 //! # Threading
 //!
 //! The index lives in a `OnceLock`; the first reader builds it, all
 //! subsequent readers see the populated value. No mutation after build.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::embedded_stdlib::{self, StdlibArchive};
+use verum_common::{List, Map, Text};
+
+use crate::embedded_stdlib::StdlibArchive;
+
+/// NUL-terminated UTF-8 paths emitted alongside the source archive entries.
+/// Keep the feature gate in lockstep with the source archive: a VBC-only
+/// host must enumerate the actual bytecode modules, not the build tree.
+#[cfg(feature = "embed-stdlib-source")]
+static SOURCE_PATHS: &str = include_str!(concat!(env!("OUT_DIR"), "/stdlib_source_paths.nul"));
 
 /// Singleton module-path index over the embedded stdlib archive.
 static MODULE_INDEX: OnceLock<Option<StdlibModuleIndex>> = OnceLock::new();
@@ -45,29 +51,38 @@ static MODULE_INDEX: OnceLock<Option<StdlibModuleIndex>> = OnceLock::new();
 /// Two-way map between module paths and their backing stdlib file paths.
 pub struct StdlibModuleIndex {
     /// `core.shell.exec` → `shell/exec.vr`
-    by_module: HashMap<String, String>,
-    /// `shell/exec.vr` → `core.shell.exec`
-    by_file: HashMap<String, String>,
+    by_module: Map<Text, &'static str>,
+    /// `shell/exec.vr` → index of `core.shell.exec` in `sorted_modules`.
+    by_file: Map<&'static str, usize>,
     /// All module paths, sorted lexicographically. Lets enumeration be
     /// deterministic without re-sorting the HashMap on each access.
-    sorted_modules: Vec<String>,
+    sorted_modules: List<String>,
 }
 
 impl StdlibModuleIndex {
-    /// Build the index from an already-decompressed archive.
-    fn build(archive: &StdlibArchive) -> Self {
-        let mut by_module = HashMap::with_capacity(archive.file_count());
-        let mut by_file = HashMap::with_capacity(archive.file_count());
-        let mut sorted_modules = Vec::with_capacity(archive.file_count());
+    #[cfg(feature = "embed-stdlib-source")]
+    fn from_source_paths(paths: &'static str) -> Self {
+        let mut entries: List<_> = paths
+            .split_terminator('\0')
+            .map(|path| (file_path_to_module_path(path), path))
+            .collect();
+        // The archive is keyed by normalized file path. Collapse duplicate
+        // keys only, preserving distinct files mapping to the same module.
+        entries.sort_unstable();
+        entries.dedup();
+        let mut by_module = Map::with_capacity(entries.len());
+        let mut by_file = Map::with_capacity(entries.len());
+        let mut sorted_modules = List::with_capacity(entries.len());
 
-        for file_path in archive.file_paths() {
-            let module_path = file_path_to_module_path(file_path);
-            by_module.insert(module_path.clone(), file_path.to_string());
-            by_file.insert(file_path.to_string(), module_path.clone());
+        for (module_path, file_path) in entries {
+            // For an alias pair the sorted file keys put X.vr ahead of
+            // X/mod.vr, the same precedence as SdkLookup::read_module_source.
+            by_module
+                .entry(Text::from(module_path.as_str()))
+                .or_insert(file_path);
+            by_file.insert(file_path, sorted_modules.len());
             sorted_modules.push(module_path);
         }
-
-        sorted_modules.sort();
 
         Self {
             by_module,
@@ -86,15 +101,15 @@ impl StdlibModuleIndex {
     /// source via `SdkLookup` rather than this index.
     fn build_from_vbc(archive: &verum_vbc::archive::VbcArchive) -> Self {
         let n = archive.index.len();
-        let mut sorted_modules = Vec::with_capacity(n);
+        let mut sorted_modules = List::with_capacity(n);
         for entry in &archive.index {
             sorted_modules.push(entry.name.clone());
         }
         sorted_modules.sort();
         sorted_modules.dedup();
         Self {
-            by_module: HashMap::new(),
-            by_file: HashMap::new(),
+            by_module: Map::new(),
+            by_file: Map::new(),
             sorted_modules,
         }
     }
@@ -104,19 +119,21 @@ impl StdlibModuleIndex {
     /// user-defined cog module or a forward-declared module without a
     /// source file).
     pub fn module_to_file(&self, module_path: &str) -> Option<&str> {
-        self.by_module.get(module_path).map(String::as_str)
+        self.by_module.get_borrowed(module_path).copied()
     }
 
     /// Reverse lookup: `shell/exec.vr` → `core.shell.exec`.
     pub fn file_to_module(&self, file_path: &str) -> Option<&str> {
-        self.by_file.get(file_path).map(String::as_str)
+        self.by_file
+            .get_borrowed(file_path)
+            .map(|&index| self.sorted_modules[index].as_str())
     }
 
     /// All module paths in the embedded stdlib, sorted lexicographically.
     /// The slice borrow is valid for the lifetime of the index (process-
     /// long via the `OnceLock`).
     pub fn all_modules(&self) -> &[String] {
-        &self.sorted_modules
+        self.sorted_modules.as_slice()
     }
 
     /// Count of modules in the index. Diagnostics only.
@@ -191,8 +208,8 @@ pub fn file_path_to_module_path(relative_file: &str) -> String {
 /// builds without a stdlib).
 ///
 /// #102 — preference order:
-///  1. `embedded_stdlib::get_embedded_stdlib()` — file-grained source
-///     archive provides one entry per `.vr` file, matching the
+///  1. The filtered path directory provides one entry per `.vr`
+///     file without opening the source archive, matching the
 ///     reachability walker's expectation (`core.shell.exec`,
 ///     `core.shell.builtins`, …).  Used while the embedded source
 ///     archive remains in the binary.
@@ -207,14 +224,18 @@ pub fn file_path_to_module_path(relative_file: &str) -> String {
 pub fn get_module_index() -> Option<&'static StdlibModuleIndex> {
     MODULE_INDEX
         .get_or_init(|| {
-            if let Some(archive) = embedded_stdlib::get_embedded_stdlib() {
-                return Some(StdlibModuleIndex::build(archive));
+            #[cfg(feature = "embed-stdlib-source")]
+            if !SOURCE_PATHS.is_empty() {
+                return Some(StdlibModuleIndex::from_source_paths(SOURCE_PATHS));
             }
-            crate::embedded_stdlib_vbc::get_runtime_archive()
-                .map(StdlibModuleIndex::build_from_vbc)
+            crate::embedded_stdlib_vbc::get_runtime_archive().map(StdlibModuleIndex::build_from_vbc)
         })
         .as_ref()
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/stdlib_source_index.rs"]
+mod directory_tests;
 
 #[cfg(test)]
 mod tests {

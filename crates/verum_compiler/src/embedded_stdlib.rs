@@ -10,15 +10,15 @@
 //!
 //! ```text
 //! Build time: core/*.vr → zstd compress → include_bytes! → binary
-//! Runtime: binary → zstd decompress (~2ms) → in-memory archive → path lookup
+//! Runtime: source read → zstd decompress → in-memory archive → path lookup
+//!          module listing → separate static directory in stdlib_index
 //! ```
 //!
 //! # Performance
 //!
-//! - Decompression: ~2ms for 4.7MB (zstd is extremely fast)
-//! - Lookup: O(log n) binary search on sorted paths
-//! - Memory: ~5MB for decompressed archive (shared, read-only)
-//! - First access triggers lazy decompression
+//! - Lookup: expected O(1) by file path.
+//! - The first source reader decompresses the complete archive once.
+//! - Module listing does not initialize the source reader.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -34,6 +34,11 @@ pub fn source_archive_bytes() -> &'static [u8] {
 
 /// Lazily decompressed and indexed stdlib archive.
 static STDLIB_INDEX: OnceLock<StdlibArchive> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn source_reader_initialized() -> bool {
+    STDLIB_INDEX.get().is_some()
+}
 
 /// Decompressed stdlib archive with fast path-based lookup.
 pub struct StdlibArchive {

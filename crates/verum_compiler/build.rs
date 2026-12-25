@@ -9,8 +9,8 @@
 //!  [index: (path_len: u16, path: utf8, content_offset: u32, content_len: u32) × file_count]
 //!  [data: concatenated .vr source texts]
 //!
-//! At runtime, the archive is decompressed once into memory (~2ms for 4.7MB)
-//! and provides instant access to all stdlib source files via path lookup.
+//! A separate path directory lets the compiler enumerate modules without
+//! decompressing the archive. Only source readers need the full texts.
 
 use std::env;
 use std::fs;
@@ -318,10 +318,12 @@ pub(crate) fn main() {
     println!("cargo:rustc-env=VERUM_BAKE_PRODUCER={producer}");
     println!("cargo:rustc-env=VERUM_BAKE_TARGET={target}");
 
+    let source_paths = Path::new(&out_dir).join("stdlib_source_paths.nul");
     if !core_dir.exists() {
         // No core/ directory — skip embedding (for CI or minimal builds)
         let archive_path = Path::new(&out_dir).join("stdlib_archive.bin");
         fs::write(&archive_path, &[] as &[u8]).unwrap();
+        fs::write(&source_paths, []).unwrap();
         println!(
             "cargo:rustc-env=STDLIB_ARCHIVE_PATH={}",
             archive_path.display()
@@ -357,8 +359,9 @@ pub(crate) fn main() {
         );
     }
 
-    // Build uncompressed archive
-    let archive = build_archive(&files);
+    // Use the same filtered snapshot even when the VBC bake is disabled.
+    let (archive, paths) = build_archive(&files);
+    fs::write(&source_paths, paths.as_bytes()).expect("write stdlib source directory");
 
     // Compress with zstd (level 19 for maximum compression, decompression is still fast)
     let compressed = zstd::encode_all(archive.as_slice(), 19).unwrap();
@@ -1583,7 +1586,7 @@ fn parse_module_decl_name(trimmed: &str) -> Option<String> {
 
 
 
-fn build_archive(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+fn build_archive(files: &[(String, Vec<u8>)]) -> (Vec<u8>, verum_common::Text) {
     let mut archive = Vec::new();
     let file_count: u32 = files
         .len()
@@ -1617,9 +1620,9 @@ fn build_archive(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     // Build index and data
     let mut data_section = Vec::new();
     let mut index_section = Vec::new();
+    let mut paths = verum_common::Text::new();
 
     for (path, content) in files {
-        let path_bytes = path.as_bytes();
         let data_section_len: u32 = data_section
             .len()
             .try_into()
@@ -1632,11 +1635,13 @@ fn build_archive(files: &[(String, Vec<u8>)]) -> Vec<u8> {
             .try_into()
             .expect("stdlib file content too large");
 
-        // Index entry
-        index_section.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
-        index_section.extend_from_slice(path_bytes);
+        // Append each path at the same point as its archive entry. A file
+        // name may contain newlines, but cannot contain a NUL on any host.
+        write_str(&mut index_section, path);
         index_section.extend_from_slice(&content_offset.to_le_bytes());
         index_section.extend_from_slice(&content_len.to_le_bytes());
+        paths.push_str(path);
+        paths.push('\0');
 
         // Data
         data_section.extend_from_slice(content);
@@ -1644,7 +1649,7 @@ fn build_archive(files: &[(String, Vec<u8>)]) -> Vec<u8> {
 
     archive.extend_from_slice(&index_section);
     archive.extend_from_slice(&data_section);
-    archive
+    (archive, paths)
 }
 
 // =============================================================================
