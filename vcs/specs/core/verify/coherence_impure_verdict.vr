@@ -4,7 +4,7 @@
 // @tags: verification, protocol, purity
 
 module impure_verdict;
-mount core.verify.coherence.{CoherenceVerdict, CoherenceCert};
+mount core.verify.coherence.{CoherenceVerdict, CoherenceCert, RoundTripWitness};
 mount core.action.articulation.Articulation;
 mount core.action.enactments.Enactment;
 
@@ -19,6 +19,10 @@ implement CoherenceCert for Witness {
     fn theorem_identifier(&self) -> Text { "custom" }
     fn articulation_witness(&self) -> &Articulation { &self.art }
     fn enactment_witness(&self) -> &Enactment { &self.enactment }
+    pure fn round_trip_witness(&self) -> Maybe<RoundTripWitness> {
+        if self.round_trip { Maybe.Some(RoundTripWitness.Identity) }
+        else { Maybe.None }
+    }
     pure fn is_round_trip_id(&self) -> Bool { self.round_trip }
     fn verdict(&self) -> CoherenceVerdict {
         print("observed");

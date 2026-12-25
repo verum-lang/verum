@@ -52,10 +52,19 @@
 )
 module core.math.frameworks.msfs.self_containment;
 
+mount core.prelude.{Maybe};
 mount core.proof.kernel_bridge.{
     kernel_msfs_self_contained,
     kernel_mechanisation_roadmap,
     kernel_zfc_self_recognition,
+};
+
+/// Constructive certificate witnessing MSFS kernel roadmap self-containment.
+@derive(Clone)
+public type SelfContainmentCertificate is {
+    meta_theory_tag:      Text,
+    mechanised_htt_count: Int,
+    mechanised_ar_count:  Int,
 };
 
 // =============================================================================
@@ -73,12 +82,17 @@ mount core.proof.kernel_bridge.{
 /// and (b) the count of unmechanised dependencies (must be zero
 /// for the predicate to hold).
 public type MsfsSelfContainmentWitness is protocol {
-    /// True iff MSFS is fully closed modulo ZFC + 2 inaccessibles.
-    fn is_self_contained(self) -> Bool;
+    /// Constructive roadmap certificate witnessing closure modulo ZFC + 2 inaccessibles.
+    fn self_containment_certificate(self) -> Maybe<SelfContainmentCertificate>;
 
     /// Count of unmechanised MSFS dependencies; must be 0 when
-    /// `is_self_contained` is true.
+    /// `self_containment_certificate` is inhabited.
     fn unmechanised_count(self) -> Int;
+
+    /// Derived query: true iff MSFS carries a constructive self-containment certificate.
+    fn is_self_contained(self) -> Bool {
+        self.self_containment_certificate().is_some()
+    }
 };
 
 // =============================================================================

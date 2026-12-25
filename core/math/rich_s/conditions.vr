@@ -56,7 +56,15 @@
 )
 module core.math.rich_s.conditions;
 
+mount core.prelude.{Maybe};
 mount core.math.frameworks.msfs.key_symbols.{InfinityNCat};
+
+/// Constructive certificate witnessing κ_S-accessibility of `Syn(S)` (R5a).
+@derive(Clone)
+public type AccessibilityCertificate is {
+    cardinal_tag:      Text,
+    categorical_level: Int,
+};
 
 // =============================================================================
 // Carrier protocols for the (R) auxiliary witnesses
@@ -89,9 +97,15 @@ public type GodelCoding is protocol {
 /// is one of κ_1 / κ_2 (the two inaccessibles fixed by Convention
 /// 1.1), recorded here as an opaque handle.
 public type AccessibilityWitness is protocol {
-    /// Witness that the syntactic category is κ_S-accessible at
-    /// the level dictated by `n_S`.
-    fn is_kappa_S_accessible(self) -> Bool;
+    /// Structured certificate witnessing κ_S-accessibility at the level
+    /// dictated by `n_S`.
+    fn accessibility_certificate(self) -> Maybe<AccessibilityCertificate>;
+
+    /// Derived query: whether the syntactic category carries a
+    /// κ_S-accessibility certificate.
+    fn is_kappa_S_accessible(self) -> Bool {
+        self.accessibility_certificate().is_some()
+    }
 };
 
 /// Witness of the Lambek–Scott adjunction `Syn ⊣ Mod` (R5b).

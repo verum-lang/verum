@@ -45,8 +45,16 @@
 )
 module core.verify.coherence;
 
+mount core.prelude.{Maybe};
 mount core.action.articulation.{Articulation};
 mount core.action.enactments.{Enactment};
+
+/// Constructive witness for the Diakrisis 108.T round-trip identity
+/// `α → ε(α) → α(ε(α)) ≃ α` and its dual `ε → α(ε) → ε(α(ε)) ≃ ε`.
+@derive(Clone)
+public type RoundTripWitness is
+    | Identity
+    | Explicit { alpha_tag: Text, epsilon_tag: Text };
 
 // =============================================================================
 // CoherenceVerdict — three-valued classifier
@@ -130,12 +138,15 @@ public type CoherenceCert is protocol {
     /// inferred α + ε are the DC-side witness lineage.
     fn enactment_witness(&self) -> &Enactment;
 
-    /// Round-trip identity flag. `true` iff the canonical 108.T
-    /// round-trip `α → ε(α) → α(ε(α)) ≃ α` holds *and* the dual
-    /// `ε → α(ε) → ε(α(ε)) ≃ ε` holds. Pre-VVA-6 kernel rule this
-    /// is a structural assertion supplied by the cert-constructor;
-    /// post-kernel-rule it becomes a kernel-rechecked judgement.
-    pure fn is_round_trip_id(&self) -> Bool;
+    /// Constructive round-trip witness for Diakrisis 108.T (`α → ε(α) → α(ε(α)) ≃ α`
+    /// and dual `ε → α(ε) → ε(α(ε)) ≃ ε`). `Maybe.None` indicates no round-trip
+    /// equivalence witness is established.
+    pure fn round_trip_witness(&self) -> Maybe<RoundTripWitness>;
+
+    /// Derived query: `true` iff a constructive round-trip identity witness is present.
+    pure fn is_round_trip_id(&self) -> Bool {
+        self.round_trip_witness() is Maybe.Some(_)
+    }
 
     /// Three-valued decidability verdict per the §A.Z.5 round-trip
     /// audit classifier.
@@ -185,6 +196,10 @@ implement CoherenceCert for IdentityCoherenceCert {
     fn theorem_identifier(&self) -> Text { self.field_theorem_identifier.clone() }
     fn articulation_witness(&self) -> &Articulation { &self.field_articulation }
     fn enactment_witness(&self) -> &Enactment { &self.field_enactment }
+    /// Constructive identity witness — α-cert equals ε-cert by construction.
+    pure fn round_trip_witness(&self) -> Maybe<RoundTripWitness> {
+        Maybe.Some(RoundTripWitness.Identity)
+    }
     /// Trivially `true` — α-cert equals ε-cert by construction.
     pure fn is_round_trip_id(&self) -> Bool { true }
     /// Always `Decidable` — auto-induced enactments are finitely-

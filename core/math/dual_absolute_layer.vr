@@ -45,8 +45,46 @@
 )
 module core.math.dual_absolute_layer;
 
-mount core.math.absolute_layer.{LAbsCandidate};
+mount core.prelude.{Maybe};
+mount core.math.absolute_layer.{CategoricalLevel, LAbsCandidate};
 mount core.math.s_definable.lemma_3_4.{FormallySDefinable};
+
+// =============================================================================
+// Constructive dual witness payload types (mirror of `core.math.absolute_layer`)
+// =============================================================================
+
+/// Constructive witness of dual sub-theory inclusion (Def 10.1 (F~-1)).
+@derive(Clone)
+public type DualSubTheoryInclusionData is {
+    subtheory_name:            Text,
+    enactment_metatheory_name: Text,
+};
+
+/// Constructive witness of dual model reduct (Def 10.1 (F~-2)).
+@derive(Clone)
+public type DualModelReductData is {
+    source_enactment: Text,
+    target_subtheory: Text,
+};
+
+/// Constructive witness of syntactic enactment formula presentation (Def 10.1 (F~-3)).
+@derive(Clone)
+public type EnactmentFormulaPresentationData is {
+    formula_encoding:  Text,
+    ambient_subtheory: Text,
+};
+
+/// Constructive witness of dual irreducibility in S_S^E (Def 10.2).
+public type DualIrreducibilityObstruction is {
+    target_class_tag: Text,
+    level:            CategoricalLevel,
+};
+
+/// Constructive witness of dual maximal generativity (Def 10.2).
+public type DualGenerativityCertificate is {
+    generator_family_tag: Text,
+    level:                CategoricalLevel,
+};
 
 // =============================================================================
 // Carrier protocols for the three dual conditions
@@ -59,19 +97,34 @@ mount core.math.s_definable.lemma_3_4.{FormallySDefinable};
 public type DualConditionFS is protocol {
     /// (F̃-1) — sub-theory inclusion `ι_F : F ↪ ε(S)` into the
     /// syntactic-enactment image of S.
-    fn has_iota_F_dual(self) -> Bool;
+    fn iota_F_dual_witness(self) -> Maybe<DualSubTheoryInclusionData>;
 
     /// (F̃-2) — induced model-reduct on the enactment side.
-    fn has_iota_F_star_dual(self) -> Bool;
+    fn iota_F_star_dual_witness(self) -> Maybe<DualModelReductData>;
 
     /// (F̃-3) — syntactic enactment formula `φ̃_q` presenting `q`
     /// as `Syn(F)[φ̃_q] ≃_(∞,n) q` on the dual side.
-    fn has_phi_q(self) -> Bool;
+    fn phi_q_witness(self) -> Maybe<EnactmentFormulaPresentationData>;
 
     /// Bridge to formal-S-definability on the AC side: any DC-side
     /// formal definability witness projects to an AC-side
     /// `&FormallySDefinable` via the AC/OC duality (Theorem 10.4).
     fn formally_S_definable_witness_dual(self) -> &FormallySDefinable;
+
+    /// Derived query: whether dual sub-theory inclusion witness is inhabited.
+    fn has_iota_F_dual(self) -> Bool {
+        self.iota_F_dual_witness().is_some()
+    }
+
+    /// Derived query: whether dual model reduct witness is inhabited.
+    fn has_iota_F_star_dual(self) -> Bool {
+        self.iota_F_star_dual_witness().is_some()
+    }
+
+    /// Derived query: whether syntactic enactment formula witness is inhabited.
+    fn has_phi_q(self) -> Bool {
+        self.phi_q_witness().is_some()
+    }
 };
 
 /// Witness of MSFS Definition 10.2's dual irreducibility — `q` is
@@ -80,7 +133,12 @@ public type DualConditionFS is protocol {
 public type DualConditionPi4 is protocol {
     /// Witness of dual irreducibility — no S_S^E-target-equivalence-
     /// onto-image enactment morphism.
-    fn is_irreducible_in_s_s_E(self) -> Bool;
+    fn dual_irreducibility_witness(self) -> Maybe<DualIrreducibilityObstruction>;
+
+    /// Derived query: whether dual irreducibility obstruction is inhabited.
+    fn is_irreducible_in_s_s_E(self) -> Bool {
+        self.dual_irreducibility_witness().is_some()
+    }
 
     /// The categorical level `n` at which the condition is asserted.
     fn level(self) -> Int;
@@ -91,7 +149,12 @@ public type DualConditionPi4 is protocol {
 /// `F̃ → q` equivalent onto its image on the enactment side.
 public type DualConditionPi3Max is protocol {
     /// Witness of dual maximal generativity.
-    fn is_maximally_generative_dual(self) -> Bool;
+    fn dual_generativity_witness(self) -> Maybe<DualGenerativityCertificate>;
+
+    /// Derived query: whether dual maximal generativity certificate is inhabited.
+    fn is_maximally_generative_dual(self) -> Bool {
+        self.dual_generativity_witness().is_some()
+    }
 
     /// The categorical level at which the condition is asserted.
     fn level(self) -> Int;

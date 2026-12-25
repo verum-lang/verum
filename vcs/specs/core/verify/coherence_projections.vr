@@ -5,7 +5,7 @@
 // @tags: verification, protocol, purity, ownership
 
 module coherence_projections;
-mount core.verify.coherence.{CoherenceVerdict, CoherenceCert, cert_is_production_ready, verify_alpha_epsilon_correspondence, identity_coherence_cert};
+mount core.verify.coherence.{CoherenceVerdict, CoherenceCert, RoundTripWitness, cert_is_production_ready, verify_alpha_epsilon_correspondence, identity_coherence_cert};
 mount core.action.articulation.{Articulation, articulation_new};
 mount core.action.enactments.{Enactment, identity_enact};
 
@@ -20,6 +20,10 @@ implement CoherenceCert for Witness {
     fn theorem_identifier(&self) -> Text { "custom" }
     fn articulation_witness(&self) -> &Articulation { &self.art }
     fn enactment_witness(&self) -> &Enactment { &self.enactment }
+    pure fn round_trip_witness(&self) -> Maybe<RoundTripWitness> {
+        if self.round_trip { Maybe.Some(RoundTripWitness.Identity) }
+        else { Maybe.None }
+    }
     pure fn is_round_trip_id(&self) -> Bool { self.round_trip }
     pure fn verdict(&self) -> CoherenceVerdict {
         if self.decidable { CoherenceVerdict.Decidable }
